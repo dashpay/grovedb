@@ -90,6 +90,8 @@ pub mod report;
 pub mod rocksdb;
 pub mod run;
 pub mod score;
+#[cfg(grovedb_engine_seam)]
+pub mod soak;
 
 use std::path::PathBuf;
 

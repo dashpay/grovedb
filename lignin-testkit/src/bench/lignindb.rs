@@ -438,7 +438,7 @@ impl Background {
 /// Refuses a reading of the stats in which a turn of the background
 /// work has failed in the session. The session counts from 0, and
 /// write-back's own count is told with the end of the turn that failed.
-fn no_failure(stats: &DbStats) -> Result<(), BenchError> {
+pub(crate) fn no_failure(stats: &DbStats) -> Result<(), BenchError> {
     let background = &stats.background;
     let failed = [
         background.write_back_errors,
