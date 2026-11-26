@@ -1157,6 +1157,10 @@ mod tests {
         assert_eq!(end.result, "done", "{end:?}");
         assert!(end.reason.starts_with("the duration"), "{end:?}");
         assert!(end.reason.contains("verified sound"), "{end:?}");
+        assert_eq!(
+            (end.cause.as_deref(), end.verified),
+            (Some("duration"), true)
+        );
         let records = check::read(dir.path()).unwrap();
         let (header, windows, read_end) = (&records.header, &records.windows, &records.end);
         assert_eq!(*read_end, Some(end));
@@ -1221,6 +1225,7 @@ mod tests {
         let end = run(&short(dir.path()), |_| {}).unwrap();
         assert_eq!(end.result, "done");
         assert!(end.reason.contains("STOP was found"), "{end:?}");
+        assert_eq!((end.cause.as_deref(), end.verified), (Some("stop"), true));
         let records = check::read(dir.path()).unwrap();
         assert_eq!(records.windows.len(), 1, "the window under way is written");
         let again = run(&short(dir.path()), |_| {}).unwrap_err();
@@ -1250,6 +1255,10 @@ mod tests {
         };
         let end = run(&settings, |_| {}).unwrap();
         assert_eq!(end.result, "failed");
+        assert_eq!(
+            (end.cause.as_deref(), end.verified, end.windows),
+            (None, false, None)
+        );
         assert!(
             end.reason.contains("more than the soak's bound of 1"),
             "{end:?}"
