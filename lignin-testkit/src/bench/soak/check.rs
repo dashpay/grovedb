@@ -13,33 +13,32 @@
 //! where it lasted at least half of the window's length (a run's last
 //! window can be shorter). A window's time is its middle.
 //!
-//! **Phases.** While the long snapshot is held, what it pins stays on
+//! **The cycle.** While the long snapshot is held, what it pins stays on
 //! disk and in the segments' count, and the blocks are slower; when it
-//! closes, all of that is freed at once. So a window is **held** when the
-//! long snapshot was open at some time in it, **recovering** when the
-//! long snapshot closed in it or it begins less than one hold after a
-//! close (see the dead share below), and **steady** otherwise. A trend
-//! is read over the steady windows: a least-squares line through a train
-//! of pulses that the judged span does not hold whole in phase leans by
-//! a share of the pulses' height, which on the default schedule (a pile
-//! of tens of GB for an hour in six, as a trial run showed) is more than
-//! the bounds allow a steady window. The held windows are held to the
-//! first day's held windows.
+//! closes, all of that is freed at once (a trial run grew the store from
+//! 0.95 to 5.9 GB in a hold of four minutes). It opens at the same offset
+//! of every cycle of its interval, so a series is read **by bin**: a
+//! judged window's bin is its number of windows from the start of the
+//! churn, modulo the windows of a cycle (the long snapshot's interval over
+//! the window's length, which the settings make a whole number). On the
+//! defaults that is 36 bins of four windows a day each, and a bin holds
+//! windows alike, held, recovering or neither.
 //!
-//! Three figures of a series of window values:
+//! Figures of a series of window values:
 //!
-//! - its **rise**: the slope of the least-squares line through the values
-//!   over `E` against the windows' times, times the time from `E`'s first
-//!   window to its last;
-//! - its **spread**: the 90th percentile of the values over `E` less their
-//!   10th (nearest ranks): the band in which four windows in five lie;
-//! - its **envelope**: the most of its values on the first day. On the
-//!   default schedule the first day holds four opens and closes of the
-//!   long snapshot and every phase of the checkpoints' rotation, so a later
-//!   window above the envelope by more than an allowance is not a phase the
-//!   first day did not see. It is a threshold of the workload: a burst of
-//!   the cleaner larger than any of the first day's, or a schedule whose
-//!   long snapshot first opens after the first day, also breaks it.
+//! - its **rise**: the slope of the least-squares line through its
+//!   **residuals** (each value less the mean of its bin over `E`, which
+//!   takes the cycle out) against the windows' times, times the time from
+//!   `E`'s first window to its last. A line through the values themselves
+//!   would lean by a share of the pulses' height whenever `E` does not
+//!   hold them whole in phase;
+//! - its **spread**: the 90th percentile of the residuals less their 10th
+//!   (nearest ranks): the band in which four windows in five lie;
+//! - its **steps**, one a bin: for a size, the most of the bin's values on
+//!   the last day less the most on the first; for a latency, the mean on
+//!   the last day over the mean on the first. A growth or a drift that
+//!   shows in one phase alone (in the holds, after them, or late in the
+//!   run in one window) shows in the step of its bin.
 //!
 //! # The bounds
 //!
@@ -60,11 +59,9 @@
 //! 2. The bytes of the database's files (the checkpoints not counted), the
 //!    bytes of the value log's values, and the bytes allocated for the
 //!    database and its checkpoints (each file once) do not grow: for each,
-//!    the rise of the steady windows' means is at most [`SIZE_GROWTH`] of
-//!    their median over `E`, no steady window's mean is above the steady
-//!    envelope by more than that, and no judged window's mean is above the
-//!    envelope of every window by more than [`SIZE_GROWTH`] of it (the
-//!    peak of a hold against the first day's peaks). The live documents
+//!    on the windows' means, the rise is at most [`SIZE_GROWTH`] of their
+//!    median over `E`, and every bin's step at most [`SIZE_GROWTH`] of the
+//!    bin's most on the first day. The live documents
 //!    are as many at every block and of one size, so what the database
 //!    holds does not change.
 //! 3. The log that no table checkpoint covers is never above
@@ -75,16 +72,14 @@
 //! (their operations and their commit) and that of the commits' times,
 //! each a series of one value a window, both of:
 //!
-//! 1. the rise of the steady windows over `E`, up or down, is within their
-//!    spread, or within [`LATENCY_FLOOR`] of their median where that is
-//!    more;
-//! 2. the median of the steady windows of the last day is at most
-//!    [`LATENCY_GROWTH`] above that of the first day, and so is the median
-//!    of the held windows, where each day has [`MIN_WINDOWS`] of them.
+//! 1. the rise over `E`, up or down, is within the spread, or within
+//!    [`LATENCY_FLOOR`] of the values' median where that is more;
+//! 2. every bin's last day is at most [`LATENCY_GROWTH`] above its first,
+//!    on their means.
 //!
 //! These are the check's limits of detection: a PASS allows a drift whose
 //! rise is within the larger of the spread and a tenth of the median and
-//! whose last day is within a quarter of its first. The report gives both
+//! whose last day is within a quarter of its first in every bin. The report gives both
 //! figures as measured.
 //!
 //! And the load was held: in a run with a pace every judged window
@@ -94,16 +89,14 @@
 //!
 //! **No leak**, all of:
 //!
-//! 1. The process's resident memory, read in its phases as the sizes are:
-//!    the steady windows' rise and their most above the steady envelope
-//!    each at most [`RSS_ALLOWANCE`] bytes or [`RSS_GROWTH`] of their
-//!    median, whichever is more, and every window's most above the
-//!    envelope of every window within the same of that envelope.
+//! 1. The process's resident memory, as the sizes are, with
+//!    [`RSS_ALLOWANCE`] bytes or [`RSS_GROWTH`] of the median (of the
+//!    bin's most, for a step), whichever is more.
 //! 2. Descriptors: in every sample of `E` the process holds no more than
 //!    one for each segment, value-log file and log file and
 //!    [`FD_ALLOWANCE`](super::record::FD_ALLOWANCE) more (no checkpoint is
-//!    open at a sample); and in their phases as the sizes are, with
-//!    [`FD_RISE`] descriptors or [`SIZE_GROWTH`], whichever is more.
+//!    open at a sample); and as the sizes are, with [`FD_RISE`]
+//!    descriptors or [`SIZE_GROWTH`], whichever is more.
 //! 3. Threads: no sample of `E` has more than the most of the warm-up's
 //!    windows in which every probe was read; with none, the bound is
 //!    pending.
@@ -129,8 +122,8 @@
 //!    kinds of snapshot. A run whose settings
 //!    schedule none of it cannot pass.
 //!
-//! A bound that the records do not yet decide (a run under way, or a
-//! span with fewer than [`MIN_WINDOWS`] windows) is pending. The check
+//! A bound that the records do not yet decide (a run under way, or a bin
+//! with no window on the first or the last day) is pending. The check
 //! passes when every bound holds, fails when one does not, and is
 //! incomplete otherwise.
 
@@ -175,8 +168,6 @@ pub const SAMPLES_KEPT: f64 = 0.8;
 /// The share of the scheduled checkpoints and short snapshots that must
 /// have been made over `E`.
 pub const SCHEDULE_KEPT: f64 = 0.9;
-/// The fewest windows a span needs for a bound over it to be decided.
-pub const MIN_WINDOWS: usize = 3;
 
 /// One bound and whether it holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -309,60 +300,43 @@ impl<'a> Spans<'a> {
             last_day,
         }
     }
-
-    /// The same spans with only the windows `keep` keeps.
-    fn only(&self, keep: impl Fn(&Window) -> bool) -> Spans<'a> {
-        let only = |windows: &[&'a Window]| windows.iter().copied().filter(|w| keep(w)).collect();
-        Spans {
-            warm_up: only(&self.warm_up),
-            judged: only(&self.judged),
-            first_day: only(&self.first_day),
-            last_day: only(&self.last_day),
-        }
-    }
 }
 
-/// A series in its phases: over the steady windows (no long snapshot held
-/// in them, none recovering), over the windows in which the long snapshot
-/// was held, and over every judged window.
-struct Phased {
-    steady: Series,
-    held: Series,
-    all: Series,
+/// A series of one value a judged window, by the window's offset in the
+/// long snapshot's cycle: its **bin**, the window's number of windows from
+/// the start of the churn modulo the windows of a cycle. The long snapshot
+/// opens and closes at the same offsets of every cycle, and so do the
+/// checkpoints, so the windows of one bin are alike whatever phase it is.
+struct Binned {
+    bins: usize,
+    /// Each judged window's time, value and bin.
+    points: Vec<(f64, f64, usize)>,
+    /// The values of the first and of the last day, by bin.
+    first: Vec<Vec<f64>>,
+    last: Vec<Vec<f64>>,
 }
 
-/// The spans of a run in their phases.
-struct Phases<'a> {
-    steady: Spans<'a>,
-    held: Spans<'a>,
-    all: &'a Spans<'a>,
-}
-
-impl Phases<'_> {
-    fn of(&self, value: impl Fn(&Window) -> f64 + Copy) -> Phased {
-        Phased {
-            steady: Series::of(&self.steady, value),
-            held: Series::of(&self.held, value),
-            all: Series::of(self.all, value),
-        }
-    }
-}
-
-/// A series over the spans: its points over `E`, and its values on the
-/// first and the last day.
-struct Series {
-    points: Vec<(f64, f64)>,
-    first: Vec<f64>,
-    last: Vec<f64>,
-}
-
-impl Series {
-    fn of(spans: &Spans<'_>, value: impl Fn(&Window) -> f64) -> Self {
+impl Binned {
+    fn of(spans: &Spans<'_>, header: &Header, value: impl Fn(&Window) -> f64) -> Self {
+        let bins = bins_of(header);
+        let bin = |w: &Window| ((w.start_s / header.window_s).round() as usize) % bins;
+        let by_bin = |windows: &[&Window]| {
+            let mut found = vec![Vec::new(); bins];
+            for w in windows {
+                found[bin(w)].push(value(w));
+            }
+            found
+        };
         let time = |w: &Window| (w.start_s + w.end_s) / 2.0;
-        Series {
-            points: spans.judged.iter().map(|w| (time(w), value(w))).collect(),
-            first: spans.first_day.iter().map(|w| value(w)).collect(),
-            last: spans.last_day.iter().map(|w| value(w)).collect(),
+        Binned {
+            bins,
+            points: spans
+                .judged
+                .iter()
+                .map(|w| (time(w), value(w), bin(w)))
+                .collect(),
+            first: by_bin(&spans.first_day),
+            last: by_bin(&spans.last_day),
         }
     }
 
@@ -370,14 +344,38 @@ impl Series {
         self.points.iter().map(|p| p.1).collect()
     }
 
+    /// Whether every bin has a window on the first and on the last day.
     fn decidable(&self) -> bool {
-        self.first.len() >= MIN_WINDOWS && self.last.len() >= MIN_WINDOWS
+        (0..self.bins).all(|bin| !self.first[bin].is_empty() && !self.last[bin].is_empty())
     }
 
-    /// The most of the first day's values.
-    fn envelope(&self) -> f64 {
-        self.first.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+    /// The points less the mean of their bin over `E`: the series with the
+    /// cycle taken out.
+    fn residuals(&self) -> Vec<(f64, f64)> {
+        let mut sums = vec![(0.0, 0u32); self.bins];
+        for &(_, value, bin) in &self.points {
+            sums[bin].0 += value;
+            sums[bin].1 += 1;
+        }
+        let mean = |bin: usize| sums[bin].0 / f64::from(sums[bin].1.max(1));
+        (self.points.iter())
+            .map(|&(time, value, bin)| (time, value - mean(bin)))
+            .collect()
     }
+}
+
+/// The windows of a cycle of the long snapshot: its interval over the
+/// window's length, at least one.
+fn bins_of(header: &Header) -> usize {
+    ((header.long_snapshot_s.0 / header.window_s).round() as usize).max(1)
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len().max(1) as f64
+}
+
+fn highest(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
 }
 
 fn pending(part: &'static str, name: &'static str, why: &str) -> Bound {
@@ -398,91 +396,91 @@ fn decided(part: &'static str, name: &'static str, holds: bool, detail: String) 
     }
 }
 
+const IN_MIB: f64 = 1024.0 * 1024.0;
 const DEAD: &str = "dead space bounded";
 const DRIFT: &str = "no latency drift";
 const LEAK: &str = "no leak";
 const RUN: &str = "the run";
-const TOO_FEW: &str = "fewer than 3 windows on the first or the last day so far";
+const TOO_FEW: &str = "a bin of the cycle has no window on the first or the last day so far";
 const NO_WINDOW: &str = "no judged window yet";
 
-/// Growth of a series: the rise of its steady windows and how far they
-/// go above the steady first day's most, each within `allowed` of their
-/// median over `E`; and how far any judged window goes above the most of
-/// any window of the first day, within `allowed` of that most: the peak
-/// of a hold of the long snapshot is held to the first day's peaks.
+/// Growth of a series: the rise of its residuals within `allowed` of its
+/// median over `E`, and in every bin the last day's most within `allowed`
+/// of the first day's most above it.
 fn growth(
     part: &'static str,
     name: &'static str,
-    series: &Phased,
+    series: &Binned,
     unit: &str,
     allowed: impl Fn(f64) -> f64,
 ) -> Bound {
-    let steady = &series.steady;
-    if !steady.decidable() {
+    if !series.decidable() {
         return pending(part, name, TOO_FEW);
     }
-    let middle = median(&steady.values());
+    let middle = median(&series.values());
     let allowance = allowed(middle);
-    let rise = rise(&steady.points);
-    let highest = |values: Vec<f64>| values.into_iter().fold(f64::NEG_INFINITY, f64::max);
-    let above = highest(steady.values()) - steady.envelope();
-    let peak = series.all.envelope();
-    let peak_allowance = allowed(peak);
-    let peak_above = highest(series.all.values()) - peak;
+    let rise = rise(&series.residuals());
+    // The bin whose last day goes furthest past its allowance.
+    let (bin, step, bin_allowance) = (0..series.bins)
+        .map(|bin| {
+            let first = highest(&series.first[bin]);
+            (bin, highest(&series.last[bin]) - first, allowed(first))
+        })
+        .max_by(|a, b| (a.1 - a.2).total_cmp(&(b.1 - b.2)))
+        .expect("a bin");
     decided(
         part,
         name,
-        rise <= allowance && above <= allowance && peak_above <= peak_allowance,
+        rise <= allowance && step <= bin_allowance,
         format!(
-            "steady windows: rise {rise:.1}{unit}, the most above the first day's most \
-             {above:.1}{unit}, each at most {allowance:.1}{unit} (median {middle:.1}{unit}); all \
-             windows: the most above the first day's most ({peak:.1}{unit}) {peak_above:.1}{unit}, \
-             at most {peak_allowance:.1}{unit}"
+            "rise {rise:.1}{unit} with the cycle taken out, at most {allowance:.1}{unit} (median \
+             {middle:.1}{unit}); the most of the last day above the most of the first in bin \
+             {bin} of {} {step:.1}{unit}, at most {bin_allowance:.1}{unit}",
+            series.bins
         ),
     )
 }
 
-/// Drift of a latency series: over its steady windows, its rise within
-/// its spread or [`LATENCY_FLOOR`] of its median, and its last day's median
-/// at most [`LATENCY_GROWTH`] above its first day's; and the same of the
-/// medians of the windows in which the long snapshot was held, where each
-/// day has [`MIN_WINDOWS`] of them. With `lower_is_worse` "above" is read
-/// as "below".
-fn drift(name: &'static str, series: &Phased, unit: &str, lower_is_worse: bool) -> Bound {
-    let steady = &series.steady;
-    if !steady.decidable() {
+/// Drift of a latency series: the rise of its residuals within their
+/// spread or [`LATENCY_FLOOR`] of the median, and in every bin the last
+/// day's mean at most [`LATENCY_GROWTH`] above the first day's. With
+/// `lower_is_worse` "above" is read as "below".
+fn drift(name: &'static str, series: &Binned, unit: &str, lower_is_worse: bool) -> Bound {
+    if !series.decidable() {
         return pending(DRIFT, name, TOO_FEW);
     }
-    let values = steady.values();
-    let tolerance = spread(&values).max(LATENCY_FLOOR * median(&values));
-    let rise = rise(&steady.points);
-    let kept = |first: f64, last: f64| match lower_is_worse {
-        false => last <= first * (1.0 + LATENCY_GROWTH),
-        true => last >= first * (1.0 - LATENCY_GROWTH),
+    let residuals = series.residuals();
+    let values: Vec<f64> = residuals.iter().map(|p| p.1).collect();
+    let middle = median(&series.values());
+    let tolerance = spread(&values).max(LATENCY_FLOOR * middle);
+    let rise = rise(&residuals);
+    let change = |bin: usize| {
+        mean(&series.last[bin]) / mean(&series.first[bin]).max(f64::MIN_POSITIVE) - 1.0
     };
-    let (first, last) = (median(&steady.first), median(&steady.last));
-    let held = &series.held;
-    let held_medians = held
-        .decidable()
-        .then(|| (median(&held.first), median(&held.last)));
-    let held_kept = held_medians.is_none_or(|(first, last)| kept(first, last));
+    let worst = (0..series.bins)
+        .map(|bin| (bin, change(bin)))
+        .max_by(|a, b| match lower_is_worse {
+            false => a.1.total_cmp(&b.1),
+            true => b.1.total_cmp(&a.1),
+        })
+        .expect("a bin");
+    let kept = match lower_is_worse {
+        false => worst.1 <= LATENCY_GROWTH,
+        true => worst.1 >= -LATENCY_GROWTH,
+    };
     decided(
         DRIFT,
         name,
-        rise.abs() <= tolerance && kept(first, last) && held_kept,
+        rise.abs() <= tolerance && kept,
         format!(
-            "steady windows: rise {rise:+.3}{unit} within {tolerance:.3}{unit} (the spread, or a \
-             tenth of the median), median {first:.3}{unit} on the first day and {last:.3}{unit} \
-             on the last ({:+.1}%, at most {}{:.0}%); with the long snapshot held: {}",
-            100.0 * (last / first.max(f64::MIN_POSITIVE) - 1.0),
+            "rise {rise:+.3}{unit} with the cycle taken out, within {tolerance:.3}{unit} (the \
+             spread, or a tenth of the median {middle:.3}{unit}); the last day's mean against \
+             the first's in bin {} of {}, the furthest, {:+.1}% (at most {}{:.0}%)",
+            worst.0,
+            series.bins,
+            100.0 * worst.1,
             if lower_is_worse { "-" } else { "+" },
-            100.0 * LATENCY_GROWTH,
-            held_medians.map_or_else(
-                || "too few windows".to_string(),
-                |(first, last)| format!(
-                    "median {first:.3}{unit} on the first day, {last:.3}{unit} on the last"
-                )
-            )
+            100.0 * LATENCY_GROWTH
         ),
     )
 }
@@ -637,11 +635,7 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
         w.long_closed_at_s
             .is_some_and(|closed| w.start_s < closed + hold)
     };
-    let phases = Phases {
-        steady: spans.only(|w| !w.long_held && !recovering(w)),
-        held: spans.only(|w| w.long_held),
-        all: &spans,
-    };
+    let binned = |value: fn(&Window) -> f64| Binned::of(&spans, header, value);
     found.push(match judged.is_empty() {
         true => pending(DEAD, "dead share of the segments", NO_WINDOW),
         false => {
@@ -666,17 +660,17 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
     for (name, of) in [
         (
             "the database's files do not grow",
-            (|w: &Window| w.db_bytes.mean) as fn(&Window) -> f64,
+            (|w: &Window| w.db_bytes.mean / IN_MIB) as fn(&Window) -> f64,
         ),
         ("the value log does not grow", |w: &Window| {
-            w.value_bytes.mean
+            w.value_bytes.mean / IN_MIB
         }),
         (
             "the bytes allocated with the checkpoints do not grow",
-            |w: &Window| w.disk_bytes.mean,
+            |w: &Window| w.disk_bytes.mean / IN_MIB,
         ),
     ] {
-        let series = phases.of(|w| of(w) / mib);
+        let series = binned(of);
         found.push(growth(DEAD, name, &series, " MiB", |middle| {
             SIZE_GROWTH * middle
         }));
@@ -701,13 +695,13 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
 
     found.push(drift(
         "p99 of the blocks' times",
-        &phases.of(|w| w.block_ms.p99),
+        &binned(|w| w.block_ms.p99),
         " ms",
         false,
     ));
     found.push(drift(
         "p99 of the commits' times",
-        &phases.of(|w| w.commit_ms.p99),
+        &binned(|w| w.commit_ms.p99),
         " ms",
         false,
     ));
@@ -731,7 +725,7 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
         }
         (false, false) => drift(
             "the load was held",
-            &phases.of(|w| w.blocks as f64 / (w.end_s - w.start_s)),
+            &binned(|w| w.blocks as f64 / (w.end_s - w.start_s)),
             " blocks/s",
             true,
         ),
@@ -740,7 +734,7 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
     found.push(growth(
         LEAK,
         "resident memory",
-        &phases.of(|w| w.rss_bytes.mean / mib),
+        &binned(|w| w.rss_bytes.mean / IN_MIB),
         " MiB",
         |middle| (RSS_ALLOWANCE / mib).max(RSS_GROWTH * middle),
     ));
@@ -751,7 +745,7 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
                 .iter()
                 .map(|w| w.fd_headroom.min)
                 .fold(f64::INFINITY, f64::min);
-            let series = phases.of(|w| w.fds.mean);
+            let series = binned(|w| w.fds.mean);
             let mut trend = growth(LEAK, "descriptors", &series, "", |middle| {
                 FD_RISE.max(SIZE_GROWTH * middle)
             });
@@ -1291,6 +1285,41 @@ mod tests {
             .map(|w| ((w.start_s + w.end_s) / 2.0, w.db_bytes.mean))
             .collect();
         assert!(rise(&all).abs() > SIZE_GROWTH * 1e9, "{}", rise(&all));
+        // One close that falls past a window's end in one cycle gives
+        // that window a little of the hold: alike in its bin.
+        let mut shifted = windows.clone();
+        let edge = shifted
+            .iter_mut()
+            .find(|w| w.index % 6 == 3 && w.start_s >= 6.0 * DAY);
+        edge.unwrap().block_ms.p99 *= 1.15;
+        assert_eq!(
+            Verdict::of(&bounds_of(header(25.0), shifted)),
+            Verdict::Pass
+        );
+        // Drift in the recovery after the close alone is drift.
+        let mut recovery = windows.clone();
+        for window in recovery
+            .iter_mut()
+            .filter(|w| w.index % 6 == 4 && w.start_s >= 6.0 * DAY)
+        {
+            window.commit_ms.p99 *= 5.0;
+        }
+        assert_eq!(
+            broken(&bounds_of(header(25.0), recovery)),
+            ["p99 of the commits' times"]
+        );
+        // A backlog after the close, under the peak of the hold, is growth.
+        let mut backlog = windows.clone();
+        for window in backlog
+            .iter_mut()
+            .filter(|w| w.index % 6 == 4 && w.start_s >= 6.0 * DAY)
+        {
+            window.db_bytes.mean = 10e9;
+        }
+        assert_eq!(
+            broken(&bounds_of(header(25.0), backlog)),
+            ["the database's files do not grow"]
+        );
         // A hold's peak above the first day's peaks is growth.
         let last_holds = |w: &&mut Window| w.long_held && w.start_s >= 6.0 * DAY;
         for window in windows.iter_mut().filter(last_holds) {

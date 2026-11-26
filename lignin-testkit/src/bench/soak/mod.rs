@@ -200,6 +200,11 @@ impl SoakSettings {
                  --long-hold below --long-every",
             );
         }
+        let cycle = self.long_every.as_secs_f64() / self.window.as_secs_f64();
+        if (cycle - cycle.round()).abs() > 1e-9 {
+            // The check reads a series by its windows' offsets in the cycle.
+            return refuse("--long-every-secs must be a whole number of --window-secs");
+        }
         if self.checkpoints_kept == 0 {
             return refuse("--checkpoints-kept must be above 0");
         }
@@ -1142,7 +1147,7 @@ mod tests {
             checkpoints_kept: 2,
             short_every: Duration::from_millis(300),
             short_hold: Duration::from_millis(100),
-            long_every: Duration::from_secs(12),
+            long_every: Duration::from_secs(3),
             long_hold: Duration::from_millis(500),
             commit: Some("test".to_string()),
             ..SoakSettings::seven_days(dir.to_path_buf())
@@ -1343,6 +1348,13 @@ mod tests {
                     ..base.clone()
                 },
                 "closed before",
+            ),
+            (
+                SoakSettings {
+                    long_every: Duration::from_secs(21_300),
+                    ..base.clone()
+                },
+                "a whole number of --window-secs",
             ),
             (
                 SoakSettings {
