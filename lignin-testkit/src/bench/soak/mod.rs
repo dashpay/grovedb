@@ -171,6 +171,10 @@ impl SoakSettings {
         if self.creates == 0 && self.updates == 0 {
             return refuse("a block needs a create or a replacement");
         }
+        if u64::from(self.creates) >= self.documents {
+            // A block's deletes can all come before its creates.
+            return refuse("--creates must be below --documents");
+        }
         if !(self.blocks_per_second >= 0.0 && self.blocks_per_second.is_finite()) {
             return refuse("--blocks-per-second must be 0 or above");
         }
@@ -311,17 +315,29 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Benc
 
 /// Runs the soak of `settings` on a thread with [`STACK_BYTES`] of stack,
 /// calling `progress` with every window. Returns how it ended, which is
-/// also in `end.json`.
+/// also in `end.json`. A directory that holds a database or a record of
+/// an earlier run is refused before anything is written.
 pub fn run(
     settings: &SoakSettings,
     progress: impl FnMut(&Window) + Send,
 ) -> Result<End, BenchError> {
     settings.check()?;
     let layout = Layout::new(&settings.dir);
-    if layout.db().exists() {
+    let earlier = [
+        layout.db(),
+        layout.checkpoints(),
+        layout.header(),
+        layout.windows(),
+        layout.samples(),
+        layout.latest(),
+        layout.end(),
+    ];
+    if let Some(found) = earlier.iter().find(|path| path.exists()) {
         return Err(BenchError::Check(format!(
-            "soak: {} holds a database already; a soak starts on an empty directory",
-            layout.db().display()
+            "soak: {} holds a database already or the records of an earlier run ({}); a soak \
+             starts on an empty directory",
+            settings.dir.display(),
+            found.display()
         )));
     }
     for dir in [layout.db(), layout.checkpoints()] {
@@ -334,9 +350,12 @@ pub fn run(
             .name("lignin-soak".to_string())
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, || soak(&settings, &layout, progress))
-            .map_err(|error| BenchError::io("starting the soak's thread", error))?
-            .join()
-            .map_err(|_| BenchError::Check("the soak's thread panicked".to_string()))
+            .map_err(|error| BenchError::io("starting the soak's thread", error))
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err(BenchError::Check("the soak's thread panicked".into())))
+            })
     })?;
     let end = match ended {
         Ok(reason) => End {
@@ -354,12 +373,29 @@ pub fn run(
     Ok(end)
 }
 
+/// Documents read when a snapshot is opened or a checkpoint made, by their
+/// index, with the bodies read then: each is read again later, through the
+/// snapshot or in the checkpoint, and must be the same.
+type Witnesses = Vec<(u64, Vec<u8>)>;
+
+/// How many documents a snapshot or a checkpoint is checked by.
+const WITNESSES: usize = 4;
+
 /// A snapshot that is held.
 struct Held<'db> {
     transaction: Transaction<'db, LigninEngine>,
     opened_s: f64,
     live: Range<u64>,
     root: [u8; 32],
+    witnesses: Witnesses,
+    reads: u64,
+}
+
+/// A checkpoint that is kept, with what the database held when it was made.
+struct Kept {
+    path: PathBuf,
+    root: [u8; 32],
+    witnesses: Witnesses,
 }
 
 /// What a window gathers until it is written.
@@ -372,14 +408,23 @@ struct Gathering {
     commit_ms: Vec<f64>,
     checkpoint_ms: Vec<f64>,
     checkpoints_verified: u64,
-    snapshots_closed: u64,
-    snapshot_reads: u64,
+    short_closed: u64,
+    short_reads: u64,
+    long_closed: u64,
+    long_reads: u64,
     latest_reads: u64,
     samples: Vec<Sample>,
 }
 
 impl Gathering {
-    fn window(&mut self, index: u64, end_s: f64, behind_s: f64, long: Option<f64>) -> Window {
+    fn window(
+        &mut self,
+        index: u64,
+        end_s: f64,
+        behind_s: f64,
+        long: Option<f64>,
+        long_closed_at_s: Option<f64>,
+    ) -> Window {
         let samples = std::mem::take(&mut self.samples);
         let gauge = |of: &dyn Fn(&Sample) -> Option<f64>| Gauge::of(samples.iter().filter_map(of));
         let window = Window {
@@ -393,11 +438,15 @@ impl Gathering {
             commit_ms: Percentiles::of(&mut self.commit_ms),
             checkpoint_ms: Percentiles::of(&mut self.checkpoint_ms),
             checkpoints_verified: self.checkpoints_verified,
-            snapshots_closed: self.snapshots_closed,
-            snapshot_reads: self.snapshot_reads,
+            short_closed: self.short_closed,
+            short_reads: self.short_reads,
+            long_closed: self.long_closed,
+            long_reads: self.long_reads,
+            long_closed_at_s,
             latest_reads: self.latest_reads,
             long_snapshot_age_s: long,
             samples: samples.len() as u64,
+            probes_missing: samples.iter().filter(|s| !s.probed()).count() as u64,
             dead_percent: gauge(&|s| Some(s.dead_percent)),
             value_dead_percent: gauge(&|s| Some(s.value_dead_percent)),
             segment_bytes: gauge(&|s| Some(s.segment_bytes as f64)),
@@ -485,10 +534,10 @@ fn sample(grove: &GroveDb<LigninEngine>, layout: &Layout, at_s: f64) -> Result<S
     })
 }
 
-/// Reads the document `index` of `churn` through `transaction` (the latest
-/// state where it is `None`): it must be there, an item of the documents'
-/// size.
-fn read_document(
+/// The body of the document `index` of `churn` as `grove` holds it,
+/// through `transaction` (the latest state where it is `None`): it must be
+/// there, an item of the documents' size.
+fn document(
     grove: &GroveDb<LigninEngine>,
     churn: &Churn,
     primary: &GrovePath,
@@ -496,22 +545,84 @@ fn read_document(
     transaction: Option<&Transaction<'_, LigninEngine>>,
     what: &str,
     grove_version: &GroveVersion,
-) -> Result<(), BenchError> {
+) -> Result<Vec<u8>, BenchError> {
     let documents = churn.documents();
     let id = documents.document_id(churn.seed(), index);
     let found = grove
         .get(primary.as_slice(), &id, transaction, grove_version)
         .value;
     match found {
-        Ok(Element::Item(body, _)) if body.len() == documents.document_size as usize => Ok(()),
+        Ok(Element::Item(body, _)) if body.len() == documents.document_size as usize => Ok(body),
         other => Err(BenchError::Check(format!(
             "a read through {what} of document {index}, which it holds, found {other:?}"
         ))),
     }
 }
 
+/// The witnesses of `live` as `transaction` gives them: the oldest document,
+/// which the churn deletes first, and others drawn from the reads'
+/// generator.
+#[allow(clippy::too_many_arguments)]
+fn witnesses(
+    grove: &GroveDb<LigninEngine>,
+    churn: &mut Churn,
+    primary: &GrovePath,
+    live: &Range<u64>,
+    transaction: Option<&Transaction<'_, LigninEngine>>,
+    what: &str,
+    grove_version: &GroveVersion,
+) -> Result<Witnesses, BenchError> {
+    let mut indexes = vec![live.start];
+    indexes.extend((1..WITNESSES).map(|_| churn.pick(live)));
+    (indexes.into_iter())
+        .map(|index| {
+            let body = document(
+                grove,
+                churn,
+                primary,
+                index,
+                transaction,
+                what,
+                grove_version,
+            )?;
+            Ok((index, body))
+        })
+        .collect()
+}
+
+/// Reads every witness again through `transaction` and refuses a body that
+/// is not the one it had.
+fn same_witnesses(
+    grove: &GroveDb<LigninEngine>,
+    churn: &Churn,
+    primary: &GrovePath,
+    witnesses: &Witnesses,
+    transaction: Option<&Transaction<'_, LigninEngine>>,
+    what: &str,
+    grove_version: &GroveVersion,
+) -> Result<(), BenchError> {
+    for (index, body) in witnesses {
+        let found = document(
+            grove,
+            churn,
+            primary,
+            *index,
+            transaction,
+            what,
+            grove_version,
+        )?;
+        if found != *body {
+            return Err(BenchError::Check(format!(
+                "{what} gives document {index} another body than it had"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Applies `ops` in one transaction and commits it: the time of the whole
-/// block and of its commit, in milliseconds.
+/// block and of its commit, in milliseconds. The engine is asked whether
+/// its background work failed after both times are taken.
 fn apply_block(
     grove: &GroveDb<LigninEngine>,
     ops: &[Op],
@@ -531,13 +642,54 @@ fn apply_block(
     }
     let committing = Instant::now();
     grove.commit_transaction(transaction).value?;
-    let commit = committing.elapsed();
+    let (block, commit) = (began.elapsed(), committing.elapsed());
     no_failure(&grove.engine().database().stats())?;
-    Ok((ms(began.elapsed()), ms(commit)))
+    Ok((ms(block), ms(commit)))
 }
 
 fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1e3
+}
+
+/// Moves `due` on by `every`, and past `at` where it was missed: a tick
+/// that work in front of it held up is not made up for.
+fn advance(due: &mut f64, every: f64, at: f64) {
+    *due += every;
+    if *due <= at {
+        *due = at + every;
+    }
+}
+
+fn append_line(file: &mut File, value: &impl Serialize, what: &str) -> Result<(), BenchError> {
+    let line = serde_json::to_string(value)
+        .map_err(|error| BenchError::Check(format!("encoding {what}: {error}")))?;
+    writeln!(file, "{line}")
+        .and_then(|()| file.flush())
+        .map_err(|error| BenchError::io(format!("writing {what}"), error))
+}
+
+fn append_only(path: &Path) -> Result<File, BenchError> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| BenchError::io(format!("opening {}", path.display()), error))
+}
+
+/// Which snapshot a slot holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Short,
+    Long,
+}
+
+impl Slot {
+    fn what(self) -> &'static str {
+        match self {
+            Slot::Short => "a short snapshot",
+            Slot::Long => "the long snapshot",
+        }
+    }
 }
 
 /// The soak itself, on its thread: returns why it ended as done.
@@ -571,14 +723,12 @@ fn soak(
     header.churn_started_at_unix = Some(super::run::unix_now());
     write_json(&layout.header(), &header)?;
 
-    let mut windows = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(layout.windows())
-        .map_err(|error| BenchError::io("opening windows.jsonl", error))?;
+    let mut windows = append_only(&layout.windows())?;
+    let mut samples = append_only(&layout.samples())?;
     let started = Instant::now();
     let now_s = || started.elapsed().as_secs_f64();
     let secs = |duration: Duration| duration.as_secs_f64();
+    let duration = secs(settings.duration);
     let rate = settings.blocks_per_second;
     let interval = (rate > 0.0).then(|| 1.0 / rate);
     let mut gathering = Gathering::default();
@@ -592,22 +742,26 @@ fn soak(
     };
     let mut short: Option<Held<'_>> = None;
     let mut long: Option<Held<'_>> = None;
-    let mut kept: VecDeque<(PathBuf, [u8; 32])> = VecDeque::new();
+    let mut long_closed_at_s = None;
+    let mut kept: VecDeque<Kept> = VecDeque::new();
     let mut checkpoints_made = 0u64;
     let mut blocks = 0u64;
     let mut behind_s = 0.0;
 
     let reason = loop {
         let at = now_s();
-        if at >= secs(settings.duration) {
+        if at >= duration {
             break format!("the duration of {:?} is reached", settings.duration);
         }
         if let Some(interval) = interval {
             let due = blocks as f64 * interval;
             match due - at {
                 wait if wait > 0.0 => {
-                    std::thread::sleep(Duration::from_secs_f64(wait));
+                    std::thread::sleep(Duration::from_secs_f64(wait.min(duration - at)));
                     behind_s = 0.0;
+                    if now_s() >= duration {
+                        continue;
+                    }
                 }
                 late => behind_s = -late,
             }
@@ -623,103 +777,158 @@ fn soak(
         let live = churn.live();
         for _ in 0..settings.reads {
             let index = churn.pick(&live);
-            read_document(
-                &grove,
-                &churn,
-                &primary,
-                index,
-                None,
-                "the latest state",
-                grove_version,
-            )?;
+            let what = "the latest state";
+            document(&grove, &churn, &primary, index, None, what, grove_version)?;
             gathering.latest_reads += 1;
         }
-        for (held, what) in [(&short, "a short snapshot"), (&long, "the long snapshot")] {
+        for (held, slot) in [(&mut short, Slot::Short), (&mut long, Slot::Long)] {
             if let Some(held) = held {
                 let index = churn.pick(&held.live);
-                read_document(
+                let tx = Some(&held.transaction);
+                document(
                     &grove,
                     &churn,
                     &primary,
                     index,
-                    Some(&held.transaction),
-                    what,
+                    tx,
+                    slot.what(),
                     grove_version,
                 )?;
-                gathering.snapshot_reads += 1;
+                // One witness a block, in turn.
+                let (index, body) = &held.witnesses[held.reads as usize % held.witnesses.len()];
+                let found = document(
+                    &grove,
+                    &churn,
+                    &primary,
+                    *index,
+                    tx,
+                    slot.what(),
+                    grove_version,
+                )?;
+                if found != *body {
+                    return Err(BenchError::Check(format!(
+                        "{} opened at {:.0} s gives document {index} another body than at its open",
+                        slot.what(),
+                        held.opened_s
+                    )));
+                }
+                held.reads += 1;
+                match slot {
+                    Slot::Short => gathering.short_reads += 1,
+                    Slot::Long => gathering.long_reads += 1,
+                }
             }
         }
 
         let at = now_s();
-        for (slot, every, hold, due, what) in [
+        for (holder, every, hold, due, slot) in [
             (
                 &mut short,
                 settings.short_every,
                 settings.short_hold,
                 &mut next.short,
-                "a short snapshot",
+                Slot::Short,
             ),
             (
                 &mut long,
                 settings.long_every,
                 settings.long_hold,
                 &mut next.long,
-                "the long snapshot",
+                Slot::Long,
             ),
         ] {
-            match slot {
+            match holder {
                 Some(held) if at - held.opened_s >= secs(hold) => {
-                    let held = slot.take().expect("a held snapshot");
-                    let root = grove
-                        .root_hash(Some(&held.transaction), grove_version)
-                        .value?;
+                    let held = holder.take().expect("a held snapshot");
+                    let tx = Some(&held.transaction);
+                    let root = grove.root_hash(tx, grove_version).value?;
                     if root != held.root {
                         return Err(BenchError::Check(format!(
-                            "{what} opened at {:.0} s read the root hash {} at its open and {} at \
+                            "{} opened at {:.0} s read the root hash {} at its open and {} at \
                              its close",
+                            slot.what(),
                             held.opened_s,
                             hex::encode(held.root),
                             hex::encode(root)
                         )));
                     }
-                    gathering.snapshots_closed += 1;
+                    let what = slot.what();
+                    same_witnesses(
+                        &grove,
+                        &churn,
+                        &primary,
+                        &held.witnesses,
+                        tx,
+                        what,
+                        grove_version,
+                    )?;
+                    match slot {
+                        Slot::Short => gathering.short_closed += 1,
+                        Slot::Long => {
+                            gathering.long_closed += 1;
+                            long_closed_at_s = Some(at);
+                        }
+                    }
                 }
                 None if at >= *due => {
                     let transaction = grove.start_snapshot_read_transaction();
-                    let root = grove.root_hash(Some(&transaction), grove_version).value?;
-                    *slot = Some(Held {
+                    let tx = Some(&transaction);
+                    let root = grove.root_hash(tx, grove_version).value?;
+                    let what = slot.what();
+                    let witnesses =
+                        witnesses(&grove, &mut churn, &primary, &live, tx, what, grove_version)?;
+                    *holder = Some(Held {
                         transaction,
                         opened_s: at,
                         live: live.clone(),
                         root,
+                        witnesses,
+                        reads: 0,
                     });
-                    *due += secs(every);
+                    advance(due, secs(every), at);
                 }
                 _ => {}
             }
         }
 
         if at >= next.checkpoint {
-            next.checkpoint += secs(settings.checkpoint_every);
+            advance(&mut next.checkpoint, secs(settings.checkpoint_every), at);
             let root = grove.root_hash(None, grove_version).value?;
+            let what = "the latest state";
+            let witnesses = witnesses(
+                &grove,
+                &mut churn,
+                &primary,
+                &live,
+                None,
+                what,
+                grove_version,
+            )?;
             let path = layout.checkpoints().join(format!("{checkpoints_made:08}"));
             checkpoints_made += 1;
             let made = Instant::now();
             grove.create_checkpoint(&path)?;
             gathering.checkpoint_ms.push(ms(made.elapsed()));
-            kept.push_back((path, root));
+            kept.push_back(Kept {
+                path,
+                root,
+                witnesses,
+            });
             while kept.len() > settings.checkpoints_kept {
-                let (path, root) = kept.pop_front().expect("a kept checkpoint");
-                verify_checkpoint(&path, root, grove_version)?;
-                GroveDb::<LigninEngine>::delete_checkpoint_with_engine(&path)?;
+                let oldest = kept.pop_front().expect("a kept checkpoint");
+                verify_checkpoint(&oldest, &churn, &primary, grove_version)?;
+                GroveDb::<LigninEngine>::delete_checkpoint_with_engine(&oldest.path)?;
                 gathering.checkpoints_verified += 1;
             }
         }
 
+        // What follows is timed at its own moment, after the work above.
+        let at = now_s();
         if at >= next.sample {
-            next.sample += secs(settings.sample);
+            advance(&mut next.sample, secs(settings.sample), at);
             let taken = sample(&grove, layout, at)?;
             write_json(&layout.latest(), &taken)?;
+            append_line(&mut samples, &taken, "samples.jsonl")?;
             if taken
                 .disk_bytes
                 .is_some_and(|bytes| bytes > settings.max_disk_bytes)
@@ -737,12 +946,13 @@ fn soak(
             }
         }
 
+        let at = now_s();
         if at >= next.window {
-            next.window += secs(settings.window);
+            advance(&mut next.window, secs(settings.window), at);
             let age = long.as_ref().map(|held| at - held.opened_s);
-            let window = gathering.window(window_index, at, behind_s, age);
+            let window = gathering.window(window_index, at, behind_s, age, long_closed_at_s);
             window_index += 1;
-            append_window(&mut windows, &window)?;
+            append_line(&mut windows, &window, "windows.jsonl")?;
             progress(&window);
         }
     };
@@ -750,11 +960,13 @@ fn soak(
     if !gathering.samples.is_empty() {
         let at = now_s();
         let age = long.as_ref().map(|held| at - held.opened_s);
-        let window = gathering.window(window_index, at, behind_s, age);
-        append_window(&mut windows, &window)?;
+        let window = gathering.window(window_index, at, behind_s, age, long_closed_at_s);
+        append_line(&mut windows, &window, "windows.jsonl")?;
         progress(&window);
     }
     drop((short, long));
+    // A close tells no error; a flush does.
+    grove.flush()?;
     drop(grove);
     Ok(reason)
 }
@@ -768,32 +980,34 @@ struct Due {
     long: f64,
 }
 
-fn append_window(windows: &mut File, window: &Window) -> Result<(), BenchError> {
-    let line = serde_json::to_string(window)
-        .map_err(|error| BenchError::Check(format!("encoding a window: {error}")))?;
-    writeln!(windows, "{line}")
-        .and_then(|()| windows.flush())
-        .map_err(|error| BenchError::io("writing windows.jsonl", error))
-}
-
-/// Opens the checkpoint in `path` and checks that its root hash is `root`.
+/// Opens the checkpoint `kept` and checks that its root hash and its
+/// witnesses are the ones the database had when it was made.
 fn verify_checkpoint(
-    path: &Path,
-    root: [u8; 32],
+    kept: &Kept,
+    churn: &Churn,
+    primary: &GrovePath,
     grove_version: &GroveVersion,
 ) -> Result<(), BenchError> {
-    let checkpoint = GroveDb::<LigninEngine>::open_checkpoint_with_engine(path)?;
+    let checkpoint = GroveDb::<LigninEngine>::open_checkpoint_with_engine(&kept.path)?;
     let found = checkpoint.root_hash(None, grove_version).value?;
-    drop(checkpoint);
-    match found == root {
-        true => Ok(()),
-        false => Err(BenchError::Check(format!(
+    if found != kept.root {
+        return Err(BenchError::Check(format!(
             "the checkpoint {} has the root hash {}, and the database had {} when it was made",
-            path.display(),
+            kept.path.display(),
             hex::encode(found),
-            hex::encode(root)
-        ))),
+            hex::encode(kept.root)
+        )));
     }
+    let what = format!("the checkpoint {}", kept.path.display());
+    same_witnesses(
+        &checkpoint,
+        churn,
+        primary,
+        &kept.witnesses,
+        None,
+        &what,
+        grove_version,
+    )
 }
 
 #[cfg(test)]
@@ -835,8 +1049,10 @@ mod tests {
         let end = run(&settings, |_| seen += 1).unwrap();
         assert_eq!(end.result, "done", "{end:?}");
         assert!(end.reason.starts_with("the duration"), "{end:?}");
-        let (header, windows, read_end) = check::read(dir.path()).unwrap();
-        assert_eq!(read_end, Some(end));
+        let records = check::read(dir.path()).unwrap();
+        let (header, windows, read_end) = (&records.header, &records.windows, &records.end);
+        assert_eq!(*read_end, Some(end));
+        assert!(!records.cut && records.sample_age_s.is_some());
         assert_eq!(seen, windows.len());
         assert_eq!(header.documents, 200);
         assert!(header.load_s.is_some() && header.churn_started_at_unix.is_some());
@@ -853,19 +1069,24 @@ mod tests {
         let total = |of: fn(&Window) -> u64| windows.iter().map(of).sum::<u64>();
         assert!(total(|w| w.checkpoint_ms.count) >= 20);
         assert!(total(|w| w.checkpoints_verified) >= 18);
-        assert!(total(|w| w.snapshots_closed) >= 20);
-        assert!(total(|w| w.snapshot_reads) > 0);
+        assert!(total(|w| w.short_closed) >= 20);
+        assert!(total(|w| w.long_closed) >= 2);
+        assert!(total(|w| w.short_reads) > 0 && total(|w| w.long_reads) > 0);
+        assert!(windows.iter().any(|w| w.long_closed_at_s.is_some()));
+        assert_eq!(total(|w| w.probes_missing), 0);
+        let samples = std::fs::read_to_string(Layout::new(dir.path()).samples()).unwrap();
+        assert_eq!(samples.lines().count() as u64, total(|w| w.samples));
         assert!(windows.iter().any(|w| w.long_snapshot_age_s.is_some()));
         assert!(windows.iter().any(|w| w.long_snapshot_age_s.is_none()));
         let kept = std::fs::read_dir(Layout::new(dir.path()).checkpoints()).unwrap();
         assert_eq!(kept.count(), 2, "the last two checkpoints are kept");
-        let bounds = check::bounds(&header, &windows, Some(("done", "the duration")));
+        let bounds = check::bounds(header, windows, Some(("done", "the duration")));
         let pending: Vec<_> = bounds
             .iter()
             .filter(|bound| bound.holds.is_none())
             .collect();
         assert!(pending.is_empty(), "{pending:?}");
-        let (report, _) = check::report(&header, &windows, read_end.as_ref());
+        let (report, _) = check::report(&records);
         assert!(
             report.contains("last window") && report.contains("verdict: "),
             "{report}"
@@ -880,13 +1101,22 @@ mod tests {
         let end = run(&short(dir.path()), |_| {}).unwrap();
         assert_eq!(end.result, "done");
         assert!(end.reason.contains("STOP was found"), "{end:?}");
-        let (_, windows, _) = check::read(dir.path()).unwrap();
-        assert_eq!(windows.len(), 1, "the window under way is written");
+        let records = check::read(dir.path()).unwrap();
+        assert_eq!(records.windows.len(), 1, "the window under way is written");
         let again = run(&short(dir.path()), |_| {}).unwrap_err();
         assert!(
             again.to_string().contains("holds a database already"),
             "{again}"
         );
+        // The records of an earlier run alone are refused too.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(Layout::new(other.path()).end(), b"{}").unwrap();
+        let stale = run(&short(other.path()), |_| {}).unwrap_err().to_string();
+        assert!(
+            stale.contains("records of an earlier run") && stale.contains("end.json"),
+            "{stale}"
+        );
+        assert!(!Layout::new(other.path()).db().exists());
     }
 
     /// More bytes on disk than the bound ends the run as failed, and the
@@ -906,8 +1136,7 @@ mod tests {
         );
         let layout = Layout::new(dir.path());
         assert!(std::fs::read_dir(layout.db()).unwrap().count() > 0);
-        let (_, _, read_end) = check::read(dir.path()).unwrap();
-        assert_eq!(read_end, Some(end));
+        assert_eq!(check::read(dir.path()).unwrap().end, Some(end));
     }
 
     #[test]
@@ -931,6 +1160,13 @@ mod tests {
                     ..base.clone()
                 },
                 "needs a create",
+            ),
+            (
+                SoakSettings {
+                    documents: 6,
+                    ..base.clone()
+                },
+                "--creates must be below",
             ),
             (
                 SoakSettings {

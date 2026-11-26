@@ -13,44 +13,58 @@
 //! where it lasted at least half of the window's length (a run's last
 //! window can be shorter). A window's time is its middle.
 //!
-//! Two figures of a series of window values over `E`:
+//! Three figures of a series of window values:
 //!
-//! - its **rise**: the slope of the least-squares line through the
-//!   values against the windows' times, times the time from `E`'s first
+//! - its **rise**: the slope of the least-squares line through the values
+//!   over `E` against the windows' times, times the time from `E`'s first
 //!   window to its last;
-//! - its **spread**: the 90th percentile of the values less their 10th
-//!   (nearest ranks): the band in which four windows in five lie.
+//! - its **spread**: the 90th percentile of the values over `E` less their
+//!   10th (nearest ranks): the band in which four windows in five lie;
+//! - its **envelope**: the most of its values on the first day. The first
+//!   day holds four opens and closes of the long snapshot, every phase of
+//!   the checkpoints' rotation and whatever bursts the cleaner makes, so a
+//!   later window above the envelope by more than an allowance is not a
+//!   phase the first day did not see: it is growth, however late it
+//!   begins.
 //!
 //! # The bounds
 //!
 //! **Dead space bounded**, all of:
 //!
 //! 1. The dead share of the segments, as the cleaner accounts it
-//!    (`Space::dead_percent`), is at most [`DEAD_SHARE_MEAN`] in every
-//!    window of `E` on the mean of its samples, and at most
-//!    [`DEAD_SHARE_SAMPLE`] in every sample. 20 is the operator's bound
-//!    (`docs/lignindb/operator/tuning.md`: 14 that the cleaner leaves and
-//!    4 that wait for a table checkpoint, read after a pass); a sample is
-//!    read at any moment, also before a pass has caught up with a burst,
-//!    hence the second bound.
-//! 2. The bytes of the database's files (the checkpoints not counted)
-//!    and the bytes allocated for the database and its checkpoints, each
-//!    file once, do not grow: for each, the rise of the windows' means is
-//!    at most [`SIZE_GROWTH`] of their median over `E`, and the median of
-//!    the last day at most that much above the median of the first day.
-//!    The live documents are as many at every block and of one size, so
-//!    what the database holds does not change.
+//!    (`Space::dead_percent`), on the mean of a window's samples: at most
+//!    [`DEAD_SHARE_MEAN`] in every judged window that does not begin
+//!    within one hold of the long snapshot after it closed, and at most
+//!    [`DEAD_SHARE_RECOVERING`] in every judged window. 20 is the
+//!    operator's bound (`docs/lignindb/operator/tuning.md`: 14 that the
+//!    cleaner leaves and 4 that wait for a table checkpoint, read after a
+//!    pass, with no reader on an old version). When the long snapshot
+//!    closes, what it held is freed at once and the cleaner catches up
+//!    within the time the snapshot was held, at the higher bound.
+//! 2. The bytes of the database's files (the checkpoints not counted), the
+//!    bytes of the value log's values, and the bytes allocated for the
+//!    database and its checkpoints (each file once) do not grow: for each,
+//!    the rise of the windows' means is at most [`SIZE_GROWTH`] of their
+//!    median over `E`, and no judged window's mean is above the envelope
+//!    by more than that. The live documents are as many at every block and
+//!    of one size, so what the database holds does not change.
 //! 3. The log that no table checkpoint covers is never above
-//!    `max_log_held`, the bound at which committers are made to wait.
+//!    `max_log_held` by more than [`LOG_HELD_SLACK`]: a committer is made
+//!    to wait at `max_log_held`, so one group can take it past.
 //!
 //! **No latency drift**, for the 99th percentile of the blocks' times
 //! (their operations and their commit) and that of the commits' times,
 //! each a series of one value a window, both of:
 //!
-//! 1. the rise over `E` is within the spread of the series over `E`, up or
-//!    down;
+//! 1. the rise over `E`, up or down, is within the spread of the series
+//!    over `E`, or within [`LATENCY_FLOOR`] of its median where that is
+//!    more;
 //! 2. the median of the last day is at most [`LATENCY_GROWTH`] above the
 //!    median of the first day.
+//!
+//! So a drift smaller than both a quarter of the first day's median and
+//! the larger of the spread and a tenth of the median is not told from
+//! noise: that is what a PASS rules out, and no more.
 //!
 //! And the load was held: in a run with a pace every judged window
 //! committed at least [`PACE_KEPT`] of the blocks its length schedules;
@@ -60,21 +74,32 @@
 //! **No leak**, all of:
 //!
 //! 1. The process's resident memory: the rise of the windows' means over
-//!    `E` and the median of the last day less the median of the first day
-//!    are each at most [`RSS_ALLOWANCE`] bytes or [`RSS_GROWTH`] of the
-//!    median over `E`, whichever is more.
+//!    `E`, and every judged window's mean less the envelope, are each at
+//!    most [`RSS_ALLOWANCE`] bytes or [`RSS_GROWTH`] of the median over
+//!    `E`, whichever is more.
 //! 2. Descriptors: in every sample of `E` the process holds no more than
-//!    one for each segment, value-log file and log file, the segments and
-//!    value-log files twice over (a checkpoint can hold them beside the
-//!    live database), and [`FD_ALLOWANCE`](super::record::FD_ALLOWANCE)
-//!    more; and the rise of the windows' means over `E` is at most
+//!    one for each segment, value-log file and log file and
+//!    [`FD_ALLOWANCE`](super::record::FD_ALLOWANCE) more (no checkpoint is
+//!    open at a sample); and the rise of the windows' means over `E`, and
+//!    every judged window's mean less the envelope, are each at most
 //!    [`FD_RISE`] descriptors or [`SIZE_GROWTH`] of their median,
 //!    whichever is more.
 //! 3. Threads: no sample of `E` has more than the most of the warm-up.
 //!
-//! **And the run itself**: it ended as done at its duration (not at a
-//! stop file, not failed), and its judged windows cover at least
-//! [`COVERED`] of `E`.
+//! **And the run itself**, all of:
+//!
+//! 1. It ended as done at its duration (not at a stop file, not failed).
+//! 2. Its records are whole: the windows are numbered from 0 in order,
+//!    each begins where the one before ended, the judged ones cover at
+//!    least [`COVERED`] of `E`, and every judged window holds at least
+//!    [`SAMPLES_KEPT`] of the samples its length schedules, each with
+//!    every probe of the process and the disk read.
+//! 3. The maintenance ran over `E`: at least [`SCHEDULE_KEPT`] of the
+//!    checkpoints and of the short snapshots that its length schedules,
+//!    the long snapshot as many times as its schedule fits in `E` less
+//!    one, every checkpoint made in `E` but the last kept ones verified,
+//!    and reads through both kinds of snapshot. A run whose settings
+//!    schedule none of it cannot pass.
 //!
 //! A bound that the records do not yet decide (a run under way, or a
 //! span with fewer than [`MIN_WINDOWS`] windows) is pending. The check
@@ -86,15 +111,22 @@ use std::fmt::Write as _;
 use super::{record::Window, Header};
 use crate::bench::BenchError;
 
-/// The most dead share of the segments on a window's mean, in a hundred.
+/// The most dead share of the segments on a window's mean, in a hundred,
+/// outside the recovery after the long snapshot.
 pub const DEAD_SHARE_MEAN: f64 = 20.0;
-/// The most dead share of the segments in any sample, in a hundred.
-pub const DEAD_SHARE_SAMPLE: f64 = 30.0;
+/// The most dead share of the segments on any window's mean, in a hundred.
+pub const DEAD_SHARE_RECOVERING: f64 = 30.0;
 /// The most a size may grow over `E`, as a share of its median.
 pub const SIZE_GROWTH: f64 = 0.10;
+/// How far above `max_log_held` the log held may be read: one commit
+/// group, which for the soak's blocks is a few hundred KiB.
+pub const LOG_HELD_SLACK: f64 = 16.0 * 1024.0 * 1024.0;
 /// The most the last day's median latency may be above the first day's,
 /// as a share of the first day's.
 pub const LATENCY_GROWTH: f64 = 0.25;
+/// A latency's rise is within the noise up to this share of its median,
+/// where its spread is smaller.
+pub const LATENCY_FLOOR: f64 = 0.10;
 /// The share of its scheduled blocks a paced window must commit.
 pub const PACE_KEPT: f64 = 0.95;
 /// Resident memory may grow by this many bytes over `E`, or by
@@ -107,6 +139,11 @@ pub const RSS_GROWTH: f64 = 0.05;
 pub const FD_RISE: f64 = 16.0;
 /// The share of `E` the judged windows must cover.
 pub const COVERED: f64 = 0.95;
+/// The share of its scheduled samples a judged window must hold.
+pub const SAMPLES_KEPT: f64 = 0.8;
+/// The share of the scheduled checkpoints and short snapshots that must
+/// have been made over `E`.
+pub const SCHEDULE_KEPT: f64 = 0.9;
 /// The fewest windows a span needs for a bound over it to be decided.
 pub const MIN_WINDOWS: usize = 3;
 
@@ -268,6 +305,11 @@ impl Series {
     fn decidable(&self) -> bool {
         self.first.len() >= MIN_WINDOWS && self.last.len() >= MIN_WINDOWS
     }
+
+    /// The most of the first day's values.
+    fn envelope(&self) -> f64 {
+        self.first.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+    }
 }
 
 fn pending(part: &'static str, name: &'static str, why: &str) -> Bound {
@@ -279,14 +321,24 @@ fn pending(part: &'static str, name: &'static str, why: &str) -> Bound {
     }
 }
 
+fn decided(part: &'static str, name: &'static str, holds: bool, detail: String) -> Bound {
+    Bound {
+        part,
+        name,
+        holds: Some(holds),
+        detail,
+    }
+}
+
 const DEAD: &str = "dead space bounded";
 const DRIFT: &str = "no latency drift";
 const LEAK: &str = "no leak";
 const RUN: &str = "the run";
 const TOO_FEW: &str = "fewer than 3 windows on the first or the last day so far";
+const NO_WINDOW: &str = "no judged window yet";
 
-/// Growth of a series: its rise and its last day's median over its first
-/// day's, each within `allowed` (a function of the series' median over
+/// Growth of a series: its rise, and how far its windows go above the
+/// envelope, each within `allowed` (a function of the series' median over
 /// `E`).
 fn growth(
     part: &'static str,
@@ -301,44 +353,164 @@ fn growth(
     let middle = median(&series.values());
     let allowance = allowed(middle);
     let rise = rise(&series.points);
-    let step = median(&series.last) - median(&series.first);
-    Bound {
+    let envelope = series.envelope();
+    let above = series
+        .values()
+        .into_iter()
+        .fold(f64::NEG_INFINITY, f64::max)
+        - envelope;
+    decided(
         part,
         name,
-        holds: Some(rise <= allowance && step <= allowance),
-        detail: format!(
-            "rise {rise:.1}{unit}, last day's median less the first's {step:.1}{unit}, each at \
-             most {allowance:.1}{unit} (median {middle:.1}{unit})"
+        rise <= allowance && above <= allowance,
+        format!(
+            "rise {rise:.1}{unit}, the most above the first day's most {above:.1}{unit}, each at \
+             most {allowance:.1}{unit} (median {middle:.1}{unit}, first day's most \
+             {envelope:.1}{unit})"
         ),
-    }
+    )
 }
 
-/// Drift of a latency series: its rise within its spread, and its last
-/// day's median at most [`LATENCY_GROWTH`] above its first day's. With
-/// `lower_is_worse` the second is read the other way round.
+/// Drift of a latency series: its rise within its spread or
+/// [`LATENCY_FLOOR`] of its median, and its last day's median at most
+/// [`LATENCY_GROWTH`] above its first day's. With `lower_is_worse` the
+/// second is read the other way round.
 fn drift(name: &'static str, series: &Series, unit: &str, lower_is_worse: bool) -> Bound {
     if !series.decidable() {
         return pending(DRIFT, name, TOO_FEW);
     }
     let values = series.values();
-    let (rise, spread) = (rise(&series.points), spread(&values));
+    let tolerance = spread(&values).max(LATENCY_FLOOR * median(&values));
+    let rise = rise(&series.points);
     let (first, last) = (median(&series.first), median(&series.last));
     let kept = match lower_is_worse {
         false => last <= first * (1.0 + LATENCY_GROWTH),
         true => last >= first * (1.0 - LATENCY_GROWTH),
     };
-    Bound {
-        part: DRIFT,
+    decided(
+        DRIFT,
         name,
-        holds: Some(rise.abs() <= spread && kept),
-        detail: format!(
-            "rise {rise:+.3}{unit} within the spread {spread:.3}{unit}; median {first:.3}{unit} on \
-             the first day, {last:.3}{unit} on the last ({:+.1}%, at most {}{:.0}%)",
+        rise.abs() <= tolerance && kept,
+        format!(
+            "rise {rise:+.3}{unit} within {tolerance:.3}{unit} (the spread, or a tenth of the \
+             median); median {first:.3}{unit} on the first day, {last:.3}{unit} on the last \
+             ({:+.1}%, at most {}{:.0}%)",
             100.0 * (last / first.max(f64::MIN_POSITIVE) - 1.0),
             if lower_is_worse { "-" } else { "+" },
             100.0 * LATENCY_GROWTH
         ),
-    }
+    )
+}
+
+/// The most of `of` over `windows`.
+fn most(windows: &[&Window], of: impl Fn(&Window) -> f64) -> f64 {
+    windows
+        .iter()
+        .map(|w| of(w))
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// The sum of `of` over `windows`.
+fn sum(windows: &[&Window], of: impl Fn(&Window) -> u64) -> u64 {
+    windows.iter().map(|w| of(w)).sum()
+}
+
+/// The bounds of the run itself: how it ended, its records, its
+/// maintenance.
+fn run_bounds(
+    header: &Header,
+    windows: &[Window],
+    spans: &Spans<'_>,
+    end: Option<(&str, &str)>,
+) -> Vec<Bound> {
+    let judged = &spans.judged;
+    let mut found = vec![match end {
+        None => pending(RUN, "ended as done at its duration", "under way"),
+        Some((result, reason)) => decided(
+            RUN,
+            "ended as done at its duration",
+            result == "done" && reason.starts_with("the duration"),
+            format!("{result}: {reason}"),
+        ),
+    }];
+
+    let span_e = header.duration_s * 6.0 / 7.0;
+    let covered: f64 = judged.iter().map(|w| w.end_s - w.start_s).sum();
+    let numbered = windows
+        .iter()
+        .enumerate()
+        .all(|(at, w)| w.index == at as u64);
+    let joined = windows
+        .windows(2)
+        .all(|pair| pair[1].start_s == pair[0].end_s);
+    let per_window = |w: &Window| (w.end_s - w.start_s) / header.sample_s;
+    let thin = judged
+        .iter()
+        .filter(|w| (w.samples as f64) < SAMPLES_KEPT * per_window(w).floor())
+        .count();
+    let unprobed = sum(judged, |w| w.probes_missing);
+    let whole = numbered && joined && thin == 0 && unprobed == 0;
+    found.push(Bound {
+        part: RUN,
+        name: "the records are whole",
+        holds: match (whole, covered >= COVERED * span_e, end) {
+            (false, _, _) => Some(false),
+            (true, true, _) => Some(true),
+            (true, false, None) => None,
+            (true, false, Some(_)) => Some(false),
+        },
+        detail: format!(
+            "{:.1} h of {:.1} h judged ({} windows); numbered in order {numbered}, each from the \
+             end of the one before {joined}; {thin} judged windows with fewer samples than {:.0}% \
+             of their schedule; {unprobed} samples without every probe",
+            covered / 3600.0,
+            span_e / 3600.0,
+            judged.len(),
+            100.0 * SAMPLES_KEPT
+        ),
+    });
+
+    let ended = end.is_some();
+    let scheduled = |every: f64| covered / every;
+    let made = sum(judged, |w| w.checkpoint_ms.count);
+    let verified = sum(judged, |w| w.checkpoints_verified);
+    let short = sum(judged, |w| w.short_closed);
+    let long = sum(judged, |w| w.long_closed);
+    let reads = (
+        sum(judged, |w| w.short_reads),
+        sum(judged, |w| w.long_reads),
+    );
+    let (short_every, _) = header.short_snapshot_s;
+    let (long_every, _) = header.long_snapshot_s;
+    let long_wanted = (scheduled(long_every).floor() - 1.0).max(1.0);
+    let kept = header.checkpoints_kept as u64;
+    let ran = made as f64 >= SCHEDULE_KEPT * scheduled(header.checkpoint_every_s).floor()
+        && made >= 1
+        && verified + kept + 1 >= made
+        && short as f64 >= SCHEDULE_KEPT * scheduled(short_every).floor()
+        && short >= 1
+        && long as f64 >= long_wanted
+        && reads.0 > 0
+        && reads.1 > 0;
+    found.push(Bound {
+        part: RUN,
+        name: "the maintenance ran",
+        holds: match (ran, ended) {
+            (true, _) => Some(true),
+            (false, false) => None,
+            (false, true) => Some(false),
+        },
+        detail: format!(
+            "over the judged span: {made} checkpoints made of {:.0} scheduled, {verified} \
+             verified; {short} short snapshots of {:.0}, {long} long of at least {long_wanted:.0}; \
+             {} and {} reads through them",
+            scheduled(header.checkpoint_every_s).floor(),
+            scheduled(short_every).floor(),
+            reads.0,
+            reads.1
+        ),
+    });
+    found
 }
 
 /// Every bound of the check over `windows`, with how the run ended where
@@ -346,87 +518,67 @@ fn drift(name: &'static str, series: &Series, unit: &str, lower_is_worse: bool) 
 pub fn bounds(header: &Header, windows: &[Window], end: Option<(&str, &str)>) -> Vec<Bound> {
     let spans = Spans::new(windows, header.duration_s, header.window_s);
     let judged = &spans.judged;
-    let mut found = Vec::new();
+    let mut found = run_bounds(header, windows, &spans, end);
 
-    found.push(match end {
-        None => pending(RUN, "ended as done at its duration", "under way"),
-        Some((result, reason)) => Bound {
-            part: RUN,
-            name: "ended as done at its duration",
-            holds: Some(result == "done" && reason.starts_with("the duration")),
-            detail: format!("{result}: {reason}"),
-        },
-    });
-    let span_e = header.duration_s * 6.0 / 7.0;
-    let covered: f64 = judged.iter().map(|w| w.end_s - w.start_s).sum();
-    found.push(Bound {
-        part: RUN,
-        name: "the judged windows cover the judged span",
-        holds: match (end, covered >= COVERED * span_e) {
-            (_, true) => Some(true),
-            (None, false) => None,
-            (Some(_), false) => Some(false),
-        },
-        detail: format!(
-            "{:.1} h of {:.1} h ({} windows)",
-            covered / 3600.0,
-            span_e / 3600.0,
-            judged.len()
-        ),
-    });
-
+    let hold = header.long_snapshot_s.1;
+    let recovering = |w: &Window| {
+        w.long_closed_at_s
+            .is_some_and(|closed| w.start_s < closed + hold)
+    };
     found.push(match judged.is_empty() {
-        true => pending(DEAD, "dead share of the segments", "no judged window yet"),
+        true => pending(DEAD, "dead share of the segments", NO_WINDOW),
         false => {
-            let mean = judged
-                .iter()
-                .map(|w| w.dead_percent.mean)
-                .fold(0.0, f64::max);
-            let most = judged
-                .iter()
-                .map(|w| w.dead_percent.max)
-                .fold(0.0, f64::max);
-            Bound {
-                part: DEAD,
-                name: "dead share of the segments",
-                holds: Some(mean <= DEAD_SHARE_MEAN && most <= DEAD_SHARE_SAMPLE),
-                detail: format!(
-                    "the most of the windows' means {mean:.2}% (at most {DEAD_SHARE_MEAN}%), the \
-                     most of any sample {most:.2}% (at most {DEAD_SHARE_SAMPLE}%)"
+            let steady: Vec<&Window> = judged.iter().copied().filter(|w| !recovering(w)).collect();
+            let steady_most = most(&steady, |w| w.dead_percent.mean).max(0.0);
+            let all_most = most(judged, |w| w.dead_percent.mean);
+            decided(
+                DEAD,
+                "dead share of the segments",
+                steady_most <= DEAD_SHARE_MEAN && all_most <= DEAD_SHARE_RECOVERING,
+                format!(
+                    "the most of the windows' means {steady_most:.2}% outside the recovery after \
+                     the long snapshot (at most {DEAD_SHARE_MEAN}%, {} windows), {all_most:.2}% \
+                     in all (at most {DEAD_SHARE_RECOVERING}%); the most of any sample {:.2}%",
+                    steady.len(),
+                    most(judged, |w| w.dead_percent.max)
                 ),
-            }
+            )
         }
     });
     let mib = 1024.0 * 1024.0;
-    found.push(growth(
-        DEAD,
-        "the database's files do not grow",
-        &Series::of(&spans, |w| w.db_bytes.mean / mib),
-        " MiB",
-        |middle| SIZE_GROWTH * middle,
-    ));
-    found.push(growth(
-        DEAD,
-        "the bytes allocated with the checkpoints do not grow",
-        &Series::of(&spans, |w| w.disk_bytes.mean / mib),
-        " MiB",
-        |middle| SIZE_GROWTH * middle,
-    ));
+    for (name, of) in [
+        (
+            "the database's files do not grow",
+            (|w: &Window| w.db_bytes.mean) as fn(&Window) -> f64,
+        ),
+        ("the value log does not grow", |w: &Window| {
+            w.value_bytes.mean
+        }),
+        (
+            "the bytes allocated with the checkpoints do not grow",
+            |w: &Window| w.disk_bytes.mean,
+        ),
+    ] {
+        let series = Series::of(&spans, |w| of(w) / mib);
+        found.push(growth(DEAD, name, &series, " MiB", |middle| {
+            SIZE_GROWTH * middle
+        }));
+    }
     found.push(match judged.is_empty() {
-        true => pending(DEAD, "log held within max_log_held", "no judged window yet"),
+        true => pending(DEAD, "log held within max_log_held", NO_WINDOW),
         false => {
-            let most = judged.iter().map(|w| w.log_held.max).fold(0.0, f64::max);
-            let bound = header.max_log_held as f64;
-            Bound {
-                part: DEAD,
-                name: "log held within max_log_held",
-                holds: Some(most <= bound),
-                detail: format!(
-                    "the most {:.1} MiB, at most {:.1} MiB",
-                    most / mib,
+            let held = most(judged, |w| w.log_held.max);
+            let bound = header.max_log_held as f64 + LOG_HELD_SLACK;
+            decided(
+                DEAD,
+                "log held within max_log_held",
+                held <= bound,
+                format!(
+                    "the most {:.1} MiB, at most {:.1} MiB (max_log_held and one group's slack)",
+                    held / mib,
                     bound / mib
                 ),
-            }
+            )
         }
     });
 
@@ -444,32 +596,28 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<(&str, &str)>) ->
     ));
     let rate = header.blocks_per_second;
     found.push(match (rate > 0.0, judged.is_empty()) {
-        (_, true) => pending(DRIFT, "the load was held", "no judged window yet"),
+        (_, true) => pending(DRIFT, "the load was held", NO_WINDOW),
         (true, false) => {
             let kept = (judged.iter())
                 .map(|w| w.blocks as f64 / (rate * (w.end_s - w.start_s)))
                 .fold(f64::INFINITY, f64::min);
-            Bound {
-                part: DRIFT,
-                name: "the load was held",
-                holds: Some(kept >= PACE_KEPT),
-                detail: format!(
+            decided(
+                DRIFT,
+                "the load was held",
+                kept >= PACE_KEPT,
+                format!(
                     "the fewest blocks of a window {:.1}% of its schedule (at least {:.0}%)",
                     100.0 * kept,
                     100.0 * PACE_KEPT
                 ),
-            }
+            )
         }
-        (false, false) => {
-            let mut bound = drift(
-                "the load was held",
-                &Series::of(&spans, |w| w.blocks as f64 / (w.end_s - w.start_s)),
-                " blocks/s",
-                true,
-            );
-            bound.part = DRIFT;
-            bound
-        }
+        (false, false) => drift(
+            "the load was held",
+            &Series::of(&spans, |w| w.blocks as f64 / (w.end_s - w.start_s)),
+            " blocks/s",
+            true,
+        ),
     });
 
     found.push(growth(
@@ -480,7 +628,7 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<(&str, &str)>) ->
         |middle| (RSS_ALLOWANCE / mib).max(RSS_GROWTH * middle),
     ));
     found.push(match judged.is_empty() {
-        true => pending(LEAK, "descriptors", "no judged window yet"),
+        true => pending(LEAK, "descriptors", NO_WINDOW),
         false => {
             let least = judged
                 .iter()
@@ -491,10 +639,10 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<(&str, &str)>) ->
                 FD_RISE.max(SIZE_GROWTH * middle)
             });
             let within = least >= 0.0;
-            trend.holds = trend
-                .holds
-                .map(|holds| holds && within)
-                .or((!within).then_some(false));
+            trend.holds = match (within, trend.holds) {
+                (false, _) => Some(false),
+                (true, holds) => holds,
+            };
             trend.detail = format!(
                 "the least headroom under the bound of the files {least:.0}; {}",
                 trend.detail
@@ -505,27 +653,38 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<(&str, &str)>) ->
     found.push(match (spans.warm_up.is_empty(), judged.is_empty()) {
         (true, _) | (_, true) => pending(LEAK, "threads", "no warm-up or no judged window yet"),
         (false, false) => {
-            let before = spans
-                .warm_up
-                .iter()
-                .map(|w| w.threads.max)
-                .fold(0.0, f64::max);
-            let after = judged.iter().map(|w| w.threads.max).fold(0.0, f64::max);
-            Bound {
-                part: LEAK,
-                name: "threads",
-                holds: Some(after <= before),
-                detail: format!("the most {after:.0}, the warm-up's most {before:.0}"),
-            }
+            let before = most(&spans.warm_up, |w| w.threads.max);
+            let after = most(judged, |w| w.threads.max);
+            decided(
+                LEAK,
+                "threads",
+                after <= before,
+                format!("the most {after:.0}, the warm-up's most {before:.0}"),
+            )
         }
     });
     found
 }
 
-/// Reads a soak's directory: its header, its windows and how it ended.
-pub fn read(
-    dir: &std::path::Path,
-) -> Result<(Header, Vec<Window>, Option<super::record::End>), BenchError> {
+/// What a soak's directory holds: its header, its windows, how it ended,
+/// whether the last line of the windows was cut (a run killed while it
+/// wrote it), and how long ago the last sample was written.
+pub struct Records {
+    /// `soak.json`.
+    pub header: Header,
+    /// `windows.jsonl`, but for a last line that was cut.
+    pub windows: Vec<Window>,
+    /// `end.json`, once the run has ended.
+    pub end: Option<super::record::End>,
+    /// Whether the last line of `windows.jsonl` was cut.
+    pub cut: bool,
+    /// Seconds since `sample.json` was written, where it was.
+    pub sample_age_s: Option<f64>,
+}
+
+/// Reads a soak's directory. A line of `windows.jsonl` that does not
+/// decode is refused, unless it is the last and does not end its line.
+pub fn read(dir: &std::path::Path) -> Result<Records, BenchError> {
     let layout = super::record::Layout::new(dir);
     let text = |path: &std::path::Path| {
         std::fs::read_to_string(path)
@@ -538,32 +697,55 @@ pub fn read(
     let header: Header =
         serde_json::from_str(&text(&header_path)?).map_err(|e| decode(&header_path, e))?;
     let windows_path = layout.windows();
-    let windows = match windows_path.exists() {
-        false => Vec::new(),
-        true => (text(&windows_path)?.lines())
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).map_err(|e| decode(&windows_path, e)))
-            .collect::<Result<_, _>>()?,
-    };
+    let (mut windows, mut cut) = (Vec::new(), false);
+    if windows_path.exists() {
+        let all = text(&windows_path)?;
+        let lines: Vec<&str> = all.split_inclusive('\n').collect();
+        for (at, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str(line) {
+                Ok(window) => windows.push(window),
+                Err(_) if at + 1 == lines.len() && !line.ends_with('\n') => cut = true,
+                Err(error) => return Err(decode(&windows_path, error)),
+            }
+        }
+    }
     let end_path = layout.end();
     let end = match end_path.exists() {
         false => None,
         true => Some(serde_json::from_str(&text(&end_path)?).map_err(|e| decode(&end_path, e))?),
     };
-    Ok((header, windows, end))
+    let sample_age_s = std::fs::metadata(layout.latest())
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|written| written.elapsed().ok())
+        .map(|age| age.as_secs_f64());
+    Ok(Records {
+        header,
+        windows,
+        end,
+        cut,
+        sample_age_s,
+    })
 }
 
 /// The check's report over a soak's records: the run, its last window,
 /// and every bound with the verdict.
-pub fn report(
-    header: &Header,
-    windows: &[Window],
-    end: Option<&super::record::End>,
-) -> (String, Verdict) {
+pub fn report(records: &Records) -> (String, Verdict) {
+    let Records {
+        header,
+        windows,
+        end,
+        cut,
+        sample_age_s,
+    } = records;
     let bounds = bounds(
         header,
         windows,
-        end.map(|end| (end.result.as_str(), end.reason.as_str())),
+        end.as_ref()
+            .map(|end| (end.result.as_str(), end.reason.as_str())),
     );
     let verdict = Verdict::of(&bounds);
     let mut out = String::new();
@@ -604,16 +786,23 @@ pub fn report(
             );
         }
         None => {
-            let _ = writeln!(out, "under way");
+            let _ = writeln!(
+                out,
+                "under way; the last sample was written {}",
+                sample_age_s.map_or_else(|| "never".to_string(), |age| format!("{age:.0} s ago"))
+            );
         }
+    }
+    if *cut {
+        let _ = writeln!(out, "the last line of windows.jsonl is cut and is not read");
     }
     if let Some(w) = windows.last() {
         let _ = writeln!(
             out,
             "last window {} at {:.2} h: {} blocks ({:.1}/s, {:.1} s behind), block p50/p99/max \
              {:.2}/{:.2}/{:.2} ms, commit p99 {:.2} ms, checkpoints {} (max {:.1} ms), dead {:.1}% \
-             (values {:.1}%), db {:.0} MiB, disk {:.0} MiB, rss {:.0} MiB, fds {:.0}, threads \
-             {:.0}, log held {:.1} MiB, long snapshot {}",
+             (values {:.1}%), db {:.0} MiB, values {:.0} MiB, disk {:.0} MiB, rss {:.0} MiB, fds \
+             {:.0}, threads {:.0}, log held {:.1} MiB, long snapshot {}",
             w.index,
             w.end_s / 3600.0,
             w.blocks,
@@ -628,6 +817,7 @@ pub fn report(
             w.dead_percent.mean,
             w.value_dead_percent.mean,
             mib(w.db_bytes.mean),
+            mib(w.value_bytes.mean),
             mib(w.disk_bytes.mean),
             mib(w.rss_bytes.mean),
             w.fds.mean,
@@ -658,11 +848,12 @@ mod tests {
     use super::*;
     use crate::bench::{
         machine::Machine,
-        soak::record::{Gauge, Percentiles},
+        soak::record::{End, Gauge, Percentiles},
     };
 
     const DAY: f64 = 86_400.0;
     const WINDOW: f64 = 3_600.0;
+    const MIB: f64 = 1024.0 * 1024.0;
 
     fn header(rate: f64) -> Header {
         Header {
@@ -701,15 +892,21 @@ mod tests {
     }
 
     /// Seven days of hourly windows of a run that holds every bound: flat
-    /// values with a wobble that repeats every four windows.
+    /// values with a wobble that repeats every four windows, six
+    /// checkpoints and 360 short snapshots an hour, the long snapshot
+    /// opened at 3 h and every 6 h after and held for an hour.
     fn steady() -> Vec<Window> {
         (0..168u64)
             .map(|index| {
                 let wobble = [0.0, 0.1, -0.1, 0.05][index as usize % 4];
                 let p99 = 2.0 * (1.0 + wobble);
+                let start_s = index as f64 * WINDOW;
+                let closes = index % 6 == 3;
+                let closed_at =
+                    (index >= 3).then(|| ((index - 3) / 6 * 6 + 3) as f64 * WINDOW + 60.0);
                 Window {
                     index,
-                    start_s: index as f64 * WINDOW,
+                    start_s,
                     end_s: (index + 1) as f64 * WINDOW,
                     blocks: 25 * 3_600,
                     block_ms: Percentiles {
@@ -722,12 +919,23 @@ mod tests {
                         p99: p99 / 2.0,
                         ..Percentiles::default()
                     },
+                    checkpoint_ms: Percentiles {
+                        count: 6,
+                        ..Percentiles::default()
+                    },
+                    checkpoints_verified: 6,
+                    short_closed: 360,
+                    short_reads: 900,
+                    long_closed: u64::from(closes),
+                    long_reads: 9_000,
+                    long_closed_at_s: closed_at,
                     samples: 360,
                     dead_percent: Gauge {
                         max: 19.0,
                         ..flat(15.0 + wobble)
                     },
                     db_bytes: flat(1e9 * (1.0 + wobble / 10.0)),
+                    value_bytes: flat(4e8),
                     disk_bytes: flat(1.5e9),
                     rss_bytes: flat(600e6 * (1.0 + wobble / 10.0)),
                     fds: flat(90.0),
@@ -744,6 +952,10 @@ mod tests {
         Some(("done", "the duration of 604800s is reached"))
     }
 
+    fn bounds_of(header: Header, windows: Vec<Window>) -> Vec<Bound> {
+        bounds(&header, &windows, done())
+    }
+
     fn broken(bounds: &[Bound]) -> Vec<&'static str> {
         (bounds.iter())
             .filter(|bound| bound.holds == Some(false))
@@ -751,10 +963,19 @@ mod tests {
             .collect()
     }
 
+    /// The windows after the first day of judging, changed by `change`
+    /// with the days since the judged span began.
+    fn judged(windows: &mut [Window], change: &dyn Fn(f64, &mut Window)) {
+        for window in windows.iter_mut().filter(|w| w.start_s >= DAY) {
+            let days = (window.start_s - DAY) / DAY;
+            change(days, window);
+        }
+    }
+
     #[test]
     fn a_steady_run_holds_every_bound() {
         let bounds = bounds(&header(25.0), &steady(), done());
-        assert_eq!(bounds.len(), 12);
+        assert_eq!(bounds.len(), 14);
         assert!(
             bounds.iter().all(|bound| bound.holds == Some(true)),
             "{bounds:#?}"
@@ -764,20 +985,11 @@ mod tests {
         assert_eq!(Verdict::of(&unpaced), Verdict::Pass, "{unpaced:#?}");
     }
 
-    fn bounds_of(header: Header, windows: Vec<Window>) -> Vec<Bound> {
-        bounds(&header, &windows, done())
-    }
-
     /// Each bound is broken by a run that breaks it, and by nothing else.
     #[test]
     fn each_bound_is_broken_by_what_it_bounds() {
-        let judged = |windows: &mut Vec<Window>, change: &dyn Fn(f64, &mut Window)| {
-            for window in windows.iter_mut().filter(|w| w.start_s >= DAY) {
-                let days = (window.start_s - DAY) / DAY;
-                change(days, window);
-            }
-        };
         type Change = Box<dyn Fn(f64, &mut Window)>;
+        let last_hour = |w: &Window| w.start_s >= 7.0 * DAY - WINDOW;
         let cases: Vec<(&str, Change)> = vec![
             (
                 "dead share of the segments",
@@ -785,11 +997,23 @@ mod tests {
             ),
             (
                 "dead share of the segments",
-                Box::new(|_, w| w.dead_percent.max = 31.0),
+                Box::new(|_, w| w.dead_percent.mean = 31.0),
             ),
             (
                 "the database's files do not grow",
                 Box::new(|days, w| w.db_bytes.mean *= 1.0 + 0.04 * days),
+            ),
+            (
+                "the database's files do not grow",
+                Box::new(move |_, w| {
+                    if last_hour(w) {
+                        w.db_bytes.mean += 200e6
+                    }
+                }),
+            ),
+            (
+                "the value log does not grow",
+                Box::new(|days, w| w.value_bytes.mean *= 1.0 + 0.04 * days),
             ),
             (
                 "the bytes allocated with the checkpoints do not grow",
@@ -797,7 +1021,7 @@ mod tests {
             ),
             (
                 "log held within max_log_held",
-                Box::new(|_, w| w.log_held.max = 300e6),
+                Box::new(|_, w| w.log_held.max = 256.0 * MIB + 20.0 * MIB),
             ),
             (
                 "p99 of the blocks' times",
@@ -812,9 +1036,41 @@ mod tests {
                 "resident memory",
                 Box::new(|days, w| w.rss_bytes.mean += 40e6 * days),
             ),
+            (
+                "resident memory",
+                Box::new(move |_, w| {
+                    if last_hour(w) {
+                        w.rss_bytes.mean += 1024.0 * MIB
+                    }
+                }),
+            ),
             ("descriptors", Box::new(|_, w| w.fd_headroom.min = -1.0)),
             ("descriptors", Box::new(|days, w| w.fds.mean += 10.0 * days)),
+            (
+                "descriptors",
+                Box::new(move |_, w| {
+                    if last_hour(w) {
+                        w.fds.mean += 30.0
+                    }
+                }),
+            ),
             ("threads", Box::new(|_, w| w.threads.max = 7.0)),
+            (
+                "the records are whole",
+                Box::new(|_, w| w.probes_missing = 1),
+            ),
+            ("the records are whole", Box::new(|_, w| w.samples = 100)),
+            (
+                "the maintenance ran",
+                Box::new(|_, w| w.checkpoint_ms.count = 0),
+            ),
+            (
+                "the maintenance ran",
+                Box::new(|_, w| w.checkpoints_verified = 0),
+            ),
+            ("the maintenance ran", Box::new(|_, w| w.short_closed = 0)),
+            ("the maintenance ran", Box::new(|_, w| w.long_closed = 0)),
+            ("the maintenance ran", Box::new(|_, w| w.long_reads = 0)),
         ];
         for (name, change) in cases {
             let mut windows = steady();
@@ -824,8 +1080,8 @@ mod tests {
             assert_eq!(Verdict::of(&bounds), Verdict::Fail);
         }
 
-        // A step on the last day alone, within the line's fit: the
-        // medians of the first and the last day tell it.
+        // A step on the last day alone: the medians of the first and the
+        // last day tell it.
         let mut windows = steady();
         for window in windows.iter_mut().filter(|w| w.start_s >= 6.0 * DAY) {
             window.block_ms.p99 *= 1.3;
@@ -841,6 +1097,58 @@ mod tests {
             broken(&bounds_of(header(0.0), windows)),
             ["the load was held"]
         );
+
+        // Windows out of order, or one missing, break the records.
+        let mut windows = steady();
+        windows.swap(50, 51);
+        assert!(broken(&bounds_of(header(25.0), windows)).contains(&"the records are whole"));
+        let mut windows = steady();
+        windows.remove(80);
+        assert!(broken(&bounds_of(header(25.0), windows)).contains(&"the records are whole"));
+    }
+
+    /// What a healthy engine does is not taken for a broken bound: one
+    /// group past `max_log_held`, one slow window among flat ones, and the
+    /// dead space the long snapshot frees when it closes, while the cleaner
+    /// catches up.
+    #[test]
+    fn what_a_healthy_engine_does_holds() {
+        let mut windows = steady();
+        judged(&mut windows, &|_, w| {
+            w.log_held.max = 256.0 * MIB + 0.5 * MIB
+        });
+        assert_eq!(
+            Verdict::of(&bounds_of(header(25.0), windows)),
+            Verdict::Pass
+        );
+
+        let mut windows = steady();
+        for window in &mut windows {
+            window.block_ms.p99 = 2.0;
+        }
+        windows[160].block_ms.p99 = 3.0;
+        assert_eq!(
+            Verdict::of(&bounds_of(header(25.0), windows)),
+            Verdict::Pass
+        );
+
+        let mut windows = steady();
+        judged(&mut windows, &|_, w| {
+            if w.long_closed_at_s
+                .is_some_and(|closed| w.start_s < closed + 3_600.0)
+            {
+                w.dead_percent.mean = 26.0;
+            }
+        });
+        let changed = windows
+            .iter()
+            .filter(|w| w.dead_percent.mean == 26.0)
+            .count();
+        assert!(changed >= 20, "{changed} windows recover");
+        assert_eq!(
+            Verdict::of(&bounds_of(header(25.0), windows)),
+            Verdict::Pass
+        );
     }
 
     /// The warm-up is judged by nothing.
@@ -852,6 +1160,8 @@ mod tests {
             window.rss_bytes = flat(5e9);
             window.block_ms.p99 = 100.0;
             window.threads.max = 9.0;
+            window.probes_missing = 3;
+            window.checkpoint_ms.count = 0;
         }
         assert_eq!(
             Verdict::of(&bounds_of(header(25.0), windows)),
@@ -879,10 +1189,7 @@ mod tests {
         );
         assert_eq!(
             broken(&stopped),
-            [
-                "ended as done at its duration",
-                "the judged windows cover the judged span"
-            ]
+            ["ended as done at its duration", "the records are whole"]
         );
         let failed = bounds(
             &header(25.0),
@@ -893,6 +1200,7 @@ mod tests {
         // A short last window is not judged.
         let mut windows = steady();
         windows.push(Window {
+            index: 168,
             start_s: 7.0 * DAY,
             end_s: 7.0 * DAY + 60.0,
             dead_percent: flat(90.0),
@@ -921,33 +1229,61 @@ mod tests {
         assert_eq!(Verdict::Incomplete.word(), "INCOMPLETE");
     }
 
+    fn records(windows: &[Window], end: Option<End>) -> Records {
+        Records {
+            header: header(25.0),
+            windows: windows.to_vec(),
+            end,
+            cut: false,
+            sample_age_s: Some(4.0),
+        }
+    }
+
     /// The report names the run, its last window and every bound.
     #[test]
     fn the_report_says_every_bound_and_the_verdict() {
         let windows = steady();
-        let end = super::super::record::End {
+        let end = End {
             result: "done".to_string(),
             reason: "the duration of 604800s is reached".to_string(),
             at_unix: 9,
         };
-        let (report, verdict) = report(&header(25.0), &windows, Some(&end));
+        let (said, verdict) = report(&records(&windows, Some(end)));
         assert_eq!(verdict, Verdict::Pass);
-        assert!(report.contains("commit c"), "{report}");
-        assert!(report.contains("ended done: the duration"), "{report}");
-        assert!(report.contains("last window 167 at 168.00 h"), "{report}");
-        assert_eq!(report.matches("\nholds ").count(), 12, "{report}");
-        assert!(report.ends_with("verdict: PASS\n"), "{report}");
-        let (report, verdict) = report_of(&windows[..20]);
+        assert!(said.contains("commit c"), "{said}");
+        assert!(said.contains("ended done: the duration"), "{said}");
+        assert!(said.contains("last window 167 at 168.00 h"), "{said}");
+        assert_eq!(said.matches("\nholds ").count(), 14, "{said}");
+        assert!(said.ends_with("verdict: PASS\n"), "{said}");
+        let (said, verdict) = report(&records(&windows[..20], None));
         assert_eq!(verdict, Verdict::Incomplete);
         assert!(
-            report.contains("under way") && report.contains("pending"),
-            "{report}"
+            said.contains("the last sample was written 4 s ago"),
+            "{said}"
         );
-        let (report, _) = report_of(&[]);
-        assert!(!report.contains("last window"), "{report}");
+        assert!(said.contains("pending"), "{said}");
+        let mut cut = records(&[], None);
+        cut.cut = true;
+        cut.sample_age_s = None;
+        let (said, _) = report(&cut);
+        assert!(!said.contains("last window"), "{said}");
+        assert!(said.contains("written never"), "{said}");
+        assert!(said.contains("windows.jsonl is cut"), "{said}");
     }
 
-    fn report_of(windows: &[Window]) -> (String, Verdict) {
-        report(&header(25.0), windows, None)
+    /// A last line that was cut is left out and said; a broken line before
+    /// it is refused.
+    #[test]
+    fn a_cut_last_line_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = super::super::record::Layout::new(dir.path());
+        super::super::write_json(&layout.header(), &header(25.0)).unwrap();
+        let line = serde_json::to_string(&steady()[0]).unwrap();
+        std::fs::write(layout.windows(), format!("{line}\n{}", &line[..20])).unwrap();
+        let found = read(dir.path()).unwrap();
+        assert_eq!((found.windows.len(), found.cut, found.end), (1, true, None));
+        assert_eq!(found.sample_age_s, None);
+        std::fs::write(layout.windows(), format!("{}\n{line}\n", &line[..20])).unwrap();
+        assert!(read(dir.path()).is_err());
     }
 }

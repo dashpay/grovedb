@@ -172,6 +172,14 @@ pub struct Sample {
 }
 
 impl Sample {
+    /// Whether the system gave every probe that the check needs.
+    pub fn probed(&self) -> bool {
+        self.disk_bytes.is_some()
+            && self.rss_bytes.is_some()
+            && self.fds.is_some()
+            && self.threads.is_some()
+    }
+
     /// The bytes of the files in the database's directory `name`, 0 where
     /// it was not read.
     pub fn dir_bytes(&self, name: &str) -> u64 {
@@ -192,20 +200,20 @@ impl Sample {
     }
 
     /// The descriptors the process may hold for the database: one for each
-    /// segment, value-log file and log file, twice over for the segments
-    /// and value-log files a checkpoint can hold open beside the live
-    /// database, and [`FD_ALLOWANCE`] for everything else. Less what it
+    /// segment, value-log file and log file, and [`FD_ALLOWANCE`] for
+    /// everything else. No checkpoint is open when a sample is taken: the
+    /// soak closes the one it verifies before it samples. Less what it
     /// holds: below 0, the process holds more than that.
     pub fn fd_headroom(&self) -> Option<i64> {
         let files = self.dir_files("seg") + self.dir_files("val");
-        let bound = 2 * files + self.dir_files("wal") + FD_ALLOWANCE;
+        let bound = files + self.dir_files("wal") + FD_ALLOWANCE;
         self.fds.map(|fds| bound as i64 - fds as i64)
     }
 }
 
 /// The descriptors [`Sample::fd_headroom`] allows beside the database's
-/// files: standard streams, the lock, the directories, the files of
-/// `windows.jsonl` and the system's own.
+/// files: standard streams, the lock, the directories, the soak's own
+/// files, the one that reads `/proc/self/fd`, and the system's own.
 pub const FD_ALLOWANCE: u64 = 64;
 
 /// The name of the checkpoints' entry in [`Sample::dirs`].
@@ -233,14 +241,22 @@ pub struct Window {
     pub commit_ms: Percentiles,
     /// The checkpoints made in the window, by their time.
     pub checkpoint_ms: Percentiles,
-    /// Checkpoints opened and found to hold the root hash they were made
-    /// with, then deleted.
+    /// Checkpoints opened and found to hold the root hash and the
+    /// documents they were made with, then deleted.
     pub checkpoints_verified: u64,
-    /// Snapshots opened and closed in the window, and reads made through
-    /// them; each read found its document.
-    pub snapshots_closed: u64,
-    /// See [`Self::snapshots_closed`].
-    pub snapshot_reads: u64,
+    /// Short snapshots closed in the window, each with the root hash and
+    /// the documents it had at its open.
+    pub short_closed: u64,
+    /// Reads made through short snapshots, each of which found its
+    /// document as the snapshot holds it.
+    pub short_reads: u64,
+    /// The long snapshot's closes in the window, as for the short ones.
+    pub long_closed: u64,
+    /// Reads made through the long snapshot.
+    pub long_reads: u64,
+    /// When the long snapshot was last closed, in seconds since the load
+    /// ended, up to the end of the window.
+    pub long_closed_at_s: Option<f64>,
     /// Reads of the latest state, each of which found its document.
     pub latest_reads: u64,
     /// Whether the long snapshot was open when the window ended, and for
@@ -248,6 +264,9 @@ pub struct Window {
     pub long_snapshot_age_s: Option<f64>,
     /// The samples taken in the window.
     pub samples: u64,
+    /// Those in which the system did not give one of the disk's allocated
+    /// bytes, the resident memory, the descriptors or the threads.
+    pub probes_missing: u64,
     /// The gauges of those samples.
     pub dead_percent: Gauge,
     /// See [`Sample::value_dead_percent`].
@@ -334,6 +353,11 @@ impl Layout {
         self.dir.join("windows.jsonl")
     }
 
+    /// One sample a line.
+    pub fn samples(&self) -> PathBuf {
+        self.dir.join("samples.jsonl")
+    }
+
     /// The last sample, written anew at every sample.
     pub fn latest(&self) -> PathBuf {
         self.dir.join("sample.json")
@@ -356,9 +380,12 @@ impl Layout {
 pub fn process() -> (Option<u64>, Option<u64>, Option<u64>) {
     let status = std::fs::read_to_string("/proc/self/status").ok();
     let field = |name: &str| status.as_deref().and_then(|text| status_field(text, name));
+    // An entry that cannot be read leaves the count unknown, not short.
     let fds = std::fs::read_dir("/proc/self/fd")
         .ok()
-        .map(|entries| entries.count() as u64);
+        .and_then(|mut entries| {
+            entries.try_fold(0u64, |count, entry| entry.ok().map(|_| count + 1))
+        });
     (field("VmRSS").map(|kib| kib * 1024), fds, field("Threads"))
 }
 
@@ -436,8 +463,10 @@ pub fn allocated_once(dirs: &[PathBuf]) -> std::io::Result<Option<u64>> {
         let mut bytes = 0;
         for dir in dirs {
             for (path, _) in files_under(dir)? {
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                    continue;
+                let metadata = match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
                 };
                 if seen.insert((metadata.dev(), metadata.ino())) {
                     bytes += metadata.blocks() * 512;
@@ -564,7 +593,7 @@ mod tests {
         assert_eq!(sample.dir_bytes("seg"), 51);
         assert_eq!(sample.dir_bytes("none"), 0);
         assert_eq!(sample.db_bytes(), 75);
-        assert_eq!(sample.fd_headroom(), Some(2 * 3 + 1 + 64 - 20));
+        assert_eq!(sample.fd_headroom(), Some(3 + 1 + 64 - 20));
         assert_eq!(Sample::default().fd_headroom(), None);
     }
 

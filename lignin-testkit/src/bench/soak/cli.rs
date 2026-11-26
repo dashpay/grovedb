@@ -58,8 +58,7 @@ pub fn main_with(args: &[String]) -> Result<(String, i32), BenchError> {
             Ok((format!("soak {}: {}\n", end.result, end.reason), code))
         }
         ("status" | "check", [dir]) => {
-            let (header, windows, end) = check::read(Path::new(dir))?;
-            let (report, verdict) = check::report(&header, &windows, end.as_ref());
+            let (report, verdict) = check::report(&check::read(Path::new(dir))?);
             let code = match (command.as_str(), verdict) {
                 ("status", _) | (_, check::Verdict::Pass) => 0,
                 (_, check::Verdict::Fail) => 1,
