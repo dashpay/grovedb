@@ -131,7 +131,7 @@ const GIB: u64 = 1 << 30;
 impl SoakSettings {
     /// The seven-day soak of the reference state in `dir`: a million
     /// documents over ten thousand owners, 20 transitions a block (6
-    /// creates, 6 deletes, 8 replacements), 25 blocks a second, two reads
+    /// creates, 6 deletes, 8 replacements), 12 blocks a second, two reads
     /// a block; a window every 10 minutes, a sample every 10 seconds; a
     /// checkpoint every 10 minutes, three kept; a short snapshot every 10
     /// seconds for 2 seconds, the long one every 6 hours for an hour; at
@@ -146,7 +146,7 @@ impl SoakSettings {
             creates: 6,
             updates: 8,
             reads: 2,
-            blocks_per_second: 25.0,
+            blocks_per_second: 12.0,
             window: Duration::from_secs(600),
             sample: Duration::from_secs(10),
             checkpoint_every: Duration::from_secs(600),
@@ -422,6 +422,7 @@ struct Gathering {
     long_closed: u64,
     long_reads: u64,
     latest_reads: u64,
+    long_held: bool,
     samples: Vec<Sample>,
 }
 
@@ -452,6 +453,7 @@ impl Gathering {
             long_closed: self.long_closed,
             long_reads: self.long_reads,
             long_closed_at_s,
+            long_held: self.long_held,
             latest_reads: self.latest_reads,
             long_snapshot_age_s: long,
             samples: samples.len() as u64,
@@ -477,6 +479,7 @@ impl Gathering {
         };
         *self = Gathering {
             start_s: end_s,
+            long_held: long.is_some(),
             ..Gathering::default()
         };
         window
@@ -917,6 +920,8 @@ fn soak(
             }
         }
 
+        gathering.long_held |= long.is_some();
+
         if at >= next.checkpoint {
             let root = grove.root_hash(None, grove_version).value?;
             let what = "the latest state";
@@ -1124,7 +1129,7 @@ mod tests {
     /// A soak of seconds: 200 documents, a window every half second.
     fn short(dir: &Path) -> SoakSettings {
         SoakSettings {
-            duration: Duration::from_secs(14),
+            duration: Duration::from_secs(21),
             documents: 200,
             owners: 10,
             creates: 3,
@@ -1137,8 +1142,8 @@ mod tests {
             checkpoints_kept: 2,
             short_every: Duration::from_millis(300),
             short_hold: Duration::from_millis(100),
-            long_every: Duration::from_secs(4),
-            long_hold: Duration::from_millis(1500),
+            long_every: Duration::from_secs(12),
+            long_hold: Duration::from_millis(500),
             commit: Some("test".to_string()),
             ..SoakSettings::seven_days(dir.to_path_buf())
         }

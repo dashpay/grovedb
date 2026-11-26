@@ -257,6 +257,9 @@ pub struct Window {
     /// When the long snapshot was last closed, in seconds since the load
     /// ended, up to the end of the window.
     pub long_closed_at_s: Option<f64>,
+    /// Whether the long snapshot was open at some time in the window.
+    #[serde(default)]
+    pub long_held: bool,
     /// Reads of the latest state, each of which found its document.
     pub latest_reads: u64,
     /// Whether the long snapshot was open when the window ended, and for
