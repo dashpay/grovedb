@@ -33,9 +33,11 @@
 //!
 //! 1. The dead share of the segments, as the cleaner accounts it
 //!    (`Space::dead_percent`), on the mean of a window's samples: at most
-//!    [`DEAD_SHARE_MEAN`] in every judged window that does not begin
-//!    within one hold of the long snapshot after it closed, and at most
-//!    [`DEAD_SHARE_RECOVERING`] in every judged window. 20 is the
+//!    [`DEAD_SHARE_MEAN`] in every judged window that is not recovering,
+//!    and at most [`DEAD_SHARE_RECOVERING`] in every judged window. A
+//!    window is recovering when the long snapshot closed within it, or
+//!    when it begins less than one hold of the long snapshot after a
+//!    close. 20 is the
 //!    operator's bound (`docs/lignindb/operator/tuning.md`: 14 that the
 //!    cleaner leaves and 4 that wait for a table checkpoint, read after a
 //!    pass, with no reader on an old version). When the long snapshot
@@ -62,9 +64,10 @@
 //! 2. the median of the last day is at most [`LATENCY_GROWTH`] above the
 //!    median of the first day.
 //!
-//! So a drift smaller than both a quarter of the first day's median and
-//! the larger of the spread and a tenth of the median is not told from
-//! noise: that is what a PASS rules out, and no more.
+//! These are the check's limits of detection: a PASS allows a drift whose
+//! rise is within the larger of the spread and a tenth of the median and
+//! whose last day is within a quarter of its first. The report gives both
+//! figures as measured.
 //!
 //! And the load was held: in a run with a pace every judged window
 //! committed at least [`PACE_KEPT`] of the blocks its length schedules;
@@ -84,21 +87,28 @@
 //!    every judged window's mean less the envelope, are each at most
 //!    [`FD_RISE`] descriptors or [`SIZE_GROWTH`] of their median,
 //!    whichever is more.
-//! 3. Threads: no sample of `E` has more than the most of the warm-up.
+//! 3. Threads: no sample of `E` has more than the most of the warm-up's
+//!    windows in which every probe was read; with none, the bound is
+//!    pending.
 //!
 //! **And the run itself**, all of:
 //!
 //! 1. It ended as done at its duration (not at a stop file, not failed).
+//!    Its last step opens the store again by itself and closes it with
+//!    the whole check of `lignin verify`, which must find it sound.
 //! 2. Its records are whole: the windows are numbered from 0 in order,
-//!    each begins where the one before ended, the judged ones cover at
-//!    least [`COVERED`] of `E`, and every judged window holds at least
+//!    the first begins at 0 and each where the one before ended, each ends
+//!    later than it begins, as many are read as the run says it wrote and
+//!    no last line is cut, the judged ones cover at least [`COVERED`] of
+//!    `E` (their time within `E`), and every judged window holds at least
 //!    [`SAMPLES_KEPT`] of the samples its length schedules, each with
 //!    every probe of the process and the disk read.
 //! 3. The maintenance ran over `E`: at least [`SCHEDULE_KEPT`] of the
 //!    checkpoints and of the short snapshots that its length schedules,
 //!    the long snapshot as many times as its schedule fits in `E` less
-//!    one, every checkpoint made in `E` but the last kept ones verified,
-//!    and reads through both kinds of snapshot. A run whose settings
+//!    one, at least one checkpoint opened, checked and deleted, and every
+//!    checkpoint made in `E` but the kept ones, and reads through both
+//!    kinds of snapshot. A run whose settings
 //!    schedule none of it cannot pass.
 //!
 //! A bound that the records do not yet decide (a run under way, or a
@@ -108,7 +118,10 @@
 
 use std::fmt::Write as _;
 
-use super::{record::Window, Header};
+use super::{
+    record::{End, Window},
+    Header,
+};
 use crate::bench::BenchError;
 
 /// The most dead share of the segments on a window's mean, in a hundred,
@@ -421,21 +434,30 @@ fn run_bounds(
     header: &Header,
     windows: &[Window],
     spans: &Spans<'_>,
-    end: Option<(&str, &str)>,
+    end: Option<&End>,
+    cut: bool,
 ) -> Vec<Bound> {
     let judged = &spans.judged;
     let mut found = vec![match end {
         None => pending(RUN, "ended as done at its duration", "under way"),
-        Some((result, reason)) => decided(
+        Some(end) => decided(
             RUN,
             "ended as done at its duration",
-            result == "done" && reason.starts_with("the duration"),
-            format!("{result}: {reason}"),
+            end.result == "done"
+                && end.reason.starts_with("the duration")
+                && end.reason.contains("verified sound"),
+            format!("{}: {}", end.result, end.reason),
         ),
     }];
 
-    let span_e = header.duration_s * 6.0 / 7.0;
-    let covered: f64 = judged.iter().map(|w| w.end_s - w.start_s).sum();
+    let seventh = header.duration_s / 7.0;
+    let span_e = 6.0 * seventh;
+    let within_e = |w: &Window| (w.end_s.min(header.duration_s) - w.start_s.max(seventh)).max(0.0);
+    let covered: f64 = judged.iter().map(|w| within_e(w)).sum();
+    let begun = windows.first().is_none_or(|w| w.start_s == 0.0);
+    let onward = windows.iter().all(|w| w.end_s > w.start_s);
+    let written = end.and_then(|end| end.windows);
+    let all_read = !cut && written.is_none_or(|written| written == windows.len() as u64);
     let numbered = windows
         .iter()
         .enumerate()
@@ -449,7 +471,7 @@ fn run_bounds(
         .filter(|w| (w.samples as f64) < SAMPLES_KEPT * per_window(w).floor())
         .count();
     let unprobed = sum(judged, |w| w.probes_missing);
-    let whole = numbered && joined && thin == 0 && unprobed == 0;
+    let whole = numbered && joined && begun && onward && all_read && thin == 0 && unprobed == 0;
     found.push(Bound {
         part: RUN,
         name: "the records are whole",
@@ -460,12 +482,16 @@ fn run_bounds(
             (true, false, Some(_)) => Some(false),
         },
         detail: format!(
-            "{:.1} h of {:.1} h judged ({} windows); numbered in order {numbered}, each from the \
-             end of the one before {joined}; {thin} judged windows with fewer samples than {:.0}% \
-             of their schedule; {unprobed} samples without every probe",
+            "{:.1} h of {:.1} h judged ({} windows); numbered in order {numbered}, from 0 \
+             {begun}, each from the end of the one before {joined} and onward {onward}; {} of {} \
+             written read{}; {thin} judged windows with fewer samples than {:.0}% of their \
+             schedule; {unprobed} samples without every probe",
             covered / 3600.0,
             span_e / 3600.0,
             judged.len(),
+            windows.len(),
+            written.map_or_else(|| "?".to_string(), |written| written.to_string()),
+            if cut { ", the last line cut" } else { "" },
             100.0 * SAMPLES_KEPT
         ),
     });
@@ -486,7 +512,8 @@ fn run_bounds(
     let kept = header.checkpoints_kept as u64;
     let ran = made as f64 >= SCHEDULE_KEPT * scheduled(header.checkpoint_every_s).floor()
         && made >= 1
-        && verified + kept + 1 >= made
+        && verified >= 1
+        && verified + kept >= made
         && short as f64 >= SCHEDULE_KEPT * scheduled(short_every).floor()
         && short >= 1
         && long as f64 >= long_wanted
@@ -514,11 +541,11 @@ fn run_bounds(
 }
 
 /// Every bound of the check over `windows`, with how the run ended where
-/// it has (`end`: the result and the reason of `end.json`).
-pub fn bounds(header: &Header, windows: &[Window], end: Option<(&str, &str)>) -> Vec<Bound> {
+/// it has (`end.json`), and whether the last line of the windows was cut.
+pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool) -> Vec<Bound> {
     let spans = Spans::new(windows, header.duration_s, header.window_s);
     let judged = &spans.judged;
-    let mut found = run_bounds(header, windows, &spans, end);
+    let mut found = run_bounds(header, windows, &spans, end, cut);
 
     let hold = header.long_snapshot_s.1;
     let recovering = |w: &Window| {
@@ -653,14 +680,21 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<(&str, &str)>) ->
     found.push(match (spans.warm_up.is_empty(), judged.is_empty()) {
         (true, _) | (_, true) => pending(LEAK, "threads", "no warm-up or no judged window yet"),
         (false, false) => {
-            let before = most(&spans.warm_up, |w| w.threads.max);
+            let probed: Vec<&Window> = (spans.warm_up.iter().copied())
+                .filter(|w| w.probes_missing == 0)
+                .collect();
+            let before = most(&probed, |w| w.threads.max);
             let after = most(judged, |w| w.threads.max);
-            decided(
-                LEAK,
-                "threads",
-                after <= before,
-                format!("the most {after:.0}, the warm-up's most {before:.0}"),
-            )
+            if probed.is_empty() {
+                pending(LEAK, "threads", "no warm-up window with every probe read")
+            } else {
+                decided(
+                    LEAK,
+                    "threads",
+                    after <= before,
+                    format!("the most {after:.0}, the warm-up's most {before:.0}"),
+                )
+            }
         }
     });
     found
@@ -696,6 +730,13 @@ pub fn read(dir: &std::path::Path) -> Result<Records, BenchError> {
     let header_path = layout.header();
     let header: Header =
         serde_json::from_str(&text(&header_path)?).map_err(|e| decode(&header_path, e))?;
+    // The end first: a run writes it after its last window, so the windows
+    // read after it are all the run wrote.
+    let end_path = layout.end();
+    let end = match end_path.exists() {
+        false => None,
+        true => Some(serde_json::from_str(&text(&end_path)?).map_err(|e| decode(&end_path, e))?),
+    };
     let windows_path = layout.windows();
     let (mut windows, mut cut) = (Vec::new(), false);
     if windows_path.exists() {
@@ -707,16 +748,14 @@ pub fn read(dir: &std::path::Path) -> Result<Records, BenchError> {
             }
             match serde_json::from_str(line) {
                 Ok(window) => windows.push(window),
-                Err(_) if at + 1 == lines.len() && !line.ends_with('\n') => cut = true,
+                Err(error) if error.is_eof() && at + 1 == lines.len() && !line.ends_with('\n') => {
+                    cut = true
+                }
                 Err(error) => return Err(decode(&windows_path, error)),
             }
         }
     }
-    let end_path = layout.end();
-    let end = match end_path.exists() {
-        false => None,
-        true => Some(serde_json::from_str(&text(&end_path)?).map_err(|e| decode(&end_path, e))?),
-    };
+
     let sample_age_s = std::fs::metadata(layout.latest())
         .and_then(|metadata| metadata.modified())
         .ok()
@@ -741,12 +780,7 @@ pub fn report(records: &Records) -> (String, Verdict) {
         cut,
         sample_age_s,
     } = records;
-    let bounds = bounds(
-        header,
-        windows,
-        end.as_ref()
-            .map(|end| (end.result.as_str(), end.reason.as_str())),
-    );
+    let bounds = bounds(header, windows, end.as_ref(), *cut);
     let verdict = Verdict::of(&bounds);
     let mut out = String::new();
     let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
@@ -948,12 +982,25 @@ mod tests {
             .collect()
     }
 
-    fn done() -> Option<(&'static str, &'static str)> {
-        Some(("done", "the duration of 604800s is reached"))
+    fn ended(result: &str, reason: &str) -> End {
+        End {
+            result: result.to_string(),
+            reason: reason.to_string(),
+            at_unix: 9,
+            windows: None,
+        }
+    }
+
+    fn done() -> Option<End> {
+        Some(ended(
+            "done",
+            "the duration of 604800s is reached; the store was opened again, closed and \
+             verified sound in 9 s",
+        ))
     }
 
     fn bounds_of(header: Header, windows: Vec<Window>) -> Vec<Bound> {
-        bounds(&header, &windows, done())
+        bounds(&header, &windows, done().as_ref(), false)
     }
 
     fn broken(bounds: &[Bound]) -> Vec<&'static str> {
@@ -974,7 +1021,7 @@ mod tests {
 
     #[test]
     fn a_steady_run_holds_every_bound() {
-        let bounds = bounds(&header(25.0), &steady(), done());
+        let bounds = bounds(&header(25.0), &steady(), done().as_ref(), false);
         assert_eq!(bounds.len(), 14);
         assert!(
             bounds.iter().all(|bound| bound.holds == Some(true)),
@@ -1160,7 +1207,7 @@ mod tests {
             window.rss_bytes = flat(5e9);
             window.block_ms.p99 = 100.0;
             window.threads.max = 9.0;
-            window.probes_missing = 3;
+            window.probes_missing = u64::from(window.index < 12);
             window.checkpoint_ms.count = 0;
         }
         assert_eq!(
@@ -1174,18 +1221,19 @@ mod tests {
     #[test]
     fn a_run_is_judged_whole() {
         let windows = steady();
-        let under_way = bounds(&header(25.0), &windows[..30], None);
+        let under_way = bounds(&header(25.0), &windows[..30], None, false);
         assert_eq!(
             Verdict::of(&under_way),
             Verdict::Incomplete,
             "{under_way:#?}"
         );
-        let early = bounds(&header(25.0), &windows[..10], None);
+        let early = bounds(&header(25.0), &windows[..10], None, false);
         assert!(early.iter().filter(|bound| bound.holds.is_none()).count() > 6);
         let stopped = bounds(
             &header(25.0),
             &windows[..100],
-            Some(("done", "STOP was found")),
+            Some(&ended("done", "STOP was found")),
+            false,
         );
         assert_eq!(
             broken(&stopped),
@@ -1194,9 +1242,31 @@ mod tests {
         let failed = bounds(
             &header(25.0),
             &windows,
-            Some(("failed", "a read found nothing")),
+            Some(&ended("failed", "a read found nothing")),
+            false,
         );
         assert_eq!(broken(&failed), ["ended as done at its duration"]);
+        // A cut last line, or fewer windows read than the run wrote, break
+        // the records; and a run whose store was not verified did not end
+        // as done.
+        let cut = bounds(&header(25.0), &windows, done().as_ref(), true);
+        assert_eq!(broken(&cut), ["the records are whole"]);
+        let mut short = done().unwrap();
+        short.windows = Some(169);
+        assert_eq!(
+            broken(&bounds(&header(25.0), &windows, Some(&short), false)),
+            ["the records are whole"]
+        );
+        short.windows = Some(168);
+        assert_eq!(
+            Verdict::of(&bounds(&header(25.0), &windows, Some(&short), false)),
+            Verdict::Pass
+        );
+        let unverified = ended("done", "the duration of 604800s is reached");
+        assert_eq!(
+            broken(&bounds(&header(25.0), &windows, Some(&unverified), false)),
+            ["ended as done at its duration"]
+        );
         // A short last window is not judged.
         let mut windows = steady();
         windows.push(Window {
@@ -1243,11 +1313,7 @@ mod tests {
     #[test]
     fn the_report_says_every_bound_and_the_verdict() {
         let windows = steady();
-        let end = End {
-            result: "done".to_string(),
-            reason: "the duration of 604800s is reached".to_string(),
-            at_unix: 9,
-        };
+        let end = done().unwrap();
         let (said, verdict) = report(&records(&windows, Some(end)));
         assert_eq!(verdict, Verdict::Pass);
         assert!(said.contains("commit c"), "{said}");

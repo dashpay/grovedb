@@ -316,6 +316,9 @@ pub struct End {
     pub reason: String,
     /// When, in seconds since the Unix epoch.
     pub at_unix: u64,
+    /// How many windows the run wrote, where it ended as done.
+    #[serde(default)]
+    pub windows: Option<u64>,
 }
 
 /// The paths of a soak's directory.

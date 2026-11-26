@@ -340,10 +340,13 @@ pub fn run(
             found.display()
         )));
     }
-    for dir in [layout.db(), layout.checkpoints()] {
-        std::fs::create_dir_all(&dir)
-            .map_err(|error| BenchError::io(format!("creating {}", dir.display()), error))?;
-    }
+    let creating = |dir: &Path, error| BenchError::io(format!("creating {}", dir.display()), error);
+    std::fs::create_dir_all(&settings.dir).map_err(|error| creating(&settings.dir, error))?;
+    // The run that makes the database's directory owns the soak's: a second
+    // run started on the same directory stops here and writes nothing.
+    std::fs::create_dir(layout.db()).map_err(|error| creating(&layout.db(), error))?;
+    std::fs::create_dir(layout.checkpoints())
+        .map_err(|error| creating(&layout.checkpoints(), error))?;
     let settings = settings.clone();
     let ended = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -358,15 +361,17 @@ pub fn run(
             })
     })?;
     let end = match ended {
-        Ok(reason) => End {
+        Ok((reason, windows)) => End {
             result: "done".to_string(),
             reason,
             at_unix: super::run::unix_now(),
+            windows: Some(windows),
         },
         Err(error) => End {
             result: "failed".to_string(),
             reason: error.to_string(),
             at_unix: super::run::unix_now(),
+            windows: None,
         },
     };
     write_json(&layout.end(), &end)?;
@@ -651,12 +656,15 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1e3
 }
 
-/// Moves `due` on by `every`, and past `at` where it was missed: a tick
-/// that work in front of it held up is not made up for.
+/// Moves `due` on to the first tick of its schedule (`every` apart) after
+/// `at`: a tick that work held up is not made up for.
 fn advance(due: &mut f64, every: f64, at: f64) {
     *due += every;
     if *due <= at {
-        *due = at + every;
+        *due += ((at - *due) / every).floor() * every + every;
+    }
+    while *due <= at {
+        *due += every;
     }
 }
 
@@ -692,12 +700,13 @@ impl Slot {
     }
 }
 
-/// The soak itself, on its thread: returns why it ended as done.
+/// The soak itself, on its thread: returns why it ended as done, and how
+/// many windows it wrote.
 fn soak(
     settings: &SoakSettings,
     layout: &Layout,
     mut progress: impl FnMut(&Window),
-) -> Result<String, BenchError> {
+) -> Result<(String, u64), BenchError> {
     let grove_version = GroveVersion::latest();
     let tuning = Tuning::new(&settings.engine)?;
     let mut header = Header::new(settings, &tuning);
@@ -746,7 +755,8 @@ fn soak(
     let mut kept: VecDeque<Kept> = VecDeque::new();
     let mut checkpoints_made = 0u64;
     let mut blocks = 0u64;
-    let mut behind_s = 0.0;
+    // How late the next block is at `at`.
+    let behind = |blocks: u64, at: f64| interval.map_or(0.0, |i| (at - blocks as f64 * i).max(0.0));
 
     let reason = loop {
         let at = now_s();
@@ -758,12 +768,11 @@ fn soak(
             match due - at {
                 wait if wait > 0.0 => {
                     std::thread::sleep(Duration::from_secs_f64(wait.min(duration - at)));
-                    behind_s = 0.0;
                     if now_s() >= duration {
                         continue;
                     }
                 }
-                late => behind_s = -late,
+                _ => {}
             }
         }
         let ops = churn.churn_block();
@@ -892,7 +901,6 @@ fn soak(
         }
 
         if at >= next.checkpoint {
-            advance(&mut next.checkpoint, secs(settings.checkpoint_every), at);
             let root = grove.root_hash(None, grove_version).value?;
             let what = "the latest state";
             let witnesses = witnesses(
@@ -920,12 +928,16 @@ fn soak(
                 GroveDb::<LigninEngine>::delete_checkpoint_with_engine(&oldest.path)?;
                 gathering.checkpoints_verified += 1;
             }
+            advance(
+                &mut next.checkpoint,
+                secs(settings.checkpoint_every),
+                now_s(),
+            );
         }
 
         // What follows is timed at its own moment, after the work above.
         let at = now_s();
         if at >= next.sample {
-            advance(&mut next.sample, secs(settings.sample), at);
             let taken = sample(&grove, layout, at)?;
             write_json(&layout.latest(), &taken)?;
             append_line(&mut samples, &taken, "samples.jsonl")?;
@@ -941,6 +953,7 @@ fn soak(
                 )));
             }
             gathering.samples.push(taken);
+            advance(&mut next.sample, secs(settings.sample), now_s());
             if layout.stop().exists() {
                 break format!("{} was found at {at:.0} s", layout.stop().display());
             }
@@ -950,7 +963,8 @@ fn soak(
         if at >= next.window {
             advance(&mut next.window, secs(settings.window), at);
             let age = long.as_ref().map(|held| at - held.opened_s);
-            let window = gathering.window(window_index, at, behind_s, age, long_closed_at_s);
+            let late = behind(blocks, at);
+            let window = gathering.window(window_index, at, late, age, long_closed_at_s);
             window_index += 1;
             append_line(&mut windows, &window, "windows.jsonl")?;
             progress(&window);
@@ -960,15 +974,48 @@ fn soak(
     if !gathering.samples.is_empty() {
         let at = now_s();
         let age = long.as_ref().map(|held| at - held.opened_s);
-        let window = gathering.window(window_index, at, behind_s, age, long_closed_at_s);
+        let late = behind(blocks, at);
+        let window = gathering.window(window_index, at, late, age, long_closed_at_s);
+        window_index += 1;
         append_line(&mut windows, &window, "windows.jsonl")?;
         progress(&window);
     }
     drop((short, long));
-    // A close tells no error; a flush does.
     grove.flush()?;
+    no_failure(&grove.engine().database().stats())?;
     drop(grove);
-    Ok(reason)
+    let verified = close_and_verify(&layout.db(), &tuning)?;
+    Ok((format!("{reason}; {verified}"), window_index))
+}
+
+/// The close of GroveDB's engine tells no error, so the store is opened
+/// again by itself and closed with the whole check of `lignin verify`,
+/// whose close does: every page, Merk, flat keyspace and value of the
+/// latest version, every stored hash made again by Merk's rules, and what
+/// the still store keeps beside its pages.
+fn close_and_verify(dir: &Path, tuning: &Tuning) -> Result<String, BenchError> {
+    use grovedb_merk::store::lignin::{hash::MerkHashRules, keeps_flat_records};
+    use lignin_tree::hash::HashRules;
+
+    let failed = |what: &str, error: &dyn std::fmt::Display| {
+        BenchError::Check(format!("{what} the database after the run: {error}"))
+    };
+    let checking = Instant::now();
+    let db = lignindb::Db::open(dir, &tuning.options).map_err(|error| failed("opening", &error))?;
+    db.check_kinds_by(keeps_flat_records);
+    let mut rules = MerkHashRules::for_check(GroveVersion::latest()).naming_left_hashes();
+    let report = db
+        .close_and_verify(Some(&mut rules as &mut dyn HashRules))
+        .map_err(|error| failed("closing", &error))?;
+    match report.is_sound() {
+        true => Ok(format!(
+            "the store was opened again, closed and verified sound in {:.0} s",
+            checking.elapsed().as_secs_f64()
+        )),
+        false => Err(BenchError::Check(format!(
+            "the database after the run is not sound:\n{report}"
+        ))),
+    }
 }
 
 /// When each thing is due next, in seconds since the churn began.
@@ -1049,6 +1096,7 @@ mod tests {
         let end = run(&settings, |_| seen += 1).unwrap();
         assert_eq!(end.result, "done", "{end:?}");
         assert!(end.reason.starts_with("the duration"), "{end:?}");
+        assert!(end.reason.contains("verified sound"), "{end:?}");
         let records = check::read(dir.path()).unwrap();
         let (header, windows, read_end) = (&records.header, &records.windows, &records.end);
         assert_eq!(*read_end, Some(end));
@@ -1073,14 +1121,19 @@ mod tests {
         assert!(total(|w| w.long_closed) >= 2);
         assert!(total(|w| w.short_reads) > 0 && total(|w| w.long_reads) > 0);
         assert!(windows.iter().any(|w| w.long_closed_at_s.is_some()));
-        assert_eq!(total(|w| w.probes_missing), 0);
+        // Linux gives every probe; a system without `/proc` gives none.
+        let missing = match cfg!(target_os = "linux") {
+            true => 0,
+            false => total(|w| w.samples),
+        };
+        assert_eq!(total(|w| w.probes_missing), missing);
         let samples = std::fs::read_to_string(Layout::new(dir.path()).samples()).unwrap();
         assert_eq!(samples.lines().count() as u64, total(|w| w.samples));
         assert!(windows.iter().any(|w| w.long_snapshot_age_s.is_some()));
         assert!(windows.iter().any(|w| w.long_snapshot_age_s.is_none()));
         let kept = std::fs::read_dir(Layout::new(dir.path()).checkpoints()).unwrap();
         assert_eq!(kept.count(), 2, "the last two checkpoints are kept");
-        let bounds = check::bounds(header, windows, Some(("done", "the duration")));
+        let bounds = check::bounds(header, windows, read_end.as_ref(), records.cut);
         let pending: Vec<_> = bounds
             .iter()
             .filter(|bound| bound.holds.is_none())
