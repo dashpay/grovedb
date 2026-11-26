@@ -309,9 +309,16 @@ pub struct Window {
 /// How the run ended: `end.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct End {
-    /// `done` when the run reached its duration or found its stop file,
-    /// `failed` otherwise.
+    /// `done` when the run reached its duration or found its stop file
+    /// and its store was verified sound, `failed` otherwise.
     pub result: String,
+    /// For a run that is done, why: `duration` or `stop`.
+    #[serde(default)]
+    pub cause: Option<String>,
+    /// Whether the store was opened again after the run, at the root hash
+    /// it was left with, and verified sound.
+    #[serde(default)]
+    pub verified: bool,
     /// Why it ended.
     pub reason: String,
     /// When, in seconds since the Unix epoch.

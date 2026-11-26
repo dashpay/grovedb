@@ -361,14 +361,18 @@ pub fn run(
             })
     })?;
     let end = match ended {
-        Ok((reason, windows)) => End {
+        Ok(finished) => End {
             result: "done".to_string(),
-            reason,
+            cause: Some(finished.cause.to_string()),
+            verified: true,
+            reason: finished.reason,
             at_unix: super::run::unix_now(),
-            windows: Some(windows),
+            windows: Some(finished.windows),
         },
         Err(error) => End {
             result: "failed".to_string(),
+            cause: None,
+            verified: false,
             reason: error.to_string(),
             at_unix: super::run::unix_now(),
             windows: None,
@@ -700,13 +704,23 @@ impl Slot {
     }
 }
 
-/// The soak itself, on its thread: returns why it ended as done, and how
-/// many windows it wrote.
+/// How a soak that ended as done ended: [`End::cause`] (`duration` or
+/// `stop`), the words of [`End::reason`], and the windows it wrote. It
+/// ends so only once its store has been verified sound.
+struct Finished {
+    cause: &'static str,
+    reason: String,
+    windows: u64,
+}
+
+/// The soak itself, on its thread. The progress callback is called on
+/// this thread and must return at once: the time it takes is the
+/// window's.
 fn soak(
     settings: &SoakSettings,
     layout: &Layout,
     mut progress: impl FnMut(&Window),
-) -> Result<(String, u64), BenchError> {
+) -> Result<Finished, BenchError> {
     let grove_version = GroveVersion::latest();
     let tuning = Tuning::new(&settings.engine)?;
     let mut header = Header::new(settings, &tuning);
@@ -758,10 +772,13 @@ fn soak(
     // How late the next block is at `at`.
     let behind = |blocks: u64, at: f64| interval.map_or(0.0, |i| (at - blocks as f64 * i).max(0.0));
 
-    let reason = loop {
+    let (cause, reason) = loop {
         let at = now_s();
         if at >= duration {
-            break format!("the duration of {:?} is reached", settings.duration);
+            break (
+                "duration",
+                format!("the duration of {:?} is reached", settings.duration),
+            );
         }
         if let Some(interval) = interval {
             let due = blocks as f64 * interval;
@@ -955,7 +972,10 @@ fn soak(
             gathering.samples.push(taken);
             advance(&mut next.sample, secs(settings.sample), now_s());
             if layout.stop().exists() {
-                break format!("{} was found at {at:.0} s", layout.stop().display());
+                break (
+                    "stop",
+                    format!("{} was found at {at:.0} s", layout.stop().display()),
+                );
             }
         }
 
@@ -982,18 +1002,36 @@ fn soak(
     }
     drop((short, long));
     grove.flush()?;
-    no_failure(&grove.engine().database().stats())?;
+    let db = grove.engine().database();
+    no_failure(&db.stats())?;
+    let (root, version) = (grove.root_hash(None, grove_version).value?, db.version());
     drop(grove);
-    let verified = close_and_verify(&layout.db(), &tuning)?;
-    Ok((format!("{reason}; {verified}"), window_index))
+    let verified = close_and_verify(&layout.db(), &tuning, root, version)?;
+    Ok(Finished {
+        cause,
+        reason: format!("{reason}; {verified}"),
+        windows: window_index,
+    })
 }
 
 /// The close of GroveDB's engine tells no error, so the store is opened
-/// again by itself and closed with the whole check of `lignin verify`,
-/// whose close does: every page, Merk, flat keyspace and value of the
-/// latest version, every stored hash made again by Merk's rules, and what
-/// the still store keeps beside its pages.
-fn close_and_verify(dir: &Path, tuning: &Tuning) -> Result<String, BenchError> {
+/// again by itself, never made anew, and must hold the root hash `root`
+/// at the version `version` or a later one; then it is opened once more
+/// on the engine alone and closed with the whole check of the still store,
+/// whose close does tell an error: every page, Merk, flat keyspace and
+/// value of the latest version, every stored hash made again by Merk's
+/// rules at the latest GroveVersion with no exception for what older
+/// versions' deletes left (the soak writes at the latest alone), and what
+/// the still store keeps beside its pages. A turn of the background work
+/// that failed in either session fails the run. What the first session's
+/// close met and did not tell is seen only as far as it left the store
+/// otherwise.
+fn close_and_verify(
+    dir: &Path,
+    tuning: &Tuning,
+    root: [u8; 32],
+    version: lignin_format::CommitVersion,
+) -> Result<String, BenchError> {
     use grovedb_merk::store::lignin::{hash::MerkHashRules, keeps_flat_records};
     use lignin_tree::hash::HashRules;
 
@@ -1001,15 +1039,37 @@ fn close_and_verify(dir: &Path, tuning: &Tuning) -> Result<String, BenchError> {
         BenchError::Check(format!("{what} the database after the run: {error}"))
     };
     let checking = Instant::now();
-    let db = lignindb::Db::open(dir, &tuning.options).map_err(|error| failed("opening", &error))?;
+    let options = lignindb::Options {
+        create_if_missing: false,
+        ..tuning.options.clone()
+    };
+    let engine =
+        LigninEngine::open_with(dir, &options).map_err(|error| failed("opening", &error))?;
+    let grove = GroveDb::from_engine(engine);
+    let found = (grove.root_hash(None, GroveVersion::latest()).value)
+        .map_err(|error| failed("reading the root hash of", &error))?;
+    let reopened = grove.engine().database().version();
+    no_failure(&grove.engine().database().stats())?;
+    drop(grove);
+    if found != root || reopened < version {
+        return Err(BenchError::Check(format!(
+            "the database opened again after the run holds the root hash {} at version \
+             {reopened}, and the run left {} at version {version}",
+            hex::encode(found),
+            hex::encode(root)
+        )));
+    }
+    let db = lignindb::Db::open(dir, &options).map_err(|error| failed("opening", &error))?;
     db.check_kinds_by(keeps_flat_records);
-    let mut rules = MerkHashRules::for_check(GroveVersion::latest()).naming_left_hashes();
+    let mut rules = MerkHashRules::for_check(GroveVersion::latest());
+    no_failure(&db.stats())?;
     let report = db
         .close_and_verify(Some(&mut rules as &mut dyn HashRules))
         .map_err(|error| failed("closing", &error))?;
     match report.is_sound() {
         true => Ok(format!(
-            "the store was opened again, closed and verified sound in {:.0} s",
+            "the store was opened again at the same root hash, closed and verified sound in \
+             {:.0} s",
             checking.elapsed().as_secs_f64()
         )),
         false => Err(BenchError::Check(format!(
@@ -1138,7 +1198,14 @@ mod tests {
             .iter()
             .filter(|bound| bound.holds.is_none())
             .collect();
-        assert!(pending.is_empty(), "{pending:?}");
+        // Without `/proc` the threads have no warm-up reading to be held to.
+        match cfg!(target_os = "linux") {
+            true => assert!(pending.is_empty(), "{pending:?}"),
+            false => assert!(
+                pending.iter().all(|bound| bound.name == "threads"),
+                "{pending:?}"
+            ),
+        }
         let (report, _) = check::report(&records);
         assert!(
             report.contains("last window") && report.contains("verdict: "),

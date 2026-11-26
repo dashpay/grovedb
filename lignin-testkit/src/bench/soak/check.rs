@@ -20,12 +20,13 @@
 //!   window to its last;
 //! - its **spread**: the 90th percentile of the values over `E` less their
 //!   10th (nearest ranks): the band in which four windows in five lie;
-//! - its **envelope**: the most of its values on the first day. The first
-//!   day holds four opens and closes of the long snapshot, every phase of
-//!   the checkpoints' rotation and whatever bursts the cleaner makes, so a
-//!   later window above the envelope by more than an allowance is not a
-//!   phase the first day did not see: it is growth, however late it
-//!   begins.
+//! - its **envelope**: the most of its values on the first day. On the
+//!   default schedule the first day holds four opens and closes of the
+//!   long snapshot and every phase of the checkpoints' rotation, so a later
+//!   window above the envelope by more than an allowance is not a phase the
+//!   first day did not see. It is a threshold of the workload: a burst of
+//!   the cleaner larger than any of the first day's, or a schedule whose
+//!   long snapshot first opens after the first day, also breaks it.
 //!
 //! # The bounds
 //!
@@ -93,7 +94,8 @@
 //!
 //! **And the run itself**, all of:
 //!
-//! 1. It ended as done at its duration (not at a stop file, not failed).
+//! 1. It ended as done at its duration (`end.json`'s cause, not a stop
+//!    file, not failed), and its store was verified (below).
 //!    Its last step opens the store again by itself and closes it with
 //!    the whole check of `lignin verify`, which must find it sound.
 //! 2. Its records are whole: the windows are numbered from 0 in order,
@@ -443,10 +445,18 @@ fn run_bounds(
         Some(end) => decided(
             RUN,
             "ended as done at its duration",
-            end.result == "done"
-                && end.reason.starts_with("the duration")
-                && end.reason.contains("verified sound"),
-            format!("{}: {}", end.result, end.reason),
+            end.result == "done" && end.cause.as_deref() == Some("duration") && end.verified,
+            format!(
+                "{} ({}, {}): {}",
+                end.result,
+                end.cause.as_deref().unwrap_or("no cause"),
+                if end.verified {
+                    "verified"
+                } else {
+                    "not verified"
+                },
+                end.reason
+            ),
         ),
     }];
 
@@ -457,7 +467,12 @@ fn run_bounds(
     let begun = windows.first().is_none_or(|w| w.start_s == 0.0);
     let onward = windows.iter().all(|w| w.end_s > w.start_s);
     let written = end.and_then(|end| end.windows);
-    let all_read = !cut && written.is_none_or(|written| written == windows.len() as u64);
+    // Under way, a cut last line is an append that a read met half done.
+    let all_read = match end {
+        None => (!cut).then_some(true),
+        Some(end) if end.result == "done" => Some(!cut && written == Some(windows.len() as u64)),
+        Some(_) => Some(!cut),
+    };
     let numbered = windows
         .iter()
         .enumerate()
@@ -468,18 +483,18 @@ fn run_bounds(
     let per_window = |w: &Window| (w.end_s - w.start_s) / header.sample_s;
     let thin = judged
         .iter()
-        .filter(|w| (w.samples as f64) < SAMPLES_KEPT * per_window(w).floor())
+        .filter(|w| w.samples == 0 || (w.samples as f64) < SAMPLES_KEPT * per_window(w).floor())
         .count();
     let unprobed = sum(judged, |w| w.probes_missing);
-    let whole = numbered && joined && begun && onward && all_read && thin == 0 && unprobed == 0;
+    let whole = numbered && joined && begun && onward && thin == 0 && unprobed == 0;
     found.push(Bound {
         part: RUN,
         name: "the records are whole",
-        holds: match (whole, covered >= COVERED * span_e, end) {
-            (false, _, _) => Some(false),
-            (true, true, _) => Some(true),
-            (true, false, None) => None,
-            (true, false, Some(_)) => Some(false),
+        holds: match (whole, all_read, covered >= COVERED * span_e, end) {
+            (false, _, _, _) | (_, Some(false), _, _) => Some(false),
+            (true, None, _, _) | (true, Some(true), false, None) => None,
+            (true, Some(true), true, _) => Some(true),
+            (true, Some(true), false, Some(_)) => Some(false),
         },
         detail: format!(
             "{:.1} h of {:.1} h judged ({} windows); numbered in order {numbered}, from 0 \
@@ -681,7 +696,7 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
         (true, _) | (_, true) => pending(LEAK, "threads", "no warm-up or no judged window yet"),
         (false, false) => {
             let probed: Vec<&Window> = (spans.warm_up.iter().copied())
-                .filter(|w| w.probes_missing == 0)
+                .filter(|w| w.probes_missing == 0 && w.samples > 0)
                 .collect();
             let before = most(&probed, |w| w.threads.max);
             let after = most(judged, |w| w.threads.max);
@@ -982,20 +997,22 @@ mod tests {
             .collect()
     }
 
-    fn ended(result: &str, reason: &str) -> End {
+    fn ended(result: &str, cause: Option<&str>, reason: &str) -> End {
         End {
             result: result.to_string(),
+            cause: cause.map(str::to_string),
+            verified: result == "done",
             reason: reason.to_string(),
             at_unix: 9,
-            windows: None,
+            windows: (result == "done").then_some(168),
         }
     }
 
     fn done() -> Option<End> {
         Some(ended(
             "done",
-            "the duration of 604800s is reached; the store was opened again, closed and \
-             verified sound in 9 s",
+            Some("duration"),
+            "the duration of 604800s is reached; verified sound",
         ))
     }
 
@@ -1232,7 +1249,7 @@ mod tests {
         let stopped = bounds(
             &header(25.0),
             &windows[..100],
-            Some(&ended("done", "STOP was found")),
+            Some(&ended("done", Some("stop"), "STOP was found")),
             false,
         );
         assert_eq!(
@@ -1242,7 +1259,7 @@ mod tests {
         let failed = bounds(
             &header(25.0),
             &windows,
-            Some(&ended("failed", "a read found nothing")),
+            Some(&ended("failed", None, "a read found nothing")),
             false,
         );
         assert_eq!(broken(&failed), ["ended as done at its duration"]);
@@ -1262,11 +1279,34 @@ mod tests {
             Verdict::of(&bounds(&header(25.0), &windows, Some(&short), false)),
             Verdict::Pass
         );
-        let unverified = ended("done", "the duration of 604800s is reached");
+        short.windows = None;
+        assert_eq!(
+            broken(&bounds(&header(25.0), &windows, Some(&short), false)),
+            ["the records are whole"]
+        );
+        let mut unverified = done().unwrap();
+        unverified.verified = false;
         assert_eq!(
             broken(&bounds(&header(25.0), &windows, Some(&unverified), false)),
             ["ended as done at its duration"]
         );
+        // A stop file whose path reads like the duration is still a stop.
+        let stop = ended(
+            "done",
+            Some("stop"),
+            "the duration trial/STOP was found at 600000 s; verified sound",
+        );
+        assert_eq!(
+            broken(&bounds(&header(25.0), &windows, Some(&stop), false)),
+            ["ended as done at its duration"]
+        );
+        // Under way, a cut last line is an append met half done: pending.
+        let live = bounds(&header(25.0), &windows[..100], None, true);
+        let records = live
+            .iter()
+            .find(|b| b.name == "the records are whole")
+            .unwrap();
+        assert_eq!(records.holds, None, "{records:?}");
         // A short last window is not judged.
         let mut windows = steady();
         windows.push(Window {
@@ -1276,8 +1316,10 @@ mod tests {
             dead_percent: flat(90.0),
             ..Window::default()
         });
+        let mut all = done().unwrap();
+        all.windows = Some(169);
         assert_eq!(
-            Verdict::of(&bounds_of(header(25.0), windows)),
+            Verdict::of(&bounds(&header(25.0), &windows, Some(&all), false)),
             Verdict::Pass
         );
     }
