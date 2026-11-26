@@ -52,12 +52,16 @@ impl Percentiles {
     }
 }
 
-/// A quantity read at every sample of a window: the mean, the least and
-/// the most of the readings, and the last.
+/// A quantity read at every sample of a window: the mean, the median, the
+/// least and the most of the readings, and the last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Gauge {
     /// The mean of the readings.
     pub mean: f64,
+    /// The median of the readings (nearest rank): one reading on either
+    /// side of a change within the window does not move it.
+    #[serde(default)]
+    pub median: f64,
     /// The least reading.
     pub min: f64,
     /// The most reading.
@@ -75,8 +79,10 @@ impl Gauge {
             ..Gauge::default()
         };
         let mut count = 0u64;
+        let mut all = Vec::new();
         for reading in readings {
             count += 1;
+            all.push(reading);
             gauge.mean += reading;
             gauge.min = gauge.min.min(reading);
             gauge.max = gauge.max.max(reading);
@@ -86,6 +92,7 @@ impl Gauge {
             0 => Gauge::default(),
             count => Gauge {
                 mean: gauge.mean / count as f64,
+                median: Percentiles::of(&mut all).p50,
                 ..gauge
             },
         }
@@ -526,12 +533,28 @@ mod tests {
             gauge,
             Gauge {
                 mean: 4.0,
+                median: 3.0,
                 min: 1.0,
                 max: 8.0,
                 last: 4.0
             }
         );
         assert_eq!(Gauge::of([]), Gauge::default());
+    }
+
+    /// A window that a close of the long snapshot ends on either side of
+    /// its last sample has the same median: one reading at either edge
+    /// does not move it, a change that lasts the window does.
+    #[test]
+    fn one_reading_at_an_edge_does_not_move_the_median() {
+        let held = |last: f64| Gauge::of((0..59).map(|_| 10.0).chain([last]));
+        assert_eq!(held(8.0).median, held(10.0).median);
+        assert_ne!(held(8.0).min, held(10.0).min);
+        let recovering = |first: f64| Gauge::of([first].into_iter().chain((0..59).map(|_| 1.2)));
+        assert_eq!(recovering(12.0).median, recovering(1.2).median);
+        assert_ne!(recovering(12.0).mean, recovering(1.2).mean);
+        let backlog = Gauge::of((0..60).map(|_| 3.0));
+        assert!(backlog.median > recovering(12.0).median);
     }
 
     #[test]

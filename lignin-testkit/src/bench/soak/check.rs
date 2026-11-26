@@ -40,10 +40,10 @@
 //!   shows in one phase alone (in the holds, after them), in the middle of
 //!   the run or late in it in one window, shows in the step of its bin.
 //!
-//! A size, the resident memory and the descriptors are read on the least
-//! of a window's samples: a sample that a close of the long snapshot
-//! finds a few seconds sooner in one cycle than in another, at the steep
-//! drop after it, does not move it, and a leak or a backlog that lasts
+//! A size, the resident memory and the descriptors are read on the median
+//! of a window's samples: a reading on either side of a close of the long
+//! snapshot, which falls a few seconds sooner in one cycle than in another
+//! at a window's end, does not move it, and a leak or a backlog that lasts
 //! the window does. A size's step can be found broken at any time, since
 //! a later window only adds to it. A rise and a latency's step can still
 //! come back, so they are decided once the run has ended, and are
@@ -711,14 +711,14 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
     for (name, of) in [
         (
             "the database's files do not grow",
-            (|w: &Window| w.db_bytes.min / IN_MIB) as fn(&Window) -> f64,
+            (|w: &Window| w.db_bytes.median / IN_MIB) as fn(&Window) -> f64,
         ),
         ("the value log does not grow", |w: &Window| {
-            w.value_bytes.min / IN_MIB
+            w.value_bytes.median / IN_MIB
         }),
         (
             "the bytes allocated with the checkpoints do not grow",
-            |w: &Window| w.disk_bytes.min / IN_MIB,
+            |w: &Window| w.disk_bytes.median / IN_MIB,
         ),
     ] {
         let series = binned(of);
@@ -785,7 +785,7 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
     found.push(growth(
         LEAK,
         "resident memory",
-        &binned(|w| w.rss_bytes.min / IN_MIB),
+        &binned(|w| w.rss_bytes.median / IN_MIB),
         " MiB",
         |middle| (RSS_ALLOWANCE / mib).max(RSS_GROWTH * middle),
     ));
@@ -796,7 +796,7 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
                 .iter()
                 .map(|w| w.fd_headroom.min)
                 .fold(f64::INFINITY, f64::min);
-            let series = binned(|w| w.fds.min);
+            let series = binned(|w| w.fds.median);
             let mut trend = growth(LEAK, "descriptors", &series, "", |middle| {
                 FD_RISE.max(SIZE_GROWTH * middle)
             });
@@ -1054,6 +1054,7 @@ mod tests {
     fn flat(value: f64) -> Gauge {
         Gauge {
             mean: value,
+            median: value,
             min: value,
             max: value,
             last: value,
@@ -1185,23 +1186,23 @@ mod tests {
             ),
             (
                 "the database's files do not grow",
-                Box::new(|days, w| w.db_bytes.min *= 1.0 + 0.04 * days),
+                Box::new(|days, w| w.db_bytes.median *= 1.0 + 0.04 * days),
             ),
             (
                 "the database's files do not grow",
                 Box::new(move |_, w| {
                     if last_hour(w) {
-                        w.db_bytes.min += 200e6
+                        w.db_bytes.median += 200e6
                     }
                 }),
             ),
             (
                 "the value log does not grow",
-                Box::new(|days, w| w.value_bytes.min *= 1.0 + 0.04 * days),
+                Box::new(|days, w| w.value_bytes.median *= 1.0 + 0.04 * days),
             ),
             (
                 "the bytes allocated with the checkpoints do not grow",
-                Box::new(|days, w| w.disk_bytes.min *= 1.0 + 0.04 * days),
+                Box::new(|days, w| w.disk_bytes.median *= 1.0 + 0.04 * days),
             ),
             (
                 "log held within max_log_held",
@@ -1218,23 +1219,26 @@ mod tests {
             ("the load was held", Box::new(|_, w| w.blocks = 80_000)),
             (
                 "resident memory",
-                Box::new(|days, w| w.rss_bytes.min += 40e6 * days),
+                Box::new(|days, w| w.rss_bytes.median += 40e6 * days),
             ),
             (
                 "resident memory",
                 Box::new(move |_, w| {
                     if last_hour(w) {
-                        w.rss_bytes.min += 1024.0 * MIB
+                        w.rss_bytes.median += 1024.0 * MIB
                     }
                 }),
             ),
             ("descriptors", Box::new(|_, w| w.fd_headroom.min = -1.0)),
-            ("descriptors", Box::new(|days, w| w.fds.min += 10.0 * days)),
+            (
+                "descriptors",
+                Box::new(|days, w| w.fds.median += 10.0 * days),
+            ),
             (
                 "descriptors",
                 Box::new(move |_, w| {
                     if last_hour(w) {
-                        w.fds.min += 30.0
+                        w.fds.median += 30.0
                     }
                 }),
             ),
@@ -1299,8 +1303,8 @@ mod tests {
         let middle = |w: &Window| (3.0 * DAY..5.0 * DAY).contains(&w.start_s);
         let mut windows = steady();
         for window in windows.iter_mut().filter(|w| middle(w)) {
-            window.value_bytes.min += 2e9;
-            window.db_bytes.min += 2e9;
+            window.value_bytes.median += 2e9;
+            window.db_bytes.median += 2e9;
         }
         let broken_now = broken(&bounds(&header(25.0), &windows, done().as_ref(), false));
         assert_eq!(
@@ -1318,6 +1322,7 @@ mod tests {
         let late = windows.iter_mut().find(|w| w.index == 160).unwrap();
         late.db_bytes.mean = 2e9;
         late.db_bytes.max = 12e9;
+        late.db_bytes.min = 0.5e9;
         assert_eq!(
             Verdict::of(&bounds_of(header(25.0), windows)),
             Verdict::Pass
@@ -1374,10 +1379,10 @@ mod tests {
         for window in &mut windows {
             if window.index % 6 == 2 {
                 window.long_held = true;
-                window.db_bytes.min = 30e9;
-                window.disk_bytes.min = 31e9;
-                window.rss_bytes.min = 700e6;
-                window.fds.min = 600.0;
+                window.db_bytes.median = 30e9;
+                window.disk_bytes.median = 31e9;
+                window.rss_bytes.median = 700e6;
+                window.fds.median = 600.0;
                 window.block_ms.p99 = 4.0;
             }
         }
@@ -1385,7 +1390,7 @@ mod tests {
         assert_eq!(Verdict::of(&healthy), Verdict::Pass, "{healthy:#?}");
         // The same line over every window would lean past the bound.
         let all: Vec<(f64, f64)> = (windows.iter().filter(|w| w.start_s >= DAY))
-            .map(|w| ((w.start_s + w.end_s) / 2.0, w.db_bytes.min))
+            .map(|w| ((w.start_s + w.end_s) / 2.0, w.db_bytes.median))
             .collect();
         assert!(rise(&all).abs() > SIZE_GROWTH * 1e9, "{}", rise(&all));
         // One close that falls past a window's end in one cycle gives
@@ -1417,7 +1422,7 @@ mod tests {
             .iter_mut()
             .filter(|w| w.index % 6 == 4 && w.start_s >= 6.0 * DAY)
         {
-            window.db_bytes.min = 10e9;
+            window.db_bytes.median = 10e9;
         }
         assert_eq!(
             broken(&bounds_of(header(25.0), backlog)),
@@ -1426,7 +1431,7 @@ mod tests {
         // A hold's peak above the first day's peaks is growth.
         let last_holds = |w: &&mut Window| w.long_held && w.start_s >= 6.0 * DAY;
         for window in windows.iter_mut().filter(last_holds) {
-            window.db_bytes.min = 34e9;
+            window.db_bytes.median = 34e9;
         }
         assert_eq!(
             broken(&bounds_of(header(25.0), windows.clone())),
@@ -1434,7 +1439,7 @@ mod tests {
         );
         // So is a slower hold on the last day.
         for window in windows.iter_mut().filter(last_holds) {
-            window.db_bytes.min = 30e9;
+            window.db_bytes.median = 30e9;
             window.block_ms.p99 = 6.0;
         }
         assert_eq!(
