@@ -54,21 +54,20 @@
 //! **Dead space bounded**, all of:
 //!
 //! 1. The dead share of the segments, as the cleaner accounts it
-//!    (`Space::dead_percent`), on the median of a window's samples: at most
+//!    (`Space::dead_percent`), on the mean of a window's samples: at most
 //!    [`DEAD_SHARE_MEAN`] in every judged window that is not recovering,
 //!    and at most [`DEAD_SHARE_RECOVERING`] in every judged window. A
 //!    window is recovering when the long snapshot closed within it, or
-//!    when it begins less than one hold of the long snapshot after a
-//!    close. 20 is the
+//!    when it begins less than one window after a close. 20 is the
 //!    operator's bound (`docs/lignindb/operator/tuning.md`: 14 that the
 //!    cleaner leaves and 4 that wait for a table checkpoint, read after a
 //!    pass, with no reader on an old version). When the long snapshot
 //!    closes, what it held is freed at once: the trial run's samples read
-//!    80% dead for a few seconds and under 21% within a minute. That is
-//!    what the cleaner is given, not what it leaves, so a window is read on
-//!    its median, which those few samples do not move; the most of any
-//!    sample is reported. The cleaner catches up within the time the
-//!    snapshot was held, at the higher bound.
+//!    up to 84% dead in the first seconds and under 20% within 25 seconds
+//!    of each close. The window that holds the close, and the next, are
+//!    judged at the higher bound; with windows of ten minutes those
+//!    seconds add about two points to the mean. The most of any sample is
+//!    reported.
 //! 2. The bytes of the database's files (the checkpoints not counted), the
 //!    bytes of the value log's values, and the bytes allocated for the
 //!    database and its checkpoints (each file once) do not grow: for each,
@@ -685,24 +684,23 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
     let judged = &spans.judged;
     let mut found = run_bounds(header, windows, &spans, end, cut);
 
-    let hold = header.long_snapshot_s.1;
     let recovering = |w: &Window| {
         w.long_closed_at_s
-            .is_some_and(|closed| w.start_s < closed + hold)
+            .is_some_and(|closed| w.start_s < closed + header.window_s)
     };
     let binned = |value: fn(&Window) -> f64| Binned::of(&spans, header, end.is_some(), value);
     found.push(match judged.is_empty() {
         true => pending(DEAD, "dead share of the segments", NO_WINDOW),
         false => {
             let steady: Vec<&Window> = judged.iter().copied().filter(|w| !recovering(w)).collect();
-            let steady_most = most(&steady, |w| w.dead_percent.median).max(0.0);
-            let all_most = most(judged, |w| w.dead_percent.median);
+            let steady_most = most(&steady, |w| w.dead_percent.mean).max(0.0);
+            let all_most = most(judged, |w| w.dead_percent.mean);
             decided(
                 DEAD,
                 "dead share of the segments",
                 steady_most <= DEAD_SHARE_MEAN && all_most <= DEAD_SHARE_RECOVERING,
                 format!(
-                    "the most of the windows' medians {steady_most:.2}% outside the recovery after \
+                    "the most of the windows' means {steady_most:.2}% outside the recovery after \
                      the long snapshot (at most {DEAD_SHARE_MEAN}%, {} windows), {all_most:.2}% \
                      in all (at most {DEAD_SHARE_RECOVERING}%); the most of any sample {:.2}%",
                     steady.len(),
@@ -1182,11 +1180,11 @@ mod tests {
         let cases: Vec<(&str, Change)> = vec![
             (
                 "dead share of the segments",
-                Box::new(|_, w| w.dead_percent.median = 21.0),
+                Box::new(|_, w| w.dead_percent.mean = 21.0),
             ),
             (
                 "dead share of the segments",
-                Box::new(|_, w| w.dead_percent.median = 31.0),
+                Box::new(|_, w| w.dead_percent.mean = 31.0),
             ),
             (
                 "the database's files do not grow",
@@ -1456,22 +1454,30 @@ mod tests {
             if w.long_closed_at_s
                 .is_some_and(|closed| w.start_s < closed + 3_600.0)
             {
-                w.dead_percent.median = 26.0;
+                w.dead_percent.mean = 26.0;
             }
         });
         let changed = windows
             .iter()
-            .filter(|w| w.dead_percent.median == 26.0)
+            .filter(|w| w.dead_percent.mean == 26.0)
             .count();
         assert!(changed >= 20, "{changed} windows recover");
-        // The few seconds after a close, at 80% dead, move a window's mean
-        // and its most, not its median.
+        // The seconds after a close, at 84% dead, are within the higher
+        // bound of the window that holds it.
         let mut spiked = windows.clone();
         for window in spiked.iter_mut().filter(|w| w.index % 6 == 3) {
-            window.dead_percent.mean = 33.0;
+            window.dead_percent.mean = 22.0;
             window.dead_percent.max = 84.0;
         }
         assert_eq!(Verdict::of(&bounds_of(header(25.0), spiked)), Verdict::Pass);
+        // Half a steady window at 80% dead is not.
+        let mut half = steady();
+        half[101].dead_percent.median = 16.0;
+        half[101].dead_percent.mean = 48.0;
+        assert_eq!(
+            broken(&bounds_of(header(25.0), half)),
+            ["dead share of the segments"]
+        );
         assert_eq!(
             Verdict::of(&bounds_of(header(25.0), windows)),
             Verdict::Pass
