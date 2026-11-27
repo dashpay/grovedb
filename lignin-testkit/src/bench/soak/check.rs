@@ -58,16 +58,18 @@
 //!    [`DEAD_SHARE_MEAN`] in every judged window that is not recovering,
 //!    and at most [`DEAD_SHARE_RECOVERING`] in every judged window. A
 //!    window is recovering when the long snapshot closed within it, or
-//!    when it begins less than one window after a close. 20 is the
+//!    when it begins less than one hold of the long snapshot after a
+//!    close. 20 is the
 //!    operator's bound (`docs/lignindb/operator/tuning.md`: 14 that the
 //!    cleaner leaves and 4 that wait for a table checkpoint, read after a
 //!    pass, with no reader on an old version). When the long snapshot
 //!    closes, what it held is freed at once: the trial run's samples read
-//!    up to 84% dead in the first seconds and under 20% within 25 seconds
-//!    of each close. The window that holds the close, and the next, are
-//!    judged at the higher bound; with windows of ten minutes those
-//!    seconds add about two points to the mean. The most of any sample is
-//!    reported.
+//!    up to 84% dead in the first seconds after each close, under 21%
+//!    within a minute, and 19 to 21% for three minutes more after the first
+//!    of its two closes. A pile of a longer hold may take longer. The
+//!    windows of one hold after a close are judged at the higher bound;
+//!    with windows of ten minutes the first seconds add about two points
+//!    to a window's mean. The most of any sample is reported.
 //! 2. The bytes of the database's files (the checkpoints not counted), the
 //!    bytes of the value log's values, and the bytes allocated for the
 //!    database and its checkpoints (each file once) do not grow: for each,
@@ -684,9 +686,10 @@ pub fn bounds(header: &Header, windows: &[Window], end: Option<&End>, cut: bool)
     let judged = &spans.judged;
     let mut found = run_bounds(header, windows, &spans, end, cut);
 
+    let hold = header.long_snapshot_s.1;
     let recovering = |w: &Window| {
         w.long_closed_at_s
-            .is_some_and(|closed| w.start_s < closed + header.window_s)
+            .is_some_and(|closed| w.start_s < closed + hold)
     };
     let binned = |value: fn(&Window) -> f64| Binned::of(&spans, header, end.is_some(), value);
     found.push(match judged.is_empty() {
