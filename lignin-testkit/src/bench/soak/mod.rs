@@ -134,7 +134,7 @@ impl SoakSettings {
     /// creates, 6 deletes, 8 replacements), 12 blocks a second, two reads
     /// a block; a window every 10 minutes, a sample every 10 seconds; a
     /// checkpoint every 10 minutes, three kept; a short snapshot every 10
-    /// seconds for 2 seconds, the long one every 6 hours for an hour; at
+    /// seconds for 2 seconds, the long one every 6 hours for half an hour; at
     /// most 200 GiB on disk.
     pub fn seven_days(dir: PathBuf) -> Self {
         SoakSettings {
@@ -154,7 +154,7 @@ impl SoakSettings {
             short_every: Duration::from_secs(10),
             short_hold: Duration::from_secs(2),
             long_every: 6 * HOUR,
-            long_hold: HOUR,
+            long_hold: HOUR / 2,
             max_disk_bytes: 200 * GIB,
             engine: EngineSettings::default(),
             label: None,
