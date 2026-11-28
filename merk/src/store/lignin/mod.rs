@@ -410,7 +410,7 @@ impl Loose {
         let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match unlinked {
             true => keys.insert(key.to_vec()),
-            false => keys.remove(key),
+            false => !keys.is_empty() && keys.remove(key),
         };
     }
 }
@@ -800,9 +800,7 @@ impl<'db> LigninNodeStore<'db> {
             };
             self.held.loose.set(key, node.unlinked);
             let mut reads = self.held.reads.borrow_mut();
-            if !reads.contains_key(key) {
-                reads.insert(NodeKey::new(key), node.location);
-            }
+            reads.entry(NodeKey::new(key)).or_insert(node.location);
             self.note_tree(key, node.value.as_deref());
             return Ok(Some(node));
         }
