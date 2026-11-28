@@ -8,7 +8,6 @@ use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_no_add, storage_cost::removal::StorageRemovedBytes,
     CostResult, CostsExt,
 };
-use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
 use grovedb_merk::store::{NodeChangeSet, NodeStore};
 use grovedb_merk::{
     element::{costs::ElementCostExtensions, delete::ElementDeleteFromStorageExtensions},
@@ -17,10 +16,11 @@ use grovedb_merk::{
 use grovedb_path::{SubtreePath, SubtreePathBuilder};
 use grovedb_version::version::GroveVersion;
 
-use super::DeleteOptions;
+use super::{DeleteOptions, Deleted};
 use crate::{
     bidirectional_references,
     merk_cache::MerkCache,
+    propagation,
     util::visitor::{GroveVisitor, Visit, WalkResult},
     Element, Engine, Error, GroveDb, Transaction,
 };
@@ -44,7 +44,7 @@ impl<E: Engine> GroveDb<E> {
         >,
         batch: &E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         self.delete_with_backward_references_v2(
             path,
             key,
@@ -74,7 +74,7 @@ impl<E: Engine> GroveDb<E> {
         >,
         batch: &E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         let mut cost = Default::default();
 
         let merk = cost_return_on_error!(
@@ -120,14 +120,21 @@ impl<E: Engine> GroveDb<E> {
         // A populated subtree is scanned for participants to maintain only
         // when the caller says there may be some; a `DontCheck` removal
         // takes the ordinary route, whose cleanup walk checks the claim on
-        // the elements it decodes anyway.
+        // the elements it decodes anyway. Whether the subtree is populated
+        // is asked of its boundary while its host is behind.
         let descendants_need_maintenance = if options.backwards_references.should_check()
             && element.is_any_tree()
             && !element.uses_non_merk_data_storage()
-            && element
-                .root_key_and_tree_type()
-                .is_some_and(|(root, _)| root.is_some())
-        {
+            && cost_return_on_error_no_add!(
+                cost,
+                propagation::operations::hosted_merk_has_a_node(
+                    &self.db,
+                    &path.derive_owned_with_child(key).to_vec(),
+                    &element,
+                    transaction,
+                    grove_version,
+                )
+            ) {
             !cost_return_on_error!(
                 &mut cost,
                 self.backward_reference_participants(
@@ -201,7 +208,7 @@ impl<E: Engine> GroveDb<E> {
                     ))
                     .wrap_with_cost(cost)
                 } else {
-                    Ok(false).wrap_with_cost(cost)
+                    Ok(Deleted::Nothing).wrap_with_cost(cost)
                 };
             }
 
@@ -269,7 +276,7 @@ impl<E: Engine> GroveDb<E> {
             deletion_batch
                 .into_iter()
                 .for_each(|b| batch.merge_overwriting(b));
-            Ok(true).wrap_with_cost(cost)
+            Ok(Deleted::Host).wrap_with_cost(cost)
         } else {
             // A non-tree element deletion was requested. The removed element
             // must be loaded for possible references propagation:
@@ -311,7 +318,7 @@ impl<E: Engine> GroveDb<E> {
             // Fill the provided batch with what we ended up with after
             // deletion using the cache:
             cost_return_on_error!(&mut cost, cache.finish_prepared());
-            Ok(true).wrap_with_cost(cost)
+            Ok(Deleted::Element).wrap_with_cost(cost)
         }
     }
 }

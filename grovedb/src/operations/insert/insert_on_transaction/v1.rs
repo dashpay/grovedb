@@ -5,7 +5,6 @@
 //! parent propagation share that cache until the atomic batch is complete.
 
 use crate::operations::indexed_tree::reject_generic_write_into_indexed_primary;
-use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
 use std::collections::HashMap;
 
 use grovedb_costs::{cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt};
@@ -13,14 +12,14 @@ use grovedb_merk::element::{costs::ElementCostExtensions, insert::Delta};
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 
-use super::super::InsertOptions;
+use super::{super::InsertOptions, PutOver};
 use crate::{
     bidirectional_references::{
         basic_sectioned_removal, check_carried_referrers_fit,
         process_bidirectional_reference_insertion, process_update_element_with_backward_references,
     },
     merk_cache::MerkCache,
-    Element, Engine, Error, GroveDb, Transaction,
+    propagation, Element, Engine, Error, GroveDb, Transaction,
 };
 
 pub(super) fn insert_on_transaction<'db, 'b, B: AsRef<[u8]>, E: Engine>(
@@ -32,7 +31,7 @@ pub(super) fn insert_on_transaction<'db, 'b, B: AsRef<[u8]>, E: Engine>(
     transaction: &Transaction<'db, E>,
     batch: &E::Batch,
     grove_version: &GroveVersion,
-) -> CostResult<(), Error> {
+) -> CostResult<PutOver, Error> {
     if element.is_wrapped() && element.underlying().supports_backward_references() {
         return Err(Error::InvalidInput(
             "backward-references elements cannot be wrapped",
@@ -99,17 +98,27 @@ pub(super) fn insert_on_transaction<'db, 'b, B: AsRef<[u8]>, E: Engine>(
         ))
         .wrap_with_cost(cost);
     }
+    let put_over = PutOver::of(previous.as_ref());
     // Replacing a populated subtree reads none of its contents: scan it for
     // participants when the caller says there may be some, trust the
-    // caller otherwise.
-    if options.backwards_references.should_check()
-        && previous.as_ref().is_some_and(|old| {
-            old.is_any_tree()
-                && !old.uses_non_merk_data_storage()
-                && old
-                    .root_key_and_tree_type()
-                    .is_some_and(|(root, _)| root.is_some())
-        })
+    // caller otherwise. Whether it is populated is asked of the subtree's
+    // boundary while its host is behind.
+    let replaces_a_merk =
+        (previous.as_ref()).filter(|old| old.is_any_tree() && !old.uses_non_merk_data_storage());
+    let replaces_a_populated_merk = match replaces_a_merk {
+        Some(old) if options.backwards_references.should_check() => cost_return_on_error_no_add!(
+            cost,
+            propagation::operations::hosted_merk_has_a_node(
+                &db.db,
+                &path.derive_owned_with_child(key).to_vec(),
+                old,
+                transaction,
+                grove_version,
+            )
+        ),
+        _ => false,
+    };
+    if replaces_a_populated_merk
         && !cost_return_on_error!(
             &mut cost,
             db.backward_reference_participants(
@@ -150,7 +159,7 @@ pub(super) fn insert_on_transaction<'db, 'b, B: AsRef<[u8]>, E: Engine>(
             &mut cost,
             db.propagate_changes_with_transaction(merks, path, transaction, batch, grove_version,)
         );
-        return Ok(()).wrap_with_cost(cost);
+        return Ok(put_over).wrap_with_cost(cost);
     }
     let cache = MerkCache::with_prepared_merk(
         db,
@@ -216,5 +225,5 @@ pub(super) fn insert_on_transaction<'db, 'b, B: AsRef<[u8]>, E: Engine>(
         }
     }
     cost_return_on_error!(&mut cost, cache.finish_prepared());
-    Ok(()).wrap_with_cost(cost)
+    Ok(put_over).wrap_with_cost(cost)
 }

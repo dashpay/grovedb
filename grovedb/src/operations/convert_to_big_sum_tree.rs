@@ -24,7 +24,11 @@ use crate::{
         indexed_tree::{validate_indexed_child_for_variant, SecondaryRowWrites},
         insert::check_wide_sum_tree_creation,
     },
-    util::{check_v1_slot_enabled, validate_path_segment_lengths, TxRef, MAX_KEY_LENGTH},
+    propagation,
+    util::{
+        check_v1_slot_enabled, subtree_path_with_key, validate_path_segment_lengths, TxRef,
+        MAX_KEY_LENGTH,
+    },
     Element, Engine, Error, GroveDb, TransactionArg,
 };
 
@@ -143,6 +147,20 @@ impl<E: Engine> GroveDb<E> {
 
         let tx = TxRef::new(&self.db, transaction);
         let batch = E::Batch::default();
+
+        // The conversion holds the tree's element to what the tree has and
+        // writes it again, and the element is behind while a write stopped
+        // at or under the tree.
+        cost_return_on_error_no_add!(
+            cost,
+            propagation::operations::refuse_while_marked(
+                &self.db,
+                &subtree_path_with_key(&path, key),
+                "the conversion of a tree to its counterpart with a 128-bit sum",
+                tx.as_ref(),
+                grove_version,
+            )
+        );
 
         let mut parent_merk = cost_return_on_error!(
             &mut cost,

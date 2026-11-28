@@ -37,6 +37,7 @@
 //! are free (SP2, SP3, SP6).
 
 mod finalize;
+pub(crate) mod operations;
 pub(crate) mod record;
 #[cfg(all(test, feature = "full", grovedb_test_engine))]
 mod tests;

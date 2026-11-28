@@ -64,15 +64,44 @@ use grovedb_costs::{
     CostResult,
 };
 #[cfg(feature = "engine_generic")]
-use grovedb_merk::{Error as MerkError, MerkOptions};
+use grovedb_costs::{CostsExt, OperationCost};
+#[cfg(feature = "engine_generic")]
+use grovedb_merk::{
+    element::tree_type::ElementTreeTypeExtensions, Error as MerkError, MerkOptions,
+};
 use grovedb_path::SubtreePath;
 use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
 #[cfg(feature = "engine_generic")]
 pub use pending_operations::PendingOperations;
 
+#[cfg(feature = "engine_generic")]
+use crate::propagation;
 use crate::util::TxRef;
 #[cfg(feature = "engine_generic")]
 use crate::{Element, ElementFlags, Error, GroveDb, Transaction, TransactionArg};
+
+/// What a delete took out of the Merk it was asked to delete from.
+#[cfg(feature = "engine_generic")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Deleted {
+    /// Nothing: a tree that is not empty, which the options keep.
+    Nothing,
+    /// An element that hosts no subtree.
+    Element,
+    /// A tree element, with the subtree it hosted.
+    Host,
+}
+
+#[cfg(feature = "engine_generic")]
+impl Deleted {
+    /// What a delete that took `element` took.
+    pub(crate) fn of(element: &Element) -> Self {
+        match element.tree_type() {
+            Some(_) => Deleted::Host,
+            None => Deleted::Element,
+        }
+    }
+}
 
 #[cfg(feature = "engine_generic")]
 #[derive(Clone)]
@@ -197,13 +226,14 @@ impl<E: Engine> GroveDb<E> {
 
         let options = options.unwrap_or_default();
         let batch = E::Batch::default();
+        let path: SubtreePath<B> = path.into();
 
         let mut cost = Default::default();
 
-        cost_return_on_error!(
+        let deleted = cost_return_on_error!(
             &mut cost,
             self.delete_internal_on_transaction(
-                path.into(),
+                path.clone(),
                 key,
                 &options,
                 tx.as_ref(),
@@ -216,15 +246,41 @@ impl<E: Engine> GroveDb<E> {
                 &batch,
                 grove_version,
             )
-            .map_ok(|_| ())
         );
 
         cost_return_on_error!(
             &mut cost,
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
+        cost_return_on_error!(
+            &mut cost,
+            self.take_marks_of_deleted(deleted, &path, key, tx.as_ref(), grove_version)
+        );
 
         tx.commit_finalized(grove_version).add_cost(cost)
+    }
+
+    /// A delete that took a tree element took the host of a subtree, and
+    /// the marks at and under that subtree go with it, once the delete is
+    /// applied (`docs/lignindb/cost-model.md`, SP6).
+    fn take_marks_of_deleted<B: AsRef<[u8]>>(
+        &self,
+        deleted: Deleted,
+        path: &SubtreePath<B>,
+        key: &[u8],
+        transaction: &Transaction<'_, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        match deleted {
+            Deleted::Host => propagation::operations::take_marks_of_host(
+                &self.db,
+                path,
+                key,
+                transaction,
+                grove_version,
+            ),
+            Deleted::Nothing | Deleted::Element => Ok(()).wrap_with_cost(OperationCost::default()),
+        }
     }
 
     /// Delete element with sectional storage function.
@@ -279,10 +335,10 @@ impl<E: Engine> GroveDb<E> {
 
         let mut cost = Default::default();
 
-        cost_return_on_error!(
+        let deleted = cost_return_on_error!(
             &mut cost,
             self.delete_internal_on_transaction(
-                path,
+                path.clone(),
                 key,
                 &options,
                 tx.as_ref(),
@@ -311,6 +367,10 @@ impl<E: Engine> GroveDb<E> {
         cost_return_on_error!(
             &mut cost,
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
+        );
+        cost_return_on_error!(
+            &mut cost,
+            self.take_marks_of_deleted(deleted, &path, key, tx.as_ref(), grove_version)
         );
 
         tx.commit_finalized(grove_version).add_cost(cost)
@@ -353,11 +413,12 @@ impl<E: Engine> GroveDb<E> {
 
         let batch = E::Batch::default();
         let tx = TxRef::new(&self.db, transaction);
+        let path: SubtreePath<B> = path.into();
 
-        let result = cost_return_on_error!(
+        let deleted = cost_return_on_error!(
             &mut cost,
             self.delete_if_empty_tree_with_sectional_storage_function(
-                path.into(),
+                path.clone(),
                 key,
                 tx.as_ref(),
                 &mut |_, removed_key_bytes, removed_value_bytes| {
@@ -375,9 +436,13 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
+        cost_return_on_error!(
+            &mut cost,
+            self.take_marks_of_deleted(deleted, &path, key, tx.as_ref(), grove_version)
+        );
 
         tx.commit_finalized(grove_version)
-            .map_ok(|_| result)
+            .map_ok(|_| deleted != Deleted::Nothing)
             .add_cost(cost)
     }
 
@@ -397,7 +462,7 @@ impl<E: Engine> GroveDb<E> {
         >,
         batch: &E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         check_grovedb_v0_with_cost!(
             "delete_if_empty_tree_with_sectional_storage_function",
             grove_version

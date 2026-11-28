@@ -48,7 +48,7 @@ use grovedb_storage::{
 };
 use grovedb_version::version::GroveVersion;
 
-use super::super::DeleteOptions;
+use super::super::{DeleteOptions, Deleted};
 use crate::{Element, Engine, Error, GroveDb, Transaction};
 
 impl<E: Engine> GroveDb<E> {
@@ -71,7 +71,7 @@ impl<E: Engine> GroveDb<E> {
         >,
         batch: &E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         let mut cost = OperationCost::default();
 
         let element = cost_return_on_error!(
@@ -136,7 +136,7 @@ impl<E: Engine> GroveDb<E> {
                     ))
                     .wrap_with_cost(cost)
                 } else {
-                    Ok(false).wrap_with_cost(cost)
+                    Ok(Deleted::Nothing).wrap_with_cost(cost)
                 };
             }
 
@@ -350,6 +350,6 @@ impl<E: Engine> GroveDb<E> {
             );
         }
 
-        Ok(true).wrap_with_cost(cost)
+        Ok(Deleted::of(&element)).wrap_with_cost(cost)
     }
 }

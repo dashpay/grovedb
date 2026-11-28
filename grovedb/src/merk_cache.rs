@@ -6,7 +6,9 @@ use std::{
     ptr::NonNull,
 };
 
-use grovedb_costs::{cost_return_on_error, CostResult, CostsExt};
+use grovedb_costs::{
+    cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
+};
 use grovedb_merk::{
     element::{
         costs::ElementCostExtensions, get::ElementFetchFromStorageExtensions,
@@ -17,7 +19,7 @@ use grovedb_merk::{
 use grovedb_path::SubtreePathBuilder;
 use grovedb_version::version::GroveVersion;
 
-use crate::{engine::EngineBatch, Element, Engine, Error, GroveDb, Transaction};
+use crate::{engine::EngineBatch, propagation, Element, Engine, Error, GroveDb, Transaction};
 
 type TxMerk<'db, E> = Merk<<E as Engine>::Subtree<'db>>;
 
@@ -65,6 +67,10 @@ fn failed_merk() -> Error {
 /// when it grows, which leaves the entry where it is.
 struct CachedSubtree<'db, E: Engine> {
     taken: Cell<bool>,
+    /// Whether a closure had the subtree to write. The end of a cache whose
+    /// writes stop at stop points leaves such a subtree at its stop point,
+    /// and one that was only read as it is.
+    written: Cell<bool>,
     subtree: UnsafeCell<Subtree<'db, E>>,
 }
 
@@ -141,6 +147,7 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
         let subtrees = unsafe { &mut *self.subtrees.get() };
         subtrees.push(Box::new(CachedSubtree {
             taken: Cell::new(false),
+            written: Cell::new(false),
             subtree: UnsafeCell::new(subtree),
         }));
         NonNull::from(&**subtrees.last().expect("an entry was pushed"))
@@ -178,16 +185,38 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
         }
     }
 
+    /// The batch every Merk of the cache stages its writes in.
+    fn shared_batch(&self) -> &'db E::Batch {
+        // SAFETY: batch is allocated on the heap and we use only shared
+        // references, so as long as the `Box` allocation
+        // outlives those references we're safe,
+        // and it will outlive because Merks are dropped first.
+        self.external_batch.unwrap_or_else(|| unsafe {
+            (&*self.batch as *const E::Batch)
+                .as_ref()
+                .expect("`Box` is never null")
+        })
+    }
+
     /// Open Merk using data from parent subtree, returning errors in case
     /// parent element isn't a subtree.
     ///
     /// If there is no parent subtree in the cache `None` will be returned
     /// instead of Merk.
+    ///
+    /// The read of the element in the parent is made to open the Merk and
+    /// for nothing else, so it is charged what the rules of the grove
+    /// version say of the read of a host at an open: as it is made, or
+    /// nothing (`cost-model.md`, SP2). While the host is behind, the Merk is
+    /// opened by what its boundary names, unless the cache holds the
+    /// subtree as deleted: `host_replaced` says that the element in the
+    /// parent was put there after the boundary was left.
     fn try_open_merk_using_cached_parent<'m>(
         &self,
         merks: &'m Merks<'db, 'b, B, E>,
         batch: &'db E::Batch,
         path: SubtreePathBuilder<'b, B>,
+        host_replaced: bool,
     ) -> CostResult<Option<TxMerk<'db, E>>, Error> {
         let Some((parent_merk, parent_key)) =
             path.derive_parent_owned()
@@ -206,19 +235,33 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
         let parent_merk = unsafe { parent_merk.as_ref() };
         parent_merk.assert_not_taken();
 
-        let mut cost = Default::default();
+        let mut cost = OperationCost::default();
+        let model = cost_return_on_error_no_add!(cost, propagation::rules(self.version));
         let merk = match unsafe { &*parent_merk.subtree.get() } {
             Subtree::LoadedMerk(merk) => {
-                if let Some((root_key, tree_type)) = cost_return_on_error!(
-                    &mut cost,
-                    Element::get(merk, parent_key, true, self.version)
-                        .map_ok(|element| element.root_key_and_tree_type_owned())
-                        .map_err(|e| match e {
-                            grovedb_merk::error::Error::PathKeyNotFound(s) =>
-                                Error::PathKeyNotFound(s),
-                            e => Error::MerkError(e),
-                        })
-                ) {
+                let mut host_read = OperationCost::default();
+                let named = Element::get(merk, parent_key, true, self.version)
+                    .map_ok(|element| element.root_key_and_tree_type_owned())
+                    .map_err(|e| match e {
+                        grovedb_merk::error::Error::PathKeyNotFound(s) => Error::PathKeyNotFound(s),
+                        e => Error::MerkError(e),
+                    })
+                    .unwrap_add_cost(&mut host_read);
+                cost += model.host_read_at_open(host_read);
+                if let Some(named) = cost_return_on_error_no_add!(cost, named) {
+                    let left = match host_replaced {
+                        true => None,
+                        false => cost_return_on_error_no_add!(
+                            cost,
+                            propagation::operations::opened_by(
+                                &self.db.db,
+                                &path.to_vec(),
+                                self.tx,
+                                self.version,
+                            )
+                        ),
+                    };
+                    let (root_key, tree_type) = left.unwrap_or(named);
                     let storage = self
                         .db
                         .db
@@ -270,15 +313,7 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
                 .expect("`UnsafeCell` is never null")
         };
 
-        // SAFETY: batch is allocated on the heap and we use only shared
-        // references, so as long as the `Box` allocation
-        // outlives those references we're safe,
-        // and it will outlive because Merks are dropped first.
-        let batch = self.external_batch.unwrap_or_else(|| unsafe {
-            (&*self.batch as *const E::Batch)
-                .as_ref()
-                .expect("`Box` is never null")
-        });
+        let batch = self.shared_batch();
 
         // SAFETY, for each use of an entry below: an entry is on the heap for
         // as long as the cache lives, and only `propagate_subtrees`, which
@@ -304,7 +339,7 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
             if deleted {
                 match cost_return_on_error!(
                     &mut cost,
-                    self.try_open_merk_using_cached_parent(merks, batch, path)
+                    self.try_open_merk_using_cached_parent(merks, batch, path, true)
                 ) {
                     Some(merk) => {
                         // Parent data indicates that Merk was re-inserted
@@ -329,7 +364,7 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
             // cached parent if it is present:
             match cost_return_on_error!(
                 &mut cost,
-                self.try_open_merk_using_cached_parent(merks, batch, path.clone())
+                self.try_open_merk_using_cached_parent(merks, batch, path.clone(), false)
             ) {
                 Some(merk) => match merks.entry(path) {
                     Entry::Vacant(e) => *e.insert(self.keep(Subtree::LoadedMerk(merk))),
@@ -391,6 +426,7 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
         Ok(MerkHandle {
             merk: entry.subtree.get(),
             taken_handle: &entry.taken,
+            written: &entry.written,
             batch: self.external_batch.unwrap_or(&self.batch),
         })
         .wrap_with_cost(cost)
@@ -410,7 +446,7 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
     }
 
     fn propagate_subtrees(&mut self) -> CostResult<(), Error> {
-        let mut cost = Default::default();
+        let mut cost = OperationCost::default();
 
         // SAFETY, here and in the loop: the cache has itself to itself, so
         // no handle is alive but the one the loop takes for a parent, which
@@ -420,6 +456,10 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
             .any(|cached| matches!(unsafe { &*cached.as_ref().subtree.get() }, Subtree::Failed))
         {
             return Err(failed_merk()).wrap_with_cost(cost);
+        }
+
+        if cost_return_on_error_no_add!(cost, propagation::writes_stop(self.version)) {
+            return self.stop_subtrees();
         }
 
         // This relies on [SubtreePath]'s ordering implementation to put the deepest
@@ -477,6 +517,76 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
         Ok(()).wrap_with_cost(cost)
     }
 
+    /// The end of a cache whose writes stop at stop points: each Merk that
+    /// a closure had to write is left at its stop point, for a finalize to
+    /// carry, and no Merk above one is opened (`cost-model.md`, SP1, SP3).
+    ///
+    /// The cache carries no Merk into an indexed tree, on any grove
+    /// version: a Merk that is the primary of one, or that is under one, is
+    /// refused here as the carry to the root refuses it, whether it was
+    /// written or read.
+    fn stop_subtrees(&mut self) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        let batch = self.shared_batch();
+
+        // SAFETY, here and in the loop: as in `propagate_subtrees`, the
+        // cache has itself to itself.
+        //
+        // A Merk under a subtree that the cache holds as deleted went with
+        // its host, and has no stop point.
+        let deleted: Vec<Vec<Vec<u8>>> = (self.merks.get_mut().iter())
+            .filter(|(_, cached)| {
+                matches!(unsafe { &*cached.as_ref().subtree.get() }, Subtree::Deleted)
+            })
+            .map(|(path, _)| path.to_vec())
+            .collect();
+
+        while let Some((path, cached)) = self.merks.get_mut().pop_first() {
+            let entry = unsafe { cached.as_ref() };
+            let subtree = unsafe { &mut *entry.subtree.get() };
+            let Subtree::LoadedMerk(merk) = std::mem::replace(subtree, Subtree::Deleted) else {
+                continue;
+            };
+            let path = path.to_vec();
+            // The root Merk has no host, and nothing is left for it (SP3).
+            if path.is_empty() || deleted.iter().any(|gone| path.starts_with(gone)) {
+                continue;
+            }
+            let stop_depth = cost_return_on_error_no_add!(
+                cost,
+                propagation::stop_depth(&self.db.db, &path, self.tx, self.version)
+            );
+            if stop_depth < path.len() {
+                return Err(Error::NotSupported(
+                    "live backward-reference maintenance below indexed primaries requires a full batch".to_owned(),
+                ))
+                .wrap_with_cost(cost);
+            }
+            if merk.tree_type.is_indexed_primary() {
+                return Err(Error::InvalidPath(
+                    "can only propagate on tree items".to_owned(),
+                ))
+                .wrap_with_cost(cost);
+            }
+            if entry.written.get() {
+                cost_return_on_error!(
+                    &mut cost,
+                    propagation::stop_at_merk(
+                        &self.db.db,
+                        &merk,
+                        &path,
+                        Vec::new(),
+                        batch,
+                        self.tx,
+                        self.version,
+                    )
+                );
+            }
+        }
+
+        Ok(()).wrap_with_cost(cost)
+    }
+
     /// Finalize automatic maintenance into the caller-owned batch.
     pub(crate) fn finish_prepared(mut self) -> CostResult<(), Error> {
         self.propagate_subtrees()
@@ -487,6 +597,8 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
 pub(crate) struct MerkHandle<'db, 'c, E: Engine> {
     merk: *mut Subtree<'db, E>,
     taken_handle: &'c Cell<bool>,
+    /// Set once a closure had the Merk to write.
+    written: &'c Cell<bool>,
     /// The cache's shared batch, so every `for_merk` call can mark itself
     /// as a new operation (see [`StorageBatch::next_operation`]).
     batch: &'c E::Batch,
@@ -544,6 +656,9 @@ impl<'db, E: Engine> MerkHandle<'db, '_, E> {
         }
 
         self.taken_handle.set(true);
+        if writes {
+            self.written.set(true);
+        }
 
         // Every closure is one Merk operation sharing the cache's batch.
         // Marking the boundary lets a later operation's delete supersede an

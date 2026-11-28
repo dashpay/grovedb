@@ -1172,6 +1172,19 @@ impl<E: Engine> GroveDb<E> {
                 .wrap_with_cost(cost);
             }
         };
+        // The repair opens every secondary by the root the tree's element
+        // names and writes the element again, and the element is behind
+        // while a write stopped at the tree.
+        cost_return_on_error_no_add!(
+            cost,
+            crate::propagation::operations::refuse_while_marked(
+                &self.db,
+                &path.to_vec(),
+                "the repair of the secondaries of an indexed tree",
+                transaction,
+                grove_version,
+            )
+        );
 
         // 1. Open the primary and confirm it is an indexed primary of any
         //    variant.
@@ -1849,6 +1862,7 @@ impl<E: Engine> GroveDb<E> {
             ))
             .wrap_with_cost(cost);
         };
+        let primary_path = path.to_vec();
         let parent_prefix = build_prefix(parent_path.clone()).unwrap_add_cost(&mut cost);
         let primary_prefix = build_prefix(path).unwrap_add_cost(&mut cost);
         let secondary_prefix = secondary_prefix_for(&primary_prefix, axis_storage_tag(axis))
@@ -1886,6 +1900,20 @@ impl<E: Engine> GroveDb<E> {
             cost,
             axis_secondary_root_key_from_element(axis, &element)
         );
+        // While the tree's element is behind, the root of the secondary is
+        // the one the tree's boundary names: a record of this transaction,
+        // which no other writer of the tree changes.
+        let secondary_root_key = cost_return_on_error_no_add!(
+            cost,
+            crate::propagation::operations::secondary_root_left(
+                &self.db,
+                &primary_path,
+                axis.tag(),
+                tx_ref,
+                grove_version,
+            )
+        )
+        .unwrap_or(secondary_root_key);
         let view = E::retarget_cursor(view, secondary_prefix);
         // A cursor that could not be pointed at the secondary shows no
         // record, as the cursor of an empty secondary does.
@@ -3401,7 +3429,23 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             Element::get(&parent_merk, indexed_key, true, grove_version).map_err(Error::MerkError)
         );
-        axis_secondary_root_key_from_element(axis, &element).wrap_with_cost(cost)
+        let named = cost_return_on_error_no_add!(
+            cost,
+            axis_secondary_root_key_from_element(axis, &element)
+        );
+        // While the tree's element is behind, the root of the secondary is
+        // the one the tree's boundary names.
+        let left = cost_return_on_error_no_add!(
+            cost,
+            crate::propagation::operations::secondary_root_left(
+                &self.db,
+                &path.to_vec(),
+                axis.tag(),
+                transaction,
+                grove_version,
+            )
+        );
+        Ok(left.unwrap_or(named)).wrap_with_cost(cost)
     }
 
     /// Delete an item from a `CountIndexedTree` element. Removes the

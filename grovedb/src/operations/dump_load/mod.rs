@@ -51,7 +51,7 @@ use grovedb_version::version::GroveVersion;
 
 use self::format::{DumpReader, DumpWriter, Keyspace};
 use crate::{
-    engine::SubtreeHandle, util::TxRef, Element, Engine, Error, GroveDb, Transaction,
+    engine::SubtreeHandle, propagation, util::TxRef, Element, Engine, Error, GroveDb, Transaction,
     TransactionArg,
 };
 
@@ -366,16 +366,28 @@ impl<E: Engine> GroveDb<E> {
         W: Write,
     {
         let path: SubtreePath<B> = path.into();
+        let subtree = path.derive_owned_with_child(key);
         let pinned;
         let tx = match transaction {
-            Some(transaction) => transaction,
+            Some(transaction) => {
+                // A dump states the element that hosts the subtree, which
+                // is behind while a write stopped at or under the subtree,
+                // and would carry the boundary of that write.
+                propagation::operations::refuse_while_marked(
+                    &self.db,
+                    &subtree.to_vec(),
+                    "the dump of a subtree",
+                    transaction,
+                    grove_version,
+                )?;
+                transaction
+            }
             None => {
                 pinned = self.db.start_snapshot_read_transaction();
                 &pinned
             }
         };
         let element = self.dumped_element(path.clone(), key, tx, grove_version)?;
-        let subtree = path.derive_owned_with_child(key);
         let handle = self.db.subtree((&subtree).into(), None, tx).unwrap();
         let named = if element.uses_non_merk_data_storage() {
             element.non_merk_entry_count() != Some(0)
@@ -462,6 +474,15 @@ impl<E: Engine> GroveDb<E> {
             records[keyspace as usize - 1].push((key, value));
         }
         let [data, aux, roots, meta] = records;
+        // A boundary is a record of a transaction that is not finalized,
+        // which no dump is made of. Loaded, it would say what the subtree
+        // is opened by in the place of the element.
+        let meta_keys = meta.iter().map(|(key, _)| key.as_slice());
+        if propagation::operations::holds_a_boundary(meta_keys, grove_version)? {
+            return Err(DumpLoadError::Malformed(
+                "a meta record of the dump is the boundary of a stop point",
+            ));
+        }
         let flat = element.uses_non_merk_data_storage();
         let (merk_nodes, flat_records) = if flat || data.is_empty() {
             (None, data)
@@ -483,13 +504,22 @@ impl<E: Engine> GroveDb<E> {
         }
 
         let tx = TxRef::new(&self.db, transaction);
+        let subtree = path.derive_owned_with_child(key);
+        // The load is into a subtree that holds nothing, under an element
+        // that says so. An element that is behind says nothing of it.
+        propagation::operations::refuse_while_marked(
+            &self.db,
+            &subtree.to_vec(),
+            "the load of a subtree",
+            tx.as_ref(),
+            grove_version,
+        )?;
         let target = self.dumped_element(path.clone(), key, tx.as_ref(), grove_version)?;
         if target.tree_type() != element.tree_type() {
             return Err(DumpLoadError::Refused(
                 "the element is a tree of another type than the dumped one",
             ));
         }
-        let subtree = path.derive_owned_with_child(key);
         let look = self
             .db
             .subtree((&subtree).into(), None, tx.as_ref())

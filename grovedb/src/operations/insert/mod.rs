@@ -9,6 +9,7 @@ use grovedb_path::SubtreePath;
 use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
 
 use crate::{
+    propagation,
     util::{check_v1_slot_enabled, TxRef, MAX_KEY_LENGTH},
     Element, Engine, Error, GroveDb, TransactionArg,
 };
@@ -146,10 +147,10 @@ impl<E: Engine> GroveDb<E> {
 
         let tx = TxRef::new(&self.db, transaction);
 
-        cost_return_on_error!(
+        let put_over = cost_return_on_error!(
             &mut cost,
             self.insert_on_transaction(
-                subtree_path,
+                subtree_path.clone(),
                 key,
                 element,
                 options.unwrap_or_default(),
@@ -163,6 +164,21 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
+
+        // An element that was put over a tree element took the host of a
+        // subtree, and the marks at and under that subtree go with it.
+        if put_over.may_be_a_host() {
+            cost_return_on_error!(
+                &mut cost,
+                propagation::operations::take_marks_of_host(
+                    &self.db,
+                    &subtree_path,
+                    key,
+                    tx.as_ref(),
+                    grove_version,
+                )
+            );
+        }
 
         tx.commit_finalized(grove_version).add_cost(cost)
     }
