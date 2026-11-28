@@ -514,3 +514,90 @@ fn a_commit_to_another_merk_does_not_disturb_a_transaction_that_stopped() {
         }
     }
 }
+
+/// How often a node is handed to the engine under each key, by `writes`
+/// and then by a finalize, in a grove with a host that holds eight trees
+/// and, on `version`, one write into each of them.
+fn puts_of_a_host_of_many(
+    version: &'static grovedb_version::version::GroveVersion,
+) -> (
+    std::collections::BTreeMap<Vec<u8>, usize>,
+    std::collections::BTreeMap<Vec<u8>, usize>,
+) {
+    use crate::tests::{
+        faultable_reads::{with_counted_puts, RefusedReads},
+        SuiteEngine,
+    };
+
+    const HOST: &[u8] = b"the-host-of-many";
+    let dir = tempfile::TempDir::new().expect("a directory");
+    let db = crate::GroveDb::<RefusedReads<SuiteEngine>>::open_with_engine(dir.path())
+        .expect("a database");
+    let leaf = |number: u8| vec![b'l', number];
+    db.insert(EMPTY, HOST, Element::empty_tree(), None, None, &GROVE_V5)
+        .unwrap()
+        .expect("the host");
+    for number in 0..8 {
+        db.insert(
+            &[HOST],
+            &leaf(number),
+            Element::empty_tree(),
+            None,
+            None,
+            &GROVE_V5,
+        )
+        .unwrap()
+        .expect("a tree under the host");
+    }
+    let tx = db.start_transaction();
+    let ((), written) = with_counted_puts(|| {
+        for number in 0..8 {
+            let leaf = leaf(number);
+            db.insert(
+                &[HOST, leaf.as_slice()],
+                b"an-item",
+                Element::new_item(vec![number]),
+                None,
+                Some(&tx),
+                version,
+            )
+            .unwrap()
+            .expect("a write under the host");
+        }
+    });
+    let ((), finalized) = with_counted_puts(|| {
+        db.finalize(&tx, version).unwrap().expect("the finalize");
+    });
+    db.commit_transaction(tx).unwrap().expect("the commit");
+    (written, finalized)
+}
+
+/// An ancestor that eight writes share is handed to the engine eight
+/// times where every write carries to the root, and once, by the
+/// finalize, where the writes stop.
+#[test]
+fn an_ancestor_that_many_writes_share_is_written_once_by_the_finalize() {
+    let host: &[u8] = b"the-host-of-many";
+    let puts = |counted: &std::collections::BTreeMap<Vec<u8>, usize>, key: &[u8]| {
+        counted.get(key).copied().unwrap_or(0)
+    };
+
+    let (written, finalized) = puts_of_a_host_of_many(&GROVE_V5);
+    assert_eq!(puts(&written, host), 8);
+    assert!(
+        finalized.is_empty(),
+        "grove version 5 has nothing to finalize"
+    );
+
+    let (written, finalized) = puts_of_a_host_of_many(&GROVE_V6);
+    // A write puts the item it adds, and no node above its own Merk.
+    assert_eq!(written.len(), 1);
+    assert_eq!(puts(&written, b"an-item"), 8);
+    // The finalize puts the host once, and each tree under it once: the
+    // eight are rewritten in one application of the Merk that holds them.
+    assert_eq!(puts(&finalized, host), 1);
+    for number in 0..8 {
+        assert_eq!(puts(&finalized, &[b'l', number]), 1, "the tree {number}");
+    }
+    assert_eq!(finalized.len(), 9);
+}

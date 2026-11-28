@@ -468,8 +468,91 @@ fn injected_failure<T>(key: &[u8], fetch: bool) -> Option<CostResult<T, Error>> 
         })
 }
 
+thread_local! {
+    /// How often a node was put under each key through a handle of
+    /// [`RefusedReads`] on this thread, while [`with_counted_puts`] runs.
+    static PUTS: RefCell<Option<std::collections::BTreeMap<Vec<u8>, usize>>> =
+        const { RefCell::new(None) };
+}
+
+/// Runs `body` and counts the nodes that it hands to the engine: for each
+/// key, how often a node was put under it in a change set of a handle of
+/// [`RefusedReads`], in any subtree. A node that a commit of a Merk writes
+/// is put once in that commit's change set, whichever of its parts
+/// changed.
+pub(crate) fn with_counted_puts<T>(
+    body: impl FnOnce() -> T,
+) -> (T, std::collections::BTreeMap<Vec<u8>, usize>) {
+    let before = PUTS.replace(Some(Default::default()));
+    let answer = body();
+    let counted = PUTS.replace(before).unwrap_or_default();
+    (answer, counted)
+}
+
+/// A change set that counts the nodes put into it ([`with_counted_puts`]).
+pub(crate) struct CountedPuts<C>(C);
+
+impl<C: grovedb_merk::store::NodeChangeSet> grovedb_merk::store::NodeChangeSet for CountedPuts<C> {
+    type Prepared = C::Prepared;
+
+    fn prepare_node(&mut self, node: &TreeNode, change: NodeChange) -> Self::Prepared {
+        self.0.prepare_node(node, change)
+    }
+
+    fn put_node(
+        &mut self,
+        key: &[u8],
+        node: Self::Prepared,
+        cost: Option<grovedb_merk::store::NodeWriteCost>,
+    ) -> Result<(), Error> {
+        PUTS.with_borrow_mut(|puts| {
+            if let Some(puts) = puts {
+                *puts.entry(key.to_vec()).or_default() += 1;
+            }
+        });
+        self.0.put_node(key, node, cost)
+    }
+
+    fn delete_node(&mut self, key: &[u8], cost: Option<KeyValueStorageCost>) {
+        self.0.delete_node(key, cost)
+    }
+
+    fn state_root(&mut self, root_key: Option<&[u8]>) {
+        self.0.state_root(root_key)
+    }
+
+    fn state_whole_merk(&mut self) {
+        self.0.state_whole_merk()
+    }
+
+    fn put_root_key(
+        &mut self,
+        root_key: &[u8],
+        cost: Option<KeyValueStorageCost>,
+    ) -> Result<(), Error> {
+        self.0.put_root_key(root_key, cost)
+    }
+
+    fn delete_root_key(&mut self, cost: Option<KeyValueStorageCost>) {
+        self.0.delete_root_key(cost)
+    }
+
+    fn put_aux_record(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        cost: Option<KeyValueStorageCost>,
+    ) -> Result<(), Error> {
+        self.0.put_aux_record(key, value, cost)
+    }
+
+    fn delete_aux_record(&mut self, key: &[u8], cost: Option<KeyValueStorageCost>) {
+        self.0.delete_aux_record(key, cost)
+    }
+}
+
 impl<'db, S: NodeStore<'db>> NodeStore<'db> for FaultableReads<S> {
-    type ChangeSet = S::ChangeSet;
+    type ChangeSet = CountedPuts<S::ChangeSet>;
     type Cursor = RefusedMoves<S::Cursor>;
 
     fn get_node(
@@ -544,11 +627,11 @@ impl<'db, S: NodeStore<'db>> NodeStore<'db> for FaultableReads<S> {
     }
 
     fn change_set(&self) -> Self::ChangeSet {
-        self.0.change_set()
+        CountedPuts(self.0.change_set())
     }
 
     fn commit(&self, change_set: Self::ChangeSet) -> CostResult<(), Error> {
-        self.0.commit(change_set)
+        self.0.commit(change_set.0)
     }
 
     fn get_aux_record(&self, key: &[u8]) -> CostResult<Option<Vec<u8>>, Error> {
