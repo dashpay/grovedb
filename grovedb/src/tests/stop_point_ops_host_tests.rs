@@ -491,6 +491,15 @@ mod dump_and_load {
         );
     }
 
+    /// The source of a load that is refused before it reads.
+    struct IsNotRead;
+
+    impl std::io::Read for IsNotRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the source of a load that is refused was read")
+        }
+    }
+
     /// A sink that keeps what it is given, and that asks, at the first
     /// bytes and when it is flushed, for what a callback is refused: a
     /// rollback to the savepoint that was set while `a/b` was marked, a
@@ -498,7 +507,6 @@ mod dump_and_load {
     /// transaction of the dump.
     struct AsksForWrites<'a, 't> {
         open: &'a Open<'t>,
-        a_dump: &'a [u8],
         given: Vec<u8>,
         asked_at_a_write: bool,
         asked_at_a_flush: bool,
@@ -527,7 +535,9 @@ mod dump_and_load {
                 }
                 other => panic!("a dump from inside a sink: {other:?}"),
             }
-            match db.load_subtree(a, b"e", self.a_dump, Some(tx), v) {
+            // The source of a load is its caller's: it is not read before
+            // the load is refused.
+            match db.load_subtree(a, b"e", IsNotRead, Some(tx), v) {
                 Err(DumpLoadError::Grove(error)) => {
                     refused_inside_a_callback::<()>("a load", &Err(error))
                 }
@@ -574,7 +584,6 @@ mod dump_and_load {
         let a_dump = dump_of_b(&open);
         let mut sink = AsksForWrites {
             open: &open,
-            a_dump: &a_dump,
             given: Vec::new(),
             asked_at_a_write: false,
             asked_at_a_flush: false,

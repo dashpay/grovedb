@@ -1087,15 +1087,13 @@ impl<E: Engine> GroveDb<E> {
     /// For more details on the transaction usage, please check
     /// [`GroveDb::start_transaction`].
     ///
-    /// It is refused from inside a callback of a call on the transaction,
-    /// where a write of it is ([`propagation::in_flight`]).
+    /// The engine refuses it from inside a callback of a call on the
+    /// transaction, where a write of it is refused
+    /// ([`propagation::in_flight`]).
     pub fn rollback_transaction<'db>(
         &'db self,
         transaction: &Transaction<'db, E>,
     ) -> Result<(), Error> {
-        if propagation::callback_runs_on(transaction) {
-            return Err(propagation::inside_a_callback());
-        }
         Ok(self.db.rollback_transaction(transaction)?)
     }
 
@@ -1110,16 +1108,14 @@ impl<E: Engine> GroveDb<E> {
     /// removes that savepoint. Whatever was read through the transaction
     /// before must be read again.
     ///
-    /// It is refused from inside a callback of a call on the transaction,
-    /// where a write of it is ([`propagation::in_flight`]): the call read
-    /// what the rollback would take back.
+    /// The engine refuses it from inside a callback of a call on the
+    /// transaction, where a write of it is refused
+    /// ([`propagation::in_flight`]): the call read what the rollback would
+    /// take back.
     pub fn rollback_to_savepoint<'db>(
         &'db self,
         transaction: &Transaction<'db, E>,
     ) -> Result<(), Error> {
-        if propagation::callback_runs_on(transaction) {
-            return Err(propagation::inside_a_callback());
-        }
         Ok(self.db.rollback_to_savepoint(transaction)?)
     }
 }

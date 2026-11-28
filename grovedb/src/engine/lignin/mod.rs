@@ -617,6 +617,23 @@ impl std::fmt::Debug for LigninTransaction<'_> {
 }
 
 impl<'db> LigninTransaction<'db> {
+    /// Refuses a write of the transaction from inside a callback of a
+    /// call of `GroveDb` on it (`propagation::in_flight`). The view of a
+    /// write scope is asked by the transaction its scope is of, which it
+    /// was told at its open, and any other transaction by its own place.
+    fn not_inside_a_callback(&self) -> Result<(), Error> {
+        let noted_at = match self.scope_of {
+            0 => crate::propagation::in_flight::place(self),
+            of => of,
+        };
+        match crate::propagation::callback_runs_at(noted_at) {
+            true => Err(Error::NotSupported(
+                crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+            )),
+            false => Ok(()),
+        }
+    }
+
     fn snapshot(db: &'db Db) -> Self {
         let snapshot = Box::new(LigninSnapshot::new(db.snapshot()));
         let kind = Kind::Snapshot(snapshot, AtomicUsize::new(0));
@@ -690,8 +707,8 @@ impl LigninEngine {
                 });
                 let view_of = crate::propagation::in_flight::view_of(&*view, noted_at);
                 Ok(LigninWriteScope {
+                    view_of: Some(view_of),
                     view,
-                    _view_of: Some(view_of),
                 })
             }
             Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("write scope")),
@@ -756,10 +773,21 @@ impl<'db> SubtreeHandle<'db> for LigninNodeStore<'db> {
 /// as the scope lives, and is said to be the view of the transaction the
 /// scope is of (`propagation::in_flight`).
 pub struct LigninWriteScope<'db> {
-    view: Box<LigninTransaction<'db>>,
     /// `None` for a scope that an engine around this one shows by a
-    /// transaction of its own, which says it there.
-    _view_of: Option<crate::propagation::in_flight::ViewOf>,
+    /// transaction of its own, which says it there. It is before the
+    /// view, and so ends before the view leaves its place.
+    view_of: Option<crate::propagation::in_flight::ViewOf>,
+    view: Box<LigninTransaction<'db>>,
+}
+
+impl<'db> LigninWriteScope<'db> {
+    /// The transaction that shows the scope, taken from its place once it
+    /// is said nowhere any more.
+    fn end(self) -> LigninTransaction<'db> {
+        let Self { view_of, view } = self;
+        drop(view_of);
+        *view
+    }
 }
 
 #[cfg(feature = "rocksdb_storage")]
@@ -767,14 +795,14 @@ impl<'db> LigninWriteScope<'db> {
     /// The scope as the transaction that shows it. Dropped, it is rolled
     /// back, as the scope is.
     pub(super) fn into_view(self) -> LigninTransaction<'db> {
-        *self.view
+        self.end()
     }
 
     /// The scope of the transaction that [`Self::into_view`] gave.
     pub(super) fn from_view(view: LigninTransaction<'db>) -> Self {
         Self {
+            view_of: None,
             view: Box::new(view),
-            _view_of: None,
         }
     }
 }
@@ -1169,7 +1197,7 @@ impl Engine for LigninEngine {
     }
 
     fn rollback_transaction(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
-        super::not_inside_a_callback(transaction)?;
+        transaction.not_inside_a_callback()?;
         match &transaction.kind {
             Kind::Write(transaction) => transaction.rollback(&self.db),
             Kind::Snapshot(..) => Ok(()),
@@ -1189,7 +1217,7 @@ impl Engine for LigninEngine {
     }
 
     fn rollback_to_savepoint(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
-        super::not_inside_a_callback(transaction)?;
+        transaction.not_inside_a_callback()?;
         match &transaction.kind {
             Kind::Write(transaction) => transaction.rollback_to_savepoint(),
             Kind::Snapshot(_, savepoints) => savepoints
@@ -1222,7 +1250,7 @@ impl Engine for LigninEngine {
         // A merge is a write of the transaction the scope is of. From
         // inside a callback of a call on that transaction the scope is
         // not merged: it ends here as one that is dropped does.
-        let view = *scope.view;
+        let view = scope.end();
         if view.scope_of != 0 && crate::propagation::callback_runs_at(view.scope_of) {
             return Err(Error::NotSupported(
                 crate::propagation::INSIDE_A_CALLBACK.to_owned(),
@@ -1235,7 +1263,7 @@ impl Engine for LigninEngine {
     }
 
     fn rollback_write_scope(&self, scope: LigninWriteScope<'_>) -> Result<(), Error> {
-        let view = *scope.view;
+        let view = scope.end();
         if let Kind::Scope(scope) = view.kind {
             scope.rollback();
         }
@@ -1329,6 +1357,7 @@ impl Engine for LigninEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
+        transaction.not_inside_a_callback()?;
         restore::adopt(transaction.view(), path)
     }
 
@@ -1363,11 +1392,9 @@ impl Engine for LigninEngine {
             let refused = failed("the transaction was begun by another engine");
             return Err(refused).wrap_with_cost(OperationCost::default());
         }
-        // The view of a scope writes the transaction the scope is of: a
-        // write through it from inside a callback of a call on that
-        // transaction is a write of the transaction from there.
-        if transaction.scope_of != 0 && crate::propagation::callback_runs_at(transaction.scope_of) {
-            let refused = Error::NotSupported(crate::propagation::INSIDE_A_CALLBACK.to_owned());
+        // A write of the transaction from inside a callback of a call on
+        // it, also through the view of a scope of it.
+        if let Err(refused) = transaction.not_inside_a_callback() {
             return Err(refused).wrap_with_cost(OperationCost::default());
         }
         let view = transaction.view();

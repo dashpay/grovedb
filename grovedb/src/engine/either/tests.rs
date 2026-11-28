@@ -1181,6 +1181,90 @@ fn a_write_scope_of_lignindb_is_lignindbs() {
     assert!(db.get(TREE, b"dropped", None, v).unwrap().is_err());
 }
 
+/// A call of `GroveDb` notes the transaction it is handed, which is this
+/// engine's. The transaction of RocksDB inside it is at another place, so
+/// the engine inside finds no callback on it, and this engine asks with
+/// its own before it hands a call on: the application of a batch and of a
+/// group that is settled, the two rollbacks and the adoption of restored
+/// subtrees are each refused from inside a callback, and nothing of them
+/// is in the transaction afterwards.
+#[test]
+fn the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take() {
+    use grovedb_path::SubtreePath;
+    use grovedb_version::version::v6::GROVE_V6;
+
+    use crate::propagation::in_flight::place;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    filled(dir.path(), EngineKind::RocksDb, GroveVersion::latest());
+    let db = open(dir.path(), EngineKind::RocksDb);
+    let engine = db.engine();
+    let tx = db.start_transaction();
+    assert_ne!(place(tx.rocksdb().expect("its own")), place(&tx));
+    let staged = || {
+        let batch = EitherBatch::default();
+        let root = (engine.subtree(SubtreePath::empty(), Some(&batch), &tx)).unwrap();
+        (root.aux().put(b"by the engine", b"1", None).unwrap()).expect("a record is staged");
+        drop(root);
+        batch
+    };
+    let asked = std::cell::Cell::new(0);
+    let tree = TREE.iter().map(|segment| segment.to_vec()).collect();
+    let ops = vec![QualifiedGroveDbOp::insert_or_replace_op(
+        tree,
+        b"by the batch".to_vec(),
+        item(2),
+    )];
+    db.apply_partial_batch(
+        ops,
+        None,
+        |_, _| {
+            let mut group = EitherWriteGroup::default();
+            (engine.settle_batch(&mut group, staged()).unwrap()).expect("the batch is settled");
+            let refused = [
+                refusal(engine.apply_batch(staged(), &tx).unwrap()),
+                refusal(engine.apply_write_group(group, &tx).unwrap()),
+                refusal(engine.rollback_to_savepoint(&tx)),
+                refusal(engine.rollback_transaction(&tx)),
+                refusal(engine.adopt_restored_subtrees(SubtreePath::from(TREE), &tx)),
+            ];
+            for words in refused {
+                assert!(words.contains("from inside a callback"), "{words}");
+            }
+            asked.set(asked.get() + 1);
+            Ok(vec![])
+        },
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the batch is applied");
+    assert_eq!(asked.get(), 1);
+    let beside = db.get_aux(b"by the engine", Some(&tx)).unwrap();
+    assert_eq!(beside.expect("a read"), None);
+    assert!(db
+        .get(TREE, b"by the batch", Some(&tx), &GROVE_V6)
+        .unwrap()
+        .is_ok());
+}
+
+/// The transaction of LigninDB inside the one of this engine is at the
+/// place of the one that holds it in this build, where the one of RocksDB
+/// is not. So a scope of LigninDB that was told the place of the
+/// transaction inside, and not of the one a call notes, would be told the
+/// same place, and no test tells the two apart. Where this fails they
+/// differ, and `a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_transaction`
+/// holds which one a scope is told.
+#[test]
+fn the_transaction_of_lignindb_inside_is_at_the_place_of_the_one_that_holds_it() {
+    use crate::propagation::in_flight::place;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = open(dir.path(), EngineKind::Lignin);
+    let tx = db.start_transaction();
+    assert_eq!(place(tx.lignin().expect("its own")), place(&tx));
+}
+
 /// A call of `GroveDb` notes the transaction it is handed while its
 /// caller's code runs, which is this engine's and not LigninDB's inside
 /// it. From inside a callback no write scope is opened on that

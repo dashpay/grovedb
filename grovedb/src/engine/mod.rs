@@ -44,9 +44,17 @@ use grovedb_merk::store::NodeStore;
 use grovedb_path::SubtreePath;
 pub use grovedb_storage::error::{CommitError, WriteScopeError};
 
-/// Refuses a call of an engine that takes `transaction` back, or opens a
-/// write scope on it, from inside a callback of a call of `GroveDb` on it
-/// (`propagation::in_flight`).
+/// Refuses a call of an engine that writes `transaction`, takes it back
+/// or opens a write scope on it, from inside a callback of a call of
+/// `GroveDb` on it (`propagation::in_flight`). Each engine asks it in
+/// every such call: the application of a group of batches, the adoption
+/// of restored subtrees, the two rollbacks and the open of a write scope.
+/// A handle writes with no call of the engine, and is not asked.
+///
+/// LigninDB asks by what its transaction says of itself
+/// (`LigninTransaction::not_inside_a_callback`): the view of a write scope
+/// is asked by the transaction its scope is of.
+#[cfg(feature = "rocksdb_storage")]
 pub(crate) fn not_inside_a_callback<T>(transaction: &T) -> Result<(), grovedb_storage::Error> {
     match crate::propagation::callback_runs_on(transaction) {
         true => Err(grovedb_storage::Error::NotSupported(

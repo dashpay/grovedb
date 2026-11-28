@@ -538,12 +538,23 @@ impl WriteGroup for EitherWriteGroup {
 /// A write scope of an [`EitherEngine`] that holds LigninDB. One that holds
 /// RocksDB opens none.
 pub struct EitherWriteScope<'db> {
+    /// That the view is of the transaction the scope was opened on
+    /// (`propagation::in_flight`). It is before the view, and so ends
+    /// before the view leaves its place.
+    view_of: crate::propagation::in_flight::ViewOf,
     /// The scope of LigninDB, as the transaction it shows: on the heap,
     /// in one place for as long as the scope lives.
     view: Box<EitherTransaction<'db>>,
-    /// That the view is of the transaction the scope was opened on
-    /// (`propagation::in_flight`).
-    _view_of: crate::propagation::in_flight::ViewOf,
+}
+
+impl<'db> EitherWriteScope<'db> {
+    /// The transaction that shows the scope, taken from its place once it
+    /// is said nowhere any more.
+    fn end(self) -> EitherTransaction<'db> {
+        let Self { view_of, view } = self;
+        drop(view_of);
+        *view
+    }
 }
 
 impl fmt::Debug for EitherWriteScope<'_> {
@@ -1259,10 +1270,7 @@ impl Engine for EitherEngine {
                 let scope = engine.open_write_scope_of(own, noted_at)?;
                 let view = Box::new(OneOf::Lignin(scope.into_view()));
                 let view_of = crate::propagation::in_flight::view_of(&*view, noted_at);
-                Ok(EitherWriteScope {
-                    view,
-                    _view_of: view_of,
-                })
+                Ok(EitherWriteScope { view_of, view })
             }
             _ => Err(self.refused("a transaction")),
         }
@@ -1273,7 +1281,7 @@ impl Engine for EitherEngine {
     }
 
     fn merge_write_scope(&self, scope: EitherWriteScope<'_>) -> Result<(), Error> {
-        match (&self.held, *scope.view) {
+        match (&self.held, scope.end()) {
             (OneOf::Lignin(engine), OneOf::Lignin(view)) => {
                 engine.merge_write_scope(LigninWriteScope::from_view(view))
             }
@@ -1282,7 +1290,7 @@ impl Engine for EitherEngine {
     }
 
     fn rollback_write_scope(&self, scope: EitherWriteScope<'_>) -> Result<(), Error> {
-        match (&self.held, *scope.view) {
+        match (&self.held, scope.end()) {
             (OneOf::Lignin(engine), OneOf::Lignin(view)) => {
                 engine.rollback_write_scope(LigninWriteScope::from_view(view))
             }
@@ -1413,6 +1421,7 @@ impl Engine for EitherEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
+        super::not_inside_a_callback(transaction)?;
         with_its_own!(
             self,
             transaction,
@@ -1450,6 +1459,11 @@ impl Engine for EitherEngine {
         group: EitherWriteGroup,
         transaction: &EitherTransaction<'_>,
     ) -> CostResult<Self::Applied, Error> {
+        // A call notes the transaction it was handed, which is this
+        // engine's and not the one inside it.
+        if let Err(refused) = super::not_inside_a_callback(transaction) {
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
         match (&self.held, transaction, group.settled) {
             (OneOf::RocksDb(engine), OneOf::RocksDb(own), None) => engine
                 .apply_write_group(Default::default(), own)
@@ -1476,6 +1490,9 @@ impl Engine for EitherEngine {
         transaction: &EitherTransaction<'_>,
     ) -> CostResult<Self::Applied, Error> {
         if let Err(refused) = self.its_own(&batch) {
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
+        if let Err(refused) = super::not_inside_a_callback(transaction) {
             return Err(refused).wrap_with_cost(OperationCost::default());
         }
         match (&self.held, transaction) {

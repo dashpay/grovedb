@@ -57,17 +57,21 @@ fn views() -> MutexGuard<'static, Vec<(usize, usize)>> {
 }
 
 /// The view of a write scope that is said here to be of a transaction,
-/// until it is dropped.
+/// until it is dropped. The engines whose scopes show a view of their own
+/// are built with LigninDB.
+#[cfg(feature = "lignin_storage")]
 pub(crate) struct ViewOf(usize);
 
 /// Says that `view`, which stays where it is until what is returned is
 /// dropped, is the view of a write scope of the transaction at `of`.
+#[cfg(feature = "lignin_storage")]
 pub(crate) fn view_of<T>(view: &T, of: usize) -> ViewOf {
     let view = place(view);
     views().push((view, of));
     ViewOf(view)
 }
 
+#[cfg(feature = "lignin_storage")]
 impl Drop for ViewOf {
     fn drop(&mut self) {
         let mut views = views();

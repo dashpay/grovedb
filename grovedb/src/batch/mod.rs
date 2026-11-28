@@ -7630,9 +7630,9 @@ impl<E: Engine> GroveDb<E> {
                     .add_basic_storage_removal_to_sectioned_storage_removal,
             );
         let mut cost = OperationCost::default();
-        let tx = TxRef::new(&self.db, transaction);
         let calling_back =
             cost_return_on_error_no_add!(cost, self.calling_back(transaction, grove_version));
+        let tx = TxRef::new(&self.db, transaction);
         let mut update_element_flags_function =
             |cost: &StorageCost, old: Option<ElementFlags>, new: &mut ElementFlags| {
                 propagation::inside(calling_back, || {
@@ -8216,9 +8216,9 @@ impl<E: Engine> GroveDb<E> {
                     .add_basic_storage_removal_to_sectioned_storage_removal,
             );
         let mut cost = OperationCost::default();
-        let tx = TxRef::new(&self.db, transaction);
         let calling_back_in_two_segments =
             cost_return_on_error_no_add!(cost, self.calling_back(transaction, grove_version));
+        let tx = TxRef::new(&self.db, transaction);
         let mut update_element_flags_function =
             |cost: &StorageCost, old: Option<ElementFlags>, new: &mut ElementFlags| {
                 propagation::inside(calling_back_in_two_segments, || {

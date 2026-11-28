@@ -496,6 +496,8 @@ impl<E: Engine> GroveDb<E> {
         R: Read,
     {
         let path: SubtreePath<B> = path.into();
+        // Asked before anything is read of `input`, which is the caller's.
+        self.refuse_inside_a_callback(transaction, grove_version)?;
         let (mut input, stated, root) = DumpReader::open(input)?;
         let element = Element::deserialize(&stated, grove_version)
             .map_err(|_| DumpLoadError::Malformed("the element of the dump"))?;
@@ -535,7 +537,6 @@ impl<E: Engine> GroveDb<E> {
             ));
         }
 
-        self.refuse_inside_a_callback(transaction, grove_version)?;
         let tx = TxRef::new(&self.db, transaction);
         let subtree = path.derive_owned_with_child(key);
         // The load is into a subtree that holds nothing, under an element

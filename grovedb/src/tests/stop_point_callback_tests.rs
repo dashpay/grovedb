@@ -70,12 +70,61 @@ fn is_the_refusal<T: std::fmt::Debug>(asked: &str, result: &Result<T, Error>) {
     );
 }
 
-/// Asks for a finalize of `tx`, for a write of it, for its rollbacks, of
-/// `GroveDb` and of the engine, and for a write scope on it, as a callback
-/// of a call on it does. Each is refused, a finalize and a write for
-/// nothing, and the marks stand as they stood.
+fn is_the_engines_refusal<T>(asked: &str, result: Result<T, grovedb_storage::Error>) {
+    let result = result.map(drop);
+    assert!(
+        matches!(
+            &result,
+            Err(grovedb_storage::Error::NotSupported(said))
+                if said.contains("from inside a callback")
+        ),
+        "{asked}: {result:?}"
+    );
+}
+
+/// Asks for a finalize of `tx`, for a write of it, of its trees and of a
+/// record beside them, for its rollbacks and for a write scope on it, of
+/// `GroveDb` and of the engine, as a callback of a call on it does. Each
+/// is refused, a call of `GroveDb` for nothing, and the marks stand as
+/// they stood.
 fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
+    use grovedb_path::SubtreePath;
+    use grovedb_storage::FlatStore;
+
+    #[allow(unused_imports)]
+    use crate::engine::SubtreeHandle;
+
     let marks = super::stop_point_batch_support::marks(db, tx);
+    let beside = db.put_aux(b"beside", b"1", None, Some(tx));
+    is_the_refusal("a record beside the trees", &beside.value);
+    assert_eq!(beside.cost, OperationCost::default());
+    let beside = db.delete_aux(b"beside", None, Some(tx));
+    is_the_refusal("the removal of a record beside the trees", &beside.value);
+    assert_eq!(beside.cost, OperationCost::default());
+    // The engine applies nothing to the transaction: no batch, and no
+    // group that is settled.
+    let engine = db.engine();
+    let staged = || {
+        let batch = Default::default();
+        let root = (engine.subtree(SubtreePath::empty(), Some(&batch), tx)).unwrap();
+        (root.aux().put(b"by the engine", b"1", None).unwrap()).expect("a record is staged");
+        drop(root);
+        batch
+    };
+    is_the_engines_refusal(
+        "the engine's application of a batch",
+        engine.apply_batch(staged(), tx).unwrap(),
+    );
+    let mut group = Default::default();
+    (engine.settle_batch(&mut group, staged()).unwrap()).expect("the batch is settled");
+    is_the_engines_refusal(
+        "the engine's application of a group",
+        engine.apply_write_group(group, tx).unwrap(),
+    );
+    for key in [b"beside".as_slice(), b"by the engine"] {
+        let read = db.get_aux(key, Some(tx)).unwrap().expect("a read");
+        assert_eq!(read, None, "nothing was written beside the trees");
+    }
     let finalize = db.finalize(tx, &GROVE_V6);
     is_the_refusal("a finalize", &finalize.value);
     assert_eq!(finalize.cost, OperationCost::default());
@@ -99,19 +148,14 @@ fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
         Ok(_) => panic!("a write scope was opened from inside a callback"),
     }
     // The engine's own rollbacks are refused as those of `GroveDb` are.
-    for (asked, refused) in [
-        ("to a savepoint", db.engine().rollback_to_savepoint(tx)),
-        ("of the transaction", db.engine().rollback_transaction(tx)),
-    ] {
-        assert!(
-            matches!(
-                &refused,
-                Err(grovedb_storage::Error::NotSupported(said))
-                    if said.contains("from inside a callback")
-            ),
-            "the engine's rollback {asked}: {refused:?}"
-        );
-    }
+    is_the_engines_refusal(
+        "the engine's rollback to a savepoint",
+        engine.rollback_to_savepoint(tx),
+    );
+    is_the_engines_refusal(
+        "the engine's rollback of the transaction",
+        engine.rollback_transaction(tx),
+    );
     assert_eq!(super::stop_point_batch_support::marks(db, tx), marks);
     asked.set(asked.get() + 1);
 }
@@ -678,8 +722,8 @@ fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused(
 
 /// The engine's own refusal of a write through the view of a scope of a
 /// transaction that a callback runs on, where it would apply a group of
-/// batches: for a caller that writes through the engine and not through
-/// `GroveDb`.
+/// batches and where it would adopt restored subtrees: for a caller that
+/// writes through the engine and not through `GroveDb`.
 #[cfg(grovedb_test_engine = "lignin")]
 #[test]
 fn the_engine_applies_no_group_through_a_scope_from_inside_a_callback() {
@@ -708,15 +752,16 @@ fn the_engine_applies_no_group_through_a_scope_from_inside_a_callback() {
         vec![insert(&[b"a"], b"k2", item(b"second"))],
         None,
         |_, _| {
-            let refused = put_by_the_engine();
-            assert!(
-                matches!(
-                    &refused,
-                    Err(grovedb_storage::Error::NotSupported(said))
-                        if said.contains("from inside a callback")
-                ),
-                "{refused:?}"
-            );
+            is_the_engines_refusal("a group through the view", put_by_the_engine());
+            // The adoption of restored subtrees is a write of the engine
+            // too, through the view and on the transaction.
+            let d: &[&[u8]] = &[b"d"];
+            for (asked, through) in [("the view", view), ("the transaction", &tx)] {
+                is_the_engines_refusal(
+                    asked,
+                    engine.adopt_restored_subtrees(SubtreePath::from(d), through),
+                );
+            }
             asked.set(asked.get() + 1);
             Ok(vec![])
         },
@@ -749,20 +794,33 @@ fn sources(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
 
 /// A write that takes a transaction of its caller's takes it up with
 /// `TxRef::new`, which starts one where it was given none. The check is of
-/// the source: wherever an operation takes a transaction up so, it asks
-/// first whether a callback runs on it, or notes its own callbacks, which
-/// asks the same. An operation that is added without it fails here.
+/// the source: wherever an operation takes a transaction up so, it has
+/// asked whether a callback runs on it, or noted its own callbacks, which
+/// asks the same, in the lines of its function before that one. An
+/// operation that is added the same way without it fails here. An
+/// operation that is given its transaction by reference takes none up, and
+/// is not found by this reading: those there are, are asked by the tests
+/// of the callbacks.
 #[test]
 fn every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it() {
-    // Taken up with nothing asked beside it: a clear, whose dispatcher
-    // asks before either version; a record beside the trees, which no call
-    // holds and which is given no grove version; and a read.
+    // Taken up with nothing asked in the function: a clear, whose
+    // dispatcher asks before either version, and a read.
     let asked_elsewhere = [
         "operations/delete/clear_subtree/v0.rs",
         "operations/delete/clear_subtree/v1.rs",
-        "operations/auxiliary.rs",
         "element/local_offset_read.rs",
     ];
+    let begins_a_function = |line: &str| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
+        let line = line.strip_prefix("pub(super) ").unwrap_or(line);
+        let line = line.strip_prefix("pub ").unwrap_or(line);
+        line.starts_with("fn ")
+    };
+    let asks = |line: &str| {
+        !line.trim_start().starts_with("//")
+            && (line.contains("refuse_inside_a_callback(") || line.contains("calling_back("))
+    };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     sources(&root, &mut files);
@@ -783,12 +841,13 @@ fn every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it() 
                 elsewhere += 1;
                 continue;
             }
-            let around = &lines[number.saturating_sub(8)..(number + 4).min(lines.len())];
+            let begins = (lines[..number].iter())
+                .rposition(|before| begins_a_function(before))
+                .unwrap_or_else(|| panic!("{name}:{}: in no function", number + 1));
             assert!(
-                around.iter().any(|near| {
-                    near.contains("refuse_inside_a_callback(") || near.contains("calling_back(")
-                }),
-                "{name}:{}: a transaction is taken up for a write with no callback asked for",
+                lines[begins..number].iter().any(|before| asks(before)),
+                "{name}:{}: a transaction is taken up for a write with no callback asked for \
+                 before it",
                 number + 1
             );
             asking += 1;
@@ -796,10 +855,10 @@ fn every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it() 
     }
     assert_eq!(
         (asking, elsewhere),
-        (18, 5),
+        (20, 3),
         "the places the source was read at"
     );
     let dispatcher = std::fs::read_to_string(root.join("operations/delete/clear_subtree/mod.rs"))
         .expect("the dispatcher of a clear");
-    assert!(dispatcher.contains("refuse_inside_a_callback("));
+    assert!(dispatcher.lines().any(asks));
 }

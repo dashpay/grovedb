@@ -357,6 +357,9 @@ impl Engine for RocksDbEngine {
         group: RocksDbWriteGroup,
         transaction: &Tx<'_>,
     ) -> CostResult<(), Error> {
+        if let Err(refused) = super::not_inside_a_callback(transaction) {
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
         self.storage
             .commit_db_write_batch(group.batch, group.pending_cost, Some(transaction))
     }

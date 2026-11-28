@@ -65,10 +65,12 @@ use grovedb_version::version::GroveVersion;
 
 #[cfg(test)]
 pub(crate) use self::finalize::left_of_host;
+#[cfg(feature = "lignin_storage")]
+pub(crate) use self::in_flight::runs_at as callback_runs_at;
 use self::record::{mark_key, marked_path, BOUNDARY_KEY};
 pub(crate) use self::{
     finalize::finalize,
-    in_flight::{inside, runs_at as callback_runs_at, runs_on as callback_runs_on, CallsBack},
+    in_flight::{inside, runs_on as callback_runs_on, CallsBack},
     record::{Boundary, Left, LeftAxis},
 };
 use crate::{engine::SubtreeHandle, Element, Engine, Error, GroveDb, Transaction, TransactionArg};
