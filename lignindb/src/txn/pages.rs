@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 use lignin_format::{
@@ -21,7 +21,8 @@ use lignin_store::{
 use lignin_tree::{
     fragment::{FragmentError, PageMut, Pages},
     node::{
-        ChangeSink, Lease, NodeError, NodeHandle, NodePage, NodePageMut, NodeReader, PinnedNode,
+        ChangeSink, Lease, NodeError, NodeHandle, NodePage, NodePageMut, NodeReader, NodeRef,
+        PinnedNode,
     },
 };
 
@@ -144,6 +145,82 @@ fn search<P: NodePages>(
         // of the key: no node is under it.
         None => Ok(None),
         Some(_) => Err(TxnError::Damaged("a Merk deeper than any tree of nodes")),
+    }
+}
+
+/// The most cells [`Walked`] keeps, and the most bytes of their keys.
+const WALKED_CELLS: usize = 1 << 14;
+const WALKED_KEY_BYTES: usize = 1 << 20;
+
+/// The cells that tree pages showed a reader since the pages last changed:
+/// the key of each and the child it links on either side, as its cell had
+/// them. While nothing changed, a search by key from a root over these
+/// cells ([`Walked::find`]) comes to what [`find`] comes to over the
+/// pages, and reads no page.
+#[derive(Debug, Default)]
+pub(crate) struct Walked {
+    cells: HashMap<CellAddress, WalkedCell>,
+    keys: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct WalkedCell {
+    key: (u32, u32),
+    links: [Option<CellAddress>; 2],
+}
+
+impl Walked {
+    fn note(&mut self, node: &NodeRef<'_>) {
+        let address = node.address();
+        if self.cells.contains_key(&address) {
+            return;
+        }
+        let key = node.key();
+        if self.cells.len() >= WALKED_CELLS || self.keys.len() + key.len() > WALKED_KEY_BYTES {
+            self.forget();
+            if key.len() > WALKED_KEY_BYTES {
+                return;
+            }
+        }
+        let start = self.keys.len() as u32;
+        self.keys.extend_from_slice(key);
+        let links = [Side::Left, Side::Right].map(|side| node.link(side).map(|link| link.child));
+        let cell = WalkedCell {
+            key: (start, key.len() as u32),
+            links,
+        };
+        self.cells.insert(address, cell);
+    }
+
+    fn forget(&mut self) {
+        if !self.cells.is_empty() {
+            self.cells.clear();
+            self.keys.clear();
+        }
+    }
+
+    /// What [`find`] answers of `key` from `root`, where every cell the
+    /// search comes to is one of these: the cell under the key, or none.
+    /// `None` where the search would come to another cell.
+    pub(crate) fn find(
+        &self,
+        root: Option<CellAddress>,
+        key: &[u8],
+    ) -> Option<Option<CellAddress>> {
+        let mut next = root;
+        for _ in 0..MAX_DEPTH {
+            let Some(address) = next else {
+                return Some(None);
+            };
+            let cell = self.cells.get(&address)?;
+            let (start, len) = (cell.key.0 as usize, cell.key.1 as usize);
+            next = match key.cmp(&self.keys[start..start + len]) {
+                Ordering::Equal => return Some(Some(address)),
+                Ordering::Less => cell.links[0],
+                Ordering::Greater => cell.links[1],
+            };
+        }
+        None
     }
 }
 
@@ -445,6 +522,8 @@ pub(crate) struct TreePages<'s> {
     buffers: LoadBuffers,
     /// The counts of the store, if the pages were given them.
     stats: Option<&'s Stats>,
+    /// The cells shown since the pages last changed.
+    walked: Walked,
 }
 
 impl<'s> TreePages<'s> {
@@ -472,6 +551,7 @@ impl<'s> TreePages<'s> {
             behind_keys: HashSet::new(),
             buffers: LoadBuffers::new(),
             stats: None,
+            walked: Walked::default(),
         }
     }
 
@@ -490,7 +570,13 @@ impl<'s> TreePages<'s> {
     /// Reads and changes the pages under `lease` from here on: every
     /// handle that was issued under another has ended (PN8).
     pub(crate) fn set_lease(&mut self, lease: Lease) {
+        self.walked.forget();
         self.lease = lease;
+    }
+
+    /// The cells these pages showed since they last changed.
+    pub(crate) fn walked(&self) -> &Walked {
+        &self.walked
     }
 
     /// How many private copies the transaction holds: of pages it changed,
@@ -549,6 +635,7 @@ impl<'s> TreePages<'s> {
     /// them fails: the first error is returned, what could not be given
     /// back stays, and a later call gives it back.
     pub(crate) fn discard(&mut self) -> Result<(), TxnError> {
+        self.walked.forget();
         let mut result = Ok(());
         let mut keep = |error: TxnError| {
             if result.is_ok() {
@@ -647,15 +734,39 @@ impl TreePages<'_> {
         page: PageId,
         read: impl for<'p> FnOnce(NodePage<'p>, Option<&'p PageRef<'p>>) -> R,
     ) -> Result<R, TxnError> {
+        self.shown_walked(page, |page, committed, _| read(page, committed))
+    }
+
+    /// The node in the cell at `address`, as [`Self::shown`] shows its
+    /// page, which is kept among the cells walked ([`Walked`]).
+    pub(crate) fn shown_node<R>(
+        &mut self,
+        address: CellAddress,
+        read: impl for<'p> FnOnce(NodeRef<'p>, Option<&'p PageRef<'p>>) -> R,
+    ) -> Result<Option<R>, TxnError> {
+        self.shown_walked(address.page(), |page, committed, walked| {
+            let node = page.node(address.slot())?;
+            walked.note(&node);
+            Some(read(node, committed))
+        })
+    }
+
+    fn shown_walked<R>(
+        &mut self,
+        page: PageId,
+        read: impl for<'p> FnOnce(NodePage<'p>, Option<&'p PageRef<'p>>, &mut Walked) -> R,
+    ) -> Result<R, TxnError> {
         self.check_live(page)?;
         match self.copies.get(&page) {
             Some(copy) => {
                 let latch = copy.frame.read();
-                Ok(read(NodePage::open(&latch, self.lease)?, None))
+                let page = NodePage::open(&latch, self.lease)?;
+                Ok(read(page, None, &mut self.walked))
             }
             None => {
                 let frame = self.loader.get(page, self.at, &mut self.buffers)?;
-                Ok(read(NodePage::open(&frame, self.lease)?, Some(&frame)))
+                let page = NodePage::open(&frame, self.lease)?;
+                Ok(read(page, Some(&frame), &mut self.walked))
             }
         }
     }
@@ -696,6 +807,7 @@ impl Pages for TreePages<'_> {
         page: PageId,
         change: impl FnOnce(&mut PageMut<'_, '_>) -> Result<R, NodeError>,
     ) -> Result<R, FragmentError> {
+        self.walked.forget();
         let (size, lease) = (self.size, self.lease);
         let copy = self.copy(page).map_err(TxnError::into_pages)?;
         let mut latch = (copy.frame.write()).map_err(|error| TxnError::from(error).into_pages())?;
@@ -706,6 +818,7 @@ impl Pages for TreePages<'_> {
     }
 
     fn create(&mut self) -> Result<PageId, FragmentError> {
+        self.walked.forget();
         let pages = |error: TxnError| error.into_pages();
         let page = self.ids.allocate().map_err(|error| pages(error.into()))?;
         let frame = match self.pool.new_private(self.owner, page) {
@@ -762,6 +875,7 @@ impl Pages for TreePages<'_> {
     }
 
     fn free(&mut self, page: PageId) -> Result<(), FragmentError> {
+        self.walked.forget();
         let pages = |error: TxnError| error.into_pages();
         let pool = self.pool;
         let copy = self.copy(page).map_err(pages)?;

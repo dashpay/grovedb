@@ -4024,10 +4024,9 @@ fn show_framed<R>(
         ..
     } = &mut **frames;
     let stale = hashes.stale(address);
-    let shown = tree.shown(address.page(), |page, committed| {
-        let node = page.node(address.slot())?;
+    let shown = tree.shown_node(address, |node, committed| {
         let view = NodeView::framed(node, values, source, committed, stale);
-        Some(read(Some(view)))
+        read(Some(view))
     })?;
     Ok(shown.ok_or(NodeError::NoNode { address })?)
 }

@@ -760,15 +760,15 @@ fn a_told_place_ends_with_its_cell_and_with_its_lease() {
 
 #[test]
 fn no_read_is_answered_from_a_told_place() {
-    // The node is told and then read by its key: the read searches, as it
-    // does with nothing told, and from then on the node is where the read
-    // found it.
+    // The node is told and then read by its key: the read is answered as
+    // it is with nothing told, by the cells the walk to the node showed,
+    // and from then on the node is where the read found it.
     let read_first = told_and_not(true, |world, tx, gone, tell| {
         let handle = walked(world, tx, 1, gone);
         if tell {
             tx.txn.place(merk(1), gone, handle);
         }
-        assert_eq!(read_checked(world, tx, 1, gone), (1, false));
+        assert_eq!(read_checked(world, tx, 1, gone), (0, false));
         assert_eq!(read_checked(world, tx, 1, gone), (0, true));
     });
     assert_eq!(read_first, (0, 0));
@@ -919,7 +919,9 @@ fn record(world: &World<'_>, tx: &Tx<'_>, name: u8, key: &[u8]) -> model::NodeRe
 /// A store whose Merk 1 has sixty nodes, with a transaction that has its
 /// frames, the root of the Merk, the node the root links on its left and
 /// a node that this one links: a branch of the tree, and a node of it.
-/// The two are read by their keys, which searches for them, and kept.
+/// The two are read by their keys, and kept. The walk to them showed
+/// every cell from the root to each, and no page changed since: the
+/// cells walked answer the reads with no search (`pages::Walked`).
 /// `test` is given the root's key, the branch's and that of the node
 /// below it.
 fn with_a_branch(seed: u64, test: impl for<'s> FnOnce(&World<'s>, &Tx<'s>, [Vec<u8>; 3])) {
@@ -934,7 +936,7 @@ fn with_a_branch(seed: u64, test: impl for<'s> FnOnce(&World<'s>, &Tx<'s>, [Vec<
     assert!(way.len() >= 3, "the least key is {} nodes down", way.len());
     let [top, branch, below] = [0, 1, 2].map(|at| way[at].0.clone());
     for key in [&branch, &below] {
-        assert_eq!(read_checked(&world, &tx, 1, key), (1, false));
+        assert_eq!(read_checked(&world, &tx, 1, key), (0, false));
         assert_eq!(read_checked(&world, &tx, 1, key), (0, true));
     }
     test(&world, &tx, [top, branch, below]);
@@ -1624,4 +1626,58 @@ fn a_written_node_past_the_last_cell_that_a_search_comes_to_is_in_no_tree() {
         assert_eq!(last.expect("the last node of the chain").lease(), lease);
         assert_eq!(read(tx, 1, &[200]), Some((b"last".to_vec(), None)));
     });
+}
+
+/// The nodes of the Merk `name` that a writer comes to from the root
+/// towards `key` by the links of the nodes, down to the node under the
+/// key or to one with no child on the side of the key.
+fn walk_towards(world: &World<'_>, tx: &Tx<'_>, name: u8, key: &[u8]) -> Vec<Vec<u8>> {
+    let shown = |view: Option<NodeView<'_>>| view.map(|view| (view.key().to_vec(), view.handle()));
+    let top = tx
+        .txn
+        .node(model::subtree(name), &root(world, tx, name), shown);
+    let (mut at, mut handle) = top.expect("a read").expect("the root");
+    let mut way = vec![at.clone()];
+    while at != key {
+        let side = match key < &at[..] {
+            true => Side::Left,
+            false => Side::Right,
+        };
+        let parent = handle.expect("a handle");
+        let child = tx.txn.child(model::subtree(name), parent, side, shown);
+        match child.expect("a read").expect("the handle is good") {
+            Some((key, next)) => (at, handle) = (key, next),
+            None => break,
+        }
+        way.push(at.clone());
+    }
+    way
+}
+
+/// A read by key that the cells a walk showed answer, while no page of
+/// the frames changed since, makes no search (`pages::Walked`): of a key
+/// that has no node and of one that has, each held to the search in this
+/// build. A write changes a page, and a read by key searches again.
+#[test]
+fn the_cells_a_walk_showed_answer_a_read_by_key_until_a_page_changes() {
+    let (db, versions) = Db::new(96);
+    let mut world = World::new(&db, &versions);
+    let mut rng = Rng::new(81);
+    fill(&mut world, &mut rng, 1, 60);
+    let tx = world.begin();
+    world.write(&tx, vec![put(model::unit(Column::Aux, 9), b"k", b"v")]);
+    let none = below_no_node(&world, &tx, 1);
+    let way = walk_towards(&world, &tx, 1, &none);
+    assert!(way.len() >= 3, "the key leads {} nodes down", way.len());
+    held::compared();
+    assert_eq!(read_checked(&world, &tx, 1, &none), (0, false));
+    assert_eq!(read_checked(&world, &tx, 1, &way[1]), (0, false));
+    let compared = held::compared();
+    assert_eq!((compared.kept, compared.absent), (1, 1));
+    let top = way[0].clone();
+    world.edit(&tx, 1, move |items| {
+        items.get_mut(&top).expect("the root").push(7);
+    });
+    assert_eq!(read_checked(&world, &tx, 1, &way[2]), (1, false));
+    world.check(&tx);
 }
