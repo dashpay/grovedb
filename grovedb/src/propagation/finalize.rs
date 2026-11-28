@@ -10,10 +10,11 @@ use grovedb_costs::{
 use grovedb_merk::{
     cost_model::{Carrier, FinalizeCharge},
     element::{
-        costs::ElementCostExtensions, get::ElementFetchFromStorageExtensions,
-        insert::ElementInsertToStorageExtensions, tree_type::ElementTreeTypeExtensions,
+        costs::ElementCostExtensions, insert::ElementInsertToStorageExtensions,
+        tree_type::ElementTreeTypeExtensions,
     },
     tree::AggregateData,
+    CryptoHash,
 };
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
@@ -94,14 +95,14 @@ pub(crate) fn left_of_host(host: &Element) -> Result<Left, Error> {
 /// the hosts in it with what each is to name.
 type Pending = BTreeMap<(Reverse<usize>, Path), BTreeMap<Vec<u8>, Carried>>;
 
-/// What a host is to name, and the element it is held to be: the one that
-/// was stored when a write first stopped at the subtree
+/// What a host is to name, and what the Merk above is held to have of it:
+/// what it had when a write first stopped at the subtree
 /// ([`Boundary::under`]). `None` for a Merk that no write stopped at and
 /// that is carried because a host in it was rewritten: it was opened for
 /// this finalize, by its host as it is.
-type Carried = (Left, Option<Vec<u8>>);
+type Carried = (Left, Option<CryptoHash>);
 
-fn carried_into(pending: &mut Pending, below: &[Vec<u8>], left: Left, under: Option<Vec<u8>>) {
+fn carried_into(pending: &mut Pending, below: &[Vec<u8>], left: Left, under: Option<CryptoHash>) {
     if let Some((key, host_path)) = below.split_last() {
         let hosts = (pending.entry((Reverse(host_path.len()), host_path.to_vec()))).or_default();
         // A Merk that a write stopped at and that a host was rewritten in
@@ -283,17 +284,14 @@ fn carry_into_hosts<'a, 'db: 'a, E: Engine>(
     }
     let mut operations = Vec::new();
     for (key, (left, under)) in hosts {
-        // The host is held to the element the write stopped under. One
-        // that another commit wrote, or took away, names a subtree that
-        // what the write left was not made from. The read is charged
-        // nothing: it is no part of what a finalize writes.
+        // The host is held to what the Merk above had of it when the
+        // write stopped. One that another commit wrote, or took away,
+        // names a subtree that what the write left was not made from. The
+        // read is charged nothing: it is no part of what a finalize
+        // writes. An error of it is its own, and no conflict.
         if let Some(under) = under {
-            let stored = Element::get_from_storage(&merk.storage, &key, grove_version)
-                .unwrap()
-                .ok()
-                .map(|host| host.serialize(grove_version))
-                .transpose()?;
-            if stored.as_ref() != Some(&under) {
+            let stored = super::host_commitment(&merk.storage, &key, grove_version)?;
+            if stored != Some(under) {
                 return Err(host_was_written_beside());
             }
         }

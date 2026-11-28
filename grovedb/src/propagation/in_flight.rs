@@ -123,7 +123,7 @@ pub(crate) fn runs_on<T>(transaction: &T) -> bool {
 
 /// How many views of write scopes are said to be of the transaction at
 /// `of`.
-#[cfg(test)]
+#[cfg(all(test, feature = "lignin_storage"))]
 pub(crate) fn views_of(of: usize) -> usize {
     (views().iter()).filter(|(_, said)| *said == of).count()
 }

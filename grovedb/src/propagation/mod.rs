@@ -55,9 +55,13 @@ use grovedb_costs::{
 use grovedb_element::indexed::IndexAxis;
 use grovedb_merk::{
     cost_model::{propagation_cost_model, Carrier, PropagationCostModel},
-    element::{get::ElementFetchFromStorageExtensions, tree_type::ElementTreeTypeExtensions},
+    element::{
+        costs::ElementCostExtensions, get::ElementFetchFromStorageExtensions,
+        tree_type::ElementTreeTypeExtensions,
+    },
+    store::NodeStore,
     tree_type::TreeType,
-    Merk,
+    CryptoHash, Merk,
 };
 use grovedb_path::SubtreePath;
 use grovedb_storage::{FlatStore, RawIterator};
@@ -152,14 +156,34 @@ pub(crate) fn counts_left<E: Engine>(
         .and_then(|left| left.counts))
 }
 
-/// The element that hosts the subtree at `path`, as `transaction` holds
-/// it stored.
-pub(crate) fn host_as_stored<E: Engine>(
+/// What the Merk above commits to of the element under `key`, in the
+/// subtree of `storage`: the value hash of its node, which is of the
+/// element as it is stored and of the root it names. `None` where no
+/// element is under the key. An error of the read is the read's.
+pub(crate) fn host_commitment<'db, S: NodeStore<'db>>(
+    storage: &S,
+    key: &[u8],
+    grove_version: &GroveVersion,
+) -> Result<Option<CryptoHash>, Error> {
+    let node = storage
+        .get_node(
+            key,
+            Some(&Element::value_defined_cost_for_serialized_value),
+            grove_version,
+        )
+        .unwrap()
+        .map_err(Error::MerkError)?;
+    Ok(node.map(|node| *node.value_hash()))
+}
+
+/// [`host_commitment`] of the element that hosts the subtree at `path`,
+/// as `transaction` holds it.
+fn commitment_of_host<E: Engine>(
     db: &E,
     path: &[Vec<u8>],
     transaction: &Transaction<'_, E>,
     grove_version: &GroveVersion,
-) -> Result<Vec<u8>, Error> {
+) -> Result<CryptoHash, Error> {
     let (key, parent) = path
         .split_last()
         .ok_or(Error::CorruptedCodeExecution("the root Merk has no host"))?;
@@ -167,14 +191,11 @@ pub(crate) fn host_as_stored<E: Engine>(
     let storage = db
         .subtree(SubtreePath::from(refs.as_slice()), None, transaction)
         .unwrap();
-    let host = Element::get_from_storage(&storage, key, grove_version)
-        .unwrap()
-        .map_err(|error| {
-            Error::PathParentLayerNotFound(format!(
-                "the element that hosts a subtree a write stops at: {error}"
-            ))
-        })?;
-    Ok(host.serialize(grove_version)?)
+    host_commitment(&storage, key, grove_version)?.ok_or_else(|| {
+        Error::PathParentLayerNotFound(
+            "no element hosts a subtree that a write stops at".to_owned(),
+        )
+    })
 }
 
 /// The tree type of the subtree at `path`, from the element that hosts it.
@@ -255,14 +276,19 @@ pub(crate) fn stop_at<'a, E: Engine>(
         let held = boundary_at(db, path, transaction)?;
         let given = held.as_ref().is_some_and(|boundary| boundary.given);
         // What the write leaves was made from the subtree as its host
-        // named it. The host is kept as it is at the first stop, when no
-        // write has left it behind yet, for the finalize to hold the host
-        // it rewrites to (`finalize::carry_into_hosts`). The read is of
-        // the host the subtree was opened by, and is charged nothing
-        // (SP2).
-        let under = match held {
+        // named it. What the Merk above holds of the host is kept from
+        // the first stop, when no write has left the host behind yet, for
+        // the finalize to hold the host it rewrites to
+        // (`finalize::carry_into_hosts`). The read is of the host the
+        // subtree was opened by, and is charged nothing (SP2). A record
+        // that says it was carried is of a finalize that rewrote the host
+        // and did not come to take the record away: the host is exact
+        // again, as that finalize left it, and is read anew, also where
+        // the boundary was given: the one read above a stop point that a
+        // write of a given boundary makes (`stop-points.md`, section 7).
+        let under = match held.filter(|held| !held.carried) {
             Some(held) => held.under,
-            None => Some(host_as_stored(db, path, transaction, grove_version)?),
+            None => Some(commitment_of_host(db, path, transaction, grove_version)?),
         };
         let boundary = Boundary {
             stop_depth: path.len() as u32,
@@ -620,7 +646,7 @@ impl<E: Engine> GroveDb<E> {
                 let (under, left) = match depth == path.len() {
                     false => (None, None),
                     true => {
-                        let host = host_as_stored(&self.db, path, transaction, grove_version)?;
+                        let host = commitment_of_host(&self.db, path, transaction, grove_version)?;
                         let left = self.named_by_host(path, transaction, grove_version)?;
                         (Some(host), Some(left))
                     }
