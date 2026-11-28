@@ -826,3 +826,131 @@ fn a_proof_is_refused_before_the_finalize_and_is_that_of_grove_version_5_after_i
         assert!(!rows.is_empty());
     }
 }
+
+/// A transaction that is rolled back has no mark left, of GroveDB's or of
+/// the engine's: it is finalized, writes again and commits.
+#[test]
+fn a_rollback_of_the_transaction_takes_every_mark() {
+    let db = grove();
+    let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();
+    let tx = db.start_transaction();
+    let insert = |path: &[&[u8]], key: &[u8]| {
+        db.insert(
+            path,
+            key,
+            Element::new_item(vec![9]),
+            None,
+            Some(&tx),
+            &GROVE_V6,
+        )
+        .unwrap()
+        .expect("the insert");
+    };
+    db.delete(&[b"a", b"b"], b"i", None, Some(&tx), &GROVE_V6)
+        .unwrap()
+        .expect("a Merk is emptied");
+    insert(&[b"c"], b"k");
+    assert_eq!(marked(&db, &tx).len(), 2);
+    db.rollback_transaction(&tx).expect("the rollback");
+    assert!(marked(&db, &tx).is_empty());
+    assert_eq!(db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(), before);
+    insert(&[b"a"], b"k");
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+    db.commit_transaction(tx).unwrap().expect("the commit");
+    assert_ne!(db.root_hash(None, &GROVE_V6).unwrap().unwrap(), before);
+}
+
+/// A boundary that says it was carried is of a finalize that rewrote its
+/// host and did not come to take the record away. The finalize after it
+/// carries nothing for it, costs nothing and removes it.
+#[test]
+fn a_boundary_that_says_it_was_carried_is_removed_and_not_carried_again() {
+    use grovedb_path::SubtreePath;
+    use grovedb_storage::FlatStore;
+
+    use super::record::{mark_key, Boundary, BOUNDARY_KEY};
+    use crate::engine::{Engine, SubtreeHandle};
+
+    let db = grove();
+    let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();
+    let tx = db.start_transaction();
+    let at = path(&[b"a", b"b"]);
+    let host = db
+        .get_raw((&[b"a" as &[u8]]).into(), b"b", Some(&tx), &GROVE_V6)
+        .unwrap()
+        .expect("the host");
+    let mut left = super::left_of_host(&host).expect("a tree");
+    // What a carry of this record would put into the host.
+    left.root_hash = [7; 32];
+    let boundary = Boundary {
+        stop_depth: 2,
+        given: false,
+        stopped: true,
+        carried: true,
+        left: Some(left),
+    };
+    let engine = db.engine();
+    let refs: Vec<&[u8]> = at.iter().map(Vec::as_slice).collect();
+    let subtree = engine
+        .immediate_subtree(SubtreePath::from(refs.as_slice()), &tx)
+        .unwrap();
+    (subtree.meta().put(BOUNDARY_KEY, &boundary.encode(), None))
+        .unwrap()
+        .expect("the boundary");
+    let root = engine.immediate_subtree(SubtreePath::empty(), &tx).unwrap();
+    (root.meta().put(mark_key(&at), &[], None))
+        .unwrap()
+        .expect("the mark");
+    assert_eq!(marked(&db, &tx), [at]);
+
+    let finalize = db.finalize(&tx, &GROVE_V6);
+    finalize.value.expect("the finalize");
+    assert_eq!(finalize.cost, Default::default());
+    assert!(marked(&db, &tx).is_empty());
+    assert_eq!(db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(), before);
+}
+
+/// A write scope that is rolled back takes what its write left with it:
+/// the boundary it put as stopped, and on an engine that keeps a mark of
+/// its own for a host that is behind, that mark. The boundary that was
+/// given before the scope stays, and a finalize removes it.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_write_scope_that_is_rolled_back_leaves_no_write_that_stopped() {
+    use crate::engine::Engine;
+
+    let db = grove();
+    let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();
+    let tx = db.start_transaction();
+    let at = path(&[b"a", b"b"]);
+    db.give_boundary(&at, &tx, &GROVE_V6)
+        .expect("a boundary is given before a scope is open");
+    let engine = db.engine();
+    let scope = engine.open_write_scope(&tx).expect("a scope");
+    db.delete(
+        &[b"a", b"b"],
+        b"i",
+        None,
+        Some(crate::LigninEngine::scope_transaction(&scope)),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the Merk is emptied through the scope");
+    engine
+        .rollback_write_scope(scope)
+        .expect("the scope is rolled back");
+    let given = super::boundary_at(engine, &at, &tx)
+        .expect("the boundary is read")
+        .expect("the boundary that was given stays");
+    assert!(given.given && !given.stopped);
+    assert_eq!(marked(&db, &tx), [at]);
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+    assert_eq!(db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(), before);
+    // The Merk that holds the host is written, which follows the host's
+    // cell: it is not behind.
+    db.delete(&[b"a"], b"i", None, Some(&tx), &GROVE_V6)
+        .unwrap()
+        .expect("an item beside the host is removed");
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+    db.commit_transaction(tx).unwrap().expect("the commit");
+}
