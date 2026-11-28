@@ -869,7 +869,11 @@ fn a_boundary_that_says_it_was_carried_is_removed_and_not_carried_again() {
     use grovedb_storage::FlatStore;
 
     use super::record::{mark_key, Boundary, BOUNDARY_KEY};
-    use crate::engine::{Engine, SubtreeHandle};
+    // The handles of one engine have `meta` of their own, and those of
+    // another have it from the trait.
+    use crate::engine::Engine;
+    #[allow(unused_imports)]
+    use crate::engine::SubtreeHandle;
 
     let db = grove();
     let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();

@@ -2,11 +2,11 @@
 //! (`docs/lignindb/cost-model.md`, section 16), held to numbers.
 //!
 //! Each test is named after the rule it holds. The grove of these tests is
-//! [`model::Grove`], which applies a write and a finalize as the rules say
-//! they are charged.
+//! [`grove::Grove`]: GroveDB's own write and its own finalize, with what
+//! each was charged.
 
 mod estimates;
-mod model;
+mod grove;
 
 use grovedb_costs::{
     storage_cost::removal::StorageRemovedBytes::{
@@ -22,7 +22,7 @@ use grovedb_merk::{
 use grovedb_path::SubtreePath;
 use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
-use self::model::{Change, Grove, Path, WriteCost};
+use self::grove::{Change, Grove, Path, WriteCost};
 use crate::{
     tests::{make_empty_grovedb, TempGroveDb},
     Element,
@@ -1258,14 +1258,53 @@ fn sp5_a_write_under_an_indexed_tree_has_its_stop_point_at_the_primary() {
 }
 
 #[test]
-#[should_panic(expected = "a write under an indexed tree does not stop at the Merk it changed")]
-fn sp5_the_model_stops_no_write_below_an_indexed_tree() {
-    let (db, _, _, bucket) = two_levels_under(Element::empty_provable_count_indexed_tree());
-    let tx = db.start_transaction();
-    let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(
-        &bucket,
-        &[(b"two".to_vec(), Change::Put(Element::new_item(vec![1])))],
+fn sp5_a_write_below_an_indexed_tree_carries_to_the_primary_and_stops_there() {
+    // A write two levels under an entry of an indexed tree carries what it
+    // changed up to the primary, level by level, with the rows of the
+    // entry, and stops there: one mark, on the indexed tree.
+    let write = |version: &'static GroveVersion| {
+        let (db, _, _, bucket) = two_levels_under(Element::empty_provable_count_indexed_tree());
+        let tx = db.start_transaction();
+        let written = db.insert(
+            SubtreePath::from(refs(&bucket).as_slice()),
+            b"two",
+            Element::new_item(vec![1]),
+            None,
+            Some(&tx),
+            version,
+        );
+        written.value.expect("the insert");
+        let marks = match version.protocol_version {
+            6 => Grove::new(&db, &tx, version).marks().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        let finalize = db.finalize(&tx, version);
+        finalize.value.expect("the finalize");
+        let root = db.root_hash(Some(&tx), version).unwrap().unwrap();
+        (written.cost, finalize.cost, marks, root)
+    };
+    let (carried, nothing, _, carried_root) = write(&GROVE_V5);
+    assert_eq!(nothing, OperationCost::default());
+    let (stopped, finalize, marks, root) = write(&GROVE_V6);
+    assert_eq!(marks, [(Path::new(), b"ix".to_vec())]);
+    assert_eq!(root, carried_root);
+    // The bytes the write adds are grove version 5's. The finalize adds
+    // and removes none: the rows were the write's.
+    assert_eq!(
+        stopped.storage_cost.added_bytes,
+        carried.storage_cost.added_bytes
+    );
+    assert_eq!(
+        stopped.storage_cost.removed_bytes,
+        carried.storage_cost.removed_bytes
+    );
+    assert_eq!(finalize.storage_cost.added_bytes, 0);
+    assert_eq!(finalize.storage_cost.removed_bytes, NoStorageRemoval);
+    // What the finalize replaces is the element of the indexed tree in
+    // the root Merk, which the write of grove version 5 replaced itself.
+    assert_eq!(
+        stopped.storage_cost.replaced_bytes + finalize.storage_cost.replaced_bytes,
+        carried.storage_cost.replaced_bytes
     );
 }
 
@@ -1451,81 +1490,140 @@ fn sp6_a_write_that_puts_an_element_over_a_host_takes_its_mark_with_it() {
 }
 
 #[test]
-#[should_panic(expected = "the model's write changes one key")]
-fn sp1_the_model_changes_one_key_in_a_write() {
-    let (shape, leaf) = chain(&Element::empty_tree(), 1, 0, 3);
-    let db = shape.build();
-    let tx = db.start_transaction();
-    let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(&leaf, &[(key(0), Change::Delete), (key(1), Change::Delete)]);
-}
-
-#[test]
-#[should_panic(expected = "the model does not write a tree that keeps its data flat")]
-fn sp1_the_model_writes_no_tree_that_keeps_its_data_flat() {
-    // A tree that keeps its data flat has no Merk under it. Its writes are
-    // appends, which the model leaves as `stopped` does.
+fn sp1_a_write_into_a_tree_that_keeps_its_data_flat_stops_at_the_tree() {
+    // A tree that keeps its data flat has no Merk under it. An append
+    // writes its records and stops at the tree: the element that hosts it
+    // is the finalize's to rewrite.
     let mut shape = Shape::default();
-    let flat = shape.tree(path(&[b"flat"]), &Element::empty_mmr_tree());
-    let db = shape.build();
-    let tx = db.start_transaction();
-    let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(&flat, &[(key(0), Change::Put(Element::new_item(vec![1])))]);
-}
+    shape.tree(path(&[b"flat"]), &Element::empty_mmr_tree());
+    let append = |db: &TempGroveDb, tx, version| {
+        let appended = db.mmr_tree_append(
+            SubtreePath::empty(),
+            b"flat",
+            vec![1; 12],
+            Some(tx),
+            version,
+        );
+        appended.value.expect("the append");
+        appended.cost
+    };
+    let carried_db = shape.build();
+    let carried_tx = carried_db.start_transaction();
+    let carried = append(&carried_db, &carried_tx, &GROVE_V5);
 
-#[test]
-#[should_panic(expected = "the model removes an element that is there")]
-fn sp1_the_model_removes_an_element_that_is_there() {
-    // GroveDB's removal of nothing fails, and a write that fails leaves no
-    // mark. The model makes no write that fails.
-    let tree = Element::empty_tree();
-    let mut shape = Shape::default();
-    let leaf = shape.filled(path(&[b"a"]), &tree, 1, 1);
     let db = shape.build();
     let tx = db.start_transaction();
+    let stopped = append(&db, &tx, &GROVE_V6);
     let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(&leaf, &[(key(30), Change::Delete)]);
-}
-
-#[test]
-#[should_panic(expected = "the model puts no tree that names a root")]
-fn sp1_the_model_puts_no_tree_that_names_a_root() {
-    // GroveDB's insert of a tree that names a root opens the Merk under it
-    // to hold the element to it, through the element it is putting.
-    let tree = Element::empty_tree();
-    let mut shape = Shape::default();
-    let leaf = shape.filled(path(&[b"a"]), &tree, 1, 1);
-    let db = shape.build();
-    let tx = db.start_transaction();
-    let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(
-        &leaf,
-        &[(key(30), Change::Put(Element::new_tree(Some(key(0)))))],
+    assert_eq!(
+        grove.marks().into_iter().collect::<Vec<_>>(),
+        [(Path::new(), b"flat".to_vec())]
+    );
+    // The write adds the bytes grove version 5 adds, and replaces none:
+    // it does not rewrite the element.
+    assert_eq!(
+        stopped.storage_cost.added_bytes,
+        carried.storage_cost.added_bytes
+    );
+    assert_eq!(stopped.storage_cost.replaced_bytes, 0);
+    assert!(carried.storage_cost.replaced_bytes > 0);
+    assert!(stopped.seek_count < carried.seek_count);
+    let finalize = grove.finalize();
+    assert_eq!(grove.finalized, [Path::new()]);
+    assert_eq!(finalize.storage_cost.added_bytes, 0);
+    assert_eq!(finalize.storage_cost.removed_bytes, NoStorageRemoval);
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        (carried_db.root_hash(Some(&carried_tx), &GROVE_V5).unwrap()).unwrap()
     );
 }
 
 #[test]
-#[should_panic(expected = "the model's write neither removes a tree nor puts an element over one")]
-fn sp6_the_models_write_removes_no_tree() {
-    // GroveDB's removal of a tree opens it, frees what it holds and follows
-    // the referrers of what it held. The model has a fixture for the marks
-    // (SP6) and no write for the rest.
+fn sp1_a_removal_of_nothing_fails_and_leaves_no_mark() {
+    // GroveDB's removal of nothing fails, and a write that fails leaves no
+    // mark: the transaction is finalized as it was.
     let tree = Element::empty_tree();
     let mut shape = Shape::default();
-    shape.tree(path(&[b"a"]), &tree);
+    let leaf = shape.filled(path(&[b"a"]), &tree, 1, 1);
     let db = shape.build();
     let tx = db.start_transaction();
-    let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(&[], &[(b"a".to_vec(), Change::Delete)]);
+    for version in [&GROVE_V5, &GROVE_V6] {
+        let removed = db.delete(
+            SubtreePath::from(refs(&leaf).as_slice()),
+            &key(30),
+            None,
+            Some(&tx),
+            version,
+        );
+        assert!(
+            matches!(removed.value, Err(crate::Error::PathKeyNotFound(_))),
+            "{:?}",
+            removed.value
+        );
+    }
+    let grove = Grove::new(&db, &tx, &GROVE_V6);
+    assert!(grove.marks().is_empty());
+    assert!(db.is_finalized(Some(&tx)).unwrap());
 }
 
 #[test]
-#[should_panic(expected = "the model keeps no list of referrers")]
-fn sp6_the_fixture_removes_no_tree_that_holds_an_element_with_referrers() {
+fn sp1_a_put_of_a_tree_that_names_a_root_is_refused_and_leaves_no_mark() {
+    // GroveDB's insert takes a tree that names no root, on every grove
+    // version. One that names a root is refused before anything is
+    // staged, and leaves no mark.
+    let tree = Element::empty_tree();
+    let mut shape = Shape::default();
+    let leaf = shape.filled(path(&[b"a"]), &tree, 1, 1);
+    let db = shape.build();
+    let tx = db.start_transaction();
+    for version in [&GROVE_V5, &GROVE_V6] {
+        let put = db.insert(
+            SubtreePath::from(refs(&leaf).as_slice()),
+            &key(30),
+            Element::new_tree(Some(key(0))),
+            None,
+            Some(&tx),
+            version,
+        );
+        assert!(
+            matches!(put.value, Err(crate::Error::InvalidCodeExecution(_))),
+            "{:?}",
+            put.value
+        );
+    }
+    let grove = Grove::new(&db, &tx, &GROVE_V6);
+    assert!(grove.marks().is_empty());
+}
+
+#[test]
+fn sp6_a_write_that_removes_a_tree_no_write_stopped_at_takes_no_mark() {
+    // The removal of a tree with no mark at it or under it takes none,
+    // and leaves the mark of another tree where it is.
+    let tree = Element::empty_tree();
+    let mut shape = Shape::default();
+    shape.tree(path(&[b"a"]), &tree);
+    let kept = shape.filled(path(&[b"kept"]), &tree, 1, 1);
+    let db = shape.build();
+    let tx = db.start_transaction();
+    let mut grove = Grove::new(&db, &tx, &GROVE_V6);
+    grove.write(
+        &kept,
+        &[(key(200), Change::Put(element(TreeType::NormalTree, 1)))],
+    );
+    let for_the_marks = grove.host_removed_by_a_write(&[], b"a", None);
+    assert_eq!(for_the_marks, OperationCost::default());
+    assert_eq!(
+        grove.marks().into_iter().collect::<Vec<_>>(),
+        [(Path::new(), b"kept".to_vec())]
+    );
+}
+
+#[test]
+fn sp6_a_removal_of_a_host_that_is_refused_takes_no_mark() {
     use grovedb_element::reference_path::ReferencePathType;
-    // GroveDB's removal of `sub` removes the reference to what it held, in
-    // the root Merk. The fixture takes the element of `sub` out and nothing
-    // else, so it does not remove such a tree.
+    // GroveDB refuses to remove a tree that holds an element whose
+    // referrer does not go with it. A write that is refused took no host,
+    // and the marks at the tree and under it stand.
     let tree = Element::empty_tree();
     let mut shape = Shape::default();
     let sub = shape.tree(path(&[b"sub"]), &tree);
@@ -1545,7 +1643,34 @@ fn sp6_the_fixture_removes_no_tree_that_holds_an_element_with_referrers() {
     let db = shape.build();
     let tx = db.start_transaction();
     let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.host_removed_by_a_write(&[], b"sub", None);
+    grove.write(
+        &sub,
+        &[(key(200), Change::Put(element(TreeType::NormalTree, 1)))],
+    );
+    let marks = grove.marks();
+    assert_eq!(marks.len(), 1);
+    let removed = db.delete(
+        SubtreePath::empty(),
+        b"sub",
+        Some(crate::operations::delete::DeleteOptions {
+            allow_deleting_non_empty_trees: true,
+            deleting_non_empty_trees_returns_error: false,
+            ..Default::default()
+        }),
+        Some(&tx),
+        &GROVE_V6,
+    );
+    assert!(
+        matches!(
+            removed.value,
+            Err(crate::Error::BidirectionalReferenceRule(_))
+        ),
+        "{:?}",
+        removed.value
+    );
+    assert_eq!(grove.marks(), marks);
+    grove.finalize();
+    assert!(grove.marks().is_empty());
 }
 
 #[test]
@@ -1648,12 +1773,11 @@ fn fz2_an_mmr_is_carried_at_the_size_of_one_leaf_more() {
 }
 
 #[test]
-#[should_panic(expected = "the model keeps no list of referrers")]
-fn sp1_the_model_keeps_no_list_of_referrers() {
+fn sp1_a_write_over_an_element_with_a_referrer_stops_at_every_merk_it_changes() {
     use grovedb_element::reference_path::ReferencePathType;
     // GroveDB's insert over an item that has a referrer keeps the list and
-    // writes the referrer, in another Merk. The model's write is the put
-    // alone, so it does not make that write.
+    // writes the referrer, in another Merk. Each Merk it changes is left
+    // at its stop point, and the finalize carries both.
     let tree = Element::empty_tree();
     let mut shape = Shape::default();
     let left = shape.tree(path(&[b"left"]), &tree);
@@ -1671,15 +1795,33 @@ fn sp1_the_model_keeps_no_list_of_referrers() {
             key(0),
         ])),
     ));
+    let write = put(
+        &left,
+        key(0),
+        Element::new_item_allowing_bidirectional_references(vec![2]),
+    );
+    let carried_db = shape.build();
+    let carried_tx = carried_db.start_transaction();
+    carried_to_the_root(&carried_db, &carried_tx, &write);
+
     let db = shape.build();
     let tx = db.start_transaction();
     let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(
-        &left,
-        &[(
-            key(0),
-            Change::Put(Element::new_item_allowing_bidirectional_references(vec![2])),
-        )],
+    grove.write(&write.path, &write.changes);
+    assert_eq!(
+        grove.marks().into_iter().collect::<Vec<_>>(),
+        [
+            (Path::new(), b"left".to_vec()),
+            (Path::new(), b"right".to_vec())
+        ]
+    );
+    let finalize = grove.finalize();
+    assert_eq!(grove.finalized, [Path::new()]);
+    assert_eq!(finalize.storage_cost.added_bytes, 0);
+    assert_eq!(finalize.storage_cost.removed_bytes, NoStorageRemoval);
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        (carried_db.root_hash(Some(&carried_tx), &GROVE_V5).unwrap()).unwrap()
     );
 }
 
@@ -1738,15 +1880,54 @@ fn sp1_two_removals_of_one_merk_free_what_grove_version_5_frees() {
 }
 
 #[test]
-#[should_panic(expected = "the model does not write the rows of an indexed tree")]
-fn sp5_the_model_writes_no_primary_of_an_indexed_tree() {
+fn sp5_a_write_of_the_primary_of_an_indexed_tree_writes_its_rows_and_stops_there() {
+    // A put into the primary by GroveDB's insert is refused on every grove
+    // version: it would write no row. The insert of an entry by the
+    // indexed tree's own operation writes the entry and its row, and
+    // stops at the primary.
     let (db, ix, ..) = two_levels_under(Element::empty_provable_count_indexed_tree());
     let tx = db.start_transaction();
-    let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(
-        &ix,
-        &[(b"other".to_vec(), Change::Put(Element::empty_count_tree()))],
-    );
+    for version in [&GROVE_V5, &GROVE_V6] {
+        let put = db.insert(
+            SubtreePath::from(refs(&ix).as_slice()),
+            b"other",
+            Element::empty_count_tree(),
+            None,
+            Some(&tx),
+            version,
+        );
+        assert!(
+            matches!(put.value, Err(crate::Error::NotSupported(_))),
+            "{:?}",
+            put.value
+        );
+    }
+    assert!(Grove::new(&db, &tx, &GROVE_V6).marks().is_empty());
+    drop(tx);
+
+    let entry = |version: &'static GroveVersion| {
+        let (db, ix, ..) = two_levels_under(Element::empty_provable_count_indexed_tree());
+        let tx = db.start_transaction();
+        db.insert_into_count_indexed_tree(
+            SubtreePath::from(refs(&ix).as_slice()),
+            b"other",
+            Element::empty_count_tree(),
+            Some(&tx),
+            version,
+        )
+        .unwrap()
+        .expect("the entry is inserted");
+        let marks: Vec<_> = match version.protocol_version {
+            6 => Grove::new(&db, &tx, version).marks().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        db.finalize(&tx, version).unwrap().expect("the finalize");
+        (marks, db.root_hash(Some(&tx), version).unwrap().unwrap())
+    };
+    let (_, carried_root) = entry(&GROVE_V5);
+    let (marks, root) = entry(&GROVE_V6);
+    assert_eq!(marks, [(Path::new(), b"ix".to_vec())]);
+    assert_eq!(root, carried_root);
 }
 
 #[test]
@@ -2072,53 +2253,91 @@ fn sp2_the_merk_of_a_references_target_is_opened_by_its_own_path_and_root() {
 }
 
 #[test]
-#[should_panic(expected = "the model reads no target through a marked host")]
-fn sp2_the_model_reads_no_target_of_a_reference_under_a_marked_host() {
+fn sp2_a_reference_to_a_target_under_a_marked_host_is_charged_as_one_to_a_target_under_a_host_that_is_not(
+) {
     use grovedb_element::reference_path::ReferencePathType;
-    // The Merk of a target is opened by its root as the directory has it.
-    // GroveDB's direct insert reads it through its host, which is behind
-    // while it is marked, so the model does not make that write.
+    // The Merk of a target is opened by its own root. While its host is
+    // behind, that root is the one its boundary names, and the write is
+    // charged what it is charged where the host is exact.
     let tree = Element::empty_tree();
     let mut shape = Shape::default();
     let t = shape.tree(path(&[b"t"]), &tree);
     let r = shape.tree(path(&[b"r"]), &tree);
-    let db = shape.build();
-    let tx = db.start_transaction();
-    let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.write(&t, &[(key(0), Change::Put(Element::new_item(vec![1; 30])))]);
-    let reference = Element::new_reference(ReferencePathType::AbsolutePathReference(vec![
-        t[0].clone(),
+    let target = put(&t, key(0), Element::new_item(vec![1; 30]));
+    let reference = put(
+        &r,
         key(0),
-    ]));
-    grove.write(&r, &[(key(0), Change::Put(reference))]);
+        Element::new_reference(ReferencePathType::AbsolutePathReference(vec![
+            t[0].clone(),
+            key(0),
+        ])),
+    );
+    let carried_db = shape.build();
+    let carried_tx = carried_db.start_transaction();
+    carried_to_the_root(&carried_db, &carried_tx, &target);
+    carried_to_the_root(&carried_db, &carried_tx, &reference);
+
+    let referred = |finalize_between: bool| {
+        let db = shape.build();
+        let tx = db.start_transaction();
+        let mut grove = Grove::new(&db, &tx, &GROVE_V6);
+        grove.write(&target.path, &target.changes);
+        if finalize_between {
+            grove.finalize();
+        }
+        let cost = grove.write(&reference.path, &reference.changes).total();
+        grove.finalize();
+        let root = db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap();
+        (cost, root)
+    };
+    let (under_a_marked_host, root) = referred(false);
+    let (under_an_exact_host, root_again) = referred(true);
+    assert_eq!(under_a_marked_host, under_an_exact_host);
+    let carried_root = (carried_db.root_hash(Some(&carried_tx), &GROVE_V5).unwrap()).unwrap();
+    assert_eq!(root, carried_root);
+    assert_eq!(root_again, carried_root);
 }
 
 #[test]
-#[should_panic(expected = "the model reads no target in the Merk it writes")]
-fn sp2_the_model_reads_no_target_of_a_reference_in_the_merk_it_writes() {
+fn sp2_a_reference_to_a_target_in_the_merk_it_writes_costs_what_grove_version_5_charges_less_the_reads_of_hosts(
+) {
     use grovedb_element::reference_path::ReferencePathType;
-    // GroveDB's direct insert opens the Merk a second time to read such a
-    // target, and a batch reads it in the Merk it has open. Which of the two
-    // a write does is not the model's to say, so it does not make that write.
+    // GroveDB's insert opens the Merk a second time to read such a target.
+    // Grove version 5 reads the host for each of the two opens.
     let tree = Element::empty_tree();
     let mut shape = Shape::default();
     let r = shape.filled(path(&[b"r"]), &tree, 3, 1);
+    let write = put(
+        &r,
+        key(9),
+        Element::new_reference(ReferencePathType::AbsolutePathReference(vec![
+            r[0].clone(),
+            key(1),
+        ])),
+    );
+    let carried_db = shape.build();
+    let carried_tx = carried_db.start_transaction();
+    let carried = carried_to_the_root(&carried_db, &carried_tx, &write);
+
     let db = shape.build();
     let tx = db.start_transaction();
     let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    let reference = Element::new_reference(ReferencePathType::AbsolutePathReference(vec![
-        r[0].clone(),
-        key(1),
-    ]));
-    grove.write(&r, &[(key(9), Change::Put(reference))]);
+    let hosts = grove.host_read(&r) + grove.host_read(&r);
+    let stopped = grove.write(&write.path, &write.changes);
+    let finalize = grove.finalize();
+    assert_eq!(stopped.total() + finalize + hosts, carried);
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        (carried_db.root_hash(Some(&carried_tx), &GROVE_V5).unwrap()).unwrap()
+    );
 }
 
 #[test]
-#[should_panic(expected = "the model follows one hop of a reference")]
-fn sp2_the_model_follows_one_hop_of_a_reference() {
+fn sp2_a_reference_to_a_reference_costs_what_grove_version_5_charges_less_the_reads_of_hosts() {
     use grovedb_element::reference_path::ReferencePathType;
-    // A reference to a reference is read in the Merk of each, and the model
-    // takes out the read of one host.
+    // A reference to a reference is read in the Merk of each. Grove
+    // version 5 reads the host of each of those Merks, and of the Merk it
+    // writes.
     let tree = Element::empty_tree();
     let mut shape = Shape::default();
     let t = shape.filled(path(&[b"t"]), &tree, 1, 1);
@@ -2132,31 +2351,93 @@ fn sp2_the_model_follows_one_hop_of_a_reference() {
             key(0),
         ])),
     ));
+    let write = put(
+        &r,
+        key(0),
+        Element::new_reference(ReferencePathType::AbsolutePathReference(vec![
+            u[0].clone(),
+            key(0),
+        ])),
+    );
+    let carried_db = shape.build();
+    let carried_tx = carried_db.start_transaction();
+    let carried = carried_to_the_root(&carried_db, &carried_tx, &write);
+
     let db = shape.build();
     let tx = db.start_transaction();
     let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    let reference = Element::new_reference(ReferencePathType::AbsolutePathReference(vec![
-        u[0].clone(),
-        key(0),
-    ]));
-    grove.write(&r, &[(key(0), Change::Put(reference))]);
+    let hosts = grove.host_read(&r) + grove.host_read(&u) + grove.host_read(&t);
+    let stopped = grove.write(&write.path, &write.changes);
+    let finalize = grove.finalize();
+    assert_eq!(stopped.total() + finalize + hosts, carried);
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        (carried_db.root_hash(Some(&carried_tx), &GROVE_V5).unwrap()).unwrap()
+    );
 }
 
 #[test]
-#[should_panic(expected = "the model puts no reference but a plain one")]
-fn sp2_the_model_puts_no_reference_but_a_plain_one() {
+fn sp2_a_reference_that_is_kept_in_the_list_of_its_target_stops_at_both_merks() {
     use grovedb_element::reference_path::ReferencePathType;
+    // A bidirectional reference is written into the list of referrers of
+    // its target, in the target's Merk. To a target that keeps no list it
+    // is refused, on every grove version, and leaves no mark. To one that
+    // keeps a list, the write changes both Merks and stops at each.
     let tree = Element::empty_tree();
-    let mut shape = Shape::default();
-    let t = shape.filled(path(&[b"t"]), &tree, 1, 1);
-    let r = shape.tree(path(&[b"r"]), &tree);
+    let referring =
+        |target: Element| {
+            let mut shape = Shape::default();
+            let t = shape.tree(path(&[b"t"]), &tree);
+            let r = shape.tree(path(&[b"r"]), &tree);
+            shape.elements.push((t.clone(), key(0), target));
+            let reference = Element::new_bidirectional_reference(
+                ReferencePathType::AbsolutePathReference(vec![t[0].clone(), key(0)]),
+            );
+            (shape, put(&r, key(0), reference))
+        };
+
+    let (shape, write) = referring(Element::new_item(vec![1]));
+    let db = shape.build();
+    let tx = db.start_transaction();
+    for version in [&GROVE_V5, &GROVE_V6] {
+        let Change::Put(reference) = &write.changes[0].1 else {
+            unreachable!("the write puts a reference")
+        };
+        let written = db.insert(
+            SubtreePath::from(refs(&write.path).as_slice()),
+            &write.changes[0].0,
+            reference.clone(),
+            None,
+            Some(&tx),
+            version,
+        );
+        assert!(
+            matches!(
+                written.value,
+                Err(crate::Error::BidirectionalReferenceRule(_))
+            ),
+            "{:?}",
+            written.value
+        );
+    }
+    assert!(Grove::new(&db, &tx, &GROVE_V6).marks().is_empty());
+    drop(tx);
+
+    let (shape, write) = referring(Element::new_item_allowing_bidirectional_references(vec![1]));
+    let carried_db = shape.build();
+    let carried_tx = carried_db.start_transaction();
+    carried_to_the_root(&carried_db, &carried_tx, &write);
     let db = shape.build();
     let tx = db.start_transaction();
     let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    let reference =
-        Element::new_bidirectional_reference(ReferencePathType::AbsolutePathReference(vec![
-            t[0].clone(),
-            key(0),
-        ]));
-    grove.write(&r, &[(key(0), Change::Put(reference))]);
+    grove.write(&write.path, &write.changes);
+    assert_eq!(
+        grove.marks().into_iter().collect::<Vec<_>>(),
+        [(Path::new(), b"r".to_vec()), (Path::new(), b"t".to_vec())]
+    );
+    grove.finalize();
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        (carried_db.root_hash(Some(&carried_tx), &GROVE_V5).unwrap()).unwrap()
+    );
 }

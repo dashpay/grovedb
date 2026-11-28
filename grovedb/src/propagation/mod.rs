@@ -37,6 +37,8 @@
 //! are free (SP2, SP3, SP6).
 
 mod finalize;
+#[cfg(test)]
+pub(crate) mod observed;
 pub(crate) mod operations;
 pub(crate) mod record;
 #[cfg(all(test, feature = "full", grovedb_test_engine))]
@@ -57,6 +59,8 @@ use grovedb_path::SubtreePath;
 use grovedb_storage::{FlatStore, RawIterator};
 use grovedb_version::version::GroveVersion;
 
+#[cfg(test)]
+pub(crate) use self::finalize::left_of_host;
 use self::record::{mark_key, marked_path, BOUNDARY_KEY};
 pub(crate) use self::{
     finalize::finalize,
@@ -267,69 +271,6 @@ pub(crate) fn stop_at_merk<'a, E: Engine>(
     stopped.add_cost(cost)
 }
 
-/// What a test sees of the opens and the stops that GroveDB makes, on its
-/// own thread.
-#[cfg(test)]
-pub(crate) mod observed {
-    use std::cell::RefCell;
-
-    use grovedb_costs::OperationCost;
-
-    use super::Path;
-
-    /// What was observed while [`observing`] ran.
-    #[derive(Clone, Debug, Default)]
-    pub(crate) struct Observed {
-        /// Each Merk that was opened through its path, in the order of the
-        /// opens, with what the open was charged.
-        pub opened: Vec<(Path, OperationCost)>,
-        /// Each Merk that a write stopped at, in the order of the stops,
-        /// with what the write was charged for the Merk's root and for
-        /// the mark.
-        pub stopped: Vec<(Path, OperationCost, OperationCost)>,
-        /// Each path that a write took marks at or under, with how many
-        /// it took and what it was charged for them.
-        pub took: Vec<(Path, usize, OperationCost)>,
-    }
-
-    thread_local! {
-        static OBSERVED: RefCell<Option<Observed>> = const { RefCell::new(None) };
-    }
-
-    /// Runs `body`, and answers with it what it opened and where it
-    /// stopped.
-    pub(crate) fn observing<T>(body: impl FnOnce() -> T) -> (T, Observed) {
-        let before = OBSERVED.replace(Some(Observed::default()));
-        let answer = body();
-        let observed = OBSERVED.replace(before).unwrap_or_default();
-        (answer, observed)
-    }
-
-    pub(crate) fn opened(path: Path, cost: &OperationCost) {
-        OBSERVED.with_borrow_mut(|observed| {
-            if let Some(observed) = observed {
-                observed.opened.push((path, cost.clone()));
-            }
-        });
-    }
-
-    pub(crate) fn took(path: &[Vec<u8>], marks: usize, charged: &OperationCost) {
-        OBSERVED.with_borrow_mut(|observed| {
-            if let Some(observed) = observed {
-                (observed.took).push((path.to_vec(), marks, charged.clone()));
-            }
-        });
-    }
-
-    pub(crate) fn stopped(path: &[Vec<u8>], root: &OperationCost, mark: &OperationCost) {
-        OBSERVED.with_borrow_mut(|observed| {
-            if let Some(observed) = observed {
-                (observed.stopped).push((path.to_vec(), root.clone(), mark.clone()));
-            }
-        });
-    }
-}
-
 /// The paths of the subtrees at and under `path` that have a mark, in the
 /// order of their keys.
 pub(crate) fn marked_under<E: Engine>(
@@ -509,6 +450,14 @@ impl<E: Engine> GroveDb<E> {
     /// write scope is open: a read through a transaction outside a scope
     /// keeps no claim. It is charged nothing. A subtree that has a
     /// boundary keeps it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called before a write scope is opened, which no operation of GroveDB does \
+                      before parallel writes (GROVE-12); the tests of scopes side by side call it"
+        )
+    )]
     pub(crate) fn give_boundary(
         &self,
         path: &[Vec<u8>],
@@ -730,6 +679,10 @@ impl<E: Engine> GroveDb<E> {
 
     /// What the host of the subtree at `path` names for it, read from the
     /// host.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by `give_boundary` alone")
+    )]
     fn named_by_host(
         &self,
         path: &[Vec<u8>],
