@@ -600,6 +600,10 @@ pub struct LigninTransaction<'db> {
     kind: Kind<'db>,
     /// The database of the engine that began it.
     db: &'db Db,
+    /// For the view of a write scope, the place of the transaction the
+    /// scope is of, by which a callback that runs on that transaction is
+    /// found (`propagation::in_flight`). Zero for any other.
+    scope_of: usize,
 }
 
 impl std::fmt::Debug for LigninTransaction<'_> {
@@ -616,7 +620,11 @@ impl<'db> LigninTransaction<'db> {
     fn snapshot(db: &'db Db) -> Self {
         let snapshot = Box::new(LigninSnapshot::new(db.snapshot()));
         let kind = Kind::Snapshot(snapshot, AtomicUsize::new(0));
-        Self { kind, db }
+        Self {
+            kind,
+            db,
+            scope_of: 0,
+        }
     }
 
     fn view(&self) -> LigninView<'_> {
@@ -653,6 +661,41 @@ impl<'db> LigninTransaction<'db> {
             }
         });
         answer
+    }
+}
+
+impl LigninEngine {
+    /// [`Engine::open_write_scope`], for a transaction that a call notes
+    /// by `noted_at` while its caller's code runs: its own place, or the
+    /// place of what an engine around this one hands out for it. No scope
+    /// is opened from inside a callback of a call on the transaction.
+    pub(super) fn open_write_scope_of<'a>(
+        &'a self,
+        transaction: &'a LigninTransaction<'_>,
+        noted_at: usize,
+    ) -> Result<LigninWriteScope<'a>, Error> {
+        if crate::propagation::callback_runs_at(noted_at) {
+            return Err(Error::NotSupported(
+                crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+            ));
+        }
+        let db = transaction.db;
+        match &transaction.kind {
+            Kind::Write(transaction) => {
+                let writer: Box<dyn ScopeView + '_> = transaction.scope()?;
+                Ok(LigninWriteScope {
+                    view: LigninTransaction {
+                        kind: Kind::Scope(writer),
+                        db,
+                        scope_of: noted_at,
+                    },
+                })
+            }
+            Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("write scope")),
+            Kind::Scope(_) => Err(not_supported(
+                "a write scope that is opened on the view of another",
+            )),
+        }
     }
 }
 
@@ -1088,6 +1131,7 @@ impl Engine for LigninEngine {
         LigninTransaction {
             kind: Kind::Write(Box::new(self.db.begin())),
             db: &self.db,
+            scope_of: 0,
         }
     }
 
@@ -1149,22 +1193,10 @@ impl Engine for LigninEngine {
         &'a self,
         transaction: &'a LigninTransaction<'_>,
     ) -> Result<LigninWriteScope<'a>, Error> {
-        let db = transaction.db;
-        match &transaction.kind {
-            Kind::Write(transaction) => {
-                let writer: Box<dyn ScopeView + 'a> = transaction.scope()?;
-                Ok(LigninWriteScope {
-                    view: LigninTransaction {
-                        kind: Kind::Scope(writer),
-                        db,
-                    },
-                })
-            }
-            Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("write scope")),
-            Kind::Scope(_) => Err(not_supported(
-                "a write scope that is opened on the view of another",
-            )),
-        }
+        self.open_write_scope_of(
+            transaction,
+            crate::propagation::in_flight::place(transaction),
+        )
     }
 
     fn scope_transaction<'s, 'a: 's>(scope: &'s LigninWriteScope<'a>) -> &'s LigninTransaction<'a> {
@@ -1304,6 +1336,13 @@ impl Engine for LigninEngine {
         // with nothing read through it and nothing applied to it.
         if !std::ptr::eq(transaction.db, &self.db) {
             let refused = failed("the transaction was begun by another engine");
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
+        // The view of a scope writes the transaction the scope is of: a
+        // write through it from inside a callback of a call on that
+        // transaction is a write of the transaction from there.
+        if transaction.scope_of != 0 && crate::propagation::callback_runs_at(transaction.scope_of) {
+            let refused = Error::NotSupported(crate::propagation::INSIDE_A_CALLBACK.to_owned());
             return Err(refused).wrap_with_cost(OperationCost::default());
         }
         let view = transaction.view();

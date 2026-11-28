@@ -38,7 +38,7 @@
 
 mod carry;
 mod finalize;
-mod in_flight;
+pub(crate) mod in_flight;
 #[cfg(test)]
 pub(crate) mod observed;
 pub(crate) mod operations;
@@ -68,7 +68,7 @@ pub(crate) use self::finalize::left_of_host;
 use self::record::{mark_key, marked_path, BOUNDARY_KEY};
 pub(crate) use self::{
     finalize::finalize,
-    in_flight::{inside, CallsBack, OpenCalls},
+    in_flight::{inside, runs_at as callback_runs_at, runs_on as callback_runs_on, CallsBack},
     record::{Boundary, Left, LeftAxis},
 };
 use crate::{engine::SubtreeHandle, Element, Engine, Error, GroveDb, Transaction, TransactionArg};
@@ -76,13 +76,16 @@ use crate::{engine::SubtreeHandle, Element, Engine, Error, GroveDb, Transaction,
 /// The path of a subtree, owned.
 pub(crate) type Path = Vec<Vec<u8>>;
 
-/// The refusal of a write or a finalize from inside a callback.
+/// What is refused from inside a callback, and why.
+pub(crate) const INSIDE_A_CALLBACK: &str =
+    "from inside a callback of a call on a transaction, the \
+                                            transaction is not written, finalized or rolled \
+                                            back, and no write scope is opened on it: the call \
+                                            holds changes that are not applied";
+
+/// The refusal of a write, a finalize or a rollback from inside a callback.
 pub(crate) fn inside_a_callback() -> Error {
-    Error::NotSupported(
-        "a transaction is not written or finalized from inside a callback of a call on it: the \
-         call holds changes that are not applied"
-            .to_owned(),
-    )
+    Error::NotSupported(INSIDE_A_CALLBACK.to_owned())
 }
 
 fn segments(path: &[Vec<u8>]) -> Vec<&[u8]> {
@@ -460,7 +463,7 @@ pub(crate) fn take_marks_inside<E: Engine>(
 
 impl<E: Engine> GroveDb<E> {
     /// Refuses a write of `transaction` from inside a callback of a call
-    /// on it ([`OpenCalls`]). On a grove version whose writes carry to the
+    /// on it ([`in_flight`]). On a grove version whose writes carry to the
     /// root nothing is noted and nothing is looked up: a write from inside
     /// a callback is there what it was.
     pub(crate) fn refuse_inside_a_callback(
@@ -469,7 +472,7 @@ impl<E: Engine> GroveDb<E> {
         grove_version: &GroveVersion,
     ) -> Result<(), Error> {
         match (transaction, rules(grove_version)?.carrier()) {
-            (Some(transaction), Carrier::Finalize) if self.calls.has_one_on(transaction) => {
+            (Some(transaction), Carrier::Finalize) if callback_runs_on(transaction) => {
                 Err(inside_a_callback())
             }
             _ => Ok(()),
@@ -486,10 +489,10 @@ impl<E: Engine> GroveDb<E> {
         &self,
         transaction: TransactionArg<'_, '_, E>,
         grove_version: &GroveVersion,
-    ) -> Result<Option<CallsBack<'_>>, Error> {
+    ) -> Result<Option<CallsBack>, Error> {
         self.refuse_inside_a_callback(transaction, grove_version)?;
         Ok(match (transaction, rules(grove_version)?.carrier()) {
-            (Some(transaction), Carrier::Finalize) => Some(self.calls.calling_back(transaction)),
+            (Some(transaction), Carrier::Finalize) => Some(in_flight::calling_back(transaction)),
             _ => None,
         })
     }
@@ -562,7 +565,7 @@ impl<E: Engine> GroveDb<E> {
         if path.is_empty() {
             return Ok(());
         }
-        if self.calls.has_one_on(transaction) {
+        if callback_runs_on(transaction) {
             return Err(inside_a_callback());
         }
         let boundary = match boundary_at(&self.db, path, transaction)? {

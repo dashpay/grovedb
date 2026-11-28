@@ -71,7 +71,7 @@ pub type DefaultEngine = RocksDbEngine;
 pub type DefaultEngine = crate::tests::SuiteEngine;
 
 // grovedb/src/lib.rs
-pub struct GroveDb<E: Engine = DefaultEngine> { db: E, calls: OpenCalls }
+pub struct GroveDb<E: Engine = DefaultEngine> { db: E }
 ```
 
 `DefaultEngine` exists where an engine is compiled in. So the tests did not change. `GroveDb`, `Transaction`, `TransactionArg` and `MultiStateSyncSession` with no engine named, `GroveDb::open`, `GroveDb::open_checkpoint`, and the fixtures of `grovedb/src/tests/mod.rs` (`make_test_grovedb`, `make_empty_grovedb`, `make_deep_tree` and the rest, `TempGroveDb`) all mean the suite's engine. A test written upstream, which names no engine, runs on every engine the day it is merged.

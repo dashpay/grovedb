@@ -79,12 +79,12 @@ pub enum DumpLoadError {
 
 /// The sink of a dump, which is its caller's: the transaction of the dump
 /// is noted while the sink runs (`propagation::in_flight`).
-struct CallersSink<'a, W> {
+struct CallersSink<W> {
     out: W,
-    calling_back: Option<propagation::CallsBack<'a>>,
+    calling_back: Option<propagation::CallsBack>,
 }
 
-impl<W: Write> Write for CallersSink<'_, W> {
+impl<W: Write> Write for CallersSink<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         propagation::inside(self.calling_back, || self.out.write(bytes))
     }

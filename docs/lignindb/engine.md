@@ -162,7 +162,7 @@ Applying a batch has two steps, because the partial batch needs them apart ([fin
 
 DEC-03: inside one write transaction, several threads may write different Merks at once. The rules are [section 9 of `transactions.md`](transactions.md#9-write-scopes-several-threads-in-one-transaction). The trait has:
 
-- `open_write_scope(&tx)` opens a scope, one writer's part of the transaction. A scope that needs what another open scope holds fails with `WriteScopeError::Overlap`. It never waits.
+- `open_write_scope(&tx)` opens a scope, one writer's part of the transaction. A scope that needs what another open scope holds fails with `WriteScopeError::Overlap`. It never waits. From inside a callback of a call of `GroveDb` on the transaction none is opened (`Error::NotSupported`), and LigninDB refuses a write through the view of a scope of that transaction where it would apply it ([stop-points.md](stop-points.md), section 2).
 - `scope_transaction(&scope)` is the transaction as the scope sees it: its own writes, then what is merged into the transaction, then the committed state. It has the type of a transaction, so every operation of `GroveDb` that takes a transaction runs in a scope when it is given this view. Nothing in GroveDB has to be written a second time for scopes.
 - `merge_write_scope(scope)` ends the scope and makes its writes the transaction's.
 - `rollback_write_scope(scope)` ends the scope and removes its writes.
@@ -313,12 +313,10 @@ After the load and before the replacement the element still says what it said: f
 
 ```rust
 pub type DefaultEngine = RocksDbEngine;
-pub struct GroveDb<E: Engine = DefaultEngine> { db: E, calls: OpenCalls }
+pub struct GroveDb<E: Engine = DefaultEngine> { db: E }
 pub type Transaction<'db, E = DefaultEngine> = <E as Engine>::Transaction<'db>;
 pub type TransactionArg<'db, 'a, E = DefaultEngine> = Option<&'a Transaction<'db, E>>;
 ```
-
-`calls` is in memory alone: the transactions that a callback of a caller is running on, by which a write and a finalize from inside one are refused ([stop-points.md](stop-points.md), section 2).
 
 `GroveDb`, `Transaction<'db>` and `TransactionArg<'db, 'a>` with no engine named are what they were: `GroveDb<RocksDbEngine>`, `Tx<'db>` and `Option<&'a Tx<'db>>`. Platform builds against this branch with no change to its source.
 

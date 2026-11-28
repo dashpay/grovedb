@@ -1242,7 +1242,10 @@ impl Engine for EitherEngine {
                     .to_owned(),
             )),
             (OneOf::Lignin(engine), OneOf::Lignin(own)) => {
-                let scope = engine.open_write_scope(own)?;
+                // A call notes the transaction it was handed, which is
+                // this engine's and not `own`.
+                let noted_at = crate::propagation::in_flight::place(transaction);
+                let scope = engine.open_write_scope_of(own, noted_at)?;
                 Ok(EitherWriteScope {
                     view: OneOf::Lignin(scope.into_view()),
                 })

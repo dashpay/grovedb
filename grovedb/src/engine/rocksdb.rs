@@ -255,6 +255,11 @@ impl Engine for RocksDbEngine {
         if transaction.is_snapshot_read() {
             return Err(Error::SnapshotReadOnlyTransaction("write scope"));
         }
+        if crate::propagation::callback_runs_on(transaction) {
+            return Err(Error::NotSupported(
+                crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+            ));
+        }
         self.scope_of
             .compare_exchange(
                 NO_SCOPE,

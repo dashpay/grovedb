@@ -491,86 +491,99 @@ mod dump_and_load {
         );
     }
 
-    /// A sink that, at the first bytes of the dump of `a/b` it is given,
-    /// asks for a write into `a/b` through the transaction of the dump,
-    /// for a finalize of it, for a dump and for a load through it.
+    /// A sink that keeps what it is given, and that asks, at the first
+    /// bytes and when it is flushed, for what a callback is refused: a
+    /// rollback to the savepoint that was set while `a/b` was marked, a
+    /// write into `a/b`, a finalize, a dump and a load, each through the
+    /// transaction of the dump.
     struct AsksForWrites<'a, 't> {
         open: &'a Open<'t>,
         a_dump: &'a [u8],
-        asked: usize,
+        given: Vec<u8>,
+        asked_at_a_write: bool,
+        asked_at_a_flush: bool,
+    }
+
+    impl AsksForWrites<'_, '_> {
+        fn asks(&self) {
+            let (db, tx, v) = (self.open.stopped(), &self.open.stopped_tx, &GROVE_V6);
+            let a: &[&[u8]] = &[b"a"];
+            refused_inside_a_callback("a rollback", &db.rollback_to_savepoint(tx));
+            let write = db.insert(&[b"a" as &[u8], b"b"], b"n", item(4), None, Some(tx), v);
+            refused_inside_a_callback("an insert", &write.unwrap());
+            refused_inside_a_callback("a finalize", &db.finalize(tx, v).unwrap());
+            match db.dump_subtree(a, b"b", Vec::new(), Some(tx), v) {
+                Err(DumpLoadError::Grove(error)) => {
+                    refused_inside_a_callback::<()>("a dump", &Err(error))
+                }
+                other => panic!("a dump from inside a sink: {other:?}"),
+            }
+            match db.load_subtree(a, b"e", self.a_dump, Some(tx), v) {
+                Err(DumpLoadError::Grove(error)) => {
+                    refused_inside_a_callback::<()>("a load", &Err(error))
+                }
+                other => panic!("a load from inside a sink: {other:?}"),
+            }
+        }
     }
 
     impl std::io::Write for AsksForWrites<'_, '_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.asked == 0 {
-                let (db, tx, v) = (self.open.stopped(), &self.open.stopped_tx, &GROVE_V6);
-                let a: &[&[u8]] = &[b"a"];
-                let write = db.insert(&[b"a" as &[u8], b"b"], b"k", item(3), None, Some(tx), v);
-                refused_inside_a_callback("an insert", &write.unwrap());
-                refused_inside_a_callback("a finalize", &db.finalize(tx, v).unwrap());
-                let dump = db.dump_subtree(a, b"b", Vec::new(), Some(tx), v);
-                match dump {
-                    Err(DumpLoadError::Grove(error)) => {
-                        refused_inside_a_callback::<()>("a dump", &Err(error))
-                    }
-                    other => panic!("a dump from inside a sink: {other:?}"),
-                }
-                match db.load_subtree(a, b"e", self.a_dump, Some(tx), v) {
-                    Err(DumpLoadError::Grove(error)) => {
-                        refused_inside_a_callback::<()>("a load", &Err(error))
-                    }
-                    other => panic!("a load from inside a sink: {other:?}"),
-                }
-                self.asked = 4;
+            if !self.asked_at_a_write {
+                self.asks();
+                self.asked_at_a_write = true;
             }
+            self.given.extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
+            self.asks();
+            self.asked_at_a_flush = true;
             Ok(())
         }
     }
 
     /// The sink of a dump is the caller's, and is written while the dump
-    /// reads. The transaction of the dump is not written from inside it:
-    /// a write that would stop at the subtree, a finalize, a dump and a
-    /// load are each refused there. So no write stops at the subtree while
-    /// it is dumped, and the dump holds no boundary: a load takes it.
+    /// reads. The transaction of the dump is not written from inside it,
+    /// and not rolled back: a savepoint that was set while the subtree was
+    /// marked would bring the boundary of that write back under the dump,
+    /// which looked for marks before it read. So what the sink is given is
+    /// the dump of the finalized subtree, with no boundary in it, and a
+    /// load takes it.
     #[test]
     fn the_transaction_of_a_dump_is_not_written_from_inside_its_sink() {
         let twins = Twins::made_by(grove);
         let open = twins.open();
+        open.both(|db, tx, v| {
+            put(db, &[b"a", b"b"], b"k", item(3), tx, v);
+            db.set_savepoint(tx.expect("a transaction"))
+                .expect("a savepoint, set while the subtree is marked");
+        });
+        open.marked(&[&[b"a", b"b"]]);
+        open.finalize();
         let a_dump = dump_of_b(&open);
         let mut sink = AsksForWrites {
             open: &open,
             a_dump: &a_dump,
-            asked: 0,
+            given: Vec::new(),
+            asked_at_a_write: false,
+            asked_at_a_flush: false,
         };
         let a: &[&[u8]] = &[b"a"];
         (open.stopped())
             .dump_subtree(a, b"b", &mut sink, Some(&open.stopped_tx), &GROVE_V6)
             .expect("the dump");
-        assert_eq!(sink.asked, 4);
+        assert!(sink.asked_at_a_write && sink.asked_at_a_flush);
         open.marked(&[]);
-        assert_eq!(dump_of_b(&open), a_dump);
+        let given = sink.given;
+        assert_eq!(given, a_dump, "what the sink was given");
         (open.stopped())
-            .load_subtree(
-                a,
-                b"e",
-                a_dump.as_slice(),
-                Some(&open.stopped_tx),
-                &GROVE_V6,
-            )
-            .expect("a load takes the dump");
+            .load_subtree(a, b"e", given.as_slice(), Some(&open.stopped_tx), &GROVE_V6)
+            .expect("a load takes what the sink was given");
         (open.carried())
-            .load_subtree(
-                a,
-                b"e",
-                a_dump.as_slice(),
-                Some(&open.carried_tx),
-                &GROVE_V5,
-            )
-            .expect("a load takes the dump on grove version 5");
+            .load_subtree(a, b"e", given.as_slice(), Some(&open.carried_tx), &GROVE_V5)
+            .expect("a load takes it on grove version 5");
     }
 
     #[test]

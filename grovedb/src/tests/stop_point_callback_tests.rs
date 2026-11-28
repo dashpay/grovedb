@@ -18,8 +18,8 @@ use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
 use super::stop_point_batch_support::{insert, path, Groves, Path, ROOT};
 use crate::{
-    batch::QualifiedGroveDbOp, operations::delete::DeleteUpTreeOptions, BackwardsReferences,
-    Element, ElementFlags, Error, GroveDb, Transaction,
+    batch::QualifiedGroveDbOp, engine::Engine, operations::delete::DeleteUpTreeOptions,
+    BackwardsReferences, Element, ElementFlags, Error, GroveDb, Transaction,
 };
 
 fn item(value: &[u8]) -> Element {
@@ -70,8 +70,9 @@ fn is_the_refusal<T: std::fmt::Debug>(asked: &str, result: &Result<T, Error>) {
     );
 }
 
-/// Asks for a finalize of `tx` and for a write of it as a callback of a
-/// call on it does. Both are refused for nothing, and the marks stand as
+/// Asks for a finalize of `tx`, for a write of it, for its rollbacks and
+/// for a write scope on it, as a callback of a call on it does. Each is
+/// refused, a finalize and a write for nothing, and the marks stand as
 /// they stood.
 fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
     let marks = super::stop_point_batch_support::marks(db, tx);
@@ -88,6 +89,15 @@ fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
     );
     is_the_refusal("an insert", &write.value);
     assert_eq!(write.cost, OperationCost::default());
+    is_the_refusal("a rollback to a savepoint", &db.rollback_to_savepoint(tx));
+    is_the_refusal("a rollback", &db.rollback_transaction(tx));
+    match db.engine().open_write_scope(tx) {
+        Err(grovedb_storage::Error::NotSupported(said)) => {
+            assert!(said.contains("from inside a callback"), "{said}")
+        }
+        Err(other) => panic!("a write scope from inside a callback: {other:?}"),
+        Ok(_) => panic!("a write scope was opened from inside a callback"),
+    }
     assert_eq!(super::stop_point_batch_support::marks(db, tx), marks);
     asked.set(asked.get() + 1);
 }
@@ -514,12 +524,15 @@ fn a_finalize_from_inside_the_callback_for_a_removal_of_a_delete_is_refused() {
     groves.end_alike(carried_tx, stopped_tx, HOSTS);
 }
 
-/// A call is noted while it runs and no longer: on a grove version whose
-/// writes stop, and through a transaction of its caller's. A call of a
-/// grove version that carries to the root is noted nowhere, and neither is
-/// one that has a transaction of its own.
+/// A transaction is noted while a callback of a call on it runs, and no
+/// longer: on a grove version whose writes stop, and for a transaction of
+/// the caller's. A call of a grove version that carries to the root has
+/// its callbacks noted nowhere, and a callback is noted on no other
+/// transaction than its own.
 #[test]
-fn a_call_that_calls_back_is_noted_while_it_runs_where_writes_stop() {
+fn a_callback_is_noted_while_it_runs_where_writes_stop() {
+    use crate::propagation::callback_runs_on;
+
     let groves = Groves::built_by(build);
     let db = &groves.stopped;
     let tx = db.start_transaction();
@@ -534,7 +547,7 @@ fn a_call_that_calls_back_is_noted_while_it_runs_where_writes_stop() {
             None,
             |_: &StorageCost, _: Option<ElementFlags>, _: &mut ElementFlags| {
                 let mut seen = noted.take();
-                seen.push((db.calls.has_one_on(&tx), db.calls.how_many()));
+                seen.push((callback_runs_on(&tx), callback_runs_on(&other)));
                 noted.set(seen);
                 Ok(false)
             },
@@ -544,16 +557,78 @@ fn a_call_that_calls_back_is_noted_while_it_runs_where_writes_stop() {
         )
         .unwrap()
         .expect("the batch is applied");
-        assert_eq!(db.calls.how_many(), 0, "no call is open after it");
+        assert!(!callback_runs_on(&tx) && !callback_runs_on(&other));
         let seen = noted.take();
         assert!(!seen.is_empty(), "the caller was asked for flags");
         assert!(seen.windows(2).all(|pair| pair[0] == pair[1]));
         seen[0]
     };
-    assert_eq!(replaced(Some(&tx), &GROVE_V6), (true, 1));
-    assert_eq!(replaced(Some(&tx), &GROVE_V5), (false, 0));
-    assert_eq!(replaced(Some(&other), &GROVE_V6), (false, 1));
-    assert_eq!(replaced(None, &GROVE_V6), (false, 0));
+    assert_eq!(replaced(Some(&tx), &GROVE_V6), (true, false));
+    assert_eq!(replaced(Some(&tx), &GROVE_V5), (false, false));
+    assert_eq!(replaced(Some(&other), &GROVE_V6), (false, true));
+    assert_eq!(replaced(None, &GROVE_V6), (false, false));
+}
+
+/// A write scope that was open before the call is of the same
+/// transaction: a write through its view from inside a callback of a call
+/// on the transaction is refused by the engine, where it would be
+/// applied. Outside the callback the view writes.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused() {
+    let groves = Groves::built_by(build);
+    let db = &groves.stopped;
+    let tx = db.start_transaction();
+    let scope = db.engine().open_write_scope(&tx).expect("a write scope");
+    let view = crate::LigninEngine::scope_transaction(&scope);
+    let through_the_view = |key: &[u8]| {
+        db.insert(
+            &[b"d" as &[u8]],
+            key,
+            item(b"w"),
+            None,
+            Some(view),
+            &GROVE_V6,
+        )
+        .unwrap()
+    };
+    let asked = Cell::new(0);
+    db.apply_partial_batch(
+        vec![insert(&[b"a"], b"k2", item(b"second"))],
+        None,
+        |_, _| {
+            let refused = through_the_view(b"w1");
+            assert!(
+                matches!(
+                    &refused,
+                    Err(error) if error.to_string().contains("from inside a callback")
+                ),
+                "{refused:?}"
+            );
+            asked.set(asked.get() + 1);
+            Ok(vec![])
+        },
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the partial batch is applied");
+    assert_eq!(asked.get(), 1);
+    through_the_view(b"w2").expect("the view writes outside a callback");
+    (db.engine().merge_write_scope(scope)).expect("the scope is merged");
+    assert_eq!(as_set(groves.marks(&tx)), set_of(&[&[b"a"], &[b"d"]]));
+    let absent = db
+        .get(&[b"d" as &[u8]], b"w1", Some(&tx), &GROVE_V6)
+        .unwrap();
+    assert!(
+        matches!(absent, Err(Error::PathKeyNotFound(_))),
+        "{absent:?}"
+    );
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("a finalize");
+    let issues = db
+        .verify_grovedb(Some(&tx), true, false, &GROVE_V6)
+        .expect("the grove is verified");
+    assert!(issues.is_empty(), "{issues:?}");
 }
 
 /// The `.rs` files under `directory`, but for the tests.

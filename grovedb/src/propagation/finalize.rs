@@ -128,7 +128,7 @@ impl<E: Engine> GroveDb<E> {
         transaction: &Transaction<'db, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
-        if self.calls.has_one_on(transaction) {
+        if super::callback_runs_on(transaction) {
             return Err(super::inside_a_callback()).wrap_with_cost(OperationCost::default());
         }
         finalize(&self.db, transaction, grove_version)
