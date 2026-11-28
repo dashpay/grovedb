@@ -100,6 +100,25 @@ pub(crate) fn boundary_at<E: Engine>(
     record.as_deref().map(Boundary::decode).transpose()
 }
 
+/// The counts of the tree that keeps its data flat at `path`, where its
+/// host is behind or is not to be read: those its boundary names, which a
+/// write that stopped at the tree left or which were given before a
+/// write. `None` for a tree with no boundary, whose counts are those of
+/// its element.
+pub(crate) fn counts_left<E: Engine>(
+    db: &E,
+    path: &[Vec<u8>],
+    transaction: &Transaction<'_, E>,
+    grove_version: &GroveVersion,
+) -> Result<Option<crate::batch::NonMerkTreeMeta>, Error> {
+    if !writes_stop(grove_version)? {
+        return Ok(None);
+    }
+    Ok(boundary_at(db, path, transaction)?
+        .and_then(|boundary| boundary.left)
+        .and_then(|left| left.counts))
+}
+
 /// The tree type of the subtree at `path`, from the element that hosts it.
 /// A host that is behind names the tree type it had: no write changes the
 /// tree type of a subtree and keeps the subtree.
