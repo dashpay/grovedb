@@ -100,6 +100,45 @@ fn a_batch_leaves_every_merk_it_changes_at_its_stop_point() {
     );
 }
 
+/// A batch whose one operation finds its element there and skips it
+/// leaves the element as it was. On grove version 5 it carries the Merk to
+/// the root of the grove all the same, and on grove version 6 it leaves
+/// the Merk at its stop point all the same: the transaction is not
+/// finalized, and the finalize rewrites the hosts with what they had.
+#[test]
+fn a_batch_that_changes_nothing_stops_as_it_carries_on_the_grove_versions_before() {
+    let groves = Groves::built_by(build);
+    let carried_tx = groves.carried.start_transaction();
+    let stopped_tx = groves.stopped.start_transaction();
+    let (carried, stopped) = groves.apply(&carried_tx, &stopped_tx, || {
+        vec![QualifiedGroveDbOp::insert_if_not_exists_or_skip_op(
+            path(&[b"a", b"b"]),
+            b"i".to_vec(),
+            item(b"another"),
+        )]
+    });
+    let (a_b, v5, v6): (&[&[u8]], _, _) = (&[b"a", b"b"], &GROVE_V5, &GROVE_V6);
+    let kept = (groves
+        .carried
+        .get(a_b, b"i", Some(&carried_tx), v5)
+        .unwrap())
+    .expect("the item");
+    assert_eq!(kept, item(b"in b"));
+    let kept = (groves
+        .stopped
+        .get(a_b, b"i", Some(&stopped_tx), v6)
+        .unwrap())
+    .expect("the item");
+    assert_eq!(kept, item(b"in b"));
+    // Grove version 5 is charged the carry above the Merk of the operation,
+    // and grove version 6 that Merk alone.
+    assert!(carried.seek_count > stopped.seek_count, "{carried:?}");
+    let replaced = |cost: &OperationCost| cost.storage_cost.replaced_bytes;
+    assert!(replaced(&carried) > replaced(&stopped), "{carried:?}");
+    assert_eq!(as_set(groves.marks(&stopped_tx)), set_of(&[&[b"a", b"b"]]));
+    groves.end_alike(carried_tx, stopped_tx, &[(&[b"a"], b"b"), (&[], b"a")]);
+}
+
 #[test]
 fn a_batch_that_changes_five_merks_under_one_host_leaves_five_marks() {
     let groves = Groves::built_by(build);

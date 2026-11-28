@@ -2,10 +2,10 @@
 //! tree from what the element names, and on the reads that take the root
 //! of a secondary of an indexed tree from its element.
 
-use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6};
+use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
 use super::stop_point_ops_common::{put, Twins, EMPTY};
-use crate::{operations::insert::InsertOptions, Element, Error, GroveDb};
+use crate::{operations::insert::InsertOptions, Element, Error, GroveDb, TransactionArg};
 
 fn item(value: u8) -> Element {
     Element::new_item(vec![value])
@@ -28,6 +28,166 @@ fn sums(db: &GroveDb) {
     put(db, &[b"s"], b"n", Element::empty_sum_tree(), None, v);
     put(db, &[b"s", b"n"], b"b", Element::new_sum_item(1), None, v);
     put(db, &[b"o"], b"a", Element::new_sum_item(3), None, v);
+}
+
+/// `insert_if_changed_value` holds the element it is given to the one that
+/// is stored. The element of a tree that a write stopped at or under is
+/// behind: here the tree was empty at the last finalize, and its element
+/// still says so. A tree is held to it once a finalize has carried it,
+/// and until then the call is refused. An item is held to the item that
+/// is there, mark or none.
+#[test]
+fn an_insert_of_a_tree_if_its_element_changed_is_refused_while_a_mark_stands_at_or_under_the_tree()
+{
+    let made = |db: &GroveDb| {
+        let v = &GROVE_V5;
+        put(db, EMPTY, b"a", Element::empty_tree(), None, v);
+        put(db, &[b"a"], b"b", Element::empty_tree(), None, v);
+        put(db, &[b"a"], b"i", item(1), None, v);
+    };
+    let twins = Twins::made_by(made);
+    let open = twins.open();
+    open.both(|db, tx, v| put(db, &[b"a", b"b"], b"k", item(3), tx, v));
+    open.marked(&[&[b"a", b"b"]]);
+    let a: &[&[u8]] = &[b"a"];
+    fn if_changed<'db>(
+        db: &'db GroveDb,
+        key: &[u8],
+        element: Element,
+        tx: TransactionArg<'db, '_>,
+        v: &GroveVersion,
+    ) -> Result<(bool, Option<Element>), Error> {
+        let a: &[&[u8]] = &[b"a"];
+        db.insert_if_changed_value(a, key, element, tx, v).unwrap()
+    }
+    // Grove version 5 finds a tree that names a root where an empty one is
+    // given, and does not write over a tree.
+    let carried = if_changed(
+        open.carried(),
+        b"b",
+        Element::empty_tree(),
+        Some(&open.carried_tx),
+        &GROVE_V5,
+    );
+    assert!(
+        matches!(carried, Err(Error::OverrideNotAllowed(_))),
+        "{carried:?}"
+    );
+    for tree in [b"b".as_slice(), b"a"] {
+        let (at, key): (&[&[u8]], &[u8]) = match tree {
+            b"b" => (a, b"b"),
+            _ => (EMPTY, b"a"),
+        };
+        let refused = (open.stopped())
+            .insert_if_changed_value(
+                at,
+                key,
+                Element::empty_tree(),
+                Some(&open.stopped_tx),
+                &GROVE_V6,
+            )
+            .unwrap();
+        refused_until_a_finalize(refused);
+    }
+    let same = open.both_answer(|db, tx, v| if_changed(db, b"i", item(1), tx, v).expect("an item"));
+    assert_eq!(same, (false, None));
+    open.marked(&[&[b"a", b"b"]]);
+    open.is_not_finalized();
+    open.finalize();
+    let stopped = if_changed(
+        open.stopped(),
+        b"b",
+        Element::empty_tree(),
+        Some(&open.stopped_tx),
+        &GROVE_V6,
+    );
+    assert!(
+        matches!(stopped, Err(Error::OverrideNotAllowed(_))),
+        "{stopped:?}"
+    );
+    open.close_finalized_or_not();
+}
+
+/// A tree with a sum, `p`, that holds a tree with a sum, `c`, with one sum
+/// item `m` of `in_c`.
+fn sum_under_a_sum(in_c: i64) -> impl Fn(&GroveDb) {
+    move |db: &GroveDb| {
+        let v = &GROVE_V5;
+        put(db, EMPTY, b"p", Element::empty_sum_tree(), None, v);
+        put(db, &[b"p"], b"c", Element::empty_sum_tree(), None, v);
+        put(
+            db,
+            &[b"p", b"c"],
+            b"m",
+            Element::new_sum_item(in_c),
+            None,
+            v,
+        );
+    }
+}
+
+/// A Merk adds up its sum from its elements as they are stored, and the
+/// element of a tree that a write stopped at is as the last finalize left
+/// it. Here the tree under `p` held the most a sum can be and was written
+/// down to nothing: on grove version 5 its element says so at once and a
+/// sum item beside it is taken, and on grove version 6 the element still
+/// says the most, and the sum item is refused as a sum too large. After a
+/// finalize it is taken.
+#[test]
+fn a_sum_is_added_up_from_the_hosts_as_the_last_finalize_left_them_and_can_be_refused_as_too_large()
+{
+    let twins = Twins::made_by(sum_under_a_sum(i64::MAX));
+    let open = twins.open();
+    let (p, c): (&[&[u8]], &[&[u8]]) = (&[b"p"], &[b"p", b"c"]);
+    open.both(|db, tx, v| put(db, c, b"m", Element::new_sum_item(0), tx, v));
+    let one = |db: &GroveDb, tx, v| {
+        db.insert(p, b"one", Element::new_sum_item(1), None, tx, v)
+            .unwrap()
+    };
+    one(open.carried(), Some(&open.carried_tx), &GROVE_V5).expect("the sum is one");
+    let refused = one(open.stopped(), Some(&open.stopped_tx), &GROVE_V6);
+    assert!(
+        refused.is_err(),
+        "the sum is added up with the most a sum is"
+    );
+    open.marked(&[c]);
+    (open.stopped())
+        .finalize(&open.stopped_tx, &GROVE_V6)
+        .unwrap()
+        .expect("the finalize");
+    one(open.stopped(), Some(&open.stopped_tx), &GROVE_V6).expect("the sum is one");
+    open.close();
+}
+
+/// The other way about: the tree under `p` is written up to the most a sum
+/// can be, and a sum item is put beside it. Grove version 5 refuses the
+/// sum item. Grove version 6 takes it, since the element of the tree still
+/// says nothing, and the finalize that carries the tree is the one that
+/// finds the sum too large: it fails, the marks stand, and once the sum
+/// item is removed a finalize ends in the grove of grove version 5.
+#[test]
+fn a_sum_that_is_too_large_once_it_is_carried_is_found_by_the_finalize() {
+    let twins = Twins::made_by(sum_under_a_sum(0));
+    let open = twins.open();
+    let (p, c): (&[&[u8]], &[&[u8]]) = (&[b"p"], &[b"p", b"c"]);
+    open.both(|db, tx, v| put(db, c, b"m", Element::new_sum_item(i64::MAX), tx, v));
+    let one = |db: &GroveDb, tx, v| {
+        db.insert(p, b"one", Element::new_sum_item(1), None, tx, v)
+            .unwrap()
+    };
+    let refused = one(open.carried(), Some(&open.carried_tx), &GROVE_V5);
+    assert!(refused.is_err(), "grove version 5 adds the two up at once");
+    one(open.stopped(), Some(&open.stopped_tx), &GROVE_V6).expect("the element is behind");
+    open.marked(&[c, p]);
+    let stopped = open.stopped();
+    let failed = stopped.finalize(&open.stopped_tx, &GROVE_V6).unwrap();
+    assert!(failed.is_err(), "the finalize adds the two up");
+    open.marked(&[c, p]);
+    open.is_not_finalized();
+    (stopped.delete(p, b"one", None, Some(&open.stopped_tx), &GROVE_V6))
+        .unwrap()
+        .expect("the sum item is removed");
+    open.close();
 }
 
 #[test]
@@ -403,6 +563,20 @@ mod dump_and_load {
             stream.as_slice(),
             Some(&open.stopped_tx),
             &GROVE_V6,
+        );
+        assert!(
+            matches!(refused, Err(DumpLoadError::Malformed(why)) if why.contains("boundary")),
+            "{refused:?}"
+        );
+        // The key is kept for boundaries on every grove version: a record
+        // under it would be read as one by a grove version that stops, and
+        // by an engine that looks for one in what it applies.
+        let refused = stopped.load_subtree(
+            a,
+            b"e",
+            stream.as_slice(),
+            Some(&open.stopped_tx),
+            &GROVE_V5,
         );
         assert!(
             matches!(refused, Err(DumpLoadError::Malformed(why)) if why.contains("boundary")),

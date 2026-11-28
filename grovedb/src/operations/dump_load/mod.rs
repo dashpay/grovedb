@@ -476,9 +476,10 @@ impl<E: Engine> GroveDb<E> {
         let [data, aux, roots, meta] = records;
         // A boundary is a record of a transaction that is not finalized,
         // which no dump is made of. Loaded, it would say what the subtree
-        // is opened by in the place of the element.
+        // is opened by in the place of the element. Its key is refused
+        // on every grove version: no dump of GroveDB holds it.
         let meta_keys = meta.iter().map(|(key, _)| key.as_slice());
-        if propagation::operations::holds_a_boundary(meta_keys, grove_version)? {
+        if propagation::operations::holds_a_boundary(meta_keys) {
             return Err(DumpLoadError::Malformed(
                 "a meta record of the dump is the boundary of a stop point",
             ));

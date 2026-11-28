@@ -3,7 +3,9 @@
 use crate::BackwardsReferences;
 use std::option::Option::None;
 
-use grovedb_costs::{cost_return_on_error, CostResult, CostsExt, OperationCost};
+use grovedb_costs::{
+    cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
+};
 use grovedb_merk::MerkOptions;
 use grovedb_path::SubtreePath;
 use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
@@ -327,6 +329,25 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             self.get_raw_optional(subtree_path.clone(), key, transaction, grove_version)
         );
+        // The element of a tree that a write stopped at or under is behind
+        // until a finalize, in its root key and in what it counts or sums:
+        // a tree is held to it once it is carried.
+        if let (Some(previous), Some(transaction)) = (&previous_element, transaction) {
+            if previous.is_any_tree() && element.is_any_tree() {
+                let mut tree = subtree_path.to_vec();
+                tree.push(key.to_vec());
+                cost_return_on_error_no_add!(
+                    cost,
+                    crate::propagation::operations::refuse_while_marked(
+                        &self.db,
+                        &tree,
+                        "an insert of a tree if its element changed",
+                        transaction,
+                        grove_version,
+                    )
+                );
+            }
+        }
         let needs_insert = match &previous_element {
             None => true,
             Some(previous_element) => previous_element != &element,

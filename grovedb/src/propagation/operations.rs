@@ -224,13 +224,13 @@ pub(crate) fn refuse_while_marked<E: Engine>(
 }
 
 /// Whether one of `keys`, the keys of records of the meta column of a
-/// subtree, is the key of a boundary, on a grove version that reads one.
+/// subtree, is the key of a boundary. The key is kept for boundaries on
+/// every grove version: a record under it that was written as anything
+/// else would be read as one by a grove version that stops, and by an
+/// engine that looks for one in what it applies.
 #[cfg(feature = "unsafe-dump-load")]
-pub(crate) fn holds_a_boundary<'k>(
-    mut keys: impl Iterator<Item = &'k [u8]>,
-    grove_version: &GroveVersion,
-) -> Result<bool, Error> {
-    Ok(writes_stop(grove_version)? && keys.any(|key| key == BOUNDARY_KEY))
+pub(crate) fn holds_a_boundary<'k>(mut keys: impl Iterator<Item = &'k [u8]>) -> bool {
+    keys.any(|key| key == BOUNDARY_KEY)
 }
 
 /// What a write of a tree that keeps its data flat begins with.

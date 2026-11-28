@@ -139,6 +139,11 @@ impl<'t> Open<'t> {
         &self.twins.stopped
     }
 
+    /// The grove that is written on grove version 5.
+    pub(super) fn carried(&self) -> &'t GroveDb {
+        &self.twins.carried
+    }
+
     /// The paths of the subtrees that have a mark, in the transaction of
     /// grove version 6.
     pub(super) fn marks(&self) -> Vec<Path> {
