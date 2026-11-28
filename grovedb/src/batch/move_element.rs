@@ -54,6 +54,7 @@ use crate::{
     element::MaxReferenceHop,
     engine::SubtreeMove,
     operations::indexed_tree::{axis_storage_tag, indexed_element_axes},
+    propagation,
     util::{check_v1_slot_enabled, subtree_path_with_key, MAX_KEY_LENGTH},
     Element, Engine, Error, GroveDb, Transaction,
 };
@@ -230,6 +231,39 @@ pub(super) fn validate_move_ops(
             return Err(Error::InvalidBatchOperation(
                 "a batch cannot move an element inside a tree it deletes",
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse `ops` if they move an element from or to a key that has a mark of
+/// a stop point at or under it: the subtree there has still to be carried
+/// into the element that hosts it, and a move copies the subtree as that
+/// element names it. Checked before anything is staged. On a grove version
+/// whose writes carry to the root there is no mark, and nothing is read.
+pub(super) fn refuse_moves_beside_marks<E: Engine>(
+    db: &E,
+    ops: &[QualifiedGroveDbOp],
+    transaction: &Transaction<'_, E>,
+    grove_version: &GroveVersion,
+) -> Result<(), Error> {
+    if !propagation::writes_stop(grove_version)? {
+        return Ok(());
+    }
+    for op in ops {
+        let (GroveOp::Move { new_key }, Some(key)) = (&op.op, &op.key) else {
+            continue;
+        };
+        let path = op.path.to_path();
+        for moved_key in [key.as_slice(), new_key.as_slice()] {
+            let position = subtree_path_with_key(&SubtreePath::from(path.as_slice()), moved_key);
+            if !propagation::marked_under(db, &position, transaction)?.is_empty() {
+                return Err(Error::NotSupported(
+                    "an element cannot be moved from or to a key that a write stopped at or \
+                     under: the transaction must be finalized first"
+                        .to_owned(),
+                ));
+            }
         }
     }
     Ok(())

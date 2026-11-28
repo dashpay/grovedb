@@ -536,6 +536,10 @@ impl<E: Engine> GroveDb<E> {
     ///
     /// Returns them in the element's canonical axis order so the caller's
     /// per-axis state stays aligned with the axes digest.
+    ///
+    /// From grove version 6 a secondary is opened by its own root, and the
+    /// element is not read through the Merk that holds it
+    /// ([`Self::axes_left_for_batch`]).
     pub(crate) fn open_indexed_secondaries_for_batch<'a, 'db: 'a, 'b, B>(
         &'db self,
         path: SubtreePath<'b, B>,
@@ -548,6 +552,8 @@ impl<E: Engine> GroveDb<E> {
         B: AsRef<[u8]> + 'b,
     {
         let mut cost = OperationCost::default();
+        let stops =
+            cost_return_on_error_no_add!(cost, crate::propagation::writes_stop(grove_version));
         // A primary CREATED in this same batch has no stored element yet; the
         // caller hands its in-batch element over instead. Its secondary root
         // keys are necessarily unset (the rootless-aggregate rule refuses
@@ -555,7 +561,9 @@ impl<E: Engine> GroveDb<E> {
         // prefix — which the delete/overwrite storage sweeps guarantee holds
         // no leftover rows.
         let element = if let Some(fresh) = fresh_element {
-            fresh.clone()
+            Some(fresh.clone())
+        } else if stops {
+            None
         } else {
             let (parent_path, indexed_key) = match path.derive_parent() {
                 Some(p) => p,
@@ -570,18 +578,24 @@ impl<E: Engine> GroveDb<E> {
                 &mut cost,
                 self.open_transactional_merk_at_path(parent_path, tx, Some(batch), grove_version)
             );
-            cost_return_on_error!(
+            Some(cost_return_on_error!(
                 &mut cost,
                 Element::get(&parent_merk, indexed_key, true, grove_version)
                     .map_err(Error::MerkError)
-            )
+            ))
         };
-        let axes: Vec<(IndexAxis, Option<Vec<u8>>)> = cost_return_on_error_no_add!(
-            cost,
-            indexed_element_axes(&element).map_err(|e| Error::CorruptedData(format!(
-                "open_indexed_secondaries_for_batch: {e}"
-            )))
-        );
+        let axes: Vec<(IndexAxis, Option<Vec<u8>>)> = match element {
+            Some(element) => cost_return_on_error_no_add!(
+                cost,
+                indexed_element_axes(&element).map_err(|e| Error::CorruptedData(format!(
+                    "open_indexed_secondaries_for_batch: {e}"
+                )))
+            ),
+            None => cost_return_on_error!(
+                &mut cost,
+                self.axes_left_for_batch(path.clone(), batch, tx, grove_version)
+            ),
+        };
 
         let mut merks = Vec::with_capacity(axes.len());
         for (axis, root_key) in axes {
@@ -599,6 +613,53 @@ impl<E: Engine> GroveDb<E> {
             merks.push((axis, merk));
         }
         Ok(merks).wrap_with_cost(cost)
+    }
+
+    /// The axes of the indexed tree whose primary is at `path`, each with
+    /// the key of the root of its secondary, for a batch of a grove version
+    /// whose writes stop: those the tree's boundary names where a write
+    /// stopped at it, and otherwise those of its element, which is read
+    /// for nothing ([`Self::axes_of_indexed_tree_for_carry`]). While the
+    /// element is behind, the roots it names are those the secondaries had.
+    fn axes_left_for_batch<'a, 'db: 'a, 'b, B>(
+        &'db self,
+        path: SubtreePath<'b, B>,
+        batch: &'a E::Batch,
+        tx: &'a Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Vec<(IndexAxis, Option<Vec<u8>>)>, Error>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let mut cost = OperationCost::default();
+        let Some((container_path, indexed_key)) = path.derive_parent() else {
+            return Err(Error::InvalidPath(
+                "cannot open indexed secondaries at root path".to_string(),
+            ))
+            .wrap_with_cost(cost);
+        };
+        let (axes, _) = cost_return_on_error!(
+            &mut cost,
+            self.axes_of_indexed_tree_for_carry(
+                container_path,
+                indexed_key,
+                "open_indexed_secondaries_for_batch: expected an indexed-tree element",
+                tx,
+                batch,
+                grove_version,
+            )
+        );
+        let mut named = Vec::with_capacity(axes.len());
+        for (tag, root_key) in axes {
+            let axis = cost_return_on_error_no_add!(
+                cost,
+                IndexAxis::try_from_tag(tag).map_err(|e| Error::CorruptedData(format!(
+                    "open_indexed_secondaries_for_batch: {e}"
+                )))
+            );
+            named.push((axis, root_key));
+        }
+        Ok(named).wrap_with_cost(cost)
     }
 
     /// Clear orphaned child-subtree storage (and any indexed-secondary
