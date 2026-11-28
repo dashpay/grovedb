@@ -161,6 +161,20 @@ pub(super) fn read_by_key() -> Error {
 /// compared and is hashed as the slice of its bytes.
 pub(super) type NodeKey = InlineBytes<38>;
 
+/// The hasher of what a handle remembers by key: foldhash's, cheaper on
+/// short keys than the standard library's SipHash. It is seeded once a
+/// process from addresses and the time rather than from the system's
+/// randomness, and is only minimally resistant to keys chosen to collide;
+/// a handle's maps hold the keys of the nodes one operation reads, which
+/// the operation's costs bound.
+pub(super) type KeyHasher = foldhash::fast::RandomState;
+
+/// What a handle remembers of nodes, by key.
+pub(super) type KeyMap<V> = std::collections::HashMap<NodeKey, V, KeyHasher>;
+
+/// Keys a handle remembers.
+pub(super) type KeySet = std::collections::HashSet<NodeKey, KeyHasher>;
+
 /// A link of a written node: the child is named by its key.
 #[derive(Clone, Debug)]
 pub(super) struct LinkWrite {

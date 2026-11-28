@@ -26,6 +26,7 @@ grovedb-query = { version = "7.0.0", path = "../grovedb-query" }
 lignindb = { version = "7.0.0", path = "../lignindb", optional = true }
 lignin-format = { version = "7.0.0", path = "../lignin-format", optional = true }
 lignin-tree = { version = "7.0.0", path = "../lignin-tree", optional = true }
+foldhash = { version = "0.2.0", optional = true }
 
 bincode = { workspace = true }
 bincode_derive = { workspace = true }
@@ -58,7 +59,7 @@ minimal = [
 ]
 rocksdb_storage = ["minimal", "grovedb-storage/rocksdb_storage"]
 # `store::lignin`: the node store of a Merk on a LigninDB write transaction.
-lignin_storage = ["minimal", "dep:lignindb", "dep:lignin-format", "dep:lignin-tree"]
+lignin_storage = ["minimal", "dep:lignindb", "dep:lignin-format", "dep:lignin-tree", "dep:foldhash"]
 full = ["minimal", "rocksdb_storage", "test_utils", "colored_debug"]
 # `test_utils` for other crates, with the engines of the suite that are on
 # RocksDB (`merk/test-engines.txt`). The one on LigninDB is compiled where

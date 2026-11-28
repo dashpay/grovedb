@@ -1,0 +1,29 @@
+# Hillclimb: point query with proof
+
+The target is the plan's row "Point query with proof" (issue #1052): LigninDB's median over RocksDB's, target 0.136, accept 0.272. Each iteration makes one change of the engine's code that changes no result, proof, hash, cost or byte on disk, and keeps it only where it measures better.
+
+## How each row is measured
+
+All on strixbox (AMD Ryzen AI Max+ 395, shared with other work; its CPU weight is low, so wall times move with the box's load), over one reference state that `lignin-bench run --keep --creates 0 --updates 0 --deletes 0` made at the base commit `42ef7f684` on `/dev/shm` (both engines, 1M documents, the default pool).
+
+- **Instructions a proof** (the column the decisions rest on): `lignin-bench reads --engine rocksdb --engine lignindb --creates 0 --updates 0 --deletes 0 --perf` over the kept state, user-space instructions a timed point proof as the report gives them, settled phase. The binaries under comparison run in turn, four rounds each; the rounds of one binary agree within 0.6%. RocksDB's column is the control: no change here touches RocksDB's path.
+- **Wall time a proof**: the same calls' medians of 5,000. On this box they move by up to 30% between rounds of one binary, so they are reported beside the instructions and decide nothing alone.
+- **Profile**: callgrind with collection inside `GroveDb::prove_query`, over two `reads` calls of LigninDB alone with 1,000 and 5,000 timed point proofs (2,000 warm-up reads each, as the benchmark makes them); the difference divided by 4,000 is the cost of one point proof in a warm pool, by function.
+
+Ratios are LigninDB over RocksDB of the same call. Proof sizes were 2,227 B a point proof and 52,586 B a proof of 100 references on both engines in every call.
+
+## Baseline (`42ef7f684`)
+
+| | LigninDB | RocksDB | Ratio |
+| --- | --- | --- | --- |
+| Instructions a point proof | 605.3 k | 961.5 k | 0.630 |
+| Wall, settled, median of 5,000 | 75.4 µs | 118 µs | 0.595 (0.56 to 0.67 over four rounds) |
+| Wall, whole `run`, warm / settled | 78.5 / 75.0 µs | 83.3 / 135 µs | 0.942 / 0.556 |
+
+Callgrind, a point proof on LigninDB, 637 k instructions: 33 node reads through `LigninNodeStore::read` (368 k with what they call), of which the snapshot's read of the node and its children's keys is 246 k and the handle's own bookkeeping by node key the rest; GroveDB and Merk above the seam about 240 k. SipHash alone, in the handle's maps, was 93 k.
+
+## Iterations
+
+| # | Hypothesis | Change | Instructions a proof, LigninDB (ratio) | Wall, settled median (ratio) | Profile evidence | Kept |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | The maps a node store handle keeps by node key are hashed with SipHash, about a seventh of a proof; they are only looked up, never iterated, so any hasher seeded per process serves | `LigninNodeStore`'s `hints`, `reads`, `trees` and the unlinked keys hash with `foldhash::fast::RandomState` | 605.3 k → 554.8 k, −8.3% (0.630 → 0.577) | 75.4 → 70.8 µs (0.595 → 0.565) | callgrind 637 k → 581 k; `DefaultHasher::write` 56.7 k → 17.1 k, the handle's `hash_one` and `reserve_rehash` hashing gone | yes |

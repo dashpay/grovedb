@@ -23,9 +23,9 @@ use lignindb::{
 
 use super::{
     access::{
-        column, fault, kept_key, link_of, own_key, Access, BatchPart, LigninEntryRefused,
-        LinkWrite, Location, MerkChange, NodeKey, NodeWrite, Prefix, RecordChange, RootWrite,
-        SubtreeChange, ValueWrite, Write, Written,
+        column, fault, kept_key, link_of, own_key, Access, BatchPart, KeyMap, KeySet,
+        LigninEntryRefused, LinkWrite, Location, MerkChange, NodeKey, NodeWrite, Prefix,
+        RecordChange, RootWrite, SubtreeChange, ValueWrite, Write, Written,
     },
     feature::{encode_aggregate, encode_feature},
     hash::{held_link, stale_hashes, HeldLink},
@@ -269,11 +269,7 @@ impl LigninChangeSet {
 
     /// Takes the hint of each written node from `hints`, and the handle its
     /// value was read with from `reads`.
-    pub(super) fn hint(
-        &mut self,
-        hints: &HashMap<NodeKey, Location>,
-        reads: &HashMap<NodeKey, Option<Location>>,
-    ) {
+    pub(super) fn hint(&mut self, hints: &KeyMap<Location>, reads: &KeyMap<Option<Location>>) {
         for (node, _) in &mut self.nodes {
             node.hint = hints.get(node.key.as_slice()).copied();
             node.read = reads.get(node.key.as_slice()).copied().flatten();
@@ -309,11 +305,7 @@ impl LigninChangeSet {
     /// change set puts or removes (`reads`): a subtree that such an
     /// element hosts may be moved with the batch, and the move is dated
     /// at that read ([`LigninSettled::move_as`]).
-    pub(super) fn note_trees(
-        &mut self,
-        trees: &HashSet<NodeKey>,
-        reads: &HashMap<NodeKey, Option<Location>>,
-    ) {
+    pub(super) fn note_trees(&mut self, trees: &KeySet, reads: &KeyMap<Option<Location>>) {
         let stated = |node: &NodeWrite| matches!(node.value, ValueWrite::Stated(_));
         let over = self.nodes.iter().map(|(node, _)| node);
         let over = over.filter(|node| stated(node) && trees.contains(node.key.as_slice()));
