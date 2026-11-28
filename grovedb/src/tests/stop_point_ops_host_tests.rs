@@ -1,0 +1,413 @@
+//! Stop points and finalize on the operations that write the element of a
+//! tree from what the element names, and on the reads that take the root
+//! of a secondary of an indexed tree from its element.
+
+use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6};
+
+use super::stop_point_ops_common::{put, Twins, EMPTY};
+use crate::{operations::insert::InsertOptions, Element, Error, GroveDb};
+
+fn item(value: u8) -> Element {
+    Element::new_item(vec![value])
+}
+
+fn refused_until_a_finalize<T: std::fmt::Debug>(result: Result<T, Error>) {
+    match result {
+        Err(Error::NotSupported(why)) => assert!(why.contains("a finalize is needed"), "{why}"),
+        other => panic!("refused until a finalize: {other:?}"),
+    }
+}
+
+/// Two trees with a sum, `s` and `o`: `s` holds a sum item and a tree with
+/// a sum that holds one, and `o` a sum item.
+fn sums(db: &GroveDb) {
+    let v = &GROVE_V5;
+    put(db, EMPTY, b"s", Element::empty_sum_tree(), None, v);
+    put(db, EMPTY, b"o", Element::empty_sum_tree(), None, v);
+    put(db, &[b"s"], b"a", Element::new_sum_item(5), None, v);
+    put(db, &[b"s"], b"n", Element::empty_sum_tree(), None, v);
+    put(db, &[b"s", b"n"], b"b", Element::new_sum_item(1), None, v);
+    put(db, &[b"o"], b"a", Element::new_sum_item(3), None, v);
+}
+
+#[test]
+fn a_conversion_to_a_big_sum_tree_is_refused_while_a_mark_stands_at_or_under_the_tree() {
+    for written in [[b"s".as_slice()].as_ref(), [b"s".as_slice(), b"n"].as_ref()] {
+        let twins = Twins::made_by(sums);
+        let open = twins.open();
+        open.both(|db, tx, v| put(db, written, b"k", Element::new_sum_item(7), tx, v));
+        open.marked(&[written]);
+        let refused = (open.stopped())
+            .convert_to_big_sum_tree(EMPTY, b"s", Some(&open.stopped_tx), &GROVE_V6)
+            .unwrap();
+        refused_until_a_finalize(refused);
+        open.marked(&[written]);
+        open.is_not_finalized();
+        open.finalize();
+        // After the finalize the element names what the tree has, and the
+        // conversion is the one of grove version 5.
+        open.both(|db, tx, v| {
+            (db.convert_to_big_sum_tree(EMPTY, b"s", tx, v).unwrap()).expect("the conversion");
+            put(db, &[b"s"], b"big", Element::new_sum_item(i64::MAX), tx, v);
+            put(
+                db,
+                &[b"s"],
+                b"bigger",
+                Element::new_sum_item(i64::MAX),
+                tx,
+                v,
+            );
+        });
+        open.marked(&[&[b"s"]]);
+        open.close();
+    }
+}
+
+#[test]
+fn a_conversion_to_a_big_sum_tree_of_a_tree_with_no_mark_is_carried_by_a_finalize() {
+    let twins = Twins::made_by(sums);
+    let open = twins.open();
+    // A mark beside the tree is none of its own.
+    open.both(|db, tx, v| {
+        put(db, &[b"s", b"n"], b"k", Element::new_sum_item(7), tx, v);
+        (db.convert_to_big_sum_tree(EMPTY, b"o", tx, v).unwrap()).expect("the conversion");
+        put(db, &[b"o"], b"big", Element::new_sum_item(i64::MAX), tx, v);
+        put(
+            db,
+            &[b"o"],
+            b"bigger",
+            Element::new_sum_item(i64::MAX),
+            tx,
+            v,
+        );
+    });
+    open.marked(&[&[b"s", b"n"], &[b"o"]]);
+    open.close();
+}
+
+/// An indexed tree `idx` that ranks its entries by their count: `t1` with
+/// one item and `t2` with two.
+fn ranked(db: &GroveDb) {
+    let v = &GROVE_V5;
+    put(
+        db,
+        EMPTY,
+        b"idx",
+        Element::empty_provable_count_indexed_tree(),
+        None,
+        v,
+    );
+    for entry in [b"t1", b"t2"] {
+        db.insert_into_count_indexed_tree(
+            [b"idx".as_slice()].as_ref(),
+            entry,
+            Element::empty_count_tree(),
+            None,
+            v,
+        )
+        .unwrap()
+        .expect("an entry of the indexed tree");
+    }
+    put(db, &[b"idx", b"t1"], b"x", item(1), None, v);
+    put(db, &[b"idx", b"t2"], b"x", item(2), None, v);
+    put(db, &[b"idx", b"t2"], b"y", item(3), None, v);
+}
+
+#[test]
+fn the_ranking_of_an_indexed_tree_is_read_as_a_write_that_stopped_left_it() {
+    let twins = Twins::made_by(ranked);
+    let open = twins.open();
+    // Both entries get another count, `t1` four and `t2` three: each row
+    // leaves the place it had in the secondary and takes another, so the
+    // row that was the root of the secondary is there no more. The write
+    // stops at the primary, whose element still names that row as the
+    // root.
+    open.both(|db, tx, v| {
+        put(db, &[b"idx", b"t1"], b"y", item(4), tx, v);
+        put(db, &[b"idx", b"t1"], b"z", item(5), tx, v);
+        put(db, &[b"idx", b"t1"], b"w", item(6), tx, v);
+        put(db, &[b"idx", b"t2"], b"z", item(7), tx, v);
+    });
+    open.marked(&[&[b"idx"]]);
+    let idx: &[&[u8]] = &[b"idx"];
+    let ranking = open.both_answer(|db, tx, v| {
+        (db.indexed_count_top_k(idx, 5, true, tx, v).unwrap()).expect("the ranking")
+    });
+    let ranked: Vec<_> = ranking.iter().map(|entry| format!("{entry:?}")).collect();
+    assert_eq!(ranked.len(), 2, "{ranked:?}");
+    assert!(
+        ranked[0].contains("4"),
+        "the entry with four items first: {ranked:?}"
+    );
+    // The number of entries in a band of counts, and the total of their
+    // counts, are folded from the aggregates of the nodes of the
+    // secondary, from its root down.
+    let (in_the_band, total) = open.both_answer(|db, tx, v| {
+        let in_the_band = db.indexed_count_aggregate_over_value_range(idx, 3, 4, tx, v);
+        let total = db.indexed_count_total_over_value_range(idx, 0, u64::MAX, tx, v);
+        (
+            in_the_band.unwrap().expect("the entries in the band"),
+            total.unwrap().expect("the total of the counts"),
+        )
+    });
+    assert_eq!((in_the_band, total), (2, 7));
+    // The page after an offset is read through one view of the secondary,
+    // which is entered at its root as well.
+    let page = open.both_answer(|db, tx, v| {
+        (db.indexed_count_top_k_paginated(idx, 1, 1, true, tx, v)
+            .unwrap())
+        .expect("a page")
+    });
+    assert_eq!((page.entries.len(), page.skipped), (1, 1));
+    open.close();
+}
+
+#[test]
+fn an_insert_of_an_indexed_tree_that_names_its_roots_is_refused_while_a_mark_stands_at_the_tree() {
+    let twins = Twins::made_by(ranked);
+    let open = twins.open();
+    // An item of an entry is put again with another value: the entry keeps
+    // its count and every Merk its root, so the element of the indexed
+    // tree names the roots and the count the tree has, and only the hashes
+    // it is committed with are behind.
+    open.both(|db, tx, v| put(db, &[b"idx", b"t1"], b"x", item(9), tx, v));
+    open.marked(&[&[b"idx"]]);
+    let over_a_tree = || InsertOptions {
+        validate_insertion_does_not_override_tree: false,
+        ..Default::default()
+    };
+    let stopped = open.stopped();
+    let tx = Some(&open.stopped_tx);
+    let behind = (stopped
+        .get_raw(EMPTY.into(), b"idx", tx, &GROVE_V6)
+        .unwrap())
+    .expect("the tree");
+    // Put again as it is, the element would take the place of its host
+    // with the hashes the last finalize left, and the mark with it.
+    let refused = stopped
+        .insert(EMPTY, b"idx", behind, Some(over_a_tree()), tx, &GROVE_V6)
+        .unwrap();
+    refused_until_a_finalize(refused);
+    open.marked(&[&[b"idx"]]);
+    open.is_not_finalized();
+    open.finalize();
+    open.both(|db, tx, v| {
+        let named = (db.get_raw(EMPTY.into(), b"idx", tx, v).unwrap()).expect("the tree");
+        (db.insert(EMPTY, b"idx", named, Some(over_a_tree()), tx, v)
+            .unwrap())
+        .expect("the element is put again as it is");
+    });
+    open.marked(&[]);
+    open.close_finalized_or_not();
+}
+
+#[test]
+fn a_repair_of_the_secondaries_is_refused_while_a_mark_stands_at_the_indexed_tree() {
+    let twins = Twins::made_by(ranked);
+    let open = twins.open();
+    open.both(|db, tx, v| put(db, &[b"idx", b"t1"], b"y", item(4), tx, v));
+    open.marked(&[&[b"idx"]]);
+    let idx: &[&[u8]] = &[b"idx"];
+    let refused = (open.stopped())
+        .reconcile_indexed_tree_secondaries(idx, Some(&open.stopped_tx), &GROVE_V6)
+        .unwrap();
+    refused_until_a_finalize(refused);
+    open.is_not_finalized();
+    open.finalize();
+    open.both(|db, tx, v| {
+        (db.reconcile_indexed_tree_secondaries(idx, tx, v).unwrap()).expect("the repair");
+    });
+    // The repair writes the element of the tree in the root Merk, which
+    // has no host and no mark.
+    open.marked(&[]);
+    open.close_finalized_or_not();
+}
+
+#[test]
+fn the_operations_that_write_a_host_finalize_themselves_with_no_transaction() {
+    let twins = Twins::made_by(|db| {
+        sums(db);
+        ranked(db);
+    });
+    twins.agree_with_no_transaction(|db, tx, v| {
+        put(db, &[b"s", b"n"], b"k", Element::new_sum_item(7), tx, v);
+        (db.convert_to_big_sum_tree(EMPTY, b"s", tx, v).unwrap()).expect("the conversion");
+        put(db, &[b"s"], b"big", Element::new_sum_item(i64::MAX), tx, v);
+        put(
+            db,
+            &[b"s"],
+            b"bigger",
+            Element::new_sum_item(i64::MAX),
+            tx,
+            v,
+        );
+        put(db, &[b"idx", b"t1"], b"y", item(4), tx, v);
+        put(db, &[b"idx", b"t1"], b"z", item(5), tx, v);
+        let idx: &[&[u8]] = &[b"idx"];
+        (db.reconcile_indexed_tree_secondaries(idx, tx, v).unwrap()).expect("the repair");
+        let ranking = (db.indexed_count_top_k(idx, 5, true, tx, v).unwrap()).expect("the ranking");
+        assert_eq!(ranking.len(), 2);
+    });
+}
+
+#[cfg(feature = "unsafe-dump-load")]
+mod dump_and_load {
+    use super::*;
+    use crate::{operations::dump_load::DumpLoadError, tests::stop_point_ops_common::Open};
+
+    /// A tree `a` that holds a tree `b` with two items and a tree `e` with
+    /// none.
+    fn grove(db: &GroveDb) {
+        let v = &GROVE_V5;
+        put(db, EMPTY, b"a", Element::empty_tree(), None, v);
+        put(db, &[b"a"], b"b", Element::empty_tree(), None, v);
+        put(db, &[b"a"], b"e", Element::empty_tree(), None, v);
+        put(db, &[b"a", b"b"], b"i", item(1), None, v);
+        put(db, &[b"a", b"b"], b"j", item(2), None, v);
+    }
+
+    fn refused_dump_or_load<T: std::fmt::Debug>(result: Result<T, DumpLoadError>) {
+        match result {
+            Err(DumpLoadError::Grove(error)) => refused_until_a_finalize::<()>(Err(error)),
+            other => panic!("refused until a finalize: {other:?}"),
+        }
+    }
+
+    /// The dump of `a/b` as the last finalize of both transactions left it,
+    /// which is the same stream on both.
+    fn dump_of_b(open: &Open<'_>) -> Vec<u8> {
+        open.both_answer(|db, tx, v| {
+            let mut stream = Vec::new();
+            db.dump_subtree([b"a".as_slice()].as_ref(), b"b", &mut stream, tx, v)
+                .expect("the dump");
+            stream
+        })
+    }
+
+    #[test]
+    fn a_replacement_of_the_root_of_a_subtree_is_refused_while_a_mark_stands_at_or_under_it() {
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        open.both(|db, tx, v| put(db, &[b"a", b"b"], b"k", item(3), tx, v));
+        open.marked(&[&[b"a", b"b"]]);
+        let a: &[&[u8]] = &[b"a"];
+        let stopped = open.stopped();
+        let refused = stopped
+            .replace_subtree_root(
+                a,
+                b"b",
+                Element::empty_tree(),
+                [0; 32],
+                Some(&open.stopped_tx),
+                &GROVE_V6,
+            )
+            .unwrap();
+        refused_until_a_finalize(refused);
+        open.is_not_finalized();
+        open.finalize();
+        // With no mark the element is written as the caller names it, here
+        // as the finalize left it, and the write stops at the Merk above.
+        open.both(|db, tx, v| {
+            let named = db
+                .get_raw(a.into(), b"b", tx, v)
+                .unwrap()
+                .expect("the element");
+            let root = (db.subtree_root_as(a, b"b", &named, tx, v)).expect("its root");
+            (db.replace_subtree_root(a, b"b", named, root, tx, v)
+                .unwrap())
+            .expect("the replacement");
+        });
+        open.marked(&[&[b"a"]]);
+        open.close();
+    }
+
+    #[test]
+    fn a_dump_is_refused_while_a_mark_stands_at_or_under_the_subtree() {
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        open.both(|db, tx, v| put(db, &[b"a", b"b"], b"k", item(3), tx, v));
+        let a: &[&[u8]] = &[b"a"];
+        let refused =
+            (open.stopped()).dump_subtree(a, b"b", Vec::new(), Some(&open.stopped_tx), &GROVE_V6);
+        refused_dump_or_load(refused);
+        open.is_not_finalized();
+        open.finalize();
+        // After the finalize the dump is the one of grove version 5, to
+        // the byte: no record of a stop point is in it.
+        dump_of_b(&open);
+        open.close_finalized_or_not();
+    }
+
+    #[test]
+    fn a_load_is_refused_while_a_mark_stands_at_the_subtree_and_follows_a_finalize() {
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        let stream = dump_of_b(&open);
+        // `e` is written and emptied again: it holds no element, and it has
+        // the mark of a write.
+        open.both(|db, tx, v| {
+            put(db, &[b"a", b"e"], b"k", item(3), tx, v);
+            (db.delete([b"a".as_slice(), b"e"].as_ref(), b"k", None, tx, v)
+                .unwrap())
+            .expect("the delete");
+        });
+        open.marked(&[&[b"a", b"e"]]);
+        let a: &[&[u8]] = &[b"a"];
+        let refused = (open.stopped()).load_subtree(
+            a,
+            b"e",
+            stream.as_slice(),
+            Some(&open.stopped_tx),
+            &GROVE_V6,
+        );
+        refused_dump_or_load(refused);
+        open.is_not_finalized();
+        open.finalize();
+        // The three calls of an apply, after the finalize: the subtree is
+        // loaded, and the replacement of its element stops at the Merk
+        // above it.
+        open.both(|db, tx, v| {
+            let loaded = (db.load_subtree(a, b"e", stream.as_slice(), tx, v)).expect("the load");
+            let root = (db.subtree_root_as(a, b"e", &loaded.element, tx, v)).expect("its root");
+            assert_eq!(root, loaded.root);
+            (db.replace_subtree_root(a, b"e", loaded.element, root, tx, v)
+                .unwrap())
+            .expect("the replacement");
+            let read = db.get([b"a".as_slice(), b"e"].as_ref(), b"j", tx, v);
+            assert_eq!(read.unwrap().expect("a loaded item"), item(2));
+        });
+        open.marked(&[&[b"a"]]);
+        open.close();
+    }
+
+    #[test]
+    fn a_load_refuses_a_dump_that_holds_the_boundary_of_a_stop_point() {
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        open.both(|db, tx, v| put(db, &[b"a", b"b"], b"k", item(3), tx, v));
+        // Read as grove version 5 reads it, the subtree of the transaction
+        // that grove version 6 wrote is dumped with the record of its stop
+        // point, and with an element that is behind.
+        let a: &[&[u8]] = &[b"a"];
+        let stopped = open.stopped();
+        let mut stream = Vec::new();
+        let dumped = stopped
+            .dump_subtree(a, b"b", &mut stream, Some(&open.stopped_tx), &GROVE_V5)
+            .expect("the dump, as grove version 5 makes it");
+        assert_eq!(dumped.meta_records, 1);
+        open.is_not_finalized();
+        open.finalize();
+        let refused = stopped.load_subtree(
+            a,
+            b"e",
+            stream.as_slice(),
+            Some(&open.stopped_tx),
+            &GROVE_V6,
+        );
+        assert!(
+            matches!(refused, Err(DumpLoadError::Malformed(why)) if why.contains("boundary")),
+            "{refused:?}"
+        );
+        open.close_finalized_or_not();
+    }
+}
