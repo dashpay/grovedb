@@ -276,3 +276,241 @@ fn a_host_is_rewritten_by_a_removal_beside_it_after_the_merks_under_it_were_empt
     );
     stopped.commit_transaction(stopped_tx).unwrap().unwrap();
 }
+
+/// Two write scopes of one transaction, open together: the first writes
+/// the Merk `a`, and the second then writes the Merk `a/b`, whose host is
+/// in `a`. Each is given `given`, in the order of the writes, before a
+/// scope is open. What the second write answers, and with both merged and
+/// a finalize, the root hash.
+#[cfg(grovedb_test_engine = "lignin")]
+fn side_by_side(given: &[&[&[u8]]]) -> (Result<(), Error>, Option<[u8; 32]>) {
+    use crate::engine::Engine;
+
+    let db = grove();
+    let tx = db.start_transaction();
+    for path in given {
+        let path: Vec<Vec<u8>> = path.iter().map(|segment| segment.to_vec()).collect();
+        db.give_boundary(&path, &tx, &GROVE_V6)
+            .expect("a boundary is given before a scope is open");
+    }
+    let engine = db.engine();
+    let ancestor = engine.open_write_scope(&tx).expect("a scope");
+    let child = engine.open_write_scope(&tx).expect("a scope beside it");
+    db.insert(
+        &[b"a"],
+        b"k1",
+        Element::new_item(vec![1]),
+        None,
+        Some(crate::LigninEngine::scope_transaction(&ancestor)),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the ancestor is written");
+    let written = db
+        .insert(
+            &[b"a", b"b"],
+            b"k2",
+            Element::new_item(vec![2]),
+            None,
+            Some(crate::LigninEngine::scope_transaction(&child)),
+            &GROVE_V6,
+        )
+        .unwrap();
+    if written.is_err() {
+        return (written, None);
+    }
+    engine
+        .merge_write_scope(child)
+        .expect("the child's scope merges");
+    engine
+        .merge_write_scope(ancestor)
+        .expect("the ancestor's scope merges");
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+    let root = db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap();
+    (written, Some(root))
+}
+
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_write_of_a_child_and_a_write_of_an_ancestor_end_side_by_side() {
+    let (written, root) = side_by_side(&[&[b"a"], &[b"a", b"b"]]);
+    written.expect("the child is written beside a writer of its ancestor");
+    let carried = grove();
+    let carried_tx = carried.start_transaction();
+    let writes: [(&[&[u8]], &[u8], u8); 2] = [(&[b"a"], b"k1", 1), (&[b"a", b"b"], b"k2", 2)];
+    for (path, key, value) in writes {
+        carried
+            .insert(
+                path,
+                key,
+                Element::new_item(vec![value]),
+                None,
+                Some(&carried_tx),
+                &GROVE_V5,
+            )
+            .unwrap()
+            .expect("grove version 5 inserts");
+    }
+    assert_eq!(
+        root,
+        Some(
+            carried
+                .root_hash(Some(&carried_tx), &GROVE_V5)
+                .unwrap()
+                .unwrap()
+        )
+    );
+}
+
+/// Without its boundary the child reads its host to open its Merk, which
+/// is a claim on the Merk the other scope writes.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_write_that_was_given_no_boundary_reads_its_host_and_is_refused_beside_a_writer_of_it() {
+    let (written, _) = side_by_side(&[&[b"a"]]);
+    let refused = written.expect_err("the child reads the Merk that another scope writes");
+    assert!(
+        format!("{refused:?}").contains("Overlap"),
+        "refused otherwise: {refused:?}"
+    );
+}
+
+/// `transactions.md`, 18.8: two transactions that each create the root of
+/// one empty Merk write no node of that Merk in common, and from grove
+/// version 6 they do not rewrite its host before a finalize either. The
+/// boundary of the Merk is what both write: the second commit is a
+/// conflict, as it is on grove version 5.
+#[test]
+fn two_transactions_that_each_create_the_root_of_one_empty_merk_conflict() {
+    for version in [&GROVE_V5, &GROVE_V6] {
+        let db = make_empty_grovedb();
+        db.insert(EMPTY, b"e", Element::empty_tree(), None, None, &GROVE_V5)
+            .unwrap()
+            .expect("an empty tree");
+        let first = db.start_transaction();
+        let second = db.start_transaction();
+        for (tx, key) in [(&first, b"x"), (&second, b"y")] {
+            db.insert(
+                &[b"e"],
+                key,
+                Element::new_item(vec![1]),
+                None,
+                Some(tx),
+                version,
+            )
+            .unwrap()
+            .expect("the root of the Merk is created");
+        }
+        for tx in [&first, &second] {
+            db.finalize(tx, version).unwrap().expect("the finalize");
+        }
+        db.commit_transaction(first)
+            .unwrap()
+            .expect("the first commit");
+        let refused = db
+            .commit_transaction(second)
+            .unwrap()
+            .expect_err("the second commit");
+        assert!(
+            refused.is_commit_conflict(),
+            "grove version {}: {refused:?}",
+            version.protocol_version
+        );
+        let held = |key: &[u8]| db.get(&[b"e"], key, None, version).unwrap().is_ok();
+        assert!(held(b"x") && !held(b"y"));
+    }
+}
+
+/// The same with the second finalize made after the first commit: the
+/// second transaction then rewrites the host as the first committed it,
+/// and its boundary is the one key that both wrote.
+#[test]
+fn a_finalize_after_a_commit_beside_it_does_not_hide_the_conflict_of_two_roots() {
+    let db = make_empty_grovedb();
+    db.insert(EMPTY, b"e", Element::empty_tree(), None, None, &GROVE_V5)
+        .unwrap()
+        .expect("an empty tree");
+    let first = db.start_transaction();
+    let second = db.start_transaction();
+    for (tx, key) in [(&first, b"x"), (&second, b"y")] {
+        db.insert(
+            &[b"e"],
+            key,
+            Element::new_item(vec![1]),
+            None,
+            Some(tx),
+            &GROVE_V6,
+        )
+        .unwrap()
+        .expect("the root of the Merk is created");
+    }
+    db.finalize(&first, &GROVE_V6)
+        .unwrap()
+        .expect("the finalize");
+    db.commit_transaction(first)
+        .unwrap()
+        .expect("the first commit");
+    // The second transaction is finalized, if the engine lets it, and is
+    // not committed either way.
+    let finalized = db.finalize(&second, &GROVE_V6).unwrap();
+    let committed = finalized.and_then(|()| db.commit_transaction(second).unwrap());
+    let refused = committed.expect_err("the second transaction does not commit");
+    assert!(refused.is_commit_conflict(), "{refused:?}");
+    let held = |key: &[u8]| db.get(&[b"e"], key, None, &GROVE_V6).unwrap().is_ok();
+    assert!(held(b"x") && !held(b"y"));
+}
+
+/// `transactions.md`, 14.4: a write that stops rewrites nothing above its
+/// stop point, so a commit beside the transaction that changes another
+/// Merk writes no key the transaction wrote. The finalize that follows
+/// reads the hosts as that commit left them, and the transaction commits
+/// with both changes. On grove version 5 every write rewrites the root
+/// Merk, and the same transaction is refused as a conflict.
+#[test]
+fn a_commit_to_another_merk_does_not_disturb_a_transaction_that_stopped() {
+    let both = grove();
+    let changes: [(&[&[u8]], &[u8]); 2] = [(&[b"a", b"b"], b"k"), (&[b"c"], b"m")];
+    for (path, key) in changes {
+        both.insert(path, key, Element::new_item(vec![5]), None, None, &GROVE_V5)
+            .unwrap()
+            .expect("both changes, one after the other");
+    }
+    let expected = both.root_hash(None, &GROVE_V5).unwrap().unwrap();
+
+    let carried = grove();
+    let stopped = grove();
+    for (db, version) in [(&carried, &GROVE_V5), (&stopped, &GROVE_V6)] {
+        let tx = db.start_transaction();
+        db.insert(
+            &[b"a", b"b"],
+            b"k",
+            Element::new_item(vec![5]),
+            None,
+            Some(&tx),
+            version,
+        )
+        .unwrap()
+        .expect("the transaction writes a Merk");
+        db.insert(
+            &[b"c"],
+            b"m",
+            Element::new_item(vec![5]),
+            None,
+            None,
+            version,
+        )
+        .unwrap()
+        .expect("a commit beside it writes another");
+        db.finalize(&tx, version).unwrap().expect("the finalize");
+        let committed = db.commit_transaction(tx).unwrap();
+        match version.protocol_version {
+            6 => {
+                committed.expect("no key of the transaction was written beside it");
+                assert_eq!(db.root_hash(None, version).unwrap().unwrap(), expected);
+            }
+            _ => assert!(committed
+                .expect_err("both rewrote the root Merk")
+                .is_commit_conflict()),
+        }
+    }
+}
