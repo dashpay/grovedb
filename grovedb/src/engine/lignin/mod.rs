@@ -74,6 +74,7 @@ mod hosted;
 mod moved;
 mod over;
 mod restore;
+mod stopped;
 #[cfg(test)]
 mod tests;
 
@@ -1239,6 +1240,12 @@ impl Engine for LigninEngine {
         if let Err(error) = moved::found_none(&parts) {
             return Err(error).wrap_with_cost(OperationCost::default());
         }
+        // What the group says of stop points: the hosts it leaves behind,
+        // names again or takes away ([`stopped`]).
+        let stops = match stopped::look(view, &parts) {
+            Ok(stops) => stops,
+            Err(error) => return Err(error).wrap_with_cost(OperationCost::default()),
+        };
         // A group in which a batch enters, drops or clears a subtree
         // itself, or states one anew, can be refused for an entry by its
         // own doing, with nothing published beside it: it is not looked
@@ -1282,7 +1289,7 @@ impl Engine for LigninEngine {
                 part.forget_moves();
                 part.forget_stated();
                 let stated = (owed.hosts.iter().chain(&owed.apart)).chain(&left.hosts);
-                for host in stated.chain(&moved.hosts) {
+                for host in stated.chain(&moved.hosts).chain(&stops.carried) {
                     part.host(host);
                 }
                 for left_out in &gone.left_out {
@@ -1413,10 +1420,19 @@ impl Engine for LigninEngine {
             let owed_enters = (owed.enters.iter())
                 .filter(|(subtree, _)| !again(&subtree.prefix) && !since(subtree));
             let enters: Vec<_> = entered_again.chain(owed_enters).cloned().collect();
+            if let Err(error) = stops.fall_behind(view) {
+                return Err(error).wrap_with_cost(OperationCost::default());
+            }
             let applied = LigninSettled::apply_kept(&mut parts, view, &enters);
             let Err(refused) = &applied.value else {
+                if let Err(error) = stops.applied(view) {
+                    return Err(error).wrap_with_cost(applied.cost);
+                }
                 return applied.map_err(|refused| merk_error(refused.error));
             };
+            if let Err(error) = stops.refused(view) {
+                return Err(error).wrap_with_cost(applied.cost);
+            }
             #[cfg(test)]
             {
                 REFUSED.with_borrow_mut(|all| all.push(refused.error.to_string()));

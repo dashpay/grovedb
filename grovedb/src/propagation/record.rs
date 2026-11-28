@@ -46,6 +46,10 @@ pub(crate) struct Boundary {
     pub given: bool,
     /// Whether a write stopped at this subtree since the last finalize.
     pub stopped: bool,
+    /// Whether a finalize has carried the subtree into its host: the
+    /// record is put so with the write that rewrites the host, and is
+    /// removed once that write is applied.
+    pub carried: bool,
     /// What the host is to name, for a subtree that a write stops at.
     pub left: Option<Left>,
 }
@@ -292,6 +296,7 @@ impl Boundary {
         bytes.extend(self.stop_depth.to_be_bytes());
         bytes.push(u8::from(self.given));
         bytes.push(u8::from(self.stopped));
+        bytes.push(u8::from(self.carried));
         let Some(left) = &self.left else {
             bytes.push(0);
             return bytes;
@@ -319,6 +324,7 @@ impl Boundary {
         let stop_depth = reader.u32()?;
         let given = reader.flag()?;
         let stopped = reader.flag()?;
+        let carried = reader.flag()?;
         let left = if reader.flag()? {
             let root_key = reader.key()?;
             let root_hash = reader.array()?;
@@ -345,6 +351,7 @@ impl Boundary {
             stop_depth,
             given,
             stopped,
+            carried,
             left,
         })
     }
@@ -446,6 +453,7 @@ mod tests {
                             stop_depth: 70_000,
                             given: read % 2 == 0,
                             stopped: read % 3 == 0,
+                            carried: read % 5 == 0,
                             left: Some(Left {
                                 root_key: root_key.clone(),
                                 root_hash: [read as u8; 32],
@@ -466,6 +474,7 @@ mod tests {
             stop_depth: 0,
             given: true,
             stopped: false,
+            carried: false,
             left: None,
         };
         assert_eq!(Boundary::decode(&bare.encode()).unwrap(), bare);
@@ -477,6 +486,7 @@ mod tests {
             stop_depth: 2,
             given: false,
             stopped: true,
+            carried: false,
             left: Some(Left {
                 root_key: Some(b"root".to_vec()),
                 root_hash: [7; 32],

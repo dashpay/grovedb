@@ -199,6 +199,7 @@ pub(crate) fn stop_at<'a, E: Engine>(
             stop_depth: path.len() as u32,
             given,
             stopped: true,
+            carried: false,
             left: Some(left),
         };
         (storage.meta())
@@ -325,8 +326,33 @@ pub(crate) fn take_marks_under<E: Engine>(
         if model.carrier() != Carrier::Finalize {
             return Ok(OperationCost::default());
         }
-        for marked in marked_under(db, path, transaction)? {
-            unmark(db, &marked, transaction)?;
+        let marked = marked_under(db, path, transaction)?;
+        if marked.is_empty() {
+            return model.marks_under_a_removed_host().map_err(Error::MerkError);
+        }
+        // The boundaries are removed by a batch of their own, through
+        // handles that name the hosts: an engine that keeps a mark of its
+        // own on a host that is behind takes it off there
+        // (`engine::lignin::stopped`). What an engine charges the batch is
+        // no charge of the write: the marks go for nothing (SP6).
+        let batch = E::Batch::default();
+        for marked in &marked {
+            let refs = segments(marked);
+            let storage = db
+                .subtree(
+                    SubtreePath::from(refs.as_slice()),
+                    Some(&batch),
+                    transaction,
+                )
+                .unwrap();
+            storage.meta().delete(BOUNDARY_KEY, None).unwrap()?;
+        }
+        db.apply_batch(batch, transaction).unwrap()?;
+        let root = db
+            .immediate_subtree(SubtreePath::empty(), transaction)
+            .unwrap();
+        for marked in &marked {
+            root.meta().delete(mark_key(marked), None).unwrap()?;
         }
         model.marks_under_a_removed_host().map_err(Error::MerkError)
     };
@@ -389,6 +415,7 @@ impl<E: Engine> GroveDb<E> {
             stop_depth: depth as u32,
             given: true,
             stopped: false,
+            carried: false,
             left,
         };
         let refs = segments(path);

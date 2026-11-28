@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use grovedb_costs::{CostResult, CostsExt, OperationCost};
+use grovedb_costs::{
+    storage_cost::key_value_cost::KeyValueStorageCost, CostResult, CostsExt, OperationCost,
+};
 use grovedb_merk::{
     cost_model::{Carrier, FinalizeCharge},
     element::{
@@ -16,14 +18,17 @@ use grovedb_merk::{
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 
-use super::{boundary_at, marked_under, rules, segments, unmark, Left, Path};
+use super::{
+    boundary_at, marked_under, record::BOUNDARY_KEY, rules, segments, unmark, Boundary, Left, Path,
+};
 use crate::{
-    batch::NonMerkTreeMeta, get_element_from_subtree,
+    batch::NonMerkTreeMeta, engine::SubtreeHandle, get_element_from_subtree,
     operations::indexed_tree::indexed_element_axes,
     update_indexed_tree_item_preserve_flag_into_batch_operations,
     update_tree_item_preserve_flag_into_batch_operations, util::compat::merk_optional_tx, Element,
     Engine, Error, GroveDb, Transaction,
 };
+use grovedb_storage::FlatStore;
 
 /// What `host` names for the subtree it hosts, for a boundary that is
 /// given before a write: the key of its root and its tree type, the keys
@@ -152,17 +157,40 @@ fn finalize_into<'db, E: Engine>(
     }
     let charge = charge.insert(model.finalize().map_err(Error::MerkError)?);
     let mut pending = Pending::new();
+    let batch = E::Batch::default();
     for path in &marked {
         // A boundary that was given and that no write stopped at has
         // nothing to carry.
-        let stopped = boundary_at(db, path, transaction)?
-            .filter(|boundary| boundary.stopped)
-            .and_then(|boundary| boundary.left);
-        if let Some(left) = stopped {
+        let Some(boundary) = boundary_at(db, path, transaction)?.filter(|at| at.stopped) else {
+            continue;
+        };
+        // The boundary is put as carried with the write that rewrites the
+        // host, through a handle that names the host: an engine that
+        // keeps the place of a hosted root in the host is told so there
+        // (`engine::lignin::stopped`).
+        let carried = Boundary {
+            carried: true,
+            ..boundary.clone()
+        };
+        let refs = segments(path);
+        let storage = db
+            .subtree(
+                SubtreePath::from(refs.as_slice()),
+                Some(&batch),
+                transaction,
+            )
+            .unwrap();
+        (storage.meta())
+            .put(
+                BOUNDARY_KEY,
+                &carried.encode(),
+                Some(KeyValueStorageCost::prepaid()),
+            )
+            .unwrap()?;
+        if let Some(left) = boundary.left {
             carried_into(&mut pending, path, left);
         }
     }
-    let batch = E::Batch::default();
     // FZ2: the deepest path first, and then by the path.
     while let Some(at) = pending.keys().next_back().cloned() {
         let hosts = pending.remove(&at).unwrap_or_default();

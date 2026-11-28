@@ -496,6 +496,13 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
     /// its Merk. An element whose node is not found, or whose first Merk
     /// is not entered under it, is refused.
     fn name_hosted(&self, hosts: &[LigninHost]) -> Result<(), Error>;
+
+    /// Sets the pending mark of the transaction on the element under
+    /// `key` of the subtree `subtree`, or with `pending` false takes it
+    /// off (`transactions.md` SC9): a write stopped below that element,
+    /// and the roots its cell points at are not followed while the mark
+    /// stands. A mark is no claim and writes no record.
+    fn set_pending(&self, subtree: &Prefix, key: &[u8], pending: bool) -> Result<(), Error>;
 }
 
 /// The entry of a subtree as a transaction found it, where it refused a
@@ -2409,5 +2416,16 @@ impl<A: Reader + super::flat::FlatAccess> Access for A {
 
     fn name_hosted(&self, hosts: &[LigninHost]) -> Result<(), Error> {
         self.writing(1, |scope| name_hosted(scope, hosts))
+    }
+
+    fn set_pending(&self, subtree: &Prefix, key: &[u8], pending: bool) -> Result<(), Error> {
+        let subtree = Subtree::new(*subtree);
+        self.writing(1, |scope| {
+            match pending {
+                true => scope.mark_pending(subtree, key),
+                false => scope.clear_pending(subtree, key),
+            }
+            .map_err(fault)
+        })
     }
 }

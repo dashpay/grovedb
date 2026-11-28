@@ -49,13 +49,13 @@ impl<'a, 'db, E: Engine> TxRef<'a, 'db, E> {
     /// is, for its owner to finalize and commit.
     pub(crate) fn commit_finalized(self, grove_version: &GroveVersion) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
-        if let TxRef::Owned(db, tx) = &self {
-            if cost_return_on_error_no_add!(cost, crate::propagation::writes_stop(grove_version)) {
-                cost_return_on_error!(
-                    &mut cost,
-                    crate::propagation::finalize(*db, tx, grove_version)
-                );
-            }
+        if let TxRef::Owned(db, tx) = &self
+            && cost_return_on_error_no_add!(cost, crate::propagation::writes_stop(grove_version))
+        {
+            cost_return_on_error!(
+                &mut cost,
+                crate::propagation::finalize(*db, tx, grove_version)
+            );
         }
         self.commit_local().wrap_with_cost(cost)
     }

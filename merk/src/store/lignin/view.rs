@@ -72,6 +72,21 @@ impl LigninView<'_> {
     pub fn entry(&self, prefix: &[u8; 32]) -> Result<Option<LigninEntry>, Error> {
         self.0.subtree(prefix)
     }
+
+    /// Sets the pending mark of the transaction on the element under
+    /// `key` of the subtree `subtree`, or with `pending` false takes it
+    /// off (`transactions.md` SC9). A write that stops below an element
+    /// leaves the roots that the element's cell points at behind, and
+    /// they are not followed while the mark stands; the write that names
+    /// the roots in the element again is followed by taking it off. A
+    /// commit is refused while a mark stands.
+    ///
+    /// A mark is no claim, reads nothing of the element's Merk and writes
+    /// no record. It goes with a rollback of what set it. A snapshot
+    /// refuses it, as it refuses every write.
+    pub fn set_pending(&self, subtree: &[u8; 32], key: &[u8], pending: bool) -> Result<(), Error> {
+        self.0.set_pending(subtree, key, pending)
+    }
 }
 
 /// How many subtrees a thread remembers ([`LAST_OPENED`]).
@@ -458,5 +473,9 @@ impl Access for LigninSnapshot<'_> {
 
     fn name_hosted(&self, _hosts: &[LigninHost]) -> Result<(), Error> {
         Err(read_only("the naming of a Merk in its host"))
+    }
+
+    fn set_pending(&self, _subtree: &Prefix, _key: &[u8], _pending: bool) -> Result<(), Error> {
+        Err(read_only("a pending mark"))
     }
 }

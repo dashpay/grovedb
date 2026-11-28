@@ -434,7 +434,7 @@ pub(super) fn entered(
 /// part to state its value states it, and as the transaction has it where
 /// no part does. What the directory holds of its subtrees says nothing of
 /// the element, which another may have taken the place of.
-fn hosting_of(
+pub(super) fn hosting_of(
     view: LigninView<'_>,
     parts: &[LigninSettled],
     host: &LigninHost,
