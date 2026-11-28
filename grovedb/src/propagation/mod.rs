@@ -152,6 +152,31 @@ pub(crate) fn counts_left<E: Engine>(
         .and_then(|left| left.counts))
 }
 
+/// The element that hosts the subtree at `path`, as `transaction` holds
+/// it stored.
+pub(crate) fn host_as_stored<E: Engine>(
+    db: &E,
+    path: &[Vec<u8>],
+    transaction: &Transaction<'_, E>,
+    grove_version: &GroveVersion,
+) -> Result<Vec<u8>, Error> {
+    let (key, parent) = path
+        .split_last()
+        .ok_or(Error::CorruptedCodeExecution("the root Merk has no host"))?;
+    let refs = segments(parent);
+    let storage = db
+        .subtree(SubtreePath::from(refs.as_slice()), None, transaction)
+        .unwrap();
+    let host = Element::get_from_storage(&storage, key, grove_version)
+        .unwrap()
+        .map_err(|error| {
+            Error::PathParentLayerNotFound(format!(
+                "the element that hosts a subtree a write stops at: {error}"
+            ))
+        })?;
+    Ok(host.serialize(grove_version)?)
+}
+
 /// The tree type of the subtree at `path`, from the element that hosts it.
 /// A host that is behind names the tree type it had: no write changes the
 /// tree type of a subtree and keeps the subtree.
@@ -227,12 +252,24 @@ pub(crate) fn stop_at<'a, E: Engine>(
 ) -> CostResult<(), Error> {
     let stopped = || -> Result<OperationCost, Error> {
         let mark = rules(grove_version)?.mark().map_err(Error::MerkError)?;
-        let given = boundary_at(db, path, transaction)?.is_some_and(|boundary| boundary.given);
+        let held = boundary_at(db, path, transaction)?;
+        let given = held.as_ref().is_some_and(|boundary| boundary.given);
+        // What the write leaves was made from the subtree as its host
+        // named it. The host is kept as it is at the first stop, when no
+        // write has left it behind yet, for the finalize to hold the host
+        // it rewrites to (`finalize::carry_into_hosts`). The read is of
+        // the host the subtree was opened by, and is charged nothing
+        // (SP2).
+        let under = match held {
+            Some(held) => held.under,
+            None => Some(host_as_stored(db, path, transaction, grove_version)?),
+        };
         let boundary = Boundary {
             stop_depth: path.len() as u32,
             given,
             stopped: true,
             carried: false,
+            under,
             left: Some(left),
         };
         (storage.meta())
@@ -580,15 +617,20 @@ impl<E: Engine> GroveDb<E> {
             },
             None => {
                 let depth = stop_depth(&self.db, path, transaction, grove_version)?;
-                let left = match depth == path.len() {
-                    false => None,
-                    true => Some(self.named_by_host(path, transaction, grove_version)?),
+                let (under, left) = match depth == path.len() {
+                    false => (None, None),
+                    true => {
+                        let host = host_as_stored(&self.db, path, transaction, grove_version)?;
+                        let left = self.named_by_host(path, transaction, grove_version)?;
+                        (Some(host), Some(left))
+                    }
                 };
                 Boundary {
                     stop_depth: depth as u32,
                     given: true,
                     stopped: false,
                     carried: false,
+                    under,
                     left,
                 }
             }

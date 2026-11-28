@@ -497,6 +497,162 @@ fn a_finalize_after_a_commit_beside_it_does_not_hide_the_conflict_of_two_roots()
     assert!(held(b"x") && !held(b"y"));
 }
 
+/// A commit beside the transaction that writes the element which hosts a
+/// subtree the transaction stopped at. What the transaction left at the
+/// stop was made from the subtree as that element named it, so a finalize
+/// does not carry it into another element: it is refused as a conflict,
+/// before it writes anything, and the transaction does not commit. On
+/// grove version 5 both transactions rewrote the host, and the second
+/// commit is the conflict. Either way the grove is the one the first
+/// commit left.
+///
+/// The host is taken away and put again as a tree of another kind, with
+/// other flags, or with another shape of what it keeps flat; or, with the
+/// transaction beside on grove version 5, it is rewritten for a root of
+/// the subtree, which was empty, so that the two wrote no node in common.
+#[test]
+fn a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict() {
+    use crate::operations::delete::DeleteOptions;
+
+    type Host = fn() -> Element;
+    #[derive(Clone, Copy)]
+    enum Beside {
+        PutsAnother(Host),
+        WritesIntoItOnGroveVersion5,
+    }
+    let bulk = |power| Element::empty_bulk_append_tree(power).expect("a bulk tree");
+    let with_flags = || Element::empty_tree_with_flags(Some(vec![7]));
+    let mmr_with_flags = || Element::empty_mmr_tree_with_flags(Some(vec![7]));
+    let cases: [(&str, Element, Beside); 6] = [
+        // The transaction also stops at a tree inside the one whose host
+        // is written beside. Its finalize carries that tree into the
+        // subtree first, and the subtree, as it then is, into the host its
+        // boundary named.
+        (
+            "a tree of another kind, over a tree that holds one",
+            Element::empty_tree(),
+            Beside::PutsAnother(Element::empty_sum_tree),
+        ),
+        (
+            "a tree of another kind",
+            Element::empty_tree(),
+            Beside::PutsAnother(Element::empty_sum_tree),
+        ),
+        (
+            "the same tree with other flags",
+            Element::empty_tree(),
+            Beside::PutsAnother(with_flags),
+        ),
+        (
+            "a flat tree of another shape",
+            bulk(2),
+            Beside::PutsAnother(|| Element::empty_bulk_append_tree(3).expect("a bulk tree")),
+        ),
+        (
+            "a flat tree with other flags",
+            Element::empty_mmr_tree(),
+            Beside::PutsAnother(mmr_with_flags),
+        ),
+        (
+            "a root of the subtree, on grove version 5",
+            Element::empty_tree(),
+            Beside::WritesIntoItOnGroveVersion5,
+        ),
+    ];
+    for (case, host, beside) in cases {
+        let ended = [&GROVE_V5, &GROVE_V6].map(|version| {
+            let db = make_empty_grovedb();
+            (db.insert(EMPTY, b"t", host.clone(), None, None, &GROVE_V5)
+                .unwrap())
+            .expect("the host");
+            let holds_a_tree = case.ends_with("holds one");
+            if holds_a_tree {
+                let inside = Element::empty_tree();
+                (db.insert(&[b"t"], b"u", inside, None, None, &GROVE_V5)
+                    .unwrap())
+                .expect("a tree inside");
+            }
+            let stopped = db.start_transaction();
+            let other = db.start_transaction();
+            if holds_a_tree {
+                let item = Element::new_item(vec![3]);
+                (db.insert(&[b"t", b"u"], b"z", item, None, Some(&stopped), version)
+                    .unwrap())
+                .expect("the write of the transaction into the tree inside");
+            }
+            let value = vec![1; 8];
+            match &host {
+                Element::BulkAppendTree(..) => (db
+                    .bulk_append(EMPTY, b"t", value, Some(&stopped), version)
+                    .unwrap())
+                .map(drop),
+                Element::MmrTree(..) => (db
+                    .mmr_tree_append(EMPTY, b"t", value, Some(&stopped), version)
+                    .unwrap())
+                .map(drop),
+                _ => {
+                    let item = Element::new_item(value);
+                    db.insert(&[b"t"], b"x", item, None, Some(&stopped), version)
+                        .unwrap()
+                }
+            }
+            .expect("the write of the transaction");
+            match beside {
+                Beside::PutsAnother(another) => {
+                    let options = Some(DeleteOptions {
+                        allow_deleting_non_empty_trees: true,
+                        deleting_non_empty_trees_returns_error: false,
+                        ..Default::default()
+                    });
+                    (db.delete(EMPTY, b"t", options, Some(&other), version)
+                        .unwrap())
+                    .expect("the host is taken away beside");
+                    (db.insert(EMPTY, b"t", another(), None, Some(&other), version)
+                        .unwrap())
+                    .expect("another host is put beside");
+                    (db.finalize(&other, version).unwrap()).expect("the finalize beside");
+                }
+                Beside::WritesIntoItOnGroveVersion5 => {
+                    let item = Element::new_item(vec![2]);
+                    (db.insert(&[b"t"], b"y", item, None, Some(&other), &GROVE_V5)
+                        .unwrap())
+                    .expect("a root of the subtree is written beside");
+                }
+            }
+            (db.commit_transaction(other).unwrap()).expect("the commit beside");
+            let beside_left = db.root_hash(None, version).unwrap().unwrap();
+
+            let finalized = db.finalize(&stopped, version).unwrap();
+            if stops(version) {
+                let refused = finalized.expect_err("the finalize is refused");
+                assert!(refused.is_commit_conflict(), "{case}: {refused:?}");
+                let marks = marked(&db, &stopped);
+                assert!(marks.contains(&path(&[b"t"])), "{case}: {marks:?}");
+                assert_eq!(marks.len(), 1 + usize::from(holds_a_tree), "{case}");
+                let commit = db.commit_transaction(stopped).unwrap();
+                assert!(matches!(commit, Err(Error::NotFinalized(_))), "{case}");
+            } else {
+                finalized.expect("grove version 5 has nothing to finalize");
+                let refused = (db.commit_transaction(stopped).unwrap())
+                    .expect_err("the second commit is refused");
+                assert!(refused.is_commit_conflict(), "{case}: {refused:?}");
+            }
+            let left = db.root_hash(None, version).unwrap().unwrap();
+            assert_eq!(left, beside_left, "{case}: the grove is the first commit's");
+            let issues = db
+                .verify_grovedb(None, true, false, version)
+                .expect("the grove is verified");
+            assert!(issues.is_empty(), "{case}: {issues:?}");
+            left
+        });
+        assert_eq!(ended[0], ended[1], "{case}: on both grove versions");
+    }
+}
+
+fn stops(grove_version: &grovedb_version::version::GroveVersion) -> bool {
+    super::writes_stop(grove_version).expect("the rules of the grove version")
+}
+
 /// `transactions.md`, 14.4: a write that stops rewrites nothing above its
 /// stop point, so a commit beside the transaction that changes another
 /// Merk writes no key the transaction wrote. The finalize that follows
@@ -911,6 +1067,16 @@ fn a_boundary_that_was_given_and_not_written_is_removed_by_a_finalize() {
         .expect("a boundary is given");
     assert_eq!(marked(&db, &tx), [path(&[b"a", b"b"])]);
     assert!(!db.is_finalized(Some(&tx)).unwrap());
+    // It holds the element that hosts the subtree, as it is stored, for
+    // the finalize after a write to hold the host to.
+    let given = super::boundary_at(db.engine(), &path(&[b"a", b"b"]), &tx)
+        .expect("a read")
+        .expect("the boundary");
+    let host = db
+        .get_raw((&[b"a" as &[u8]]).into(), b"b", Some(&tx), &GROVE_V6)
+        .unwrap()
+        .expect("the host");
+    assert_eq!(given.under, Some(host.serialize(&GROVE_V6).unwrap()));
     let finalize = db.finalize(&tx, &GROVE_V6);
     finalize.value.expect("the finalize");
     assert_eq!(finalize.cost, Default::default());
@@ -1161,6 +1327,7 @@ fn a_boundary_that_says_it_was_carried_is_removed_and_not_carried_again() {
         given: false,
         stopped: true,
         carried: true,
+        under: None,
         left: Some(left),
     };
     let engine = db.engine();
@@ -1457,6 +1624,7 @@ fn a_write_after_a_record_that_says_it_was_carried_has_its_host_marked_again() {
             given: false,
             stopped: true,
             carried: true,
+            under: None,
             left: Some(super::left_of_host(&host).expect("a tree")),
         };
         let refs: Vec<&[u8]> = at.iter().map(Vec::as_slice).collect();

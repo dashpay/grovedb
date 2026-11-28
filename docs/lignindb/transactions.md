@@ -3169,7 +3169,9 @@ commit that touch different Merks, until finalize runs. A transaction that
 wrote Merk *M* is then not disturbed by a foreign commit to a sibling of *M*:
 finalize reads the committed parent, adds *M*'s new root to it, and the
 commit succeeds with both changes. A foreign commit to *M* itself still
-conflicts (GM3), if *M* had a root when the transaction first wrote it.
+conflicts (GM3), if *M* had a root when the transaction first wrote it. A
+foreign commit that wrote the element which hosts *M* is a conflict at the
+finalize, which carries *M* into the host it stopped under and into no other.
 RocksDB is gone by then, so there is nothing to match; GROVE-11 should state
 this where it defines finalize, and does (`stop-points.md`, section 6).
 

@@ -10,8 +10,8 @@ use grovedb_costs::{
 use grovedb_merk::{
     cost_model::{Carrier, FinalizeCharge},
     element::{
-        costs::ElementCostExtensions, insert::ElementInsertToStorageExtensions,
-        tree_type::ElementTreeTypeExtensions,
+        costs::ElementCostExtensions, get::ElementFetchFromStorageExtensions,
+        insert::ElementInsertToStorageExtensions, tree_type::ElementTreeTypeExtensions,
     },
     tree::AggregateData,
 };
@@ -92,14 +92,33 @@ pub(crate) fn left_of_host(host: &Element) -> Result<Left, Error> {
 /// The hosts that a finalize has still to rewrite: for each Merk that
 /// holds one, the longest path first and then by the path, the keys of
 /// the hosts in it with what each is to name.
-type Pending = BTreeMap<(Reverse<usize>, Path), BTreeMap<Vec<u8>, Left>>;
+type Pending = BTreeMap<(Reverse<usize>, Path), BTreeMap<Vec<u8>, Carried>>;
 
-fn carried_into(pending: &mut Pending, below: &[Vec<u8>], left: Left) {
+/// What a host is to name, and the element it is held to be: the one that
+/// was stored when a write first stopped at the subtree
+/// ([`Boundary::under`]). `None` for a Merk that no write stopped at and
+/// that is carried because a host in it was rewritten: it was opened for
+/// this finalize, by its host as it is.
+type Carried = (Left, Option<Vec<u8>>);
+
+fn carried_into(pending: &mut Pending, below: &[Vec<u8>], left: Left, under: Option<Vec<u8>>) {
     if let Some((key, host_path)) = below.split_last() {
-        (pending.entry((Reverse(host_path.len()), host_path.to_vec())))
-            .or_default()
-            .insert(key.clone(), left);
+        let hosts = (pending.entry((Reverse(host_path.len()), host_path.to_vec()))).or_default();
+        // A Merk that a write stopped at and that a host was rewritten in
+        // since is carried as it is now, into the host its boundary named.
+        let under = under.or_else(|| hosts.remove(key).and_then(|(_, under)| under));
+        hosts.insert(key.clone(), (left, under));
     }
+}
+
+/// The refusal of a finalize whose host is no longer the element it was
+/// when the write stopped: another commit wrote it. It is the conflict
+/// that a commit is refused for, made before anything is written, and
+/// the transaction is as it was.
+fn host_was_written_beside() -> Error {
+    Error::StorageError(grovedb_storage::Error::Commit(
+        grovedb_storage::error::CommitError::Conflict,
+    ))
 }
 
 impl<E: Engine> GroveDb<E> {
@@ -201,7 +220,7 @@ fn finalize_into<'db, E: Engine>(
             )
             .unwrap()?;
         if let Some(left) = boundary.left.filter(|_| !boundary.carried) {
-            carried_into(&mut pending, path, left);
+            carried_into(&mut pending, path, left, boundary.under);
         }
     }
     // FZ2: the longest path first, and then by the path.
@@ -218,7 +237,7 @@ fn finalize_into<'db, E: Engine>(
         );
         charge.event(cost).map_err(Error::MerkError)?;
         if let Some(left) = carried? {
-            carried_into(&mut pending, &host_path, left);
+            carried_into(&mut pending, &host_path, left, None);
             (charge.event(model.mark().map_err(Error::MerkError)?)).map_err(Error::MerkError)?;
         }
     }
@@ -241,7 +260,7 @@ fn finalize_into<'db, E: Engine>(
 fn carry_into_hosts<'a, 'db: 'a, E: Engine>(
     db: &'db E,
     host_path: &[Vec<u8>],
-    hosts: BTreeMap<Vec<u8>, Left>,
+    hosts: BTreeMap<Vec<u8>, Carried>,
     batch: &'a E::Batch,
     transaction: &'a Transaction<'db, E>,
     grove_version: &GroveVersion,
@@ -263,7 +282,21 @@ fn carry_into_hosts<'a, 'db: 'a, E: Engine>(
         ));
     }
     let mut operations = Vec::new();
-    for (key, left) in hosts {
+    for (key, (left, under)) in hosts {
+        // The host is held to the element the write stopped under. One
+        // that another commit wrote, or took away, names a subtree that
+        // what the write left was not made from. The read is charged
+        // nothing: it is no part of what a finalize writes.
+        if let Some(under) = under {
+            let stored = Element::get_from_storage(&merk.storage, &key, grove_version)
+                .unwrap()
+                .ok()
+                .map(|host| host.serialize(grove_version))
+                .transpose()?;
+            if stored.as_ref() != Some(&under) {
+                return Err(host_was_written_beside());
+            }
+        }
         if left.tree_type.is_indexed_primary() {
             update_indexed_tree_item_preserve_flag_into_batch_operations(
                 &merk,

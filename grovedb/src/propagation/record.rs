@@ -50,6 +50,12 @@ pub(crate) struct Boundary {
     /// record is put so with the write that rewrites the host, and is
     /// removed once that write is applied.
     pub carried: bool,
+    /// The element that hosts the subtree, as it was stored when a write
+    /// first stopped at the subtree or the boundary was given. What the
+    /// write left was made from the subtree as that element named it, so
+    /// a finalize carries it into a host that is still that element, and
+    /// into no other. `None` on a record that holds nothing to carry.
+    pub under: Option<Vec<u8>>,
     /// What the host is to name, for a subtree that a write stops at.
     pub left: Option<Left>,
 }
@@ -297,6 +303,7 @@ impl Boundary {
         bytes.push(u8::from(self.given));
         bytes.push(u8::from(self.stopped));
         bytes.push(u8::from(self.carried));
+        put_key(&mut bytes, &self.under);
         let Some(left) = &self.left else {
             bytes.push(0);
             return bytes;
@@ -325,6 +332,7 @@ impl Boundary {
         let given = reader.flag()?;
         let stopped = reader.flag()?;
         let carried = reader.flag()?;
+        let under = reader.key()?;
         let left = if reader.flag()? {
             let root_key = reader.key()?;
             let root_hash = reader.array()?;
@@ -352,6 +360,7 @@ impl Boundary {
             given,
             stopped,
             carried,
+            under,
             left,
         })
     }
@@ -454,6 +463,7 @@ mod tests {
                             given: read % 2 == 0,
                             stopped: read % 3 == 0,
                             carried: read % 5 == 0,
+                            under: (read % 7 != 0).then(|| vec![read as u8; read % 40]),
                             left: Some(Left {
                                 root_key: root_key.clone(),
                                 root_hash: [read as u8; 32],
@@ -475,6 +485,7 @@ mod tests {
             given: true,
             stopped: false,
             carried: false,
+            under: None,
             left: None,
         };
         assert_eq!(Boundary::decode(&bare.encode()).unwrap(), bare);
@@ -487,6 +498,7 @@ mod tests {
             given: false,
             stopped: true,
             carried: false,
+            under: Some(b"the host".to_vec()),
             left: Some(Left {
                 root_key: Some(b"root".to_vec()),
                 root_hash: [7; 32],
