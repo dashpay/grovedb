@@ -11,7 +11,7 @@ use grovedb_query::Query;
 use grovedb_storage::rocksdb_storage::RocksDbStorage;
 
 use super::{
-    super::access::{with_child_keys, Seek, StoredLink, Walk},
+    super::access::{with_child_keys, Seek, StoredLink, StoredParts, Walk},
     *,
 };
 use crate::merk::KVIterator;
@@ -1393,7 +1393,7 @@ fn a_walk_that_fails_is_not_taken_for_the_end_of_the_nodes() {
     assert_eq!(absent.value.expect("a key that is not there"), None);
 
     // A link whose child's key was not read with the node is no record.
-    let mut unread = StoredNode {
+    let mut unread: StoredNode = Box::new(StoredParts {
         record: None,
         feature: BASIC,
         value_hash: [1; 32],
@@ -1405,7 +1405,7 @@ fn a_walk_that_fails_is_not_taken_for_the_end_of_the_nodes() {
         stale: lignin_tree::hash::Stale::NONE,
         location: None,
         unlinked: false,
-    };
+    });
     let keys = &mut lignindb::txn::ChildKeys::new();
     assert_eq!(with_child_keys(unread.clone(), keys).unwrap(), unread);
     unread.right = Some(StoredLink {

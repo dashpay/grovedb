@@ -74,9 +74,13 @@ pub(super) struct StoredLink {
     pub(super) location: Option<Location>,
 }
 
-/// A node as a transaction shows it, copied out of its view.
+/// A node as a transaction shows it, copied out of its view: boxed, as a
+/// read hands it on through several calls.
+pub(super) type StoredNode = Box<StoredParts>;
+
+/// What a [`StoredNode`] holds.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct StoredNode {
+pub(super) struct StoredParts {
     pub(super) feature: TreeFeatureType,
     pub(super) value_hash: CryptoHash,
     pub(super) kv_hash: CryptoHash,
@@ -101,10 +105,10 @@ pub(super) struct StoredNode {
     pub(super) record: Option<Vec<u8>>,
 }
 
-impl StoredNode {
+impl StoredParts {
     /// What a read shows of a flat record with the bytes `record`.
-    fn flat(record: Vec<u8>) -> Self {
-        Self {
+    fn flat(record: Vec<u8>) -> StoredNode {
+        Box::new(Self {
             feature: TreeFeatureType::BasicMerkNode,
             value_hash: CryptoHash::default(),
             kv_hash: CryptoHash::default(),
@@ -116,7 +120,7 @@ impl StoredNode {
             location: None,
             unlinked: false,
             record: Some(record),
-        }
+        })
     }
 }
 
@@ -708,13 +712,13 @@ fn value_of(view: &NodeView<'_>) -> Result<Vec<u8>, Error> {
 
 pub(super) fn stored_node(view: &NodeView<'_>, with_value: bool) -> Result<StoredNode, Error> {
     if let Some(record) = view.flat_record() {
-        return Ok(StoredNode::flat(record.to_vec()));
+        return Ok(StoredParts::flat(record.to_vec()));
     }
     let value = match with_value {
         false => None,
         true => Some(value_of(view)?),
     };
-    Ok(StoredNode {
+    Ok(Box::new(StoredParts {
         feature: decode_feature(view.feature())?,
         value_hash: *view.value_hash(),
         kv_hash: *view.kv_hash(),
@@ -726,7 +730,7 @@ pub(super) fn stored_node(view: &NodeView<'_>, with_value: bool) -> Result<Store
         location: view.handle().map(Location),
         unlinked: view.is_unlinked(),
         record: None,
-    })
+    }))
 }
 
 /// The key of each child of `node` in its link. A cell names a child by

@@ -2496,7 +2496,7 @@ fn charge_outcomes(
             (Staged::NodeRemoved, Charge::Delete(None)) => {
                 let committed = access
                     .committed_node(prefix, outcome.key)
-                    .and_then(|node| node.as_ref().map(record_len).transpose());
+                    .and_then(|node| node.as_deref().map(record_len).transpose());
                 charge.delete_uncosted(stored_key_len, committed)?;
             }
             (Staged::Removed, Charge::Delete(None)) => {
