@@ -152,8 +152,8 @@ impl Header {
     }
 }
 
-/// Loads the cache lines a cell takes after its first, which the parse of
-/// its layout would otherwise read one after another.
+/// Loads the three cache lines after the one a cell starts in, as far as
+/// the page goes. The parse of a cell's layout reads them one after another.
 #[inline]
 fn touch_later_lines(cell: &[u8]) {
     for at in [64, 128, 192] {
