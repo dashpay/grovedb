@@ -70,10 +70,10 @@ fn is_the_refusal<T: std::fmt::Debug>(asked: &str, result: &Result<T, Error>) {
     );
 }
 
-/// Asks for a finalize of `tx`, for a write of it, for its rollbacks and
-/// for a write scope on it, as a callback of a call on it does. Each is
-/// refused, a finalize and a write for nothing, and the marks stand as
-/// they stood.
+/// Asks for a finalize of `tx`, for a write of it, for its rollbacks, of
+/// `GroveDb` and of the engine, and for a write scope on it, as a callback
+/// of a call on it does. Each is refused, a finalize and a write for
+/// nothing, and the marks stand as they stood.
 fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
     let marks = super::stop_point_batch_support::marks(db, tx);
     let finalize = db.finalize(tx, &GROVE_V6);
@@ -97,6 +97,20 @@ fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
         }
         Err(other) => panic!("a write scope from inside a callback: {other:?}"),
         Ok(_) => panic!("a write scope was opened from inside a callback"),
+    }
+    // The engine's own rollbacks are refused as those of `GroveDb` are.
+    for (asked, refused) in [
+        ("to a savepoint", db.engine().rollback_to_savepoint(tx)),
+        ("of the transaction", db.engine().rollback_transaction(tx)),
+    ] {
+        assert!(
+            matches!(
+                &refused,
+                Err(grovedb_storage::Error::NotSupported(said))
+                    if said.contains("from inside a callback")
+            ),
+            "the engine's rollback {asked}: {refused:?}"
+        );
     }
     assert_eq!(super::stop_point_batch_support::marks(db, tx), marks);
     asked.set(asked.get() + 1);

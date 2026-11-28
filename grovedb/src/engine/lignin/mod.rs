@@ -1156,6 +1156,7 @@ impl Engine for LigninEngine {
     }
 
     fn rollback_transaction(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
+        super::not_inside_a_callback(transaction)?;
         match &transaction.kind {
             Kind::Write(transaction) => transaction.rollback(&self.db),
             Kind::Snapshot(..) => Ok(()),
@@ -1175,6 +1176,7 @@ impl Engine for LigninEngine {
     }
 
     fn rollback_to_savepoint(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
+        super::not_inside_a_callback(transaction)?;
         match &transaction.kind {
             Kind::Write(transaction) => transaction.rollback_to_savepoint(),
             Kind::Snapshot(_, savepoints) => savepoints

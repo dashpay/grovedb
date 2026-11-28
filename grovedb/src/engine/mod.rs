@@ -43,6 +43,18 @@ use grovedb_costs::{
 use grovedb_merk::store::NodeStore;
 use grovedb_path::SubtreePath;
 pub use grovedb_storage::error::{CommitError, WriteScopeError};
+
+/// Refuses a call of an engine that takes `transaction` back, or opens a
+/// write scope on it, from inside a callback of a call of `GroveDb` on it
+/// (`propagation::in_flight`).
+pub(crate) fn not_inside_a_callback<T>(transaction: &T) -> Result<(), grovedb_storage::Error> {
+    match crate::propagation::callback_runs_on(transaction) {
+        true => Err(grovedb_storage::Error::NotSupported(
+            crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+        )),
+        false => Ok(()),
+    }
+}
 #[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
 use grovedb_storage::RawIterator;
 use grovedb_storage::{

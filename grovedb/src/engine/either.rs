@@ -1190,6 +1190,9 @@ impl Engine for EitherEngine {
     }
 
     fn rollback_transaction(&self, transaction: &EitherTransaction<'_>) -> Result<(), Error> {
+        // A call notes the transaction it was handed, which is this
+        // engine's and not the one inside it.
+        super::not_inside_a_callback(transaction)?;
         with_its_own!(
             self,
             transaction,
@@ -1208,6 +1211,7 @@ impl Engine for EitherEngine {
     }
 
     fn rollback_to_savepoint(&self, transaction: &EitherTransaction<'_>) -> Result<(), Error> {
+        super::not_inside_a_callback(transaction)?;
         with_its_own!(
             self,
             transaction,

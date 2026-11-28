@@ -1184,7 +1184,7 @@ fn a_write_scope_of_lignindb_is_lignindbs() {
 /// A call of `GroveDb` notes the transaction it is handed while its
 /// caller's code runs, which is this engine's and not LigninDB's inside
 /// it. From inside a callback no write scope is opened on that
-/// transaction, and a write through the view of a scope that was open
+/// transaction and it is not rolled back, and a write through the view of a scope that was open
 /// before the call is refused where LigninDB would apply it, as a merge of
 /// such a scope is.
 #[test]
@@ -1227,6 +1227,13 @@ fn a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_
         |_, _| {
             let words = refusal(engine.open_write_scope(&tx));
             assert!(words.contains("from inside a callback"), "{words}");
+            for rollback in [
+                engine.rollback_to_savepoint(&tx),
+                engine.rollback_transaction(&tx),
+            ] {
+                let words = refusal(rollback);
+                assert!(words.contains("from inside a callback"), "{words}");
+            }
             let words = refusal(through_the_view(b"inside"));
             assert!(words.contains("from inside a callback"), "{words}");
             let beside = beside.take().expect("the scope beside");

@@ -509,6 +509,15 @@ mod dump_and_load {
             let (db, tx, v) = (self.open.stopped(), &self.open.stopped_tx, &GROVE_V6);
             let a: &[&[u8]] = &[b"a"];
             refused_inside_a_callback("a rollback", &db.rollback_to_savepoint(tx));
+            let of_the_engine = crate::engine::Engine::rollback_to_savepoint(db.engine(), tx);
+            assert!(
+                matches!(
+                    &of_the_engine,
+                    Err(grovedb_storage::Error::NotSupported(said))
+                        if said.contains("from inside a callback")
+                ),
+                "the engine's rollback: {of_the_engine:?}"
+            );
             let write = db.insert(&[b"a" as &[u8], b"b"], b"n", item(4), None, Some(tx), v);
             refused_inside_a_callback("an insert", &write.unwrap());
             refused_inside_a_callback("a finalize", &db.finalize(tx, v).unwrap());
@@ -584,6 +593,59 @@ mod dump_and_load {
         (open.carried())
             .load_subtree(a, b"e", given.as_slice(), Some(&open.carried_tx), &GROVE_V5)
             .expect("a load takes it on grove version 5");
+    }
+
+    /// A sink whose `write_all` is its own, and counts beside its `write`.
+    #[derive(Default)]
+    struct WritesAllItself {
+        given: Vec<u8>,
+        whole: usize,
+        in_part: usize,
+    }
+
+    impl std::io::Write for WritesAllItself {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.in_part += 1;
+            self.given.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.whole += 1;
+            self.given.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A dump writes its sink by the sink's own `write_all`, on every
+    /// grove version, through a transaction and with none: what notes the
+    /// transaction while the sink runs is around the sink and changes
+    /// nothing of how it is written.
+    #[test]
+    fn a_dump_writes_its_sink_by_the_sinks_own_write_all() {
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        let a_dump = dump_of_b(&open);
+        let a: &[&[u8]] = &[b"a"];
+        let through_a_transaction = open.both_answer(|db, tx, v| {
+            let mut sink = WritesAllItself::default();
+            db.dump_subtree(a, b"b", &mut sink, tx, v)
+                .expect("the dump");
+            assert!(sink.whole > 0 && sink.in_part == 0, "{v:?}");
+            let with_none = {
+                let mut sink = WritesAllItself::default();
+                (db.dump_subtree(a, b"b", &mut sink, None, v)).expect("the dump");
+                assert!(sink.whole > 0 && sink.in_part == 0);
+                sink.given
+            };
+            assert_eq!(with_none, sink.given);
+            sink.given
+        });
+        assert_eq!(through_a_transaction, a_dump);
     }
 
     #[test]

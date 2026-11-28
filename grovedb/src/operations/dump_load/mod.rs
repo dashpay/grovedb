@@ -84,9 +84,16 @@ struct CallersSink<W> {
     calling_back: Option<propagation::CallsBack>,
 }
 
+/// A dump writes its sink by `write_all` and flushes it once, and each is
+/// the sink's own of that name: a sink that has its own `write_all` is
+/// written by it, as it was before there was this type around it.
 impl<W: Write> Write for CallersSink<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         propagation::inside(self.calling_back, || self.out.write(bytes))
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        propagation::inside(self.calling_back, || self.out.write_all(bytes))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
