@@ -30,7 +30,7 @@ use crate::{
 ///
 /// It is empty for as long as the store returns whole nodes.
 #[derive(Debug, Default)]
-pub(crate) struct PaidNodes(RefCell<HashSet<Vec<u8>>>);
+pub(crate) struct PaidNodes(RefCell<HashSet<Vec<u8>, foldhash::fast::RandomState>>);
 
 impl PaidNodes {
     pub(crate) fn contains(&self, key: &[u8]) -> bool {
