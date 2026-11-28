@@ -9,7 +9,7 @@ use std::{
 use lignin_format::{
     delta::{Delta, DeltaRun, DeltaRunWriter},
     tree_page::Side,
-    CellAddress, CommitVersion, PageId, PageSize,
+    CellAddress, CommitVersion, PageId, PageSize, SlotId,
 };
 use lignin_store::{
     alloc::PageAllocator,
@@ -484,6 +484,8 @@ pub(crate) fn follow<P: NodePages>(
 /// (`page-delta.md` PD1).
 struct RunSink<'r> {
     run: &'r mut Vec<u8>,
+    /// The slots whose cells left the page.
+    removed: &'r mut Vec<SlotId>,
 }
 
 impl ChangeSink for RunSink<'_> {
@@ -493,6 +495,9 @@ impl ChangeSink for RunSink<'_> {
     }
 
     fn changed(&mut self, _: PageId, change: &Delta<'_>) {
+        if let Delta::Remove { slot } = *change {
+            self.removed.push(slot);
+        }
         change
             .encode_into(self.run)
             .expect("a record that a page took is one a run takes");
@@ -559,6 +564,18 @@ pub(crate) struct TreePages<'s> {
     walked: Walked,
     /// The pages made since they were last taken ([`Self::take_made`]).
     made: Vec<PageId>,
+    /// The cells the writes took out of each page since this was last
+    /// taken ([`Self::take_departed`]).
+    departed: HashMap<PageId, Departed>,
+}
+
+/// The cells that writes took out of one page: its count of departures
+/// before the first of them (`tree-page.md` TP7), and the slots that the
+/// cells left. Every other cell the page had then is in its slot still.
+#[derive(Debug)]
+pub(crate) struct Departed {
+    pub(crate) before: u64,
+    pub(crate) slots: Vec<SlotId>,
 }
 
 impl<'s> TreePages<'s> {
@@ -588,6 +605,7 @@ impl<'s> TreePages<'s> {
             stats: None,
             walked: Walked::default(),
             made: Vec::new(),
+            departed: HashMap::new(),
         }
     }
 
@@ -607,6 +625,7 @@ impl<'s> TreePages<'s> {
     /// handle that was issued under another has ended (PN8).
     pub(crate) fn set_lease(&mut self, lease: Lease) {
         self.walked.forget();
+        self.departed.clear();
         self.lease = lease;
     }
 
@@ -628,6 +647,15 @@ impl<'s> TreePages<'s> {
     /// which a page that a commit freed before can be made anew.
     pub(crate) fn take_made(&mut self) -> std::vec::Drain<'_, PageId> {
         self.made.drain(..)
+    }
+
+    /// The cells that the writes took out of their pages since this was
+    /// last asked, page by page.
+    pub(crate) fn take_departed(&mut self) -> Vec<(PageId, Departed)> {
+        match self.departed.is_empty() {
+            true => Vec::new(),
+            false => self.departed.drain().collect(),
+        }
     }
 
     /// How many private copies the transaction holds: of pages it changed,
@@ -687,6 +715,7 @@ impl<'s> TreePages<'s> {
     /// back stays, and a later call gives it back.
     pub(crate) fn discard(&mut self) -> Result<(), TxnError> {
         self.walked.forget();
+        self.departed.clear();
         let mut result = Ok(());
         let mut keep = |error: TxnError| {
             if result.is_ok() {
@@ -860,12 +889,37 @@ impl Pages for TreePages<'_> {
     ) -> Result<R, FragmentError> {
         self.walked.forget();
         let (size, lease) = (self.size, self.lease);
-        let copy = self.copy(page).map_err(TxnError::into_pages)?;
-        let mut latch = (copy.frame.write()).map_err(|error| TxnError::from(error).into_pages())?;
-        let mut sink = RunSink { run: &mut copy.run };
-        let sink: &mut dyn ChangeSink = &mut sink;
-        let mut open = NodePageMut::open(&mut latch, size, lease, sink)?;
-        Ok(change(&mut open)?)
+        let mut departed = std::mem::take(&mut self.departed);
+        let mut removed = Vec::new();
+        let written = (|| {
+            let copy = self.copy(page).map_err(TxnError::into_pages)?;
+            let mut latch =
+                (copy.frame.write()).map_err(|error| TxnError::from(error).into_pages())?;
+            let mut sink = RunSink {
+                run: &mut copy.run,
+                removed: &mut removed,
+            };
+            let sink: &mut dyn ChangeSink = &mut sink;
+            let mut open = NodePageMut::open(&mut latch, size, lease, sink)?;
+            let before = open.view().departures();
+            Ok((change(&mut open), before))
+        })();
+        let (changed, before) = match written {
+            Ok(written) => written,
+            Err(error) => {
+                self.departed = departed;
+                return Err(error);
+            }
+        };
+        if !removed.is_empty() {
+            let out = departed.entry(page).or_insert_with(|| Departed {
+                before,
+                slots: Vec::new(),
+            });
+            out.slots.extend(removed);
+        }
+        self.departed = departed;
+        Ok(changed?)
     }
 
     fn create(&mut self) -> Result<PageId, FragmentError> {
@@ -892,7 +946,11 @@ impl Pages for TreePages<'_> {
         );
         let copy = self.copies.get_mut(&page).expect("the copy was just made");
         let mut latch = (copy.frame.write()).map_err(|error| pages(error.into()))?;
-        let mut sink = RunSink { run: &mut copy.run };
+        let mut removed = Vec::new();
+        let mut sink = RunSink {
+            run: &mut copy.run,
+            removed: &mut removed,
+        };
         let sink: &mut dyn ChangeSink = &mut sink;
         NodePageMut::create(&mut latch, self.size, page, self.lease, sink)?;
         Ok(page)

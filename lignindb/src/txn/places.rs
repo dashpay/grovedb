@@ -153,11 +153,11 @@
 //! [`WriteTxn::place`]: super::WriteTxn::place
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     hash::{BuildHasher, Hasher, RandomState},
 };
 
-use lignin_format::PageId;
+use lignin_format::{PageId, SlotId};
 use lignin_tree::node::{Lease, NodeHandle};
 
 use super::key::Subtree;
@@ -219,9 +219,10 @@ pub(crate) struct Places<S = RandomState> {
     keys: Vec<u8>,
     /// How many entries have something of their key.
     len: usize,
-    /// The pages that a handle of an entry names, and maybe others: every
-    /// page that one named since the table was last emptied.
-    pages: HashSet<PageId>,
+    /// For each page that a handle of an entry named since the table was
+    /// last emptied, the entries that named it: every entry whose handle
+    /// names the page is among them, with others.
+    by_page: HashMap<PageId, Vec<u32>>,
     hashes: S,
 }
 
@@ -267,12 +268,16 @@ impl<S: BuildHasher> Places<S> {
     /// Forgets the places that a lease before the table's issued in
     /// `page`: one that is made anew under the table's lease.
     pub(crate) fn forget_older_in(&mut self, page: PageId) {
-        if self.len == 0 || !self.pages.contains(&page) {
+        if self.len == 0 {
             return;
         }
         let lease = self.lease;
+        let Some(named) = self.by_page.get(&page) else {
+            return;
+        };
         let mut forgotten = 0;
-        for entry in &mut self.entries {
+        for &entry in named {
+            let entry = &mut self.entries[entry as usize];
             if let Some(Place::At(handle) | Place::Told(handle)) = entry.place
                 && handle.page() == page
                 && Some(handle.lease()) != lease
@@ -281,6 +286,51 @@ impl<S: BuildHasher> Places<S> {
                 forgotten += 1;
             }
         }
+        self.len -= forgotten;
+    }
+
+    /// Takes the places in `page` that a read or a write kept, that were
+    /// good when its count of departures was `before`, and whose slots are
+    /// not among `left`, the slots that cells left the page from since
+    /// then: each names the cell it named, under the handle `now` gives of
+    /// the cell in its slot with the entry's key, and is forgotten where
+    /// `now` gives none. A told place is left as it is.
+    pub(crate) fn refresh_in(
+        &mut self,
+        page: PageId,
+        before: u64,
+        left: &[SlotId],
+        mut now: impl FnMut(SlotId, &[u8]) -> Option<NodeHandle>,
+    ) {
+        if self.len == 0 {
+            return;
+        }
+        let Some(named) = self.by_page.get_mut(&page) else {
+            return;
+        };
+        let mut forgotten = 0;
+        named.retain(|&at| {
+            let entry = &mut self.entries[at as usize];
+            let handle = match entry.place {
+                Some(Place::At(handle)) => handle,
+                // A told place is the caller's word, and ends with any
+                // cell that leaves its page.
+                Some(Place::Told(handle)) => return handle.page() == page,
+                Some(Place::Absent) | None => return false,
+            };
+            if handle.page() != page {
+                return false;
+            }
+            if handle.departures() != before || left.contains(&handle.slot()) {
+                return true;
+            }
+            let (start, len) = (entry.key.0 as usize, entry.key.1 as usize);
+            entry.place = now(handle.slot(), &self.keys[start..start + len]).map(Place::At);
+            if entry.place.is_none() {
+                forgotten += 1;
+            }
+            true
+        });
         self.len -= forgotten;
     }
 
@@ -299,10 +349,11 @@ impl<S: BuildHasher> Places<S> {
         }
         if let Some(entry) = self.entry(self.hash(subtree, key), subtree, key) {
             let place = &mut self.entries[entry].place;
-            if place.replace(Place::At(handle)).is_none() {
+            let was = place.replace(Place::At(handle));
+            if was.is_none() {
                 self.len += 1;
             }
-            self.pages.insert(handle.page());
+            self.named(entry, was, Place::At(handle));
         }
     }
 
@@ -332,7 +383,7 @@ impl<S: BuildHasher> Places<S> {
                 if place.is_none() {
                     *place = Some(Place::Told(handle));
                     self.len += 1;
-                    self.pages.insert(handle.page());
+                    self.named(entry, None, Place::Told(handle));
                 }
             }
             None if self.room_for(key) => {
@@ -350,8 +401,8 @@ impl<S: BuildHasher> Places<S> {
 
     /// A new entry, for a key the table has none of.
     fn push(&mut self, hash: u64, subtree: Subtree, key: &[u8], place: Place) {
-        self.named(place);
         let entry = self.entries.len() as u32;
+        self.named(entry as usize, None, place);
         let before = self.newest.insert(hash, entry).unwrap_or(u32::MAX);
         self.entries.push(Entry {
             subtree,
@@ -390,10 +441,11 @@ impl<S: BuildHasher> Places<S> {
         }
         let hash = self.hash(&subtree, key);
         if let Some(entry) = self.entry(hash, &subtree, key) {
-            if self.entries[entry].place.replace(place).is_none() {
+            let was = self.entries[entry].place.replace(place);
+            if was.is_none() {
                 self.len += 1;
             }
-            self.named(place);
+            self.named(entry, was, place);
             return;
         }
         if key.len() > KEPT_KEY_BYTES {
@@ -429,10 +481,18 @@ impl<S: BuildHasher> Places<S> {
         self.len -= forgotten;
     }
 
-    /// Notes the page that `place` names, if it names one.
-    fn named(&mut self, place: Place) {
-        if let Place::At(handle) | Place::Told(handle) = place {
-            self.pages.insert(handle.page());
+    /// Notes that `entry`, which had `was`, names the page of `place`
+    /// now, if that names one.
+    fn named(&mut self, entry: usize, was: Option<Place>, place: Place) {
+        let page = |place: Place| match place {
+            Place::At(handle) | Place::Told(handle) => Some(handle.page()),
+            Place::Absent => None,
+        };
+        let Some(now) = page(place) else {
+            return;
+        };
+        if was.and_then(page) != Some(now) {
+            self.by_page.entry(now).or_default().push(entry as u32);
         }
     }
 
@@ -441,7 +501,7 @@ impl<S: BuildHasher> Places<S> {
         self.newest.clear();
         self.entries.clear();
         self.keys.clear();
-        self.pages.clear();
+        self.by_page.clear();
         self.len = 0;
         self.lease = None;
     }

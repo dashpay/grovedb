@@ -1062,13 +1062,28 @@ impl<'s: 'g, 'g, G: lignin_tree::OperationGuard> Frames<'s, 'g, G> {
         (self.held.lent, self.flat)
     }
 
-    /// Forgets what the table of places took over from a transaction
-    /// before of the pages these frames made since this was last done
-    /// ([`Places::forget_older_in`]).
+    /// Brings the table of places to the pages as the writes since this
+    /// was last done left them. What it took over from a transaction
+    /// before of the pages these frames made is forgotten
+    /// ([`Places::forget_older_in`]). A place in a page that the writes
+    /// took cells out of, and that was good before they did, names its
+    /// cell under the page's new count of departures where no cell left
+    /// its slot and the cell there has the entry's key
+    /// ([`Places::refresh_in`]): a slot names one cell while the cell stays
+    /// in its page (`tree-page.md` TP7).
     pub(crate) fn settle_places(&mut self) {
         let Unbound { tree, seen, .. } = &mut self.held.lent;
         for page in tree.take_made() {
             seen.forget_older_in(page);
+        }
+        for (page, departed) in tree.take_departed() {
+            seen.refresh_in(page, departed.before, &departed.slots, |slot, key| {
+                let node = tree.page(page, |cells| {
+                    let node = cells.node(slot)?;
+                    (node.key() == key).then(|| node.handle())
+                });
+                node.ok().flatten()
+            });
         }
     }
 
