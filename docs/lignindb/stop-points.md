@@ -4,7 +4,7 @@ LigninDB task GROVE-11 ([plan](https://github.com/dashpay/grovedb/issues/1052), 
 
 On grove versions 1 to 5 a write carries every Merk it changed into the element that hosts it, and that Merk into its own host, up to the root of the grove, before it returns. From grove version 6 a write stops at a **stop point** and leaves the hosts above it behind, and `GroveDb::finalize` carries every stopped subtree to the root once. This document says what the two do and what a transaction keeps between them. What each is charged is [cost-model.md](cost-model.md), section 16, whose terms and rule names (SP1 to SP6, FZ1 to FZ4) are used here. The transaction rules are [transactions.md](transactions.md).
 
-The code is `grovedb/src/propagation/`. Whether a write stops is decided by `merk_versions.cost_model.propagation` of the grove version, through `PropagationCostModel`, and by nothing else: no code of it names a version.
+The code is `grovedb/src/propagation/`. Whether a write stops is decided by `merk_versions.cost_model.propagation` of the grove version, through `PropagationCostModel`, and by nothing else: no code of it names a version. The walk of one operation, the walk of a batch, the open of a Merk and the end of the Merk cache each have one function for a write that carries to the root of the grove, which is the text the function had before, and one for a write that stops, behind a dispatcher that asks the rules how a write is carried (`propagation::carry`, `batch::apply_batch_structure`, `util::compat::open_merk`, `MerkCache::propagate_subtrees`; `cost-model.md`, section 16.6). A write of a tree that keeps its data flat, and a clear, ask whether they stop at the tree, and where they do not they go on with the code they had: under an indexed tree that is a write of grove version 6 too.
 
 ## 1. How a write is given its boundary, the tree types on its path and its root
 
@@ -26,13 +26,13 @@ Both kinds of record are the transaction's: a rollback to a savepoint, of a scop
 
 ## 2. What a write does
 
-**It opens a Merk by the Merk's own root** (SP2). The root Merk is opened by its root key record, as before. Any other is opened by its boundary where it has one. Where it has none, its host is exact, since no write stopped there since the last finalize, and the host is read: that read is passed through `PropagationCostModel::host_read_at_open`, which charges all of it on grove versions 1 to 5 and nothing on grove version 6. Every open of a Merk by its path is made so, a read's too: `util::compat::open_merk`, the open of a batch (`open_batch_transactional_merk_at_path`) and the open through a cached parent (`MerkCache`).
+**It opens a Merk by the Merk's own root** (SP2). The root Merk is opened by its root key record, as before. Any other is opened by its boundary where it has one. Where it has none, its host is exact, since no write stopped there since the last finalize, and the host is read: that read is passed through `PropagationCostModel::host_read_at_open`, which charges all of it on grove versions 1 to 5 and nothing on grove version 6. Every open of a Merk by its path is made so, a read's too: `util::compat::open_merk` (`open_merk_v1`), the open of a batch (`open_batch_transactional_merk_at_path`) and the open through a cached parent (`MerkCache`).
 
 **It carries up to its stop point and no further** (SP1, SP5). The three walks that carry a changed Merk each end at the stop point of the subtree they started from:
 
-- the walk of one operation (`propagate_changes_inner`);
-- the walk of a batch (`apply_batch_structure`, which asks its tree cache, `batch::stop_points`);
-- the end of the cache of the Merks that backward references touch (`MerkCache::stop_subtrees`), which leaves each Merk a closure had to write, and none that was only read.
+- the walk of one operation (`propagation::carry`, `propagate_changes_inner_v1`);
+- the walk of a batch (`batch::apply_batch_structure`, `apply_batch_structure_v1`, which asks its tree cache, `batch::stop_points`);
+- the end of the cache of the Merks that backward references touch (`MerkCache::stop_subtrees`, behind `propagate_subtrees`), which leaves each Merk a closure had to write, and none that was only read.
 
 Under an indexed tree the stop point is the primary of the outermost one, and the write carries level by level up to it as on grove version 5, with the rows it writes on the way. Otherwise it is the changed subtree, and the write carries nothing.
 
