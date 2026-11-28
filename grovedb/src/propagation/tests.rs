@@ -209,51 +209,63 @@ fn a_merk_that_holds_a_host_is_written_after_the_merk_under_the_host_was_emptied
     assert_eq!(carried, stopped);
 }
 
+/// A tree `hh` that holds three trees with two items each, and four items
+/// beside them.
+fn hosts_beside_items() -> TempGroveDb {
+    let db = make_empty_grovedb();
+    let insert = |path: &[&[u8]], key: &[u8], element: Element| {
+        db.insert(path, key, element, None, None, &GROVE_V5)
+            .unwrap()
+            .expect("the grove is made");
+    };
+    insert(EMPTY, b"hh", Element::empty_tree());
+    for leaf in [b"l1", b"l2", b"l3"] {
+        insert(&[b"hh"], leaf, Element::empty_tree());
+        for item in [b"x", b"y"] {
+            insert(&[b"hh", leaf], item, Element::new_item(vec![1; 40]));
+        }
+    }
+    for item in [b"k0", b"k1", b"k2", b"k3"] {
+        insert(&[b"hh"], item, Element::new_item(vec![2; 40]));
+    }
+    db
+}
+
+/// Empties the three trees of [`hosts_beside_items`], removes the items
+/// beside their hosts, which rewrites the Merk that holds the hosts, and
+/// writes one of the emptied trees again.
+fn empty_the_hosts_and_remove_beside_them(
+    db: &TempGroveDb,
+    tx: &crate::Transaction<'_>,
+    version: &'static grovedb_version::version::GroveVersion,
+) {
+    for leaf in [b"l1", b"l2", b"l3"] {
+        for item in [b"x", b"y"] {
+            db.delete(&[b"hh", leaf], item, None, Some(tx), version)
+                .unwrap()
+                .expect("an item of a leaf is removed");
+        }
+    }
+    for item in [b"k0", b"k1", b"k2", b"k3"] {
+        db.delete(&[b"hh"], item, None, Some(tx), version)
+            .unwrap()
+            .expect("an item beside the hosts is removed");
+    }
+    db.insert(
+        &[b"hh", b"l2"],
+        b"z",
+        Element::new_item(vec![3]),
+        None,
+        Some(tx),
+        version,
+    )
+    .unwrap()
+    .expect("an emptied leaf is written again");
+}
+
 #[test]
 fn a_host_is_rewritten_by_a_removal_beside_it_after_the_merks_under_it_were_emptied() {
-    let build = || {
-        let db = make_empty_grovedb();
-        let insert = |path: &[&[u8]], key: &[u8], element: Element| {
-            db.insert(path, key, element, None, None, &GROVE_V5)
-                .unwrap()
-                .expect("the grove is made");
-        };
-        insert(EMPTY, b"hh", Element::empty_tree());
-        for leaf in [b"l1", b"l2", b"l3"] {
-            insert(&[b"hh"], leaf, Element::empty_tree());
-            for item in [b"x", b"y"] {
-                insert(&[b"hh", leaf], item, Element::new_item(vec![1; 40]));
-            }
-        }
-        for item in [b"k0", b"k1", b"k2", b"k3"] {
-            insert(&[b"hh"], item, Element::new_item(vec![2; 40]));
-        }
-        db
-    };
-    let writes = |db: &TempGroveDb, tx: &crate::Transaction<'_>, version: &'static _| {
-        for leaf in [b"l1", b"l2", b"l3"] {
-            for item in [b"x", b"y"] {
-                db.delete(&[b"hh", leaf], item, None, Some(tx), version)
-                    .unwrap()
-                    .expect("an item of a leaf is removed");
-            }
-        }
-        for item in [b"k0", b"k1", b"k2", b"k3"] {
-            db.delete(&[b"hh"], item, None, Some(tx), version)
-                .unwrap()
-                .expect("an item beside the hosts is removed");
-        }
-        db.insert(
-            &[b"hh", b"l2"],
-            b"z",
-            Element::new_item(vec![3]),
-            None,
-            Some(tx),
-            version,
-        )
-        .unwrap()
-        .expect("an emptied leaf is written again");
-    };
+    let (build, writes) = (hosts_beside_items, empty_the_hosts_and_remove_beside_them);
     let carried = build();
     let carried_tx = carried.start_transaction();
     writes(&carried, &carried_tx, &GROVE_V5);
@@ -277,17 +289,29 @@ fn a_host_is_rewritten_by_a_removal_beside_it_after_the_merks_under_it_were_empt
     stopped.commit_transaction(stopped_tx).unwrap().unwrap();
 }
 
+/// The writes that [`side_by_side`] makes of each of the two Merks before
+/// a scope is open, where it is asked to.
+#[cfg(grovedb_test_engine = "lignin")]
+const WRITTEN_BEFORE: [(&[&[u8]], &[u8], u8); 2] = [(&[b"a"], b"p1", 5), (&[b"a", b"b"], b"p2", 6)];
+
 /// Two write scopes of one transaction, open together: the first writes
 /// the Merk `a`, and the second then writes the Merk `a/b`, whose host is
-/// in `a`. Each is given `given`, in the order of the writes, before a
-/// scope is open. What the second write answers, and with both merged and
-/// a finalize, the root hash.
+/// in `a`. With `written_before`, a write with no scope stopped at each of
+/// the two before. Each is given `given`, in the order of the writes,
+/// before a scope is open. What the second write answers, and with both
+/// merged and a finalize, the root hash.
 #[cfg(grovedb_test_engine = "lignin")]
-fn side_by_side(given: &[&[&[u8]]]) -> (Result<(), Error>, Option<[u8; 32]>) {
+fn side_by_side(given: &[&[&[u8]]], written_before: bool) -> (Result<(), Error>, Option<[u8; 32]>) {
     use crate::engine::Engine;
 
     let db = grove();
     let tx = db.start_transaction();
+    for (path, key, value) in WRITTEN_BEFORE.iter().filter(|_| written_before) {
+        let item = Element::new_item(vec![*value]);
+        (db.insert(*path, key, item, None, Some(&tx), &GROVE_V6)
+            .unwrap())
+        .expect("a write that stops, before a scope is open");
+    }
     for path in given {
         let path: Vec<Vec<u8>> = path.iter().map(|segment| segment.to_vec()).collect();
         db.give_boundary(&path, &tx, &GROVE_V6)
@@ -333,12 +357,25 @@ fn side_by_side(given: &[&[&[u8]]]) -> (Result<(), Error>, Option<[u8; 32]>) {
 #[cfg(grovedb_test_engine = "lignin")]
 #[test]
 fn a_write_of_a_child_and_a_write_of_an_ancestor_end_side_by_side() {
-    let (written, root) = side_by_side(&[&[b"a"], &[b"a", b"b"]]);
+    for written_before in [false, true] {
+        side_by_side_as_carried_one_by_one(written_before);
+    }
+}
+
+/// A subtree that a write stopped at before the scopes were opened has its
+/// boundary and its mark from that write: a write of it through a scope
+/// finds the boundary, reads no host and leaves the marks, which are one
+/// unit, alone. So the two scopes end side by side as they do where the
+/// boundaries were given.
+#[cfg(grovedb_test_engine = "lignin")]
+fn side_by_side_as_carried_one_by_one(written_before: bool) {
+    let (written, root) = side_by_side(&[&[b"a"], &[b"a", b"b"]], written_before);
     written.expect("the child is written beside a writer of its ancestor");
     let carried = grove();
     let carried_tx = carried.start_transaction();
+    let before = WRITTEN_BEFORE.iter().filter(|_| written_before).copied();
     let writes: [(&[&[u8]], &[u8], u8); 2] = [(&[b"a"], b"k1", 1), (&[b"a", b"b"], b"k2", 2)];
-    for (path, key, value) in writes {
+    for (path, key, value) in before.chain(writes) {
         carried
             .insert(
                 path,
@@ -367,7 +404,7 @@ fn a_write_of_a_child_and_a_write_of_an_ancestor_end_side_by_side() {
 #[cfg(grovedb_test_engine = "lignin")]
 #[test]
 fn a_write_that_was_given_no_boundary_reads_its_host_and_is_refused_beside_a_writer_of_it() {
-    let (written, _) = side_by_side(&[&[b"a"]]);
+    let (written, _) = side_by_side(&[&[b"a"]], false);
     let refused = written.expect_err("the child reads the Merk that another scope writes");
     assert!(
         format!("{refused:?}").contains("Overlap"),
@@ -619,6 +656,72 @@ fn a_finalize_that_fails_returns_what_it_was_charged_and_is_made_again() {
     assert_eq!(roots[1], roots[0]);
 }
 
+/// The marks a write takes with a host it removes are taken in a step
+/// after the write (`cost-model.md`, SP6). Where the engine refuses that
+/// step, the removal is applied and the marks stand: the write returns
+/// the refusal with what the engine charged it, and a rollback to the
+/// savepoint before the write leaves the transaction as it was.
+#[test]
+fn a_removal_whose_marks_are_not_taken_returns_what_the_engine_charged_and_is_rolled_back() {
+    use grovedb_costs::OperationCost;
+
+    use crate::{
+        operations::delete::DeleteOptions,
+        tests::{
+            faultable_reads::{with_one_failed_application, RefusedReads},
+            SuiteEngine,
+        },
+    };
+
+    let tree_and_all = Some(DeleteOptions {
+        allow_deleting_non_empty_trees: true,
+        deleting_non_empty_trees_returns_error: false,
+        ..Default::default()
+    });
+    // The application that fails is the last one the removal makes: the
+    // one before it removed the host.
+    let mut after_the_removal = false;
+    for passes in 0..6 {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let db = crate::GroveDb::<RefusedReads<SuiteEngine>>::open_with_engine(dir.path())
+            .expect("a database");
+        let insert = |path: &[&[u8]], key: &[u8], element: Element, tx| {
+            (db.insert(path, key, element, None, tx, &GROVE_V6).unwrap()).expect("an element");
+        };
+        insert(EMPTY, b"a", Element::empty_tree(), None);
+        insert(&[b"a"], b"b", Element::empty_tree(), None);
+        let tx = db.start_transaction();
+        insert(&[b"a", b"b"], b"i", Element::new_item(vec![1]), Some(&tx));
+        let marks = || super::marked_under(db.engine(), &[], &tx).expect("the marks are read");
+        assert_eq!(marks(), [path(&[b"a", b"b"])]);
+        db.set_savepoint(&tx).expect("a savepoint");
+        let refused = OperationCost::with_seek_count(1_000);
+        let (removed, fired) = with_one_failed_application(passes, refused, || {
+            db.delete(&[b"a"], b"b", tree_and_all.clone(), Some(&tx), &GROVE_V6)
+        });
+        if !fired {
+            removed.value.expect("the removal");
+            break;
+        }
+        assert!(removed.value.is_err());
+        assert!(removed.cost.seek_count >= 1_000, "{:?}", removed.cost);
+        let gone = (db.get(&[b"a"], b"b", Some(&tx), &GROVE_V6).unwrap()).is_err();
+        if gone {
+            // The removal stopped at the Merk it removed the host from,
+            // and the mark of the subtree that went with the host stands.
+            after_the_removal = true;
+            assert_eq!(marks(), [path(&[b"a"]), path(&[b"a", b"b"])]);
+        }
+        db.rollback_to_savepoint(&tx).expect("the rollback");
+        assert_eq!(marks(), [path(&[b"a", b"b"])]);
+        (db.get(&[b"a", b"b"], b"i", Some(&tx), &GROVE_V6).unwrap())
+            .expect("the tree and its item are there again");
+        db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+        db.commit_transaction(tx).unwrap().expect("the commit");
+    }
+    assert!(after_the_removal, "no application failed after the removal");
+}
+
 /// An ancestor that eight writes share is handed to the engine eight
 /// times where every write carries to the root, and once, by the
 /// finalize, where the writes stop.
@@ -795,6 +898,51 @@ fn a_grove_version_whose_writes_carry_to_the_root_finalizes_nothing() {
     ));
     assert_eq!(marked(&db, &tx), [path(&[b"a"])]);
     db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+}
+
+/// A root hash, a proof and a verification are given a grove version, and
+/// on one whose writes carry to the root they look for no mark: each
+/// answers as it did before there were stop points, also in a transaction
+/// that a write of grove version 6 stopped in, which is no transaction to
+/// ask them of. A commit is given no grove version and refuses that
+/// transaction.
+#[test]
+fn the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark() {
+    use grovedb_query::Query;
+
+    use crate::PathQuery;
+
+    let db = grove();
+    let tx = db.start_transaction();
+    let item = Element::new_item(vec![9]);
+    (db.insert(&[b"a"], b"k", item, None, Some(&tx), &GROVE_V6)
+        .unwrap())
+    .expect("a write that stops");
+    let mut all = Query::new();
+    all.insert_all();
+    let query = PathQuery::new_unsized(vec![b"a".to_vec()], all);
+    let proof = |version| db.get_proved_path_query(&query, None, Some(&tx), version);
+    assert!(matches!(
+        proof(&GROVE_V6).unwrap(),
+        Err(Error::NotFinalized(_))
+    ));
+    assert!(matches!(
+        proof(&GROVE_V5).unwrap(),
+        Err(Error::NotSupported(_))
+    ));
+    assert!(matches!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap(),
+        Err(Error::NotFinalized(_))
+    ));
+    (db.root_hash(Some(&tx), &GROVE_V5).unwrap()).expect("a root hash, of hosts that are behind");
+    assert!(matches!(
+        db.verify_grovedb(Some(&tx), false, false, &GROVE_V6),
+        Err(Error::NotFinalized(_))
+    ));
+    assert!(matches!(
+        db.commit_transaction(tx).unwrap(),
+        Err(Error::NotFinalized(_))
+    ));
 }
 
 /// A proof is of a finalized tree. Asked through a transaction with a
@@ -1058,4 +1206,167 @@ fn a_page_after_a_local_offset_is_read_from_the_root_a_write_that_stopped_left()
     let carried = page_of(&GROVE_V5);
     assert_eq!(carried.0, "cdefghij");
     assert_eq!(page_of(&GROVE_V6), carried);
+}
+
+/// A page after a local offset refuses a row that is a tree with something
+/// in it: the reader of the Merk does, by the bytes that are stored, and
+/// GroveDB after it. While the element of the tree is behind, GroveDB
+/// judges the row by the tree's boundary, so a tree that got its first
+/// element in the transaction is refused, as it is on grove version 5. A
+/// tree that lost its last element in the transaction is still refused by
+/// the reader of the Merk, where grove version 5 returns the tree, and is
+/// returned after a finalize.
+#[test]
+fn a_page_after_a_local_offset_judges_a_row_that_is_a_tree_by_what_the_tree_holds() {
+    use grovedb_query::Query;
+
+    use crate::{query_result_type::QueryResultType, PathQuery, SizedQuery};
+
+    type Version = &'static grovedb_version::version::GroveVersion;
+    let page_of = |version: Version, fills: bool, finalized: bool| {
+        let db = make_empty_grovedb();
+        let put = |path: &[&[u8]], key: &[u8], element: Element, tx| {
+            db.insert(path, key, element, None, tx, version)
+                .unwrap()
+                .expect("the element is put");
+        };
+        put(EMPTY, b"p", Element::empty_provable_count_tree(), None);
+        put(&[b"p"], b"a", Element::new_item(vec![1]), None);
+        put(&[b"p"], b"b", Element::empty_tree(), None);
+        if !fills {
+            put(&[b"p", b"b"], b"i", Element::new_item(vec![2]), None);
+        }
+        let tx = db.start_transaction();
+        match fills {
+            true => put(&[b"p", b"b"], b"i", Element::new_item(vec![2]), Some(&tx)),
+            false => (db
+                .delete(&[b"p", b"b"], b"i", None, Some(&tx), version)
+                .unwrap())
+            .expect("the one element of the tree is removed"),
+        }
+        if finalized {
+            db.finalize(&tx, version).unwrap().expect("the finalize");
+        }
+        let mut page = Query::new_range_full();
+        page.offset = Some(1);
+        page.limit = Some(5);
+        let query = PathQuery::new(vec![b"p".to_vec()], SizedQuery::new(page, None, None));
+        let rows = QueryResultType::QueryKeyElementPairResultType;
+        let read = db.query_raw(&query, true, true, true, rows, Some(&tx), version);
+        read.unwrap().map(|(found, _)| {
+            let keys = found.to_key_elements().into_iter();
+            keys.map(|(key, _)| key).collect::<Vec<_>>()
+        })
+    };
+    let the_tree = [b"b".to_vec()];
+    for version in [&GROVE_V5, &GROVE_V6] {
+        for finalized in [false, true] {
+            let filled = page_of(version, true, finalized);
+            assert!(filled.is_err(), "{filled:?}");
+        }
+        let emptied = page_of(version, false, true).expect("a tree that holds nothing");
+        assert_eq!(emptied, the_tree);
+    }
+    let emptied = page_of(&GROVE_V5, false, false).expect("a tree that holds nothing");
+    assert_eq!(emptied, the_tree);
+    let behind = page_of(&GROVE_V6, false, false);
+    assert!(matches!(behind, Err(Error::MerkError(_))), "{behind:?}");
+}
+
+/// On an engine that keeps a mark of its own for a host that is behind: a
+/// finalize whose batch is applied and that then fails where the engine
+/// takes its mark off has rewritten the hosts and put their boundaries as
+/// carried. Made again, it carries nothing for them and puts each record
+/// again, through a handle that names the host, so that the engine takes
+/// its mark off: the commit is then taken, and the grove is that of grove
+/// version 5.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_finalize_that_is_made_again_has_the_engine_take_the_marks_off_that_it_kept() {
+    let (carried, _) = roots_of(&|db, tx, version| {
+        let item = Element::new_item(vec![9]);
+        (db.insert(&[b"a", b"b"], b"k", item, None, Some(tx), version)
+            .unwrap())
+        .expect("a write under a host");
+    });
+    let db = grove();
+    let tx = db.start_transaction();
+    let item = Element::new_item(vec![9]);
+    (db.insert(&[b"a", b"b"], b"k", item, None, Some(&tx), &GROVE_V6)
+        .unwrap())
+    .expect("a write that stops");
+    let failed =
+        crate::engine::lignin::failing_to_take_a_mark_off(|| db.finalize(&tx, &GROVE_V6).unwrap());
+    failed.expect_err("the engine does not take its mark off");
+    assert!(!db.is_finalized(Some(&tx)).expect("the marks are read"));
+    db.finalize(&tx, &GROVE_V6)
+        .unwrap()
+        .expect("the finalize, made again");
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        carried
+    );
+    db.commit_transaction(tx)
+        .unwrap()
+        .expect("no mark of the engine stands");
+}
+
+/// On such an engine: a boundary that says it was carried is of a host
+/// whose mark was taken off. A write that stops at the subtree after it
+/// leaves the host behind again, and the engine marks it again. Here each
+/// of three trees has such a record, the writes empty the trees, and the
+/// Merk that holds their hosts is then rewritten by removals beside them,
+/// which follows no pointer to a root that is gone.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_write_after_a_record_that_says_it_was_carried_has_its_host_marked_again() {
+    use grovedb_path::SubtreePath;
+    use grovedb_storage::FlatStore;
+
+    use super::record::{mark_key, Boundary, BOUNDARY_KEY};
+    use crate::engine::Engine;
+
+    let carried = hosts_beside_items();
+    let carried_tx = carried.start_transaction();
+    empty_the_hosts_and_remove_beside_them(&carried, &carried_tx, &GROVE_V5);
+    let carried = carried
+        .root_hash(Some(&carried_tx), &GROVE_V5)
+        .unwrap()
+        .unwrap();
+
+    let db = hosts_beside_items();
+    let tx = db.start_transaction();
+    let engine = db.engine();
+    let root = engine.immediate_subtree(SubtreePath::empty(), &tx).unwrap();
+    for leaf in [b"l1", b"l2", b"l3"] {
+        let at = path(&[b"hh", leaf]);
+        let host = db
+            .get_raw((&[b"hh" as &[u8]]).into(), leaf, Some(&tx), &GROVE_V6)
+            .unwrap()
+            .expect("the host");
+        let boundary = Boundary {
+            stop_depth: 2,
+            given: false,
+            stopped: true,
+            carried: true,
+            left: Some(super::left_of_host(&host).expect("a tree")),
+        };
+        let refs: Vec<&[u8]> = at.iter().map(Vec::as_slice).collect();
+        let subtree = engine
+            .immediate_subtree(SubtreePath::from(refs.as_slice()), &tx)
+            .unwrap();
+        (subtree.meta().put(BOUNDARY_KEY, &boundary.encode(), None))
+            .unwrap()
+            .expect("the boundary");
+        (root.meta().put(mark_key(&at), &[], None))
+            .unwrap()
+            .expect("the mark");
+    }
+    empty_the_hosts_and_remove_beside_them(&db, &tx, &GROVE_V6);
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        carried
+    );
+    db.commit_transaction(tx).unwrap().expect("the commit");
 }

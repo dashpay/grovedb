@@ -160,17 +160,19 @@ fn finalize_into<'db, E: Engine>(
     let batch = E::Batch::default();
     for path in &marked {
         // A boundary that was given and that no write stopped at has
-        // nothing to carry. Nor has one that says it was carried: a
-        // finalize rewrote its host and failed before it took the record
-        // away, and what the record holds is of before that carry.
-        let to_carry = |at: &Boundary| at.stopped && !at.carried;
-        let Some(boundary) = boundary_at(db, path, transaction)?.filter(to_carry) else {
+        // nothing to carry.
+        let stopped = |at: &Boundary| at.stopped;
+        let Some(boundary) = boundary_at(db, path, transaction)?.filter(stopped) else {
             continue;
         };
         // The boundary is put as carried with the write that rewrites the
         // host, through a handle that names the host: an engine that
         // keeps the place of a hosted root in the host is told so there
-        // (`engine::lignin::stopped`).
+        // (`engine::lignin::stopped`). One that says it was carried is of
+        // a finalize that rewrote its host and failed before it took the
+        // record away: nothing is carried for it, since what it holds is
+        // of before that carry, and it is put again as it is, so that an
+        // engine which did not come to hear of the carry hears of it now.
         let carried = Boundary {
             carried: true,
             ..boundary.clone()
@@ -190,7 +192,7 @@ fn finalize_into<'db, E: Engine>(
                 Some(KeyValueStorageCost::prepaid()),
             )
             .unwrap()?;
-        if let Some(left) = boundary.left {
+        if let Some(left) = boundary.left.filter(|_| !boundary.carried) {
             carried_into(&mut pending, path, left);
         }
     }

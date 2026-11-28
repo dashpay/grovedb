@@ -743,7 +743,7 @@ impl<E: Engine> GroveDb<E> {
         if let Some(transaction) = transaction {
             cost_return_on_error_no_add!(
                 cost,
-                self.refuse_not_finalized(transaction, "a root hash")
+                self.refuse_not_finalized_on(transaction, "a root hash", grove_version)
             );
         }
         let tx = TxRef::for_read(&self.db, transaction);
@@ -1822,7 +1822,11 @@ impl<E: Engine> GroveDb<E> {
         // The hashes of a transaction with a write that stopped are behind
         // until a finalize, which is no fault of the grove.
         if let Some(transaction) = transaction {
-            self.refuse_not_finalized(transaction, "a verification of the grove")?;
+            self.refuse_not_finalized_on(
+                transaction,
+                "a verification of the grove",
+                grove_version,
+            )?;
         }
         let tx = TxRef::for_read(&self.db, transaction);
 

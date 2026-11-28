@@ -212,7 +212,27 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
             cost,
             Element::deserialize(&value, v).map_err(Error::from)
         );
-        if element.is_non_empty_tree() {
+        // A row that is a tree is judged by what the tree holds. While its
+        // element is behind a write that stopped at the tree, that is what
+        // the tree's boundary names. The committed state has none.
+        let non_empty_tree = match transaction {
+            None => element.is_non_empty_tree(),
+            Some(_) => {
+                let mut row: Vec<Vec<u8>> = path.iter().map(|segment| segment.to_vec()).collect();
+                row.push(key.clone());
+                cost_return_on_error_no_add!(
+                    cost,
+                    crate::propagation::operations::is_non_empty_tree(
+                        storage,
+                        &row,
+                        &element,
+                        tx.as_ref(),
+                        v
+                    )
+                )
+            }
+        };
+        if non_empty_tree {
             return Err(Error::NotSupported(
                 "local count-unit pages cannot return nonempty trees".to_string(),
             ))

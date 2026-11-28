@@ -87,11 +87,16 @@ fn boundary(bytes: &[u8]) -> Result<Boundary, Error> {
 }
 
 /// Whether the transaction holds a boundary of the subtree `prefix` that
-/// says a write stopped at it.
+/// says a write stopped at it and that no finalize carried: its host is
+/// marked. One that says it was carried is of a host whose mark was taken
+/// off with the group that put it so.
 fn stopped_before(view: LigninView<'_>, prefix: [u8; 32]) -> Result<bool, Error> {
     let handle = LigninNodeStore::read_only(view, LigninSubtree::alone(prefix));
     match handle.meta().get(BOUNDARY_KEY).value? {
-        Some(held) => Ok(boundary(&held)?.stopped),
+        Some(held) => {
+            let held = boundary(&held)?;
+            Ok(held.stopped && !held.carried)
+        }
         None => Ok(false),
     }
 }
@@ -218,6 +223,10 @@ impl Stops {
     /// Takes the mark off every host that the group named again or took
     /// away, once the group is applied.
     pub(super) fn applied(&self, view: LigninView<'_>) -> Result<(), Error> {
+        #[cfg(test)]
+        if !self.caught_up.is_empty() && super::fails_to_take_a_mark_off() {
+            return Err(failed("a test has no mark taken off"));
+        }
         for (subtree, key) in &self.caught_up {
             view.set_pending(subtree, key, false).map_err(merk_error)?;
         }

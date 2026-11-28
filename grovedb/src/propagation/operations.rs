@@ -75,6 +75,29 @@ pub(crate) fn hosted_merk_has_a_node<E: Engine>(
     })
 }
 
+/// Whether `host`, the element of the tree at `path`, is a tree that is
+/// not empty, as [`Element::is_non_empty_tree`] has it: by the roots its
+/// boundary names where a write stopped at it, and by `host` otherwise. A
+/// tree that keeps its data flat is judged by `host` either way, as that
+/// call judges one by its kind alone.
+pub(crate) fn is_non_empty_tree<E: Engine>(
+    db: &E,
+    path: &[Vec<u8>],
+    host: &Element,
+    transaction: &Transaction<'_, E>,
+    grove_version: &GroveVersion,
+) -> Result<bool, Error> {
+    if !host.is_any_tree() || host.uses_non_merk_data_storage() {
+        return Ok(host.is_non_empty_tree());
+    }
+    Ok(match left_at(db, path, transaction, grove_version)? {
+        Some(left) => {
+            left.root_key.is_some() || left.axes.iter().any(|(_, _, root_key)| root_key.is_some())
+        }
+        None => host.is_non_empty_tree(),
+    })
+}
+
 /// The key of the root of the secondary of the axis with `tag` of the
 /// indexed tree at `path`, as the tree's boundary names it. `None` where
 /// the tree's element names it.

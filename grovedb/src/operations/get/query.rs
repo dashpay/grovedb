@@ -256,7 +256,8 @@ where {
         if let Some(transaction) = transaction {
             // A proof is of a finalized tree. The committed state is one,
             // and a transaction with a write that stopped is not.
-            if let Err(error) = self.refuse_not_finalized(transaction, "a proof") {
+            if let Err(error) = self.refuse_not_finalized_on(transaction, "a proof", grove_version)
+            {
                 return Err(error).wrap_with_cost(Default::default());
             }
             Err(Error::NotSupported(

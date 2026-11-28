@@ -185,9 +185,9 @@ pub(crate) fn stop_depth<E: Engine>(
 
 /// SP3: leaves the subtree at `path` as a write that stops at it does. Its
 /// boundary, with `left`, is staged in `batch` with the write, and so is
-/// its mark, unless the boundary was given: a given boundary has its mark
-/// from whoever gave it. What the write is charged for the mark is
-/// returned: nothing.
+/// its mark, unless the subtree has a boundary: it then has its mark, from
+/// whoever gave the boundary or from the write that first stopped there.
+/// What the write is charged for the mark is returned: nothing.
 ///
 /// `storage` is a handle of the subtree that stages into `batch`.
 pub(crate) fn stop_at<'a, E: Engine>(
@@ -201,7 +201,8 @@ pub(crate) fn stop_at<'a, E: Engine>(
 ) -> CostResult<(), Error> {
     let stopped = || -> Result<OperationCost, Error> {
         let mark = rules(grove_version)?.mark().map_err(Error::MerkError)?;
-        let given = boundary_at(db, path, transaction)?.is_some_and(|boundary| boundary.given);
+        let held = boundary_at(db, path, transaction)?;
+        let given = held.as_ref().is_some_and(|boundary| boundary.given);
         let boundary = Boundary {
             stop_depth: path.len() as u32,
             given,
@@ -216,7 +217,11 @@ pub(crate) fn stop_at<'a, E: Engine>(
                 Some(KeyValueStorageCost::prepaid()),
             )
             .unwrap()?;
-        if !given {
+        // A subtree that has a boundary has its mark: from whoever gave
+        // the boundary, or from the write that first stopped at it. The
+        // marks are in one unit, which a write that finds its boundary
+        // there leaves alone.
+        if held.is_none() {
             let root = db
                 .subtree(SubtreePath::empty(), Some(batch), transaction)
                 .unwrap();
@@ -328,14 +333,16 @@ fn unmark<E: Engine>(
 /// that is behind takes it off there (`engine::lignin::stopped`), and one
 /// on which a subtree leaves with its host is asked to remove nothing from
 /// a subtree that is gone. What an engine charges the batch is no charge
-/// of the write: the marks go for nothing (SP6).
+/// of the write: the marks go for nothing (SP6). What it charged a batch
+/// that it refused is returned with the refusal.
 fn take_marks<E: Engine>(
     db: &E,
     marked: &[Path],
     transaction: &Transaction<'_, E>,
-) -> Result<(), Error> {
+) -> CostResult<(), Error> {
+    let free = OperationCost::default();
     if marked.is_empty() {
-        return Ok(());
+        return Ok(()).wrap_with_cost(free);
     }
     let batch = E::Batch::default();
     for marked in marked {
@@ -347,16 +354,23 @@ fn take_marks<E: Engine>(
                 transaction,
             )
             .unwrap();
-        storage.meta().delete(BOUNDARY_KEY, None).unwrap()?;
+        if let Err(error) = storage.meta().delete(BOUNDARY_KEY, None).unwrap() {
+            return Err(error.into()).wrap_with_cost(free);
+        }
     }
-    db.apply_batch(batch, transaction).unwrap()?;
+    let applied = db.apply_batch(batch, transaction);
+    if let Err(error) = applied.value {
+        return Err(error.into()).wrap_with_cost(applied.cost);
+    }
     let root = db
         .immediate_subtree(SubtreePath::empty(), transaction)
         .unwrap();
     for marked in marked {
-        root.meta().delete(mark_key(marked), None).unwrap()?;
+        if let Err(error) = root.meta().delete(mark_key(marked), None).unwrap() {
+            return Err(error.into()).wrap_with_cost(free);
+        }
     }
-    Ok(())
+    Ok(()).wrap_with_cost(free)
 }
 
 /// SP6: takes the marks under `path` away, with their boundaries, and with
@@ -369,14 +383,15 @@ fn take_marks_from<E: Engine>(
     transaction: &Transaction<'_, E>,
     grove_version: &GroveVersion,
 ) -> CostResult<(), Error> {
-    let taken = || -> Result<OperationCost, Error> {
+    let mut refused = OperationCost::default();
+    let mut taken = || -> Result<OperationCost, Error> {
         let model = rules(grove_version)?;
         if model.carrier() != Carrier::Finalize {
             return Ok(OperationCost::default());
         }
         let mut marked = marked_under(db, path, transaction)?;
         marked.retain(|marked| at_it_too || marked.len() > path.len());
-        take_marks(db, &marked, transaction)?;
+        take_marks(db, &marked, transaction).unwrap_add_cost(&mut refused)?;
         let charged = model
             .marks_under_a_removed_host()
             .map_err(Error::MerkError)?;
@@ -388,7 +403,7 @@ fn take_marks_from<E: Engine>(
     };
     match taken() {
         Ok(cost) => Ok(()).wrap_with_cost(cost),
-        Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        Err(error) => Err(error).wrap_with_cost(refused),
     }
 }
 
@@ -423,11 +438,28 @@ impl<E: Engine> GroveDb<E> {
     /// [`Self::finalize`], and no boundary that was given is left. A root
     /// hash, a proof and a commit are refused of a transaction that is
     /// not. Without a transaction the answer is of the committed state,
-    /// which is always finalized.
+    /// which every commit through [`Self::commit_transaction`] leaves
+    /// finalized: nothing is read for it.
     pub fn is_finalized(&self, transaction: TransactionArg<'_, '_, E>) -> Result<bool, Error> {
         match transaction {
             None => Ok(true),
             Some(transaction) => Ok(marked_under(&self.db, &[], transaction)?.is_empty()),
+        }
+    }
+
+    /// [`Self::refuse_not_finalized`], for a call that is given its grove
+    /// version. On one whose writes carry to the root of the grove no
+    /// write leaves a mark, and nothing is read: the call is as it was
+    /// before there were stop points.
+    pub(crate) fn refuse_not_finalized_on(
+        &self,
+        transaction: &Transaction<'_, E>,
+        asked: &'static str,
+        grove_version: &GroveVersion,
+    ) -> Result<(), Error> {
+        match rules(grove_version)?.carrier() {
+            Carrier::Write => Ok(()),
+            Carrier::Finalize => self.refuse_not_finalized(transaction, asked),
         }
     }
 

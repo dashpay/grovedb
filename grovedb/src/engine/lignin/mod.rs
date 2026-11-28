@@ -350,6 +350,9 @@ thread_local! {
     /// that element from its first application on this thread, as a group
     /// does once the tree pages found no room.
     static HOLDS_FROM_THE_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test's word that the next group of this thread that takes a
+    /// pending mark off is applied and then fails where it takes it off.
+    static FAILS_TO_TAKE_A_MARK_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What a test has happen on its own thread inside a look, once: the
     /// number of reads of an entry that it comes after, and what it is.
     static AFTER_ENTRY_READS: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> =
@@ -412,6 +415,23 @@ pub(crate) fn holding_from_the_start<T>(run: impl FnOnce() -> T) -> T {
 pub(crate) fn found_no_room() -> usize {
     let no_room = |refused: &&String| refused.contains("is full of cells the write does not hold");
     REFUSED.with_borrow(|all| all.iter().filter(no_room).count())
+}
+
+/// Whether the group that is about to take a pending mark off fails there,
+/// by a test's word, which is taken with the answer.
+#[cfg(test)]
+fn fails_to_take_a_mark_off() -> bool {
+    FAILS_TO_TAKE_A_MARK_OFF.replace(false)
+}
+
+/// Runs `run` with the first group of this thread that takes a pending
+/// mark off failing after it is applied, where it takes the mark off.
+#[cfg(all(test, feature = "full", grovedb_test_engine = "lignin"))]
+pub(crate) fn failing_to_take_a_mark_off<T>(run: impl FnOnce() -> T) -> T {
+    FAILS_TO_TAKE_A_MARK_OFF.set(true);
+    let done = run();
+    FAILS_TO_TAKE_A_MARK_OFF.set(false);
+    done
 }
 
 /// Has `happens` happen beside a group. A group that it applies itself
