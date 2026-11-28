@@ -425,6 +425,25 @@ struct LinkAt {
     child: CellAddress,
 }
 
+/// Where a cell starts in its page and how its bytes are laid out, as
+/// [`TreePage::shaped_cell`](super::TreePage::shaped_cell) found them: to
+/// read the cell again from the same bytes without parsing it
+/// ([`TreePage::cell_of_shape`](super::TreePage::cell_of_shape)).
+#[derive(Debug, Clone, Copy)]
+pub struct CellShape {
+    start: usize,
+    layout: Layout,
+}
+
+impl CellShape {
+    pub(super) const fn new(start: usize, cell: &TreeCell<'_>) -> Self {
+        Self {
+            start,
+            layout: cell.layout,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Layout {
     flags: u8,
@@ -618,6 +637,15 @@ impl<'a> TreeCell<'a> {
             bytes: bytes.get(..layout.end).unwrap_or(bytes),
             layout,
         })
+    }
+
+    /// The cell `shape` was taken of, from the bytes of its page.
+    pub(super) fn of_shape(page: &'a [u8], shape: CellShape) -> Self {
+        let end = shape.start.saturating_add(shape.layout.end);
+        Self {
+            bytes: page.get(shape.start..end).unwrap_or_default(),
+            layout: shape.layout,
+        }
     }
 
     pub(super) fn check_hosted_roots(&self) -> Result<(), FormatError> {

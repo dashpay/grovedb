@@ -186,6 +186,34 @@ fn each_check_of_the_header_has_its_error() {
 }
 
 #[test]
+fn a_cell_read_again_by_its_shape_is_the_cell_its_slot_reads() {
+    let mut rng = Rng::new(0x5A9E);
+    for round in 0..20 {
+        let model = random_model(&mut rng, 5, 30);
+        let mut frame = frame_of(&model, PageSize::DEFAULT);
+        let mut page = open(&mut frame, PageSize::DEFAULT);
+        let removed = model
+            .cells
+            .keys()
+            .filter(|&&raw| usize::from(raw) % 3 == round % 3);
+        for &raw in removed {
+            page.remove(slot(raw)).expect("a cell");
+        }
+        let page = view(&frame);
+        let mut read = 0;
+        for (at, cell) in page.cells() {
+            let (shaped, shape) = page.shaped_cell(at).expect("a cell");
+            for again in [shaped, TreePage::cell_of_shape(&frame, shape)] {
+                assert_eq!(again.as_bytes(), cell.as_bytes());
+                assert_eq!(format!("{again:?}"), format!("{cell:?}"));
+            }
+            read += 1;
+        }
+        assert_eq!(read, page.cell_count());
+    }
+}
+
+#[test]
 fn a_page_longer_than_its_store_s_pages_is_refused() {
     let mut rng = Rng::new(0x10F6);
     let model = random_model(&mut rng, 5, 60);

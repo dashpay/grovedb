@@ -2,7 +2,7 @@
 
 use std::{iter::FusedIterator, ops::Range};
 
-use super::{PageSize, Side, TreeCell, TreePageError};
+use super::{CellShape, PageSize, Side, TreeCell, TreePageError};
 use crate::{
     error::FormatError,
     header::FormatVersion,
@@ -402,6 +402,24 @@ impl<'a> TreePage<'a> {
     }
 
     fn cell_at(&self, index: usize) -> Option<TreeCell<'a>> {
+        self.shaped_cell_at(index).map(|(cell, _)| cell)
+    }
+
+    /// The cell in `slot` and its shape, or `None` if the slot is free.
+    pub fn shaped_cell(&self, slot: SlotId) -> Option<(TreeCell<'a>, CellShape)> {
+        self.shaped_cell_at(slot.index())
+    }
+
+    /// The cell that `shape` was taken of, from `page`: the bytes of the
+    /// page that [`Self::shaped_cell`] gave it for, which have not changed
+    /// since. It is the cell that call gave, read without the slot and
+    /// without parsing it again. On other bytes the cell's accessors stay
+    /// in bounds and do not panic, but what they return is not meaningful.
+    pub fn cell_of_shape(page: &'a [u8], shape: CellShape) -> TreeCell<'a> {
+        TreeCell::of_shape(page, shape)
+    }
+
+    fn shaped_cell_at(&self, index: usize) -> Option<(TreeCell<'a>, CellShape)> {
         if index >= self.header.slot_count {
             return None;
         }
@@ -409,7 +427,9 @@ impl<'a> TreePage<'a> {
         if offset < self.header.cells_at() {
             return None;
         }
-        TreeCell::at_start(self.bytes.get(offset..)?, self.version).ok()
+        let cell = TreeCell::at_start(self.bytes.get(offset..)?, self.version).ok()?;
+        let shape = CellShape::new(offset, &cell);
+        Some((cell, shape))
     }
 
     #[cfg(test)]

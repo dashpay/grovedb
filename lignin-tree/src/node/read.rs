@@ -3,7 +3,9 @@
 
 use std::fmt;
 
-use lignin_format::{flat_page::FlatPageKind, CellAddress, CommitVersion, PageId, SlotId};
+use lignin_format::{
+    flat_page::FlatPageKind, tree_page::CellShape, CellAddress, CommitVersion, PageId, SlotId,
+};
 use lignin_store::{
     cache::PageRef,
     load::{LoadBuffers, LoadError, PageLoader, FRAME_FORMAT},
@@ -201,10 +203,12 @@ impl<'r> PinnedPage<'r> {
     /// that went from node to node inside the page and hands on the one it
     /// ended at, without asking the pool again.
     pub fn into_node(self, handle: NodeHandle) -> Option<PinnedNode<'r>> {
-        self.view().resolve(handle)?;
+        let (node, shape) = self.view().resolve_shaped(handle)?;
+        let handle = node.handle();
         Some(PinnedNode {
             page: self,
-            slot: handle.slot(),
+            handle,
+            shape,
         })
     }
 }
@@ -212,30 +216,35 @@ impl<'r> PinnedPage<'r> {
 /// One node of a pinned page.
 ///
 /// It keeps its page pinned, so the bytes that [`Self::node`] borrows do not
-/// change while this lives.
+/// change while this lives. It keeps the node's handle and where its cell
+/// is, as the node was found when it was pinned, so a read of the node
+/// parses its cell once.
 #[derive(Debug, Clone)]
 pub struct PinnedNode<'r> {
     page: PinnedPage<'r>,
-    slot: SlotId,
+    handle: NodeHandle,
+    shape: CellShape,
 }
 
 impl<'r> PinnedNode<'r> {
     fn new(page: PinnedPage<'r>, slot: SlotId) -> Option<Self> {
-        page.view().node(slot)?;
-        Some(Self { page, slot })
+        let (node, shape) = page.view().shaped_node(slot)?;
+        let handle = node.handle();
+        Some(Self {
+            page,
+            handle,
+            shape,
+        })
     }
 
     /// The node.
     pub fn node(&self) -> NodeRef<'_> {
-        self.page
-            .view()
-            .node(self.slot)
-            .expect("the slot held a cell when the node was pinned")
+        NodeRef::of_shape(self.handle, self.page.frame(), self.shape)
     }
 
     /// The node's name, to keep.
-    pub fn handle(&self) -> NodeHandle {
-        self.node().handle()
+    pub const fn handle(&self) -> NodeHandle {
+        self.handle
     }
 
     /// The node's page.
