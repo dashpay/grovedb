@@ -205,8 +205,21 @@ impl Stops {
     /// Marks the hosts that the group leaves behind, before the group is
     /// applied.
     pub(super) fn fall_behind(&self, view: LigninView<'_>) -> Result<(), Error> {
-        for (subtree, key) in &self.behind {
-            view.set_pending(subtree, key, true).map_err(merk_error)?;
+        for (set, (subtree, key)) in self.behind.iter().enumerate() {
+            let marked = view.set_pending(subtree, key, true).map_err(merk_error);
+            #[cfg(test)]
+            let marked = marked.and_then(|()| match super::fails_to_mark(set) {
+                true => Err(failed("a test has no host marked")),
+                false => Ok(()),
+            });
+            if let Err(error) = marked {
+                // The group is not applied: the marks that were set for it
+                // are taken back, this one too where it was set.
+                for (subtree, key) in &self.behind[..=set] {
+                    let _ = view.set_pending(subtree, key, false);
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }

@@ -350,6 +350,9 @@ thread_local! {
     /// that element from its first application on this thread, as a group
     /// does once the tree pages found no room.
     static HOLDS_FROM_THE_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test's word that a group of this thread fails where it has marked
+    /// as many hosts as this and one more.
+    static FAILS_TO_MARK_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// A test's word that the next group of this thread that takes a
     /// pending mark off is applied and then fails where it takes it off.
     static FAILS_TO_TAKE_A_MARK_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -415,6 +418,27 @@ pub(crate) fn holding_from_the_start<T>(run: impl FnOnce() -> T) -> T {
 pub(crate) fn found_no_room() -> usize {
     let no_room = |refused: &&String| refused.contains("is full of cells the write does not hold");
     REFUSED.with_borrow(|all| all.iter().filter(no_room).count())
+}
+
+/// Whether the group that has just marked its host of the place `set`
+/// fails there, by a test's word, which is taken with a yes.
+#[cfg(test)]
+fn fails_to_mark(set: usize) -> bool {
+    let fails = FAILS_TO_MARK_AFTER.get() == Some(set);
+    if fails {
+        FAILS_TO_MARK_AFTER.set(None);
+    }
+    fails
+}
+
+/// Runs `run` with the first group of this thread that marks more than
+/// `after` hosts failing once it has marked one more than `after`.
+#[cfg(all(test, feature = "full", grovedb_test_engine = "lignin"))]
+pub(crate) fn failing_to_mark_after<T>(after: usize, run: impl FnOnce() -> T) -> T {
+    FAILS_TO_MARK_AFTER.set(Some(after));
+    let done = run();
+    FAILS_TO_MARK_AFTER.set(None);
+    done
 }
 
 /// Whether the group that is about to take a pending mark off fails there,

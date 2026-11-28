@@ -939,6 +939,13 @@ fn the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark() {
         db.verify_grovedb(Some(&tx), false, false, &GROVE_V6),
         Err(Error::NotFinalized(_))
     ));
+    // The verification of grove version 5 is made: what it answers of
+    // hosts that are behind is its own, and no refusal for a mark.
+    let carried = db.verify_grovedb(Some(&tx), false, false, &GROVE_V5);
+    assert!(
+        !matches!(carried, Err(Error::NotFinalized(_))),
+        "{carried:?}"
+    );
     assert!(matches!(
         db.commit_transaction(tx).unwrap(),
         Err(Error::NotFinalized(_))
@@ -1309,6 +1316,39 @@ fn a_finalize_that_is_made_again_has_the_engine_take_the_marks_off_that_it_kept(
     db.commit_transaction(tx)
         .unwrap()
         .expect("no mark of the engine stands");
+}
+
+/// On such an engine: a group that stops below two hosts has both marked
+/// before it is applied. Where the engine fails after it marked them, the
+/// group is not applied and the marks are taken back: the transaction has
+/// no write that stopped, and its commit is taken.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_group_that_is_not_applied_leaves_no_mark_of_the_engine() {
+    use crate::batch::QualifiedGroveDbOp;
+
+    for after in [0, 1] {
+        let db = grove();
+        let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();
+        let tx = db.start_transaction();
+        let put = |path: &[&[u8]]| {
+            let path = path.iter().map(|segment| segment.to_vec()).collect();
+            QualifiedGroveDbOp::insert_or_replace_op(
+                path,
+                b"k".to_vec(),
+                Element::new_item(vec![9]),
+            )
+        };
+        let ops = vec![put(&[b"a", b"b"]), put(&[b"c"])];
+        let refused = crate::engine::lignin::failing_to_mark_after(after, || {
+            db.apply_batch(ops, None, Some(&tx), &GROVE_V6).unwrap()
+        });
+        refused.expect_err("the engine fails where it marks the hosts");
+        assert!(marked(&db, &tx).is_empty());
+        assert!(db.is_finalized(Some(&tx)).expect("the marks are read"));
+        (db.commit_transaction(tx).unwrap()).expect("no mark of the engine stands");
+        assert_eq!(db.root_hash(None, &GROVE_V6).unwrap().unwrap(), before);
+    }
 }
 
 /// On such an engine: a boundary that says it was carried is of a host

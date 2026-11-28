@@ -621,3 +621,39 @@ fn the_appends_finalize_themselves_with_no_transaction() {
         });
     }
 }
+
+/// A segment of a path, and a key, is 255 bytes at the most. A write of a
+/// tree that keeps its data flat looks for the boundary of the tree before
+/// it reads the tree's element: for a path that names no subtree it finds
+/// none, and the write is refused as on grove version 5, by the same
+/// error, under a segment that is too long and under a key that is.
+#[test]
+fn a_write_of_a_flat_tree_under_a_path_that_names_no_subtree_is_refused_as_before() {
+    let too_long = vec![7u8; 256];
+    let twins = Twins::made_by(|db| {
+        put(db, EMPTY, b"host", Element::empty_tree(), None, &GROVE_V5);
+        put(
+            db,
+            &[b"host"],
+            b"m",
+            Element::empty_mmr_tree(),
+            None,
+            &GROVE_V5,
+        );
+    });
+    let open = twins.open();
+    let places: [(&[&[u8]], &[u8]); 2] = [(&[b"host", &too_long], b"m"), (&[b"host"], &too_long)];
+    for (path, key) in places {
+        let refused = open.both_answer(|db, tx, v| {
+            let appended = db.mmr_tree_append(path, key, vec![1; 8], tx, v).unwrap();
+            format!("{:?}", appended.expect_err("no tree is there"))
+        });
+        let bulk = open.both_answer(|db, tx, v| {
+            let appended = db.bulk_append(path, key, vec![1; 8], tx, v).unwrap();
+            format!("{:?}", appended.expect_err("no tree is there"))
+        });
+        assert!(!refused.is_empty() && !bulk.is_empty());
+    }
+    open.marked(&[]);
+    open.close_finalized_or_not();
+}

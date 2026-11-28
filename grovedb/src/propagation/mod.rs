@@ -89,6 +89,14 @@ pub(crate) fn writes_stop(grove_version: &GroveVersion) -> Result<bool, Error> {
     Ok(rules(grove_version)?.carrier() == Carrier::Finalize)
 }
 
+/// Whether `path` has a segment that is longer than a key can be. No
+/// subtree is at or under such a path, so it has no boundary and no mark,
+/// and whoever opens it refuses it as it did before there were either.
+fn names_no_subtree(path: &[Vec<u8>]) -> bool {
+    path.iter()
+        .any(|segment| segment.len() > crate::util::MAX_KEY_LENGTH)
+}
+
 /// The boundary of the subtree at `path` as `transaction` holds it. The
 /// root Merk has none.
 pub(crate) fn boundary_at<E: Engine>(
@@ -96,7 +104,8 @@ pub(crate) fn boundary_at<E: Engine>(
     path: &[Vec<u8>],
     transaction: &Transaction<'_, E>,
 ) -> Result<Option<Boundary>, Error> {
-    if path.is_empty() {
+    // A path with a segment that is longer than a key names no subtree.
+    if path.is_empty() || names_no_subtree(path) {
         return Ok(None);
     }
     let refs = segments(path);
@@ -186,9 +195,9 @@ pub(crate) fn stop_depth<E: Engine>(
 
 /// SP3: leaves the subtree at `path` as a write that stops at it does. Its
 /// boundary, with `left`, is staged in `batch` with the write, and so is
-/// its mark, unless the subtree has a boundary: it then has its mark, from
-/// whoever gave the boundary or from the write that first stopped there.
-/// What the write is charged for the mark is returned: nothing.
+/// its mark, unless the boundary was given: a given boundary has its mark
+/// from whoever gave it. What the write is charged for the mark is
+/// returned: nothing.
 ///
 /// `storage` is a handle of the subtree that stages into `batch`.
 pub(crate) fn stop_at<'a, E: Engine>(
@@ -202,8 +211,7 @@ pub(crate) fn stop_at<'a, E: Engine>(
 ) -> CostResult<(), Error> {
     let stopped = || -> Result<OperationCost, Error> {
         let mark = rules(grove_version)?.mark().map_err(Error::MerkError)?;
-        let held = boundary_at(db, path, transaction)?;
-        let given = held.as_ref().is_some_and(|boundary| boundary.given);
+        let given = boundary_at(db, path, transaction)?.is_some_and(|boundary| boundary.given);
         let boundary = Boundary {
             stop_depth: path.len() as u32,
             given,
@@ -218,11 +226,13 @@ pub(crate) fn stop_at<'a, E: Engine>(
                 Some(KeyValueStorageCost::prepaid()),
             )
             .unwrap()?;
-        // A subtree that has a boundary has its mark: from whoever gave
-        // the boundary, or from the write that first stopped at it. The
-        // marks are in one unit, which a write that finds its boundary
-        // there leaves alone.
-        if held.is_none() {
+        // The mark is put with every write that stops, also where one is
+        // there: what is staged with the write is applied with it, whatever
+        // took the mark away between the two, as a finalize in the callback
+        // of a batch in two segments can. A subtree whose boundary was
+        // given has its mark from whoever gave it, and the write leaves
+        // the marks, which are one unit, alone.
+        if !given {
             let root = db
                 .subtree(SubtreePath::empty(), Some(batch), transaction)
                 .unwrap();
@@ -286,6 +296,10 @@ pub(crate) fn marked_under<E: Engine>(
     path: &[Vec<u8>],
     transaction: &Transaction<'_, E>,
 ) -> Result<Vec<Path>, Error> {
+    // The key of a mark has each segment behind its length in one byte.
+    if names_no_subtree(path) {
+        return Ok(Vec::new());
+    }
     let root = db
         .immediate_subtree(SubtreePath::empty(), transaction)
         .unwrap();
@@ -483,8 +497,8 @@ impl<E: Engine> GroveDb<E> {
     ///
     /// It reads the hosts on the path, which is why it is called before a
     /// write scope is open: a read through a transaction outside a scope
-    /// keeps no claim. It is charged nothing. A subtree that has a
-    /// boundary keeps it.
+    /// keeps no claim. It is charged nothing. A subtree that a write
+    /// stopped at keeps what the write left, as a given boundary.
     #[cfg_attr(
         not(test),
         expect(
@@ -499,20 +513,31 @@ impl<E: Engine> GroveDb<E> {
         transaction: &Transaction<'_, E>,
         grove_version: &GroveVersion,
     ) -> Result<(), Error> {
-        if path.is_empty() || boundary_at(&self.db, path, transaction)?.is_some() {
+        if path.is_empty() {
             return Ok(());
         }
-        let depth = stop_depth(&self.db, path, transaction, grove_version)?;
-        let left = match depth == path.len() {
-            false => None,
-            true => Some(self.named_by_host(path, transaction, grove_version)?),
-        };
-        let boundary = Boundary {
-            stop_depth: depth as u32,
-            given: true,
-            stopped: false,
-            carried: false,
-            left,
+        let boundary = match boundary_at(&self.db, path, transaction)? {
+            Some(given) if given.given => return Ok(()),
+            // A write stopped at the subtree before: what it left is given
+            // as it stands, and the writes after it leave the marks alone.
+            Some(left_by_a_write) => Boundary {
+                given: true,
+                ..left_by_a_write
+            },
+            None => {
+                let depth = stop_depth(&self.db, path, transaction, grove_version)?;
+                let left = match depth == path.len() {
+                    false => None,
+                    true => Some(self.named_by_host(path, transaction, grove_version)?),
+                };
+                Boundary {
+                    stop_depth: depth as u32,
+                    given: true,
+                    stopped: false,
+                    carried: false,
+                    left,
+                }
+            }
         };
         // The boundary is put by a batch, through a handle that names the
         // host: an engine that keeps an entry of each subtree in use

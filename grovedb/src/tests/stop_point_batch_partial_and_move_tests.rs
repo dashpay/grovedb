@@ -408,3 +408,46 @@ fn a_move_from_a_key_that_a_write_stopped_under_waits_for_the_finalize() {
         &[(&[], b"a"), (&[b"a"], b"b2"), (&[b"a"], b"e2")],
     );
 }
+
+/// The caller of a partial batch is called between its two segments, with
+/// the first not applied yet, and can finalize the transaction there. A
+/// segment that stops at a subtree which a write before it stopped at
+/// stages its mark with its boundary all the same, so what the finalize
+/// took away is there again once the batch is applied: the transaction is
+/// not finalized, has no root hash and is not committed, until a finalize
+/// carries what the batch wrote.
+#[test]
+fn a_finalize_between_the_segments_of_a_partial_batch_leaves_the_batch_to_be_carried() {
+    let groves = Groves::built_by(build);
+    let carried_tx = groves.carried.start_transaction();
+    let stopped_tx = groves.stopped.start_transaction();
+    let before = || vec![insert(&[b"a", b"b"], b"k", item(b"first"))];
+    groves.apply(&carried_tx, &stopped_tx, before);
+    assert_eq!(as_set(groves.marks(&stopped_tx)), set_of(&[&[b"a", b"b"]]));
+    let again = || vec![insert(&[b"a", b"b"], b"k", item(b"second"))];
+    apply_in_two(
+        &groves.carried,
+        again(),
+        vec![],
+        None,
+        &carried_tx,
+        &GROVE_V5,
+    );
+    let stopped = &groves.stopped;
+    stopped
+        .apply_partial_batch(
+            again(),
+            None,
+            |_, _| {
+                (stopped.finalize(&stopped_tx, &GROVE_V6).unwrap()).expect("a finalize");
+                assert!(stopped.is_finalized(Some(&stopped_tx)).unwrap());
+                Ok(vec![])
+            },
+            Some(&stopped_tx),
+            &GROVE_V6,
+        )
+        .unwrap()
+        .expect("the partial batch is applied");
+    assert_eq!(as_set(groves.marks(&stopped_tx)), set_of(&[&[b"a", b"b"]]));
+    groves.end_alike(carried_tx, stopped_tx, &[(&[b"a"], b"b"), (&[], b"a")]);
+}

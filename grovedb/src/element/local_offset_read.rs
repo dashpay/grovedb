@@ -206,6 +206,10 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
         )
         .map_err(Error::MerkError)
     );
+    // The committed state has no boundary, and neither has a transaction
+    // of a grove version whose writes carry to the root.
+    let judged_by_its_boundary = transaction.is_some()
+        && cost_return_on_error_no_add!(cost, crate::propagation::writes_stop(v));
     let mut results = Vec::new();
     for (key, value) in rows {
         let element = cost_return_on_error_no_add!(
@@ -214,10 +218,9 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
         );
         // A row that is a tree is judged by what the tree holds. While its
         // element is behind a write that stopped at the tree, that is what
-        // the tree's boundary names. The committed state has none.
+        // the tree's boundary names.
         let non_empty_tree = match transaction {
-            None => element.is_non_empty_tree(),
-            Some(_) => {
+            Some(_) if judged_by_its_boundary && element.is_any_tree() => {
                 let mut row: Vec<Vec<u8>> = path.iter().map(|segment| segment.to_vec()).collect();
                 row.push(key.clone());
                 cost_return_on_error_no_add!(
@@ -231,6 +234,7 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
                     )
                 )
             }
+            _ => element.is_non_empty_tree(),
         };
         if non_empty_tree {
             return Err(Error::NotSupported(
