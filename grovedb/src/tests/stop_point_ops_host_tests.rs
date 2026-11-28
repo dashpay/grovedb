@@ -481,26 +481,47 @@ mod dump_and_load {
         open.close();
     }
 
-    /// A sink that, at the first bytes of the dump of `a/b` it is given,
-    /// puts an item into `a/b` through the transaction of the dump, and
-    /// with `finalizes` asks for a finalize of it then.
-    struct WritesTheSubtree<'a, 't> {
-        open: &'a Open<'t>,
-        finalizes: bool,
-        wrote: bool,
-        finalize_refused: bool,
+    fn refused_inside_a_callback<T: std::fmt::Debug>(asked: &str, result: &Result<T, Error>) {
+        assert!(
+            matches!(
+                result,
+                Err(Error::NotSupported(said)) if said.contains("from inside a callback")
+            ),
+            "{asked}: {result:?}"
+        );
     }
 
-    impl std::io::Write for WritesTheSubtree<'_, '_> {
+    /// A sink that, at the first bytes of the dump of `a/b` it is given,
+    /// asks for a write into `a/b` through the transaction of the dump,
+    /// for a finalize of it, for a dump and for a load through it.
+    struct AsksForWrites<'a, 't> {
+        open: &'a Open<'t>,
+        a_dump: &'a [u8],
+        asked: usize,
+    }
+
+    impl std::io::Write for AsksForWrites<'_, '_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if !self.wrote {
-                self.wrote = true;
-                let (db, tx) = (self.open.stopped(), &self.open.stopped_tx);
-                put(db, &[b"a", b"b"], b"k", item(3), Some(tx), &GROVE_V6);
-                if self.finalizes {
-                    let finalize = db.finalize(tx, &GROVE_V6).unwrap();
-                    self.finalize_refused = matches!(finalize, Err(Error::NotSupported(_)));
+            if self.asked == 0 {
+                let (db, tx, v) = (self.open.stopped(), &self.open.stopped_tx, &GROVE_V6);
+                let a: &[&[u8]] = &[b"a"];
+                let write = db.insert(&[b"a" as &[u8], b"b"], b"k", item(3), None, Some(tx), v);
+                refused_inside_a_callback("an insert", &write.unwrap());
+                refused_inside_a_callback("a finalize", &db.finalize(tx, v).unwrap());
+                let dump = db.dump_subtree(a, b"b", Vec::new(), Some(tx), v);
+                match dump {
+                    Err(DumpLoadError::Grove(error)) => {
+                        refused_inside_a_callback::<()>("a dump", &Err(error))
+                    }
+                    other => panic!("a dump from inside a sink: {other:?}"),
                 }
+                match db.load_subtree(a, b"e", self.a_dump, Some(tx), v) {
+                    Err(DumpLoadError::Grove(error)) => {
+                        refused_inside_a_callback::<()>("a load", &Err(error))
+                    }
+                    other => panic!("a load from inside a sink: {other:?}"),
+                }
+                self.asked = 4;
             }
             Ok(bytes.len())
         }
@@ -511,47 +532,45 @@ mod dump_and_load {
     }
 
     /// The sink of a dump is the caller's, and is written while the dump
-    /// reads. A write of the transaction from inside it that stops at the
-    /// subtree leaves its mark, and the dump, which read the subtree before
-    /// that write in part and after it in part, is refused at its end. A
-    /// finalize from inside the sink is refused, so the mark is there to
-    /// be found.
+    /// reads. The transaction of the dump is not written from inside it:
+    /// a write that would stop at the subtree, a finalize, a dump and a
+    /// load are each refused there. So no write stops at the subtree while
+    /// it is dumped, and the dump holds no boundary: a load takes it.
     #[test]
-    fn a_dump_whose_sink_writes_the_subtree_is_refused() {
-        for finalizes in [false, true] {
-            let twins = Twins::made_by(grove);
-            let open = twins.open();
-            let mut sink = WritesTheSubtree {
-                open: &open,
-                finalizes,
-                wrote: false,
-                finalize_refused: false,
-            };
-            let a: &[&[u8]] = &[b"a"];
-            let refused = (open.stopped()).dump_subtree(
+    fn the_transaction_of_a_dump_is_not_written_from_inside_its_sink() {
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        let a_dump = dump_of_b(&open);
+        let mut sink = AsksForWrites {
+            open: &open,
+            a_dump: &a_dump,
+            asked: 0,
+        };
+        let a: &[&[u8]] = &[b"a"];
+        (open.stopped())
+            .dump_subtree(a, b"b", &mut sink, Some(&open.stopped_tx), &GROVE_V6)
+            .expect("the dump");
+        assert_eq!(sink.asked, 4);
+        open.marked(&[]);
+        assert_eq!(dump_of_b(&open), a_dump);
+        (open.stopped())
+            .load_subtree(
                 a,
-                b"b",
-                &mut sink,
+                b"e",
+                a_dump.as_slice(),
                 Some(&open.stopped_tx),
                 &GROVE_V6,
-            );
-            refused_dump_or_load(refused);
-            assert!(sink.wrote);
-            assert_eq!(sink.finalize_refused, finalizes);
-            open.marked(&[&[b"a", b"b"]]);
-            let carried_tx = Some(&open.carried_tx);
-            put(
-                open.carried(),
-                &[b"a", b"b"],
-                b"k",
-                item(3),
-                carried_tx,
+            )
+            .expect("a load takes the dump");
+        (open.carried())
+            .load_subtree(
+                a,
+                b"e",
+                a_dump.as_slice(),
+                Some(&open.carried_tx),
                 &GROVE_V5,
-            );
-            open.finalize();
-            dump_of_b(&open);
-            open.close_finalized_or_not();
-        }
+            )
+            .expect("a load takes the dump on grove version 5");
     }
 
     #[test]

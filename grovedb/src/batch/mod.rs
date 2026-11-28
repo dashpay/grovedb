@@ -7631,8 +7631,20 @@ impl<E: Engine> GroveDb<E> {
             );
         let mut cost = OperationCost::default();
         let tx = TxRef::new(&self.db, transaction);
-        let _calling_back =
+        let calling_back =
             cost_return_on_error_no_add!(cost, self.calling_back(transaction, grove_version));
+        let mut update_element_flags_function =
+            |cost: &StorageCost, old: Option<ElementFlags>, new: &mut ElementFlags| {
+                propagation::inside(calling_back, || {
+                    update_element_flags_function(cost, old, new)
+                })
+            };
+        let mut split_removal_bytes_function =
+            |flags: &mut ElementFlags, key_bytes: u32, value_bytes: u32| {
+                propagation::inside(calling_back, || {
+                    split_removal_bytes_function(flags, key_bytes, value_bytes)
+                })
+            };
 
         if ops.is_empty() {
             return Ok(()).wrap_with_cost(cost);
@@ -8205,8 +8217,25 @@ impl<E: Engine> GroveDb<E> {
             );
         let mut cost = OperationCost::default();
         let tx = TxRef::new(&self.db, transaction);
-        let _calling_back_in_two_segments =
+        let calling_back_in_two_segments =
             cost_return_on_error_no_add!(cost, self.calling_back(transaction, grove_version));
+        let mut update_element_flags_function =
+            |cost: &StorageCost, old: Option<ElementFlags>, new: &mut ElementFlags| {
+                propagation::inside(calling_back_in_two_segments, || {
+                    update_element_flags_function(cost, old, new)
+                })
+            };
+        let mut split_removal_bytes_function =
+            |flags: &mut ElementFlags, key_bytes: u32, value_bytes: u32| {
+                propagation::inside(calling_back_in_two_segments, || {
+                    split_removal_bytes_function(flags, key_bytes, value_bytes)
+                })
+            };
+        let mut add_on_operations = |cost: &OperationCost, left_over: &Option<OpsByLevelPath>| {
+            propagation::inside(calling_back_in_two_segments, || {
+                add_on_operations(cost, left_over)
+            })
+        };
 
         if ops.is_empty() {
             return Ok(()).wrap_with_cost(cost);

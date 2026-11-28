@@ -1,38 +1,47 @@
-//! The calls on a transaction that call their caller back and have not
-//! returned.
+//! The callbacks of a caller that are running.
 //!
 //! Some calls of GroveDB call their caller while they hold work that is
 //! not applied: a batch asks for the flags of a value it replaces, a batch
 //! and a delete ask how the bytes of a removal are split, a batch in two
 //! segments asks for its second segment, and a dump writes into the
-//! caller's sink. A finalize of the same transaction from inside such a
-//! callback would carry through Merks that the call holds changed and not
-//! applied, and the call would then put its own nodes over what the
-//! finalize wrote: a host that is behind, with no mark. So such a call is
-//! noted here while it runs, and
-//! [`GroveDb::finalize`](crate::GroveDb::finalize) refuses a transaction
-//! that has one.
+//! caller's sink. What the caller does to the same transaction from there,
+//! the call does not see. A finalize would carry through Merks that the
+//! call holds changed and not applied, and the call would then put its own
+//! nodes over what the finalize wrote: a host that is behind, with no
+//! mark. A write that removes the host of a Merk the call stopped at would
+//! leave the call to put its nodes, its boundary and its mark where no
+//! subtree is.
+//!
+//! So on a grove version whose writes stop, the transaction is noted here
+//! while the caller's code runs, and a write or a finalize of a
+//! transaction that is noted is refused: from inside a callback a
+//! transaction is read, and no more.
 //!
 //! Nothing of it is stored. A transaction is noted by its place, which
 //! its caller cannot move while the call borrows it, and the note is taken
-//! away when the call returns, with an error or a panic too. The view of a
-//! write scope is a transaction of its own here: a call through one is
-//! noted on the view, and not on the transaction the scope is of.
+//! away when the callback returns, by a panic too. The view of a write
+//! scope is a transaction of its own here: a call through one is noted on
+//! the view, and not on the transaction the scope is of.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// The transactions that a call which calls its caller back is open on:
-/// each by its place, once for each such call.
+/// The transactions that a callback is running on: each by its place, once
+/// for each callback.
 #[derive(Default)]
 pub(crate) struct OpenCalls {
     on: Mutex<Vec<usize>>,
 }
 
-/// One call that is open on a transaction, until it is dropped.
-pub(crate) struct OpenCall<'a> {
+/// A transaction of a caller's, in a call on it that calls its caller
+/// back.
+#[derive(Clone, Copy)]
+pub(crate) struct CallsBack<'a> {
     calls: &'a OpenCalls,
     transaction: usize,
 }
+
+/// A callback that is running on a transaction, until it is dropped.
+pub(crate) struct Inside<'a>(CallsBack<'a>);
 
 fn place<T>(transaction: &T) -> usize {
     std::ptr::from_ref(transaction) as usize
@@ -43,33 +52,46 @@ impl OpenCalls {
         self.on.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes a call on `transaction`, until what is returned is dropped.
-    pub(crate) fn open<T>(&self, transaction: &T) -> OpenCall<'_> {
-        let transaction = place(transaction);
-        self.on().push(transaction);
-        OpenCall {
+    /// `transaction`, for a call on it that calls its caller back.
+    pub(crate) fn calling_back<T>(&self, transaction: &T) -> CallsBack<'_> {
+        CallsBack {
             calls: self,
-            transaction,
+            transaction: place(transaction),
         }
     }
 
-    /// Whether a call is open on `transaction`.
+    /// Whether a callback is running on `transaction`.
     pub(crate) fn has_one_on<T>(&self, transaction: &T) -> bool {
         self.on().contains(&place(transaction))
     }
 
-    /// How many calls are open, on any transaction.
+    /// How many callbacks are running, on any transaction.
     #[cfg(test)]
     pub(crate) fn how_many(&self) -> usize {
         self.on().len()
     }
 }
 
-impl Drop for OpenCall<'_> {
+impl<'a> CallsBack<'a> {
+    /// Notes the transaction while the caller's code runs: until what is
+    /// returned is dropped.
+    pub(crate) fn inside(self) -> Inside<'a> {
+        self.calls.on().push(self.transaction);
+        Inside(self)
+    }
+}
+
+impl Drop for Inside<'_> {
     fn drop(&mut self) {
-        let mut on = self.calls.on();
-        if let Some(at) = on.iter().position(|open| *open == self.transaction) {
+        let mut on = self.0.calls.on();
+        if let Some(at) = on.iter().position(|open| *open == self.0.transaction) {
             on.swap_remove(at);
         }
     }
+}
+
+/// Runs `callback`, the code of a caller, with its transaction noted.
+pub(crate) fn inside<T>(calling_back: Option<CallsBack<'_>>, callback: impl FnOnce() -> T) -> T {
+    let _inside = calling_back.map(CallsBack::inside);
+    callback()
 }

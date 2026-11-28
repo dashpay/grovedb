@@ -68,13 +68,22 @@ pub(crate) use self::finalize::left_of_host;
 use self::record::{mark_key, marked_path, BOUNDARY_KEY};
 pub(crate) use self::{
     finalize::finalize,
-    in_flight::{OpenCall, OpenCalls},
+    in_flight::{inside, CallsBack, OpenCalls},
     record::{Boundary, Left, LeftAxis},
 };
 use crate::{engine::SubtreeHandle, Element, Engine, Error, GroveDb, Transaction, TransactionArg};
 
 /// The path of a subtree, owned.
 pub(crate) type Path = Vec<Vec<u8>>;
+
+/// The refusal of a write or a finalize from inside a callback.
+pub(crate) fn inside_a_callback() -> Error {
+    Error::NotSupported(
+        "a transaction is not written or finalized from inside a callback of a call on it: the \
+         call holds changes that are not applied"
+            .to_owned(),
+    )
+}
 
 fn segments(path: &[Vec<u8>]) -> Vec<&[u8]> {
     path.iter().map(Vec::as_slice).collect()
@@ -450,19 +459,37 @@ pub(crate) fn take_marks_inside<E: Engine>(
 }
 
 impl<E: Engine> GroveDb<E> {
-    /// Notes a call that calls its caller back, on `transaction`, until
-    /// what is returned is dropped: a finalize of the transaction is
-    /// refused meanwhile ([`OpenCalls`]). A call with a transaction of its
-    /// own is noted nowhere, since its caller has no hold of that
-    /// transaction, and neither is one of a grove version whose writes
-    /// carry to the root, which has no finalize.
+    /// Refuses a write of `transaction` from inside a callback of a call
+    /// on it ([`OpenCalls`]). On a grove version whose writes carry to the
+    /// root nothing is noted and nothing is looked up: a write from inside
+    /// a callback is there what it was.
+    pub(crate) fn refuse_inside_a_callback(
+        &self,
+        transaction: TransactionArg<'_, '_, E>,
+        grove_version: &GroveVersion,
+    ) -> Result<(), Error> {
+        match (transaction, rules(grove_version)?.carrier()) {
+            (Some(transaction), Carrier::Finalize) if self.calls.has_one_on(transaction) => {
+                Err(inside_a_callback())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `transaction`, for a call on it that calls its caller back: the
+    /// call notes it while the caller's code runs ([`inside`]). `None`
+    /// for a call with a transaction of its own, which its caller has no
+    /// hold of, and on a grove version whose writes carry to the root. The
+    /// call is a write or a dump itself, and is refused from inside a
+    /// callback as one.
     pub(crate) fn calling_back(
         &self,
         transaction: TransactionArg<'_, '_, E>,
         grove_version: &GroveVersion,
-    ) -> Result<Option<OpenCall<'_>>, Error> {
+    ) -> Result<Option<CallsBack<'_>>, Error> {
+        self.refuse_inside_a_callback(transaction, grove_version)?;
         Ok(match (transaction, rules(grove_version)?.carrier()) {
-            (Some(transaction), Carrier::Finalize) => Some(self.calls.open(transaction)),
+            (Some(transaction), Carrier::Finalize) => Some(self.calls.calling_back(transaction)),
             _ => None,
         })
     }
@@ -534,6 +561,9 @@ impl<E: Engine> GroveDb<E> {
     ) -> Result<(), Error> {
         if path.is_empty() {
             return Ok(());
+        }
+        if self.calls.has_one_on(transaction) {
+            return Err(inside_a_callback());
         }
         let boundary = match boundary_at(&self.db, path, transaction)? {
             Some(given) if given.given => return Ok(()),

@@ -77,6 +77,23 @@ pub enum DumpLoadError {
     Grove(#[from] Error),
 }
 
+/// The sink of a dump, which is its caller's: the transaction of the dump
+/// is noted while the sink runs (`propagation::in_flight`).
+struct CallersSink<'a, W> {
+    out: W,
+    calling_back: Option<propagation::CallsBack<'a>>,
+}
+
+impl<W: Write> Write for CallersSink<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        propagation::inside(self.calling_back, || self.out.write(bytes))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        propagation::inside(self.calling_back, || self.out.flush())
+    }
+}
+
 /// What a dump wrote, and what a load read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DumpedSubtree {
@@ -368,23 +385,25 @@ impl<E: Engine> GroveDb<E> {
         let path: SubtreePath<B> = path.into();
         let subtree = path.derive_owned_with_child(key);
         // `out` is the caller's, and is written while the dump reads.
-        let _calling_back_to_write = self.calling_back(transaction, grove_version)?;
-        // A dump states the element that hosts the subtree, which is
-        // behind while a write stopped at or under the subtree, and would
-        // carry the boundary of that write.
-        let refuse_while_marked = |transaction| {
-            propagation::operations::refuse_while_marked(
-                &self.db,
-                &subtree.to_vec(),
-                "the dump of a subtree",
-                transaction,
-                grove_version,
-            )
+        let out = CallersSink {
+            out,
+            calling_back: self.calling_back(transaction, grove_version)?,
         };
         let pinned;
         let tx = match transaction {
             Some(transaction) => {
-                refuse_while_marked(transaction)?;
+                // A dump states the element that hosts the subtree, which
+                // is behind while a write stopped at or under the subtree,
+                // and would carry the boundary of that write. None stops
+                // there while the dump runs: the transaction is not
+                // written from inside `out`.
+                propagation::operations::refuse_while_marked(
+                    &self.db,
+                    &subtree.to_vec(),
+                    "the dump of a subtree",
+                    transaction,
+                    grove_version,
+                )?;
                 transaction
             }
             None => {
@@ -423,12 +442,6 @@ impl<E: Engine> GroveDb<E> {
         }
         dump_keyspace(handle.meta().cursor(), Keyspace::Meta, &mut out)?;
         drop(handle);
-        // A write of the transaction from inside `out` that stopped at or
-        // under the subtree left its mark, which no finalize took since:
-        // what was dumped is of before it in part and of after it in part.
-        if let Some(transaction) = transaction {
-            refuse_while_marked(transaction)?;
-        }
         Ok(DumpedSubtree::new(element, root, out.finish()?))
     }
 
@@ -515,6 +528,7 @@ impl<E: Engine> GroveDb<E> {
             ));
         }
 
+        self.refuse_inside_a_callback(transaction, grove_version)?;
         let tx = TxRef::new(&self.db, transaction);
         let subtree = path.derive_owned_with_child(key);
         // The load is into a subtree that holds nothing, under an element

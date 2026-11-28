@@ -222,6 +222,9 @@ impl<E: Engine> GroveDb<E> {
             grove_version.grovedb_versions.operations.delete.delete
         );
 
+        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(Default::default());
+        }
         let tx = TxRef::new(&self.db, transaction);
 
         let options = options.unwrap_or_default();
@@ -328,16 +331,15 @@ impl<E: Engine> GroveDb<E> {
                     .add_basic_storage_removal_to_sectioned_storage_removal,
             );
 
+        let mut cost = Default::default();
+        let calling_back_for_a_removal = match self.calling_back(transaction, grove_version) {
+            Ok(calling_back) => calling_back,
+            Err(error) => return Err(error).wrap_with_cost(cost),
+        };
         let tx = TxRef::new(&self.db, transaction);
 
         let options = options.unwrap_or_default();
         let batch = E::Batch::default();
-
-        let mut cost = Default::default();
-        let _calling_back_for_a_removal = match self.calling_back(transaction, grove_version) {
-            Ok(calling_back) => calling_back,
-            Err(error) => return Err(error).wrap_with_cost(cost),
-        };
 
         let deleted = cost_return_on_error!(
             &mut cost,
@@ -355,11 +357,13 @@ impl<E: Engine> GroveDb<E> {
                             BasicStorageRemoval(removed_key_bytes),
                             BasicStorageRemoval(removed_value_bytes),
                         )),
-                        Some(flags) => split_removal_bytes_function(
-                            flags,
-                            removed_key_bytes,
-                            removed_value_bytes,
-                        )
+                        Some(flags) => propagation::inside(calling_back_for_a_removal, || {
+                            split_removal_bytes_function(
+                                flags,
+                                removed_key_bytes,
+                                removed_value_bytes,
+                            )
+                        })
                         .map_err(|e| MerkError::ClientCorruptionError(e.to_string())),
                     }
                 },
@@ -416,6 +420,9 @@ impl<E: Engine> GroveDb<E> {
         let mut cost = Default::default();
 
         let batch = E::Batch::default();
+        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let path: SubtreePath<B> = path.into();
 

@@ -147,6 +147,9 @@ impl<E: Engine> GroveDb<E> {
         let subtree_path: SubtreePath<B> = path.into();
         let batch = E::Batch::default();
 
+        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
 
         let put_over = cost_return_on_error!(

@@ -90,6 +90,9 @@ impl<E: Engine> GroveDb<E> {
         B: AsRef<[u8]> + 'b,
         P: Into<SubtreePath<'b, B>>,
     {
+        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
         match grove_version
             .grovedb_versions
             .operations

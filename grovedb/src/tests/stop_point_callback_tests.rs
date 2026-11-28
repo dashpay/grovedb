@@ -1,12 +1,12 @@
-//! A finalize from inside a call that calls its caller back.
+//! A write and a finalize from inside a callback.
 //!
 //! A batch and a delete call their caller while they hold changes that are
 //! not applied: for the flags of a value, for how the bytes of a removal
-//! are split, and a batch in two segments for its second segment. A
-//! finalize of the same transaction from inside such a callback is
-//! refused, for nothing. The call goes on, and what it wrote is carried by
-//! a finalize after it: the grove then is the one grove version 5 leaves
-//! after the same writes.
+//! are split, and a batch in two segments for its second segment. From
+//! inside such a callback the transaction of the call is read and no more:
+//! a write of it and a finalize of it are refused, for nothing. The call
+//! goes on, and what it wrote is carried by a finalize after it: the grove
+//! then is the one grove version 5 leaves after the same writes.
 
 use std::{cell::Cell, collections::BTreeSet};
 
@@ -17,7 +17,10 @@ use grovedb_costs::{
 use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
 use super::stop_point_batch_support::{insert, path, Groves, Path, ROOT};
-use crate::{batch::QualifiedGroveDbOp, Element, ElementFlags, Error, GroveDb, Transaction};
+use crate::{
+    batch::QualifiedGroveDbOp, operations::delete::DeleteUpTreeOptions, BackwardsReferences,
+    Element, ElementFlags, Error, GroveDb, Transaction,
+};
 
 fn item(value: &[u8]) -> Element {
     Element::new_item(value.to_vec())
@@ -36,7 +39,8 @@ fn as_set(paths: Vec<Path>) -> BTreeSet<Path> {
 }
 
 /// A tree `a` that holds a tree `b`, beside `a` a tree `d`, an item in
-/// each of the three, and in the root Merk an item `f` with flags.
+/// each of the three, and in the root Merk two items with flags, `f` and
+/// `g`.
 fn build(db: &GroveDb, grove_version: &GroveVersion) {
     let put = |at: &[&[u8]], key: &[u8], element: Element| {
         db.insert(at, key, element, None, None, grove_version)
@@ -46,6 +50,7 @@ fn build(db: &GroveDb, grove_version: &GroveVersion) {
     put(ROOT, b"a", Element::empty_tree());
     put(ROOT, b"d", Element::empty_tree());
     put(ROOT, b"f", flagged(b"first"));
+    put(ROOT, b"g", flagged(b"gone"));
     put(&[b"a"], b"b", Element::empty_tree());
     put(&[b"a"], b"i", item(b"in a"));
     put(&[b"a", b"b"], b"i", item(b"in b"));
@@ -55,22 +60,171 @@ fn build(db: &GroveDb, grove_version: &GroveVersion) {
 /// The elements that every test here reads from both groves at its end.
 const HOSTS: &[(&[&[u8]], &[u8])] = &[(&[b"a"], b"b"), (&[], b"a"), (&[], b"d")];
 
-/// Asks for a finalize of `tx` as a callback of a call on it does. It is
-/// refused for nothing, and the marks stand as they stood.
+fn is_the_refusal<T: std::fmt::Debug>(asked: &str, result: &Result<T, Error>) {
+    assert!(
+        matches!(
+            result,
+            Err(Error::NotSupported(said)) if said.contains("from inside a callback")
+        ),
+        "{asked}: {result:?}"
+    );
+}
+
+/// Asks for a finalize of `tx` and for a write of it as a callback of a
+/// call on it does. Both are refused for nothing, and the marks stand as
+/// they stood.
 fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
     let marks = super::stop_point_batch_support::marks(db, tx);
     let finalize = db.finalize(tx, &GROVE_V6);
-    assert!(
-        matches!(
-            &finalize.value,
-            Err(Error::NotSupported(said)) if said.contains("calls its caller back")
-        ),
-        "{:?}",
-        finalize.value
-    );
+    is_the_refusal("a finalize", &finalize.value);
     assert_eq!(finalize.cost, OperationCost::default());
+    let write = db.insert(
+        &[b"d" as &[u8]],
+        b"w",
+        item(b"w"),
+        None,
+        Some(tx),
+        &GROVE_V6,
+    );
+    is_the_refusal("an insert", &write.value);
+    assert_eq!(write.cost, OperationCost::default());
     assert_eq!(super::stop_point_batch_support::marks(db, tx), marks);
     asked.set(asked.get() + 1);
+}
+
+/// The write that is built with the dump and the load alone, asked as
+/// those of [`writes_refused_inside`] are.
+fn with_the_dump_alone(
+    db: &GroveDb,
+    tx: Option<&Transaction>,
+) -> Vec<(&'static str, Result<(), Error>)> {
+    #[cfg(feature = "unsafe-dump-load")]
+    let asked = {
+        let a: &[&[u8]] = &[b"a"];
+        let replaced =
+            db.replace_subtree_root(a, b"b", Element::empty_tree(), [0; 32], tx, &GROVE_V6);
+        vec![("replace_subtree_root", replaced.unwrap())]
+    };
+    #[cfg(not(feature = "unsafe-dump-load"))]
+    let asked = {
+        let _ = (db, tx);
+        Vec::new()
+    };
+    asked
+}
+
+/// Every write of GroveDB that takes a transaction of its caller's, asked
+/// of `tx` as a callback of a call on it does: each is refused. Gives how
+/// many were asked.
+fn writes_refused_inside(db: &GroveDb, tx: &Transaction) -> usize {
+    let v = &GROVE_V6;
+    let a: &[&[u8]] = &[b"a"];
+    let given = db.give_boundary(&path(&[b"d"]), tx, &GROVE_V6);
+    let tx = Some(tx);
+    let new = || item(b"new");
+    let ops = || vec![insert(a, b"n", new())];
+    let b: &[&[u8]] = &[b"a", b"b"];
+    let to_a = DeleteUpTreeOptions {
+        stop_path_height: Some(1),
+        ..Default::default()
+    };
+    let dont_check = BackwardsReferences::DontCheck;
+    let asked: Vec<(&str, Result<(), Error>)> = vec![
+        ("insert", db.insert(a, b"n", new(), None, tx, v).unwrap()),
+        (
+            "insert_if_not_exists",
+            (db.insert_if_not_exists(a, b"n", new(), tx, v).unwrap()).map(drop),
+        ),
+        (
+            "insert_if_changed_value",
+            (db.insert_if_changed_value(a, b"n", new(), tx, v).unwrap()).map(drop),
+        ),
+        ("delete", db.delete(a, b"i", None, tx, v).unwrap()),
+        (
+            "delete_if_empty_tree",
+            db.delete_if_empty_tree(a, b"b", tx, v).unwrap().map(drop),
+        ),
+        (
+            "delete_up_tree_while_empty",
+            (db.delete_up_tree_while_empty(b, b"i", &to_a, tx, v)
+                .unwrap())
+            .map(drop),
+        ),
+        (
+            "delete_with_sectional_storage_function",
+            (db.delete_with_sectional_storage_function(
+                a.into(),
+                b"i",
+                None,
+                tx,
+                &mut not_sectioned,
+                v,
+            ))
+            .unwrap(),
+        ),
+        ("clear_subtree", db.clear_subtree(a, None, tx, v).map(drop)),
+        ("apply_batch", db.apply_batch(ops(), None, tx, v).unwrap()),
+        (
+            "apply_partial_batch",
+            (db.apply_partial_batch(ops(), None, |_, _| Ok(vec![]), tx, v)).unwrap(),
+        ),
+        (
+            "apply_operations_without_batching",
+            (db.apply_operations_without_batching(ops(), None, tx, v)).unwrap(),
+        ),
+        (
+            "mmr_tree_append",
+            (db.mmr_tree_append(a, b"m", vec![1], tx, v).unwrap()).map(drop),
+        ),
+        (
+            "bulk_append",
+            db.bulk_append(a, b"m", vec![1], tx, v).unwrap().map(drop),
+        ),
+        (
+            "dense_tree_insert",
+            (db.dense_tree_insert(a, b"m", vec![1], tx, v).unwrap()).map(drop),
+        ),
+        (
+            "commitment_tree_insert",
+            (db.commitment_tree_insert_raw(a, b"m", [1; 32], [2; 32], [3; 32], vec![4], tx, v))
+                .unwrap()
+                .map(drop),
+        ),
+        (
+            "private_document_store_insert",
+            (db.private_document_store_insert(a, b"m", vec![1], tx, v)
+                .unwrap())
+            .map(drop),
+        ),
+        (
+            "insert_into_count_indexed_tree",
+            (db.insert_into_count_indexed_tree(a, b"n", new(), tx, v)).unwrap(),
+        ),
+        (
+            "delete_from_count_indexed_tree",
+            (db.delete_from_count_indexed_tree(a, b"n", tx, v).unwrap()).map(drop),
+        ),
+        (
+            "reconcile_indexed_tree_secondaries",
+            db.reconcile_indexed_tree_secondaries(a, tx, v).unwrap(),
+        ),
+        (
+            "convert_to_big_sum_tree",
+            db.convert_to_big_sum_tree(a, b"b", tx, v).unwrap(),
+        ),
+        (
+            "drop_flat_subtree",
+            db.drop_flat_subtree(a, b"b", dont_check, tx, v).unwrap(),
+        ),
+        ("give_boundary", given),
+    ];
+    let asked: Vec<_> = (asked.into_iter())
+        .chain(with_the_dump_alone(db, tx))
+        .collect();
+    for (asked, result) in &asked {
+        is_the_refusal(asked, result);
+    }
+    asked.len()
 }
 
 fn not_sectioned(
@@ -146,34 +300,18 @@ fn a_finalize_from_inside_the_caller_of_a_partial_batch_is_refused() {
     }
 }
 
-/// The same after a write that the caller makes in the callback, into a
-/// Merk under the one the first segment changed: that write stops at its
-/// own Merk, and the finalize after it is refused all the same.
+/// From inside a callback a transaction is read and no more: every write
+/// that takes a transaction of its caller's is refused there, and the
+/// batch it was asked from is applied as if it had not been asked.
 #[test]
-fn a_finalize_from_inside_the_caller_of_a_partial_batch_is_refused_after_a_write_of_the_caller() {
+fn a_write_from_inside_a_callback_is_refused() {
     let groves = Groves::built_by(build);
-    let carried_tx = groves.carried.start_transaction();
-    let stopped_tx = groves.stopped.start_transaction();
-    let ops = || vec![insert(&[b"a"], b"k", item(b"first"))];
-    let below = |db: &GroveDb, tx: &Transaction, grove_version: &GroveVersion| {
-        (db.insert(
-            &[b"a" as &[u8], b"b"],
-            b"m",
-            item(b"second"),
-            None,
-            Some(tx),
-            grove_version,
-        ))
-        .unwrap()
-        .expect("the write of the caller");
-    };
-    let carried = &groves.carried;
-    carried
+    let (carried_tx, stopped_tx) = with_a_write_that_stopped(&groves);
+    let ops = || vec![insert(&[b"a"], b"k2", item(b"second"))];
+    (groves.carried)
         .apply_partial_batch(ops(), None, |_, _| Ok(vec![]), Some(&carried_tx), &GROVE_V5)
         .unwrap()
         .expect("the partial batch of grove version 5");
-    below(carried, &carried_tx, &GROVE_V5);
-
     let asked = Cell::new(0);
     let stopped = &groves.stopped;
     stopped
@@ -181,8 +319,11 @@ fn a_finalize_from_inside_the_caller_of_a_partial_batch_is_refused_after_a_write
             ops(),
             None,
             |_, _| {
-                below(stopped, &stopped_tx, &GROVE_V6);
-                refused_inside(stopped, &stopped_tx, &asked);
+                asked.set(writes_refused_inside(stopped, &stopped_tx));
+                // What is read from inside the callback is read.
+                (stopped.get(&[b"a" as &[u8], b"b"], b"k", Some(&stopped_tx), &GROVE_V6))
+                    .unwrap()
+                    .expect("a read from inside the callback");
                 Ok(vec![])
             },
             Some(&stopped_tx),
@@ -190,7 +331,10 @@ fn a_finalize_from_inside_the_caller_of_a_partial_batch_is_refused_after_a_write
         )
         .unwrap()
         .expect("the partial batch is applied");
-    assert_eq!(asked.get(), 1);
+    assert_eq!(
+        asked.get(),
+        22 + usize::from(cfg!(feature = "unsafe-dump-load"))
+    );
     assert_eq!(
         as_set(groves.marks(&stopped_tx)),
         set_of(&[&[b"a"], &[b"a", b"b"]])
@@ -277,6 +421,61 @@ fn a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused() {
     groves.end_alike(carried_tx, stopped_tx, HOSTS);
 }
 
+/// The callbacks of a batch in two segments for flags and for a removal
+/// are its caller's as those of any batch, and so is the one between its
+/// segments.
+#[test]
+fn a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused() {
+    let groves = Groves::built_by(build);
+    let (carried_tx, stopped_tx) = with_a_write_that_stopped(&groves);
+    let ops = || {
+        vec![
+            insert(ROOT, b"f", flagged(b"a longer value")),
+            QualifiedGroveDbOp::delete_op(vec![], b"g".to_vec()),
+        ]
+    };
+    (groves.carried)
+        .apply_partial_batch_with_element_flags_update(
+            ops(),
+            None,
+            flags_as_they_are,
+            not_sectioned,
+            |_, _| Ok(vec![]),
+            Some(&carried_tx),
+            &GROVE_V5,
+        )
+        .unwrap()
+        .expect("the partial batch of grove version 5");
+    let (for_flags, for_a_removal, between) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    let stopped = &groves.stopped;
+    stopped
+        .apply_partial_batch_with_element_flags_update(
+            ops(),
+            None,
+            |_: &StorageCost, _: Option<ElementFlags>, _: &mut ElementFlags| {
+                refused_inside(stopped, &stopped_tx, &for_flags);
+                Ok(false)
+            },
+            |flags: &mut ElementFlags, key_bytes: u32, value_bytes: u32| {
+                refused_inside(stopped, &stopped_tx, &for_a_removal);
+                not_sectioned(flags, key_bytes, value_bytes)
+            },
+            |_, _| {
+                refused_inside(stopped, &stopped_tx, &between);
+                Ok(vec![])
+            },
+            Some(&stopped_tx),
+            &GROVE_V6,
+        )
+        .unwrap()
+        .expect("the partial batch is applied");
+    assert!(for_flags.get() > 0, "the caller was asked for flags");
+    assert!(for_a_removal.get() > 0, "the caller was asked to split");
+    assert_eq!(between.get(), 1);
+    assert_eq!(as_set(groves.marks(&stopped_tx)), set_of(&[&[b"a", b"b"]]));
+    groves.end_alike(carried_tx, stopped_tx, HOSTS);
+}
+
 /// A delete asks its caller how the bytes of the removal are split, with
 /// the nodes it changed not applied.
 #[test]
@@ -355,4 +554,76 @@ fn a_call_that_calls_back_is_noted_while_it_runs_where_writes_stop() {
     assert_eq!(replaced(Some(&tx), &GROVE_V5), (false, 0));
     assert_eq!(replaced(Some(&other), &GROVE_V6), (false, 1));
     assert_eq!(replaced(None, &GROVE_V6), (false, 0));
+}
+
+/// The `.rs` files under `directory`, but for the tests.
+fn sources(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(directory).expect("a directory of the source") {
+        let path = entry.expect("an entry of the source").path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name != "tests" && !name.ends_with("_tests") {
+                sources(&path, found);
+            }
+        } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+            found.push(path);
+        }
+    }
+}
+
+/// A write that takes a transaction of its caller's takes it up with
+/// `TxRef::new`, which starts one where it was given none. The check is of
+/// the source: wherever an operation takes a transaction up so, it asks
+/// first whether a callback runs on it, or notes its own callbacks, which
+/// asks the same. An operation that is added without it fails here.
+#[test]
+fn every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it() {
+    // Taken up with nothing asked beside it: a clear, whose dispatcher
+    // asks before either version; a record beside the trees, which no call
+    // holds and which is given no grove version; and a read.
+    let asked_elsewhere = [
+        "operations/delete/clear_subtree/v0.rs",
+        "operations/delete/clear_subtree/v1.rs",
+        "operations/auxiliary.rs",
+        "element/local_offset_read.rs",
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    let (mut asking, mut elsewhere) = (0, 0);
+    for file in files {
+        let name = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(&file).expect("a file of the source");
+        let lines: Vec<&str> = text.lines().collect();
+        for (number, line) in lines.iter().enumerate() {
+            if !line.contains("TxRef::new(") || line.trim_start().starts_with("//") {
+                continue;
+            }
+            if asked_elsewhere.contains(&name.as_str()) {
+                elsewhere += 1;
+                continue;
+            }
+            let around = &lines[number.saturating_sub(8)..(number + 4).min(lines.len())];
+            assert!(
+                around.iter().any(|near| {
+                    near.contains("refuse_inside_a_callback(") || near.contains("calling_back(")
+                }),
+                "{name}:{}: a transaction is taken up for a write with no callback asked for",
+                number + 1
+            );
+            asking += 1;
+        }
+    }
+    assert_eq!(
+        (asking, elsewhere),
+        (18, 5),
+        "the places the source was read at"
+    );
+    let dispatcher = std::fs::read_to_string(root.join("operations/delete/clear_subtree/mod.rs"))
+        .expect("the dispatcher of a clear");
+    assert!(dispatcher.contains("refuse_inside_a_callback("));
 }

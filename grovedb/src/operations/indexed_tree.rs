@@ -833,6 +833,9 @@ impl<E: Engine> GroveDb<E> {
             .wrap_with_cost(cost);
         }
 
+        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let probe_batch = E::Batch::default();
         let primary_merk = cost_return_on_error!(
@@ -996,6 +999,9 @@ impl<E: Engine> GroveDb<E> {
             .wrap_with_cost(cost);
         }
 
+        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let probe_batch = E::Batch::default();
         let primary_merk = cost_return_on_error!(
@@ -1205,6 +1211,9 @@ impl<E: Engine> GroveDb<E> {
 
         let path: SubtreePath<B> = path.into();
         let batch = E::Batch::default();
+        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let tx_ref = tx.as_ref();
 

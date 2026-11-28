@@ -318,7 +318,7 @@ pub type Transaction<'db, E = DefaultEngine> = <E as Engine>::Transaction<'db>;
 pub type TransactionArg<'db, 'a, E = DefaultEngine> = Option<&'a Transaction<'db, E>>;
 ```
 
-`calls` is in memory alone: the calls that call their caller back and have not returned, by which a finalize from inside one is refused ([stop-points.md](stop-points.md), section 2).
+`calls` is in memory alone: the transactions that a callback of a caller is running on, by which a write and a finalize from inside one are refused ([stop-points.md](stop-points.md), section 2).
 
 `GroveDb`, `Transaction<'db>` and `TransactionArg<'db, 'a>` with no engine named are what they were: `GroveDb<RocksDbEngine>`, `Tx<'db>` and `Option<&'a Tx<'db>>`. Platform builds against this branch with no change to its source.
 

@@ -51,6 +51,9 @@ impl<E: Engine> GroveDb<E> {
     {
         let path: SubtreePath<B> = path.into();
         let mut cost = OperationCost::default();
+        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
 
         // 1. Validate the element at path/key is an MmrTree
