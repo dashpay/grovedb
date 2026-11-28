@@ -376,6 +376,12 @@ fn both_end_in_one_grove(steps: &[Step]) -> Result<(), TestCaseError> {
         );
     }
     prop_assert_eq!(&found[1], &found[0]);
+    #[cfg(grovedb_test_engine = "lignin")]
+    for (db, version) in [(&carried_db, &GROVE_V5), (&stopped_db, &GROVE_V6)] {
+        let mut rules = grovedb_merk::store::lignin::hash::MerkHashRules::for_check(version);
+        let report = db.engine().database().verify(Some(&mut rules));
+        prop_assert!(report.is_sound(), "{:#?}", report.findings);
+    }
     prop_assert_eq!(
         stopped_db.root_hash(None, &GROVE_V6).unwrap().unwrap(),
         carried_db.root_hash(None, &GROVE_V5).unwrap().unwrap()
@@ -383,10 +389,9 @@ fn both_end_in_one_grove(steps: &[Step]) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-/// For each kind of tree, sequences that write the trees of that kind and
-/// of the kind after it, three levels deep.
-#[test]
-fn a_sequence_of_writes_that_stop_ends_in_the_grove_of_the_same_writes_carried_one_by_one() {
+/// Runs generated sequences for each kind of tree: they write the trees of
+/// that kind and of the kind after it, three levels deep.
+fn sequences_end_in_one_grove() {
     for kind in 0..KINDS {
         let config = ProptestConfig {
             cases: 24,
@@ -401,4 +406,21 @@ fn a_sequence_of_writes_that_stop_ends_in_the_grove_of_the_same_writes_carried_o
             panic!("the trees of kind {kind}: {failed}");
         }
     }
+}
+
+#[test]
+fn a_sequence_of_writes_that_stop_ends_in_the_grove_of_the_same_writes_carried_one_by_one() {
+    sequences_end_in_one_grove();
+}
+
+/// On LigninDB a write that stops is applied once more where the tree
+/// pages found no room for the root of its Merk, with the element that
+/// hosts the Merk held (`docs/lignindb/stop-points.md`, section 8). Here
+/// every write that stops holds that element from its first application:
+/// the sequences end in the same grove, and in a store that the physical
+/// checker finds sound.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_sequence_of_writes_that_stop_and_hold_their_elements_ends_in_the_same_grove() {
+    crate::engine::lignin::holding_from_the_start(sequences_end_in_one_grove);
 }

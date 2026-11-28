@@ -170,7 +170,7 @@ impl Gone {
     pub(super) fn leaves_out(&self, refused: LigninEntryRefused) -> bool {
         match refused {
             LigninEntryRefused::NotEntered(subtree) => self.left_out.contains(&subtree),
-            LigninEntryRefused::EnteredOtherwise(_) => false,
+            LigninEntryRefused::EnteredOtherwise(_) | LigninEntryRefused::NoRoom => false,
         }
     }
 

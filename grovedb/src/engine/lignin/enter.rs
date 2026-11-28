@@ -513,6 +513,7 @@ impl Owed {
                 !stated(subtree) && (self.found.contains(&subtree) || self.enters.iter().any(hosts))
             }
             LigninEntryRefused::EnteredOtherwise(subtree) => stated(subtree),
+            LigninEntryRefused::NoRoom => false,
         }
     }
 }
@@ -687,10 +688,13 @@ pub(super) fn owed(
                     let written = parts.iter().rposition(|part| part.writes_merk(&own));
                     // A Merk that the group stops at is named by the node
                     // of its element at the finalize, which is a later
-                    // write: its host is marked pending until then
+                    // write: its host is marked pending until then, and
+                    // nothing is said of it here
                     // ([`stopped`](super::stopped)).
-                    let named_later = stopping.contains(&own);
-                    let late = |at: &usize| !named_later && named.is_none_or(|named| named < *at);
+                    if stopping.contains(&own) {
+                        continue;
+                    }
+                    let late = |at: &usize| named.is_none_or(|named| named < *at);
                     let Some(late) = written.filter(late) else {
                         owed.apart.push(host.clone());
                         continue;

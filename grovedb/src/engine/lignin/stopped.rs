@@ -48,11 +48,13 @@ use grovedb_costs::cost_model::Keyspace;
 use grovedb_merk::store::lignin::{
     LigninHost, LigninNodeStore, LigninOutcome, LigninSettled, LigninSubtree, LigninView,
 };
-use grovedb_storage::{Error, FlatStore};
+use grovedb_path::SubtreePath;
+use grovedb_storage::{prefix::build_prefix, Error, FlatStore};
 
 use super::{
     enter::{hosting_of, Hosting},
     error::{failed, merk_error},
+    over::prefix_under,
 };
 use crate::propagation::record::{Boundary, BOUNDARY_KEY};
 
@@ -72,6 +74,12 @@ pub(super) struct Stops {
     pub(super) carried: Vec<LigninHost>,
     /// The hosts whose mark is taken off once the group is applied.
     caught_up: Vec<Host>,
+}
+
+/// The prefix of the subtree at `path`.
+fn prefix_of(path: &[Vec<u8>]) -> [u8; 32] {
+    let segments: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+    build_prefix(SubtreePath::from(segments.as_slice())).value
 }
 
 fn boundary(bytes: &[u8]) -> Result<Boundary, Error> {
@@ -141,6 +149,51 @@ pub(super) fn look(view: LigninView<'_>, parts: &[LigninSettled]) -> Result<Stop
         }
     }
     Ok(stops)
+}
+
+/// What each element on the way up from a Merk that the group stops at
+/// hosts, by position, as the group leaves the element: the element that
+/// hosts the Merk of the host, and so on up to the root of the grove. A
+/// batch that holds the hosts of the Merks it stops at
+/// ([`LigninSettled::hold_hosts`]) puts again nodes of the Merks above
+/// them, and a node of the batch that hosts such a Merk names it. An
+/// element that the group removes, and one that is no tree, hosts nothing
+/// that is said here. The path of a Merk is the one its handle was
+/// opened by; a Merk whose handle was told none has nothing said above
+/// it.
+pub(super) fn above(
+    view: LigninView<'_>,
+    parts: &[LigninSettled],
+    stopping: &BTreeSet<[u8; 32]>,
+) -> Result<Vec<LigninHost>, Error> {
+    let mut said: BTreeMap<Host, LigninHost> = BTreeMap::new();
+    for merk in stopping {
+        let Some(path) = parts.iter().find_map(|part| part.path(merk)) else {
+            continue;
+        };
+        // The Merk at `path[..depth]` is hosted by the element under
+        // `path[depth - 1]` of the Merk at `path[..depth - 1]`.
+        for depth in (1..path.len()).rev() {
+            let (key, above) = (&path[depth - 1], &path[..depth - 1]);
+            let at = (prefix_of(above), key.clone());
+            if said.contains_key(&at) {
+                break;
+            }
+            let own = prefix_under(above, key);
+            let host = LigninHost {
+                subtree: at.0,
+                key: key.clone(),
+                hosted: vec![own],
+            };
+            let hosted = match hosting_of(view, parts, &host, own)? {
+                Hosting::Many(hosted) => hosted.into_iter().map(|(merk, _)| merk).collect(),
+                Hosting::One(Some(tree)) if !tree.uses_non_merk_data_storage() => vec![own],
+                Hosting::One(_) | Hosting::Nothing => continue,
+            };
+            said.insert(at, LigninHost { hosted, ..host });
+        }
+    }
+    Ok(said.into_values().collect())
 }
 
 impl Stops {

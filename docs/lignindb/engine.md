@@ -76,7 +76,7 @@ The read rules are those of [`transactions.md`, section 4](transactions.md#4-wha
     - A page that is skipped to by count within a branch (`prove_local_count_offset_layer_v1`) hands the snapshot on, and its references are read in it.
 
     On RocksDB a read transaction reads the latest committed state, so the first two can read a target that was committed after the snapshot was taken.
-- `commit_transaction` takes the transaction by value: a commit ends it whether it succeeds or not (CM6). The two commits CM1 refuses with the transaction left open do not reach the trait as it is. A scope borrows its transaction, so a transaction with an open scope cannot be handed to a commit. Pending marks and `NotFinalized` (SC9) belong to iteration two, and GROVE-11 adds them with whatever lets the caller keep the transaction.
+- `commit_transaction` takes the transaction by value: a commit ends it whether it succeeds or not (CM6). The two commits CM1 refuses with the transaction left open do not reach the trait as it is. A scope borrows its transaction, so a transaction with an open scope cannot be handed to a commit. From grove version 6 a transaction can hold pending marks (SC9). GroveDB refuses the commit of a transaction that is not finalized before it hands the transaction to the engine (`Error::NotFinalized`), and the transaction is over, as after any commit that fails: `GroveDb::is_finalized` says beforehand whether a commit is taken ([stop-points.md](stop-points.md), sections 4 and 8). The engine's own refusal of such a commit (CM1) is not reached through the trait.
 - Savepoints form a stack. `rollback_to_savepoint` undoes every write since the newest savepoint and removes it. There is no operation that removes a savepoint without undoing.
 
 ### Commit errors
@@ -667,6 +667,17 @@ What this leaves to later tasks:
 - **Append-only trees** (GROVE-04). No chain of `tests/nested.rs` holds one. An append is carried up from a tree of each kind in the fifth and in the third of five trees by the histories `the_root_hash_follows_an_append_to_.._five_trees_deep` of `tests/append_only.rs`.
 - **Indexed trees** (GROVE-04). No chain of `tests/nested.rs` holds an indexed tree. The steps of `propagate_changes_inner` for an indexed primary and its secondaries are compared with RocksDB by the histories of `tests/indexed.rs`, which are not five levels deep ([An indexed tree hosts several Merks](#an-indexed-tree-hosts-several-merks)).
 - **The delete of a tree that holds elements** propagates as any delete does, and is compared with RocksDB by the histories of `tests/deletes.rs` ([A subtree leaves with its element](#a-subtree-leaves-with-its-element)).
+
+### A write that stops below its element
+
+GROVE-11. From grove version 6 the steps of [Root-hash propagation](#root-hash-propagation) end at a stop point: an operation writes the Merk it changed and not the element that hosts it, and a finalize writes the elements on the way up once ([stop-points.md](stop-points.md)). GroveDB stages what such a write left in a record of the subtree's own meta column, the boundary, through a handle that names the element. The engine reads that record in the group it is handed, as it reads a pending-drop record (`engine::lignin::stopped`), and adds no call to the trait for it. [stop-points.md](stop-points.md), section 8, says what it does with it:
+
+- the element of a Merk that a group stops at is marked pending (`transactions.md` SC9) from before the group is applied until a group puts its boundary as carried or removes it;
+- such a Merk is handed over anchored, in a group of two batches as in a group of one (`LigninSettled::stop_at`), and a group of several batches is not refused because none of them puts the element's node;
+- a group that the tree pages refuse for a page with no room is applied once more with its batches holding the elements of the Merks they stop at (`LigninSettled::hold_hosts`), and with what each element on the way up to the root of the grove hosts said of it (`stopped::above`);
+- a move that names a subtree in which an element was marked at any point of the transaction is refused, after the finalize too.
+
+On grove versions 1 to 5 no boundary is written, and a group is applied as before.
 
 ### An indexed tree hosts several Merks
 

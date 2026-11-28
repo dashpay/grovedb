@@ -40,6 +40,17 @@
 //! bulk loader filled, and the write that names the Merk holds the
 //! element in the same way. [`restored_alike`] restores a tree that
 //! holds many trees between the two engines.
+//!
+//! From grove version 6 every write stops below the element of the Merk
+//! it changed, and a finalize rewrites the element
+//! (`docs/lignindb/stop-points.md`). The engine hands such a Merk over
+//! anchored, and where the tree pages refuse the group for a page with
+//! no room it applies the group once more with each batch holding the
+//! elements of the Merks it stops at
+//! ([`stopped`](super::super::stopped)). [`alike_stopping`] grows the
+//! roots of a grove that grove version 5 made, whose small Merks are in
+//! the pages of their elements, by writes of grove version 6: an insert,
+//! a batch and a partial batch.
 
 use std::{cell::RefCell, path::Path};
 
@@ -47,10 +58,11 @@ use grovedb_merk::{
     element::insert::ElementInsertToStorageExtensions, proofs::Query,
     store::lignin::hash::MerkHashRules,
 };
-use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
+use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion, GROVE_VERSIONS};
 use lignindb::{Db, Options};
 
 use super::{
+    super::{found_no_room, holding_from_the_start, holds_from_the_start},
     append_only::{check, sound, verified, Answer, History},
     nested::{made_by, number, segments, KINDS},
     sync::{begin, open, Requests, Side, PARTS},
@@ -122,6 +134,14 @@ enum Adds {
     Elsewhere,
     /// An insert into the tree that the first segment wrote into.
     Same,
+    /// An insert of an item into the tree that holds the tree of the
+    /// grown ones: two levels above what the step grows, with nothing
+    /// written between the two.
+    Above,
+    /// A replacement of an item in a tree beside the tree of the grown
+    /// ones, whose element's node hangs under the node of that tree's
+    /// element ([`made`]).
+    Beside,
 }
 
 /// What a history is made of.
@@ -198,6 +218,13 @@ fn made<E: Engine>(h: &mut History<'_, E>, shape: Shape) -> Trees {
         docs.push(key.to_vec());
     }
     put(h, &docs, b"docs", (parent.make)());
+    if matches!(shape.adds, Adds::Beside) {
+        // Its key is before `docs`, which is before `fill` and `paid`:
+        // the node of its element is put under the node of `docs`.
+        put(h, &docs, b"bank", Element::empty_tree());
+        let bank = [docs.clone(), vec![b"bank".to_vec()]].concat();
+        put(h, &bank, b"note", Element::new_item(vec![0; 8]));
+    }
     docs.push(b"docs".to_vec());
     let trees = Trees { docs, fill, paid };
     put(h, &trees.docs, b"x", Element::empty_tree());
@@ -417,6 +444,19 @@ fn step(v: &GroveVersion, shape: Shape, trees: &Trees, round: u8, n: u8) -> Step
                 vec![b'z', round],
                 more,
             )]
+        }
+        Adds::Beside => {
+            let mut bank = trees.docs.clone();
+            *bank.last_mut().expect("the tree of the grown ones") = b"bank".to_vec();
+            let note = Element::new_item(vec![round; 8]);
+            vec![Op::replace_op(bank, b"note".to_vec(), note)]
+        }
+        Adds::Above => {
+            let holds = trees.docs[..trees.docs.len() - 1].to_vec();
+            let item = Element::new_item(vec![round; 4]);
+            // Before every key of that tree, and so past the element of
+            // the tree of the grown ones or beside it.
+            vec![Op::insert_or_replace_op(holds, vec![b'B', round, n], item)]
         }
     };
     Step {
@@ -1611,4 +1651,307 @@ fn a_restore_that_commits_in_parts_names_many_trees_as_one_that_commits_once() {
     assert!(target.has_incomplete_restore().expect("a read of the mark"));
     drop(target);
     LigninEngine::check_incomplete(dir.path(), v);
+}
+
+/// How a history on grove version 6 makes the write that grows a root.
+#[derive(Clone, Copy, Debug)]
+enum Stopped {
+    /// An insert with no batch.
+    Insert,
+    /// One batch: the operation of the step and what the step adds.
+    Batch,
+    /// A partial batch that pauses at the level of the grown trees, and
+    /// to which the caller adds what the step adds.
+    Partial,
+}
+
+/// The history of writes that stop: the trees of `shape` with `fill`
+/// beside them are made on grove version 5, where every write carries to
+/// the root of the grove and the root of a small Merk is in the page of
+/// its element, and each tree is then grown [`ROUNDS`] times on grove
+/// version 6, where the write stops at the Merk it changed. With the
+/// answers of the growths and of what is read after them: how many of
+/// the growths the tree pages refuse as a write of the Merk alone, and
+/// how many applications of a group they refused for a page with no room
+/// while a growth was made.
+fn grown_stopping<E: Engine>(
+    db: &GroveDb<E>,
+    shape: Shape,
+    fill: Fill,
+    stopped: Stopped,
+) -> (Vec<Answer>, usize, usize) {
+    let mut carried = History::new(db, &GROVE_V5);
+    let trees = made(&mut carried, shape);
+    filled(&mut carried, &trees, fill);
+    let v = &GROVE_V6;
+    let mut h = History::new(db, v);
+    let (mut full, mut again) = (0, 0);
+    for round in 1..=ROUNDS {
+        for n in 0..TREES {
+            let step = step(v, shape, &trees, round, n);
+            full += usize::from(step.refused_alone(db, &GROVE_V5));
+            let name = format!("round {round} of tree {n}");
+            let before = found_no_room();
+            match stopped {
+                Stopped::Insert => {
+                    let (key, element) = step.root.clone().expect("the step grows a root");
+                    let at = segments(&step.at);
+                    let inserted = db.insert(at.as_slice(), &key, element, None, None, v);
+                    h.write(name, inserted);
+                }
+                Stopped::Batch => {
+                    let ops = [vec![step.op.clone()], step.added.clone()].concat();
+                    h.write(name, db.apply_batch(ops, None, None, v));
+                }
+                Stopped::Partial => {
+                    let pause = step.at.len();
+                    partial(&mut h, &name, vec![step.op.clone()], pause, None, |_| {
+                        step.added.clone()
+                    });
+                }
+            }
+            again += found_no_room() - before;
+        }
+    }
+    read(&mut h, shape, &trees);
+    (h.answers, full, again)
+}
+
+/// Runs [`grown_stopping`] for each of `shapes`, each way of `ways`, on
+/// LigninDB and on RocksDB, twice.
+///
+/// Once as the engine applies a group: the history met a page with no
+/// room, and with `refused` the tree pages refused a group of it for one
+/// and the group was applied all the same. Without `refused` nothing is
+/// held of that: a write that holds another cell of the full page has
+/// something to send away, and the tree pages take it.
+///
+/// And once with every group holding the elements of the Merks it stops
+/// at from its first application ([`holding_from_the_start`]): no group
+/// is refused for a page with no room.
+///
+/// Both times no call of the history failed but a proof, the grove's own
+/// check found nothing, the physical checker reads the database after
+/// its close on the rules of grove version 6, and what each call
+/// answered and cost is what it answered and cost on RocksDB.
+fn alike_stopping(shapes: &[Shape], ways: &[Stopped], refused: bool) {
+    let v = &GROVE_V6;
+    for shape in shapes {
+        let fill = Fill::found(&GROVE_V5, *shape);
+        for way in ways {
+            let grown = |db: &GroveDb<LigninEngine>| grown_stopping(db, *shape, fill, *way);
+            #[cfg(feature = "rocksdb_storage")]
+            let (on_rocksdb, ..) = on::<crate::RocksDbEngine, _>(v, false, |db| {
+                grown_stopping(db, *shape, fill, *way)
+            });
+            for holding in [false, true] {
+                let what = format!("{shape:?} by {way:?}, holding from the start: {holding}");
+                let (on_lignin, full, again) = match holding {
+                    true => holding_from_the_start(|| on::<LigninEngine, _>(v, true, grown)),
+                    false => on::<LigninEngine, _>(v, true, grown),
+                };
+                held(&on_lignin, full, &what);
+                if holding || holds_from_the_start() {
+                    assert_eq!(again, 0, "{what}: a group that holds was refused");
+                } else if refused {
+                    assert!(again > 0, "{what}: no group was applied again");
+                }
+                #[cfg(feature = "rocksdb_storage")]
+                same(&on_lignin, &on_rocksdb, &what);
+            }
+        }
+    }
+}
+
+/// Count trees under a tree, each with one item, in a page with no room:
+/// an insert of a second item on grove version 6, and a batch of one. And
+/// trees whose one item is written with a longer one.
+#[test]
+fn a_write_that_stops_grows_a_root_in_a_page_with_no_room() {
+    let values = Shape {
+        grows: Grows::Values,
+        ..Shape::of(0, 0)
+    };
+    let ways = [Stopped::Insert, Stopped::Batch];
+    alike_stopping(&[Shape::of(0, 3), values], &ways, true);
+}
+
+/// Trees of every kind under a tree of the next kind.
+#[test]
+fn a_write_that_stops_grows_a_root_of_every_kind_of_tree_in_a_page_with_no_room() {
+    let narrow = made_by(&GROVE_VERSIONS[0]);
+    let shapes: Vec<Shape> = (0..KINDS.len())
+        .map(|child| Shape::of((child + 1) % narrow, child))
+        .collect();
+    alike_stopping(&shapes, &[Stopped::Batch], true);
+}
+
+fn adding(adds: Adds) -> Shape {
+    Shape {
+        adds,
+        ..Shape::of(0, 0)
+    }
+}
+
+/// A batch that stops at Merks of two levels: beside the growth it
+/// replaces a sum item in a tree one level up, or inserts into the grown
+/// tree once more.
+#[test]
+fn a_batch_that_stops_at_two_merks_grows_a_root_in_a_page_with_no_room() {
+    let shapes = [adding(Adds::Elsewhere), adding(Adds::Same)];
+    alike_stopping(&shapes, &[Stopped::Batch], true);
+}
+
+/// A batch that also writes a tree beside the tree of the grown ones.
+/// The node above the element of that tree is the element of the tree of
+/// the grown ones, whose Merk the batch hands over with its root kept
+/// where it holds the element of the grown tree: that node is not put
+/// again as a node that keeps what it hosts.
+#[test]
+fn a_batch_that_stops_under_the_node_above_another_element_grows_a_root_in_a_page_with_no_room() {
+    let ways = [Stopped::Batch, Stopped::Partial];
+    alike_stopping(&[adding(Adds::Beside)], &ways, true);
+}
+
+/// A batch that also inserts into the tree two levels above the grown
+/// one, with nothing written between the two. It writes cells of the
+/// full page itself, so the tree pages have something to send away and
+/// take the batch. Where it holds its elements, the node that it puts
+/// on the way to its insert can be the one that hosts the Merk of the
+/// element it holds: that node names the Merk.
+#[test]
+fn a_batch_that_stops_two_levels_apart_grows_a_root_in_a_page_with_no_room() {
+    alike_stopping(&[adding(Adds::Above)], &[Stopped::Batch], false);
+}
+
+/// A partial batch whose first segment grows the root, with nothing
+/// added, with a replacement one level up and with an insert two levels
+/// up: on grove version 6 neither segment writes the element of the
+/// grown tree.
+#[test]
+fn a_partial_batch_that_stops_grows_a_root_in_a_page_with_no_room() {
+    let shapes = [
+        Shape::of(0, 3),
+        adding(Adds::Elsewhere),
+        adding(Adds::Above),
+    ];
+    alike_stopping(&shapes, &[Stopped::Partial], true);
+}
+
+/// How many writes the transaction of a partial batch on grove version 6
+/// is handed, in a grove whose pages have room: the batch inserts into a
+/// tree, pauses right below it, and the caller adds a replacement of a
+/// sum item in another tree. With how many applications of a group the
+/// tree pages refused for a page with no room.
+fn writes_of_a_partial_batch_that_stops(db: &GroveDb<LigninEngine>) -> (usize, usize) {
+    let v = &GROVE_V6;
+    let shape = adding(Adds::Elsewhere);
+    let mut h = History::new(db, v);
+    let trees = made(&mut h, shape);
+    let step = step(v, shape, &trees, 1, 0);
+    let transaction = db.start_transaction();
+    let written = || {
+        let stats = transaction.with_write_transaction(|transaction| transaction.stats());
+        stats.expect("a write transaction").writes
+    };
+    let (before, refused) = (written(), found_no_room());
+    let pause = step.at.len();
+    let through = Some(&transaction);
+    partial(
+        &mut h,
+        "stopped",
+        vec![step.op.clone()],
+        pause,
+        through,
+        |_| step.added.clone(),
+    );
+    let taken = (written() - before, found_no_room() - refused);
+    // The root hash that the history reads after a write is refused
+    // here: the write stopped, and the transaction is not finalized.
+    let failed = |(call, _, answer): &&Answer| call != "root" && answer.starts_with("Err(");
+    let failed: Vec<_> = h.answers.iter().filter(failed).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    (db.finalize(&transaction, v).unwrap()).expect("a finalize");
+    (db.commit_transaction(transaction).unwrap()).expect("a commit");
+    taken
+}
+
+/// A partial batch that stops is handed over as one batch that stops is,
+/// where its pages have room: neither of its two batches holds the
+/// element of a Merk that the group stops at, and the transaction is
+/// handed fewer writes than where they hold them. No application is
+/// refused either way.
+#[test]
+fn a_partial_batch_that_stops_in_a_page_with_room_holds_no_element() {
+    if holds_from_the_start() {
+        return;
+    }
+    let v = &GROVE_V6;
+    let (as_it_is, refused) = on::<LigninEngine, _>(v, true, writes_of_a_partial_batch_that_stops);
+    assert_eq!(refused, 0);
+    let (holding, refused) = holding_from_the_start(|| {
+        on::<LigninEngine, _>(v, true, writes_of_a_partial_batch_that_stops)
+    });
+    assert_eq!(refused, 0);
+    assert!(
+        as_it_is < holding,
+        "{as_it_is} writes, and {holding} holding"
+    );
+}
+
+/// How many trees [`pages_of_small_trees`] makes.
+const SMALL_TREES: u16 = 100;
+
+/// How many tree pages hold [`SMALL_TREES`] trees under one tree on the
+/// grove version `v`, each made by an insert of its own and given two
+/// items by two more, as the physical checker counts them once nothing
+/// waits to be reclaimed.
+fn pages_of_small_trees(v: &GroveVersion) -> u64 {
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = GroveDb::<LigninEngine>::open_with_engine(dir.path()).expect("a database is made");
+    let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+        (db.insert(at, key, element, None, None, v).unwrap()).expect("an element");
+    };
+    insert(&[], b"p", Element::empty_tree());
+    for item in [b"k", b"l"] {
+        for n in 0..SMALL_TREES {
+            let key = n.to_be_bytes();
+            if item == b"k" {
+                insert(&[b"p"], &key, Element::empty_tree());
+            }
+            insert(&[b"p", &key], item, Element::new_item(vec![n as u8; 8]));
+        }
+    }
+    reclaimed(&db);
+    db.flush().expect("a flush");
+    drop(db);
+    census(dir.path(), v).0
+}
+
+/// Where a small Merk is kept (`docs/lignindb/stop-points.md`, section
+/// 8). On grove version 5 a write holds the Merk it changes and the
+/// element above it, and the tree pages keep a small Merk in the page of
+/// its element. A write that stops holds no element, and a finalize
+/// holds no node of the Merk below: a Merk that is first written on
+/// grove version 6 has its root in a page of its own, and stays there.
+/// Where every write that stops holds its element, most are in the page
+/// of their element again. The store is sound each way.
+#[test]
+fn a_small_merk_that_is_first_written_by_a_write_that_stops_keeps_a_page_of_its_own() {
+    if holds_from_the_start() {
+        return;
+    }
+    let trees = u64::from(SMALL_TREES);
+    let carried = pages_of_small_trees(&GROVE_V5);
+    let stopped = pages_of_small_trees(&GROVE_V6);
+    let held = holding_from_the_start(|| pages_of_small_trees(&GROVE_V6));
+    assert!(
+        carried * 10 <= trees,
+        "{carried} tree pages on grove version 5"
+    );
+    assert!(stopped >= trees, "{stopped} tree pages on grove version 6");
+    assert!(
+        held * 2 < stopped,
+        "{held} tree pages with the elements held"
+    );
 }
