@@ -286,6 +286,9 @@ pub(crate) mod observed {
         /// with what the write was charged for the Merk's root and for
         /// the mark.
         pub stopped: Vec<(Path, OperationCost, OperationCost)>,
+        /// Each path that a write took marks at or under, with how many
+        /// it took and what it was charged for them.
+        pub took: Vec<(Path, usize, OperationCost)>,
     }
 
     thread_local! {
@@ -305,6 +308,14 @@ pub(crate) mod observed {
         OBSERVED.with_borrow_mut(|observed| {
             if let Some(observed) = observed {
                 observed.opened.push((path, cost.clone()));
+            }
+        });
+    }
+
+    pub(crate) fn took(path: &[Vec<u8>], marks: usize, charged: &OperationCost) {
+        OBSERVED.with_borrow_mut(|observed| {
+            if let Some(observed) = observed {
+                (observed.took).push((path.to_vec(), marks, charged.clone()));
             }
         });
     }
@@ -408,7 +419,12 @@ pub(crate) fn take_marks_under<E: Engine>(
         for marked in &marked {
             root.meta().delete(mark_key(marked), None).unwrap()?;
         }
-        model.marks_under_a_removed_host().map_err(Error::MerkError)
+        let charged = model
+            .marks_under_a_removed_host()
+            .map_err(Error::MerkError)?;
+        #[cfg(test)]
+        observed::took(path, marked.len(), &charged);
+        Ok(charged)
     };
     match taken() {
         Ok(cost) => Ok(()).wrap_with_cost(cost),

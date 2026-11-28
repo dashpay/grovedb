@@ -160,8 +160,11 @@ fn finalize_into<'db, E: Engine>(
     let batch = E::Batch::default();
     for path in &marked {
         // A boundary that was given and that no write stopped at has
-        // nothing to carry.
-        let Some(boundary) = boundary_at(db, path, transaction)?.filter(|at| at.stopped) else {
+        // nothing to carry. Nor has one that says it was carried: a
+        // finalize rewrote its host and failed before it took the record
+        // away, and what the record holds is of before that carry.
+        let to_carry = |at: &Boundary| at.stopped && !at.carried;
+        let Some(boundary) = boundary_at(db, path, transaction)?.filter(to_carry) else {
             continue;
         };
         // The boundary is put as carried with the write that rewrites the
