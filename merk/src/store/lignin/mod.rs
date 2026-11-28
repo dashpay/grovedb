@@ -738,7 +738,9 @@ impl<'db> LigninNodeStore<'db> {
         let mut hint = self.take_hint(key);
         'node: loop {
             let Some(mut node) = self.held.access.node(prefix, key, hint, with_value)? else {
-                self.held.loose.set(key, false);
+                if self.writes() {
+                    self.held.loose.set(key, false);
+                }
                 return Ok(None);
             };
             if node.record.is_some() {
@@ -798,10 +800,12 @@ impl<'db> LigninNodeStore<'db> {
                     hints.remove(key);
                 }
             };
-            self.held.loose.set(key, node.unlinked);
-            let mut reads = self.held.reads.borrow_mut();
-            reads.entry(NodeKey::new(key)).or_insert(node.location);
-            self.note_tree(key, node.value.as_deref());
+            if self.writes() {
+                self.held.loose.set(key, node.unlinked);
+                let mut reads = self.held.reads.borrow_mut();
+                reads.entry(NodeKey::new(key)).or_insert(node.location);
+                self.note_tree(key, node.value.as_deref());
+            }
             return Ok(Some(node));
         }
     }
@@ -819,6 +823,14 @@ impl<'db> LigninNodeStore<'db> {
         }
         let begins = || change_set.begins_a_merk();
         self.held.began.get().unwrap_or_else(begins)
+    }
+
+    /// Whether a write through the handle can be taken. What a load keeps
+    /// for a write (the first read of a node, the keys of tree elements and
+    /// of unlinked records) is kept only by a handle that can write: every
+    /// write through another is refused, whatever it would have kept.
+    fn writes(&self) -> bool {
+        !matches!(self.held.mode, Mode::ReadOnly | Mode::Deferred(None))
     }
 
     /// Keeps the key of a node that was loaded with the element of a tree
@@ -874,7 +886,9 @@ impl<'db> LigninNodeStore<'db> {
         let value = stored
             .value
             .ok_or(Error::CorruptedState("a node was read with no value"))?;
-        self.note_tree(node.key(), Some(&value));
+        if self.writes() {
+            self.note_tree(node.key(), Some(&value));
+        }
         node.put_read_value(value);
         Ok(())
     }
@@ -932,7 +946,7 @@ impl<'db> LigninNodeStore<'db> {
             change_set.hint(&self.held.hints.borrow(), &self.held.reads.borrow());
             change_set.note_trees(&self.held.trees.borrow(), &self.held.reads.borrow());
         }
-        if own && !matches!(self.held.mode, Mode::ReadOnly | Mode::Deferred(None)) {
+        if own && self.writes() {
             // A removed node is named by its key alone where the write is
             // applied. The handle tells where it last saw the node
             // (`Access::place`). A transaction takes that as a hint for
