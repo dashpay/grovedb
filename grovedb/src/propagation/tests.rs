@@ -649,6 +649,40 @@ fn a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict() {
     }
 }
 
+/// A transaction is written on one grove version from a stop to the
+/// finalize after it. A write of grove version 5 into a subtree that a
+/// write of grove version 6 stopped at opens the subtree by its host,
+/// which is behind, and rewrites the host for its own root. The finalize
+/// then finds the host written since the stop, as by a commit beside the
+/// transaction, and is refused as that conflict: the transaction is not
+/// finalized and not committed.
+#[test]
+fn a_write_of_grove_version_5_after_a_stop_is_found_by_the_finalize() {
+    let db = grove();
+    let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();
+    let tx = db.start_transaction();
+    let at: &[&[u8]] = &[b"a", b"b"];
+    for (key, version) in [(b"k1", &GROVE_V6), (b"k2", &GROVE_V5)] {
+        (db.insert(
+            at,
+            key,
+            Element::new_item(vec![9]),
+            None,
+            Some(&tx),
+            version,
+        ))
+        .unwrap()
+        .expect("the write");
+    }
+    assert_eq!(marked(&db, &tx), [path(at)]);
+    let refused = (db.finalize(&tx, &GROVE_V6).unwrap()).expect_err("the finalize is refused");
+    assert!(refused.is_commit_conflict(), "{refused:?}");
+    assert_eq!(marked(&db, &tx), [path(at)]);
+    let commit = db.commit_transaction(tx).unwrap();
+    assert!(matches!(commit, Err(Error::NotFinalized(_))), "{commit:?}");
+    assert_eq!(db.root_hash(None, &GROVE_V6).unwrap().unwrap(), before);
+}
+
 fn stops(grove_version: &grovedb_version::version::GroveVersion) -> bool {
     super::writes_stop(grove_version).expect("the rules of the grove version")
 }
