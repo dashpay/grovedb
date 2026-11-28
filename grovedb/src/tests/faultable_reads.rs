@@ -296,6 +296,53 @@ pub(crate) fn with_one_failed_drain_step<T>(
     (result, fired)
 }
 
+/// The message of the injected failure of an application.
+pub(crate) const INJECTED_APPLICATION_FAILURE: &str = "injected application failure";
+
+thread_local! {
+    /// How many applications go through before the one that fails, what
+    /// that one is charged, and whether it has failed.
+    static ARMED_APPLICATION: RefCell<Option<(usize, OperationCost, bool)>> =
+        const { RefCell::new(None) };
+}
+
+/// Runs `body` with one application of a group of batches failing in a
+/// [`RefusedReads`] engine, with a storage error and the cost `charged`:
+/// the one after `passes` went through. Nothing of that group is applied.
+/// Also returns whether `body` got as far as that application.
+#[cfg(feature = "full")]
+pub(crate) fn with_one_failed_application<T>(
+    passes: usize,
+    charged: OperationCost,
+    body: impl FnOnce() -> T,
+) -> (T, bool) {
+    let outer = ARMED_APPLICATION.replace(Some((passes, charged, false)));
+    let result = body();
+    let armed = ARMED_APPLICATION.replace(outer);
+    (result, armed.is_some_and(|(.., fired)| fired))
+}
+
+/// What the application that is about to be made is charged for failing,
+/// if it is the armed one. It is counted either way.
+fn failed_application() -> Option<OperationCost> {
+    ARMED_APPLICATION.with_borrow_mut(|armed| {
+        let (passes, charged, fired) = armed.as_mut()?;
+        if *fired {
+            return None;
+        }
+        match passes.checked_sub(1) {
+            Some(left) => {
+                *passes = left;
+                None
+            }
+            None => {
+                *fired = true;
+                Some(charged.clone())
+            }
+        }
+    })
+}
+
 /// The failure of the step of the drain that is about to be made, if it
 /// is the armed one. It is counted either way.
 fn failed_drain_step(step: DrainStep) -> Result<(), StorageError> {
@@ -910,6 +957,12 @@ impl<E: Engine> Engine for RefusedReads<E> {
         group: Self::WriteGroup,
         transaction: &Self::Transaction<'_>,
     ) -> CostResult<Self::Applied, StorageError> {
+        if let Some(cost) = failed_application() {
+            return Err(StorageError::StorageError(
+                INJECTED_APPLICATION_FAILURE.to_owned(),
+            ))
+            .wrap_with_cost(cost);
+        }
         self.0.apply_write_group(group, transaction)
     }
 

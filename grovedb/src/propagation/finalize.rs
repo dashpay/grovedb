@@ -212,8 +212,12 @@ fn finalize_into<'db, E: Engine>(
             (charge.event(model.mark().map_err(Error::MerkError)?)).map_err(Error::MerkError)?;
         }
     }
-    let applied = db.apply_batch(batch, transaction).cost_as_result()?;
-    charge.event(applied).map_err(Error::MerkError)?;
+    // What the engine charged is of the finalize whether or not it took
+    // the batch.
+    let applied = db.apply_batch(batch, transaction);
+    let counted = charge.event(applied.cost).map_err(Error::MerkError);
+    applied.value?;
+    counted?;
     for path in &marked {
         unmark(db, path, transaction)?;
     }

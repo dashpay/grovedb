@@ -572,6 +572,53 @@ fn puts_of_a_host_of_many(
     (written, finalized)
 }
 
+/// A finalize whose batch the engine refuses returns what it was charged
+/// up to there, with what the engine charged the refused application, and
+/// the marks stand: the call is made again and ends in the grove of grove
+/// version 5.
+#[test]
+fn a_finalize_that_fails_returns_what_it_was_charged_and_is_made_again() {
+    use grovedb_costs::OperationCost;
+
+    use crate::tests::{
+        faultable_reads::{with_one_failed_application, RefusedReads},
+        SuiteEngine,
+    };
+
+    let roots = [&GROVE_V5, &GROVE_V6].map(|version| {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let db = crate::GroveDb::<RefusedReads<SuiteEngine>>::open_with_engine(dir.path())
+            .expect("a database");
+        let insert = |path: &[&[u8]], key: &[u8], element: Element, tx| {
+            (db.insert(path, key, element, None, tx, version).unwrap()).expect("an element");
+        };
+        insert(EMPTY, b"a", Element::empty_tree(), None);
+        insert(&[b"a"], b"b", Element::empty_tree(), None);
+        let tx = db.start_transaction();
+        insert(&[b"a", b"b"], b"i", Element::new_item(vec![1]), Some(&tx));
+        if version.protocol_version == GROVE_V6.protocol_version {
+            let refused = OperationCost::with_seek_count(1_000);
+            let (failed, fired) =
+                with_one_failed_application(0, refused, || db.finalize(&tx, version));
+            assert!(fired, "the finalize applies a batch");
+            assert!(failed.value.is_err());
+            assert!(
+                (1_000..1_100).contains(&failed.cost.seek_count),
+                "{:?}",
+                failed.cost
+            );
+            assert!(!db.is_finalized(Some(&tx)).expect("the marks are read"));
+            let again = db.finalize(&tx, version);
+            again.value.expect("the finalize, made again");
+            assert!(again.cost.seek_count < 100, "{:?}", again.cost);
+        }
+        let root = db.root_hash(Some(&tx), version).unwrap().expect("a root");
+        db.commit_transaction(tx).unwrap().expect("the commit");
+        root
+    });
+    assert_eq!(roots[1], roots[0]);
+}
+
 /// An ancestor that eight writes share is handed to the engine eight
 /// times where every write carries to the root, and once, by the
 /// finalize, where the writes stop.

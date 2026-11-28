@@ -484,7 +484,8 @@ impl<E: Engine> GroveDb<E> {
         // The boundary is put by a batch, through a handle that names the
         // host: an engine that keeps an entry of each subtree in use
         // enters one that nothing was written into with it, which a write
-        // through a scope would otherwise read the host for.
+        // through a scope would otherwise read the host for. The mark is
+        // put by the same batch: a subtree has both or neither.
         let batch = E::Batch::default();
         let refs = segments(path);
         {
@@ -498,12 +499,12 @@ impl<E: Engine> GroveDb<E> {
             (handle.meta())
                 .put(BOUNDARY_KEY, &boundary.encode(), None)
                 .unwrap()?;
+            let root = (self.db)
+                .subtree(SubtreePath::empty(), Some(&batch), transaction)
+                .unwrap();
+            root.meta().put(mark_key(path), &[], None).unwrap()?;
         }
         self.db.apply_batch(batch, transaction).unwrap()?;
-        let root = (self.db)
-            .immediate_subtree(SubtreePath::empty(), transaction)
-            .unwrap();
-        root.meta().put(mark_key(path), &[], None).unwrap()?;
         Ok(())
     }
 
