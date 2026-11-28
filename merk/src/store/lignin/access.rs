@@ -20,7 +20,10 @@ use lignin_format::{
     tree_page::{HashField, Side},
     CommitVersion,
 };
-use lignin_tree::{directory::DirectoryError, hash::Stale, node::NodeHandle, value::ValueBuf};
+use lignin_tree::{
+    directory::DirectoryError, fragment::FragmentError, hash::Stale, node::NodeHandle,
+    value::ValueBuf,
+};
 use lignindb::{
     batch::InlineBytes,
     txn::{
@@ -478,7 +481,7 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
     /// each and in their order, and all of them or none. `enters` are
     /// subtrees that are entered or stated anew with them, each with the
     /// part it goes with, besides those the part enters itself. Where the
-    /// transaction refuses a batch with one of the two refusals that
+    /// transaction refuses a batch with one of the refusals that
     /// [`LigninEntryRefused`] names, `entry` is given which.
     fn apply_parts(
         &self,
@@ -508,9 +511,10 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
 /// The entry of a subtree as a transaction found it, where it refused a
 /// batch with one of three refusals of `lignindb::txn::BatchError`:
 /// `NotEntered`, `EnteredOtherwise` and `HungOtherwise`. No other refusal
-/// is told so, also
-/// one that is of an entry: an enter of a subtree as one that is new,
+/// of an entry is told so: an enter of a subtree as one that is new,
 /// where the subtree is entered (`Entered`), is told as an error alone.
+/// And one refusal of the tree pages, which is of no entry: a page with
+/// no room (`NoRoom`).
 ///
 /// The transaction judges a batch on what the batches before it in its
 /// group and its own drops and clears left: a subtree that one of those
@@ -529,10 +533,18 @@ pub enum LigninEntryRefused {
     /// or under another node than a drop of the batch names, or under
     /// none (`HungOtherwise`).
     EnteredOtherwise(Prefix),
+    /// The cell of a root that the write does not hold the element of
+    /// grows in a page with no room for it
+    /// (`lignin_tree::fragment::FragmentError::NoRoom`): the write is one
+    /// that stops below the element. A caller that knows the element has
+    /// the batches hold it and applies them again
+    /// (`LigninSettled::hold_hosts`).
+    NoRoom,
 }
 
 fn entry_refused(error: &TxnError) -> Option<LigninEntryRefused> {
     match error {
+        TxnError::Fragment(FragmentError::NoRoom { .. }) => Some(LigninEntryRefused::NoRoom),
         TxnError::Batch(BatchError::NotEntered { subtree }) => {
             Some(LigninEntryRefused::NotEntered(*subtree.as_bytes()))
         }
@@ -557,6 +569,13 @@ pub(super) trait BatchPart {
     /// where the batch puts it. `None` for a Merk that nothing was said
     /// of.
     fn host_of(&self, merk: Subtree) -> Option<LigninHost>;
+
+    /// Whether the batch holds the elements of its Merks where it is
+    /// applied by itself too, as a batch of a group of several does
+    /// ([`held_by_a_part`]).
+    fn holds(&self) -> bool {
+        false
+    }
 }
 
 /// A read or a write the transaction did not perform. Every failure of the
@@ -1226,8 +1245,8 @@ thread_local! {
 /// only where its write leaves a hash stale, for the bytes of that hash:
 /// a node that is new may state any for one.
 ///
-/// Where the transaction refuses the batch with one of the two refusals
-/// that [`LigninEntryRefused`] names, `entry` is given which.
+/// Where the transaction refuses the batch with one of the refusals that
+/// [`LigninEntryRefused`] names, `entry` is given which.
 pub(super) fn apply_batch(
     scope: &Scope<'_, '_>,
     batch: &Batch<'_>,
@@ -2052,7 +2071,8 @@ impl HeldElements {
 /// its element then names with the same write; and its element can be
 /// the node above another element that is held. `touched` is what the
 /// batches of the group touch up to this one, with it
-/// ([`hosts_of_touched`]).
+/// ([`hosts_of_touched`]), and with them counts the element of each Merk
+/// that the holding itself hands over anchored.
 fn held_by_a_part(
     reads: &impl Reads,
     batch: &Batch<'_>,
@@ -2062,14 +2082,53 @@ fn held_by_a_part(
     let written = |merk: &&MerkWrite<'_>| {
         merk.anchored && !merk.whole && !(merk.nodes.is_empty() && merk.removed.is_empty())
     };
-    let first = batch.merks.iter().filter(written).map(|merk| merk.subtree);
-    held_elements(
-        reads,
-        batch,
-        first,
-        &|merk| part.host_of(merk),
-        Some(touched),
-    )
+    let first: Vec<Subtree> = (batch.merks.iter().filter(written))
+        .map(|merk| merk.subtree)
+        .collect();
+    let host_of = |merk| part.host_of(merk);
+    let mut touched = touched.to_vec();
+    loop {
+        let held = held_elements(
+            reads,
+            batch,
+            first.iter().copied(),
+            &host_of,
+            Some(&touched),
+        )?;
+        // The Merk of a held element that the batch has no change set of
+        // is handed over with its root kept, and anchored where its own
+        // element is not held: the write names that root. A node that is
+        // put again only as the node above another element keeps what it
+        // hosts, and where it hosts such a Merk its cell names the same
+        // root. It is left out as a node that hosts what the batch
+        // touched is, and the elements are looked for again. A batch that
+        // carries every Merk it writes into the Merk above has a change
+        // set of each such Merk, and none is found here: one that stops
+        // below an element can write Merks of two levels with nothing
+        // between them (`tree-layout.md` T3).
+        let mut named_twice = Vec::new();
+        for (added, anchored) in &held.added {
+            if !*anchored {
+                continue;
+            }
+            let entry = read_subtree(reads, added.as_bytes())?;
+            let Some(host) = entry.and_then(|entry| entry.host) else {
+                continue;
+            };
+            let host = (Subtree::new(host.subtree), host.key);
+            let only_above = held.again.iter().any(|again| {
+                let at = (again.subtree, again.node.key.as_slice());
+                again.hosted.is_none() && at == (host.0, host.1.as_slice())
+            });
+            if only_above && !touched.contains(&host) {
+                named_twice.push(host);
+            }
+        }
+        if named_twice.is_empty() {
+            return Ok(held);
+        }
+        touched.extend(named_twice);
+    }
 }
 
 /// Names in the node of the first element of `hosts` the Merks that the
@@ -2104,8 +2163,9 @@ fn name_hosted(scope: &Scope<'_, '_>, hosts: &[LigninHost]) -> Result<(), Error>
 
 /// Applies the batches of `parts` through `scope`, in their order, each
 /// with the subtrees of `enters` that are entered or stated anew with it.
-/// In a group of more than one batch, each batch holds the element of
-/// each Merk whose root can grow where it is ([`held_by_a_part`]).
+/// In a group of more than one batch, and in one whose batch says so
+/// ([`BatchPart::holds`]), each batch holds the element of each Merk
+/// whose root can grow where it is ([`held_by_a_part`]).
 fn apply_parts(
     scope: &Scope<'_, '_>,
     parts: &[&dyn BatchPart],
@@ -2115,7 +2175,7 @@ fn apply_parts(
     if enters.iter().any(|(part, _)| *part >= parts.len()) {
         return Err(refused("subtrees were to be entered with no batch"));
     }
-    let several = parts.len() > 1;
+    let several = parts.len() > 1 || parts.iter().any(|part| part.holds());
     // The nodes that host a subtree which a batch of the group touched.
     let mut touched = Vec::new();
     let mut written = Vec::with_capacity(parts.len());
