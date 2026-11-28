@@ -254,6 +254,10 @@ impl Cursor {
     /// above it 257: no way from a root to a node is longer.
     pub const MAX_DEPTH: usize = u8::MAX as usize + 2;
 
+    /// The room a cursor's way down is opened with, so that a way down a
+    /// Merk of a few million nodes does not grow it.
+    const USUAL_DEPTH: usize = 32;
+
     /// A cursor over the Merk whose root is at `root`, at the version of
     /// `reader` and under its lease. `None` is a Merk with no node.
     ///
@@ -268,7 +272,7 @@ impl Cursor {
             root,
             at: reader.at(),
             lease: reader.lease(),
-            way: Vec::new(),
+            way: Vec::with_capacity(Self::USUAL_DEPTH),
             here: None,
             key: Vec::new(),
             sought: Vec::new(),
