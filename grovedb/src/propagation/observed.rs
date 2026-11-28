@@ -28,6 +28,7 @@ thread_local! {
 
 /// Runs `body`, and answers with it what it opened and where it
 /// stopped.
+#[cfg(feature = "full")]
 pub(crate) fn observing<T>(body: impl FnOnce() -> T) -> (T, Observed) {
     let before = OBSERVED.replace(Some(Observed::default()));
     let answer = body();

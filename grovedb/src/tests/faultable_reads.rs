@@ -480,6 +480,7 @@ thread_local! {
 /// [`RefusedReads`], in any subtree. A node that a commit of a Merk writes
 /// is put once in that commit's change set, whichever of its parts
 /// changed.
+#[cfg(feature = "full")]
 pub(crate) fn with_counted_puts<T>(
     body: impl FnOnce() -> T,
 ) -> (T, std::collections::BTreeMap<Vec<u8>, usize>) {
