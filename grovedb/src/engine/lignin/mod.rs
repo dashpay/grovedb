@@ -618,15 +618,15 @@ impl std::fmt::Debug for LigninTransaction<'_> {
 
 impl<'db> LigninTransaction<'db> {
     /// Refuses a write of the transaction from inside a callback of a
-    /// call of `GroveDb` on it (`propagation::in_flight`). The view of a
-    /// write scope is asked by the transaction its scope is of, which it
-    /// was told at its open, and any other transaction by its own place.
+    /// call of `GroveDb` on it (`propagation::in_flight`). A call notes
+    /// the transaction it was handed. For the view of a write scope that
+    /// is the view, where the call was made through it, or the
+    /// transaction its scope is of, which the view was told at its open:
+    /// it is asked by both.
     fn not_inside_a_callback(&self) -> Result<(), Error> {
-        let noted_at = match self.scope_of {
-            0 => crate::propagation::in_flight::place(self),
-            of => of,
-        };
-        match crate::propagation::callback_runs_at(noted_at) {
+        let own = crate::propagation::in_flight::place(self);
+        let of_a_scope = self.scope_of != 0 && crate::propagation::callback_runs_at(self.scope_of);
+        match of_a_scope || crate::propagation::callback_runs_at(own) {
             true => Err(Error::NotSupported(
                 crate::propagation::INSIDE_A_CALLBACK.to_owned(),
             )),
@@ -1359,6 +1359,27 @@ impl Engine for LigninEngine {
     {
         transaction.not_inside_a_callback()?;
         restore::adopt(transaction.view(), path)
+    }
+
+    /// What the trait provides, asked first whether a callback runs: a
+    /// batch that is refused is not settled, which reads and is charged.
+    fn apply_batch(
+        &self,
+        batch: LigninBatch,
+        transaction: &LigninTransaction<'_>,
+    ) -> CostResult<LigninApplied, Error> {
+        let mut cost = OperationCost::default();
+        if let Err(refused) = transaction.not_inside_a_callback() {
+            return Err(refused).wrap_with_cost(cost);
+        }
+        let mut group = LigninWriteGroup::default();
+        match self
+            .settle_batch(&mut group, batch)
+            .unwrap_add_cost(&mut cost)
+        {
+            Ok(()) => self.apply_write_group(group, transaction).add_cost(cost),
+            Err(error) => Err(error).wrap_with_cost(cost),
+        }
     }
 
     fn settle_batch(

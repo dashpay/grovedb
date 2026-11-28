@@ -465,18 +465,17 @@ pub(crate) fn take_marks_inside<E: Engine>(
 
 impl<E: Engine> GroveDb<E> {
     /// Refuses a write of `transaction` from inside a callback of a call
-    /// on it ([`in_flight`]). On a grove version whose writes carry to the
-    /// root nothing is noted and nothing is looked up: a write from inside
-    /// a callback is there what it was.
+    /// on it ([`in_flight`]), whatever the grove version of the write: a
+    /// transaction is noted by a call of a grove version whose writes
+    /// stop, and what is refused from inside its callbacks is any write. A
+    /// transaction that no such call is open on is noted nowhere, and a
+    /// write of it asks one count and goes on as it did.
     pub(crate) fn refuse_inside_a_callback(
         &self,
         transaction: TransactionArg<'_, '_, E>,
-        grove_version: &GroveVersion,
     ) -> Result<(), Error> {
-        match (transaction, rules(grove_version)?.carrier()) {
-            (Some(transaction), Carrier::Finalize) if callback_runs_on(transaction) => {
-                Err(inside_a_callback())
-            }
+        match transaction {
+            Some(transaction) if callback_runs_on(transaction) => Err(inside_a_callback()),
             _ => Ok(()),
         }
     }
@@ -486,13 +485,13 @@ impl<E: Engine> GroveDb<E> {
     /// for a call with a transaction of its own, which its caller has no
     /// hold of, and on a grove version whose writes carry to the root. The
     /// call is a write or a dump itself, and is refused from inside a
-    /// callback as one.
+    /// callback as one, on every grove version.
     pub(crate) fn calling_back(
         &self,
         transaction: TransactionArg<'_, '_, E>,
         grove_version: &GroveVersion,
     ) -> Result<Option<CallsBack>, Error> {
-        self.refuse_inside_a_callback(transaction, grove_version)?;
+        self.refuse_inside_a_callback(transaction)?;
         Ok(match (transaction, rules(grove_version)?.carrier()) {
             (Some(transaction), Carrier::Finalize) => Some(in_flight::calling_back(transaction)),
             _ => None,
@@ -564,11 +563,12 @@ impl<E: Engine> GroveDb<E> {
         transaction: &Transaction<'_, E>,
         grove_version: &GroveVersion,
     ) -> Result<(), Error> {
-        if path.is_empty() {
+        self.refuse_inside_a_callback(Some(transaction))?;
+        // The root Merk has no host. On a grove version whose writes carry
+        // to the root no write stops, and a boundary and its mark would
+        // stand with no finalize to take them away.
+        if path.is_empty() || !writes_stop(grove_version)? {
             return Ok(());
-        }
-        if callback_runs_on(transaction) {
-            return Err(inside_a_callback());
         }
         let boundary = match boundary_at(&self.db, path, transaction)? {
             Some(given) if given.given => return Ok(()),

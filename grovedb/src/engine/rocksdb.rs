@@ -352,6 +352,38 @@ impl Engine for RocksDbEngine {
             .map_ok(|settled| *pending_cost += settled)
     }
 
+    /// What the trait provides, asked first whether a callback runs: a
+    /// batch that is refused is not settled, which reads and is charged.
+    fn apply_batch(&self, batch: StorageBatch, transaction: &Tx<'_>) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        if let Err(refused) = super::not_inside_a_callback(transaction) {
+            return Err(refused).wrap_with_cost(cost);
+        }
+        let mut group = RocksDbWriteGroup::default();
+        match self
+            .settle_batch(&mut group, batch)
+            .unwrap_add_cost(&mut cost)
+        {
+            Ok(()) => self.apply_write_group(group, transaction).add_cost(cost),
+            Err(error) => Err(error).wrap_with_cost(cost),
+        }
+    }
+
+    /// RocksDB keeps nothing of a subtree beside its records and adopts
+    /// nothing. From inside a callback the call is refused all the same,
+    /// as it is by every engine.
+    fn adopt_restored_subtrees<'b, B>(
+        &self,
+        path: SubtreePath<'b, B>,
+        transaction: &Tx<'_>,
+    ) -> Result<(), Error>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let _ = path;
+        super::not_inside_a_callback(transaction)
+    }
+
     fn apply_write_group(
         &self,
         group: RocksDbWriteGroup,

@@ -83,11 +83,12 @@ fn is_the_engines_refusal<T>(asked: &str, result: Result<T, grovedb_storage::Err
 }
 
 /// Asks for a finalize of `tx`, for a write of it, of its trees and of a
-/// record beside them, for its rollbacks and for a write scope on it, of
-/// `GroveDb` and of the engine, as a callback of a call on it does. Each
-/// is refused, a call of `GroveDb` for nothing, and the marks stand as
-/// they stood.
-fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
+/// record beside them, on grove version 6 and on grove version 5, for its
+/// rollbacks and for a write scope on it, of `GroveDb` and of the engine,
+/// as a callback of a call on it does. Each is refused, a call of
+/// `GroveDb` and the engine's application of a batch for nothing, and the
+/// marks stand as they stood.
+pub(super) fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
     use grovedb_path::SubtreePath;
     use grovedb_storage::FlatStore;
 
@@ -104,16 +105,23 @@ fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
     // The engine applies nothing to the transaction: no batch, and no
     // group that is settled.
     let engine = db.engine();
+    // The batch removes a record with no cost said, which an engine
+    // reads for where it settles the batch: a batch that is refused is
+    // not settled.
     let staged = || {
         let batch = Default::default();
         let root = (engine.subtree(SubtreePath::empty(), Some(&batch), tx)).unwrap();
         (root.aux().put(b"by the engine", b"1", None).unwrap()).expect("a record is staged");
+        (root.aux().delete(b"not there", None).unwrap()).expect("a removal is staged");
         drop(root);
         batch
     };
+    let applied = engine.apply_batch(staged(), tx);
+    assert_eq!(applied.cost, OperationCost::default());
+    is_the_engines_refusal("the engine's application of a batch", applied.value);
     is_the_engines_refusal(
-        "the engine's application of a batch",
-        engine.apply_batch(staged(), tx).unwrap(),
+        "the engine's adoption of restored subtrees",
+        engine.adopt_restored_subtrees(SubtreePath::empty(), tx),
     );
     let mut group = Default::default();
     (engine.settle_batch(&mut group, staged()).unwrap()).expect("the batch is settled");
@@ -137,6 +145,18 @@ fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
         &GROVE_V6,
     );
     is_the_refusal("an insert", &write.value);
+    assert_eq!(write.cost, OperationCost::default());
+    // A write of a grove version that carries to the root is a write of
+    // the transaction all the same.
+    let write = db.insert(
+        &[b"d" as &[u8]],
+        b"w",
+        item(b"w"),
+        None,
+        Some(tx),
+        &GROVE_V5,
+    );
+    is_the_refusal("an insert of grove version 5", &write.value);
     assert_eq!(write.cost, OperationCost::default());
     is_the_refusal("a rollback to a savepoint", &db.rollback_to_savepoint(tx));
     is_the_refusal("a rollback", &db.rollback_transaction(tx));
@@ -716,6 +736,134 @@ fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused(
     db.finalize(&tx, &GROVE_V6).unwrap().expect("a finalize");
     let issues = db
         .verify_grovedb(Some(&tx), true, false, &GROVE_V6)
+        .expect("the grove is verified");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+/// A call that is made through the view of a scope notes the view. From
+/// inside its callback the view is not written, by `GroveDb` or by the
+/// engine: each asks about the transaction it is handed, which is the
+/// view. The scope then merges, and the grove is the one of the same
+/// write on the transaction.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_call_through_the_view_of_a_scope_is_not_written_from_inside_its_callback() {
+    let groves = Groves::built_by(build);
+    let ops = || vec![insert(ROOT, b"f", flagged(b"a longer value"))];
+    let carried_tx = groves.carried.start_transaction();
+    (groves.carried)
+        .apply_batch_with_element_flags_update(
+            ops(),
+            None,
+            flags_as_they_are,
+            not_sectioned,
+            Some(&carried_tx),
+            &GROVE_V5,
+        )
+        .unwrap()
+        .expect("the batch of grove version 5");
+    let db = &groves.stopped;
+    let tx = db.start_transaction();
+    let scope = db.engine().open_write_scope(&tx).expect("a write scope");
+    let view = crate::LigninEngine::scope_transaction(&scope);
+    let asked = Cell::new(0);
+    db.apply_batch_with_element_flags_update(
+        ops(),
+        None,
+        |_: &StorageCost, _: Option<ElementFlags>, _: &mut ElementFlags| {
+            refused_inside(db, view, &asked);
+            Ok(false)
+        },
+        not_sectioned,
+        Some(view),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the batch is applied through the view");
+    assert!(asked.get() > 0, "the caller was asked for flags");
+    (db.engine().merge_write_scope(scope)).expect("the scope is merged");
+    for key in [b"beside".as_slice(), b"by the engine"] {
+        let read = db.get_aux(key, Some(&tx)).unwrap().expect("a read");
+        assert_eq!(read, None, "nothing was written beside the trees");
+    }
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("a finalize");
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        (groves.carried)
+            .root_hash(Some(&carried_tx), &GROVE_V5)
+            .unwrap()
+            .unwrap()
+    );
+}
+
+/// `GroveDb` refuses by itself. On an engine around another, whose
+/// transaction is at another place than the one it hands the engine
+/// inside, the engine inside finds no callback on what it is handed and
+/// refuses nothing, and the engine around asks nothing: what is refused
+/// from inside a callback here is refused by the call of `GroveDb`, which
+/// has the transaction that was noted.
+#[test]
+fn grovedb_refuses_by_itself_where_its_engine_hands_on_a_transaction_that_is_elsewhere() {
+    use crate::tests::{elsewhere_engine::Elsewhere, SuiteEngine};
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = GroveDb::<Elsewhere<SuiteEngine>>::open_with_engine(dir.path()).expect("a database");
+    let a: &[&[u8]] = &[b"a"];
+    for (at, key, element) in [
+        (ROOT, b"a", Element::empty_tree()),
+        (ROOT, b"f", flagged(b"first")),
+        (a, b"i", item(b"in a")),
+    ] {
+        (db.insert(at, key, element, None, None, &GROVE_V5).unwrap()).expect("the grove is built");
+    }
+    let tx = db.start_transaction();
+    (db.insert(a, b"k", item(b"k"), None, Some(&tx), &GROVE_V6)
+        .unwrap())
+    .expect("a write that stops");
+    db.set_savepoint(&tx).expect("a savepoint");
+    let asked = Cell::new(0);
+    db.apply_batch_with_element_flags_update(
+        vec![insert(ROOT, b"f", flagged(b"a longer value"))],
+        None,
+        |_: &StorageCost, _: Option<ElementFlags>, _: &mut ElementFlags| {
+            let new = || item(b"new");
+            let ops = || vec![insert(a, b"n", new())];
+            is_the_refusal("a rollback to a savepoint", &db.rollback_to_savepoint(&tx));
+            is_the_refusal("a rollback", &db.rollback_transaction(&tx));
+            is_the_refusal("a finalize", &db.finalize(&tx, &GROVE_V6).value);
+            let given = db.give_boundary(&path(&[b"a"]), &tx, &GROVE_V6);
+            is_the_refusal("a boundary", &given);
+            for grove_version in [&GROVE_V6, &GROVE_V5] {
+                let put = db.insert(a, b"n", new(), None, Some(&tx), grove_version);
+                is_the_refusal("an insert", &put.value);
+                let batch = db.apply_batch(ops(), None, Some(&tx), grove_version);
+                is_the_refusal("a batch", &batch.value);
+                let removed = db.delete(a, b"i", None, Some(&tx), grove_version);
+                is_the_refusal("a delete", &removed.value);
+            }
+            let beside = db.put_aux(b"beside", b"1", None, Some(&tx));
+            is_the_refusal("a record beside the trees", &beside.value);
+            asked.set(asked.get() + 1);
+            Ok(false)
+        },
+        not_sectioned,
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the batch is applied");
+    assert!(asked.get() > 0, "the caller was asked for flags");
+    assert!(!db.is_finalized(Some(&tx)).unwrap());
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("a finalize");
+    (db.get(a, b"k", Some(&tx), &GROVE_V6).unwrap()).expect("the write before the savepoint");
+    let absent = db.get(a, b"n", Some(&tx), &GROVE_V6).unwrap();
+    assert!(
+        matches!(absent, Err(Error::PathKeyNotFound(_))),
+        "{absent:?}"
+    );
+    (db.commit_transaction(tx).unwrap()).expect("a finalized transaction commits");
+    let issues = db
+        .verify_grovedb(None, true, false, &GROVE_V6)
         .expect("the grove is verified");
     assert!(issues.is_empty(), "{issues:?}");
 }

@@ -536,13 +536,20 @@ mod dump_and_load {
                 other => panic!("a dump from inside a sink: {other:?}"),
             }
             // The source of a load is its caller's: it is not read before
-            // the load is refused.
-            match db.load_subtree(a, b"e", IsNotRead, Some(tx), v) {
-                Err(DumpLoadError::Grove(error)) => {
-                    refused_inside_a_callback::<()>("a load", &Err(error))
+            // the load is refused. A load of a grove version that carries
+            // to the root writes the transaction as any other does.
+            for grove_version in [v, &GROVE_V5] {
+                match db.load_subtree(a, b"e", IsNotRead, Some(tx), grove_version) {
+                    Err(DumpLoadError::Grove(error)) => {
+                        refused_inside_a_callback::<()>("a load", &Err(error))
+                    }
+                    other => panic!("a load from inside a sink: {other:?}"),
                 }
-                other => panic!("a load from inside a sink: {other:?}"),
             }
+            // And what every callback is refused.
+            let asked = std::cell::Cell::new(0);
+            crate::tests::stop_point_callback_tests::refused_inside(db, tx, &asked);
+            assert_eq!(asked.get(), 1);
         }
     }
 

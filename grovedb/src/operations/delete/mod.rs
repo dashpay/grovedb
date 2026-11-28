@@ -222,7 +222,7 @@ impl<E: Engine> GroveDb<E> {
             grove_version.grovedb_versions.operations.delete.delete
         );
 
-        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
             return Err(refused).wrap_with_cost(Default::default());
         }
         let tx = TxRef::new(&self.db, transaction);
@@ -420,7 +420,7 @@ impl<E: Engine> GroveDb<E> {
         let mut cost = Default::default();
 
         let batch = E::Batch::default();
-        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
             return Err(refused).wrap_with_cost(cost);
         }
         let tx = TxRef::new(&self.db, transaction);

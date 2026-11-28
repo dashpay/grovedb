@@ -920,6 +920,26 @@ fn a_boundary_that_was_given_and_not_written_is_removed_by_a_finalize() {
     assert_eq!(db.root_hash(None, &GROVE_V6).unwrap().unwrap(), before);
 }
 
+/// No write stops on a grove version whose writes carry to the root, and a
+/// boundary that was given there would stand with its mark and no
+/// finalize to take them away. None is given: the transaction stays
+/// finalized, and is committed.
+#[test]
+fn no_boundary_is_given_on_a_grove_version_whose_writes_carry_to_the_root() {
+    let db = grove();
+    let tx = db.start_transaction();
+    db.give_boundary(&path(&[b"a", b"b"]), &tx, &GROVE_V5)
+        .expect("nothing is given");
+    assert!(marked(&db, &tx).is_empty());
+    assert!(super::boundary_at(db.engine(), &path(&[b"a", b"b"]), &tx)
+        .expect("a read")
+        .is_none());
+    let finalize = db.finalize(&tx, &GROVE_V5);
+    finalize.value.expect("nothing to finalize");
+    assert_eq!(finalize.cost, Default::default());
+    (db.commit_transaction(tx).unwrap()).expect("the transaction commits");
+}
+
 /// A grove version whose writes carry to the root has no finalize: with no
 /// mark the call does nothing, and with a mark of another grove version's
 /// write it is refused and leaves the mark.

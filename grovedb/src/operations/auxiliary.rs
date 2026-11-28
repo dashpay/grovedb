@@ -48,19 +48,6 @@ use crate::{
     engine::SubtreeHandle, util::TxRef, Engine, Error, GroveDb, Transaction, TransactionArg,
 };
 
-/// Refuses a write of a record beside the trees from inside a callback of
-/// a call on `transaction` (`propagation::in_flight`). The write is given
-/// no grove version: a transaction is noted by a call of a grove version
-/// whose writes stop alone, and on any other nothing is found.
-fn refuse_inside_a_callback<T>(transaction: Option<&T>) -> Result<(), Error> {
-    match transaction {
-        Some(transaction) if crate::propagation::callback_runs_on(transaction) => {
-            Err(crate::propagation::inside_a_callback())
-        }
-        _ => Ok(()),
-    }
-}
-
 impl<E: Engine> GroveDb<E> {
     /// Put op for aux storage
     pub fn put_aux<'db, K: AsRef<[u8]>>(
@@ -71,7 +58,7 @@ impl<E: Engine> GroveDb<E> {
         transaction: TransactionArg<'db, '_, E>,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
-        if let Err(refused) = refuse_inside_a_callback(transaction) {
+        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
             return Err(refused).wrap_with_cost(cost);
         }
         let tx = TxRef::new(&self.db, transaction);
@@ -107,7 +94,7 @@ impl<E: Engine> GroveDb<E> {
         transaction: TransactionArg<'db, '_, E>,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
-        if let Err(refused) = refuse_inside_a_callback(transaction) {
+        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
             return Err(refused).wrap_with_cost(cost);
         }
         let tx = TxRef::new(&self.db, transaction);

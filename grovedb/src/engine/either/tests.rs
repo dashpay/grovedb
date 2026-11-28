@@ -1182,25 +1182,22 @@ fn a_write_scope_of_lignindb_is_lignindbs() {
 }
 
 /// A call of `GroveDb` notes the transaction it is handed, which is this
-/// engine's. The transaction of RocksDB inside it is at another place, so
-/// the engine inside finds no callback on it, and this engine asks with
-/// its own before it hands a call on: the application of a batch and of a
-/// group that is settled, the two rollbacks and the adoption of restored
-/// subtrees are each refused from inside a callback, and nothing of them
-/// is in the transaction afterwards.
+/// engine's. The transaction of the engine inside it need not be at the
+/// same place, so this engine asks with its own before it hands a call
+/// on: the application of a batch and of a group that is settled, the two
+/// rollbacks and the adoption of restored subtrees are each refused from
+/// inside a callback, and nothing of them is in the transaction
+/// afterwards.
 #[test]
 fn the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take() {
     use grovedb_path::SubtreePath;
     use grovedb_version::version::v6::GROVE_V6;
-
-    use crate::propagation::in_flight::place;
 
     let dir = tempfile::tempdir().expect("a directory");
     filled(dir.path(), EngineKind::RocksDb, GroveVersion::latest());
     let db = open(dir.path(), EngineKind::RocksDb);
     let engine = db.engine();
     let tx = db.start_transaction();
-    assert_ne!(place(tx.rocksdb().expect("its own")), place(&tx));
     let staged = || {
         let batch = EitherBatch::default();
         let root = (engine.subtree(SubtreePath::empty(), Some(&batch), &tx)).unwrap();
@@ -1246,23 +1243,6 @@ fn the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take() {
         .get(TREE, b"by the batch", Some(&tx), &GROVE_V6)
         .unwrap()
         .is_ok());
-}
-
-/// The transaction of LigninDB inside the one of this engine is at the
-/// place of the one that holds it in this build, where the one of RocksDB
-/// is not. So a scope of LigninDB that was told the place of the
-/// transaction inside, and not of the one a call notes, would be told the
-/// same place, and no test tells the two apart. Where this fails they
-/// differ, and `a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_transaction`
-/// holds which one a scope is told.
-#[test]
-fn the_transaction_of_lignindb_inside_is_at_the_place_of_the_one_that_holds_it() {
-    use crate::propagation::in_flight::place;
-
-    let dir = tempfile::tempdir().expect("a directory");
-    let db = open(dir.path(), EngineKind::Lignin);
-    let tx = db.start_transaction();
-    assert_eq!(place(tx.lignin().expect("its own")), place(&tx));
 }
 
 /// A call of `GroveDb` notes the transaction it is handed while its

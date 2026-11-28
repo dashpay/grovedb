@@ -1,6 +1,7 @@
 //! Tests
 
 pub mod common;
+pub(crate) mod elsewhere_engine;
 pub(crate) mod faultable_reads;
 #[cfg(feature = "rocksdb_storage")]
 pub(crate) mod pinned_reads;

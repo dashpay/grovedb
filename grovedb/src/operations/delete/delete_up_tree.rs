@@ -140,7 +140,7 @@ impl<E: Engine> GroveDb<E> {
         let mut batch_operations: Vec<QualifiedGroveDbOp> = Vec::new();
         // Asked before the deletes are planned, so that a refusal reads
         // nothing. The batch of the deletes asks again.
-        if let Err(refused) = self.refuse_inside_a_callback(transaction, grove_version) {
+        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
             return Err(refused).wrap_with_cost(cost);
         }
 
