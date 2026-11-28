@@ -954,3 +954,57 @@ fn a_write_scope_that_is_rolled_back_leaves_no_write_that_stopped() {
     db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
     db.commit_transaction(tx).unwrap().expect("the commit");
 }
+
+/// A page after a local offset enters a tree at its root and counts its
+/// way from there. While the host of the tree is behind, the root is the
+/// one the tree's boundary names: the page of a tree that got more items
+/// in the transaction is that of grove version 5.
+#[test]
+fn a_page_after_a_local_offset_is_read_from_the_root_a_write_that_stopped_left() {
+    use grovedb_query::Query;
+
+    use crate::{query_result_type::QueryResultType, PathQuery, SizedQuery};
+
+    let page_of = |version: &'static grovedb_version::version::GroveVersion| {
+        let db = make_empty_grovedb();
+        let put = |path: &[&[u8]], key: &[u8], element: Element, tx| {
+            db.insert(path, key, element, None, tx, version)
+                .unwrap()
+                .expect("the element is put");
+        };
+        put(EMPTY, b"p", Element::empty_provable_count_tree(), None);
+        for key in [b"a", b"b", b"c"] {
+            put(&[b"p"], key, Element::new_item(key.to_vec()), None);
+        }
+        let tx = db.start_transaction();
+        for key in [b"d", b"e", b"f", b"g", b"h", b"i", b"j"] {
+            put(&[b"p"], key, Element::new_item(key.to_vec()), Some(&tx));
+        }
+        let mut page = Query::new_range_full();
+        page.offset = Some(2);
+        page.limit = Some(20);
+        let query = PathQuery::new(vec![b"p".to_vec()], SizedQuery::new(page, None, None));
+        let (found, skipped) = db
+            .query_raw(
+                &query,
+                true,
+                true,
+                true,
+                QueryResultType::QueryKeyElementPairResultType,
+                Some(&tx),
+                version,
+            )
+            .unwrap()
+            .expect("the page is read");
+        let keys: Vec<u8> = (found.to_key_elements().into_iter())
+            .flat_map(|(key, _)| key)
+            .collect();
+        (
+            String::from_utf8(keys).expect("the keys are letters"),
+            skipped,
+        )
+    };
+    let carried = page_of(&GROVE_V5);
+    assert_eq!(carried.0, "cdefghij");
+    assert_eq!(page_of(&GROVE_V6), carried);
+}

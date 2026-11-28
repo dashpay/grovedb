@@ -169,6 +169,20 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
         ))
         .wrap_with_cost(cost);
     }
+    // While the host is behind a write that stopped at the tree, the tree
+    // is entered at the root its own boundary names
+    // (`docs/lignindb/stop-points.md`). The committed state has none.
+    let root_key = match transaction {
+        None => root_key,
+        Some(_) => {
+            let named: Vec<Vec<u8>> = path.iter().map(|segment| segment.to_vec()).collect();
+            let left = cost_return_on_error_no_add!(
+                cost,
+                crate::propagation::operations::opened_by(storage, &named, tx.as_ref(), v)
+            );
+            left.map_or(root_key, |(left, _)| left)
+        }
+    };
     #[cfg(test)]
     if let Some(hook) = test_hooks::AFTER_HOST_ELEMENT.with(|hook| hook.borrow_mut().take()) {
         hook();
