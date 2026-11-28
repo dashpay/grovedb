@@ -764,6 +764,23 @@ mod dump_and_load {
             &GROVE_V6,
         );
         refused_dump_or_load(refused);
+        // A load of grove version 5 is a write of that grove version, and
+        // is refused for the mark alone, wherever the mark stands.
+        let of_grove_version_5 = (open.stopped()).load_subtree(
+            a,
+            b"b",
+            stream.as_slice(),
+            Some(&open.stopped_tx),
+            &GROVE_V5,
+        );
+        assert!(
+            matches!(
+                of_grove_version_5,
+                Err(DumpLoadError::Grove(Error::NotFinalized(asked)))
+                    if asked == crate::propagation::A_WRITE_THAT_CARRIES_TO_THE_ROOT
+            ),
+            "{of_grove_version_5:?}"
+        );
         open.is_not_finalized();
         open.finalize();
         // The three calls of an apply, after the finalize: the subtree is

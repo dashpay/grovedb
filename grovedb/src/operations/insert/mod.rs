@@ -147,7 +147,7 @@ impl<E: Engine> GroveDb<E> {
         let subtree_path: SubtreePath<B> = path.into();
         let batch = E::Batch::default();
 
-        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
             return Err(refused).wrap_with_cost(cost);
         }
         let tx = TxRef::new(&self.db, transaction);
@@ -231,7 +231,7 @@ impl<E: Engine> GroveDb<E> {
         cost_return_on_error!(&mut cost, validate_key_length(key));
         // Asked before the look at what is there, so that a refusal reads
         // nothing.
-        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
             return Err(refused).wrap_with_cost(cost);
         }
         let subtree_path: SubtreePath<_> = path.into();
@@ -292,7 +292,7 @@ impl<E: Engine> GroveDb<E> {
         cost_return_on_error!(&mut cost, validate_key_length(key));
         // Asked before the look at what is there, so that a refusal reads
         // nothing.
-        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
             return Err(refused).wrap_with_cost(cost);
         }
         let subtree_path: SubtreePath<_> = path.into();
@@ -338,7 +338,7 @@ impl<E: Engine> GroveDb<E> {
         cost_return_on_error!(&mut cost, validate_key_length(key));
         // Asked before the look at what is there, so that a refusal reads
         // nothing.
-        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
             return Err(refused).wrap_with_cost(cost);
         }
         let subtree_path: SubtreePath<B> = path.into();

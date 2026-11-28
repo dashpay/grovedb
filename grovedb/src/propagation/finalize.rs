@@ -268,14 +268,32 @@ fn carry_into_hosts<'a, 'db: 'a, E: Engine>(
     cost: &mut OperationCost,
 ) -> Result<Option<Left>, Error> {
     let refs = segments(host_path);
-    let mut merk = merk_optional_tx(
+    let opened = merk_optional_tx(
         db,
         SubtreePath::from(refs.as_slice()),
         transaction,
         Some(batch),
         grove_version,
     )
-    .unwrap_add_cost(cost)?;
+    .unwrap_add_cost(cost);
+    let mut merk = match opened {
+        Ok(merk) => merk,
+        // A Merk that no write stopped at is opened by its own host. Where
+        // that host is no longer there, another commit took the Merk away
+        // with the hosts in it, as it would have taken one of them: the
+        // same conflict. A write of the transaction that removes a host
+        // takes the marks under it (SP6), so no finalize of one
+        // transaction alone comes here. Any other failure of the open is
+        // its own.
+        Err(error) => {
+            return Err(
+                match super::is_hosted(db, host_path, transaction, grove_version)? {
+                    false => host_was_written_beside(),
+                    true => error,
+                },
+            )
+        }
+    };
     let tree_type = merk.tree_type;
     if tree_type.is_indexed_primary() {
         return Err(Error::CorruptedCodeExecution(

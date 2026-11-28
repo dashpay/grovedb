@@ -251,7 +251,7 @@ impl<E: Engine> GroveDb<E> {
             )).wrap_with_cost(cost);
         }
 
-        if let Err(refused) = self.refuse_inside_a_callback(transaction) {
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
             return Err(refused).wrap_with_cost(cost);
         }
         let tx = TxRef::new(&self.db, transaction);

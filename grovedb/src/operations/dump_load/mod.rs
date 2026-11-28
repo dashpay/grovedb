@@ -497,7 +497,7 @@ impl<E: Engine> GroveDb<E> {
     {
         let path: SubtreePath<B> = path.into();
         // Asked before anything is read of `input`, which is the caller's.
-        self.refuse_inside_a_callback(transaction)?;
+        self.refuse_a_write(transaction, grove_version)?;
         let (mut input, stated, root) = DumpReader::open(input)?;
         let element = Element::deserialize(&stated, grove_version)
             .map_err(|_| DumpLoadError::Malformed("the element of the dump"))?;

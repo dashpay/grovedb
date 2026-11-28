@@ -7630,6 +7630,7 @@ impl<E: Engine> GroveDb<E> {
                     .add_basic_storage_removal_to_sectioned_storage_removal,
             );
         let mut cost = OperationCost::default();
+        cost_return_on_error_no_add!(cost, self.refuse_a_write(transaction, grove_version));
         let calling_back =
             cost_return_on_error_no_add!(cost, self.calling_back(transaction, grove_version));
         let tx = TxRef::new(&self.db, transaction);
@@ -8216,6 +8217,7 @@ impl<E: Engine> GroveDb<E> {
                     .add_basic_storage_removal_to_sectioned_storage_removal,
             );
         let mut cost = OperationCost::default();
+        cost_return_on_error_no_add!(cost, self.refuse_a_write(transaction, grove_version));
         let calling_back_in_two_segments =
             cost_return_on_error_no_add!(cost, self.calling_back(transaction, grove_version));
         let tx = TxRef::new(&self.db, transaction);

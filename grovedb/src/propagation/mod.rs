@@ -48,6 +48,8 @@ mod sequence_tests;
 #[cfg(all(test, feature = "full", grovedb_test_engine))]
 mod tests;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_no_add,
     storage_cost::key_value_cost::KeyValueStorageCost, CostResult, CostsExt, OperationCost,
@@ -103,11 +105,23 @@ pub(crate) fn rules(grove_version: &GroveVersion) -> Result<PropagationCostModel
     propagation_cost_model(grove_version).map_err(Error::MerkError)
 }
 
+/// What [`Error::NotFinalized`] names for a write of a grove version whose
+/// writes carry to the root, asked of a transaction in which a mark stands.
+pub(crate) const A_WRITE_THAT_CARRIES_TO_THE_ROOT: &str =
+    "a write of a grove version whose writes carry to the root";
+
 /// Whether a write of `grove_version` stops at a stop point and leaves the
 /// carry above it to a finalize.
 pub(crate) fn writes_stop(grove_version: &GroveVersion) -> Result<bool, Error> {
     Ok(rules(grove_version)?.carrier() == Carrier::Finalize)
 }
+
+/// Whether a mark was put in this process: a write stopped, or a boundary
+/// was given. It is never taken back. A mark is of a transaction, which is
+/// of one process, so while this says no there is no transaction with a
+/// mark, and a write of a grove version whose writes carry to the root
+/// reads nothing to learn that ([`GroveDb::refuse_a_write`]).
+static A_MARK_WAS_PUT: AtomicBool = AtomicBool::new(false);
 
 /// Whether `path` has a segment that is longer than a key can be. No
 /// subtree is at or under such a path, so it has no boundary and no mark,
@@ -198,6 +212,25 @@ fn commitment_of_host<E: Engine>(
     })
 }
 
+/// Whether an element is under the key that hosts the subtree at `path`,
+/// as `transaction` holds it. The root Merk has no host and is always
+/// there.
+pub(crate) fn is_hosted<E: Engine>(
+    db: &E,
+    path: &[Vec<u8>],
+    transaction: &Transaction<'_, E>,
+    grove_version: &GroveVersion,
+) -> Result<bool, Error> {
+    let Some((key, parent)) = path.split_last() else {
+        return Ok(true);
+    };
+    let refs = segments(parent);
+    let storage = db
+        .subtree(SubtreePath::from(refs.as_slice()), None, transaction)
+        .unwrap();
+    Ok(host_commitment(&storage, key, grove_version)?.is_some())
+}
+
 /// The tree type of the subtree at `path`, from the element that hosts it.
 /// A host that is behind names the tree type it had: no write changes the
 /// tree type of a subtree and keeps the subtree.
@@ -273,6 +306,7 @@ pub(crate) fn stop_at<'a, E: Engine>(
 ) -> CostResult<(), Error> {
     let stopped = || -> Result<OperationCost, Error> {
         let mark = rules(grove_version)?.mark().map_err(Error::MerkError)?;
+        A_MARK_WAS_PUT.store(true, Ordering::SeqCst);
         let held = boundary_at(db, path, transaction)?;
         let given = held.as_ref().is_some_and(|boundary| boundary.given);
         // What the write leaves was made from the subtree as its host
@@ -543,6 +577,39 @@ impl<E: Engine> GroveDb<E> {
         }
     }
 
+    /// Refuses a write of the trees through `transaction`, before it reads
+    /// or takes up anything: from inside a callback of a call on the
+    /// transaction ([`Self::refuse_inside_a_callback`]), and, on a grove
+    /// version whose writes carry to the root, where a mark stands in the
+    /// transaction.
+    ///
+    /// Such a write would open a subtree by its host, which is behind
+    /// where a write stopped, and carry its own root into that host and up
+    /// to the root of the grove, while the boundary keeps the root of the
+    /// write that stopped. A finalize cannot tell every such write from
+    /// none: one that puts back what the subtree held leaves the host as
+    /// it was. So a transaction is written on one grove version from a
+    /// stop to the finalize after it, and the write that would break that
+    /// is refused where it is made.
+    ///
+    /// The marks are read for it, charged to nobody, only in a process in
+    /// which a mark was ever put: one that writes on grove versions 1 to
+    /// 5 alone asks one flag and reads nothing.
+    pub(crate) fn refuse_a_write(
+        &self,
+        transaction: TransactionArg<'_, '_, E>,
+        grove_version: &GroveVersion,
+    ) -> Result<(), Error> {
+        self.refuse_inside_a_callback(transaction)?;
+        let Some(transaction) = transaction else {
+            return Ok(());
+        };
+        if !A_MARK_WAS_PUT.load(Ordering::SeqCst) || writes_stop(grove_version)? {
+            return Ok(());
+        }
+        self.refuse_not_finalized(transaction, A_WRITE_THAT_CARRIES_TO_THE_ROOT)
+    }
+
     /// `transaction`, for a call on it that calls its caller back: the
     /// call notes it while the caller's code runs ([`inside`]). `None`
     /// for a call with a transaction of its own, which its caller has no
@@ -661,6 +728,7 @@ impl<E: Engine> GroveDb<E> {
                 }
             }
         };
+        A_MARK_WAS_PUT.store(true, Ordering::SeqCst);
         // The boundary is put by a batch, through a handle that names the
         // host: an engine that keeps an entry of each subtree in use
         // enters one that nothing was written into with it, which a write

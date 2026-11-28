@@ -669,60 +669,188 @@ fn commitment_of(
 
 /// A transaction is written on one grove version from a stop to the
 /// finalize after it. A write of grove version 5 into a subtree that a
-/// write of grove version 6 stopped at opens the subtree by its host,
-/// which is behind, and rewrites the host for its own root. The finalize
-/// then finds the host written since the stop, as by a commit beside the
-/// transaction, and is refused as that conflict: the transaction is not
-/// finalized and not committed.
+/// write of grove version 6 stopped at would open the subtree by its host,
+/// which is behind, and rewrite the host for its own root, while the
+/// boundary keeps the root of the write that stopped. It is refused where
+/// it is made, for nothing, and writes nothing: the finalize carries the
+/// write that stopped, and the grove is the one that write leaves alone.
 ///
-/// The write of grove version 5 puts a key that is not there, which gives
-/// the subtree another root, or puts the value of the one key the subtree
-/// has again, which leaves the element that hosts it as it is stored and
-/// changes the root hash under it alone.
+/// The write of grove version 5 puts a key that is not there, puts another
+/// value under the one key the subtree has, or puts back the value that
+/// key had before the write that stopped. The last would leave the Merk
+/// above with what it had of the host at the stop, over a subtree that the
+/// boundary's root is not of: no finalize could tell it from no write.
 #[test]
-fn a_write_of_grove_version_5_after_a_stop_is_found_by_the_finalize() {
-    for second in [b"k2".as_slice(), b"i"] {
+fn a_write_of_grove_version_5_after_a_stop_is_refused_where_it_is_made() {
+    let (carried, _) = roots_of(&|db, tx, version| {
+        let item = Element::new_item(vec![7]);
+        (db.insert(&[b"a", b"b"], b"i", item, None, Some(tx), version)
+            .unwrap())
+        .expect("a write under a host");
+    });
+    let at: &[&[u8]] = &[b"a", b"b"];
+    let seconds: [(&[u8], fn(&[u8]) -> Vec<u8>); 3] = [
+        (b"k2", |_| vec![8]),
+        (b"i", |_| vec![8]),
+        (b"i", |before| before.to_vec()),
+    ];
+    for (second, value) in seconds {
         let db = grove();
-        let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();
         let tx = db.start_transaction();
-        let at: &[&[u8]] = &[b"a", b"b"];
-        let stored = |tx| (db.get_raw((&[b"a" as &[u8]]).into(), b"b", tx, &GROVE_V6)).unwrap();
-        let host = stored(None).expect("the host");
-        let (first, value): (&[u8], _) = match second {
-            b"i" => (b"i", vec![7]),
-            _ => (b"k1", vec![9]),
+        let before = match db.get(at, b"i", None, &GROVE_V6).unwrap() {
+            Ok(Element::Item(before, _)) => before,
+            other => panic!("the grove has an item under the key: {other:?}"),
         };
         (db.insert(
             at,
-            first,
-            Element::new_item(value),
+            b"i",
+            Element::new_item(vec![7]),
             None,
             Some(&tx),
             &GROVE_V6,
         ))
         .unwrap()
         .expect("the write that stops");
+        let refused = db.insert(
+            at,
+            second,
+            Element::new_item(value(&before)),
+            None,
+            Some(&tx),
+            &GROVE_V5,
+        );
+        assert_eq!(refused.cost, Default::default());
+        assert!(
+            matches!(
+                refused.value,
+                Err(Error::NotFinalized(asked)) if asked == super::A_WRITE_THAT_CARRIES_TO_THE_ROOT
+            ),
+            "{:?}",
+            refused.value
+        );
+        assert_eq!(marked(&db, &tx), [path(at)]);
+        (db.finalize(&tx, &GROVE_V6).unwrap()).expect("the finalize");
+        assert_eq!(
+            db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+            carried
+        );
+        // With no mark the write of grove version 5 is taken.
         (db.insert(
             at,
             second,
-            Element::new_item(vec![8]),
+            Element::new_item(value(&before)),
             None,
             Some(&tx),
             &GROVE_V5,
         ))
         .unwrap()
-        .expect("the write of grove version 5");
-        if second == b"i" {
-            let after = stored(Some(&tx)).expect("the host");
-            assert_eq!(after, host, "the element is stored as it was");
-        }
-        assert_eq!(marked(&db, &tx), [path(at)]);
-        let refused = (db.finalize(&tx, &GROVE_V6).unwrap()).expect_err("the finalize is refused");
-        assert!(refused.is_commit_conflict(), "{refused:?}");
-        assert_eq!(marked(&db, &tx), [path(at)]);
-        let commit = db.commit_transaction(tx).unwrap();
-        assert!(matches!(commit, Err(Error::NotFinalized(_))), "{commit:?}");
-        assert_eq!(db.root_hash(None, &GROVE_V6).unwrap().unwrap(), before);
+        .expect("the write of grove version 5 after the finalize");
+        (db.commit_transaction(tx).unwrap()).expect("the commit");
+        let issues = db
+            .verify_grovedb(None, true, false, &GROVE_V6)
+            .expect("the grove is verified");
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+}
+
+/// So it is where the mark is of a boundary that was given and that no
+/// write has stopped at yet.
+#[test]
+fn a_write_of_grove_version_5_is_refused_while_a_boundary_that_was_given_stands() {
+    let db = grove();
+    let tx = db.start_transaction();
+    db.give_boundary(&path(&[b"a", b"b"]), &tx, &GROVE_V6)
+        .expect("a boundary is given");
+    let write = |tx| {
+        let item = Element::new_item(vec![8]);
+        db.insert(&[b"a", b"b"], b"k", item, None, tx, &GROVE_V5)
+            .unwrap()
+    };
+    let refused = write(Some(&tx));
+    assert!(
+        matches!(refused, Err(Error::NotFinalized(_))),
+        "{refused:?}"
+    );
+    (db.finalize(&tx, &GROVE_V6).unwrap()).expect("the finalize");
+    write(Some(&tx)).expect("the write of grove version 5 after the finalize");
+    (db.commit_transaction(tx).unwrap()).expect("the commit");
+}
+
+/// A commit beside the transaction that takes away the Merk which holds
+/// the host of a subtree the transaction stopped at, or a Merk above that
+/// one, with all that is under it. The finalize opens the Merk of the host
+/// by its own host, which is no longer there: it is refused as the
+/// conflict it is, as where the host alone was taken away, and as no
+/// failure of a path. On grove version 5 the transaction rewrote the Merks
+/// that the other removed, and its commit is the conflict. Either way the
+/// grove is the one the first commit left.
+#[test]
+fn a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict() {
+    use crate::operations::delete::DeleteOptions;
+
+    let cases: [(&str, &[&[u8]]); 2] = [
+        ("the Merk that holds the host", &[b"s", b"t"]),
+        ("the Merk above that one", &[b"r", b"s", b"t"]),
+    ];
+    for (case, at) in cases {
+        let ended = [&GROVE_V5, &GROVE_V6].map(|version| {
+            let db = make_empty_grovedb();
+            for depth in 0..at.len() {
+                let tree = Element::empty_tree();
+                (db.insert(&at[..depth], at[depth], tree, None, None, &GROVE_V5)
+                    .unwrap())
+                .expect("a tree");
+            }
+            (db.insert(
+                EMPTY,
+                b"beside",
+                Element::new_item(vec![5]),
+                None,
+                None,
+                &GROVE_V5,
+            )
+            .unwrap())
+            .expect("an item beside the trees");
+            let stopped = db.start_transaction();
+            let other = db.start_transaction();
+            let item = Element::new_item(vec![1]);
+            (db.insert(at, b"x", item, None, Some(&stopped), version)
+                .unwrap())
+            .expect("the write of the transaction");
+            let options = Some(DeleteOptions {
+                allow_deleting_non_empty_trees: true,
+                deleting_non_empty_trees_returns_error: false,
+                ..Default::default()
+            });
+            (db.delete(EMPTY, at[0], options, Some(&other), version)
+                .unwrap())
+            .expect("the trees are taken away beside");
+            (db.finalize(&other, version).unwrap()).expect("the finalize beside");
+            (db.commit_transaction(other).unwrap()).expect("the commit beside");
+            let beside_left = db.root_hash(None, version).unwrap().unwrap();
+
+            let finalized = db.finalize(&stopped, version).unwrap();
+            if stops(version) {
+                let refused = finalized.expect_err("the finalize is refused");
+                assert!(refused.is_commit_conflict(), "{case}: {refused:?}");
+                assert_eq!(marked(&db, &stopped), [path(at)], "{case}");
+                let commit = db.commit_transaction(stopped).unwrap();
+                assert!(matches!(commit, Err(Error::NotFinalized(_))), "{case}");
+            } else {
+                finalized.expect("grove version 5 has nothing to finalize");
+                let refused = (db.commit_transaction(stopped).unwrap())
+                    .expect_err("the second commit is refused");
+                assert!(refused.is_commit_conflict(), "{case}: {refused:?}");
+            }
+            let left = db.root_hash(None, version).unwrap().unwrap();
+            assert_eq!(left, beside_left, "{case}: the grove is the first commit's");
+            let issues = db
+                .verify_grovedb(None, true, false, version)
+                .expect("the grove is verified");
+            assert!(issues.is_empty(), "{case}: {issues:?}");
+            left
+        });
+        assert_eq!(ended[0], ended[1], "{case}: on both grove versions");
     }
 }
 
@@ -791,46 +919,62 @@ fn a_commit_beside_that_writes_a_flat_tree_under_an_element_it_leaves_as_it_is_i
     assert_eq!(ended[0], ended[1], "on both grove versions");
 }
 
-/// A read of the host that fails where a finalize holds the host to what
-/// it was is the failure of the read, and no conflict: nobody wrote
-/// beside the transaction. The marks stand, and the finalize made again
-/// carries.
+/// A read that fails where a finalize holds a host to what it was is the
+/// failure of the read, and no conflict: nobody wrote beside the
+/// transaction. The marks stand, and the finalize made again carries.
+///
+/// The key of the host is read twice before anything is written: where
+/// the Merk that holds it is opened, which has the host for its root, and
+/// where the host is held to what it was. Each read is failed in turn.
 #[test]
 fn a_read_of_the_host_that_fails_in_a_finalize_is_no_conflict() {
     use crate::tests::{
-        faultable_reads::{with_one_failed_parent_read, RefusedReads},
+        faultable_reads::{with_one_failed_parent_read, RefusedReads, INJECTED_READ_FAILURE},
         SuiteEngine,
     };
 
-    let dir = tempfile::TempDir::new().expect("a directory");
-    let db = crate::GroveDb::<RefusedReads<SuiteEngine>>::open_with_engine(dir.path())
-        .expect("a database");
-    let insert = |at: &[&[u8]], key: &[u8], element: Element, tx, version| {
-        (db.insert(at, key, element, None, tx, version).unwrap()).expect("an element");
-    };
-    insert(EMPTY, b"a", Element::empty_tree(), None, &GROVE_V5);
-    insert(&[b"a"], b"b", Element::empty_tree(), None, &GROVE_V5);
-    let tx = db.start_transaction();
-    insert(
-        &[b"a", b"b"],
-        b"k",
-        Element::new_item(vec![1]),
-        Some(&tx),
-        &GROVE_V6,
+    let mut failures = Vec::new();
+    for passes in [0, 1] {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let db = crate::GroveDb::<RefusedReads<SuiteEngine>>::open_with_engine(dir.path())
+            .expect("a database");
+        let insert = |at: &[&[u8]], key: &[u8], element: Element, tx, version| {
+            (db.insert(at, key, element, None, tx, version).unwrap()).expect("an element");
+        };
+        insert(EMPTY, b"a", Element::empty_tree(), None, &GROVE_V5);
+        insert(&[b"a"], b"b", Element::empty_tree(), None, &GROVE_V5);
+        let tx = db.start_transaction();
+        insert(
+            &[b"a", b"b"],
+            b"k",
+            Element::new_item(vec![1]),
+            Some(&tx),
+            &GROVE_V6,
+        );
+        let (failed, read) =
+            with_one_failed_parent_read(b"b", passes, || db.finalize(&tx, &GROVE_V6).unwrap());
+        assert!(read, "the host was read {passes} times and once more");
+        let failed = failed.expect_err("the read failed");
+        assert!(!failed.is_commit_conflict(), "{failed:?}");
+        failures.push(failed);
+        assert!(!db.is_finalized(Some(&tx)).unwrap());
+        db.finalize(&tx, &GROVE_V6)
+            .unwrap()
+            .expect("the finalize, made again");
+        (db.commit_transaction(tx).unwrap()).expect("the commit");
+        (db.get(&[b"a" as &[u8], b"b"], b"k", None, &GROVE_V6)
+            .unwrap())
+        .expect("what was written");
+    }
+    // The second is the read that holds the host: its failure is the
+    // Merk's, as the read returned it. The open before it says what it
+    // said of a failed open before there were stop points.
+    assert!(
+        matches!(&failures[1], Error::MerkError(of_the_read)
+            if of_the_read.to_string().contains(INJECTED_READ_FAILURE)),
+        "{:?}",
+        failures[1]
     );
-    let (failed, read) =
-        with_one_failed_parent_read(b"b", 0, || db.finalize(&tx, &GROVE_V6).unwrap());
-    assert!(read, "the host was read");
-    let failed = failed.expect_err("the read failed");
-    assert!(!failed.is_commit_conflict(), "{failed:?}");
-    assert!(!db.is_finalized(Some(&tx)).unwrap());
-    db.finalize(&tx, &GROVE_V6)
-        .unwrap()
-        .expect("the finalize, made again");
-    (db.commit_transaction(tx).unwrap()).expect("the commit");
-    (db.get(&[b"a" as &[u8], b"b"], b"k", None, &GROVE_V6)
-        .unwrap())
-    .expect("what was written");
 }
 
 fn stops(grove_version: &grovedb_version::version::GroveVersion) -> bool {

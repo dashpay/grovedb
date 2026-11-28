@@ -191,17 +191,17 @@ fn free<T>(asked: &'static str, answer: CostResult<T, Error>) -> (&'static str, 
 fn with_the_dump_alone(
     db: &GroveDb,
     tx: Option<&Transaction>,
+    v: &GroveVersion,
 ) -> Vec<(&'static str, Result<(), Error>)> {
     #[cfg(feature = "unsafe-dump-load")]
     let asked = {
         let a: &[&[u8]] = &[b"a"];
-        let replaced =
-            db.replace_subtree_root(a, b"b", Element::empty_tree(), [0; 32], tx, &GROVE_V6);
+        let replaced = db.replace_subtree_root(a, b"b", Element::empty_tree(), [0; 32], tx, v);
         vec![free("replace_subtree_root", replaced)]
     };
     #[cfg(not(feature = "unsafe-dump-load"))]
     let asked = {
-        let _ = (db, tx);
+        let _ = (db, tx, v);
         Vec::new()
     };
     asked
@@ -212,9 +212,25 @@ fn with_the_dump_alone(
 /// refused, and charged nothing where it returns a cost. Gives how many
 /// were asked.
 fn writes_refused_inside(db: &GroveDb, tx: &Transaction) -> usize {
-    let v = &GROVE_V6;
-    let a: &[&[u8]] = &[b"a"];
     let given = db.give_boundary(&path(&[b"d"]), tx, &GROVE_V6);
+    let asked: Vec<_> = (writes_of_the_trees(db, tx, &GROVE_V6).into_iter())
+        .chain([("give_boundary", given)])
+        .collect();
+    for (asked, result) in &asked {
+        is_the_refusal(asked, result);
+    }
+    asked.len()
+}
+
+/// Every write of the trees that GroveDB has and that takes a transaction
+/// of its caller's, asked of `tx` on the grove version `v`, each with
+/// what it answered. One that returns a cost was charged nothing.
+fn writes_of_the_trees(
+    db: &GroveDb,
+    tx: &Transaction,
+    v: &GroveVersion,
+) -> Vec<(&'static str, Result<(), Error>)> {
+    let a: &[&[u8]] = &[b"a"];
     let tx = Some(tx);
     let new = || item(b"new");
     let ops = || vec![insert(a, b"n", new())];
@@ -311,15 +327,10 @@ fn writes_refused_inside(db: &GroveDb, tx: &Transaction) -> usize {
             "drop_flat_subtree",
             db.drop_flat_subtree(a, b"b", dont_check, tx, v),
         ),
-        ("give_boundary", given),
     ];
-    let asked: Vec<_> = (asked.into_iter())
-        .chain(with_the_dump_alone(db, tx))
-        .collect();
-    for (asked, result) in &asked {
-        is_the_refusal(asked, result);
-    }
-    asked.len()
+    (asked.into_iter())
+        .chain(with_the_dump_alone(db, tx, v))
+        .collect()
 }
 
 fn not_sectioned(
@@ -434,6 +445,39 @@ fn a_write_from_inside_a_callback_is_refused() {
         as_set(groves.marks(&stopped_tx)),
         set_of(&[&[b"a"], &[b"a", b"b"]])
     );
+    groves.end_alike(carried_tx, stopped_tx, HOSTS);
+}
+
+/// A transaction is written on one grove version from a write that stops
+/// to the finalize after it. A write of grove version 5 there would open a
+/// subtree by its host, which is behind, and carry a root of its own over
+/// the one the boundary keeps. Every write of the trees that takes a
+/// transaction of its caller's is refused on grove version 5 while a mark
+/// stands in the transaction, for nothing, and says that the transaction
+/// is not finalized. The marks stand as they stood, the finalize carries
+/// what stopped, and the grove is the one grove version 5 leaves after
+/// that write alone.
+#[test]
+fn a_write_of_grove_version_5_is_refused_while_a_mark_stands() {
+    let not_finalized = |result: &Result<(), Error>| {
+        matches!(
+            result,
+            Err(Error::NotFinalized(asked))
+                if *asked == crate::propagation::A_WRITE_THAT_CARRIES_TO_THE_ROOT
+        )
+    };
+    let groves = Groves::built_by(build);
+    let (carried_tx, stopped_tx) = with_a_write_that_stopped(&groves);
+    let marks = groves.marks(&stopped_tx);
+    let asked = writes_of_the_trees(&groves.stopped, &stopped_tx, &GROVE_V5);
+    assert_eq!(
+        asked.len(),
+        23 + usize::from(cfg!(feature = "unsafe-dump-load"))
+    );
+    for (asked, result) in &asked {
+        assert!(not_finalized(result), "{asked}: {result:?}");
+    }
+    assert_eq!(groves.marks(&stopped_tx), marks);
     groves.end_alike(carried_tx, stopped_tx, HOSTS);
 }
 
@@ -965,9 +1009,17 @@ fn every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it() 
         let line = line.strip_prefix("pub ").unwrap_or(line);
         line.starts_with("fn ")
     };
-    let asks = |line: &str| {
-        !line.trim_start().starts_with("//")
-            && (line.contains("refuse_inside_a_callback(") || line.contains("calling_back("))
+    // A write of the trees asks by `refuse_a_write`, which asks for the
+    // callback and for a mark that a write of this grove version may not
+    // pass. A write of a record beside the trees carries nothing, and
+    // asks for the callback alone.
+    let beside_the_trees = "operations/auxiliary.rs";
+    let asks = |name: &str, line: &str| {
+        let asked = match name == beside_the_trees {
+            true => "refuse_inside_a_callback(",
+            false => "refuse_a_write(",
+        };
+        !line.trim_start().starts_with("//") && line.contains(asked)
     };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
@@ -993,9 +1045,8 @@ fn every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it() 
                 .rposition(|before| begins_a_function(before))
                 .unwrap_or_else(|| panic!("{name}:{}: in no function", number + 1));
             assert!(
-                lines[begins..number].iter().any(|before| asks(before)),
-                "{name}:{}: a transaction is taken up for a write with no callback asked for \
-                 before it",
+                (lines[begins..number].iter()).any(|before| asks(&name, before)),
+                "{name}:{}: a transaction is taken up for a write with nothing asked before it",
                 number + 1
             );
             asking += 1;
@@ -1008,5 +1059,5 @@ fn every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it() 
     );
     let dispatcher = std::fs::read_to_string(root.join("operations/delete/clear_subtree/mod.rs"))
         .expect("the dispatcher of a clear");
-    assert!(dispatcher.lines().any(asks));
+    assert!(dispatcher.lines().any(|line| asks("", line)));
 }
