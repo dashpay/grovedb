@@ -174,7 +174,7 @@ fn commitment(index: u8) -> [u8; 32] {
 }
 
 /// The five kinds of tree that keep their data flat, each by its key.
-fn flat_trees() -> Vec<(&'static [u8], Element)> {
+pub(crate) fn flat_trees() -> Vec<(&'static [u8], Element)> {
     vec![
         (b"mmr", Element::empty_mmr_tree()),
         (
@@ -195,7 +195,7 @@ fn flat_trees() -> Vec<(&'static [u8], Element)> {
 }
 
 /// The append of each kind, to the tree under `key` of the Merk at `at`.
-fn append(at: &[&[u8]], key: &[u8], index: u8) -> QualifiedGroveDbOp {
+pub(crate) fn append(at: &[&[u8]], key: &[u8], index: u8) -> QualifiedGroveDbOp {
     let mut tree = path(at);
     tree.push(key.to_vec());
     match key {
@@ -219,7 +219,7 @@ fn append(at: &[&[u8]], key: &[u8], index: u8) -> QualifiedGroveDbOp {
 
 /// Under a tree `f` and in the root Merk, a tree of each kind that keeps
 /// its data flat.
-fn build_flat(db: &GroveDb, grove_version: &GroveVersion) {
+pub(crate) fn build_flat(db: &GroveDb, grove_version: &GroveVersion) {
     put(db, ROOT, b"f", Element::empty_tree(), grove_version);
     put(
         db,
@@ -403,7 +403,7 @@ fn a_batch_that_carries_into_a_tree_takes_no_mark_under_it() {
 
 /// The five kinds of indexed tree.
 #[derive(Clone, Copy, Debug)]
-enum Indexed {
+pub(crate) enum Indexed {
     Count,
     Sum,
     BigSum,
@@ -414,7 +414,7 @@ enum Indexed {
 /// The path of the Merk that holds the indexed trees.
 const UNDER_X: &[&[u8]] = &[b"x"];
 
-const INDEXED: [Indexed; 5] = [
+pub(crate) const INDEXED: [Indexed; 5] = [
     Indexed::Count,
     Indexed::Sum,
     Indexed::BigSum,
@@ -429,7 +429,7 @@ fn axes(of: &[IndexAxis]) -> Vec<(u8, Option<Vec<u8>>)> {
 }
 
 impl Indexed {
-    fn key(self) -> &'static [u8] {
+    pub(crate) fn key(self) -> &'static [u8] {
         match self {
             Indexed::Count => b"by count",
             Indexed::Sum => b"by sum",
@@ -461,7 +461,7 @@ impl Indexed {
     }
 
     /// An entry that is no tree.
-    fn entry(self, number: i64) -> Element {
+    pub(crate) fn entry(self, number: i64) -> Element {
         match self {
             Indexed::Count => Element::new_item(number.to_be_bytes().to_vec()),
             _ => Element::new_sum_item(number),
@@ -469,7 +469,7 @@ impl Indexed {
     }
 
     /// An entry that is a tree, and an element of it.
-    fn tree_entry(self) -> (Element, Element) {
+    pub(crate) fn tree_entry(self) -> (Element, Element) {
         match self {
             Indexed::Count => (Element::empty_tree(), Element::new_item(b"under".to_vec())),
             Indexed::Sum => (Element::empty_sum_tree(), Element::new_sum_item(40)),
@@ -480,7 +480,7 @@ impl Indexed {
         }
     }
 
-    fn insert_entry<'db>(
+    pub(crate) fn insert_entry<'db>(
         self,
         db: &'db GroveDb,
         key: &[u8],
@@ -514,7 +514,7 @@ impl Indexed {
         }
     }
 
-    fn delete_entry<'db>(
+    pub(crate) fn delete_entry<'db>(
         self,
         db: &'db GroveDb,
         key: &[u8],
@@ -543,7 +543,7 @@ impl Indexed {
 
 /// Under a tree `x`, an indexed tree of each kind with two entries and an
 /// entry `tree` that is a tree.
-fn build_indexed(db: &GroveDb, grove_version: &GroveVersion) {
+pub(crate) fn build_indexed(db: &GroveDb, grove_version: &GroveVersion) {
     put(db, ROOT, b"x", Element::empty_tree(), grove_version);
     for kind in INDEXED {
         put(db, &[b"x"], kind.key(), kind.empty(), grove_version);

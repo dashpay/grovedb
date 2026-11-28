@@ -1,8 +1,11 @@
 //! Generated sequences of writes, made once on grove version 5, where
 //! every write carries to the root of the grove, and once on grove version
 //! 6, where a write stops and a finalize carries: after the last finalize
-//! both groves have one root hash, for a tree of every kind that keeps its
-//! elements in a Merk of its own.
+//! both groves have one root hash. One family of sequences writes the
+//! trees of each of the twelve kinds that keep their elements in a Merk
+//! of their own ([`Step`]); the other writes the five kinds that keep
+//! their data flat and the five kinds of indexed tree, by operations of
+//! their own and by batches ([`other_kinds`]).
 
 use grovedb_element::reference_path::ReferencePathType;
 use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
@@ -296,26 +299,41 @@ impl<'db> Run<'db> {
                     Element::new_reference(ReferencePathType::AbsolutePathReference(target));
                 self.insert(&merk(*kind, *depth), &key(*under), reference)
             }
-            Step::Finalize => self.db.finalize(self.tx(), self.version).unwrap(),
-            Step::Savepoint => {
-                self.savepoints += 1;
-                self.db.set_savepoint(self.tx())
-            }
-            Step::Rollback if self.savepoints == 0 => Ok(()),
-            Step::Rollback => {
-                self.savepoints -= 1;
-                self.db.rollback_to_savepoint(self.tx())
-            }
-            Step::Commit => {
-                self.finalize();
-                let tx = self.tx.take().expect("a transaction is open");
-                let committed = self.db.commit_transaction(tx).unwrap();
-                self.tx = Some(self.db.start_transaction());
-                self.savepoints = 0;
-                committed
-            }
+            Step::Finalize => self.finalized(),
+            Step::Savepoint => self.savepoint(),
+            Step::Rollback => self.rollback(),
+            Step::Commit => self.commit(),
         };
         made.is_ok()
+    }
+
+    /// A finalize in the middle of the transaction.
+    fn finalized(&self) -> Result<(), Error> {
+        self.db.finalize(self.tx(), self.version).unwrap()
+    }
+
+    fn savepoint(&mut self) -> Result<(), Error> {
+        self.savepoints += 1;
+        self.db.set_savepoint(self.tx())
+    }
+
+    /// A rollback to the last savepoint, where there is one.
+    fn rollback(&mut self) -> Result<(), Error> {
+        if self.savepoints == 0 {
+            return Ok(());
+        }
+        self.savepoints -= 1;
+        self.db.rollback_to_savepoint(self.tx())
+    }
+
+    /// A finalize, a commit, and a new transaction.
+    fn commit(&mut self) -> Result<(), Error> {
+        self.finalize();
+        let tx = self.tx.take().expect("a transaction is open");
+        let committed = self.db.commit_transaction(tx).unwrap();
+        self.tx = Some(self.db.start_transaction());
+        self.savepoints = 0;
+        committed
     }
 
     fn finalize(&self) {
@@ -336,14 +354,35 @@ impl<'db> Run<'db> {
 /// Makes `steps` on both grove versions, and holds the two groves to each
 /// other after every finalize and commit, and at the end.
 fn both_end_in_one_grove(steps: &[Step]) -> Result<(), TestCaseError> {
-    let carried_db = grove();
-    let stopped_db = grove();
+    let checked = |step: &Step| matches!(step, Step::Finalize | Step::Commit);
+    end_in_one_grove(grove(), grove(), steps, |run, step| run.make(step), checked)
+}
+
+/// Makes `steps` by `make` on `carried_db` on grove version 5 and on
+/// `stopped_db` on grove version 6. Each step is taken on both or refused
+/// on both. After each step that `checked` names, and at the end, the two
+/// groves have one root hash; at the end a verification finds of the one
+/// what it finds of the other, and on LigninDB the physical checker finds
+/// both stores sound.
+fn end_in_one_grove<S: std::fmt::Debug>(
+    carried_db: TempGroveDb,
+    stopped_db: TempGroveDb,
+    steps: &[S],
+    make: impl Fn(&mut Run<'_>, &S) -> bool,
+    checked: impl Fn(&S) -> bool,
+) -> Result<(), TestCaseError> {
     let mut carried = Run::new(&carried_db, &GROVE_V5);
     let mut stopped = Run::new(&stopped_db, &GROVE_V6);
     for (number, step) in steps.iter().enumerate() {
-        let taken = carried.make(step);
-        prop_assert_eq!(stopped.make(step), taken, "step {} is {:?}", number, step);
-        if matches!(step, Step::Finalize | Step::Commit) {
+        let taken = make(&mut carried, step);
+        prop_assert_eq!(
+            make(&mut stopped, step),
+            taken,
+            "step {} is {:?}",
+            number,
+            step
+        );
+        if checked(step) {
             prop_assert_eq!(
                 stopped.root_hash(),
                 carried.root_hash(),
@@ -389,12 +428,12 @@ fn both_end_in_one_grove(steps: &[Step]) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-/// Runs generated sequences for each kind of tree: they write the trees of
-/// that kind and of the kind after it, three levels deep.
-fn sequences_end_in_one_grove() {
+/// Runs `cases` generated sequences for each kind of tree: they write the
+/// trees of that kind and of the kind after it, three levels deep.
+fn sequences_end_in_one_grove(cases: u32) {
     for kind in 0..KINDS {
         let config = ProptestConfig {
-            cases: 24,
+            cases,
             max_shrink_iters: 300,
             failure_persistence: None,
             ..ProptestConfig::default()
@@ -410,7 +449,7 @@ fn sequences_end_in_one_grove() {
 
 #[test]
 fn a_sequence_of_writes_that_stop_ends_in_the_grove_of_the_same_writes_carried_one_by_one() {
-    sequences_end_in_one_grove();
+    sequences_end_in_one_grove(24);
 }
 
 /// On LigninDB a write that stops is applied once more where the tree
@@ -422,5 +461,275 @@ fn a_sequence_of_writes_that_stop_ends_in_the_grove_of_the_same_writes_carried_o
 #[cfg(grovedb_test_engine = "lignin")]
 #[test]
 fn a_sequence_of_writes_that_stop_and_hold_their_elements_ends_in_the_same_grove() {
-    crate::engine::lignin::holding_from_the_start(sequences_end_in_one_grove);
+    crate::engine::lignin::holding_from_the_start(|| sequences_end_in_one_grove(6));
+}
+
+/// The kinds of tree that the sequences above do not write: the five that
+/// keep their data flat, each appended to by a batch, and the five kinds
+/// of indexed tree, each written by the operations of its kind and by a
+/// batch.
+mod other_kinds {
+    use std::{cell::RefCell, collections::BTreeSet};
+
+    use super::*;
+    use crate::{
+        batch::QualifiedGroveDbOp,
+        tests::stop_point_batch_tree_kinds_tests::{
+            append, build_flat, build_indexed, flat_trees, INDEXED,
+        },
+    };
+
+    /// There are five kinds that keep their data flat, and five kinds of
+    /// indexed tree.
+    const EACH: u8 = 5;
+    /// The keys of the entries that a sequence writes in an indexed tree:
+    /// two that the tree is made with, and two more.
+    const ENTRIES: [&[u8]; 4] = [b"e1", b"e2", b"e3", b"e4"];
+
+    /// One write, which a sequence makes by itself or in a batch.
+    #[derive(Clone, Debug)]
+    enum Write {
+        /// An append to the tree of a flat kind: the one in the root Merk,
+        /// or the one under a tree.
+        Append { kind: u8, under: bool, index: u8 },
+        /// An entry of an indexed tree, over the one under its key.
+        Entry { kind: u8, key: u8, number: u8 },
+        /// An item beside the flat trees that are under a tree.
+        Beside { value: u8 },
+    }
+
+    #[derive(Clone, Debug)]
+    enum Other {
+        One(Write),
+        /// The removal of an entry of an indexed tree.
+        Leave {
+            kind: u8,
+            key: u8,
+        },
+        /// An element of the entry of an indexed tree that is a tree.
+        Inside {
+            kind: u8,
+            value: u8,
+        },
+        Batch(Vec<Write>),
+        Finalize,
+        Savepoint,
+        Rollback,
+        Commit,
+    }
+
+    fn write() -> impl Strategy<Value = Write> {
+        prop_oneof![
+            5 => (0..EACH, any::<bool>(), any::<u8>())
+                .prop_map(|(kind, under, index)| Write::Append { kind, under, index }),
+            5 => (0..EACH, 0..4u8, any::<u8>())
+                .prop_map(|(kind, key, number)| Write::Entry { kind, key, number }),
+            1 => any::<u8>().prop_map(|value| Write::Beside { value }),
+        ]
+    }
+
+    fn step() -> impl Strategy<Value = Other> {
+        prop_oneof![
+            8 => write().prop_map(Other::One),
+            2 => (0..EACH, 0..4u8).prop_map(|(kind, key)| Other::Leave { kind, key }),
+            2 => (0..EACH, any::<u8>()).prop_map(|(kind, value)| Other::Inside { kind, value }),
+            5 => prop::collection::vec(write(), 2..5).prop_map(Other::Batch),
+            2 => Just(Other::Finalize),
+            1 => Just(Other::Savepoint),
+            1 => Just(Other::Rollback),
+            1 => Just(Other::Commit),
+        ]
+    }
+
+    /// The path of the indexed tree of `kind`.
+    fn indexed(kind: u8) -> [&'static [u8]; 2] {
+        [b"x".as_slice(), INDEXED[usize::from(kind)].key()]
+    }
+
+    fn entry(kind: u8, number: u8) -> Element {
+        INDEXED[usize::from(kind)].entry(i64::from(number))
+    }
+
+    /// `write` as an operation of a batch.
+    fn op(write: &Write) -> QualifiedGroveDbOp {
+        let owned = |path: &[&[u8]]| -> Vec<Vec<u8>> {
+            path.iter().map(|segment| segment.to_vec()).collect()
+        };
+        match write {
+            Write::Append { kind, under, index } => {
+                let at: &[&[u8]] = if *under { &[b"f".as_slice()] } else { &[] };
+                append(at, flat_trees()[usize::from(*kind)].0, *index)
+            }
+            Write::Entry { kind, key, number } => QualifiedGroveDbOp::insert_or_replace_op(
+                owned(&indexed(*kind)),
+                ENTRIES[usize::from(*key)].to_vec(),
+                entry(*kind, *number),
+            ),
+            Write::Beside { value } => QualifiedGroveDbOp::insert_or_replace_op(
+                owned(&[b"f".as_slice()]),
+                b"i".to_vec(),
+                Element::new_item(vec![*value; 3]),
+            ),
+        }
+    }
+
+    /// What a write is called where the steps that were taken are counted.
+    fn named(write: &Write) -> String {
+        match write {
+            Write::Append { kind, .. } => {
+                let key = flat_trees()[usize::from(*kind)].0;
+                format!("an append to {}", String::from_utf8_lossy(key))
+            }
+            Write::Entry { kind, .. } => {
+                let key = INDEXED[usize::from(*kind)].key();
+                format!("an entry of the tree {}", String::from_utf8_lossy(key))
+            }
+            Write::Beside { .. } => "an item beside".to_owned(),
+        }
+    }
+
+    /// The steps that a sequence must have taken at least once for the
+    /// test to have held anything of them: each kind of write by itself
+    /// and in a batch, and for each kind of indexed tree a removal of an
+    /// entry and a write under an entry.
+    fn expected() -> BTreeSet<String> {
+        let mut steps = BTreeSet::new();
+        for kind in 0..EACH {
+            let append = Write::Append {
+                kind,
+                under: false,
+                index: 0,
+            };
+            let entry = Write::Entry {
+                kind,
+                key: 0,
+                number: 0,
+            };
+            for write in [append, entry] {
+                steps.insert(named(&write));
+                steps.insert(format!("in a batch, {}", named(&write)));
+            }
+            let tree = String::from_utf8_lossy(INDEXED[usize::from(kind)].key()).into_owned();
+            steps.insert(format!("a removal from the tree {tree}"));
+            steps.insert(format!("a write under an entry of the tree {tree}"));
+        }
+        steps
+    }
+
+    /// The names of what `step` writes, for the count of what was taken.
+    fn names(step: &Other) -> Vec<String> {
+        let tree = |kind: &u8| String::from_utf8_lossy(INDEXED[usize::from(*kind)].key());
+        match step {
+            Other::One(write) => vec![named(write)],
+            Other::Leave { kind, .. } => vec![format!("a removal from the tree {}", tree(kind))],
+            Other::Inside { kind, .. } => {
+                vec![format!("a write under an entry of the tree {}", tree(kind))]
+            }
+            Other::Batch(writes) => (writes.iter())
+                .map(|write| format!("in a batch, {}", named(write)))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn make(run: &mut Run<'_>, step: &Other) -> bool {
+        let (db, version) = (run.db, run.version);
+        let made = match step {
+            // An entry by the insert of its kind of tree, and any other
+            // write as a batch of one.
+            Other::One(Write::Entry { kind, key, number }) => INDEXED[usize::from(*kind)]
+                .insert_entry(
+                    db,
+                    ENTRIES[usize::from(*key)],
+                    entry(*kind, *number),
+                    Some(run.tx()),
+                    version,
+                )
+                .unwrap(),
+            Other::One(write) => db
+                .apply_batch(vec![op(write)], None, Some(run.tx()), version)
+                .unwrap(),
+            Other::Leave { kind, key } => INDEXED[usize::from(*kind)]
+                .delete_entry(db, ENTRIES[usize::from(*key)], Some(run.tx()), version)
+                .unwrap()
+                .map(|_| ()),
+            Other::Inside { kind, value } => {
+                let [x, tree] = indexed(*kind);
+                let inside = INDEXED[usize::from(*kind)].tree_entry().1;
+                let key = [b'u', value % 3];
+                let at: &[&[u8]] = &[x, tree, b"tree".as_slice()];
+                db.insert(at, &key, inside, None, Some(run.tx()), version)
+                    .unwrap()
+            }
+            Other::Batch(writes) => {
+                let ops = writes.iter().map(op).collect();
+                db.apply_batch(ops, None, Some(run.tx()), version).unwrap()
+            }
+            Other::Finalize => run.finalized(),
+            Other::Savepoint => run.savepoint(),
+            Other::Rollback => run.rollback(),
+            Other::Commit => run.commit(),
+        };
+        made.is_ok()
+    }
+
+    /// The grove before a sequence, made on `version`: a tree of each flat
+    /// kind in the root Merk and under a tree, and under another tree an
+    /// indexed tree of each kind with two entries and an entry that is a
+    /// tree.
+    fn grove(version: &GroveVersion) -> TempGroveDb {
+        let db = make_empty_grovedb();
+        build_flat(&db, version);
+        build_indexed(&db, version);
+        db
+    }
+
+    /// Runs `cases` generated sequences, and answers the steps that were
+    /// taken at least once ([`names`]).
+    fn sequences_end_in_one_grove(cases: u32) -> BTreeSet<String> {
+        let config = ProptestConfig {
+            cases,
+            max_shrink_iters: 300,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        let mut runner = proptest::test_runner::TestRunner::new(config);
+        let sequences = prop::collection::vec(step(), 1..60);
+        let taken = RefCell::new(BTreeSet::new());
+        let held = runner.run(&sequences, |steps| {
+            let checked = |step: &Other| matches!(step, Other::Finalize | Other::Commit);
+            let counted = |run: &mut Run<'_>, step: &Other| {
+                let made = make(run, step);
+                if made {
+                    taken.borrow_mut().extend(names(step));
+                }
+                made
+            };
+            end_in_one_grove(grove(&GROVE_V5), grove(&GROVE_V6), &steps, counted, checked)
+        });
+        if let Err(failed) = held {
+            panic!("{failed}");
+        }
+        taken.into_inner()
+    }
+
+    /// Each grove is made on its own grove version, so the trees that the
+    /// writes of grove version 6 find were made by writes that stopped.
+    /// A step that both grove versions refuse holds nothing: every kind
+    /// of step was taken at least once.
+    #[test]
+    fn a_sequence_of_writes_to_flat_and_indexed_trees_ends_in_the_grove_of_grove_version_5() {
+        let taken = sequences_end_in_one_grove(48);
+        let never: Vec<_> = expected().difference(&taken).cloned().collect();
+        assert!(never.is_empty(), "never taken: {never:?}");
+    }
+
+    /// As
+    /// [`a_sequence_of_writes_that_stop_and_hold_their_elements_ends_in_the_same_grove`].
+    #[cfg(grovedb_test_engine = "lignin")]
+    #[test]
+    fn a_sequence_of_writes_to_flat_and_indexed_trees_that_hold_their_elements_ends_in_the_same_grove(
+    ) {
+        crate::engine::lignin::holding_from_the_start(|| sequences_end_in_one_grove(12));
+    }
 }
