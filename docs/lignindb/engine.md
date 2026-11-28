@@ -162,7 +162,7 @@ Applying a batch has two steps, because the partial batch needs them apart ([fin
 
 DEC-03: inside one write transaction, several threads may write different Merks at once. The rules are [section 9 of `transactions.md`](transactions.md#9-write-scopes-several-threads-in-one-transaction). The trait has:
 
-- `open_write_scope(&tx)` opens a scope, one writer's part of the transaction. A scope that needs what another open scope holds fails with `WriteScopeError::Overlap`. It never waits. From inside a callback of a call of `GroveDb` on the transaction none is opened (`Error::NotSupported`), and LigninDB refuses a write through the view of a scope of that transaction where it would apply it ([stop-points.md](stop-points.md), section 2).
+- `open_write_scope(&tx)` opens a scope, one writer's part of the transaction. A scope that needs what another open scope holds fails with `WriteScopeError::Overlap`. It never waits. From inside a callback of a call of `GroveDb` on the transaction none is opened (`Error::NotSupported`), and LigninDB refuses a write through the view of a scope of that transaction where it would apply it, and a merge of such a scope ([stop-points.md](stop-points.md), section 2).
 - `scope_transaction(&scope)` is the transaction as the scope sees it: its own writes, then what is merged into the transaction, then the committed state. It has the type of a transaction, so every operation of `GroveDb` that takes a transaction runs in a scope when it is given this view. Nothing in GroveDB has to be written a second time for scopes.
 - `merge_write_scope(scope)` ends the scope and makes its writes the transaction's.
 - `rollback_write_scope(scope)` ends the scope and removes its writes.

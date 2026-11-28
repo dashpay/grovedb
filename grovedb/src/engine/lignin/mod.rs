@@ -1204,6 +1204,15 @@ impl Engine for LigninEngine {
     }
 
     fn merge_write_scope(&self, scope: LigninWriteScope<'_>) -> Result<(), Error> {
+        // A merge is a write of the transaction the scope is of. From
+        // inside a callback of a call on that transaction the scope is
+        // not merged: it ends here as one that is dropped does.
+        let of = scope.view.scope_of;
+        if of != 0 && crate::propagation::callback_runs_at(of) {
+            return Err(Error::NotSupported(
+                crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+            ));
+        }
         if let Kind::Scope(scope) = scope.view.kind {
             scope.merge();
         }

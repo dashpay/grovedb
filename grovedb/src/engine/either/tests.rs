@@ -1185,7 +1185,8 @@ fn a_write_scope_of_lignindb_is_lignindbs() {
 /// caller's code runs, which is this engine's and not LigninDB's inside
 /// it. From inside a callback no write scope is opened on that
 /// transaction, and a write through the view of a scope that was open
-/// before the call is refused where LigninDB would apply it.
+/// before the call is refused where LigninDB would apply it, as a merge of
+/// such a scope is.
 #[test]
 fn a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_transaction() {
     use grovedb_version::version::v6::GROVE_V6;
@@ -1205,6 +1206,9 @@ fn a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_
     let before = engine
         .open_write_scope(&tx)
         .expect("a scope, before the call");
+    let beside = std::cell::Cell::new(Some(
+        (engine.open_write_scope(&tx)).expect("a scope beside it"),
+    ));
     let view = EitherEngine::scope_transaction(&before);
     let through_the_view = |key: &[u8]| {
         db.insert(OTHER, key, item(1), None, Some(view), &GROVE_V6)
@@ -1224,6 +1228,9 @@ fn a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_
             let words = refusal(engine.open_write_scope(&tx));
             assert!(words.contains("from inside a callback"), "{words}");
             let words = refusal(through_the_view(b"inside"));
+            assert!(words.contains("from inside a callback"), "{words}");
+            let beside = beside.take().expect("the scope beside");
+            let words = refusal(engine.merge_write_scope(beside));
             assert!(words.contains("from inside a callback"), "{words}");
             asked.set(asked.get() + 1);
             Ok(vec![])

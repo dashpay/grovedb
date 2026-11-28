@@ -572,7 +572,8 @@ fn a_callback_is_noted_while_it_runs_where_writes_stop() {
 /// A write scope that was open before the call is of the same
 /// transaction: a write through its view from inside a callback of a call
 /// on the transaction is refused by the engine, where it would be
-/// applied. Outside the callback the view writes.
+/// applied, and so is a merge of such a scope, which ends as one that is
+/// dropped. Outside the callback the view writes and the scope merges.
 #[cfg(grovedb_test_engine = "lignin")]
 #[test]
 fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused() {
@@ -580,6 +581,9 @@ fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused(
     let db = &groves.stopped;
     let tx = db.start_transaction();
     let scope = db.engine().open_write_scope(&tx).expect("a write scope");
+    let beside = Cell::new(Some(
+        (db.engine().open_write_scope(&tx)).expect("a write scope beside it"),
+    ));
     let view = crate::LigninEngine::scope_transaction(&scope);
     let through_the_view = |key: &[u8]| {
         db.insert(
@@ -604,6 +608,16 @@ fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused(
                     Err(error) if error.to_string().contains("from inside a callback")
                 ),
                 "{refused:?}"
+            );
+            let beside = beside.take().expect("the scope beside");
+            let merged = db.engine().merge_write_scope(beside);
+            assert!(
+                matches!(
+                    &merged,
+                    Err(grovedb_storage::Error::NotSupported(said))
+                        if said.contains("from inside a callback")
+                ),
+                "{merged:?}"
             );
             asked.set(asked.get() + 1);
             Ok(vec![])
