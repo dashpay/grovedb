@@ -36,6 +36,7 @@
 //! off by the rules that say a mark and the lookup of a subtree's entry
 //! are free (SP2, SP3, SP6).
 
+mod carry;
 mod finalize;
 #[cfg(test)]
 pub(crate) mod observed;
