@@ -12,7 +12,7 @@ use std::{cell::Cell, collections::BTreeSet};
 
 use grovedb_costs::{
     storage_cost::{removal::StorageRemovedBytes, StorageCost},
-    OperationCost,
+    CostResult, OperationCost,
 };
 use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
@@ -116,6 +116,12 @@ fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>) {
     asked.set(asked.get() + 1);
 }
 
+/// What `asked` answered, which it was charged nothing for.
+fn free<T>(asked: &'static str, answer: CostResult<T, Error>) -> (&'static str, Result<(), Error>) {
+    assert_eq!(answer.cost, OperationCost::default(), "{asked}");
+    (asked, answer.value.map(drop))
+}
+
 /// The write that is built with the dump and the load alone, asked as
 /// those of [`writes_refused_inside`] are.
 fn with_the_dump_alone(
@@ -127,7 +133,7 @@ fn with_the_dump_alone(
         let a: &[&[u8]] = &[b"a"];
         let replaced =
             db.replace_subtree_root(a, b"b", Element::empty_tree(), [0; 32], tx, &GROVE_V6);
-        vec![("replace_subtree_root", replaced.unwrap())]
+        vec![free("replace_subtree_root", replaced)]
     };
     #[cfg(not(feature = "unsafe-dump-load"))]
     let asked = {
@@ -138,8 +144,9 @@ fn with_the_dump_alone(
 }
 
 /// Every write of GroveDB that takes a transaction of its caller's, asked
-/// of `tx` as a callback of a call on it does: each is refused. Gives how
-/// many were asked.
+/// through `tx` as a callback of a call on a transaction does: each is
+/// refused, and charged nothing where it returns a cost. Gives how many
+/// were asked.
 fn writes_refused_inside(db: &GroveDb, tx: &Transaction) -> usize {
     let v = &GROVE_V6;
     let a: &[&[u8]] = &[b"a"];
@@ -154,91 +161,91 @@ fn writes_refused_inside(db: &GroveDb, tx: &Transaction) -> usize {
     };
     let dont_check = BackwardsReferences::DontCheck;
     let asked: Vec<(&str, Result<(), Error>)> = vec![
-        ("insert", db.insert(a, b"n", new(), None, tx, v).unwrap()),
-        (
+        free("insert", db.insert(a, b"n", new(), None, tx, v)),
+        // On a key that is there and on one that is not: neither is
+        // looked for.
+        free(
             "insert_if_not_exists",
-            (db.insert_if_not_exists(a, b"n", new(), tx, v).unwrap()).map(drop),
+            db.insert_if_not_exists(a, b"n", new(), tx, v),
         ),
-        (
+        free(
+            "insert_if_not_exists, of a key that is there",
+            db.insert_if_not_exists(a, b"i", new(), tx, v),
+        ),
+        free(
+            "insert_if_not_exists_return_existing_element",
+            db.insert_if_not_exists_return_existing_element(a, b"i", new(), tx, v),
+        ),
+        free(
             "insert_if_changed_value",
-            (db.insert_if_changed_value(a, b"n", new(), tx, v).unwrap()).map(drop),
+            db.insert_if_changed_value(a, b"i", new(), tx, v),
         ),
-        ("delete", db.delete(a, b"i", None, tx, v).unwrap()),
-        (
+        free("delete", db.delete(a, b"i", None, tx, v)),
+        free(
             "delete_if_empty_tree",
-            db.delete_if_empty_tree(a, b"b", tx, v).unwrap().map(drop),
+            db.delete_if_empty_tree(a, b"b", tx, v),
         ),
-        (
+        free(
             "delete_up_tree_while_empty",
-            (db.delete_up_tree_while_empty(b, b"i", &to_a, tx, v)
-                .unwrap())
-            .map(drop),
+            db.delete_up_tree_while_empty(b, b"i", &to_a, tx, v),
         ),
-        (
+        free(
             "delete_with_sectional_storage_function",
-            (db.delete_with_sectional_storage_function(
+            db.delete_with_sectional_storage_function(
                 a.into(),
                 b"i",
                 None,
                 tx,
                 &mut not_sectioned,
                 v,
-            ))
-            .unwrap(),
+            ),
         ),
         ("clear_subtree", db.clear_subtree(a, None, tx, v).map(drop)),
-        ("apply_batch", db.apply_batch(ops(), None, tx, v).unwrap()),
-        (
+        free("apply_batch", db.apply_batch(ops(), None, tx, v)),
+        free(
             "apply_partial_batch",
-            (db.apply_partial_batch(ops(), None, |_, _| Ok(vec![]), tx, v)).unwrap(),
+            db.apply_partial_batch(ops(), None, |_, _| Ok(vec![]), tx, v),
         ),
-        (
+        free(
             "apply_operations_without_batching",
-            (db.apply_operations_without_batching(ops(), None, tx, v)).unwrap(),
+            db.apply_operations_without_batching(ops(), None, tx, v),
         ),
-        (
+        free(
             "mmr_tree_append",
-            (db.mmr_tree_append(a, b"m", vec![1], tx, v).unwrap()).map(drop),
+            db.mmr_tree_append(a, b"m", vec![1], tx, v),
         ),
-        (
-            "bulk_append",
-            db.bulk_append(a, b"m", vec![1], tx, v).unwrap().map(drop),
-        ),
-        (
+        free("bulk_append", db.bulk_append(a, b"m", vec![1], tx, v)),
+        free(
             "dense_tree_insert",
-            (db.dense_tree_insert(a, b"m", vec![1], tx, v).unwrap()).map(drop),
+            db.dense_tree_insert(a, b"m", vec![1], tx, v),
         ),
-        (
+        free(
             "commitment_tree_insert",
-            (db.commitment_tree_insert_raw(a, b"m", [1; 32], [2; 32], [3; 32], vec![4], tx, v))
-                .unwrap()
-                .map(drop),
+            db.commitment_tree_insert_raw(a, b"m", [1; 32], [2; 32], [3; 32], vec![4], tx, v),
         ),
-        (
+        free(
             "private_document_store_insert",
-            (db.private_document_store_insert(a, b"m", vec![1], tx, v)
-                .unwrap())
-            .map(drop),
+            db.private_document_store_insert(a, b"m", vec![1], tx, v),
         ),
-        (
+        free(
             "insert_into_count_indexed_tree",
-            (db.insert_into_count_indexed_tree(a, b"n", new(), tx, v)).unwrap(),
+            db.insert_into_count_indexed_tree(a, b"n", new(), tx, v),
         ),
-        (
+        free(
             "delete_from_count_indexed_tree",
-            (db.delete_from_count_indexed_tree(a, b"n", tx, v).unwrap()).map(drop),
+            db.delete_from_count_indexed_tree(a, b"n", tx, v),
         ),
-        (
+        free(
             "reconcile_indexed_tree_secondaries",
-            db.reconcile_indexed_tree_secondaries(a, tx, v).unwrap(),
+            db.reconcile_indexed_tree_secondaries(a, tx, v),
         ),
-        (
+        free(
             "convert_to_big_sum_tree",
-            db.convert_to_big_sum_tree(a, b"b", tx, v).unwrap(),
+            db.convert_to_big_sum_tree(a, b"b", tx, v),
         ),
-        (
+        free(
             "drop_flat_subtree",
-            db.drop_flat_subtree(a, b"b", dont_check, tx, v).unwrap(),
+            db.drop_flat_subtree(a, b"b", dont_check, tx, v),
         ),
         ("give_boundary", given),
     ];
@@ -357,7 +364,7 @@ fn a_write_from_inside_a_callback_is_refused() {
         .expect("the partial batch is applied");
     assert_eq!(
         asked.get(),
-        22 + usize::from(cfg!(feature = "unsafe-dump-load"))
+        24 + usize::from(cfg!(feature = "unsafe-dump-load"))
     );
     assert_eq!(
         as_set(groves.marks(&stopped_tx)),
@@ -584,44 +591,46 @@ fn a_callback_is_noted_while_it_runs_where_writes_stop() {
 }
 
 /// A write scope that was open before the call is of the same
-/// transaction: a write through its view from inside a callback of a call
-/// on the transaction is refused by the engine, where it would be
-/// applied, and so is a merge of such a scope, which ends as one that is
-/// dropped. Outside the callback the view writes and the scope merges.
+/// transaction. A write through its view from inside a callback of a call
+/// on the transaction is refused before it reads anything, so that the
+/// scope claims nothing by it: here the view is asked for every write
+/// there is, of the tree that the batch itself writes among others, and
+/// the batch is applied. A merge of such a scope is refused too, and the
+/// scope ends as one that is dropped. Outside the callback the view writes
+/// and the scope merges. A view is said to be of its transaction from the
+/// open of its scope to the end of it, however it ends.
 #[cfg(grovedb_test_engine = "lignin")]
 #[test]
 fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused() {
     let groves = Groves::built_by(build);
     let db = &groves.stopped;
     let tx = db.start_transaction();
+    let views = || {
+        let place = crate::propagation::in_flight::place(&tx);
+        crate::propagation::in_flight::views_of(place)
+    };
+    assert_eq!(views(), 0);
     let scope = db.engine().open_write_scope(&tx).expect("a write scope");
     let beside = Cell::new(Some(
         (db.engine().open_write_scope(&tx)).expect("a write scope beside it"),
     ));
+    assert_eq!(views(), 2);
     let view = crate::LigninEngine::scope_transaction(&scope);
-    let through_the_view = |key: &[u8]| {
-        db.insert(
-            &[b"d" as &[u8]],
-            key,
-            item(b"w"),
-            None,
-            Some(view),
-            &GROVE_V6,
-        )
-        .unwrap()
-    };
+    let through_the_view =
+        |at: &[&[u8]], key: &[u8]| db.insert(at, key, item(b"w"), None, Some(view), &GROVE_V6);
     let asked = Cell::new(0);
     db.apply_partial_batch(
         vec![insert(&[b"a"], b"k2", item(b"second"))],
         None,
         |_, _| {
-            let refused = through_the_view(b"w1");
-            assert!(
-                matches!(
-                    &refused,
-                    Err(error) if error.to_string().contains("from inside a callback")
-                ),
-                "{refused:?}"
+            let refused = through_the_view(&[b"a"], b"w1");
+            is_the_refusal("an insert through the view", &refused.value);
+            assert_eq!(refused.cost, OperationCost::default());
+            let writes = writes_refused_inside(db, view);
+            assert_eq!(writes, 24 + usize::from(cfg!(feature = "unsafe-dump-load")));
+            is_the_refusal(
+                "a finalize through the view",
+                &db.finalize(view, &GROVE_V6).value,
             );
             let beside = beside.take().expect("the scope beside");
             let merged = db.engine().merge_write_scope(beside);
@@ -642,11 +651,19 @@ fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused(
     .unwrap()
     .expect("the partial batch is applied");
     assert_eq!(asked.get(), 1);
-    through_the_view(b"w2").expect("the view writes outside a callback");
+    assert_eq!(views(), 1, "the scope whose merge was refused has ended");
+    (through_the_view(&[b"d"], b"w2").unwrap()).expect("the view writes outside a callback");
     (db.engine().merge_write_scope(scope)).expect("the scope is merged");
+    assert_eq!(views(), 0);
+    let rolled_back = db.engine().open_write_scope(&tx).expect("a write scope");
+    let dropped = db.engine().open_write_scope(&tx).expect("a write scope");
+    assert_eq!(views(), 2);
+    (db.engine().rollback_write_scope(rolled_back)).expect("a rollback of the scope");
+    drop(dropped);
+    assert_eq!(views(), 0);
     assert_eq!(as_set(groves.marks(&tx)), set_of(&[&[b"a"], &[b"d"]]));
     let absent = db
-        .get(&[b"d" as &[u8]], b"w1", Some(&tx), &GROVE_V6)
+        .get(&[b"a" as &[u8]], b"w1", Some(&tx), &GROVE_V6)
         .unwrap();
     assert!(
         matches!(absent, Err(Error::PathKeyNotFound(_))),
@@ -657,6 +674,62 @@ fn a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused(
         .verify_grovedb(Some(&tx), true, false, &GROVE_V6)
         .expect("the grove is verified");
     assert!(issues.is_empty(), "{issues:?}");
+}
+
+/// The engine's own refusal of a write through the view of a scope of a
+/// transaction that a callback runs on, where it would apply a group of
+/// batches: for a caller that writes through the engine and not through
+/// `GroveDb`.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn the_engine_applies_no_group_through_a_scope_from_inside_a_callback() {
+    use grovedb_path::SubtreePath;
+    use grovedb_storage::FlatStore;
+
+    #[allow(unused_imports)]
+    use crate::engine::SubtreeHandle;
+
+    let groves = Groves::built_by(build);
+    let db = &groves.stopped;
+    let engine = db.engine();
+    let tx = db.start_transaction();
+    let scope = engine.open_write_scope(&tx).expect("a write scope");
+    let view = crate::LigninEngine::scope_transaction(&scope);
+    let put_by_the_engine = || {
+        let batch = Default::default();
+        let d: &[&[u8]] = &[b"d"];
+        let handle = (engine.subtree(SubtreePath::from(d), Some(&batch), view)).unwrap();
+        (handle.meta().put(b"beside", b"1", None).unwrap()).expect("a record is staged");
+        drop(handle);
+        engine.apply_batch(batch, view).unwrap()
+    };
+    let asked = Cell::new(0);
+    db.apply_partial_batch(
+        vec![insert(&[b"a"], b"k2", item(b"second"))],
+        None,
+        |_, _| {
+            let refused = put_by_the_engine();
+            assert!(
+                matches!(
+                    &refused,
+                    Err(grovedb_storage::Error::NotSupported(said))
+                        if said.contains("from inside a callback")
+                ),
+                "{refused:?}"
+            );
+            asked.set(asked.get() + 1);
+            Ok(vec![])
+        },
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the partial batch is applied");
+    assert_eq!(asked.get(), 1);
+    put_by_the_engine().expect("the engine applies it outside a callback");
+    engine
+        .merge_write_scope(scope)
+        .expect("the scope is merged");
 }
 
 /// The `.rs` files under `directory`, but for the tests.

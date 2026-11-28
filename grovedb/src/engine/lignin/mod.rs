@@ -683,12 +683,15 @@ impl LigninEngine {
         match &transaction.kind {
             Kind::Write(transaction) => {
                 let writer: Box<dyn ScopeView + '_> = transaction.scope()?;
+                let view = Box::new(LigninTransaction {
+                    kind: Kind::Scope(writer),
+                    db,
+                    scope_of: noted_at,
+                });
+                let view_of = crate::propagation::in_flight::view_of(&*view, noted_at);
                 Ok(LigninWriteScope {
-                    view: LigninTransaction {
-                        kind: Kind::Scope(writer),
-                        db,
-                        scope_of: noted_at,
-                    },
+                    view,
+                    _view_of: Some(view_of),
                 })
             }
             Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("write scope")),
@@ -748,8 +751,15 @@ impl<'db> SubtreeHandle<'db> for LigninNodeStore<'db> {
 
 /// One writer's part of a write transaction of the LigninDB engine. A
 /// scope that is dropped is rolled back.
+///
+/// The transaction that shows it is on the heap, in one place for as long
+/// as the scope lives, and is said to be the view of the transaction the
+/// scope is of (`propagation::in_flight`).
 pub struct LigninWriteScope<'db> {
-    view: LigninTransaction<'db>,
+    view: Box<LigninTransaction<'db>>,
+    /// `None` for a scope that an engine around this one shows by a
+    /// transaction of its own, which says it there.
+    _view_of: Option<crate::propagation::in_flight::ViewOf>,
 }
 
 #[cfg(feature = "rocksdb_storage")]
@@ -757,12 +767,15 @@ impl<'db> LigninWriteScope<'db> {
     /// The scope as the transaction that shows it. Dropped, it is rolled
     /// back, as the scope is.
     pub(super) fn into_view(self) -> LigninTransaction<'db> {
-        self.view
+        *self.view
     }
 
     /// The scope of the transaction that [`Self::into_view`] gave.
     pub(super) fn from_view(view: LigninTransaction<'db>) -> Self {
-        Self { view }
+        Self {
+            view: Box::new(view),
+            _view_of: None,
+        }
     }
 }
 
@@ -1209,20 +1222,21 @@ impl Engine for LigninEngine {
         // A merge is a write of the transaction the scope is of. From
         // inside a callback of a call on that transaction the scope is
         // not merged: it ends here as one that is dropped does.
-        let of = scope.view.scope_of;
-        if of != 0 && crate::propagation::callback_runs_at(of) {
+        let view = *scope.view;
+        if view.scope_of != 0 && crate::propagation::callback_runs_at(view.scope_of) {
             return Err(Error::NotSupported(
                 crate::propagation::INSIDE_A_CALLBACK.to_owned(),
             ));
         }
-        if let Kind::Scope(scope) = scope.view.kind {
+        if let Kind::Scope(scope) = view.kind {
             scope.merge();
         }
         Ok(())
     }
 
     fn rollback_write_scope(&self, scope: LigninWriteScope<'_>) -> Result<(), Error> {
-        if let Kind::Scope(scope) = scope.view.kind {
+        let view = *scope.view;
+        if let Kind::Scope(scope) = view.kind {
             scope.rollback();
         }
         Ok(())

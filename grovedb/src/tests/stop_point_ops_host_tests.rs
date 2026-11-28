@@ -595,6 +595,66 @@ mod dump_and_load {
             .expect("a load takes it on grove version 5");
     }
 
+    /// A sink that calls its caller back at the first bytes it is given.
+    #[cfg(grovedb_test_engine = "lignin")]
+    struct CallsAtTheFirstBytes<F: FnMut()>(F, bool);
+
+    #[cfg(grovedb_test_engine = "lignin")]
+    impl<F: FnMut()> std::io::Write for CallsAtTheFirstBytes<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if !self.1 {
+                self.1 = true;
+                (self.0)();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A load writes the nodes of its Merk through an immediate handle,
+    /// before anything of it is applied as a group. Through the view of a
+    /// scope that was open before a dump of the transaction, from inside
+    /// the sink of that dump, it is refused before it writes anything: the
+    /// same load through the same view, after the dump, finds the subtree
+    /// as empty as it was and is taken.
+    #[cfg(grovedb_test_engine = "lignin")]
+    #[test]
+    fn a_load_through_a_scope_from_inside_the_sink_of_a_dump_writes_nothing() {
+        use std::cell::Cell;
+
+        use crate::engine::Engine;
+
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        let a_dump = dump_of_b(&open);
+        let (db, tx) = (open.stopped(), &open.stopped_tx);
+        let scope = db.engine().open_write_scope(tx).expect("a write scope");
+        let view = crate::LigninEngine::scope_transaction(&scope);
+        let a: &[&[u8]] = &[b"a"];
+        let loads = || db.load_subtree(a, b"e", a_dump.as_slice(), Some(view), &GROVE_V6);
+        let asked = Cell::new(false);
+        let sink = CallsAtTheFirstBytes(
+            || {
+                match loads() {
+                    Err(DumpLoadError::Grove(error)) => {
+                        refused_inside_a_callback::<()>("a load through a scope", &Err(error))
+                    }
+                    other => panic!("a load from inside a sink: {other:?}"),
+                }
+                asked.set(true);
+            },
+            false,
+        );
+        db.dump_subtree(a, b"b", sink, Some(tx), &GROVE_V6)
+            .expect("the dump");
+        assert!(asked.get());
+        loads().expect("the load through the scope, after the dump");
+        (db.engine().merge_write_scope(scope)).expect("the scope is merged");
+    }
+
     /// A sink whose `write_all` is its own, and counts beside its `write`.
     #[derive(Default)]
     struct WritesAllItself {

@@ -538,8 +538,12 @@ impl WriteGroup for EitherWriteGroup {
 /// A write scope of an [`EitherEngine`] that holds LigninDB. One that holds
 /// RocksDB opens none.
 pub struct EitherWriteScope<'db> {
-    /// The scope of LigninDB, as the transaction it shows.
-    view: EitherTransaction<'db>,
+    /// The scope of LigninDB, as the transaction it shows: on the heap,
+    /// in one place for as long as the scope lives.
+    view: Box<EitherTransaction<'db>>,
+    /// That the view is of the transaction the scope was opened on
+    /// (`propagation::in_flight`).
+    _view_of: crate::propagation::in_flight::ViewOf,
 }
 
 impl fmt::Debug for EitherWriteScope<'_> {
@@ -1236,6 +1240,9 @@ impl Engine for EitherEngine {
         &'a self,
         transaction: &'a EitherTransaction<'_>,
     ) -> Result<EitherWriteScope<'a>, Error> {
+        // Whatever is held: a scope that RocksDB would be refused for
+        // another reason is refused for this one first.
+        super::not_inside_a_callback(transaction)?;
         match (&self.held, transaction) {
             (OneOf::RocksDb(_), OneOf::RocksDb(own)) if own.is_snapshot_read() => {
                 Err(Error::SnapshotReadOnlyTransaction("write scope"))
@@ -1250,8 +1257,11 @@ impl Engine for EitherEngine {
                 // this engine's and not `own`.
                 let noted_at = crate::propagation::in_flight::place(transaction);
                 let scope = engine.open_write_scope_of(own, noted_at)?;
+                let view = Box::new(OneOf::Lignin(scope.into_view()));
+                let view_of = crate::propagation::in_flight::view_of(&*view, noted_at);
                 Ok(EitherWriteScope {
-                    view: OneOf::Lignin(scope.into_view()),
+                    view,
+                    _view_of: view_of,
                 })
             }
             _ => Err(self.refused("a transaction")),
@@ -1263,7 +1273,7 @@ impl Engine for EitherEngine {
     }
 
     fn merge_write_scope(&self, scope: EitherWriteScope<'_>) -> Result<(), Error> {
-        match (&self.held, scope.view) {
+        match (&self.held, *scope.view) {
             (OneOf::Lignin(engine), OneOf::Lignin(view)) => {
                 engine.merge_write_scope(LigninWriteScope::from_view(view))
             }
@@ -1272,7 +1282,7 @@ impl Engine for EitherEngine {
     }
 
     fn rollback_write_scope(&self, scope: EitherWriteScope<'_>) -> Result<(), Error> {
-        match (&self.held, scope.view) {
+        match (&self.held, *scope.view) {
             (OneOf::Lignin(engine), OneOf::Lignin(view)) => {
                 engine.rollback_write_scope(LigninWriteScope::from_view(view))
             }

@@ -23,15 +23,58 @@
 //! noted by its place, which its caller cannot move while the call borrows
 //! it, and the note is taken away when the callback returns, by a panic
 //! too.
+//!
+//! The view of a write scope is another way to the transaction the scope
+//! is of. An engine whose scopes show a view of their own keeps the view
+//! in one place for as long as the scope lives and says here which
+//! transaction it is of ([`view_of`]), so that a view of a transaction
+//! that is noted is found before anything is read through it.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex, MutexGuard, PoisonError,
+};
 
 /// The places of the transactions that a callback is running on, once for
 /// each callback.
 static RUNNING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+/// How many callbacks are running: the length of [`RUNNING`], which a
+/// write asks before it takes a lock. While none runs, which is nearly
+/// always, a write takes none.
+static HOW_MANY_RUN: AtomicUsize = AtomicUsize::new(0);
+
 fn running() -> MutexGuard<'static, Vec<usize>> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The views of write scopes that are open: the place of each, with the
+/// place of the transaction its scope is of.
+static VIEWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn views() -> MutexGuard<'static, Vec<(usize, usize)>> {
+    VIEWS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The view of a write scope that is said here to be of a transaction,
+/// until it is dropped.
+pub(crate) struct ViewOf(usize);
+
+/// Says that `view`, which stays where it is until what is returned is
+/// dropped, is the view of a write scope of the transaction at `of`.
+pub(crate) fn view_of<T>(view: &T, of: usize) -> ViewOf {
+    let view = place(view);
+    views().push((view, of));
+    ViewOf(view)
+}
+
+impl Drop for ViewOf {
+    fn drop(&mut self) {
+        let mut views = views();
+        if let Some(at) = views.iter().position(|(view, _)| *view == self.0) {
+            views.swap_remove(at);
+        }
+    }
 }
 
 /// The place a transaction is noted by.
@@ -58,19 +101,36 @@ pub(crate) fn calling_back<T>(transaction: &T) -> CallsBack {
 
 /// Whether a callback is running on the transaction at `place`.
 pub(crate) fn runs_at(place: usize) -> bool {
-    running().contains(&place)
+    HOW_MANY_RUN.load(Ordering::Acquire) != 0 && running().contains(&place)
 }
 
-/// Whether a callback is running on `transaction`.
+/// Whether a callback is running on `transaction`, or, where it is the
+/// view of a write scope, on the transaction the scope is of.
 pub(crate) fn runs_on<T>(transaction: &T) -> bool {
-    runs_at(place(transaction))
+    if HOW_MANY_RUN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let place = place(transaction);
+    let of = (views().iter())
+        .find(|(view, _)| *view == place)
+        .map(|(_, of)| *of);
+    runs_at(place) || of.is_some_and(runs_at)
+}
+
+/// How many views of write scopes are said to be of the transaction at
+/// `of`.
+#[cfg(test)]
+pub(crate) fn views_of(of: usize) -> usize {
+    (views().iter()).filter(|(_, said)| *said == of).count()
 }
 
 impl CallsBack {
     /// Notes the transaction while the caller's code runs: until what is
     /// returned is dropped.
     pub(crate) fn inside(self) -> Inside {
-        running().push(self.transaction);
+        let mut running = running();
+        running.push(self.transaction);
+        HOW_MANY_RUN.store(running.len(), Ordering::Release);
         Inside(self.transaction)
     }
 }
@@ -81,6 +141,7 @@ impl Drop for Inside {
         if let Some(at) = running.iter().position(|noted| *noted == self.0) {
             running.swap_remove(at);
         }
+        HOW_MANY_RUN.store(running.len(), Ordering::Release);
     }
 }
 
