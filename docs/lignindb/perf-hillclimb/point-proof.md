@@ -35,6 +35,16 @@ Callgrind, a point proof on LigninDB, 637 k instructions: 33 node reads through 
 | 7 | A handle's map of where cells were seen grows from empty in every handle, 33 growths a proof (16.1 k with rehashing) | a handle's `hints` and `reads` maps start with room for 16 keys | 499.0 k → 501.8 k in callgrind, +0.6% | not measured | a proof opens 11 handles, most of which keep a few keys; two tables of 32 buckets for each cost more than the growths of the one large handle | no, reverted |
 | 8 | A node load hashes its key twice in the map of first reads (`contains_key`, then `insert`) and once in the empty set of unlinked keys, to remove it | the first read is kept by one `entry` call; a key is removed from the set of unlinked keys only where the set holds any | 484.4 k → 479.3 k, −1.1% (0.505 → 0.498) | 46.2 → 45.2 µs (0.575 → 0.554, load 4 to 7) | callgrind 499 k → 489 k | yes |
 
+## Phase two: shared proof code, then the read path
+
+The store side alone cannot reach the accept, and neither can the work above it: per point proof, LigninDB's store side was about 266 k instructions and RocksDB's about 740 k, and the proof code both engines run about 222 k. The ratio is (266 + S) / (740 + S) for what is left, S, of the shared code, 0.36 with none of it left. So phase two cuts the shared code first and then restructures LigninDB's read path.
+
+Every iteration of phase two is checked by `proofcheck.sh` (in the scratch directory of this work): `lignin-golden replay` on RocksDB and on LigninDB against the corpus, which `42ef7f684` replays 430 of 430 on both, and a full `lignin-golden dump` of every trace from the candidate, compared line by line with the dump of `42ef7f684`: every step's results, root hash, `OperationCost`, proof bytes, proving cost and verification. A row's base is the head before it; the reference state was loaded again by the binary of `c913cfd4c`.
+
+| # | Hypothesis | Change | Instructions a point proof, LigninDB / RocksDB (ratio) | Point get, 100 references | Proof check | Kept |
+| --- | --- | --- | --- | --- | --- | --- |
+| S1 | `build_prefix` (11 calls a proof, 20 k on either engine) spends more on building the message, in a vector that grows by reallocation, than on hashing it | the segments and their lengths are fed to an incremental Blake3 hasher: the same bytes hashed, the same cost charged | 480.3 k → 476.2 k, −0.85% / 964.1 k → 957.0 k, −0.74% (0.498 → 0.498) | −1.8% / −1.7% LigninDB | replay 430/430 on both; dumps equal | yes |
+
 ## Result at `c913cfd4c`
 
 `lignin-bench reads` over the kept state, the base binary and the final one in turn, five rounds each, the same call measuring both engines (load 12 to 22, a test run beside it):

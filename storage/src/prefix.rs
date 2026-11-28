@@ -11,45 +11,40 @@ use grovedb_path::SubtreePath;
 
 use crate::{storage::SubtreePrefix, COST_MODEL};
 
-fn build_prefix_body<B>(path: SubtreePath<B>) -> (Vec<u8>, Vec<u8>)
-where
-    B: AsRef<[u8]>,
-{
-    let segments_iter = path.into_reverse_iter();
-    let mut res = Vec::new();
-    let mut lengths = Vec::new();
-
-    for s in segments_iter {
-        res.extend_from_slice(s);
-        lengths.push(u8::try_from(s.len()).expect(
-            "path segment length must not exceed 255 bytes; \
-             this is enforced at insert time via validate_key_length",
-        ));
-    }
-
-    // Note: this uses native-endian encoding. Changing to big-endian would
-    // be a breaking change since the output is hashed with Blake3 to produce
-    // subtree prefixes stored in RocksDB — existing databases would become
-    // unreadable. In practice GroveDB only targets little-endian platforms
-    // (x86_64, aarch64), so this is not a portability concern.
-    res.extend(lengths.len().to_ne_bytes());
-    res.extend_from_slice(&lengths);
-    (res, lengths)
-}
-
 /// Builds the prefix that names the subtree at `path`: the prefix of its
 /// keys in storage, and its key in a map of subtrees.
+///
+/// The prefix is the Blake3 hash of the path's segments one after the
+/// other, then the number of segments as a native-endian `usize`, then the
+/// length of each segment as one byte. The root has no segment and the
+/// default prefix.
+///
+/// Note: the count is native-endian. Changing it to big-endian would be a
+/// breaking change, since the hash is the prefix of the subtree's keys in
+/// storage and existing databases would become unreadable. In practice
+/// GroveDB only targets little-endian platforms (x86_64, aarch64), so this
+/// is not a portability concern.
 pub fn build_prefix<B>(path: SubtreePath<B>) -> CostContext<SubtreePrefix>
 where
     B: AsRef<[u8]>,
 {
-    let (body, segment_lens) = build_prefix_body(path);
-    let prefix = if segment_lens.is_empty() {
+    let mut hasher = blake3::Hasher::new();
+    let mut lengths = Vec::new();
+    for segment in path.into_reverse_iter() {
+        hasher.update(segment);
+        lengths.push(u8::try_from(segment.len()).expect(
+            "path segment length must not exceed 255 bytes; \
+             this is enforced at insert time via validate_key_length",
+        ));
+    }
+    let prefix = if lengths.is_empty() {
         SubtreePrefix::default()
     } else {
-        SubtreePrefix::from(blake3::hash(&body))
+        hasher.update(&lengths.len().to_ne_bytes());
+        hasher.update(&lengths);
+        SubtreePrefix::from(hasher.finalize())
     };
-    prefix.wrap_with_cost(COST_MODEL.open_by_path(segment_lens.into_iter().map(usize::from)))
+    prefix.wrap_with_cost(COST_MODEL.open_by_path(lengths.into_iter().map(usize::from)))
 }
 
 /// Derive the per-axis secondary `SubtreePrefix` for any indexed-tree
@@ -69,7 +64,7 @@ where
 ///   primary Merk lives where a `Tree` would.
 /// - **Collision-free secondary.** The secondary's Blake3 input is a
 ///   33-byte block (prefix ‖ axis_tag) that no path-derived prefix can
-///   produce — `build_prefix_body` always ends with per-segment length
+///   produce — the message `build_prefix` hashes always ends with per-segment length
 ///   bytes, never a single tag byte after a 32-byte block.
 /// - **Per-axis isolation.** Different `axis_tag` values map the same
 ///   primary to different storage namespaces, so a PCPSIT's count /
