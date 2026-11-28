@@ -252,7 +252,7 @@ pub(crate) fn stop_at_merk<'a, E: Engine>(
         axes,
         counts: None,
     };
-    stop_at(
+    let stopped = stop_at(
         db,
         &merk.storage,
         path,
@@ -260,8 +260,62 @@ pub(crate) fn stop_at_merk<'a, E: Engine>(
         batch,
         transaction,
         grove_version,
-    )
-    .add_cost(cost)
+    );
+    #[cfg(test)]
+    observed::stopped(path, &cost, &stopped.cost);
+    stopped.add_cost(cost)
+}
+
+/// What a test sees of the opens and the stops that GroveDB makes, on its
+/// own thread.
+#[cfg(test)]
+pub(crate) mod observed {
+    use std::cell::RefCell;
+
+    use grovedb_costs::OperationCost;
+
+    use super::Path;
+
+    /// What was observed while [`observing`] ran.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Observed {
+        /// Each Merk that was opened through its path, in the order of the
+        /// opens, with what the open was charged.
+        pub opened: Vec<(Path, OperationCost)>,
+        /// Each Merk that a write stopped at, in the order of the stops,
+        /// with what the write was charged for the Merk's root and for
+        /// the mark.
+        pub stopped: Vec<(Path, OperationCost, OperationCost)>,
+    }
+
+    thread_local! {
+        static OBSERVED: RefCell<Option<Observed>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `body`, and answers with it what it opened and where it
+    /// stopped.
+    pub(crate) fn observing<T>(body: impl FnOnce() -> T) -> (T, Observed) {
+        let before = OBSERVED.replace(Some(Observed::default()));
+        let answer = body();
+        let observed = OBSERVED.replace(before).unwrap_or_default();
+        (answer, observed)
+    }
+
+    pub(crate) fn opened(path: Path, cost: &OperationCost) {
+        OBSERVED.with_borrow_mut(|observed| {
+            if let Some(observed) = observed {
+                observed.opened.push((path, cost.clone()));
+            }
+        });
+    }
+
+    pub(crate) fn stopped(path: &[Vec<u8>], root: &OperationCost, mark: &OperationCost) {
+        OBSERVED.with_borrow_mut(|observed| {
+            if let Some(observed) = observed {
+                (observed.stopped).push((path.to_vec(), root.clone(), mark.clone()));
+            }
+        });
+    }
 }
 
 /// The paths of the subtrees at and under `path` that have a mark, in the

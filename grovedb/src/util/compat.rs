@@ -40,6 +40,24 @@ pub(crate) fn open_merk<'a, 'db: 'a, 'b, B, C: OpenMerkErrorsCompat, E: Engine>(
 where
     B: AsRef<[u8]> + 'b,
 {
+    #[cfg(test)]
+    let at = path.to_vec();
+    let opened = open_merk_at::<_, C, E>(db, path, tx, batch, grove_version);
+    #[cfg(test)]
+    propagation::observed::opened(at, &opened.cost);
+    opened
+}
+
+fn open_merk_at<'a, 'db: 'a, 'b, B, C: OpenMerkErrorsCompat, E: Engine>(
+    db: &'db E,
+    path: SubtreePath<'b, B>,
+    tx: &'a Transaction<'db, E>,
+    batch: Option<&'a E::Batch>,
+    grove_version: &GroveVersion,
+) -> CostResult<Merk<E::Subtree<'a>>, Error>
+where
+    B: AsRef<[u8]> + 'b,
+{
     let mut cost = Default::default();
 
     cost_return_on_error_no_add!(cost, validate_path_segment_lengths(&path));
