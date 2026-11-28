@@ -189,6 +189,87 @@ fn a_moved_value_is_the_same_bytes_with_the_same_owner() {
 }
 
 #[test]
+fn a_pass_asks_no_owner_of_a_value_that_a_change_released() {
+    struct Asked(RefCell<Vec<ValuePointer>>);
+    impl ValueOwners for Asked {
+        type Found = ();
+        fn find(&self, _: PageId, pointer: ValuePointer) -> Result<Option<()>, OwnersError> {
+            self.0.borrow_mut().push(pointer);
+            Ok(Some(()))
+        }
+        fn rewrite(&self, step: PointerRewrite<'_>, (): ()) -> Result<Rewrite, OwnersError> {
+            Ok(Rewrite::Installed(step.install(version(3))))
+        }
+    }
+
+    let mut store = Store::new();
+    let mut writer = store.writer();
+    let mut cleaner = store.writer();
+    let mut hold = ValueHold::new();
+    let pointers: Vec<ValuePointer> = (0..12u32)
+        .map(|at| {
+            let value = bytes(40 + at as usize, at as u8);
+            writer.append(&mut hold, page(1 + at % 3), &value).unwrap()
+        })
+        .collect();
+    writer.finish().unwrap();
+    store.commit();
+    store.apply(&acquired(&pointers), 1);
+    drop(hold);
+    let dead: Vec<ValuePointer> = pointers.iter().copied().step_by(3).collect();
+    store.apply(&released(&dead), 2);
+    assert_eq!(live(&store.values, 1), Some(8));
+
+    let owners = Asked(RefCell::new(Vec::new()));
+    let cleaned = store
+        .values
+        .clean(file_id(1), &mut cleaner, &mut store.manifest, &owners)
+        .unwrap();
+    let asked: Vec<ValuePointer> = (pointers.iter().copied())
+        .filter(|pointer| !dead.contains(pointer))
+        .collect();
+    assert_eq!(owners.0.into_inner(), asked);
+    assert_eq!((cleaned.moved, cleaned.unowned, cleaned.live), (8, 4, 0));
+}
+
+#[test]
+fn a_released_value_that_a_change_acquires_again_is_asked_for() {
+    struct Asked(RefCell<Vec<ValuePointer>>);
+    impl ValueOwners for Asked {
+        type Found = ();
+        fn find(&self, _: PageId, pointer: ValuePointer) -> Result<Option<()>, OwnersError> {
+            self.0.borrow_mut().push(pointer);
+            Ok(Some(()))
+        }
+        fn rewrite(&self, step: PointerRewrite<'_>, (): ()) -> Result<Rewrite, OwnersError> {
+            Ok(Rewrite::Installed(step.install(version(4))))
+        }
+    }
+
+    let mut store = Store::new();
+    let mut writer = store.writer();
+    let mut cleaner = store.writer();
+    let mut hold = ValueHold::new();
+    let pointers: Vec<ValuePointer> = (0..4u32)
+        .map(|at| (writer.append(&mut hold, page(1), &bytes(60, at as u8))).unwrap())
+        .collect();
+    writer.finish().unwrap();
+    store.commit();
+    store.apply(&acquired(&pointers), 1);
+    drop(hold);
+    store.apply(&released(&pointers[..2]), 2);
+    store.apply(&acquired(&pointers[1..2]), 3);
+
+    let owners = Asked(RefCell::new(Vec::new()));
+    let cleaned = store
+        .values
+        .clean(file_id(1), &mut cleaner, &mut store.manifest, &owners)
+        .unwrap();
+    assert_eq!(owners.0.into_inner(), pointers[1..].to_vec());
+    assert_eq!((cleaned.moved, cleaned.unowned, cleaned.live), (3, 1, 0));
+}
+
+#[test]
 fn a_cleaned_file_outlives_the_snapshots_that_can_reach_it() {
     for (from, to) in [(1, 3), (2, 4), (1, 2), (2, 1)] {
         let mut run = started(2);

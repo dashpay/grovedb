@@ -2,7 +2,7 @@
 //! to deletion, reading a value, and the counts of live values.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
@@ -247,6 +247,7 @@ impl ValueRecovery {
                 let counted = Counted {
                     file: file.clone(),
                     account: recovered.handed_over(RECOVERED),
+                    released: HashSet::new(),
                 };
                 (id, counted)
             })
@@ -295,6 +296,11 @@ struct FileSet {
 struct Counted {
     file: Arc<ValueFile>,
     account: Account,
+    /// The offsets of the file's values that a change of this session
+    /// released and none acquired again: no cell of the current version
+    /// holds them, so a cleaning pass knows them for dead without a look
+    /// at their owners' pages.
+    released: HashSet<u64>,
 }
 
 /// The counts. The store's locks are taken in the order: the lock of
@@ -345,6 +351,11 @@ impl Counts {
             };
             let extent = pointer.extent_len(counted.file.version());
             let released = counted.account.release(extent, latest, applied);
+            if counted.account.values == 0 {
+                counted.released = HashSet::new();
+            } else if released.is_ok() {
+                counted.released.insert(pointer.offset());
+            }
             first = first.and(released.map_err(|why| miscount(pointer, why)));
         }
         for pointer in acquired {
@@ -354,6 +365,7 @@ impl Counts {
             };
             let extent = pointer.extent_len(counted.file.version());
             counted.account.acquire(extent, applied);
+            counted.released.remove(&pointer.offset());
             if !counted.file.contains(pointer) {
                 first = first.and(miscounted(pointer, Miscount::OutOfBounds));
             } else if !counted.file.covers(pointer) {
@@ -690,6 +702,7 @@ impl ValueStore {
         let counted = Counted {
             file: file.clone(),
             account: Account::EMPTY,
+            released: HashSet::new(),
         };
         self.counts_mut().accounts.insert(id, counted);
         let mut set = self.set_mut();
@@ -953,6 +966,16 @@ impl ValueStore {
 
     pub(super) fn applied_so_far(&self) -> u64 {
         self.counts_mut().applied
+    }
+
+    /// Where the changes stand as a cleaning pass over `file` begins, with
+    /// the offsets of the file's values that the changes up to there
+    /// released for good.
+    pub(super) fn begin_pass(&self, file: FileId) -> (u64, HashSet<u64>) {
+        let counts = self.counts_mut();
+        let released = counts.accounts.get(&file);
+        let released = released.map_or_else(HashSet::new, |counted| counted.released.clone());
+        (counts.applied, released)
     }
 
     /// Ends a pass over `file` that began when the changes had reached
