@@ -227,9 +227,9 @@ pub(crate) fn stop_at<'a, E: Engine>(
             )
             .unwrap()?;
         // The mark is put with every write that stops, also where one is
-        // there: what is staged with the write is applied with it, whatever
-        // took the mark away between the two, as a finalize in the callback
-        // of a batch in two segments can. A subtree whose boundary was
+        // there: the two are staged and applied together, so no subtree
+        // has the boundary of a write and no mark, whatever became of the
+        // marks before the write was applied. A subtree whose boundary was
         // given has its mark from whoever gave it, and the write leaves
         // the marks, which are one unit, alone.
         if !given {

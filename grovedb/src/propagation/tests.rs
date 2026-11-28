@@ -794,6 +794,54 @@ fn a_write_leaves_one_mark_at_the_merk_it_changed() {
     assert_eq!(again.cost, Default::default());
 }
 
+/// A write that stops stages the mark with the boundary, where a mark
+/// stands and where none does: the two are applied together, and a
+/// subtree that has the boundary of a write is never without its mark for
+/// what became of the marks before the write was applied. Here the mark is
+/// taken away by hand, and the boundary left.
+#[test]
+fn a_write_that_stops_stages_its_mark_where_a_boundary_is_and_no_mark() {
+    use grovedb_path::SubtreePath;
+    use grovedb_storage::FlatStore;
+
+    use super::record::mark_key;
+    use crate::engine::Engine;
+    #[allow(unused_imports)]
+    use crate::engine::SubtreeHandle;
+
+    let carried = grove();
+    let carried_tx = carried.start_transaction();
+    let db = grove();
+    let tx = db.start_transaction();
+    let at: &[&[u8]] = &[b"a", b"b"];
+    let insert = |key: &[u8]| {
+        let element = Element::new_item(key.to_vec());
+        (carried.insert(at, key, element.clone(), None, Some(&carried_tx), &GROVE_V5))
+            .unwrap()
+            .expect("grove version 5 inserts");
+        (db.insert(at, key, element, None, Some(&tx), &GROVE_V6))
+            .unwrap()
+            .expect("grove version 6 inserts");
+    };
+    insert(b"k1");
+    assert_eq!(marked(&db, &tx), [path(at)]);
+    let root = (db.engine())
+        .immediate_subtree(SubtreePath::empty(), &tx)
+        .unwrap();
+    (root.meta().delete(mark_key(&path(at)), None))
+        .unwrap()
+        .expect("the mark is taken away");
+    assert!(marked(&db, &tx).is_empty());
+
+    insert(b"k2");
+    assert_eq!(marked(&db, &tx), [path(at)]);
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        (carried.root_hash(Some(&carried_tx), &GROVE_V5).unwrap()).unwrap()
+    );
+}
+
 /// The marks and the boundaries are records of the transaction: a
 /// rollback to a savepoint takes those of the writes it undoes, and
 /// leaves those of the writes before it.

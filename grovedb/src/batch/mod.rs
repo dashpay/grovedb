@@ -8421,9 +8421,21 @@ impl<E: Engine> GroveDb<E> {
         // at this point we need to send the pending costs back
         // we will get GroveDB a new set of GroveDBOps
 
+        let marks_before_the_caller = cost_return_on_error_no_add!(
+            cost,
+            stop_points::marks_before_the_caller(&self.db, tx.as_ref(), grove_version)
+        );
         let new_operations = cost_return_on_error_no_add!(
             cost,
             add_on_operations(&total_current_costs, &left_over_operations)
+        );
+        cost_return_on_error_no_add!(
+            cost,
+            stop_points::refuse_marks_taken_by_the_caller(
+                &self.db,
+                marks_before_the_caller,
+                tx.as_ref()
+            )
         );
         cost_return_on_error_no_add!(
             cost,
