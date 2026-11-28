@@ -35,6 +35,21 @@ Callgrind, a point proof on LigninDB, 637 k instructions: 33 node reads through 
 | 7 | A handle's map of where cells were seen grows from empty in every handle, 33 growths a proof (16.1 k with rehashing) | a handle's `hints` and `reads` maps start with room for 16 keys | 499.0 k → 501.8 k in callgrind, +0.6% | not measured | a proof opens 11 handles, most of which keep a few keys; two tables of 32 buckets for each cost more than the growths of the one large handle | no, reverted |
 | 8 | A node load hashes its key twice in the map of first reads (`contains_key`, then `insert`) and once in the empty set of unlinked keys, to remove it | the first read is kept by one `entry` call; a key is removed from the set of unlinked keys only where the set holds any | 484.4 k → 479.3 k, −1.1% (0.505 → 0.498) | 46.2 → 45.2 µs (0.575 → 0.554, load 4 to 7) | callgrind 499 k → 489 k | yes |
 
+## Result at `c913cfd4c`
+
+`lignin-bench reads` over the kept state, the base binary and the final one in turn, five rounds each, the same call measuring both engines (load 12 to 22, a test run beside it):
+
+| | Base | Final | Change |
+| --- | --- | --- | --- |
+| Instructions a point proof, LigninDB / RocksDB | 605.6 k / 960.5 k | 479.7 k / 961.1 k | LigninDB −20.8%, ratio 0.630 → 0.499 |
+| Point proof, settled median, LigninDB / RocksDB | 56.3 / 88.7 µs | 48.1 / 86.0 µs | ratio 0.651 → 0.564 |
+| Point get, instructions / ratio of medians | 82.1 k / 0.823 | 72.9 k / 0.707 | −11% |
+| 100 references with proof, instructions / ratio of medians | 11.31 M / 0.811 | 9.72 M / 0.717 | −14% |
+
+A whole `run` of each binary over a fresh load (the base at load 30 to 60, the final at 10 to 20, so their wall rows are not comparable with each other), point proof, LigninDB over RocksDB of the same run: warm 0.942 → 0.714 (78.5 / 83.3 µs → 50.5 / 70.7 µs), settled 0.556 → 0.536 (75.0 / 135 µs → 47.5 / 88.7 µs); instructions a sample warm 0.808 → 0.651, settled 0.627 → 0.495. No row's instructions a sample grew by more than 1.3% (the reopen); the counts of the load that do not depend on timing (logical bytes, records, seeks, hashes, loaded bytes, keyed lookups) are equal, and proof sizes are equal in every call.
+
+The target (0.136) and the accept (0.272) are not met. A point proof on LigninDB is now about 489 k instructions in callgrind, of which about 255 k are GroveDB's and Merk's own work, the same on both engines: with no work below the seam at all the ratio of instructions would be about 0.26. The accept takes both the store's path below about 100 k and a cut of at least 120 k in the proof code the engines share.
+
 ## What the hasher changes trade
 
 Iterations 1, 4 and 5 replace SipHash (keyed from the system's randomness) with foldhash's fast hasher, which seeds itself once a process from addresses and the time and which its authors describe as only minimally resistant to keys chosen to collide. The maps are those of one handle, one snapshot or one Merk: they hold the keys of the nodes one operation reads, and the operation's costs bound how many those are. Where the owners hold that node keys chosen by users need a keyed hash in these maps, iterations 1, 4 and 5 are reverted together (about 70 k instructions of a point proof, 12%) and the rest stand.
