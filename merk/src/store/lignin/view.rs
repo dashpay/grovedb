@@ -21,8 +21,9 @@ use lignindb::{
 
 use super::{
     access::{
-        column, stored_node, with_child_keys, Access, BatchPart, Child, LigninEntryRefused,
-        Location, Prefix, Seek, StoredNode, SubtreeChange, Walk, Write, Written,
+        column, stored_node, with_child_keys, Access, BatchPart, Child, KeyHasher,
+        LigninEntryRefused, Location, Prefix, Seek, StoredNode, SubtreeChange, Walk, Write,
+        Written,
     },
     directory::keeps_flat_records,
     flat::{FlatAccess, FlatWalk},
@@ -142,7 +143,7 @@ pub struct LigninSnapshot<'s> {
     snapshot: Snapshot<'s>,
     /// The subtrees that were opened, each with its entry, or with none
     /// where the version has no subtree under the prefix.
-    opened: Mutex<HashMap<Prefix, Option<Kept>>>,
+    opened: Mutex<HashMap<Prefix, Option<Kept>, KeyHasher>>,
 }
 
 impl std::fmt::Debug for LigninSnapshot<'_> {
