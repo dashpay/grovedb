@@ -1738,7 +1738,7 @@ fn fz2_an_mmr_is_carried_at_the_size_of_one_leaf_more() {
     // second makes three: the two leaves and the node above them.
     let mut shape = Shape::default();
     let host = shape.tree(path(&[b"host"]), &Element::empty_tree());
-    let flat = shape.tree(child(&host, b"flat"), &Element::empty_mmr_tree());
+    shape.tree(child(&host, b"flat"), &Element::empty_mmr_tree());
     let db = shape.build();
     db.mmr_tree_append(
         SubtreePath::from(refs(&host).as_slice()),
@@ -1767,7 +1767,19 @@ fn fz2_an_mmr_is_carried_at_the_size_of_one_leaf_more() {
     assert_eq!(size(None), 1);
     let tx = db.start_transaction();
     let mut grove = Grove::new(&db, &tx, &GROVE_V6);
-    grove.stopped(&flat, None);
+    db.mmr_tree_append(
+        SubtreePath::from(refs(&host).as_slice()),
+        b"flat",
+        vec![2; 8],
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("a second leaf is appended");
+    // The append stopped at the MMR, whose element is behind.
+    let marked = std::collections::BTreeSet::from([(host.clone(), b"flat".to_vec())]);
+    assert_eq!(grove.marks(), marked);
+    assert_eq!(size(Some(&tx)), 1);
     grove.finalize();
     assert_eq!(size(Some(&tx)), 3);
 }

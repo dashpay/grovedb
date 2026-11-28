@@ -139,6 +139,97 @@ fn a_batch_that_changes_nothing_stops_as_it_carries_on_the_grove_versions_before
     groves.end_alike(carried_tx, stopped_tx, &[(&[b"a"], b"b"), (&[], b"a")]);
 }
 
+/// A tree `t` with the flags `[0]`, which holds an item with the flags
+/// `[0]`.
+fn flagged(db: &GroveDb, grove_version: &GroveVersion) {
+    let put = |at: &[&[u8]], key: &[u8], element: Element| {
+        db.insert(at, key, element, None, None, grove_version)
+            .unwrap()
+            .expect("the grove is built");
+    };
+    put(ROOT, b"t", Element::empty_tree_with_flags(Some(vec![0])));
+    let item = Element::new_item_with_flags(b"first".to_vec(), Some(vec![0]));
+    put(&[b"t"], b"i", item);
+}
+
+/// The client of a batch is asked for the flags of every value the batch
+/// replaces. On grove version 5 that is also the element of each tree the
+/// batch carries into. A finalize calls no callback of a client and leaves
+/// the flags of a host as they are (`cost-model.md`, FZ4), so on grove
+/// version 6 the client is asked of the values the batch itself replaces,
+/// and of no host above a stop point.
+///
+/// A client that sets the flags by the bytes a write adds or removes
+/// leaves a host alone on grove version 5, since a carry adds and removes
+/// none, and both grove versions end in one grove. A client that sets the
+/// flags of whatever it is shown changes those of the host on grove
+/// version 5 and not on grove version 6, and the two end in groves with
+/// another root hash: the host keeps the flags it had.
+#[test]
+fn the_client_of_a_batch_is_asked_for_the_flags_of_no_host_above_a_stop_point() {
+    use std::cell::RefCell;
+
+    use grovedb_costs::storage_cost::{removal::StorageRemovedBytes, StorageCost};
+
+    use crate::ElementFlags;
+
+    let ops = || {
+        let longer = Element::new_item_with_flags(b"a longer value".to_vec(), Some(vec![0]));
+        vec![insert(&[b"t"], b"i", longer)]
+    };
+    let not_sectioned = |_: &mut ElementFlags, key_bytes: u32, value_bytes: u32| {
+        Ok((
+            StorageRemovedBytes::BasicStorageRemoval(key_bytes),
+            StorageRemovedBytes::BasicStorageRemoval(value_bytes),
+        ))
+    };
+    // What each grove ends as: the root hash, the flags of the tree, and
+    // how often the client was asked.
+    let ended = |by_the_bytes: bool| {
+        [&GROVE_V5, &GROVE_V6].map(|grove_version| {
+            let db = make_empty_grovedb();
+            flagged(&db, grove_version);
+            let asked = RefCell::new(0);
+            let tx = db.start_transaction();
+            let flags = |cost: &StorageCost, _old: Option<ElementFlags>, new: &mut ElementFlags| {
+                *asked.borrow_mut() += 1;
+                let changes = !by_the_bytes
+                    || cost.added_bytes > 0
+                    || cost.removed_bytes.total_removed_bytes() > 0;
+                if changes {
+                    *new = vec![1];
+                }
+                Ok(changes)
+            };
+            db.apply_batch_with_element_flags_update(
+                ops(),
+                None,
+                flags,
+                not_sectioned,
+                Some(&tx),
+                grove_version,
+            )
+            .unwrap()
+            .expect("the batch is applied");
+            db.finalize(&tx, grove_version)
+                .unwrap()
+                .expect("a finalize");
+            let root = db.root_hash(Some(&tx), grove_version).unwrap().unwrap();
+            let tree = (db.get(ROOT, b"t", Some(&tx), grove_version).unwrap()).expect("the tree");
+            (root, tree.get_flags().clone(), asked.into_inner())
+        })
+    };
+    let [carried, stopped] = ended(true);
+    assert_eq!(carried.1, Some(vec![0]), "a carry adds no bytes");
+    assert_eq!((&stopped.0, &stopped.1), (&carried.0, &carried.1));
+    assert!(stopped.2 < carried.2, "{} and {}", stopped.2, carried.2);
+
+    let [carried, stopped] = ended(false);
+    assert_eq!(carried.1, Some(vec![1]));
+    assert_eq!(stopped.1, Some(vec![0]));
+    assert_ne!(stopped.0, carried.0);
+}
+
 #[test]
 fn a_batch_that_changes_five_merks_under_one_host_leaves_five_marks() {
     let groves = Groves::built_by(build);

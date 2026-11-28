@@ -359,16 +359,16 @@ fn both_end_in_one_grove(steps: &[Step]) -> Result<(), TestCaseError> {
 }
 
 /// Makes `steps` by `make` on `carried_db` on grove version 5 and on
-/// `stopped_db` on grove version 6. Each step is taken on both or refused
-/// on both. After each step that `checked` names, and at the end, the two
+/// `stopped_db` on grove version 6. Each step answers `make` the same on
+/// both: taken, or refused. After each step that `checked` names, and at the end, the two
 /// groves have one root hash; at the end a verification finds of the one
 /// what it finds of the other, and on LigninDB the physical checker finds
 /// both stores sound.
-fn end_in_one_grove<S: std::fmt::Debug>(
+fn end_in_one_grove<S: std::fmt::Debug, T: PartialEq + std::fmt::Debug>(
     carried_db: TempGroveDb,
     stopped_db: TempGroveDb,
     steps: &[S],
-    make: impl Fn(&mut Run<'_>, &S) -> bool,
+    make: impl Fn(&mut Run<'_>, &S) -> T,
     checked: impl Fn(&S) -> bool,
 ) -> Result<(), TestCaseError> {
     let mut carried = Run::new(&carried_db, &GROVE_V5);
@@ -632,7 +632,16 @@ mod other_kinds {
         }
     }
 
-    fn make(run: &mut Run<'_>, step: &Other) -> bool {
+    /// What a step came to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Made {
+        Refused,
+        Taken,
+        /// A removal of an entry that was not there: nothing was removed.
+        Nothing,
+    }
+
+    fn make(run: &mut Run<'_>, step: &Other) -> Made {
         let (db, version) = (run.db, run.version);
         let made = match step {
             // An entry by the insert of its kind of tree, and any other
@@ -649,10 +658,16 @@ mod other_kinds {
             Other::One(write) => db
                 .apply_batch(vec![op(write)], None, Some(run.tx()), version)
                 .unwrap(),
-            Other::Leave { kind, key } => INDEXED[usize::from(*kind)]
-                .delete_entry(db, ENTRIES[usize::from(*key)], Some(run.tx()), version)
-                .unwrap()
-                .map(|_| ()),
+            Other::Leave { kind, key } => {
+                let removed = INDEXED[usize::from(*kind)]
+                    .delete_entry(db, ENTRIES[usize::from(*key)], Some(run.tx()), version)
+                    .unwrap();
+                return match removed {
+                    Ok(true) => Made::Taken,
+                    Ok(false) => Made::Nothing,
+                    Err(_) => Made::Refused,
+                };
+            }
             Other::Inside { kind, value } => {
                 let [x, tree] = indexed(*kind);
                 let inside = INDEXED[usize::from(*kind)].tree_entry().1;
@@ -670,7 +685,10 @@ mod other_kinds {
             Other::Rollback => run.rollback(),
             Other::Commit => run.commit(),
         };
-        made.is_ok()
+        match made {
+            Ok(()) => Made::Taken,
+            Err(_) => Made::Refused,
+        }
     }
 
     /// The grove before a sequence, made on `version`: a tree of each flat
@@ -684,9 +702,24 @@ mod other_kinds {
         db
     }
 
-    /// Runs `cases` generated sequences, and answers the steps that were
-    /// taken at least once ([`names`]).
-    fn sequences_end_in_one_grove(cases: u32) -> BTreeSet<String> {
+    /// Makes `steps` on both grove versions ([`end_in_one_grove`]), and
+    /// puts what each step that was taken wrote into `taken` ([`names`]).
+    fn both_end_in_one_grove(
+        steps: &[Other],
+        taken: &RefCell<BTreeSet<String>>,
+    ) -> Result<(), TestCaseError> {
+        let checked = |step: &Other| matches!(step, Other::Finalize | Other::Commit);
+        let counted = |run: &mut Run<'_>, step: &Other| {
+            let made = make(run, step);
+            if made == Made::Taken {
+                taken.borrow_mut().extend(names(step));
+            }
+            made
+        };
+        end_in_one_grove(grove(&GROVE_V5), grove(&GROVE_V6), steps, counted, checked)
+    }
+
+    fn sequences_end_in_one_grove(cases: u32) {
         let config = ProptestConfig {
             cases,
             max_shrink_iters: 300,
@@ -696,30 +729,53 @@ mod other_kinds {
         let mut runner = proptest::test_runner::TestRunner::new(config);
         let sequences = prop::collection::vec(step(), 1..60);
         let taken = RefCell::new(BTreeSet::new());
-        let held = runner.run(&sequences, |steps| {
-            let checked = |step: &Other| matches!(step, Other::Finalize | Other::Commit);
-            let counted = |run: &mut Run<'_>, step: &Other| {
-                let made = make(run, step);
-                if made {
-                    taken.borrow_mut().extend(names(step));
-                }
-                made
-            };
-            end_in_one_grove(grove(&GROVE_V5), grove(&GROVE_V6), &steps, counted, checked)
-        });
+        let held = runner.run(&sequences, |steps| both_end_in_one_grove(&steps, &taken));
         if let Err(failed) = held {
             panic!("{failed}");
         }
-        taken.into_inner()
     }
 
     /// Each grove is made on its own grove version, so the trees that the
     /// writes of grove version 6 find were made by writes that stopped.
-    /// A step that both grove versions refuse holds nothing: every kind
-    /// of step was taken at least once.
     #[test]
     fn a_sequence_of_writes_to_flat_and_indexed_trees_ends_in_the_grove_of_grove_version_5() {
-        let taken = sequences_end_in_one_grove(48);
+        sequences_end_in_one_grove(48);
+    }
+
+    /// A step that both grove versions refuse holds nothing, and a
+    /// generated sequence need not hold a step of every kind. One sequence
+    /// that is written out has each: every kind of write by itself and in
+    /// a batch, and for each kind of indexed tree the removal of an entry
+    /// that is there and a write under an entry. Every one of them is
+    /// taken, on both grove versions.
+    #[test]
+    fn every_kind_of_write_to_a_flat_or_an_indexed_tree_is_taken_and_ends_in_one_grove() {
+        let mut steps = Vec::new();
+        for kind in 0..EACH {
+            let append = |under: bool, index: u8| Write::Append { kind, under, index };
+            let entry = |key: u8, number: u8| Write::Entry { kind, key, number };
+            steps.extend([
+                Other::One(append(false, 1)),
+                Other::One(entry(2, 40)),
+                Other::Savepoint,
+                Other::One(append(true, 2)),
+                Other::Rollback,
+                Other::Batch(vec![
+                    append(true, 3),
+                    entry(3, 5),
+                    Write::Beside { value: kind },
+                ]),
+                // The entry `e1` is one the tree was made with.
+                Other::Leave { kind, key: 0 },
+                Other::Inside { kind, value: 1 },
+                Other::Finalize,
+                Other::Batch(vec![append(false, 4), entry(1, 60)]),
+                Other::Commit,
+            ]);
+        }
+        let taken = RefCell::new(BTreeSet::new());
+        both_end_in_one_grove(&steps, &taken).expect("the two groves are one");
+        let taken = taken.into_inner();
         let never: Vec<_> = expected().difference(&taken).cloned().collect();
         assert!(never.is_empty(), "never taken: {never:?}");
     }
