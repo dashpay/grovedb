@@ -44,6 +44,7 @@ Every iteration of phase two is checked by `proofcheck.sh` (in the scratch direc
 | # | Hypothesis | Change | Instructions a point proof, LigninDB / RocksDB (ratio) | Point get, 100 references | Proof check | Kept |
 | --- | --- | --- | --- | --- | --- | --- |
 | S1 | `build_prefix` (11 calls a proof, 20 k on either engine) spends more on building the message, in a vector that grows by reallocation, than on hashing it | the segments and their lengths are fed to an incremental Blake3 hasher: the same bytes hashed, the same cost charged | 480.3 k → 476.2 k, −0.85% / 964.1 k → 957.0 k, −0.74% (0.498 → 0.498) | −1.8% / −1.7% LigninDB | replay 430/430 on both; dumps equal | yes |
+| S2 | Every operation adds `OperationCost`s across a crate boundary, where the additions are not inlined, and the addition of `StorageRemovedBytes` is a large function though a read adds no removal | `#[inline]` on the additions of `OperationCost` and `StorageCost`; adding `NoStorageRemoval` returns at once, which every arm of the addition did with it | 476.0 k → 470.1 k, −1.24% / 957.5 k → 950.8 k, −0.70% (0.497 → 0.494) | −0.8% / −1.2% LigninDB | replay 430/430 on both; dumps equal | yes |
 
 ## Result at `c913cfd4c`
 

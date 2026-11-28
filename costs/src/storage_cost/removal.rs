@@ -258,7 +258,17 @@ impl Add for StorageRemovedBytes {
 }
 
 impl AddAssign for StorageRemovedBytes {
+    /// Adding no removal leaves any removal as it is.
+    #[inline]
     fn add_assign(&mut self, rhs: Self) {
+        if !matches!(rhs, NoStorageRemoval) {
+            self.add_removal(rhs);
+        }
+    }
+}
+
+impl StorageRemovedBytes {
+    fn add_removal(&mut self, rhs: Self) {
         match self.borrow_mut() {
             NoStorageRemoval => *self = rhs,
             BasicStorageRemoval(s) => match rhs {
