@@ -152,6 +152,17 @@ impl Header {
     }
 }
 
+/// Loads the cache lines a cell takes after its first, which the parse of
+/// its layout would otherwise read one after another.
+#[inline]
+fn touch_later_lines(cell: &[u8]) {
+    for at in [64, 128, 192] {
+        if let Some(byte) = cell.get(at) {
+            std::hint::black_box(*byte);
+        }
+    }
+}
+
 #[inline]
 pub(super) fn slot_offset(bytes: &[u8], index: usize) -> usize {
     u16_at(bytes, directory_end(index))
@@ -419,7 +430,9 @@ impl<'a> TreePage<'a> {
         if offset < self.header.cells_at() {
             return None;
         }
-        TreeCell::at_start(self.bytes.get(offset..)?, self.version).ok()
+        let cell = self.bytes.get(offset..)?;
+        touch_later_lines(cell);
+        TreeCell::at_start(cell, self.version).ok()
     }
 
     #[cfg(test)]
