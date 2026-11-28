@@ -7,13 +7,17 @@
 //!
 //! The walk of a batch asks its tree cache where it stops. The cache of an
 //! apply asks the [`StopPoints`] of the transaction it writes, which this
-//! module has.
+//! module has: one type for a batch that carries to the root
+//! ([`CarriesToTheRoot`]) and one for a batch that stops
+//! ([`StopsAtStopPoints`]), chosen once by the rules of the grove version
+//! ([`TransactionStopPoints::new`]).
 
 use std::collections::HashMap;
 
-use grovedb_costs::CostResult;
+use grovedb_costs::{CostResult, CostsExt, OperationCost};
 use grovedb_merk::{
-    element::tree_type::ElementTreeTypeExtensions, tree::AggregateData, CryptoHash,
+    cost_model::Carrier, element::tree_type::ElementTreeTypeExtensions, tree::AggregateData,
+    CryptoHash,
 };
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
@@ -24,44 +28,43 @@ use crate::{
     Element, Engine, Error, Transaction,
 };
 
-/// The root key the boundary of the subtree at `path` names.
-fn root_key_of_the_boundary<E: Engine>(
-    db: &E,
-    path: &[Vec<u8>],
-    transaction: &Transaction<'_, E>,
-) -> Result<Option<Option<Vec<u8>>>, Error> {
-    Ok(propagation::boundary_at(db, path, transaction)?
-        .and_then(|boundary| boundary.left)
-        .map(|left| left.root_key))
+/// Whether the tree element `host` names a root for the Merk it hosts.
+fn names_a_root(host: &Element) -> bool {
+    host.root_key_and_tree_type()
+        .is_some_and(|(root, _)| root.is_some())
 }
 
-/// The root key a write that stopped at the subtree at `path` left it
-/// with. `None` where none did: the element that hosts the subtree names
-/// its root then.
-pub(super) fn root_key_left<E: Engine>(
+/// Whether the Merk at `path` has a node, where a write may have stopped at
+/// it: while its host is behind, the root key the host names is the one the
+/// Merk had, and the boundary of the Merk names the one it has.
+fn has_a_node_at_a_stop<E: Engine>(
     db: &E,
+    host: &Element,
+    path: &[Vec<u8>],
+    transaction: &Transaction<'_, E>,
+) -> Result<bool, Error> {
+    let left = propagation::boundary_at(db, path, transaction)?.and_then(|boundary| boundary.left);
+    Ok(match left {
+        Some(left) => left.root_key.is_some(),
+        None => names_a_root(host),
+    })
+}
+
+/// Whether the tree element `host`, which hosts the Merk at `path`, hosts
+/// one that has a node. `host` is a tree that keeps its elements in a Merk.
+///
+/// On a grove version whose writes carry to the root the host says so.
+/// Where writes stop, the boundary of the Merk does while there is one.
+pub(super) fn hosts_a_merk_with_a_node<E: Engine>(
+    db: &E,
+    host: &Element,
     path: &[Vec<u8>],
     transaction: &Transaction<'_, E>,
     grove_version: &GroveVersion,
-) -> Result<Option<Option<Vec<u8>>>, Error> {
-    if !propagation::writes_stop(grove_version)? {
-        return Ok(None);
-    }
-    root_key_of_the_boundary(db, path, transaction)
-}
-
-/// Whether `host` hosts a Merk that has a node. `left` is the root key the
-/// Merk was left with ([`root_key_left`]): while a host is behind, the root
-/// key it names is the one the Merk had.
-pub(super) fn hosts_a_merk_with_a_node(host: &Element, left: Option<Option<Vec<u8>>>) -> bool {
-    if !host.is_any_tree() || host.uses_non_merk_data_storage() {
-        return false;
-    }
-    match left {
-        Some(root_key) => root_key.is_some(),
-        None => host
-            .root_key_and_tree_type()
-            .is_some_and(|(root_key, _)| root_key.is_some()),
+) -> Result<bool, Error> {
+    match propagation::rules(grove_version)?.carrier() {
+        Carrier::Write => Ok(names_a_root(host)),
+        Carrier::Finalize => has_a_node_at_a_stop(db, host, path, transaction),
     }
 }
 
@@ -91,51 +94,71 @@ pub(super) trait StopPoints<S> {
         counts: NonMerkTreeMeta,
     ) -> CostResult<(), Error>;
 
-    /// [`root_key_left`] of the subtree at `path`.
-    fn root_key_left(&self, path: &[Vec<u8>]) -> Result<Option<Option<Vec<u8>>>, Error>;
+    /// Whether the tree element `host`, which hosts the Merk at `path`,
+    /// hosts one that has a node. `host` is a tree that keeps its elements
+    /// in a Merk.
+    fn hosts_a_merk_with_a_node(&self, host: &Element, path: &[Vec<u8>]) -> Result<bool, Error>;
 }
 
-/// The stop points of a batch that is applied to `transaction`. What it
+/// The stop points of a batch that carries every subtree it changed to the
+/// root of the grove: it has none, and leaves nothing.
+pub(super) struct CarriesToTheRoot;
+
+impl CarriesToTheRoot {
+    fn leaves_nothing() -> CostResult<(), Error> {
+        Err(Error::CorruptedCodeExecution(
+            "a batch that carries to the root of the grove leaves no subtree at a stop point",
+        ))
+        .wrap_with_cost(OperationCost::default())
+    }
+}
+
+impl<S> StopPoints<S> for CarriesToTheRoot {
+    fn stops(&self) -> bool {
+        false
+    }
+
+    fn stops_at(&mut self, _path: &[Vec<u8>]) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn leave(&self, _storage: &S, _path: &[Vec<u8>], _left: Left) -> CostResult<(), Error> {
+        Self::leaves_nothing()
+    }
+
+    fn leave_flat_tree(
+        &self,
+        _path: &[Vec<u8>],
+        _state_root: CryptoHash,
+        _counts: NonMerkTreeMeta,
+    ) -> CostResult<(), Error> {
+        Self::leaves_nothing()
+    }
+
+    fn hosts_a_merk_with_a_node(&self, host: &Element, _path: &[Vec<u8>]) -> Result<bool, Error> {
+        Ok(names_a_root(host))
+    }
+}
+
+/// The stop points of a batch that stops, applied to `transaction`. What it
 /// leaves at one is staged in `batch`, with the batch's own writes.
-pub(super) struct TransactionStopPoints<'a, 'db, E: Engine> {
+pub(super) struct StopsAtStopPoints<'a, 'db, E: Engine> {
     db: &'db E,
     batch: &'a E::Batch,
     transaction: &'a Transaction<'db, E>,
     grove_version: &'a GroveVersion,
-    stops: bool,
     /// Whether a subtree stops at itself, by its path. A path is resolved
     /// once for the batch: to resolve one reads a host for each of its
     /// segments.
     resolved: HashMap<Vec<Vec<u8>>, bool>,
 }
 
-impl<'a, 'db, E: Engine> TransactionStopPoints<'a, 'db, E> {
-    pub(super) fn new(
-        db: &'db E,
-        batch: &'a E::Batch,
-        transaction: &'a Transaction<'db, E>,
-        grove_version: &'a GroveVersion,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            db,
-            batch,
-            transaction,
-            grove_version,
-            stops: propagation::writes_stop(grove_version)?,
-            resolved: HashMap::new(),
-        })
-    }
-}
-
-impl<'a, 'db: 'a, E: Engine> StopPoints<E::Subtree<'a>> for TransactionStopPoints<'a, 'db, E> {
+impl<'a, 'db: 'a, E: Engine> StopPoints<E::Subtree<'a>> for StopsAtStopPoints<'a, 'db, E> {
     fn stops(&self) -> bool {
-        self.stops
+        true
     }
 
     fn stops_at(&mut self, path: &[Vec<u8>]) -> Result<bool, Error> {
-        if !self.stops {
-            return Ok(false);
-        }
         if let Some(stops_at) = self.resolved.get(path) {
             return Ok(*stops_at);
         }
@@ -189,10 +212,85 @@ impl<'a, 'db: 'a, E: Engine> StopPoints<E::Subtree<'a>> for TransactionStopPoint
         self.leave(&storage, path, left)
     }
 
-    fn root_key_left(&self, path: &[Vec<u8>]) -> Result<Option<Option<Vec<u8>>>, Error> {
-        if !self.stops {
-            return Ok(None);
+    fn hosts_a_merk_with_a_node(&self, host: &Element, path: &[Vec<u8>]) -> Result<bool, Error> {
+        has_a_node_at_a_stop(self.db, host, path, self.transaction)
+    }
+}
+
+/// The stop points of a batch that is applied to a transaction: those of
+/// the way its grove version carries.
+pub(super) enum TransactionStopPoints<'a, 'db, E: Engine> {
+    Carries(CarriesToTheRoot),
+    Stops(StopsAtStopPoints<'a, 'db, E>),
+}
+
+impl<'a, 'db, E: Engine> TransactionStopPoints<'a, 'db, E> {
+    pub(super) fn new(
+        db: &'db E,
+        batch: &'a E::Batch,
+        transaction: &'a Transaction<'db, E>,
+        grove_version: &'a GroveVersion,
+    ) -> Result<Self, Error> {
+        Ok(match propagation::rules(grove_version)?.carrier() {
+            Carrier::Write => Self::Carries(CarriesToTheRoot),
+            Carrier::Finalize => Self::Stops(StopsAtStopPoints {
+                db,
+                batch,
+                transaction,
+                grove_version,
+                resolved: HashMap::new(),
+            }),
+        })
+    }
+}
+
+impl<'a, 'db: 'a, E: Engine> StopPoints<E::Subtree<'a>> for TransactionStopPoints<'a, 'db, E> {
+    fn stops(&self) -> bool {
+        match self {
+            Self::Carries(carries) => StopPoints::<E::Subtree<'a>>::stops(carries),
+            Self::Stops(stops) => stops.stops(),
         }
-        root_key_of_the_boundary(self.db, path, self.transaction)
+    }
+
+    fn stops_at(&mut self, path: &[Vec<u8>]) -> Result<bool, Error> {
+        match self {
+            Self::Carries(carries) => StopPoints::<E::Subtree<'a>>::stops_at(carries, path),
+            Self::Stops(stops) => stops.stops_at(path),
+        }
+    }
+
+    fn leave(
+        &self,
+        storage: &E::Subtree<'a>,
+        path: &[Vec<u8>],
+        left: Left,
+    ) -> CostResult<(), Error> {
+        match self {
+            Self::Carries(carries) => carries.leave(storage, path, left),
+            Self::Stops(stops) => stops.leave(storage, path, left),
+        }
+    }
+
+    fn leave_flat_tree(
+        &self,
+        path: &[Vec<u8>],
+        state_root: CryptoHash,
+        counts: NonMerkTreeMeta,
+    ) -> CostResult<(), Error> {
+        match self {
+            Self::Carries(carries) => {
+                StopPoints::<E::Subtree<'a>>::leave_flat_tree(carries, path, state_root, counts)
+            }
+            Self::Stops(stops) => stops.leave_flat_tree(path, state_root, counts),
+        }
+    }
+
+    fn hosts_a_merk_with_a_node(&self, host: &Element, path: &[Vec<u8>]) -> Result<bool, Error> {
+        match self {
+            Self::Carries(carries) => {
+                StopPoints::<E::Subtree<'a>>::hosts_a_merk_with_a_node(carries, host, path)
+            }
+            Self::Stops(stops) => stops.hosts_a_merk_with_a_node(host, path),
+        }
     }
 }

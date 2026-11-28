@@ -1022,11 +1022,16 @@ where
                     && old.is_any_tree()
                     && !old.uses_non_merk_data_storage() =>
             {
-                let root_key_left = cost_return_on_error_no_add!(
+                cost_return_on_error_no_add!(
                     cost,
-                    stop_points::root_key_left(&db.db, &qualified, tx, grove_version)
-                );
-                stop_points::hosts_a_merk_with_a_node(old, root_key_left)
+                    stop_points::hosts_a_merk_with_a_node(
+                        &db.db,
+                        old,
+                        &qualified,
+                        tx,
+                        grove_version
+                    )
+                )
             }
             _ => false,
         };
