@@ -1,0 +1,140 @@
+# Stop points and finalize
+
+LigninDB task GROVE-11 ([plan](https://github.com/dashpay/grovedb/issues/1052), [task register 2](https://github.com/dashpay/grovedb/issues/1052#issuecomment-6960583128)).
+
+On grove versions 1 to 5 a write carries every Merk it changed into the element that hosts it, and that Merk into its own host, up to the root of the grove, before it returns. From grove version 6 a write stops at a **stop point** and leaves the hosts above it behind, and `GroveDb::finalize` carries every stopped subtree to the root once. This document says what the two do and what a transaction keeps between them. What each is charged is [cost-model.md](cost-model.md), section 16, whose terms and rule names (SP1 to SP6, FZ1 to FZ4) are used here. The transaction rules are [transactions.md](transactions.md).
+
+The code is `grovedb/src/propagation/`. Whether a write stops is decided by `merk_versions.cost_model.propagation` of the grove version, through `PropagationCostModel`, and by nothing else: no code of it names a version.
+
+## 1. How a write is given its boundary, the tree types on its path and its root
+
+Before grove version 6 a write learns everything from hosts. To open a Merk it reads the tree element in the Merk above, for the key of the root and the tree type; to carry, it opens every Merk on the way up. Two things end that.
+
+- **A host is behind from a stop until the finalize.** The root key it names is the one of before the write. A Merk that was empty is named as empty.
+- **Inside a write scope a read is a claim.** A read of the host is a read of the Merk above, and is refused beside a writer of that Merk (`transactions.md`, SC2 and SC3).
+
+So:
+
+1. **A write has a boundary for each subtree it changes**: the subtree it stops at, and for that subtree what its host names. The stop is `PropagationCostModel::stop_point` of the tree types on the path (SP5): the primary of the outermost indexed tree, and with none the changed subtree itself. The write opens, reads and writes nothing above it.
+2. **The boundary is a record in the subtree's own unit**: its meta column, under one key (`propagation::record::BOUNDARY_KEY`). A subtree that has one is opened by it, and its host is not read.
+3. **Whoever starts the write gives it, before a write scope is open.** `GroveDb::give_boundary` (crate-internal) reads the hosts on the path and puts the record. A read through a transaction outside a scope keeps no claim (SC3), and the read is charged nothing (SP2). A write of a subtree that was given its boundary reads no host and writes no unit but its own.
+4. **A write that was given none works its boundary out itself**, by the same reads, through the transaction it was handed. With one writer, which is all this task has, that claims nothing that lasts. Through the view of a scope it is a claim on every Merk above, as on grove version 5, and is refused where another open scope writes one of them: never wrong, and not side by side.
+5. **After a stop the record holds what the write left**: the key of the root, its hash and its aggregate; for an indexed tree the roots of its secondaries; for a tree that keeps its data flat its counts. The next write of the subtree, a read of it, and the finalize take them from there.
+6. **A subtree that has a boundary has a mark**: a record in the meta column of the root subtree, under a key that names the subtree's path. The marks are how a finalize finds its work, how a root hash, a proof and a commit are refused, and what a write that removes a host takes with it (SP6). The column is one unit, so it is written outside scopes: by the write itself where no scope is open, and by whoever gave the boundary otherwise. A write of a subtree whose boundary was given leaves the marks alone.
+
+Both kinds of record are the transaction's: a rollback to a savepoint, of a scope or of the transaction takes them back with the writes. Section 5 has their form and what they cost.
+
+## 2. What a write does
+
+**It opens a Merk by the Merk's own root** (SP2). The root Merk is opened by its root key record, as before. Any other is opened by its boundary where it has one. Where it has none, its host is exact, since no write stopped there since the last finalize, and the host is read: that read is passed through `PropagationCostModel::host_read_at_open`, which charges all of it on grove versions 1 to 5 and nothing on grove version 6. Every open of a Merk is made so, a read's too (`util::compat::open_merk`, and the open of a batch).
+
+**It carries up to its stop point and no further** (SP1, SP5). The walk that carries a changed Merk (`propagate_changes_inner`), the batch (`apply_batch_structure`) and the cache of the Merks that backward references touch (`MerkCache`) each end at the stop point of the subtree they started from. Under an indexed tree that is the primary of the outermost one, and the write carries level by level up to it as on grove version 5, with the rows it writes on the way. Otherwise it is the changed subtree, and the write carries nothing.
+
+**It leaves the stop point with its boundary** (SP3). The Merk is asked for its root, which the write is charged, and the record is staged with the write's batch: the root key, the root hash, the aggregate, the tree type, and for the primary of an indexed tree the root and the root key of each secondary as the write left them. Unless the boundary was given, the mark is staged with it. The root Merk has no host, so it has neither.
+
+**A batch carries a tree that it creates** into the element it puts for it, in the same batch (the stop point of such a tree is at the host's Merk). The Merk that holds the element is then a changed Merk like any other.
+
+**A tree that keeps its data flat stops at itself.** An append writes its records and leaves the tree with its new counts and state root in its boundary. The element of the tree is rewritten by the finalize. The counts an append starts from are those of the boundary where there is one, and otherwise those of the element, whose read is the open of the tree (SP2).
+
+**The target of a reference** is read in the Merk it is in, which is opened as any other. A target in a Merk whose host is behind is read through that Merk's boundary.
+
+**A write that removes a host, or puts another element in its place, takes the marks at and under it** (SP6), with their boundaries, once the write is applied (`propagation::take_marks_under`). A clear of a Merk takes those under it. What was under the host is no part of the grove any more.
+
+**A move of a subtree with a mark at or under its source or its target is refused**: the transaction is finalized first. The marks name paths, and the engine refuses a move beside a pending mark (`transactions.md`, `MoveBeside`).
+
+## 3. Finalize
+
+`GroveDb::finalize(&transaction, grove_version)` carries every subtree that a write of the transaction stopped at into its host, and each Merk that holds such a host into its own, up to the root of the grove.
+
+- **Order** (FZ2): the Merk with the longest path first, and among those of one length by the path. In a Merk the hosts are rewritten in key order, in one application, so a node above several of them is written once. A Merk that hosts k changed subtrees is opened once, and so is every Merk above it.
+- **What a host is rewritten with** is what its subtree's boundary holds (FZ3): a tree of one Merk with its root key, root hash and aggregate, as a batch rewrites one (`update_tree_item_preserve_flag_into_batch_operations`); an indexed tree with the roots of its primary and of its secondaries; a tree that keeps its data flat with its counts, made again with the flags and the wrapper of the element that is there. No Merk is opened to learn its root. The flags and the wrapper of a host are read from the host.
+- **It adds and removes no bytes** (FZ4), and calls no callback of a client. Its cost is added up in a `FinalizeCharge`, which refuses an event that does.
+- **It removes the marks and the boundaries** once its batch is applied, also those of boundaries that were given and that no write stopped at, for which it carries nothing.
+- **Its cost is the cost of the call** (FZ1), and nothing for a transaction with no mark. A finalize that fails returns the cost of what it did, and the marks stand: the call can be made again.
+- **It may be called at any point of a transaction**, any number of times. A subtree that is written again afterwards is marked again.
+- **On a grove version whose writes carry to the root** it does nothing and costs nothing. Where a mark stands all the same, because the transaction was written on another grove version, it is refused.
+
+**A write with no transaction** starts one, and commits it before it returns. On grove version 6 it finalizes in between, and the cost it returns has the finalize's.
+
+## 4. What needs a finalized tree
+
+A transaction is finalized when it has no mark (`GroveDb::is_finalized`). The committed state always is.
+
+| Asked of a transaction that is not finalized | Answer |
+| --- | --- |
+| `root_hash` | `Error::NotFinalized("a root hash")` |
+| `commit_transaction` | `Error::NotFinalized("a commit")`. The transaction is over, as after any commit that fails: `is_finalized` says beforehand whether a commit is taken. |
+| `get_proved_path_query` | `Error::NotFinalized("a proof")`. The other calls that prove read the committed state, which is finalized. |
+| `verify_grovedb` | `Error::NotFinalized("a verification of the grove")` |
+
+After a finalize each answers as on grove version 5 for the same contents.
+
+**What reads behind, and what does not.** A read of an element that hosts a marked subtree returns the element as the last finalize left it: its root key, and its sum or count, are those of before the writes. What is in the subtree is read as the writes left it: a Merk is opened by its boundary, and a tree that keeps its data flat is read by the counts of its boundary. A caller that needs an aggregate in the middle of a transaction finalizes first.
+
+## 5. What a transaction keeps
+
+Nothing in memory. Two kinds of record:
+
+| Record | Where | Holds |
+| --- | --- | --- |
+| The boundary of a subtree | the subtree's own meta column, key `\0grovedb:boundary` | the number of segments of the path of the subtree a write of this one stops at; whether it was given, whether a write stopped at it, whether a finalize carried it; and for a subtree that a write stops at, what its host is to name |
+| A mark | the meta column of the root subtree, key `\0grovedb:mark:` and then each segment of the subtree's path behind its length | nothing |
+
+- **They are in no committed state.** A finalize removes every one, and a commit is refused while a mark stands.
+- **They roll back with the writes**, being records of the transaction.
+- **They are charged nothing**, by rules that are there. A put is staged in the write's batch with a prepaid cost (W4). A read and a removal go through an immediate handle (R2, M1). The boundaries that a write takes with a removed host are removed by a batch of their own, whose cost is dropped: the marks go for nothing (SP6). The prefix that is derived for such a handle is the lookup of a subtree's own entry (SP2).
+- **A change of a boundary is staged through a handle that names the host**, in the batch of the write that makes it: put as stopped by a write that stops, put as carried by a finalize in the batch that rewrites the host, and removed where the host is. An engine that keeps something of its own for a host that is behind reads it there (section 8).
+
+## 6. Between transactions
+
+`transactions.md` left two things to this task.
+
+- **The conflict rule reaches less far** (14.4). A write that stops rewrites nothing above its stop point, so a commit beside the transaction that changes another Merk writes no key the transaction wrote. The finalize that follows reads the hosts as that commit left them, and the transaction commits with both changes. On grove version 5 it is refused as a conflict, because both rewrote the root Merk. A finalize rewrites the hosts up to the root, so a commit that lands after it meets it as before.
+- **Two transactions that each create the root of one empty Merk** (18.8, point 1) write no node of that Merk in common. Each stops at the Merk and writes its boundary and its mark, and those are the keys the two share: the second commit is a conflict, also where it is finalized after the first.
+
+## 7. For GROVE-12
+
+One thread writes in this task. What a second writer builds on:
+
+- **Give each subtree a scope will change its boundary before the scope is open** (`GroveDb::give_boundary`). It puts the record and the mark, outside any scope.
+- **Inside the scope the write then claims the units of its own subtrees and no other.** It reads its boundary, writes its nodes and its boundary, and leaves the marks alone. A write of a child and a write of the Merk that holds the child's host, in two scopes that are open together, both end, and the grove then has the root hash of the two carried one by one.
+- **A finalize, a root hash and a commit are made with no scope open**, as a savepoint and a commit are (SC8).
+
+Where a write still reads above its stop point:
+
+- **A subtree that was given no boundary** (section 1, point 4).
+- **The Merk of a reference's target that has no boundary**: its host is read to open it.
+- **In the LigninDB engine, where a group is applied** (`engine::lignin::enter`): the engine reads the element of a subtree that is not entered yet, to enter it under that element with its tree type, and the element of an indexed tree on every write of one of its Merks, for what it hosts. A subtree is entered by the first write into it, so the first write into a tree that was never written into is such a read. These are reads of the engine and not of GroveDB, and are left as they are.
+
+## 8. The engines
+
+**RocksDB** keeps nothing of a subtree beside its records, and a write that stops is a write of fewer records.
+
+**LigninDB** keeps, in the cell of a host, the place of the root of each Merk it hosts (`tree-layout.md`, T3). A write that stops does not hold that cell, so the place is behind from the stop until the host is written with its roots named again, and the engine has a pending mark for that (`transactions.md`, SC9). The engine sets and takes it by the boundary that a group of batches puts (`engine::lignin::stopped`):
+
+- a group that puts a boundary as stopped has its host marked before it is applied, and the mark taken back if the transaction refuses the group;
+- a group that puts a boundary as carried also puts the node of the host, which then names every Merk its element hosts, and the mark is taken off once the group is applied;
+- a group that removes a boundary has the mark taken off its host once it is applied.
+
+No call was added to the `Engine` trait for it: the engine reads what GroveDB stages, as it reads a pending-drop record. Without the mark, a removal beside hosts whose Merks a stopped write had emptied failed in the tree pages (`no node at`).
+
+The call that makes the stale hashes of a Merk inside a transaction (`transactions.md`, 18.10) is not used. Merk states every hash of every node it writes, on grove version 6 as before, so a transaction of GroveDB has no stale hash, and a finalize rewrites hosts as a batch's carry does.
+
+## 9. How it is held
+
+`grovedb/src/propagation/tests.rs`, on both engines unless said:
+
+| What | Test |
+| --- | --- |
+| Writes that stop and one finalize give the root hash of the same writes carried one by one; a root hash is refused in between; what was written is read back in between | `a_write_stops_and_a_finalize_gives_the_root_hash_of_the_writes_carried_one_by_one` |
+| A commit of a transaction that is not finalized is refused, and the database is as it was | `a_commit_of_a_transaction_that_is_not_finalized_is_refused` |
+| A write with no transaction finalizes itself | `a_write_with_no_transaction_finalizes_itself` |
+| A write leaves one mark, at the Merk it changed, and none for the root Merk; a second finalize costs nothing | `a_write_leaves_one_mark_at_the_merk_it_changed` |
+| An ancestor that eight writes share is handed to the engine eight times on grove version 5, and once, by the finalize, on grove version 6: a count of the nodes put through the handles of the test engine | `an_ancestor_that_many_writes_share_is_written_once_by_the_finalize` |
+| A rollback to a savepoint takes the marks of the writes it undoes | `a_rollback_to_a_savepoint_takes_the_marks_of_the_writes_it_undoes` |
+| A boundary that was given and not written is removed by a finalize, for nothing | `a_boundary_that_was_given_and_not_written_is_removed_by_a_finalize` |
+| A grove version with no finalize does nothing, and refuses where a mark stands | `a_grove_version_whose_writes_carry_to_the_root_finalizes_nothing` |
+| A Merk that holds hosts is written after the Merks under them were emptied by writes that stopped (the pending mark of section 8) | `a_merk_that_holds_a_host_is_written_after_the_merk_under_the_host_was_emptied`, `a_host_is_rewritten_by_a_removal_beside_it_after_the_merks_under_it_were_emptied` |
+| Two scopes side by side: both end with boundaries given, and the child is refused as an overlap with none (LigninDB) | `a_write_of_a_child_and_a_write_of_an_ancestor_end_side_by_side`, `a_write_that_was_given_no_boundary_reads_its_host_and_is_refused_beside_a_writer_of_it` |
+| Two roots of one empty Merk conflict | `two_transactions_that_each_create_the_root_of_one_empty_merk_conflict`, `a_finalize_after_a_commit_beside_it_does_not_hide_the_conflict_of_two_roots` |
+| A commit to another Merk does not disturb a transaction that stopped | `a_commit_to_another_merk_does_not_disturb_a_transaction_that_stopped` |
