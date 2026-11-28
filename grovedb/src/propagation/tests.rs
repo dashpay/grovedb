@@ -749,3 +749,80 @@ fn a_grove_version_whose_writes_carry_to_the_root_finalizes_nothing() {
     assert_eq!(marked(&db, &tx), [path(&[b"a"])]);
     db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
 }
+
+/// A proof is of a finalized tree. Asked through a transaction with a
+/// write that stopped, it is refused as not finalized. After the finalize
+/// and the commit, the proofs of the grove are, byte for byte, those of
+/// the grove that grove version 5 leaves after the same writes, and they
+/// verify to its root hash.
+#[test]
+fn a_proof_is_refused_before_the_finalize_and_is_that_of_grove_version_5_after_it() {
+    use grovedb_query::Query;
+
+    use crate::{GroveDb, PathQuery};
+
+    let mut all = Query::new();
+    all.insert_all();
+    let queries = [
+        PathQuery::new_unsized(vec![b"a".to_vec(), b"b".to_vec()], all.clone()),
+        PathQuery::new_unsized(vec![b"a".to_vec()], all.clone()),
+        PathQuery::new_unsized(vec![b"c".to_vec()], all.clone()),
+        PathQuery::new_unsized(vec![], all),
+    ];
+    let writes: [(&[&[u8]], &[u8]); 4] = [
+        (&[b"a", b"b"], b"k1"),
+        (&[b"a"], b"k2"),
+        (&[b"c"], b"k3"),
+        (EMPTY, b"k4"),
+    ];
+    let carried = grove();
+    let stopped = grove();
+    for (db, version) in [(&carried, &GROVE_V5), (&stopped, &GROVE_V6)] {
+        let tx = db.start_transaction();
+        for (path, key) in writes {
+            db.insert(
+                path,
+                key,
+                Element::new_item(key.to_vec()),
+                None,
+                Some(&tx),
+                version,
+            )
+            .unwrap()
+            .expect("the insert");
+        }
+        if version.protocol_version == 6 {
+            assert!(matches!(
+                db.get_proved_path_query(&queries[0], None, Some(&tx), version)
+                    .unwrap(),
+                Err(Error::NotFinalized("a proof"))
+            ));
+            assert!(matches!(
+                db.verify_grovedb(Some(&tx), true, true, version),
+                Err(Error::NotFinalized("a verification of the grove"))
+            ));
+        }
+        db.finalize(&tx, version).unwrap().expect("the finalize");
+        db.commit_transaction(tx).unwrap().expect("the commit");
+        assert!(db
+            .verify_grovedb(None, true, true, version)
+            .expect("the grove is verified")
+            .is_empty());
+    }
+    let root = carried.root_hash(None, &GROVE_V5).unwrap().unwrap();
+    for query in &queries {
+        let of_carried = carried
+            .prove_query(query, None, &GROVE_V5)
+            .unwrap()
+            .expect("grove version 5 proves");
+        let of_stopped = stopped
+            .prove_query(query, None, &GROVE_V6)
+            .unwrap()
+            .expect("grove version 6 proves");
+        assert_eq!(of_stopped, of_carried);
+        let (proved, rows) =
+            GroveDb::verify_query(&of_stopped, query, &GROVE_V6).expect("the proof verifies");
+        assert_eq!(proved, root);
+        assert!(!rows.is_empty());
+    }
+}
