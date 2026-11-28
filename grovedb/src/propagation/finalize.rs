@@ -2,7 +2,7 @@
 //! element that hosts it, deepest first, up to the root of the grove
 //! (`docs/lignindb/cost-model.md`, FZ1 to FZ4).
 
-use std::collections::BTreeMap;
+use std::{cmp::Reverse, collections::BTreeMap};
 
 use grovedb_costs::{
     storage_cost::key_value_cost::KeyValueStorageCost, CostResult, CostsExt, OperationCost,
@@ -35,7 +35,7 @@ use grovedb_storage::FlatStore;
 /// of the roots of the secondaries of an indexed tree, and the counts of a
 /// tree that keeps its data flat. No hash and no aggregate: those are of a
 /// write that stopped.
-pub(super) fn left_of_host(host: &Element) -> Result<Left, Error> {
+pub(crate) fn left_of_host(host: &Element) -> Result<Left, Error> {
     let not_a_tree =
         || Error::CorruptedPath("a subtree is given its boundary under no tree".to_owned());
     let (root_key, tree_type) = (host.clone())
@@ -90,13 +90,13 @@ pub(super) fn left_of_host(host: &Element) -> Result<Left, Error> {
 }
 
 /// The hosts that a finalize has still to rewrite: for each Merk that
-/// holds one, by the length of its path and then by its path, the keys of
+/// holds one, the longest path first and then by the path, the keys of
 /// the hosts in it with what each is to name.
-type Pending = BTreeMap<(usize, Path), BTreeMap<Vec<u8>, Left>>;
+type Pending = BTreeMap<(Reverse<usize>, Path), BTreeMap<Vec<u8>, Left>>;
 
 fn carried_into(pending: &mut Pending, below: &[Vec<u8>], left: Left) {
     if let Some((key, host_path)) = below.split_last() {
-        (pending.entry((host_path.len(), host_path.to_vec())))
+        (pending.entry((Reverse(host_path.len()), host_path.to_vec())))
             .or_default()
             .insert(key.clone(), left);
     }
@@ -194,10 +194,8 @@ fn finalize_into<'db, E: Engine>(
             carried_into(&mut pending, path, left);
         }
     }
-    // FZ2: the deepest path first, and then by the path.
-    while let Some(at) = pending.keys().next_back().cloned() {
-        let hosts = pending.remove(&at).unwrap_or_default();
-        let host_path = at.1;
+    // FZ2: the longest path first, and then by the path.
+    while let Some(((_, host_path), hosts)) = pending.pop_first() {
         let mut cost = OperationCost::default();
         let carried = carry_into_hosts(
             db,
