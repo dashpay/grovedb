@@ -1262,7 +1262,7 @@ impl Engine for LigninEngine {
             let looked = gone::gone(view, &parts, own, &over::Left::default()).and_then(|gone| {
                 // What the enters were worked out with.
                 let before = gone.unentered();
-                let owed = enter::owed(view, &parts, &before)?;
+                let owed = enter::owed(view, &parts, &before, &stops.stopping)?;
                 let left = over::left(view, &parts, &gone.left_out)?;
                 let gone = match left.drops.is_empty() {
                     true => gone,

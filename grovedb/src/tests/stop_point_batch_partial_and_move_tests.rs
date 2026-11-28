@@ -305,6 +305,20 @@ fn a_partial_batch_does_not_write_again_the_element_of_a_tree_its_first_segment_
     }
 }
 
+/// Whether the transaction in which a write stopped under a key moves that
+/// key once it is finalized.
+///
+/// RocksDB does. LigninDB lays a move out on its pages, which do not say
+/// where a mark of the transaction stood among its writes, and refuses a
+/// move that names a subtree in which a host was behind at any point of
+/// the transaction (`lignindb::txn::BatchError::MoveBeside`): there the
+/// move is made by the next transaction. The test asserts each for the
+/// engine it runs on.
+const MOVED_AFTER_THE_FINALIZE: bool = !cfg!(any(
+    grovedb_test_engine = "lignin",
+    grovedb_test_engine = "either-lignin"
+));
+
 #[test]
 fn a_move_from_a_key_that_a_write_stopped_under_waits_for_the_finalize() {
     let groves = Groves::built_by(build);
@@ -351,7 +365,25 @@ fn a_move_from_a_key_that_a_write_stopped_under_waits_for_the_finalize() {
         .finalize(&stopped_tx, &GROVE_V6)
         .unwrap()
         .expect("the finalize");
-    apply(stopped, moved(b"b", b"b2"), &stopped_tx, &GROVE_V6);
+    let stopped_tx = if MOVED_AFTER_THE_FINALIZE {
+        apply(stopped, moved(b"b", b"b2"), &stopped_tx, &GROVE_V6);
+        stopped_tx
+    } else {
+        // The engine refuses the move, and the transaction is as it was.
+        let refusal = refused(stopped, moved(b"b", b"b2"), None, &stopped_tx, &GROVE_V6);
+        assert!(
+            format!("{refusal:?}").contains("is moved where the move cannot be laid out"),
+            "{refusal:?}"
+        );
+        assert!(marks(stopped, &stopped_tx).is_empty());
+        stopped
+            .commit_transaction(stopped_tx)
+            .unwrap()
+            .expect("the transaction commits without the move");
+        let next = stopped.start_transaction();
+        apply(stopped, moved(b"b", b"b2"), &next, &GROVE_V6);
+        next
+    };
     assert_eq!(as_set(marks(stopped, &stopped_tx)), set_of(&[&[b"a"]]));
 
     // Grove version 5 has no mark, and moves at once.

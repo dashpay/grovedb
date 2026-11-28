@@ -376,6 +376,78 @@ fn unmark<E: Engine>(
     Ok(())
 }
 
+/// Takes the marks of the subtrees at `marked` away, with their
+/// boundaries.
+///
+/// The boundaries are removed by a batch of their own, through handles
+/// that name the hosts: an engine that keeps a mark of its own on a host
+/// that is behind takes it off there (`engine::lignin::stopped`), and one
+/// on which a subtree leaves with its host is asked to remove nothing from
+/// a subtree that is gone. What an engine charges the batch is no charge
+/// of the write: the marks go for nothing (SP6).
+fn take_marks<E: Engine>(
+    db: &E,
+    marked: &[Path],
+    transaction: &Transaction<'_, E>,
+) -> Result<(), Error> {
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let batch = E::Batch::default();
+    for marked in marked {
+        let refs = segments(marked);
+        let storage = db
+            .subtree(
+                SubtreePath::from(refs.as_slice()),
+                Some(&batch),
+                transaction,
+            )
+            .unwrap();
+        storage.meta().delete(BOUNDARY_KEY, None).unwrap()?;
+    }
+    db.apply_batch(batch, transaction).unwrap()?;
+    let root = db
+        .immediate_subtree(SubtreePath::empty(), transaction)
+        .unwrap();
+    for marked in marked {
+        root.meta().delete(mark_key(marked), None).unwrap()?;
+    }
+    Ok(())
+}
+
+/// SP6: takes the marks under `path` away, with their boundaries, and with
+/// `at_it_too` the mark of the subtree at `path` itself. What the write is
+/// charged for it is returned: nothing.
+fn take_marks_from<E: Engine>(
+    db: &E,
+    path: &[Vec<u8>],
+    at_it_too: bool,
+    transaction: &Transaction<'_, E>,
+    grove_version: &GroveVersion,
+) -> CostResult<(), Error> {
+    let taken = || -> Result<OperationCost, Error> {
+        let model = rules(grove_version)?;
+        if model.carrier() != Carrier::Finalize {
+            return Ok(OperationCost::default());
+        }
+        let mut marked = marked_under(db, path, transaction)?;
+        marked.retain(|marked| at_it_too || marked.len() > path.len());
+        take_marks(db, &marked, transaction)?;
+        let charged = model
+            .marks_under_a_removed_host()
+            .map_err(Error::MerkError)?;
+        #[cfg(test)]
+        if !marked.is_empty() {
+            observed::took(path, marked.len(), &charged);
+        }
+        Ok(charged)
+    };
+    match taken() {
+        Ok(cost) => Ok(()).wrap_with_cost(cost),
+        Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+    }
+}
+
 /// SP6: takes the marks at and under `path` away, with their boundaries.
 /// A write that removes the element that hosts the subtree at `path`, or
 /// puts another in its place, calls it once that write is applied. What
@@ -386,50 +458,19 @@ pub(crate) fn take_marks_under<E: Engine>(
     transaction: &Transaction<'_, E>,
     grove_version: &GroveVersion,
 ) -> CostResult<(), Error> {
-    let taken = || -> Result<OperationCost, Error> {
-        let model = rules(grove_version)?;
-        if model.carrier() != Carrier::Finalize {
-            return Ok(OperationCost::default());
-        }
-        let marked = marked_under(db, path, transaction)?;
-        if marked.is_empty() {
-            return model.marks_under_a_removed_host().map_err(Error::MerkError);
-        }
-        // The boundaries are removed by a batch of their own, through
-        // handles that name the hosts: an engine that keeps a mark of its
-        // own on a host that is behind takes it off there
-        // (`engine::lignin::stopped`). What an engine charges the batch is
-        // no charge of the write: the marks go for nothing (SP6).
-        let batch = E::Batch::default();
-        for marked in &marked {
-            let refs = segments(marked);
-            let storage = db
-                .subtree(
-                    SubtreePath::from(refs.as_slice()),
-                    Some(&batch),
-                    transaction,
-                )
-                .unwrap();
-            storage.meta().delete(BOUNDARY_KEY, None).unwrap()?;
-        }
-        db.apply_batch(batch, transaction).unwrap()?;
-        let root = db
-            .immediate_subtree(SubtreePath::empty(), transaction)
-            .unwrap();
-        for marked in &marked {
-            root.meta().delete(mark_key(marked), None).unwrap()?;
-        }
-        let charged = model
-            .marks_under_a_removed_host()
-            .map_err(Error::MerkError)?;
-        #[cfg(test)]
-        observed::took(path, marked.len(), &charged);
-        Ok(charged)
-    };
-    match taken() {
-        Ok(cost) => Ok(()).wrap_with_cost(cost),
-        Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
-    }
+    take_marks_from(db, path, true, transaction, grove_version)
+}
+
+/// SP6, for a clear of the Merk at `path`, which removes every host in it:
+/// takes the marks under `path` and leaves the one at it, which is of the
+/// cleared Merk itself. Called once the clear is applied.
+pub(crate) fn take_marks_inside<E: Engine>(
+    db: &E,
+    path: &[Vec<u8>],
+    transaction: &Transaction<'_, E>,
+    grove_version: &GroveVersion,
+) -> CostResult<(), Error> {
+    take_marks_from(db, path, false, transaction, grove_version)
 }
 
 impl<E: Engine> GroveDb<E> {
@@ -488,13 +529,25 @@ impl<E: Engine> GroveDb<E> {
             carried: false,
             left,
         };
+        // The boundary is put by a batch, through a handle that names the
+        // host: an engine that keeps an entry of each subtree in use
+        // enters one that nothing was written into with it, which a write
+        // through a scope would otherwise read the host for.
+        let batch = E::Batch::default();
         let refs = segments(path);
-        let handle = (self.db)
-            .immediate_subtree(SubtreePath::from(refs.as_slice()), transaction)
-            .unwrap();
-        (handle.meta())
-            .put(BOUNDARY_KEY, &boundary.encode(), None)
-            .unwrap()?;
+        {
+            let handle = (self.db)
+                .subtree(
+                    SubtreePath::from(refs.as_slice()),
+                    Some(&batch),
+                    transaction,
+                )
+                .unwrap();
+            (handle.meta())
+                .put(BOUNDARY_KEY, &boundary.encode(), None)
+                .unwrap()?;
+        }
+        self.db.apply_batch(batch, transaction).unwrap()?;
         let root = (self.db)
             .immediate_subtree(SubtreePath::empty(), transaction)
             .unwrap();

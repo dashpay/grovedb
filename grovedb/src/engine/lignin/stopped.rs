@@ -21,6 +21,11 @@
 //!   boundary says so already has its host marked. A tree that keeps its
 //!   data flat has no root for a cell to point at, and its host is not
 //!   marked.
+//! - **In a group of more than one batch, a Merk that the group stops at
+//!   is one whose element a later write names it in**, as the Merk that
+//!   the first batch of a partial batch writes is named by the second
+//!   ([`enter`](super::enter)): the group is not refused because none of
+//!   its batches puts the element's node.
 //! - **A group that puts a boundary as carried puts the node of the host
 //!   too**: a finalize rewrote the element. The node names every Merk the
 //!   element hosts ([`LigninSettled::host`]), so that its cell points at
@@ -37,7 +42,7 @@
 //! On grove versions 1 to 5 no boundary is ever written, and a group is
 //! applied as it was before this look.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use grovedb_costs::cost_model::Keyspace;
 use grovedb_merk::store::lignin::{
@@ -57,6 +62,9 @@ type Host = ([u8; 32], Vec<u8>);
 /// What a group says of stop points.
 #[derive(Debug, Default)]
 pub(super) struct Stops {
+    /// The Merks that the group stops at: no batch of it writes the
+    /// element of one, whose node names the Merk again at the finalize.
+    pub(super) stopping: BTreeSet<[u8; 32]>,
     /// The hosts that the group leaves behind and that are not marked.
     behind: Vec<Host>,
     /// The hosts that the group rewrites after a carry, each with the
@@ -125,8 +133,11 @@ pub(super) fn look(view: LigninView<'_>, parts: &[LigninSettled]) -> Result<Stop
                 });
             }
             stops.caught_up.push(at);
-        } else if put.stopped && keeps_a_merk && !stopped_before(view, prefix)? {
-            stops.behind.push(at);
+        } else if put.stopped && keeps_a_merk {
+            stops.stopping.insert(prefix);
+            if !stopped_before(view, prefix)? {
+                stops.behind.push(at);
+            }
         }
     }
     Ok(stops)

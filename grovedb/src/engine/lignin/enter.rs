@@ -530,11 +530,13 @@ fn hangs(entry: &LigninEntry, host: &LigninHost, prefix: &[u8; 32]) -> bool {
 ///
 /// `left` are the subtrees whose writes the group leaves out
 /// ([`gone`](super::gone)): nothing is owed on account of a write into one
-/// of them, which is not applied.
+/// of them, which is not applied. `stopping` are the Merks that the group
+/// stops at ([`stopped`](super::stopped)).
 pub(super) fn owed(
     view: LigninView<'_>,
     parts: &[LigninSettled],
     left: &BTreeSet<[u8; 32]>,
+    stopping: &BTreeSet<[u8; 32]>,
 ) -> Result<Owed, Error> {
     // Each subtree once: of the parts that write into it, as the first
     // names it whose handle named a host.
@@ -683,8 +685,13 @@ pub(super) fn owed(
                     };
                     let named = parts.iter().rposition(puts);
                     let written = parts.iter().rposition(|part| part.writes_merk(&own));
-                    let Some(late) = written.filter(|at| named.is_none_or(|named| named < *at))
-                    else {
+                    // A Merk that the group stops at is named by the node
+                    // of its element at the finalize, which is a later
+                    // write: its host is marked pending until then
+                    // ([`stopped`](super::stopped)).
+                    let named_later = stopping.contains(&own);
+                    let late = |at: &usize| !named_later && named.is_none_or(|named| named < *at);
+                    let Some(late) = written.filter(late) else {
                         owed.apart.push(host.clone());
                         continue;
                     };
