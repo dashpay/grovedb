@@ -150,6 +150,12 @@ pub enum Error {
     /// Not supported
     NotSupported(String),
 
+    #[error("not finalized: {0} was asked of a transaction with a write that stopped at a stop point and no finalize since")]
+    /// A root hash, a proof or a commit was asked of a transaction in which
+    /// a write stopped at a stop point and no finalize has carried it to
+    /// the root of the grove. It names what was asked.
+    NotFinalized(&'static str),
+
     #[error("merk error: {0}")]
     /// Merk error
     MerkError(grovedb_merk::error::Error),

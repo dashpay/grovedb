@@ -1,0 +1,304 @@
+//! Finalize: every subtree that a write stopped at is carried into the
+//! element that hosts it, deepest first, up to the root of the grove
+//! (`docs/lignindb/cost-model.md`, FZ1 to FZ4).
+
+use std::collections::BTreeMap;
+
+use grovedb_costs::{CostResult, CostsExt, OperationCost};
+use grovedb_merk::{
+    cost_model::{Carrier, FinalizeCharge},
+    element::{
+        costs::ElementCostExtensions, insert::ElementInsertToStorageExtensions,
+        tree_type::ElementTreeTypeExtensions,
+    },
+    tree::AggregateData,
+};
+use grovedb_path::SubtreePath;
+use grovedb_version::version::GroveVersion;
+
+use super::{boundary_at, marked_under, rules, segments, unmark, Left, Path};
+use crate::{
+    batch::NonMerkTreeMeta, get_element_from_subtree,
+    operations::indexed_tree::indexed_element_axes,
+    update_indexed_tree_item_preserve_flag_into_batch_operations,
+    update_tree_item_preserve_flag_into_batch_operations, util::compat::merk_optional_tx, Element,
+    Engine, Error, GroveDb, Transaction,
+};
+
+/// What `host` names for the subtree it hosts, for a boundary that is
+/// given before a write: the key of its root and its tree type, the keys
+/// of the roots of the secondaries of an indexed tree, and the counts of a
+/// tree that keeps its data flat. No hash and no aggregate: those are of a
+/// write that stopped.
+pub(super) fn left_of_host(host: &Element) -> Result<Left, Error> {
+    let not_a_tree =
+        || Error::CorruptedPath("a subtree is given its boundary under no tree".to_owned());
+    let (root_key, tree_type) = (host.clone())
+        .root_key_and_tree_type_owned()
+        .ok_or_else(not_a_tree)?;
+    let axes = match tree_type.is_indexed_primary() {
+        false => Vec::new(),
+        true => indexed_element_axes(host)?
+            .into_iter()
+            .map(|(axis, root_key)| (axis.tag(), [0; 32], root_key))
+            .collect(),
+    };
+    let counts = match host.underlying() {
+        Element::MmrTree(mmr_size, _) => Some(NonMerkTreeMeta::MmrTree {
+            mmr_size: *mmr_size,
+        }),
+        Element::BulkAppendTree(total_count, chunk_power, _) => {
+            Some(NonMerkTreeMeta::BulkAppendTree {
+                total_count: *total_count,
+                chunk_power: *chunk_power,
+            })
+        }
+        Element::DenseAppendOnlyFixedSizeTree(count, height, _) => {
+            Some(NonMerkTreeMeta::DenseTree {
+                count: *count,
+                height: *height,
+            })
+        }
+        Element::CommitmentTree(total_count, chunk_power, _) => {
+            Some(NonMerkTreeMeta::CommitmentTree {
+                total_count: *total_count,
+                chunk_power: *chunk_power,
+            })
+        }
+        Element::PrivateDocumentStore(total_count, entry_size, chunk_power, _) => {
+            Some(NonMerkTreeMeta::PrivateDocumentStore {
+                total_count: *total_count,
+                entry_size: *entry_size,
+                chunk_power: *chunk_power,
+            })
+        }
+        _ => None,
+    };
+    Ok(Left {
+        root_key,
+        root_hash: [0; 32],
+        aggregate: AggregateData::NoAggregateData,
+        tree_type,
+        axes,
+        counts,
+    })
+}
+
+/// The hosts that a finalize has still to rewrite: for each Merk that
+/// holds one, by the length of its path and then by its path, the keys of
+/// the hosts in it with what each is to name.
+type Pending = BTreeMap<(usize, Path), BTreeMap<Vec<u8>, Left>>;
+
+fn carried_into(pending: &mut Pending, below: &[Vec<u8>], left: Left) {
+    if let Some((key, host_path)) = below.split_last() {
+        (pending.entry((host_path.len(), host_path.to_vec())))
+            .or_default()
+            .insert(key.clone(), left);
+    }
+}
+
+impl<E: Engine> GroveDb<E> {
+    /// Carries every subtree that a write of `transaction` stopped at into
+    /// the element that hosts it, and each Merk that holds such an element
+    /// into its own host, deepest first, up to the root of the grove. Each
+    /// host is rewritten once, however many writes changed what is under
+    /// it. The marks and the boundaries of the transaction are removed.
+    ///
+    /// The cost returned is the cost of this call and of no write
+    /// (`cost-model.md`, FZ1). It has no added and no removed bytes (FZ4),
+    /// and it is nothing for a transaction with no mark. A finalize that
+    /// fails returns the cost of what it did, and the marks stand.
+    ///
+    /// On a grove version whose writes carry to the root there is nothing
+    /// to finalize: the call does nothing and costs nothing. Where a mark
+    /// stands all the same, because the transaction was written on another
+    /// grove version, it is refused.
+    pub fn finalize<'db>(
+        &'db self,
+        transaction: &Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        finalize(&self.db, transaction, grove_version)
+    }
+}
+
+/// [`GroveDb::finalize`], on the engine of a `GroveDb`.
+pub(crate) fn finalize<'db, E: Engine>(
+    db: &'db E,
+    transaction: &Transaction<'db, E>,
+    grove_version: &GroveVersion,
+) -> CostResult<(), Error> {
+    let mut charge = None;
+    let finalized = finalize_into(db, &mut charge, transaction, grove_version);
+    let cost = charge.map(FinalizeCharge::finish).unwrap_or_default();
+    finalized.wrap_with_cost(cost)
+}
+
+fn finalize_into<'db, E: Engine>(
+    db: &'db E,
+    charge: &mut Option<FinalizeCharge>,
+    transaction: &Transaction<'db, E>,
+    grove_version: &GroveVersion,
+) -> Result<(), Error> {
+    let marked = marked_under(db, &[], transaction)?;
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let model = rules(grove_version)?;
+    if model.carrier() != Carrier::Finalize {
+        return Err(Error::NotSupported(
+            "a mark of a stop point stands, and this grove version has no finalize".to_owned(),
+        ));
+    }
+    let charge = charge.insert(model.finalize().map_err(Error::MerkError)?);
+    let mut pending = Pending::new();
+    for path in &marked {
+        // A boundary that was given and that no write stopped at has
+        // nothing to carry.
+        let stopped = boundary_at(db, path, transaction)?
+            .filter(|boundary| boundary.stopped)
+            .and_then(|boundary| boundary.left);
+        if let Some(left) = stopped {
+            carried_into(&mut pending, path, left);
+        }
+    }
+    let batch = E::Batch::default();
+    // FZ2: the deepest path first, and then by the path.
+    while let Some(at) = pending.keys().next_back().cloned() {
+        let hosts = pending.remove(&at).unwrap_or_default();
+        let host_path = at.1;
+        let mut cost = OperationCost::default();
+        let carried = carry_into_hosts(
+            db,
+            &host_path,
+            hosts,
+            &batch,
+            transaction,
+            grove_version,
+            &mut cost,
+        );
+        charge.event(cost).map_err(Error::MerkError)?;
+        if let Some(left) = carried? {
+            carried_into(&mut pending, &host_path, left);
+            (charge.event(model.mark().map_err(Error::MerkError)?)).map_err(Error::MerkError)?;
+        }
+    }
+    let applied = db.apply_batch(batch, transaction).cost_as_result()?;
+    charge.event(applied).map_err(Error::MerkError)?;
+    for path in &marked {
+        unmark(db, path, transaction)?;
+    }
+    Ok(())
+}
+
+/// FZ2: rewrites the elements under the keys of `hosts` in the Merk at
+/// `host_path`, each with what it is to name, in one application, and
+/// answers what that Merk's own host is then to name. The root Merk has no
+/// host, and nobody asks for its root.
+fn carry_into_hosts<'a, 'db: 'a, E: Engine>(
+    db: &'db E,
+    host_path: &[Vec<u8>],
+    hosts: BTreeMap<Vec<u8>, Left>,
+    batch: &'a E::Batch,
+    transaction: &'a Transaction<'db, E>,
+    grove_version: &GroveVersion,
+    cost: &mut OperationCost,
+) -> Result<Option<Left>, Error> {
+    let refs = segments(host_path);
+    let mut merk = merk_optional_tx(
+        db,
+        SubtreePath::from(refs.as_slice()),
+        transaction,
+        Some(batch),
+        grove_version,
+    )
+    .unwrap_add_cost(cost)?;
+    let tree_type = merk.tree_type;
+    if tree_type.is_indexed_primary() {
+        return Err(Error::CorruptedCodeExecution(
+            "a write stopped below the primary of an indexed tree",
+        ));
+    }
+    let mut operations = Vec::new();
+    for (key, left) in hosts {
+        if left.tree_type.is_indexed_primary() {
+            update_indexed_tree_item_preserve_flag_into_batch_operations(
+                &merk,
+                key,
+                left.root_key,
+                left.axes,
+                left.aggregate,
+                left.root_hash,
+                &mut operations,
+                grove_version,
+            )
+            .unwrap_add_cost(cost)?;
+        } else if left.tree_type.uses_non_merk_data_storage() {
+            // As a batch carries one: the element is read for its flags
+            // and its wrapper, and made again from the counts.
+            let existing =
+                get_element_from_subtree(&merk, &key, grove_version).unwrap_add_cost(cost)?;
+            let counts = left.counts.ok_or(Error::CorruptedCodeExecution(
+                "a tree that keeps its data flat stopped with no counts",
+            ))?;
+            let wrapped = existing.is_non_counted();
+            let host = GroveDb::rewrap_non_merk_tree_parent_element(
+                counts.to_element(existing.get_flags_owned()),
+                wrapped,
+                grove_version,
+            )?;
+            let feature = host.get_feature_type(tree_type)?;
+            host.insert_subtree_into_batch_operations(
+                key,
+                left.root_hash,
+                true,
+                &mut operations,
+                feature,
+                grove_version,
+            )
+            .unwrap_add_cost(cost)?;
+        } else {
+            update_tree_item_preserve_flag_into_batch_operations(
+                &merk,
+                key,
+                left.root_key,
+                left.root_hash,
+                left.aggregate,
+                &mut operations,
+                grove_version,
+            )
+            .unwrap_add_cost(cost)?;
+        }
+    }
+    merk.apply_with_specialized_costs::<_, Vec<u8>>(
+        &operations,
+        &[],
+        None,
+        &|key, value| {
+            Element::specialized_costs_for_key_value(
+                key,
+                value,
+                tree_type.inner_node_type(),
+                grove_version,
+            )
+            .map_err(|error| grovedb_merk::Error::ClientCorruptionError(error.to_string()))
+        },
+        Some(&Element::value_defined_cost_for_serialized_value),
+        grove_version,
+    )
+    .unwrap_add_cost(cost)?;
+    if host_path.is_empty() {
+        return Ok(None);
+    }
+    let (root_hash, root_key, aggregate) = merk
+        .root_hash_key_and_aggregate_data()
+        .unwrap_add_cost(cost)?;
+    Ok(Some(Left {
+        root_key,
+        root_hash,
+        aggregate,
+        tree_type,
+        axes: Vec::new(),
+        counts: None,
+    }))
+}

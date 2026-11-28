@@ -61,7 +61,7 @@ pub use flat_drop::PendingPrefixDropsReport;
 use grovedb_costs::{
     cost_return_on_error,
     storage_cost::removal::{StorageRemovedBytes, StorageRemovedBytes::BasicStorageRemoval},
-    CostResult, CostsExt,
+    CostResult,
 };
 #[cfg(feature = "engine_generic")]
 use grovedb_merk::{Error as MerkError, MerkOptions};
@@ -224,7 +224,7 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     /// Delete element with sectional storage function.
@@ -313,7 +313,7 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     /// Delete if an empty tree.
@@ -376,7 +376,9 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local().map(|_| result).wrap_with_cost(cost)
+        tx.commit_finalized(grove_version)
+            .map_ok(|_| result)
+            .add_cost(cost)
     }
 
     /// Delete if an empty tree with section storage function

@@ -781,7 +781,7 @@ impl<E: Engine> GroveDb<E> {
             }
         };
         cost_return_on_error_no_add!(cost, written);
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     /// The two writes of a dedicated insert, made through `transaction`: the
@@ -913,7 +913,7 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             self.apply_batch(vec![op], None, Some(tx.as_ref()), grove_version)
         );
-        cost_return_on_error_no_add!(cost, tx.commit_local());
+        cost_return_on_error!(&mut cost, tx.commit_finalized(grove_version));
         Ok(true).wrap_with_cost(cost)
     }
 
@@ -1088,7 +1088,7 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx_ref).map_err(Into::into)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     fn reconcile_indexed_tree_secondaries_on_transaction<'a, 'db: 'a, 'b, B: AsRef<[u8]>>(

@@ -164,7 +164,7 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     /// Insert if not exists

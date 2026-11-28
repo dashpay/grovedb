@@ -482,14 +482,13 @@ impl<'db> Grove<'db> {
 
     fn apply(&mut self, path: &[Vec<u8>], changes: &[(Vec<u8>, Change)]) -> WriteCost {
         // SP2: the Merk a reference's target is in is opened by its own path
-        // and root. GroveDB's direct insert opens it through its host, so
-        // the model takes the read of the host out of what that charged.
-        // It can do so only where the host is not behind. A target in the
-        // Merk the write has open is read there by a batch and through a
-        // second open by the direct insert, and the model makes neither.
-        // It takes out the read of one host: the reference is a plain one,
-        // and its target no reference.
-        let target_merk: Option<Path> = match &changes[0] {
+        // and root, which is what GroveDB's insert does on a grove version
+        // whose writes stop. The model keeps its own marks, so the insert
+        // does not know a host that is behind: a target under one is
+        // refused here. A target in the Merk the write has open is read
+        // there by a batch and through a second open by the direct insert,
+        // and the model makes neither.
+        let _target_merk: Option<Path> = match &changes[0] {
             (key, Change::Put(Element::Reference(reference, ..))) => {
                 let target = reference
                     .clone()
@@ -602,14 +601,6 @@ impl<'db> Grove<'db> {
                             )
                             .unwrap_add_cost(&mut cost.merks)
                             .expect("the element is put");
-                        if let Some(target_merk) = &target_merk {
-                            let host_read = self.host_read(target_merk);
-                            assert_eq!(host_read.storage_cost, Default::default());
-                            cost.merks.seek_count -= host_read.seek_count;
-                            cost.merks.storage_loaded_bytes -= host_read.storage_loaded_bytes;
-                            cost.merks.hash_node_calls -= host_read.hash_node_calls;
-                            cost.merks += self.model.host_read_at_open(host_read);
-                        }
                     }
                     Change::Delete => {
                         let in_tree_type = merk.tree_type;

@@ -177,9 +177,9 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local()
-            .map(|()| (new_root_hash, position))
-            .wrap_with_cost(cost)
+        tx.commit_finalized(grove_version)
+            .map_ok(|()| (new_root_hash, position))
+            .add_cost(cost)
     }
 
     /// Get a value from a DenseAppendOnlyFixedSizeTree by position.

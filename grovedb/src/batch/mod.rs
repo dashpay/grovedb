@@ -7985,7 +7985,7 @@ impl<E: Engine> GroveDb<E> {
         // }
 
         let owns_tx = tx.is_owned();
-        cost_return_on_error_no_add!(cost, tx.commit_local());
+        cost_return_on_error!(&mut cost, tx.commit_finalized(grove_version));
 
         // Reclaim flat-drop storage right away when this call owns the
         // just-committed transaction. Best-effort: on failure the redo
@@ -8809,7 +8809,7 @@ impl<E: Engine> GroveDb<E> {
         );
 
         let owns_tx = tx.is_owned();
-        cost_return_on_error_no_add!(cost, tx.commit_local());
+        cost_return_on_error!(&mut cost, tx.commit_finalized(grove_version));
 
         // Reclaim flat-drop storage right away when this call owns the
         // just-committed transaction (see apply_batch_with_element_flags

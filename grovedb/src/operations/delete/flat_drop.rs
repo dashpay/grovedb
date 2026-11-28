@@ -351,7 +351,7 @@ impl<E: Engine> GroveDb<E> {
         );
 
         let owns_tx = tx.is_owned();
-        cost_return_on_error_no_add!(cost, tx.commit_local());
+        cost_return_on_error!(&mut cost, tx.commit_finalized(grove_version));
 
         if owns_tx {
             // Best-effort immediate reclamation. On failure the record

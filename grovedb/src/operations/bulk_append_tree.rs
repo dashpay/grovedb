@@ -190,9 +190,9 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local()
-            .map(|()| (new_state_root, total_count))
-            .wrap_with_cost(cost)
+        tx.commit_finalized(grove_version)
+            .map_ok(|()| (new_state_root, total_count))
+            .add_cost(cost)
     }
 
     /// Get a value from a BulkAppendTree by its global 0-based position.

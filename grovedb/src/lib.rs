@@ -162,6 +162,8 @@ mod estimated_costs;
 mod merk_cache;
 #[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub mod operations;
+#[cfg(feature = "engine_generic")]
+mod propagation;
 #[cfg(any(feature = "engine_generic", feature = "verify"))]
 mod query;
 #[cfg(any(feature = "engine_generic", feature = "verify"))]
@@ -725,6 +727,10 @@ impl<E: Engine> GroveDb<E> {
     }
 
     /// Returns root hash of GroveDb.
+    ///
+    /// A transaction in which a write stopped at a stop point has no root
+    /// hash until [`Self::finalize`] has carried it to the root of the
+    /// grove: the call is refused with [`Error::NotFinalized`].
     pub fn root_hash<'db>(
         &'db self,
         transaction: TransactionArg<'db, '_, E>,
@@ -734,6 +740,12 @@ impl<E: Engine> GroveDb<E> {
             ..Default::default()
         };
 
+        if let Some(transaction) = transaction {
+            cost_return_on_error_no_add!(
+                cost,
+                self.refuse_not_finalized(transaction, "a root hash")
+            );
+        }
         let tx = TxRef::for_read(&self.db, transaction);
 
         let root_merk =
@@ -989,6 +1001,17 @@ impl<E: Engine> GroveDb<E> {
         // over the old state.
         let mut deferred_axes: Option<Vec<(u8, Hash, Option<Vec<u8>>)>> = initial_deferred_axes;
 
+        // Where the walk ends: at the root of the grove, or from grove
+        // version 6 at the stop point of the subtree that was changed.
+        let stop_depth =
+            match cost_return_on_error_no_add!(cost, propagation::writes_stop(grove_version)) {
+                false => None,
+                true => Some(cost_return_on_error_no_add!(
+                    cost,
+                    propagation::stop_depth(&self.db, &path.to_vec(), transaction, grove_version)
+                )),
+            };
+
         // A typed in-place rewrite lands on an entry the walk below will
         // never look at: the mutation happened at the START path, not at a
         // level the walk climbs through. Refresh that one row here, before
@@ -1006,22 +1029,17 @@ impl<E: Engine> GroveDb<E> {
                         "an indexed primary requires a parent holding its indexed element",
                     ))
             );
-            let indexed_element = {
-                let container = cost_return_on_error!(
-                    &mut cost,
-                    self.open_transactional_merk_at_path(
-                        container_path,
-                        transaction,
-                        Some(batch),
-                        grove_version,
-                    )
-                );
-                cost_return_on_error!(
-                    &mut cost,
-                    Element::get(&container, indexed_key, true, grove_version)
-                        .map_err(Error::MerkError)
+            let (axes, is_multi_axis) = cost_return_on_error!(
+                &mut cost,
+                self.axes_of_indexed_tree_for_carry(
+                    container_path,
+                    indexed_key,
+                    "an indexed primary is not held by an indexed-tree element",
+                    transaction,
+                    batch,
+                    grove_version,
                 )
-            };
+            );
 
             // Post-rewrite state, read from the primary the caller already
             // updated. `None` means the rewrite removed the entry.
@@ -1068,34 +1086,6 @@ impl<E: Engine> GroveDb<E> {
                     }
                 }
             };
-
-            let axes: Vec<(u8, Option<Vec<u8>>)> = match indexed_element.underlying() {
-                Element::ProvableCountIndexedTree(_, secondary, ..) => vec![(
-                    grovedb_element::indexed::IndexAxis::Count.tag(),
-                    secondary.clone(),
-                )],
-                Element::ProvableSumIndexedTree(_, secondary, ..) => vec![(
-                    grovedb_element::indexed::IndexAxis::Sum.tag(),
-                    secondary.clone(),
-                )],
-                Element::ProvableBigSumIndexedTree(_, secondary, ..) => vec![(
-                    grovedb_element::indexed::IndexAxis::BigSum.tag(),
-                    secondary.clone(),
-                )],
-                Element::ProvableCountProvableSumIndexedTree(_, _, _, axes, _)
-                | Element::ProvableCountProvableBigSumIndexedTree(_, _, _, axes, _) => axes.clone(),
-                _ => {
-                    return Err(Error::CorruptedData(
-                        "an indexed primary is not held by an indexed-tree element".to_string(),
-                    ))
-                    .wrap_with_cost(cost);
-                }
-            };
-            let is_multi_axis = matches!(
-                indexed_element.underlying(),
-                Element::ProvableCountProvableSumIndexedTree(..)
-                    | Element::ProvableCountProvableBigSumIndexedTree(..)
-            );
 
             let mut refreshed: Vec<(u8, Hash, Option<Vec<u8>>)> = Vec::with_capacity(axes.len());
             for (tag, secondary_root_key) in axes {
@@ -1155,6 +1145,35 @@ impl<E: Engine> GroveDb<E> {
         }
 
         while let Some((parent_path, parent_key)) = current_path.derive_parent() {
+            if stop_depth == Some(current_path.len()) {
+                // The write carries nothing above here. The subtree is left
+                // with what its host is to name, for a finalize to carry.
+                let axes = cost_return_on_error!(
+                    &mut cost,
+                    self.axes_left_at_a_stop(
+                        &child_tree,
+                        &current_path,
+                        deferred_secondary.take(),
+                        deferred_axes.take(),
+                        transaction,
+                        batch,
+                        grove_version,
+                    )
+                );
+                cost_return_on_error!(
+                    &mut cost,
+                    propagation::stop_at_merk(
+                        &self.db,
+                        &child_tree,
+                        &current_path.to_vec(),
+                        axes,
+                        batch,
+                        transaction,
+                        grove_version,
+                    )
+                );
+                return Ok(()).wrap_with_cost(cost);
+            }
             let mut parent_tree: Merk<E::Subtree<'_>> = cost_return_on_error!(
                 &mut cost,
                 self.open_transactional_merk_at_path(
@@ -1472,62 +1491,22 @@ impl<E: Engine> GroveDb<E> {
                         .wrap_with_cost(cost);
                     }
                 };
-                let grandparent_merk = cost_return_on_error!(
-                    &mut cost,
-                    self.open_transactional_merk_at_path(
-                        grandparent_path,
-                        transaction,
-                        Some(batch),
-                        grove_version,
-                    )
-                );
-                let indexed_element = cost_return_on_error!(
-                    &mut cost,
-                    Element::get(&grandparent_merk, indexed_key, true, grove_version)
-                        .map_err(Error::MerkError)
-                );
-
                 // Mirror the delta into EVERY axis the variant configures:
                 // PCIT indexes on count, PSIT on sum, and PCPSIT on whichever
                 // of count / sum / avg its canonical axes list names.
-                let axes: Vec<(u8, Option<Vec<u8>>)> = match indexed_element.underlying() {
-                    Element::ProvableCountIndexedTree(_, secondary, ..) => {
-                        vec![(
-                            grovedb_element::indexed::IndexAxis::Count.tag(),
-                            secondary.clone(),
-                        )]
-                    }
-                    Element::ProvableSumIndexedTree(_, secondary, ..) => {
-                        vec![(
-                            grovedb_element::indexed::IndexAxis::Sum.tag(),
-                            secondary.clone(),
-                        )]
-                    }
-                    Element::ProvableBigSumIndexedTree(_, secondary, ..) => {
-                        vec![(
-                            grovedb_element::indexed::IndexAxis::BigSum.tag(),
-                            secondary.clone(),
-                        )]
-                    }
-                    Element::ProvableCountProvableSumIndexedTree(_, _, _, axes, _)
-                    | Element::ProvableCountProvableBigSumIndexedTree(_, _, _, axes, _) => {
-                        axes.clone()
-                    }
-                    _ => {
-                        return Err(Error::CorruptedData(
-                            "expected an indexed-tree element in grandparent during cascading \
-                             aggregation"
-                                .to_string(),
-                        ))
-                        .wrap_with_cost(cost);
-                    }
-                };
-                let single_axis = axes.len() == 1
-                    && !matches!(
-                        indexed_element.underlying(),
-                        Element::ProvableCountProvableSumIndexedTree(..)
-                            | Element::ProvableCountProvableBigSumIndexedTree(..)
-                    );
+                let (axes, is_multi_axis) = cost_return_on_error!(
+                    &mut cost,
+                    self.axes_of_indexed_tree_for_carry(
+                        grandparent_path,
+                        indexed_key,
+                        "expected an indexed-tree element in grandparent during cascading \
+                         aggregation",
+                        transaction,
+                        batch,
+                        grove_version,
+                    )
+                );
+                let single_axis = axes.len() == 1 && !is_multi_axis;
 
                 let mut last_axis_state: Option<(Hash, Option<Vec<u8>>)> = None;
                 let mut staged_axes: Vec<(u8, Hash, Option<Vec<u8>>)> = Vec::new();
@@ -1743,10 +1722,19 @@ impl<E: Engine> GroveDb<E> {
     ///
     /// For more details on the transaction usage, please check
     /// [`GroveDb::start_transaction`].
+    ///
+    /// A transaction in which a write stopped at a stop point is committed
+    /// once [`Self::finalize`] has carried it to the root of the grove.
+    /// Before that the commit is refused with [`Error::NotFinalized`], and
+    /// the transaction is over, as after any commit that fails:
+    /// [`Self::is_finalized`] says beforehand whether a commit is taken.
     pub fn commit_transaction<'db>(
         &'db self,
         transaction: Transaction<'db, E>,
     ) -> CostResult<(), Error> {
+        if let Err(error) = self.refuse_not_finalized(&transaction, "a commit") {
+            return Err(error).wrap_with_cost(OperationCost::default());
+        }
         self.db.commit_transaction(transaction).map_err(Into::into)
     }
 
@@ -1831,6 +1819,11 @@ impl<E: Engine> GroveDb<E> {
         allow_cache: bool,
         grove_version: &GroveVersion,
     ) -> Result<VerificationIssues, Error> {
+        // The hashes of a transaction with a write that stopped are behind
+        // until a finalize, which is no fault of the grove.
+        if let Some(transaction) = transaction {
+            self.refuse_not_finalized(transaction, "a verification of the grove")?;
+        }
         let tx = TxRef::for_read(&self.db, transaction);
 
         let root_merk = self
