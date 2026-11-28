@@ -893,7 +893,9 @@ fn a_link_is_followed_to_where_its_node_was_seen() {
 /// the node, and the write that removes the node looks for no key: in a
 /// transaction that reads committed pages until it writes, and in one that
 /// has its frames. The handle of a write scope tells nothing, and the same
-/// write looks for the one key.
+/// write looks for no key either: Merk's walk to the node showed every cell
+/// on the way, and the write finds the node by them (`lignindb::txn`,
+/// "the cells walked").
 #[test]
 fn a_removed_node_is_found_where_its_handle_saw_it() {
     let lignin = Lignin::new();
@@ -932,7 +934,7 @@ fn a_removed_node_is_found_where_its_handle_saw_it() {
     assert!(transaction.stats().base.is_some(), "it has frames now");
     assert_eq!(remove((&transaction).into(), &mut root, 61, &lookups), 0);
     let writer = LigninWriter::new(transaction.scope().unwrap());
-    assert_eq!(remove((&writer).into(), &mut root, 12, &lookups), 1);
+    assert_eq!(remove((&writer).into(), &mut root, 12, &lookups), 0);
     writer.into_scope().merge();
     assert!(matches!(lignin.commit(&transaction), Outcome::Committed(_)));
 
