@@ -170,7 +170,8 @@ struct WalkedCell {
 }
 
 impl Walked {
-    fn note(&mut self, node: &NodeRef<'_>) {
+    /// Keeps the key and the links of the cell of `node`.
+    pub(crate) fn note(&mut self, node: &NodeRef<'_>) {
         let address = node.address();
         if self.cells.contains_key(&address) {
             return;
@@ -192,7 +193,8 @@ impl Walked {
         self.cells.insert(address, cell);
     }
 
-    fn forget(&mut self) {
+    /// Forgets every cell.
+    pub(crate) fn forget(&mut self) {
         if !self.cells.is_empty() {
             self.cells.clear();
             self.keys.clear();
@@ -611,6 +613,15 @@ impl<'s> TreePages<'s> {
     /// The cells these pages showed since they last changed.
     pub(crate) fn walked(&self) -> &Walked {
         &self.walked
+    }
+
+    /// Takes `walked` as the cells these pages showed: cells of the
+    /// committed pages they are laid over, shown under their lease, while
+    /// the pages have no copy yet.
+    pub(crate) fn adopt_walked(&mut self, walked: Walked) {
+        if self.copies.is_empty() && self.freed.is_empty() {
+            self.walked = walked;
+        }
     }
 
     /// The ids of the pages made since this was last asked, each under
