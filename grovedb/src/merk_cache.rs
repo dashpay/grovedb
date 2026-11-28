@@ -10,6 +10,7 @@ use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
 };
 use grovedb_merk::{
+    cost_model::Carrier,
     element::{
         costs::ElementCostExtensions, get::ElementFetchFromStorageExtensions,
         tree_type::ElementTreeTypeExtensions,
@@ -445,8 +446,20 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
         Ok(self.batch).wrap_with_cost(cost)
     }
 
+    /// The end of the cache, as the grove version carries a write: the
+    /// carry of every Merk the cache holds to the root of the grove
+    /// ([`Self::propagate_subtrees_v0`]), or each written Merk left at its
+    /// stop point ([`Self::stop_subtrees`]).
     fn propagate_subtrees(&mut self) -> CostResult<(), Error> {
-        let mut cost = OperationCost::default();
+        match propagation::rules(self.version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.propagate_subtrees_v0(),
+            Ok(Carrier::Finalize) => self.stop_subtrees(),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    fn propagate_subtrees_v0(&mut self) -> CostResult<(), Error> {
+        let mut cost = Default::default();
 
         // SAFETY, here and in the loop: the cache has itself to itself, so
         // no handle is alive but the one the loop takes for a parent, which
@@ -456,10 +469,6 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
             .any(|cached| matches!(unsafe { &*cached.as_ref().subtree.get() }, Subtree::Failed))
         {
             return Err(failed_merk()).wrap_with_cost(cost);
-        }
-
-        if cost_return_on_error_no_add!(cost, propagation::writes_stop(self.version)) {
-            return self.stop_subtrees();
         }
 
         // This relies on [SubtreePath]'s ordering implementation to put the deepest
@@ -527,11 +536,17 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
     /// written or read.
     fn stop_subtrees(&mut self) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
+
+        // SAFETY, here and in the loop: as in `propagate_subtrees_v0`, the
+        // cache has itself to itself.
+        let mut entries = self.merks.get_mut().values();
+        if entries
+            .any(|cached| matches!(unsafe { &*cached.as_ref().subtree.get() }, Subtree::Failed))
+        {
+            return Err(failed_merk()).wrap_with_cost(cost);
+        }
         let batch = self.shared_batch();
 
-        // SAFETY, here and in the loop: as in `propagate_subtrees`, the
-        // cache has itself to itself.
-        //
         // A Merk under a subtree that the cache holds as deleted went with
         // its host, and has no stop point.
         let deleted: Vec<Vec<Vec<u8>>> = (self.merks.get_mut().iter())
