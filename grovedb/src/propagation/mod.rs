@@ -42,6 +42,8 @@ pub(crate) mod observed;
 pub(crate) mod operations;
 pub(crate) mod record;
 #[cfg(all(test, feature = "full", grovedb_test_engine))]
+mod sequence_tests;
+#[cfg(all(test, feature = "full", grovedb_test_engine))]
 mod tests;
 
 use grovedb_costs::{
