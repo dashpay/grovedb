@@ -21,6 +21,7 @@ const HEADER_LEN: usize = DEPARTURES_AT + 8;
 const SLOT_LEN: usize = SlotId::ENCODED_LEN;
 const MOST_SLOTS: usize = (TreePage::MAX_LEN - HEADER_LEN) / SLOT_LEN;
 
+#[inline]
 fn u16_at(bytes: &[u8], at: usize) -> usize {
     bytes
         .get(at..)
@@ -71,6 +72,7 @@ impl Header {
         }
     }
 
+    #[inline]
     pub(super) fn read(bytes: &[u8], version: FormatVersion) -> Result<Self, FormatError> {
         match version {
             FormatVersion::V1 => {}
@@ -132,6 +134,7 @@ impl Header {
         out[DEPARTURES_AT..HEADER_LEN].copy_from_slice(&self.departures.to_le_bytes());
     }
 
+    #[inline]
     pub(super) const fn cells_at(&self) -> usize {
         directory_end(self.slot_count)
     }
@@ -149,6 +152,7 @@ impl Header {
     }
 }
 
+#[inline]
 pub(super) fn slot_offset(bytes: &[u8], index: usize) -> usize {
     u16_at(bytes, directory_end(index))
 }
@@ -240,11 +244,13 @@ impl<'a> TreePage<'a> {
     ///
     /// Only the header is checked. On other bytes the accessors stay in
     /// bounds and do not panic, but what they return is not meaningful.
+    #[inline]
     pub fn from_validated(bytes: &'a [u8], version: FormatVersion) -> Result<Self, FormatError> {
         let header = Header::read(bytes, version)?;
         Ok(Self::with_header(bytes, header, version))
     }
 
+    #[inline]
     pub(super) fn with_header(bytes: &'a [u8], header: Header, version: FormatVersion) -> Self {
         Self {
             bytes: bytes.get(..header.len).unwrap_or(bytes),
@@ -344,6 +350,7 @@ impl<'a> TreePage<'a> {
     }
 
     /// The page's own id.
+    #[inline]
     pub const fn id(&self) -> PageId {
         self.header.page
     }
@@ -373,6 +380,7 @@ impl<'a> TreePage<'a> {
     ///
     /// A slot number names the same cell for as long as this count does not
     /// change.
+    #[inline]
     pub const fn departures(&self) -> u64 {
         self.header.departures
     }
@@ -397,10 +405,12 @@ impl<'a> TreePage<'a> {
     }
 
     /// The cell in `slot`, or `None` if the slot is free.
+    #[inline]
     pub fn cell(&self, slot: SlotId) -> Option<TreeCell<'a>> {
         self.cell_at(slot.index())
     }
 
+    #[inline]
     fn cell_at(&self, index: usize) -> Option<TreeCell<'a>> {
         if index >= self.header.slot_count {
             return None;
