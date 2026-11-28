@@ -1681,3 +1681,56 @@ fn the_cells_a_walk_showed_answer_a_read_by_key_until_a_page_changes() {
     assert_eq!(read_checked(&world, &tx, 1, &way[2]), (1, false));
     world.check(&tx);
 }
+
+/// A transaction whose first read is of the version that the commit of
+/// the transaction before it published takes where that one saw its
+/// nodes by their keys (`Commits::take_handed`): a node that was searched
+/// for is where the place says, and a key that had no cell has none, with
+/// no search, each held to the search in this build. So on along the
+/// transactions that each read first the version the one before them
+/// published, also one that writes with no transaction. A transaction that
+/// wrote before such a version was published keeps its own table, and
+/// what its commit hands over is that.
+#[test]
+fn the_next_transaction_takes_the_places_of_the_commit_before_it() {
+    let (db, versions) = Db::new(96);
+    let mut world = World::new(&db, &versions);
+    let mut rng = Rng::new(91);
+    fill(&mut world, &mut rng, 1, 60);
+    fill(&mut world, &mut rng, 2, 60);
+    let tx = world.begin();
+    let there = below_the_root(&world, &tx, 1, b"");
+    let none = below_no_node(&world, &tx, 1);
+    world.write(&tx, vec![put(model::unit(Column::Aux, 9), b"k", b"v")]);
+    assert_eq!(read_checked(&world, &tx, 1, &there), (1, false));
+    assert_eq!(read_checked(&world, &tx, 1, &none), (1, false));
+    assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
+
+    let tx = world.begin();
+    held::compared();
+    assert_eq!(read_checked(&world, &tx, 1, &there), (0, true));
+    assert_eq!(read_checked(&world, &tx, 1, &none), (0, false));
+    let compared = held::compared();
+    assert_eq!((compared.kept, compared.absent), (1, 1));
+    world.write(&tx, vec![put(model::unit(Column::Aux, 9), b"k", b"w")]);
+    assert_eq!(read_checked(&world, &tx, 1, &there), (0, true));
+    assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
+
+    let other = below_the_root(&world, &world.begin(), 2, b"");
+    let outside = world.edit_outside(2, |items| drop(items.remove(&other)), &[]);
+    assert!(matches!(outside, Outcome::Committed(_)));
+    let tx = world.begin();
+    assert_eq!(read_checked(&world, &tx, 1, &there), (0, true));
+
+    let beside = world.begin();
+    world.write(&beside, vec![put(model::unit(Column::Aux, 8), b"j", b"v")]);
+    world.write(&tx, vec![put(model::unit(Column::Aux, 9), b"k", b"x")]);
+    assert!(matches!(
+        world.commit(tx, &[&beside]),
+        Outcome::Committed(_)
+    ));
+    assert!(matches!(world.commit(beside, &[]), Outcome::Committed(_)));
+    let tx = world.begin();
+    assert_eq!(read_checked(&world, &tx, 1, &there), (1, false));
+    world.check(&tx);
+}

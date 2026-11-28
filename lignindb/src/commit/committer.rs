@@ -534,6 +534,7 @@ impl<'s> Committer<'s> {
             dropped,
             mut keys,
             loaded,
+            places: (lease, seen),
         } = parts;
         // The commit lock is held, so the latest version is the one the
         // frames were made over, and stays so until this publishes.
@@ -695,6 +696,10 @@ impl<'s> Committer<'s> {
         if let Err(error) = path.versions.publish(version) {
             return Err(self.halted(version, error.into()));
         }
+        // The frames' pages are the version's now: where the transaction
+        // saw its nodes is where they are at the version, for the next
+        // transaction that reads it first.
+        path.commits.hand_over(version, lease, seen);
         if let Err(error) = &synced {
             // Under the commit lock, so that no commit that waits for it
             // is published behind a sync that failed.

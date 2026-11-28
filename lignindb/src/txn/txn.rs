@@ -268,6 +268,23 @@ impl State<'_> {
         }
     }
 
+    /// Takes the places that the transaction of the commit of `at` kept
+    /// ([`Commits::take_handed`](super::Commits::take_handed)), where the
+    /// transaction has no write and no frames and has not read `at` yet:
+    /// committed pages of `at` are read under a new lease from here on,
+    /// which the table is of ([`Places::relet`]).
+    fn take_handed(&mut self, path: &WritePath<'_>, at: CommitVersion) {
+        if self.lease_at == Some(at) || !self.set.is_empty() || self.frames.is_some() {
+            return;
+        }
+        if let Some((from, mut places)) = path.commits.take_handed(at) {
+            self.renew_lease();
+            self.lease_at = Some(at);
+            places.relet(from, self.lease);
+            self.seen = places;
+        }
+    }
+
     /// Ends every node handle the transaction issued (PN8).
     fn renew_lease(&mut self) {
         self.lease = Lease::take();
@@ -1579,6 +1596,7 @@ impl<'s> WriteTxn<'s> {
             // pages until it changes them, so every handle of that lease
             // names in the frames the cell it named. The transaction
             // reads committed pages under another lease from here on.
+            state.take_handed(path, at);
             let adopted = state.set.is_empty() && state.lease_at == Some(at);
             let lease = match adopted {
                 true => std::mem::replace(&mut state.lease, Lease::take()),
@@ -1625,6 +1643,7 @@ impl<'s> WriteTxn<'s> {
             }
             break;
         }
+        state.take_handed(path, at);
         if state.lease_at != Some(at) {
             state.lease = Lease::take();
             state.lease_at = Some(at);
@@ -3804,6 +3823,9 @@ impl<'s> WriteTxn<'s> {
         // counts those that cells hold (`log-format.md` LG16).
         let loaded = std::mem::take(&mut state.loaded);
         state.end();
+        let mut frames = frames;
+        frames.settle_places();
+        let lease = frames.tree.lease();
         let (unbound, flat) = frames.into_unbound();
         let Unbound {
             tree,
@@ -3811,6 +3833,7 @@ impl<'s> WriteTxn<'s> {
             hashes,
             directory,
             dropped,
+            seen,
             ..
         } = unbound;
         Ok(Sealed::Ready(Box::new(Parts {
@@ -3824,6 +3847,7 @@ impl<'s> WriteTxn<'s> {
             dropped,
             keys,
             loaded,
+            places: (lease, seen),
         })))
     }
 
@@ -4005,6 +4029,10 @@ pub(crate) struct Parts<'s> {
     /// cells of the tree pages hold, and gives the hold up when they are
     /// counted (`super::load`).
     pub(crate) loaded: Loaded,
+    /// Where the transaction saw the nodes it asked for by their keys,
+    /// which the commit hands over with the version it publishes
+    /// ([`Commits::hand_over`](super::Commits::hand_over)).
+    pub(crate) places: (Lease, Places),
 }
 
 /// Shows the cell at `at` in the frames, or no node.

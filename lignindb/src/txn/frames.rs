@@ -1057,6 +1057,16 @@ impl<'s: 'g, 'g, G: lignin_tree::OperationGuard> Frames<'s, 'g, G> {
         (self.held.lent, self.flat)
     }
 
+    /// Forgets what the table of places took over from a transaction
+    /// before of the pages these frames made since this was last done
+    /// ([`Places::forget_older_in`]).
+    pub(crate) fn settle_places(&mut self) {
+        let Unbound { tree, seen, .. } = &mut self.held.lent;
+        for page in tree.take_made() {
+            seen.forget_older_in(page);
+        }
+    }
+
     /// The same frames, with all they hold, bound to `guard`.
     fn under<'q, H>(self, guard: &'q H) -> Frames<'s, 'q, H>
     where
@@ -1891,6 +1901,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
         if root.is_none() {
             return Ok((None, true));
         }
+        self.settle_places();
         let lease = self.lease();
         match self.seen.get(lease, subtree, key) {
             Some(Place::At(handle)) => {
@@ -2052,6 +2063,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
         again: Option<Again<'_>>,
         loaded: &mut Loaded,
     ) -> Result<Applied, Refused> {
+        self.settle_places();
         self.held.kept.took.clear();
         let took = again.map(|again| again.took);
         let Some(laid) = self.lay(batch, took).map_err(Refused::clean)? else {

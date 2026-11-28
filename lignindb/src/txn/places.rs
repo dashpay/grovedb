@@ -153,10 +153,11 @@
 //! [`WriteTxn::place`]: super::WriteTxn::place
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
 };
 
+use lignin_format::PageId;
 use lignin_tree::node::{Lease, NodeHandle};
 
 use super::key::Subtree;
@@ -218,6 +219,9 @@ pub(crate) struct Places<S = RandomState> {
     keys: Vec<u8>,
     /// How many entries have something of their key.
     len: usize,
+    /// The pages that a handle of an entry names, and maybe others: every
+    /// page that one named since the table was last emptied.
+    pages: HashSet<PageId>,
     hashes: S,
 }
 
@@ -228,7 +232,56 @@ impl<S: BuildHasher> Places<S> {
             return None;
         }
         let entry = self.entry(self.hash(subtree, key), subtree, key)?;
-        self.entries[entry].place
+        // A handle of a lease before the table's names its cell under the
+        // table's ([`Self::relet`]).
+        Some(match self.entries[entry].place? {
+            Place::At(handle) => Place::At(handle.under(lease)),
+            Place::Told(handle) => Place::Told(handle.under(lease)),
+            Place::Absent => Place::Absent,
+        })
+    }
+
+    /// The same table under `lease`, which no handle was issued under yet:
+    /// for a transaction whose first read is of the version that the
+    /// commit of the transaction that kept the table published, with no
+    /// commit after it. What the table says of each key is so of that
+    /// version: a place names the cell there that it named in the frames
+    /// of that transaction, which became the version's pages, and a key
+    /// with no cell has none there.
+    ///
+    /// A page of the version can be made anew under its id by the lease
+    /// that the table is of now, once a commit freed it: what a place
+    /// of a lease before names in such a page is forgotten before the
+    /// table is asked again ([`Self::forget_older_in`]).
+    ///
+    /// `from` is the lease the frames of that transaction were read under
+    /// last. A table of any other lease answers nothing there, and is
+    /// emptied.
+    pub(crate) fn relet(&mut self, from: Lease, lease: Lease) {
+        match self.lease == Some(from) {
+            true => self.lease = Some(lease),
+            false => self.clear(),
+        }
+    }
+
+    /// Forgets the places that a lease before the table's issued in
+    /// `page`: one that is made anew under the table's lease.
+    pub(crate) fn forget_older_in(&mut self, page: PageId) {
+        if self.len == 0 || !self.pages.contains(&page) {
+            return;
+        }
+        let lease = self.lease;
+        let mut forgotten = 0;
+        for entry in &mut self.entries {
+            if let Some(Place::At(handle) | Place::Told(handle)) = entry.place
+                && handle.page() == page
+                && Some(handle.lease()) != lease
+            {
+                entry.place = None;
+                forgotten += 1;
+            }
+        }
+        self.len -= forgotten;
     }
 
     /// Keeps `handle` as the place of the node that a search found under
@@ -249,6 +302,7 @@ impl<S: BuildHasher> Places<S> {
             if place.replace(Place::At(handle)).is_none() {
                 self.len += 1;
             }
+            self.pages.insert(handle.page());
         }
     }
 
@@ -278,6 +332,7 @@ impl<S: BuildHasher> Places<S> {
                 if place.is_none() {
                     *place = Some(Place::Told(handle));
                     self.len += 1;
+                    self.pages.insert(handle.page());
                 }
             }
             None if self.room_for(key) => {
@@ -295,6 +350,7 @@ impl<S: BuildHasher> Places<S> {
 
     /// A new entry, for a key the table has none of.
     fn push(&mut self, hash: u64, subtree: Subtree, key: &[u8], place: Place) {
+        self.named(place);
         let entry = self.entries.len() as u32;
         let before = self.newest.insert(hash, entry).unwrap_or(u32::MAX);
         self.entries.push(Entry {
@@ -337,6 +393,7 @@ impl<S: BuildHasher> Places<S> {
             if self.entries[entry].place.replace(place).is_none() {
                 self.len += 1;
             }
+            self.named(place);
             return;
         }
         if key.len() > KEPT_KEY_BYTES {
@@ -372,11 +429,19 @@ impl<S: BuildHasher> Places<S> {
         self.len -= forgotten;
     }
 
+    /// Notes the page that `place` names, if it names one.
+    fn named(&mut self, place: Place) {
+        if let Place::At(handle) | Place::Told(handle) = place {
+            self.pages.insert(handle.page());
+        }
+    }
+
     /// Forgets everything.
     pub(crate) fn clear(&mut self) {
         self.newest.clear();
         self.entries.clear();
         self.keys.clear();
+        self.pages.clear();
         self.len = 0;
         self.lease = None;
     }
@@ -394,6 +459,20 @@ mod tests {
 
     fn subtree(name: u8) -> Subtree {
         Subtree::new([name; 32])
+    }
+
+    #[test]
+    fn a_table_that_is_let_again_answers_under_the_new_lease_alone() {
+        let (lease, next, other) = (Lease::take(), Lease::take(), Lease::take());
+        let mut places = Places::<RandomState>::default();
+        places.put_absent(lease, subtree(1), b"a");
+        places.relet(lease, next);
+        assert_eq!(places.get(lease, &subtree(1), b"a"), None);
+        assert_eq!(places.get(next, &subtree(1), b"a"), Some(Place::Absent));
+
+        // A table of another lease than the one it is let from is emptied.
+        places.relet(other, Lease::take());
+        assert_eq!(places.len(), 0);
     }
 
     #[test]
