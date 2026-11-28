@@ -324,3 +324,47 @@ fn the_writes_that_keep_referrers_finalize_themselves_with_no_transaction() {
         delete(db, &[b"t"], b"x", tx, v).expect("the delete");
     });
 }
+
+/// A Merk that has a boundary is opened by it through a cached parent too,
+/// and the element that hosts it is not read: here a read of that element
+/// fails, and the Merk is opened all the same. On grove version 5, and
+/// for a Merk with no boundary, the element is read and the open fails
+/// with the read.
+#[test]
+fn a_merk_that_has_a_boundary_is_opened_through_a_cached_parent_with_no_read_of_its_host() {
+    use crate::tests::{
+        faultable_reads::{with_one_failed_parent_read, RefusedReads},
+        SuiteEngine,
+    };
+
+    let opened = |version: &'static GroveVersion, written: bool| {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let db =
+            GroveDb::<RefusedReads<SuiteEngine>>::open_with_engine(dir.path()).expect("a database");
+        let insert = |path: &[&[u8]], key: &[u8], element: Element, tx| {
+            (db.insert(path, key, element, None, tx, version).unwrap()).expect("an element");
+        };
+        // Three trees in `t`: the one in the middle is the root of the Merk
+        // of `t`, and the last is a node under it.
+        insert(EMPTY, b"t", Element::empty_tree(), None);
+        for name in [b"a", b"b", b"c"] {
+            insert(&[b"t"], name, Element::empty_tree(), None);
+            insert(&[b"t", name], b"i", Element::new_item(vec![1]), None);
+        }
+        let tx = db.start_transaction();
+        if written {
+            insert(&[b"t", b"c"], b"k", Element::new_item(vec![2]), Some(&tx));
+        }
+        let cache = MerkCache::<[u8; 0], _>::new(&db, &tx, version);
+        let above = SubtreePathBuilder::owned_from_iter([b"t".as_slice()]);
+        let below = SubtreePathBuilder::owned_from_iter([b"t".as_slice(), b"c"]);
+        (cache.get_merk(above).unwrap()).expect("the Merk above");
+        let (opened, read) =
+            with_one_failed_parent_read(b"c", 0, || cache.get_merk(below).unwrap());
+        (opened.is_ok(), read)
+    };
+    // (the Merk is opened, the element that hosts it was read)
+    assert_eq!(opened(&GROVE_V6, true), (true, false));
+    assert_eq!(opened(&GROVE_V6, false), (false, true));
+    assert_eq!(opened(&GROVE_V5, true), (false, true));
+}

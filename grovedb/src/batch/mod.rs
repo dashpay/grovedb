@@ -81,7 +81,7 @@ use grovedb_costs::{
 };
 use grovedb_element::ElementType;
 use grovedb_merk::{
-    cost_model::{Carrier, PropagationCostModel},
+    cost_model::Carrier,
     element::{
         costs::ElementCostExtensions, delete::ElementDeleteFromStorageExtensions,
         exists::ElementExistsInStorageExtensions, get::ElementFetchFromStorageExtensions,
@@ -6795,6 +6795,130 @@ impl<E: Engine> GroveDb<E> {
         new_merk: bool,
         grove_version: &GroveVersion,
     ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
+        match propagation::rules(grove_version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.open_batch_transactional_merk_at_path_v0(
+                storage_batch,
+                path,
+                tx,
+                new_merk,
+                grove_version,
+            ),
+            Ok(Carrier::Finalize) => self.open_batch_transactional_merk_at_path_v1(
+                storage_batch,
+                path,
+                tx,
+                new_merk,
+                grove_version,
+            ),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    /// The open on a grove version whose writes carry to the root of the
+    /// grove: by what the element that hosts the Merk names.
+    fn open_batch_transactional_merk_at_path_v0<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        path: SubtreePath<B>,
+        tx: &'a Transaction<'db, E>,
+        new_merk: bool,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
+        check_grovedb_v0_with_cost!(
+            "open_batch_transactional_merk_at_path",
+            grove_version
+                .grovedb_versions
+                .apply_batch
+                .open_batch_transactional_merk_at_path
+        );
+        let mut cost = OperationCost::default();
+        cost_return_on_error_no_add!(cost, validate_path_segment_lengths(&path));
+        let storage = self
+            .db
+            .subtree(path.clone(), Some(storage_batch), tx)
+            .unwrap_add_cost(&mut cost);
+
+        if let Some((parent_path, parent_key)) = path.derive_parent() {
+            if new_merk {
+                // TODO: can this be a sum tree
+                Ok(Merk::open_empty(
+                    storage,
+                    MerkType::LayeredMerk,
+                    TreeType::NormalTree,
+                ))
+                .wrap_with_cost(cost)
+            } else {
+                let parent_storage = self
+                    .db
+                    .subtree(parent_path.clone(), Some(storage_batch), tx)
+                    .unwrap_add_cost(&mut cost);
+                let element = cost_return_on_error!(
+                    &mut cost,
+                    Element::get_from_storage(&parent_storage, parent_key, grove_version).map_err(
+                        |_| {
+                            Error::InvalidPath(format!(
+                                "could not get key for parent of subtree for batch at path [{}] \
+                                 for key {}",
+                                parent_path
+                                    .to_vec()
+                                    .into_iter()
+                                    .map(|v| hex_to_ascii(&v))
+                                    .join("/"),
+                                hex_to_ascii(parent_key)
+                            ))
+                        }
+                    )
+                );
+                if let Some((root_key, tree_type)) = element.root_key_and_tree_type_owned() {
+                    Merk::open_layered_with_root_key(
+                        storage,
+                        root_key,
+                        tree_type,
+                        Some(&Element::value_defined_cost_for_serialized_value),
+                        grove_version,
+                    )
+                    .map_err(|e| {
+                        Error::CorruptedData(format!(
+                            "cannot open a subtree with given root key: {e}"
+                        ))
+                    })
+                    .add_cost(cost)
+                } else {
+                    Err(Error::CorruptedPath(
+                        "cannot open a subtree as parent exists but is not a tree".to_string(),
+                    ))
+                    .wrap_with_cost(OperationCost::default())
+                }
+            }
+        } else if new_merk {
+            Ok(Merk::open_empty(
+                storage,
+                MerkType::BaseMerk,
+                TreeType::NormalTree,
+            ))
+            .wrap_with_cost(cost)
+        } else {
+            Merk::open_base(
+                storage,
+                TreeType::NormalTree,
+                Some(&Element::value_defined_cost_for_serialized_value),
+                grove_version,
+            )
+            .map_err(|e| Error::CorruptedData(format!("cannot open the root subtree: {e}")))
+            .add_cost(cost)
+        }
+    }
+
+    /// The open where writes stop at stop points: by the boundary of the
+    /// Merk where it has one, and by the element that hosts it otherwise.
+    fn open_batch_transactional_merk_at_path_v1<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        path: SubtreePath<B>,
+        tx: &'a Transaction<'db, E>,
+        new_merk: bool,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
         check_grovedb_v0_with_cost!(
             "open_batch_transactional_merk_at_path",
             grove_version
@@ -6820,17 +6944,16 @@ impl<E: Engine> GroveDb<E> {
                 .wrap_with_cost(cost)
             } else {
                 let model = cost_return_on_error_no_add!(cost, propagation::rules(grove_version));
-                let left =
-                    cost_return_on_error_no_add!(cost, self.left_at_a_stop(model, &path, tx));
+                let left = cost_return_on_error_no_add!(cost, self.left_at_a_stop(&path, tx));
                 let named = match left {
                     // While the host of a Merk is behind, the Merk is opened
                     // by what its own boundary names, and its host is not
                     // read (`cost-model.md`, SP2).
                     Some(left) => Some((left.root_key, left.tree_type)),
                     None => {
-                        // The read of the host is charged what the rules of
-                        // the grove version say: as it is made, or nothing
-                        // (SP2).
+                        // No write stopped at the Merk since the last
+                        // finalize, so its host is exact. The read of it
+                        // is charged what the rules say (SP2).
                         let mut host_read = OperationCost::default();
                         let parent_storage = self
                             .db
@@ -6917,19 +7040,15 @@ impl<E: Engine> GroveDb<E> {
 
     /// What the subtree at `path` was left with by a write that stopped at
     /// it, or was given before one: its own boundary names its root then,
-    /// and its host may be behind. `None` for a subtree with no boundary,
-    /// and on a grove version whose writes carry to the root.
+    /// and its host may be behind. `None` for a subtree with no boundary.
+    /// Asked where writes stop at stop points alone.
     fn left_at_a_stop<B: AsRef<[u8]>>(
         &self,
-        model: PropagationCostModel,
         path: &SubtreePath<B>,
         tx: &Transaction<'_, E>,
     ) -> Result<Option<Left>, Error> {
-        match model.carrier() {
-            Carrier::Write => Ok(None),
-            Carrier::Finalize => Ok(propagation::boundary_at(&self.db, &path.to_vec(), tx)?
-                .and_then(|boundary| boundary.left)),
-        }
+        Ok(propagation::boundary_at(&self.db, &path.to_vec(), tx)?
+            .and_then(|boundary| boundary.left))
     }
 
     /// Like [`open_batch_transactional_merk_at_path`]
@@ -6948,6 +7067,35 @@ impl<E: Engine> GroveDb<E> {
         parent_element: Element,
         grove_version: &GroveVersion,
     ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
+        match propagation::rules(grove_version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.open_batch_transactional_merk_with_parent_element_v0(
+                storage_batch,
+                path,
+                tx,
+                parent_element,
+                grove_version,
+            ),
+            Ok(Carrier::Finalize) => self.open_batch_transactional_merk_with_parent_element_v1(
+                storage_batch,
+                path,
+                tx,
+                parent_element,
+                grove_version,
+            ),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    /// The open on a grove version whose writes carry to the root of the
+    /// grove: the element says where the root of the Merk is.
+    fn open_batch_transactional_merk_with_parent_element_v0<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        path: SubtreePath<B>,
+        tx: &'a Transaction<'db, E>,
+        parent_element: Element,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
         let mut cost = OperationCost::default();
         if path.derive_parent().is_none() {
             return Err(Error::CorruptedCodeExecution(
@@ -6955,8 +7103,49 @@ impl<E: Engine> GroveDb<E> {
             ))
             .wrap_with_cost(cost);
         }
-        let model = cost_return_on_error_no_add!(cost, propagation::rules(grove_version));
-        let left = cost_return_on_error_no_add!(cost, self.left_at_a_stop(model, &path, tx));
+        let storage = self
+            .db
+            .subtree(path, Some(storage_batch), tx)
+            .unwrap_add_cost(&mut cost);
+        if let Some((root_key, tree_type)) = parent_element.root_key_and_tree_type_owned() {
+            Merk::open_layered_with_root_key(
+                storage,
+                root_key,
+                tree_type,
+                Some(&Element::value_defined_cost_for_serialized_value),
+                grove_version,
+            )
+            .map_err(|e| {
+                Error::CorruptedData(format!("cannot open a subtree with given root key: {e}"))
+            })
+            .add_cost(cost)
+        } else {
+            Err(Error::CorruptedPath(
+                "cannot open a subtree as parent exists but is not a tree".to_string(),
+            ))
+            .wrap_with_cost(cost)
+        }
+    }
+
+    /// The open where writes stop at stop points: the element says where
+    /// the root of the Merk is unless the Merk has a boundary that does.
+    /// The element is behind then.
+    fn open_batch_transactional_merk_with_parent_element_v1<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        path: SubtreePath<B>,
+        tx: &'a Transaction<'db, E>,
+        parent_element: Element,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
+        let mut cost = OperationCost::default();
+        if path.derive_parent().is_none() {
+            return Err(Error::CorruptedCodeExecution(
+                "open_batch_transactional_merk_with_parent_element requires a non-root path",
+            ))
+            .wrap_with_cost(cost);
+        }
+        let left = cost_return_on_error_no_add!(cost, self.left_at_a_stop(&path, tx));
         let storage = self
             .db
             .subtree(path, Some(storage_batch), tx)

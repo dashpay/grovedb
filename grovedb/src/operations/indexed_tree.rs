@@ -53,6 +53,7 @@ use grovedb_element::indexed::{
     encode_big_sum_sort_key, encode_count_sort_key, encode_sum_sort_key, IndexAxis,
 };
 use grovedb_merk::{
+    cost_model::Carrier,
     element::{
         costs::ElementCostExtensions, decode::ElementDecodeExtensions,
         delete::ElementDeleteFromStorageExtensions, get::ElementFetchFromStorageExtensions,
@@ -551,9 +552,40 @@ impl<E: Engine> GroveDb<E> {
     where
         B: AsRef<[u8]> + 'b,
     {
+        match crate::propagation::rules(grove_version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.open_indexed_secondaries_for_batch_v0(
+                path,
+                fresh_element,
+                batch,
+                tx,
+                grove_version,
+            ),
+            Ok(Carrier::Finalize) => self.open_indexed_secondaries_for_batch_v1(
+                path,
+                fresh_element,
+                batch,
+                tx,
+                grove_version,
+            ),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    /// The open on a grove version whose writes carry to the root of the
+    /// grove: by the roots the element of the tree names, read through the
+    /// Merk that holds it.
+    fn open_indexed_secondaries_for_batch_v0<'a, 'db: 'a, 'b, B>(
+        &'db self,
+        path: SubtreePath<'b, B>,
+        fresh_element: Option<&Element>,
+        batch: &'a E::Batch,
+        tx: &'a Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Vec<(IndexAxis, Merk<E::Subtree<'a>>)>, Error>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
         let mut cost = OperationCost::default();
-        let stops =
-            cost_return_on_error_no_add!(cost, crate::propagation::writes_stop(grove_version));
         // A primary CREATED in this same batch has no stored element yet; the
         // caller hands its in-batch element over instead. Its secondary root
         // keys are necessarily unset (the rootless-aggregate rule refuses
@@ -561,9 +593,7 @@ impl<E: Engine> GroveDb<E> {
         // prefix — which the delete/overwrite storage sweeps guarantee holds
         // no leftover rows.
         let element = if let Some(fresh) = fresh_element {
-            Some(fresh.clone())
-        } else if stops {
-            None
+            fresh.clone()
         } else {
             let (parent_path, indexed_key) = match path.derive_parent() {
                 Some(p) => p,
@@ -578,12 +608,58 @@ impl<E: Engine> GroveDb<E> {
                 &mut cost,
                 self.open_transactional_merk_at_path(parent_path, tx, Some(batch), grove_version)
             );
-            Some(cost_return_on_error!(
+            cost_return_on_error!(
                 &mut cost,
                 Element::get(&parent_merk, indexed_key, true, grove_version)
                     .map_err(Error::MerkError)
-            ))
+            )
         };
+        let axes: Vec<(IndexAxis, Option<Vec<u8>>)> = cost_return_on_error_no_add!(
+            cost,
+            indexed_element_axes(&element).map_err(|e| Error::CorruptedData(format!(
+                "open_indexed_secondaries_for_batch: {e}"
+            )))
+        );
+
+        let mut merks = Vec::with_capacity(axes.len());
+        for (axis, root_key) in axes {
+            let merk = cost_return_on_error!(
+                &mut cost,
+                self.open_indexed_secondary_at_path(
+                    path.clone(),
+                    axis,
+                    root_key,
+                    tx,
+                    Some(batch),
+                    grove_version,
+                )
+            );
+            merks.push((axis, merk));
+        }
+        Ok(merks).wrap_with_cost(cost)
+    }
+
+    /// The open where writes stop at stop points: a secondary is opened by
+    /// its own root, and the element is not read through the Merk that
+    /// holds it ([`Self::axes_left_for_batch`]).
+    fn open_indexed_secondaries_for_batch_v1<'a, 'db: 'a, 'b, B>(
+        &'db self,
+        path: SubtreePath<'b, B>,
+        fresh_element: Option<&Element>,
+        batch: &'a E::Batch,
+        tx: &'a Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Vec<(IndexAxis, Merk<E::Subtree<'a>>)>, Error>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let mut cost = OperationCost::default();
+        // A primary CREATED in this same batch has no stored element yet; the
+        // caller hands its in-batch element over instead, and every axis
+        // opens as an empty Merk at its derived prefix. Any other is opened
+        // by the roots its boundary names, or its element where it has no
+        // boundary, read for nothing ([`Self::axes_left_for_batch`]).
+        let element = fresh_element.cloned();
         let axes: Vec<(IndexAxis, Option<Vec<u8>>)> = match element {
             Some(element) => cost_return_on_error_no_add!(
                 cost,

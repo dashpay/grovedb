@@ -199,20 +199,109 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
         })
     }
 
+    /// Opens the Merk at `path` by the Merk above it, where the cache holds
+    /// that one, as the grove version carries a write: by the element that
+    /// hosts it ([`Self::try_open_merk_using_cached_parent_v0`]), or by its
+    /// own boundary where it has one
+    /// ([`Self::try_open_merk_using_cached_parent_v1`]). `None` where the
+    /// cache does not hold the Merk above.
+    fn try_open_merk_using_cached_parent<'m>(
+        &self,
+        merks: &'m Merks<'db, 'b, B, E>,
+        batch: &'db E::Batch,
+        path: SubtreePathBuilder<'b, B>,
+        host_replaced: bool,
+    ) -> CostResult<Option<TxMerk<'db, E>>, Error> {
+        match propagation::rules(self.version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.try_open_merk_using_cached_parent_v0(merks, batch, path),
+            Ok(Carrier::Finalize) => {
+                self.try_open_merk_using_cached_parent_v1(merks, batch, path, host_replaced)
+            }
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
     /// Open Merk using data from parent subtree, returning errors in case
     /// parent element isn't a subtree.
     ///
     /// If there is no parent subtree in the cache `None` will be returned
     /// instead of Merk.
-    ///
-    /// The read of the element in the parent is made to open the Merk and
-    /// for nothing else, so it is charged what the rules of the grove
-    /// version say of the read of a host at an open: as it is made, or
-    /// nothing (`cost-model.md`, SP2). While the host is behind, the Merk is
-    /// opened by what its boundary names, unless the cache holds the
-    /// subtree as deleted: `host_replaced` says that the element in the
-    /// parent was put there after the boundary was left.
-    fn try_open_merk_using_cached_parent<'m>(
+    fn try_open_merk_using_cached_parent_v0<'m>(
+        &self,
+        merks: &'m Merks<'db, 'b, B, E>,
+        batch: &'db E::Batch,
+        path: SubtreePathBuilder<'b, B>,
+    ) -> CostResult<Option<TxMerk<'db, E>>, Error> {
+        let Some((parent_merk, parent_key)) =
+            path.derive_parent_owned()
+                .and_then(|(parent_path, parent_key)| {
+                    merks
+                        .get(&parent_path)
+                        .map(|parent_merk| (parent_merk, parent_key))
+                })
+        else {
+            return Ok(None).wrap_with_cost(Default::default());
+        };
+
+        // SAFETY: an entry lives as long as the cache. The flag is not set,
+        // so no closure has the parent, and the borrow of its subtree ends
+        // before the cache is reached again.
+        let parent_merk = unsafe { parent_merk.as_ref() };
+        parent_merk.assert_not_taken();
+
+        let mut cost = Default::default();
+        let merk = match unsafe { &*parent_merk.subtree.get() } {
+            Subtree::LoadedMerk(merk) => {
+                if let Some((root_key, tree_type)) = cost_return_on_error!(
+                    &mut cost,
+                    Element::get(merk, parent_key, true, self.version)
+                        .map_ok(|element| element.root_key_and_tree_type_owned())
+                        .map_err(|e| match e {
+                            grovedb_merk::error::Error::PathKeyNotFound(s) =>
+                                Error::PathKeyNotFound(s),
+                            e => Error::MerkError(e),
+                        })
+                ) {
+                    let storage = self
+                        .db
+                        .db
+                        .subtree((&path).into(), Some(batch), self.tx)
+                        .unwrap_add_cost(&mut cost);
+                    cost_return_on_error!(
+                        &mut cost,
+                        Merk::open_layered_with_root_key(
+                            storage,
+                            root_key,
+                            tree_type,
+                            Some(&Element::value_defined_cost_for_serialized_value),
+                            self.version,
+                        )
+                        .map_err(Into::into)
+                    )
+                } else {
+                    return Err(Error::CorruptedData("parent must be a tree".to_owned()))
+                        .wrap_with_cost(cost);
+                }
+            }
+            Subtree::Deleted => {
+                return Err(Error::MerkCacheSubtreeDeleted("parent was deleted"))
+                    .wrap_with_cost(cost)
+            }
+            Subtree::Failed => return Err(failed_merk()).wrap_with_cost(cost),
+        };
+
+        Ok(Some(merk)).wrap_with_cost(cost)
+    }
+
+    /// The open where writes stop at stop points. While the host is behind,
+    /// and where the subtree was given its boundary, the Merk is opened by
+    /// what its boundary names and the element in the parent is not read,
+    /// unless the cache holds the subtree as deleted: `host_replaced` says
+    /// that the element in the parent was put there after the boundary was
+    /// left. A Merk with no boundary is opened by that element, and its
+    /// read, which is made for nothing else, is charged what the rules say
+    /// of the read of a host at an open (`cost-model.md`, SP2).
+    fn try_open_merk_using_cached_parent_v1<'m>(
         &self,
         merks: &'m Merks<'db, 'b, B, E>,
         batch: &'db E::Batch,
@@ -240,29 +329,41 @@ impl<'db, 'tx: 'db, 'b, B: AsRef<[u8]>, E: Engine> MerkCache<'db, 'tx, 'b, B, E>
         let model = cost_return_on_error_no_add!(cost, propagation::rules(self.version));
         let merk = match unsafe { &*parent_merk.subtree.get() } {
             Subtree::LoadedMerk(merk) => {
-                let mut host_read = OperationCost::default();
-                let named = Element::get(merk, parent_key, true, self.version)
-                    .map_ok(|element| element.root_key_and_tree_type_owned())
-                    .map_err(|e| match e {
-                        grovedb_merk::error::Error::PathKeyNotFound(s) => Error::PathKeyNotFound(s),
-                        e => Error::MerkError(e),
-                    })
-                    .unwrap_add_cost(&mut host_read);
-                cost += model.host_read_at_open(host_read);
-                if let Some(named) = cost_return_on_error_no_add!(cost, named) {
-                    let left = match host_replaced {
-                        true => None,
-                        false => cost_return_on_error_no_add!(
-                            cost,
-                            propagation::operations::opened_by(
-                                &self.db.db,
-                                &path.to_vec(),
-                                self.tx,
-                                self.version,
-                            )
-                        ),
-                    };
-                    let (root_key, tree_type) = left.unwrap_or(named);
+                // While the host is behind, and where the subtree was given
+                // its boundary, the Merk is opened by what its own boundary
+                // names and the host is not read (`cost-model.md`, SP2). A
+                // host that the cache wrote over names what it hosts
+                // itself.
+                let left = match host_replaced {
+                    true => None,
+                    false => cost_return_on_error_no_add!(
+                        cost,
+                        propagation::operations::opened_by(
+                            &self.db.db,
+                            &path.to_vec(),
+                            self.tx,
+                            self.version,
+                        )
+                    ),
+                };
+                let named = match left {
+                    Some(left) => Some(left),
+                    None => {
+                        let mut host_read = OperationCost::default();
+                        let named = Element::get(merk, parent_key, true, self.version)
+                            .map_ok(|element| element.root_key_and_tree_type_owned())
+                            .map_err(|e| match e {
+                                grovedb_merk::error::Error::PathKeyNotFound(s) => {
+                                    Error::PathKeyNotFound(s)
+                                }
+                                e => Error::MerkError(e),
+                            })
+                            .unwrap_add_cost(&mut host_read);
+                        cost += model.host_read_at_open(host_read);
+                        cost_return_on_error_no_add!(cost, named)
+                    }
+                };
+                if let Some((root_key, tree_type)) = named {
                     let storage = self
                         .db
                         .db
