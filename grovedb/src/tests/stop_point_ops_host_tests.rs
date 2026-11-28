@@ -481,6 +481,79 @@ mod dump_and_load {
         open.close();
     }
 
+    /// A sink that, at the first bytes of the dump of `a/b` it is given,
+    /// puts an item into `a/b` through the transaction of the dump, and
+    /// with `finalizes` asks for a finalize of it then.
+    struct WritesTheSubtree<'a, 't> {
+        open: &'a Open<'t>,
+        finalizes: bool,
+        wrote: bool,
+        finalize_refused: bool,
+    }
+
+    impl std::io::Write for WritesTheSubtree<'_, '_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if !self.wrote {
+                self.wrote = true;
+                let (db, tx) = (self.open.stopped(), &self.open.stopped_tx);
+                put(db, &[b"a", b"b"], b"k", item(3), Some(tx), &GROVE_V6);
+                if self.finalizes {
+                    let finalize = db.finalize(tx, &GROVE_V6).unwrap();
+                    self.finalize_refused = matches!(finalize, Err(Error::NotSupported(_)));
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The sink of a dump is the caller's, and is written while the dump
+    /// reads. A write of the transaction from inside it that stops at the
+    /// subtree leaves its mark, and the dump, which read the subtree before
+    /// that write in part and after it in part, is refused at its end. A
+    /// finalize from inside the sink is refused, so the mark is there to
+    /// be found.
+    #[test]
+    fn a_dump_whose_sink_writes_the_subtree_is_refused() {
+        for finalizes in [false, true] {
+            let twins = Twins::made_by(grove);
+            let open = twins.open();
+            let mut sink = WritesTheSubtree {
+                open: &open,
+                finalizes,
+                wrote: false,
+                finalize_refused: false,
+            };
+            let a: &[&[u8]] = &[b"a"];
+            let refused = (open.stopped()).dump_subtree(
+                a,
+                b"b",
+                &mut sink,
+                Some(&open.stopped_tx),
+                &GROVE_V6,
+            );
+            refused_dump_or_load(refused);
+            assert!(sink.wrote);
+            assert_eq!(sink.finalize_refused, finalizes);
+            open.marked(&[&[b"a", b"b"]]);
+            let carried_tx = Some(&open.carried_tx);
+            put(
+                open.carried(),
+                &[b"a", b"b"],
+                b"k",
+                item(3),
+                carried_tx,
+                &GROVE_V5,
+            );
+            open.finalize();
+            dump_of_b(&open);
+            open.close_finalized_or_not();
+        }
+    }
+
     #[test]
     fn a_dump_is_refused_while_a_mark_stands_at_or_under_the_subtree() {
         let twins = Twins::made_by(grove);

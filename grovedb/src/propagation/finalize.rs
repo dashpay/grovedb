@@ -118,11 +118,24 @@ impl<E: Engine> GroveDb<E> {
     /// to finalize: the call does nothing and costs nothing. Where a mark
     /// stands all the same, because the transaction was written on another
     /// grove version, it is refused.
+    ///
+    /// It is refused, for nothing, from inside a call of `transaction`
+    /// that calls its caller back: the callbacks of a batch and of a
+    /// delete, and the sink of a dump. That call holds changes that are
+    /// not applied, and would put them over what a finalize wrote.
     pub fn finalize<'db>(
         &'db self,
         transaction: &Transaction<'db, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
+        if self.calls.has_one_on(transaction) {
+            return Err(Error::NotSupported(
+                "a finalize is not made from inside a call of its transaction that calls its \
+                 caller back: the call holds changes that are not applied"
+                    .to_owned(),
+            ))
+            .wrap_with_cost(OperationCost::default());
+        }
         finalize(&self.db, transaction, grove_version)
     }
 }

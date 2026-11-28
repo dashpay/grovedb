@@ -225,12 +225,11 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
                 row.push(key.clone());
                 cost_return_on_error_no_add!(
                     cost,
-                    crate::propagation::operations::is_non_empty_tree(
+                    crate::propagation::operations::is_non_empty_tree_where_writes_stop(
                         storage,
                         &row,
                         &element,
                         tx.as_ref(),
-                        v
                     )
                 )
             }

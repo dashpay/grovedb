@@ -178,6 +178,7 @@ mod stop_point_batch_partial_and_move_tests;
 mod stop_point_batch_support;
 mod stop_point_batch_tests;
 pub(crate) mod stop_point_batch_tree_kinds_tests;
+mod stop_point_callback_tests;
 mod succinctness_gap_test;
 mod sum_budget_proof_tests;
 mod test_compaction_sizes;

@@ -367,19 +367,24 @@ impl<E: Engine> GroveDb<E> {
     {
         let path: SubtreePath<B> = path.into();
         let subtree = path.derive_owned_with_child(key);
+        // `out` is the caller's, and is written while the dump reads.
+        let _calling_back_to_write = self.calling_back(transaction, grove_version)?;
+        // A dump states the element that hosts the subtree, which is
+        // behind while a write stopped at or under the subtree, and would
+        // carry the boundary of that write.
+        let refuse_while_marked = |transaction| {
+            propagation::operations::refuse_while_marked(
+                &self.db,
+                &subtree.to_vec(),
+                "the dump of a subtree",
+                transaction,
+                grove_version,
+            )
+        };
         let pinned;
         let tx = match transaction {
             Some(transaction) => {
-                // A dump states the element that hosts the subtree, which
-                // is behind while a write stopped at or under the subtree,
-                // and would carry the boundary of that write.
-                propagation::operations::refuse_while_marked(
-                    &self.db,
-                    &subtree.to_vec(),
-                    "the dump of a subtree",
-                    transaction,
-                    grove_version,
-                )?;
+                refuse_while_marked(transaction)?;
                 transaction
             }
             None => {
@@ -418,6 +423,12 @@ impl<E: Engine> GroveDb<E> {
         }
         dump_keyspace(handle.meta().cursor(), Keyspace::Meta, &mut out)?;
         drop(handle);
+        // A write of the transaction from inside `out` that stopped at or
+        // under the subtree left its mark, which no finalize took since:
+        // what was dumped is of before it in part and of after it in part.
+        if let Some(transaction) = transaction {
+            refuse_while_marked(transaction)?;
+        }
         Ok(DumpedSubtree::new(element, root, out.finish()?))
     }
 

@@ -334,6 +334,10 @@ impl<E: Engine> GroveDb<E> {
         let batch = E::Batch::default();
 
         let mut cost = Default::default();
+        let _calling_back_for_a_removal = match self.calling_back(transaction, grove_version) {
+            Ok(calling_back) => calling_back,
+            Err(error) => return Err(error).wrap_with_cost(cost),
+        };
 
         let deleted = cost_return_on_error!(
             &mut cost,

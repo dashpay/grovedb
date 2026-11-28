@@ -12,7 +12,7 @@
 //! ([`StopsAtStopPoints`]), chosen once by the rules of the grove version
 //! ([`TransactionStopPoints::new`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use grovedb_costs::{CostResult, CostsExt, OperationCost};
 use grovedb_merk::{
@@ -65,49 +65,6 @@ pub(super) fn hosts_a_merk_with_a_node<E: Engine>(
     match propagation::rules(grove_version)?.carrier() {
         Carrier::Write => Ok(names_a_root(host)),
         Carrier::Finalize => has_a_node_at_a_stop(db, host, path, transaction),
-    }
-}
-
-/// The marks of `transaction` before a batch in two segments calls its
-/// caller, for [`refuse_marks_taken_by_the_caller`]. On a grove version
-/// whose writes carry to the root there are none to take, and nothing is
-/// read.
-pub(super) fn marks_before_the_caller<E: Engine>(
-    db: &E,
-    transaction: &Transaction<'_, E>,
-    grove_version: &GroveVersion,
-) -> Result<Option<Vec<propagation::Path>>, Error> {
-    match propagation::rules(grove_version)?.carrier() {
-        Carrier::Write => Ok(None),
-        Carrier::Finalize => propagation::marked_under(db, &[], transaction).map(Some),
-    }
-}
-
-/// Refuses a batch in two segments whose caller took a mark away between
-/// the two, as a finalize does.
-///
-/// The first segment is not applied when the caller is called. A finalize
-/// there carries the writes before the batch through the Merks above them
-/// as the transaction has them, and the batch would then put the nodes it
-/// changed in those Merks over what the finalize wrote: a host that is
-/// behind again, with no mark.
-pub(super) fn refuse_marks_taken_by_the_caller<E: Engine>(
-    db: &E,
-    before: Option<Vec<propagation::Path>>,
-    transaction: &Transaction<'_, E>,
-) -> Result<(), Error> {
-    let Some(before) = before.filter(|before| !before.is_empty()) else {
-        return Ok(());
-    };
-    let after: BTreeSet<_> = propagation::marked_under(db, &[], transaction)?
-        .into_iter()
-        .collect();
-    match before.iter().all(|marked| after.contains(marked)) {
-        true => Ok(()),
-        false => Err(Error::InvalidBatchOperation(
-            "the transaction was finalized between the two segments of the batch, which is \
-             not applied",
-        )),
     }
 }
 

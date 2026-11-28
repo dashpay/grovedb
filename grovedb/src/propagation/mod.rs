@@ -38,6 +38,7 @@
 
 mod carry;
 mod finalize;
+mod in_flight;
 #[cfg(test)]
 pub(crate) mod observed;
 pub(crate) mod operations;
@@ -67,6 +68,7 @@ pub(crate) use self::finalize::left_of_host;
 use self::record::{mark_key, marked_path, BOUNDARY_KEY};
 pub(crate) use self::{
     finalize::finalize,
+    in_flight::{OpenCall, OpenCalls},
     record::{Boundary, Left, LeftAxis},
 };
 use crate::{engine::SubtreeHandle, Element, Engine, Error, GroveDb, Transaction, TransactionArg};
@@ -448,6 +450,23 @@ pub(crate) fn take_marks_inside<E: Engine>(
 }
 
 impl<E: Engine> GroveDb<E> {
+    /// Notes a call that calls its caller back, on `transaction`, until
+    /// what is returned is dropped: a finalize of the transaction is
+    /// refused meanwhile ([`OpenCalls`]). A call with a transaction of its
+    /// own is noted nowhere, since its caller has no hold of that
+    /// transaction, and neither is one of a grove version whose writes
+    /// carry to the root, which has no finalize.
+    pub(crate) fn calling_back(
+        &self,
+        transaction: TransactionArg<'_, '_, E>,
+        grove_version: &GroveVersion,
+    ) -> Result<Option<OpenCall<'_>>, Error> {
+        Ok(match (transaction, rules(grove_version)?.carrier()) {
+            (Some(transaction), Carrier::Finalize) => Some(self.calls.open(transaction)),
+            _ => None,
+        })
+    }
+
     /// Whether every write of `transaction` is carried to the root of the
     /// grove: no write stopped at a stop point since the last
     /// [`Self::finalize`], and no boundary that was given is left. A root

@@ -364,6 +364,9 @@ pub struct GroveDb<
     #[cfg(not(any(feature = "rocksdb_storage", feature = "lignin_storage")))] E = NoEngine,
 > {
     db: E,
+    /// The calls that call their caller back and have not returned
+    /// ([`propagation::OpenCalls`]).
+    calls: propagation::OpenCalls,
 }
 
 /// The proof verifier of GroveDB. Without the `engine_generic` feature
@@ -427,7 +430,10 @@ impl<E: Engine> GroveDb<E> {
 
     /// A `GroveDb` on an engine that is already open.
     pub fn from_engine(engine: E) -> Self {
-        GroveDb { db: engine }
+        GroveDb {
+            db: engine,
+            calls: propagation::OpenCalls::default(),
+        }
     }
 
     /// The engine underneath.
