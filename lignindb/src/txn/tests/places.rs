@@ -15,7 +15,10 @@ use lignin_format::tree_page::Side;
 use lignin_tree::node::{Lease, NodeHandle};
 
 use super::{
-    super::{frames::probe, pages::held},
+    super::{
+        frames::probe,
+        pages::{held, walked_off},
+    },
     load::whole,
     model::{self, records, value, OwnedSubtree},
     store::{Db, Outcome, Rng},
@@ -203,6 +206,7 @@ fn the_first_write_follows_what_was_read_before_it() {
 
 #[test]
 fn a_written_node_is_kept_from_the_first_search_for_it() {
+    let _searched = walked_off::hold();
     let (db, versions) = Db::new(96);
     let mut world = World::new(&db, &versions);
     let mut rng = Rng::new(53);
@@ -296,6 +300,7 @@ fn walk(world: &World<'_>, tx: &Tx<'_>, name: u8, key: &[u8]) -> Vec<(Vec<u8>, N
 /// names it then searches for it, and keeps where it leaves it.
 #[test]
 fn a_write_of_a_node_whose_place_has_ended_keeps_the_new_place() {
+    let _searched = walked_off::hold();
     type Change = fn(&mut Items);
     let grow: Change = |items| {
         for index in 500..512 {
@@ -574,6 +579,7 @@ fn merk(name: u8) -> Subtree {
 
 #[test]
 fn a_told_place_spares_the_search_for_a_node_that_is_removed() {
+    let _searched = walked_off::hold();
     for framed in [true, false] {
         // The node is where its writer saw it: the removal looks for no
         // key. With no frames yet, the first write takes what was told
@@ -606,6 +612,7 @@ fn a_told_place_spares_the_search_for_a_node_that_is_removed() {
 /// searches once more.
 #[test]
 fn a_write_keeps_the_place_of_a_node_under_a_told_key() {
+    let _searched = walked_off::hold();
     for tell in [true, false] {
         let (db, versions) = Db::new(256);
         let mut world = World::new(&db, &versions);
@@ -639,6 +646,7 @@ fn a_write_keeps_the_place_of_a_node_under_a_told_key() {
 
 #[test]
 fn a_told_place_that_is_wrong_ends_as_the_search_ends() {
+    let _searched = walked_off::hold();
     // The cell of another node of the Merk: its key is another.
     let wrong = told_and_not(true, |world, tx, gone, tell| {
         let other = below_the_root(world, tx, 1, gone);
@@ -685,6 +693,7 @@ fn a_told_place_that_is_wrong_ends_as_the_search_ends() {
 
 #[test]
 fn a_told_place_ends_with_its_cell_and_with_its_lease() {
+    let _searched = walked_off::hold();
     // A cell leaves the page of the told cell before the removal: another
     // node of the page is removed. The place is good no more.
     let left = told_and_not(true, |world, tx, gone, tell| {
@@ -786,6 +795,7 @@ fn no_read_is_answered_from_a_told_place() {
 
 #[test]
 fn a_full_table_takes_no_told_place() {
+    let _searched = walked_off::hold();
     let full = told_and_not(true, |world, tx, gone, tell| {
         let handle = walked(world, tx, 1, gone);
         let mut absent = 0u32;

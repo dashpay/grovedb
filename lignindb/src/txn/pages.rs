@@ -207,6 +207,10 @@ impl Walked {
         root: Option<CellAddress>,
         key: &[u8],
     ) -> Option<Option<CellAddress>> {
+        #[cfg(test)]
+        if walked_off::OFF.get() {
+            return None;
+        }
         let mut next = root;
         for _ in 0..MAX_DEPTH {
             let Some(address) = next else {
@@ -221,6 +225,33 @@ impl Walked {
             };
         }
         None
+    }
+}
+
+/// A switch for the tests of what the table of places spares
+/// (`txn::tests::places`): while it is held, the cells walked answer no
+/// search on this thread, and every read and write that the table does not
+/// answer searches.
+#[cfg(test)]
+pub(crate) mod walked_off {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static OFF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Holds the switch until the guard is dropped.
+    pub(crate) fn hold() -> Guard {
+        OFF.set(true);
+        Guard(())
+    }
+
+    pub(crate) struct Guard(());
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OFF.set(false);
+        }
     }
 }
 

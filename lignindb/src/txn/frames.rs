@@ -896,6 +896,11 @@ impl Resolver<'_> {
             }
             _ => {}
         }
+        if let Some(found) = tree.walked().find(root, key) {
+            #[cfg(any(test, feature = "held_reads"))]
+            places_held::to_the_search(tree, subtree, root, key, walked_answer(found))?;
+            return Ok(found);
+        }
         find(tree, root, key)
     }
 
@@ -1931,8 +1936,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             // No read is answered from what a caller told.
             Some(Place::Told(_)) | None => {}
         }
-        let walked = self.tree.walked().find(root, key);
-        let found = match walked {
+        let found = match self.tree.walked().find(root, key) {
             Some(found) => {
                 #[cfg(any(test, feature = "held_reads"))]
                 places_held::to_the_search(
@@ -1940,10 +1944,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                     subtree,
                     root,
                     key,
-                    match found {
-                        Some(at) => places_held::Answer::Kept(at),
-                        None => places_held::Answer::Absent,
-                    },
+                    walked_answer(found),
                 )?;
                 found
             }
@@ -3747,6 +3748,16 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             probe::lost(|lost| lost.held += 1);
         }
         left_out
+    }
+}
+
+/// What the cells walked answered, as the hold of the table of places
+/// names it.
+#[cfg(any(test, feature = "held_reads"))]
+fn walked_answer(found: Option<CellAddress>) -> places_held::Answer {
+    match found {
+        Some(at) => places_held::Answer::Kept(at),
+        None => places_held::Answer::Absent,
     }
 }
 
