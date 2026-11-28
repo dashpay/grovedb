@@ -601,3 +601,151 @@ fn an_ancestor_that_many_writes_share_is_written_once_by_the_finalize() {
     }
     assert_eq!(finalized.len(), 9);
 }
+
+fn marked(db: &TempGroveDb, tx: &crate::Transaction<'_>) -> Vec<Vec<Vec<u8>>> {
+    super::marked_under(db.engine(), &[], tx).expect("the marks are read")
+}
+
+fn path(segments: &[&[u8]]) -> Vec<Vec<u8>> {
+    segments.iter().map(|segment| segment.to_vec()).collect()
+}
+
+/// A write stops at the Merk it changed: one mark, on that Merk, and none
+/// on a Merk above it. The root Merk has no host and no mark.
+#[test]
+fn a_write_leaves_one_mark_at_the_merk_it_changed() {
+    let db = grove();
+    let tx = db.start_transaction();
+    let insert = |path: &[&[u8]], key: &[u8]| {
+        db.insert(
+            path,
+            key,
+            Element::new_item(vec![9]),
+            None,
+            Some(&tx),
+            &GROVE_V6,
+        )
+        .unwrap()
+        .expect("the insert");
+    };
+    insert(EMPTY, b"k");
+    assert!(marked(&db, &tx).is_empty());
+    assert!(db.is_finalized(Some(&tx)).unwrap());
+    insert(&[b"a", b"b"], b"k");
+    assert_eq!(marked(&db, &tx), [path(&[b"a", b"b"])]);
+    insert(&[b"a", b"b"], b"l");
+    insert(&[b"c"], b"k");
+    assert_eq!(marked(&db, &tx), [path(&[b"a", b"b"]), path(&[b"c"])]);
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+    assert!(marked(&db, &tx).is_empty());
+    // A second finalize finds no mark, does nothing and costs nothing.
+    let again = db.finalize(&tx, &GROVE_V6);
+    again.value.expect("a finalize with no mark");
+    assert_eq!(again.cost, Default::default());
+}
+
+/// The marks and the boundaries are records of the transaction: a
+/// rollback to a savepoint takes those of the writes it undoes, and
+/// leaves those of the writes before it.
+#[test]
+fn a_rollback_to_a_savepoint_takes_the_marks_of_the_writes_it_undoes() {
+    let carried = grove();
+    let carried_tx = carried.start_transaction();
+    let stopped = grove();
+    let stopped_tx = stopped.start_transaction();
+    for (db, tx, version) in [
+        (&carried, &carried_tx, &GROVE_V5),
+        (&stopped, &stopped_tx, &GROVE_V6),
+    ] {
+        let insert = |path: &[&[u8]], key: &[u8]| {
+            db.insert(
+                path,
+                key,
+                Element::new_item(vec![9]),
+                None,
+                Some(tx),
+                version,
+            )
+            .unwrap()
+            .expect("the insert");
+        };
+        insert(&[b"a"], b"kept");
+        db.set_savepoint(tx).expect("a savepoint");
+        insert(&[b"a", b"b"], b"undone");
+        insert(&[b"c"], b"undone");
+        insert(&[b"a"], b"undone");
+        if version.protocol_version == 6 {
+            assert_eq!(marked(db, tx).len(), 3);
+        }
+        db.rollback_to_savepoint(tx).expect("the rollback");
+        if version.protocol_version == 6 {
+            assert_eq!(marked(db, tx), [path(&[b"a"])]);
+        }
+        insert(&[b"c"], b"after");
+        db.finalize(tx, version).unwrap().expect("the finalize");
+    }
+    assert_eq!(
+        stopped
+            .root_hash(Some(&stopped_tx), &GROVE_V6)
+            .unwrap()
+            .unwrap(),
+        carried
+            .root_hash(Some(&carried_tx), &GROVE_V5)
+            .unwrap()
+            .unwrap()
+    );
+    stopped.commit_transaction(stopped_tx).unwrap().unwrap();
+    carried.commit_transaction(carried_tx).unwrap().unwrap();
+    assert_eq!(
+        stopped.root_hash(None, &GROVE_V6).unwrap().unwrap(),
+        carried.root_hash(None, &GROVE_V5).unwrap().unwrap()
+    );
+}
+
+/// A boundary that was given and that no write stopped at is a mark like
+/// any other until a finalize, which removes it and carries nothing.
+#[test]
+fn a_boundary_that_was_given_and_not_written_is_removed_by_a_finalize() {
+    let db = grove();
+    let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();
+    let tx = db.start_transaction();
+    db.give_boundary(&path(&[b"a", b"b"]), &tx, &GROVE_V6)
+        .expect("a boundary is given");
+    assert_eq!(marked(&db, &tx), [path(&[b"a", b"b"])]);
+    assert!(!db.is_finalized(Some(&tx)).unwrap());
+    let finalize = db.finalize(&tx, &GROVE_V6);
+    finalize.value.expect("the finalize");
+    assert_eq!(finalize.cost, Default::default());
+    assert!(db.is_finalized(Some(&tx)).unwrap());
+    assert_eq!(db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(), before);
+    db.commit_transaction(tx).unwrap().expect("the commit");
+    assert_eq!(db.root_hash(None, &GROVE_V6).unwrap().unwrap(), before);
+}
+
+/// A grove version whose writes carry to the root has no finalize: with no
+/// mark the call does nothing, and with a mark of another grove version's
+/// write it is refused and leaves the mark.
+#[test]
+fn a_grove_version_whose_writes_carry_to_the_root_finalizes_nothing() {
+    let db = grove();
+    let tx = db.start_transaction();
+    let nothing = db.finalize(&tx, &GROVE_V5);
+    nothing.value.expect("no mark, nothing to do");
+    assert_eq!(nothing.cost, Default::default());
+    db.insert(
+        &[b"a"],
+        b"k",
+        Element::new_item(vec![9]),
+        None,
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("a write that stops");
+    assert!(matches!(
+        db.finalize(&tx, &GROVE_V5).unwrap(),
+        Err(Error::NotSupported(_))
+    ));
+    assert_eq!(marked(&db, &tx), [path(&[b"a"])]);
+    db.finalize(&tx, &GROVE_V6).unwrap().expect("the finalize");
+}
