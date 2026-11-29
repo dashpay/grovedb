@@ -254,6 +254,12 @@ impl Cursor {
     /// above it 257: no way from a root to a node is longer.
     pub const MAX_DEPTH: usize = u8::MAX as usize + 2;
 
+    /// The nodes a way down has room for when the cursor is opened: a Merk
+    /// of a few million nodes is no deeper (an AVL tree of `n` nodes is at
+    /// most 1.44 log2 `n` high), so a seek in it takes its memory for the
+    /// way once. A longer way grows as it goes.
+    const WAY_ROOM: usize = 32;
+
     /// A cursor over the Merk whose root is at `root`, at the version of
     /// `reader` and under its lease. `None` is a Merk with no node.
     ///
@@ -268,7 +274,7 @@ impl Cursor {
             root,
             at: reader.at(),
             lease: reader.lease(),
-            way: Vec::new(),
+            way: Vec::with_capacity(Self::WAY_ROOM),
             here: None,
             key: Vec::new(),
             sought: Vec::new(),
