@@ -50,7 +50,7 @@ serde = ["dep:serde", "indexmap/serde"]
 # Merk on any `NodeStore`. It compiles no storage engine: `rocksdb_storage`
 # does, for the RocksDB contexts a Merk is opened on.
 minimal = [
-        "foldhash",
+        "dep:foldhash",
         "num_cpus",
         "ed",
         "blake3",
