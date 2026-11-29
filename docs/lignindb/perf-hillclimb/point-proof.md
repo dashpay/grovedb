@@ -57,6 +57,23 @@ Every iteration of phase two is checked by `proofcheck.sh` (in the scratch direc
 | N2 | The map of where a handle saw cells grows several times on a long walk | the map takes room for 8 keys at its first insert | 403.2 k → 404.9 k, +0.4% | +1.0% / +1.1% LigninDB | not run | no, reverted: handles that keep a few keys pay for the room |
 | N3 | At every node of a walk the query's keys are split into a new set on each side, one allocation for each node | the keys are held in order as a slice, owned where they are gathered and a part of it below | 403.3 k → 401.0 k and 402.6 k → 400.7 k, −0.57% and −0.48% / 941.6 k → 925.5 k, −1.7% (0.428 → 0.433) | ±0 / ±0 | not run | no, reverted: under 0.5% in one of two runs, and RocksDB gains more, so the ratio grows; the change speeds RocksDB's proofs by 1.7% and is kept aside (`n3-proof-items.diff`) |
 
+## Result of phase two
+
+The binary of `1afd922d9` against that of `42ef7f684`, which phase one started from. `lignin-bench reads` over the kept state, the two binaries in turn, five rounds each, the same call measuring both engines, medians of the rounds (load 12 to 15):
+
+| | Base | Final | Change |
+| --- | --- | --- | --- |
+| Instructions a point proof, LigninDB / RocksDB | 605.9 k / 961.4 k | 402.6 k / 938.3 k | LigninDB −33.6%, RocksDB −2.4%, ratio 0.630 → 0.429 |
+| Point proof, settled median, LigninDB / RocksDB | 59.2 / 91.6 µs | 51.5 / 97.6 µs | ratio 0.646 → 0.528 |
+| Point get, instructions LigninDB / RocksDB | 82.4 k / 108.9 k | 62.3 k / 108.2 k | LigninDB −24.5% |
+| 100 references with proof, instructions LigninDB / RocksDB | 11.34 M / 16.93 M | 8.30 M / 16.58 M | LigninDB −26.8% |
+
+Two whole `run`s of each binary over a fresh load, point proof, LigninDB over RocksDB of the same run. Instructions a sample: warm 0.808 and 0.825 → 0.566 and 0.567, settled 0.627 and 0.625 → 0.422 and 0.424. Wall medians: warm 0.942 and 1.034 → 0.512 and 0.564, settled 0.556 and 0.840 → 0.450 and 0.368; the wall rows of one run move with the load of the box and are not comparable between runs. Every count row is equal. The proof bytes are equal in every call, and no row's instructions a sample grew by more than 10% but the flushed reopen of LigninDB (+12.0% to +86.2%) and the checkpoint at size of RocksDB.
+
+The flushed reopen is the mean of 15 reopens, and the first of them reads whatever log the close of the loading session left: log that the table checkpoint covers, in a file the close does not turn to the next because it holds no commit, which the recovery reads to its end and replays nothing of. How much there is depends on where the background checkpoints of the load and the flush fell. In two runs of `42ef7f684` that print what each open recovered, the close left 17 bytes. In two such runs of `1afd922d9` it left 721 KB and 115 KB, and in two more with a pause of 30 s after the warm reads 17 bytes and 16.8 MB. The first flushed reopen of the whole runs above took 10.5 and 7.5 ms at `42ef7f684` and 43.5 and 18.6 ms at `1afd922d9`, beside medians of 7.4, 6.7, 4.6 and 5.4 ms. The other 14 flushed reopens and the 90 cold ones take fewer instructions than at `42ef7f684` (cold 55.3 M and 57.0 M → 53.8 M and 54.8 M). None of the changes touches write-back, the log or checkpoints. The checkpoint at size of RocksDB takes 0.77 M or 0.89 M instructions in runs of either binary.
+
+The target (0.136) and the accept (0.272) are not met. Phase two stopped after three iterations in a row (N1 to N3) that each gained under 0.5%.
+
 ## Result at `c913cfd4c`
 
 `lignin-bench reads` over the kept state, the base binary and the final one in turn, five rounds each, the same call measuring both engines (load 12 to 22, a test run beside it):
