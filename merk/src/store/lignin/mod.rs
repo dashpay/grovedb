@@ -276,6 +276,11 @@ pub struct LigninNodeStore<'db> {
     held: Box<Held<'db>>,
 }
 
+/// The nodes a handle is sized for at its start: about what one batch
+/// reads of a Merk of a million nodes, so that its maps of keys are not
+/// grown and hashed again a few times on the way.
+const NODES_A_HANDLE_READS: usize = 32;
+
 /// What a [`LigninNodeStore`] holds.
 struct Held<'db> {
     access: &'db (dyn Access + 'db),
@@ -507,8 +512,8 @@ impl<'db> LigninNodeStore<'db> {
                 access,
                 subtree,
                 mode,
-                hints: RefCell::new(HashMap::new()),
-                reads: RefCell::new(HashMap::new()),
+                hints: RefCell::new(HashMap::with_capacity(NODES_A_HANDLE_READS)),
+                reads: RefCell::new(HashMap::with_capacity(NODES_A_HANDLE_READS)),
                 trees: RefCell::new(HashSet::new()),
                 began: Cell::new(None),
                 placed: Cell::new(false),
