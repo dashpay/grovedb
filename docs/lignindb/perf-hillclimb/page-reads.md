@@ -159,3 +159,74 @@ it is outside a change that only makes the engine faster: fewer pages
 waiting for write-back (`max_deferred`, which writes more bytes: PERF-06
 measured 58 against 30 KB a transition at 0 waiting), a page check that
 needs no older version in the pool, or pages that hold more cells.
+
+## The gate run
+
+The sittings of `docs/lignindb/scoring-run.md` sections 11 and 12, on
+29 November 2026, for `42ef7f684` (base) and `810a02fde` (this branch),
+each built once from `git archive` with the scoring run's lock file
+(`576dcc11…`) at `/root/src/x` with rustc 1.99.1. Hosts: DigitalOcean
+`so-16vcpu-128gb-intel` droplets in `nyc1`, each an Intel Xeon Platinum
+8358. D ran host A's sitting, E host B's, F host C's, and D2 the two whole
+runs of A's sitting again, the new binary first. Every host ran each of
+its sittings for both binaries, one after the other. On every host the
+binaries came out the same: base `lignin-bench` `341bf75e…`,
+`lignin-store`'s test binary `299482c6…` and the bulk-load test binary
+`a8eb5652…`, the digests of section 12's build of `42ef7f684`; this
+branch `130f1401…`, `0d296800…`, `c376937a…`. Every report ends on one
+root hash on both engines (`54baa6ff…` after the write phases).
+
+| Measure | Read from | Base | This branch |
+| --- | --- | --- | --- |
+| Pages read a transition, 162 MiB, paced | E (scored), F, E under the 233 MiB limit | 2.87 / 3.10 / 2.81; 2.88 / 3.11 / 2.79; 2.88 / 3.10 / 2.82 | 2.31 / 2.35 / 2.36; 2.31 / 2.35 / 2.36; 2.31 / 2.34 / 2.36 |
+| Pages read a transition, 256 MiB, paced | E, F twice | 2.23 / 2.44 / 2.25; 2.23 / 2.44 / 2.27; 2.23 / 2.43 / 2.25 | 1.85 / 1.91 / 1.93; 1.85 / 1.91 / 1.92; 1.85 / 1.91 / 1.92 |
+| Pages read, the value cleaner held off | E | 2.18 / 2.21 / 2.23 | 2.18 / 2.21 / 2.23 |
+| Bytes logged, ratio | E, 162 MiB paced | 0.173 / 0.155 / 0.110 | 0.173 / 0.155 / 0.110 |
+| Physical bytes written, ratio | E; F, 162 MiB paced | 0.663 / 0.734 / 0.681; 0.667 / 0.740 / 0.685 | 0.664 / 0.735 / 0.673; 0.669 / 0.738 / 0.678 |
+| Wall time a transition, ratio | F, 256 MiB paced, twice | 2.04 / 2.07 / 2.05 and 2.08 / 2.06 / 2.09 | 2.09 / 2.12 / 2.12 and 2.10 / 2.09 / 2.08 |
+| Wall time a transition, LigninDB | F, the same calls | 1,128 / 1,105 / 1,185 and 1,152 / 1,119 / 1,200 µs | 1,126 / 1,117 / 1,191 and 1,142 / 1,111 / 1,188 µs |
+| Commit of a block, ratio | F, the same calls | 0.522 / 0.521 / 0.458 and 0.532 / 0.509 / 0.466 | 0.539 / 0.540 / 0.475 and 0.537 / 0.517 / 0.454 |
+| Commit of a block, LigninDB | F, the same calls | 1.35 / 1.24 / 1.19 and 1.41 / 1.28 / 1.23 ms | 1.36 / 1.28 / 1.21 and 1.40 / 1.28 / 1.21 ms |
+| Keyed lookups, ratio | D load; E | 0.054; 0.051 / 0.019 / 0.018 | 0.054; 0.051 / 0.019 / 0.018 |
+| Bulk load of 1M transitions | E | 12.76 s | 12.82 s |
+| Point get, warm, ratio | D twice, D2 twice | 0.798, 0.791, 0.817, 0.814 | 0.817, 1.086, 0.870, 0.850 |
+| Point get, settled, ratio | D twice, D2 twice | 0.705, 0.718, 0.734, 0.738 | 0.733, 0.731, 0.727, 0.748 |
+| Point query with proof, warm / settled | D twice, D2 twice | 0.734, 0.734, 0.746, 0.738 / 0.574, 0.572, 0.598, 0.572 | 0.716, 0.739, 0.703, 0.738 / 0.584, 0.588, 0.594, 0.599 |
+| 100 references with proof, warm / settled | D twice, D2 twice | 0.842, 0.832, 0.868, 0.826 / 0.722, 0.722, 0.754, 0.743 | 0.842, 0.840, 0.856, 0.841 / 0.752, 0.733, 0.736, 0.765 |
+| Size after 1M transitions, ratio | E paced; D and D2 back to back | 0.945; 0.880, 0.925, 0.937, 0.887 | 0.938; 0.949, 0.891, 0.857, 0.891 |
+| Checkpoint, ratio | D twice, D2 twice | 0.854, 0.809, 0.782, 0.752 | 0.838, 0.636, 0.703, 1.038 |
+| Reopen, ratio | D twice, D2 twice | 0.626, 0.569, 0.594, 0.544 | 0.638, 0.627, 0.595, 0.610 |
+| Crash recovery, 256 MB of log | D | 0.76 / 0.70 / 0.80 s | 0.78 / 0.68 / 0.77 s |
+| Root hash, proof bytes, `OperationCost` | D | 430 of 430 traces | 430 of 430 traces |
+
+The hashes a transition and the throughput of eight writers are rows of
+iteration two and were not measured.
+
+**The pages row** meets its accept in every phase on both hosts that ran
+it (and under the memory limit), where the base misses it in update; at
+the default pool of 256 MiB it meets its target.
+
+**What moved besides it.**
+
+- **The warm point get is about 5% slower.** It is the point get made right
+  after a back-to-back load, while each engine's background work is still
+  catching up. It is 0.817 to 0.870 in three runs of the new binary
+  against 0.791 to 0.817 in four of the base, and 1.086 in one run. On D
+  that run made as many instructions a get (89,582 against 87,645 to
+  88,485), asked for and missed as many pages, and made as many read
+  calls as the others, and its warm proofs were faster than the base's.
+  - The settled reads, made once background work is idle, are equal.
+  - Through the back-to-back load the value cleaner, whose passes no longer
+    look up dead values, moves 12.0 to 14.0 values a transition against
+    11.3 to 11.8, and the segment cleaner 4.7 to 5.4 blocks against 4.3
+    to 4.5. So more of that work runs beside the warm reads.
+- **Back to back, the cleaner keeps up more.** The phases measured back to
+  back write more: in update at 256 MiB, the one phase that is of one
+  regime in both binaries' four-at-once calls, 0.891 against 0.813 of
+  RocksDB's physical bytes. The score reads such phases only where they
+  are of one regime; the scored rows of bytes are paced, and equal.
+- **The wall time and commit ratios at 256 MiB paced** are 1.5 to 1.8%
+  higher on average, and LigninDB's own times in the same calls are equal
+  within 1%. RocksDB's code is the same in every call, and its times were
+  1.5 to 2.6% shorter in the new binary's two calls, which were the middle
+  two of the four (base, new, new, base).
