@@ -1838,6 +1838,109 @@ fn a_partial_batch_that_stops_grows_a_root_in_a_page_with_no_room() {
     alike_stopping(&shapes, &[Stopped::Partial], true);
 }
 
+/// How many items a batch puts into the tree it makes in a full page
+/// ([`made_and_filled_in_one_batch`]).
+const WHOLE: u8 = 24;
+
+/// Where a batch makes the tree that it fills.
+#[derive(Clone, Copy, Debug)]
+enum MadeIn {
+    /// In the tree of the grown ones, beside them.
+    Docs,
+    /// In the first of the grown trees, whose Merk has one node, which is
+    /// its root and is in the page of its element: the root comes to have
+    /// a link, as where a history grows it.
+    Grown,
+}
+
+/// A grove that grove version 5 made, with its page full, and then one
+/// batch of grove version 6 that makes a tree in `made_in` and puts
+/// [`WHOLE`] items into it. With the answers: how many applications of a
+/// group the tree pages refused for a page with no room while the batch
+/// was applied.
+fn made_and_filled_in_one_batch<E: Engine>(
+    db: &GroveDb<E>,
+    shape: Shape,
+    fill: Fill,
+    made_in: MadeIn,
+) -> (Vec<Answer>, usize) {
+    let mut carried = History::new(db, &GROVE_V5);
+    let trees = made(&mut carried, shape);
+    filled(&mut carried, &trees, fill);
+    let v = &GROVE_V6;
+    let mut h = History::new(db, v);
+    let above = match made_in {
+        MadeIn::Docs => trees.docs.clone(),
+        MadeIn::Grown => trees.tree(0),
+    };
+    let whole = [above.clone(), vec![b"whole".to_vec()]].concat();
+    let made = Op::insert_or_replace_op(above, b"whole".to_vec(), Element::empty_tree());
+    let put =
+        |n: u8| Op::insert_or_replace_op(whole.clone(), vec![n; 8], Element::new_item(vec![n; 48]));
+    let ops: Vec<Op> = std::iter::once(made).chain((0..WHOLE).map(put)).collect();
+    let before = found_no_room();
+    h.write("a tree made and filled", db.apply_batch(ops, None, None, v));
+    let again = found_no_room() - before;
+    for n in [0, WHOLE - 1] {
+        h.element("got", db.get(segments(&whole).as_slice(), &[n; 8], None, v));
+    }
+    let mut all = Query::new();
+    all.insert_all();
+    let query = PathQuery::new_unsized(whole, all);
+    h.read("proof", db.prove_query(&query, None, v));
+    verified(&mut h);
+    (h.answers, again)
+}
+
+/// Whether the tree pages can refuse a group for a page with no room
+/// twice. The engine applies a group once more where they refuse it, with
+/// each batch holding the elements of the Merks it stops at, and that
+/// second application is the last: a refusal of it would be the answer of
+/// the write.
+///
+/// Here one batch makes a tree and fills it, so that it writes the whole
+/// of a new Merk and carries it into the element it put, and stops at the
+/// Merk of that element. Made in one of the grown trees, whose root is in
+/// the full page and comes to have a link, the group is refused once and
+/// taken at its second application. Made in the tree of the grown ones,
+/// whose cells in the full page the batch writes itself, it is not
+/// refused. Either way the batch is taken and no application is refused
+/// twice; with every group holding from the start, none is refused. What
+/// each call answered and cost is what it answered and cost on RocksDB.
+#[test]
+fn a_batch_that_makes_a_tree_in_a_full_page_and_fills_it_is_refused_for_no_room_at_most_once() {
+    let v = &GROVE_V6;
+    let shape = Shape::of(0, 0);
+    let fill = Fill::found(&GROVE_V5, shape);
+    for made_in in [MadeIn::Docs, MadeIn::Grown] {
+        let run =
+            |db: &GroveDb<LigninEngine>| made_and_filled_in_one_batch(db, shape, fill, made_in);
+        #[cfg(feature = "rocksdb_storage")]
+        let (on_rocksdb, _) = on::<crate::RocksDbEngine, _>(v, false, |db| {
+            made_and_filled_in_one_batch(db, shape, fill, made_in)
+        });
+        for holding in [false, true] {
+            let what = format!("a tree made in {made_in:?}, holding from the start: {holding}");
+            let (on_lignin, again) = match holding {
+                true => holding_from_the_start(|| on::<LigninEngine, _>(v, true, run)),
+                false => on::<LigninEngine, _>(v, true, run),
+            };
+            let failed: Vec<_> = (on_lignin.iter())
+                .filter(|(call, _, answer)| call != "proof" && answer.starts_with("Err("))
+                .collect();
+            assert!(failed.is_empty(), "{what}: {failed:#?}");
+            assert!(sound(&on_lignin), "{what}");
+            let expected = match (holding || holds_from_the_start(), made_in) {
+                (true, _) | (false, MadeIn::Docs) => 0,
+                (false, MadeIn::Grown) => 1,
+            };
+            assert_eq!(again, expected, "{what}: applications refused for no room");
+            #[cfg(feature = "rocksdb_storage")]
+            same(&on_lignin, &on_rocksdb, &what);
+        }
+    }
+}
+
 /// How many writes the transaction of a partial batch on grove version 6
 /// is handed, in a grove whose pages have room: the batch inserts into a
 /// tree, pauses right below it, and the caller adds a replacement of a

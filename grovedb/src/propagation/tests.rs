@@ -114,12 +114,89 @@ fn a_commit_of_a_transaction_that_is_not_finalized_is_refused() {
     assert_eq!(db.root_hash(None, &GROVE_V6).unwrap().unwrap(), before);
 }
 
+/// The engine a `GroveDb` was opened on commits a transaction by its own
+/// call, which a caller reaches through `GroveDb::engine`, past the commit
+/// of GroveDB. It refuses a transaction that is not finalized as that one
+/// does, for a write that stopped at a Merk, at a tree that keeps its data
+/// flat, and for a boundary that was given and never written: the database
+/// is as it was. After a finalize the engine's commit is taken, and the
+/// grove is the one grove version 5 leaves.
+#[test]
+fn a_commit_through_the_engine_of_a_transaction_that_is_not_finalized_is_refused() {
+    use crate::engine::Engine;
+
+    let grove_with_a_flat_tree = || {
+        let db = grove();
+        let tree = Element::empty_mmr_tree();
+        (db.insert(EMPTY, b"m", tree, None, None, &GROVE_V5).unwrap()).expect("a flat tree");
+        db
+    };
+    type Marks = fn(&TempGroveDb, &crate::Transaction<'_>);
+    let stops: [(&str, Marks); 3] = [
+        ("a write that stopped at a Merk", |db, tx| {
+            let item = Element::new_item(vec![9]);
+            (db.insert(&[b"a"], b"k", item, None, Some(tx), &GROVE_V6)
+                .unwrap())
+            .expect("the insert");
+        }),
+        ("a write that stopped at a flat tree", |db, tx| {
+            (db.mmr_tree_append(EMPTY, b"m", vec![1; 8], Some(tx), &GROVE_V6)
+                .unwrap())
+            .expect("the append");
+        }),
+        ("a boundary that was given", |db, tx| {
+            db.give_boundary(&path(&[b"c"]), tx, &GROVE_V6)
+                .expect("a boundary");
+        }),
+    ];
+    for (stop, marks) in stops {
+        let db = grove_with_a_flat_tree();
+        let before = db.root_hash(None, &GROVE_V6).unwrap().unwrap();
+        let tx = db.start_transaction();
+        marks(&db, &tx);
+        assert!(!db.is_finalized(Some(&tx)).expect("the marks are read"));
+        let refused = (db.engine().commit_transaction(tx).unwrap())
+            .expect_err("the engine commits no transaction that is not finalized");
+        assert!(
+            refused.to_string().contains("not finalized"),
+            "{stop}: {refused:?}"
+        );
+        assert_eq!(
+            db.root_hash(None, &GROVE_V6).unwrap().unwrap(),
+            before,
+            "{stop}"
+        );
+        let issues = db
+            .verify_grovedb(None, true, false, &GROVE_V6)
+            .expect("the grove is verified");
+        assert!(issues.is_empty(), "{stop}: {issues:?}");
+    }
+
+    let ended = [&GROVE_V5, &GROVE_V6].map(|version| {
+        let db = grove_with_a_flat_tree();
+        let tx = db.start_transaction();
+        let item = Element::new_item(vec![9]);
+        (db.insert(&[b"a"], b"k", item, None, Some(&tx), version)
+            .unwrap())
+        .expect("the insert");
+        (db.mmr_tree_append(EMPTY, b"m", vec![1; 8], Some(&tx), version)
+            .unwrap())
+        .expect("the append");
+        (db.finalize(&tx, version).unwrap()).expect("the finalize");
+        (db.engine().commit_transaction(tx).unwrap())
+            .expect("the engine commits a finalized transaction");
+        db.root_hash(None, version).unwrap().unwrap()
+    });
+    assert_eq!(ended[0], ended[1]);
+}
+
 /// A commit is given no grove version, and a write of grove version 5 is
 /// of one that has no stop points. Each asks the flag of the process
 /// whether a mark was ever put in it, and looks for the marks of its
-/// transaction only where one was: in a process that put none, the write
-/// and the commit after it read nothing for stop points, and leave the
-/// grove they leave elsewhere.
+/// transaction only where one was, the commit in GroveDB and again in the
+/// engine's own commit: in a process that put none, the write and the
+/// commit after it read nothing for stop points, and leave the grove they
+/// leave elsewhere.
 ///
 /// The tests of this binary share the flag, and this one puts a mark
 /// itself first. So the half before a mark is asked through the seam of
@@ -154,8 +231,9 @@ fn a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none() {
     let (for_the_write, for_the_commit, after_a_mark) = written_and_committed(&grove());
     assert_eq!(
         (for_the_write, for_the_commit),
-        (1, 1),
-        "where a mark was put, the write and the commit look once each"
+        (1, 2),
+        "where a mark was put, the write looks once, and the commit twice: GroveDB's and the \
+         engine's own"
     );
     let (for_the_write, for_the_commit, before_any) =
         as_before_any_mark(|| written_and_committed(&grove()));
@@ -167,10 +245,13 @@ fn a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none() {
     assert_eq!(before_any, after_a_mark);
 }
 
-/// A mark is in no committed state that the commit of GroveDB left. One
-/// comes there past it: here by the engine's own commit of a transaction
-/// in which an append stopped at a tree that keeps its data flat. A later
-/// process does not know of it. Its flag is unset: a write of grove
+/// A mark is in no committed state that the commit of GroveDB left, or the
+/// commit of one of its engines. One comes there below them: by the commit
+/// of the storage transaction itself, or by records ingested past the
+/// transactions. Here a transaction in which an append stopped at a tree
+/// that keeps its data flat is committed as such a commit leaves it: by
+/// the engine with the flag of the process held unset, so that neither
+/// commit looks. A later process does not know of the mark. Its flag is unset: a write of grove
 /// version 5 and a commit look for no mark, and are taken over this one,
 /// while `is_finalized` of a transaction says that it is not. A finalize
 /// of grove version 6 reads the marks whatever the flag says: it carries
@@ -194,8 +275,8 @@ fn a_mark_that_was_committed_past_grovedb_is_carried_by_a_finalize_in_a_later_pr
     (stopped.mmr_tree_append(EMPTY, b"m", vec![1; 8], Some(&tx), &GROVE_V6))
         .unwrap()
         .expect("an append that stops");
-    (stopped.engine().commit_transaction(tx).unwrap())
-        .expect("the engine's own commit, past the commit of GroveDB");
+    as_before_any_mark(|| stopped.engine().commit_transaction(tx).unwrap())
+        .expect("a commit that looks for no mark, as one below the engine");
 
     as_before_any_mark(|| {
         let tx = stopped.start_transaction();
@@ -657,6 +738,79 @@ fn a_finalize_after_a_commit_beside_it_does_not_hide_the_conflict_of_two_roots()
     assert!(refused.is_commit_conflict(), "{refused:?}");
     let held = |key: &[u8]| db.get(&[b"e"], key, None, &GROVE_V6).unwrap().is_ok();
     assert!(held(b"x") && !held(b"y"));
+}
+
+/// A Merk whose boundary was given is opened by its record, at the root
+/// its host named when the boundary was given, by a write and by a
+/// finalize alike. Where no write stopped at it and a finalize carries it
+/// because a host in it was rewritten, its own host is held to what the
+/// Merk above had of it when the boundary was given, as the host of a
+/// stopped subtree is. Here another transaction commits two items into
+/// the Merk, which gives it another root. The finalize would open the Merk
+/// at the root it had, carry that part of it, and leave the other's items
+/// reached from no root: it is refused as a conflict, the transaction does
+/// not commit, and the grove is the one the other commit left.
+///
+/// On grove version 5 there is no boundary to give: the write of the
+/// transaction comes after the other commit, reads what it left, and both
+/// are in the grove.
+#[test]
+fn a_commit_beside_that_gives_another_root_to_a_merk_whose_boundary_was_given_is_a_conflict() {
+    let made = || {
+        let db = make_empty_grovedb();
+        for (above, key) in [(EMPTY, b"m"), (&[b"m" as &[u8]] as &[&[u8]], b"c")] {
+            let tree = Element::empty_tree();
+            (db.insert(above, key, tree, None, None, &GROVE_V5).unwrap()).expect("a tree");
+        }
+        db
+    };
+    let item = || Element::new_item(vec![1]);
+    for version in [&GROVE_V5, &GROVE_V6] {
+        let db = made();
+        let given = db.start_transaction();
+        db.give_boundary(&path(&[b"m"]), &given, version)
+            .expect("a boundary, where the grove version has one to give");
+        let other = db.start_transaction();
+        for key in [b"d", b"e"] {
+            (db.insert(&[b"m"], key, item(), None, Some(&other), &GROVE_V5)
+                .unwrap())
+            .expect("an item of the other transaction");
+        }
+        (db.commit_transaction(other).unwrap()).expect("the commit beside");
+        let beside_left = db.root_hash(None, version).unwrap().unwrap();
+
+        (db.insert(&[b"m", b"c"], b"k", item(), None, Some(&given), version)
+            .unwrap())
+        .expect("a write under the Merk that was given its boundary");
+        let finalized = db.finalize(&given, version).unwrap();
+        let reached = |key: &[u8]| db.get(&[b"m"], key, None, version).unwrap().is_ok();
+        if stops(version) {
+            let refused = finalized.expect_err("the finalize is refused");
+            assert!(refused.is_commit_conflict(), "{refused:?}");
+            assert_eq!(
+                marked(&db, &given),
+                [path(&[b"m"]), path(&[b"m", b"c"])],
+                "the marks stand"
+            );
+            let commit = db.commit_transaction(given).unwrap();
+            assert!(matches!(commit, Err(Error::NotFinalized(_))), "{commit:?}");
+            let left = db.root_hash(None, version).unwrap().unwrap();
+            assert_eq!(left, beside_left, "the grove is the other commit's");
+        } else {
+            finalized.expect("grove version 5 has nothing to finalize");
+            (db.commit_transaction(given).unwrap()).expect("the commit after the other");
+            let under = db.get(&[b"m", b"c"], b"k", None, version).unwrap();
+            under.expect("the write of the transaction");
+        }
+        assert!(
+            reached(b"d") && reached(b"e"),
+            "the other's items are reached"
+        );
+        let issues = db
+            .verify_grovedb(None, true, false, version)
+            .expect("the grove is verified");
+        assert!(issues.is_empty(), "{issues:?}");
+    }
 }
 
 /// A commit beside the transaction that writes the element which hosts a

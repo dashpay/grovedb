@@ -230,6 +230,12 @@ impl Engine for RocksDbEngine {
     }
 
     fn commit_transaction(&self, transaction: Tx<'_>) -> CostResult<(), Error> {
+        // A transaction that is not finalized is refused here too, for a
+        // commit that is made past `GroveDb::commit_transaction`. It is
+        // over, as after any commit that fails.
+        if let Err(refused) = super::finalized(self, &transaction) {
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
         self.storage.commit_transaction(transaction)
     }
 

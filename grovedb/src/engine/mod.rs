@@ -63,6 +63,46 @@ pub(crate) fn not_inside_a_callback<T>(transaction: &T) -> Result<(), grovedb_st
         false => Ok(()),
     }
 }
+/// What the commit of an engine says of a transaction that is not
+/// finalized.
+#[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
+pub(crate) const NOT_FINALIZED: &str = "not finalized: a commit was asked of a transaction with a \
+                                        write that stopped at a stop point and no finalize since";
+
+/// Refuses the commit of `transaction` while a mark of a stop point stands
+/// in it: a write stopped, or a boundary was given, and no finalize has
+/// carried it since. The hosts above are behind, and the state the commit
+/// would leave is no grove.
+///
+/// `GroveDb::commit_transaction` asks this itself and says
+/// `Error::NotFinalized`. Each engine of this crate asks it at its own
+/// commit too, which a caller reaches through `GroveDb::engine`: a commit
+/// made past GroveDB's is refused as GroveDB's is. It asks the flag of the
+/// process first, as that commit does: in a process in which no mark was
+/// put nothing is read. Elsewhere the marks are read, one seek that is
+/// charged to nobody.
+#[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
+pub(crate) fn finalized<E: Engine>(
+    engine: &E,
+    transaction: &E::Transaction<'_>,
+) -> Result<(), grovedb_storage::Error> {
+    if !crate::propagation::a_mark_was_put() {
+        return Ok(());
+    }
+    let marked =
+        crate::propagation::marked_under(engine, &[], transaction).map_err(
+            |error| match error {
+                crate::Error::StorageError(error) => error,
+                other => grovedb_storage::Error::StorageError(other.to_string()),
+            },
+        )?;
+    match marked.is_empty() {
+        true => Ok(()),
+        false => Err(grovedb_storage::Error::NotSupported(
+            NOT_FINALIZED.to_owned(),
+        )),
+    }
+}
 #[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
 use grovedb_storage::RawIterator;
 use grovedb_storage::{

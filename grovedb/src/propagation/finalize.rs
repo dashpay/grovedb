@@ -96,10 +96,10 @@ pub(crate) fn left_of_host(host: &Element) -> Result<Left, Error> {
 type Pending = BTreeMap<(Reverse<usize>, Path), BTreeMap<Vec<u8>, Carried>>;
 
 /// What a host is to name, and what the Merk above is held to have of it:
-/// what it had when a write first stopped at the subtree
-/// ([`Boundary::under`]). `None` for a Merk that no write stopped at and
-/// that is carried because a host in it was rewritten: it was opened for
-/// this finalize, by its host as it is.
+/// what it had when a write first stopped at the subtree, or when the
+/// subtree was given its boundary ([`Boundary::under`]). `None` for a Merk
+/// with no boundary that is carried because a host in it was rewritten:
+/// it was opened for this finalize, by its host as it is.
 type Carried = (Left, Option<CryptoHash>);
 
 fn carried_into(pending: &mut Pending, below: &[Vec<u8>], left: Left, under: Option<CryptoHash>) {
@@ -251,17 +251,23 @@ fn finalize_into<'db, E: Engine>(
         charge.event(cost).map_err(Error::MerkError)?;
         if let Some(left) = carried? {
             // A Merk whose boundary was given and that no write stopped at
-            // is carried here because a host in it was rewritten. Its
-            // record holds what the Merk above had of its own host when it
-            // was given, and that host is rewritten next. So the record is
-            // put as carried too: a write of the Merk after a finalize
-            // that did not come to take the record away reads the host
-            // anew, as it does where a write had stopped
-            // ([`super::stop_at`]).
-            if let Some(boundary) = given.remove(&host_path) {
-                put_as_carried(&host_path, &boundary)?;
-            }
-            carried_into(&mut pending, &host_path, left, None);
+            // is carried here because a host in it was rewritten. It was
+            // opened by its record, at the root its host named when the
+            // boundary was given, and its host is held to what the Merk
+            // above had of it then, as the host of a stopped subtree is:
+            // a commit beside that gave the Merk another root is a
+            // conflict, and is not carried over. The record is put as
+            // carried too: a write of the Merk after a finalize that did
+            // not come to take the record away reads the host anew, as it
+            // does where a write had stopped ([`super::stop_at`]).
+            let under = match given.remove(&host_path) {
+                Some(boundary) => {
+                    put_as_carried(&host_path, &boundary)?;
+                    boundary.under
+                }
+                None => None,
+            };
+            carried_into(&mut pending, &host_path, left, under);
             (charge.event(model.mark().map_err(Error::MerkError)?)).map_err(Error::MerkError)?;
         }
     }

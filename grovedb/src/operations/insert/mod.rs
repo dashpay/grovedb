@@ -343,15 +343,12 @@ impl<E: Engine> GroveDb<E> {
         }
         let subtree_path: SubtreePath<B> = path.into();
 
-        let previous_element = cost_return_on_error!(
-            &mut cost,
-            self.get_raw_optional(subtree_path.clone(), key, transaction, grove_version)
-        );
         // The element of a tree that a write stopped at or under is behind
         // until a finalize, in its root key and in what it counts or sums:
-        // a tree is held to it once it is carried.
-        if let (Some(previous), Some(transaction)) = (&previous_element, transaction)
-            && previous.is_any_tree()
+        // a tree is held to it once it is carried. A mark at or under the
+        // key says that a tree is there, so this is asked before the look
+        // at what is there, and the refusal reads no element.
+        if let Some(transaction) = transaction
             && element.is_any_tree()
         {
             let mut tree = subtree_path.to_vec();
@@ -367,6 +364,10 @@ impl<E: Engine> GroveDb<E> {
                 )
             );
         }
+        let previous_element = cost_return_on_error!(
+            &mut cost,
+            self.get_raw_optional(subtree_path.clone(), key, transaction, grove_version)
+        );
         let needs_insert = match &previous_element {
             None => true,
             Some(previous_element) => previous_element != &element,

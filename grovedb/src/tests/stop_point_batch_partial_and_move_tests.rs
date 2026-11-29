@@ -408,3 +408,54 @@ fn a_move_from_a_key_that_a_write_stopped_under_waits_for_the_finalize() {
         &[(&[], b"a"), (&[b"a"], b"b2"), (&[b"a"], b"e2")],
     );
 }
+
+/// A rollback to a savepoint takes back what the transaction did since:
+/// the write that stopped, its mark, and the finalize after it. A host
+/// that was behind only in what was rolled back was not behind in what
+/// the transaction is now. So a move that names the subtree is taken, by
+/// LigninDB too, which otherwise refuses one for the rest of a
+/// transaction in which a host was behind under it: the engine reads that
+/// from its log of marks, which the rollback rewinds with the writes.
+#[test]
+fn a_move_is_taken_after_a_rollback_to_a_savepoint_that_was_set_before_the_stop() {
+    let groves = Groves::built_by(build);
+    let carried_tx = groves.carried.start_transaction();
+    let stopped_tx = groves.stopped.start_transaction();
+    let stopped = &groves.stopped;
+    for (db, tx) in [(&groves.carried, &carried_tx), (stopped, &stopped_tx)] {
+        db.set_savepoint(tx).expect("a savepoint");
+    }
+    groves.apply(&carried_tx, &stopped_tx, || {
+        vec![insert(
+            &[b"a", b"b", b"c"],
+            b"k",
+            item(b"under the moved key"),
+        )]
+    });
+    assert_eq!(marks(stopped, &stopped_tx), vec![path(&[b"a", b"b", b"c"])]);
+    stopped
+        .finalize(&stopped_tx, &GROVE_V6)
+        .unwrap()
+        .expect("the finalize");
+    for (db, tx) in [(&groves.carried, &carried_tx), (stopped, &stopped_tx)] {
+        db.rollback_to_savepoint(tx).expect("the rollback");
+    }
+    assert!(marks(stopped, &stopped_tx).is_empty());
+    assert!(stopped.is_finalized(Some(&stopped_tx)).unwrap());
+
+    // The move, in the transaction in which a host was behind under the
+    // key and is so no longer: taken on every engine.
+    groves.apply(&carried_tx, &stopped_tx, || {
+        vec![QualifiedGroveDbOp::move_op(
+            path(&[b"a"]),
+            b"b".to_vec(),
+            b"b2".to_vec(),
+        )]
+    });
+    assert_eq!(as_set(marks(stopped, &stopped_tx)), set_of(&[&[b"a"]]));
+    // What was moved is written where it landed.
+    groves.apply(&carried_tx, &stopped_tx, || {
+        vec![insert(&[b"a", b"b2", b"c"], b"k2", item(b"after the move"))]
+    });
+    groves.end_alike(carried_tx, stopped_tx, &[(&[], b"a"), (&[b"a"], b"b2")]);
+}

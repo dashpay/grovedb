@@ -34,8 +34,9 @@ fn sums(db: &GroveDb) {
 /// is stored. The element of a tree that a write stopped at or under is
 /// behind: here the tree was empty at the last finalize, and its element
 /// still says so. A tree is held to it once a finalize has carried it,
-/// and until then the call is refused. An item is held to the item that
-/// is there, mark or none.
+/// and until then the call is refused: before it reads the element, since
+/// a mark at or under the key says that a tree is there, and for nothing.
+/// An item is held to the item that is there, mark or none.
 #[test]
 fn an_insert_of_a_tree_if_its_element_changed_is_refused_while_a_mark_stands_at_or_under_the_tree()
 {
@@ -78,16 +79,19 @@ fn an_insert_of_a_tree_if_its_element_changed_is_refused_while_a_mark_stands_at_
             b"b" => (a, b"b"),
             _ => (EMPTY, b"a"),
         };
-        let refused = (open.stopped())
-            .insert_if_changed_value(
-                at,
-                key,
-                Element::empty_tree(),
-                Some(&open.stopped_tx),
-                &GROVE_V6,
-            )
-            .unwrap();
-        refused_until_a_finalize(refused);
+        let refused = (open.stopped()).insert_if_changed_value(
+            at,
+            key,
+            Element::empty_tree(),
+            Some(&open.stopped_tx),
+            &GROVE_V6,
+        );
+        assert_eq!(
+            refused.cost,
+            grovedb_costs::OperationCost::default(),
+            "the refusal reads no element"
+        );
+        refused_until_a_finalize(refused.value);
     }
     let same = open.both_answer(|db, tx, v| if_changed(db, b"i", item(1), tx, v).expect("an item"));
     assert_eq!(same, (false, None));
@@ -413,7 +417,10 @@ fn the_operations_that_write_a_host_finalize_themselves_with_no_transaction() {
 #[cfg(feature = "unsafe-dump-load")]
 mod dump_and_load {
     use super::*;
-    use crate::{operations::dump_load::DumpLoadError, tests::stop_point_ops_common::Open};
+    use crate::{
+        operations::dump_load::{DumpLoadError, DumpedSubtree},
+        tests::stop_point_ops_common::{stops, Open},
+    };
 
     /// A tree `a` that holds a tree `b` with two items and a tree `e` with
     /// none.
@@ -873,6 +880,71 @@ mod dump_and_load {
             &GROVE_V5,
         );
         open.close();
+    }
+
+    /// On grove version 6 the source of a load is no callback of the load:
+    /// the load reads the whole of its source before it reads anything of
+    /// its transaction, and holds nothing that is not applied while the
+    /// source runs. So a write of the transaction from inside a read of
+    /// the source is taken, as a write before the load is. Where it stopped
+    /// elsewhere, the load is taken after it. Where it stopped at the
+    /// subtree that is loaded into, the load finds the mark and is refused
+    /// until a finalize; after one it is refused as on grove version 5, for
+    /// a subtree that holds a record.
+    #[test]
+    fn the_source_of_a_load_writes_its_transaction_as_a_write_before_the_load_does() {
+        let a: &[&[u8]] = &[b"a"];
+
+        // The source stops a write elsewhere: the load is taken, and so
+        // are the other two calls of an apply.
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        let stream = dump_of_b(&open);
+        open.both(|db, tx, v| {
+            let source = Source {
+                dump: stream.as_slice(),
+                before: || put(db, &[b"a", b"b"], b"k", item(3), tx, v),
+                reads: 0,
+            };
+            let loaded = (db.load_subtree(a, b"e", source, tx, v)).expect("the load is taken");
+            let root = (db.subtree_root_as(a, b"e", &loaded.element, tx, v)).expect("its root");
+            (db.replace_subtree_root(a, b"e", loaded.element, root, tx, v)
+                .unwrap())
+            .expect("the replacement");
+            let read = db.get([b"a".as_slice(), b"e"].as_ref(), b"j", tx, v);
+            assert_eq!(read.unwrap().expect("a loaded item"), item(2));
+        });
+        open.marked(&[&[b"a"], &[b"a", b"b"]]);
+        open.close();
+
+        // The source stops a write at the subtree that is loaded into.
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        let stream = dump_of_b(&open);
+        let holds_a_record = |refused: &Result<DumpedSubtree, DumpLoadError>| matches!(refused, Err(DumpLoadError::Refused(why)) if why.contains("holds a record"));
+        open.both(|db, tx, v| {
+            let source = Source {
+                dump: stream.as_slice(),
+                before: || put(db, &[b"a", b"e"], b"k", item(3), tx, v),
+                reads: 0,
+            };
+            let refused = db.load_subtree(a, b"e", source, tx, v);
+            match stops(v) {
+                true => refused_dump_or_load(refused),
+                false => assert!(holds_a_record(&refused), "{refused:?}"),
+            }
+        });
+        open.marked(&[&[b"a", b"e"]]);
+        open.finalize();
+        let after = (open.stopped()).load_subtree(
+            a,
+            b"e",
+            stream.as_slice(),
+            Some(&open.stopped_tx),
+            &GROVE_V6,
+        );
+        assert!(holds_a_record(&after), "{after:?}");
+        open.close_finalized_or_not();
     }
 
     #[test]

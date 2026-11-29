@@ -1185,10 +1185,20 @@ impl Engine for LigninEngine {
     }
 
     fn commit_transaction(&self, transaction: LigninTransaction<'_>) -> CostResult<(), Error> {
-        let committed = match &transaction.kind {
-            Kind::Write(transaction) => transaction.commit(&self.db),
-            Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("commit")),
-            Kind::Scope(_) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
+        // A transaction that is not finalized is refused here too, for a
+        // commit that is made past `GroveDb::commit_transaction`: the
+        // engine's own refusal (CM1) is of a host that is marked pending,
+        // which a stop at a tree that keeps its data flat does not make
+        // one.
+        let not_finalized = match &transaction.kind {
+            Kind::Write(_) => super::finalized(self, &transaction),
+            Kind::Snapshot(..) | Kind::Scope(_) => Ok(()),
+        };
+        let committed = match (&transaction.kind, not_finalized) {
+            (Kind::Write(_), Err(refused)) => Err(refused),
+            (Kind::Write(transaction), Ok(())) => transaction.commit(&self.db),
+            (Kind::Snapshot(..), _) => Err(Error::SnapshotReadOnlyTransaction("commit")),
+            (Kind::Scope(_), _) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
         };
         // A commit ends its transaction however it ends (CM6): one that
         // the engine left open is given up here.

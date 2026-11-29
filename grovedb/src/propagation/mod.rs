@@ -127,7 +127,7 @@ pub(crate) fn writes_stop(grove_version: &GroveVersion) -> Result<bool, Error> {
 static A_MARK_WAS_PUT: AtomicBool = AtomicBool::new(false);
 
 /// Whether a mark was ever put in this process ([`A_MARK_WAS_PUT`]).
-fn a_mark_was_put() -> bool {
+pub(crate) fn a_mark_was_put() -> bool {
     #[cfg(test)]
     if seam::before_any_mark() {
         return false;
