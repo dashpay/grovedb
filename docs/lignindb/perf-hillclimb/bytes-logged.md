@@ -45,3 +45,29 @@ What would take create under its accept without a change of the format:
 | iteration 3 | 2,981 / 2,539 / 1,712 B | 0.131 / 0.121 / 0.078 |
 
 Create and update are within the accept of 0.134, delete within the target of 0.100. The time rows of this call are not read: it ran beside the build and the tests of the workspace, and RocksDB's own wall time a create was twice that of the calls before.
+
+## The gate
+
+One fresh DigitalOcean `so-16vcpu-128gb-intel` droplet in `nyc1` (Intel Xeon Platinum 8358 at 2.6 GHz, 16 dedicated vCPUs, 128 GB, local NVMe, ext4 with `discard`, kernel 6.8.0-149, Ubuntu 24.04), the class and region of the hosts of `scoring-run.md` section 12, running nothing but these calls, one at a time, on 29 November 2026. Base `42ef7f684` and `90559e49` were each built from `git archive` at `/root/src/x` with rustc 1.99.1, `--locked`, an empty target directory and one lock file generated for both (the repository has none): base's `lignin-store` test binary is `299482c6…`, the scored one of sections 2, 7 and 12. The sittings of section 11, the two binaries alternating: each binary's whole run back to back (`run --perf`) twice; a paced load of each, then `writes` of the full workload (`--churn 100000 --creates 200000 --updates 200000 --deletes 200000 --set pace=block --set cache_mb=162`) twice over it, alone; the bulk-load test and the crash-recovery test twice each; the golden corpus. The `fdatasync` of a 4 KiB append, median of 200, before each call: 0.59 to 1.23 ms. Every report of both binaries ends on one root hash on both engines (`f635ed0c…` after the load, `54baa6ff…` after the writes). Ratios are LigninDB / RocksDB of the same run, base's two calls and then the candidate's:
+
+| Measure | Target / accept | Base `42ef7f684` | `90559e49` |
+| --- | --- | --- | --- |
+| Bytes logged a transition, create / update / delete | 0.100 / 0.134 | 0.173 / 0.155 / 0.110 and 0.173 / 0.155 / 0.110 (3,942 / 3,258 / 2,429 B) | **0.131 / 0.121 / 0.078 and 0.131 / 0.121 / 0.077** (2,983 / 2,544 / 1,707 B) |
+| Physical bytes a transition | 0.089 / 0.143 | 0.650 / 0.746 / 0.672 and 0.654 / 0.757 / 0.670 | 0.651 / 0.708 / 0.658 and 0.645 / 0.713 / 0.657 |
+| Wall time a transition | 0.168 / 0.268 | 2.06 / 2.07 / 2.08 and 2.10 / 2.10 / 2.08 (1,172 / 1,153 / 1,236 µs) | 2.08 / 2.10 / 2.11 and 2.09 / 2.11 / 2.10 (1,181 / 1,157 / 1,236 µs) |
+| Keyed lookups a transition | 0 | 0.054 load; 0.051 / 0.019 / 0.018 | 0.054 load; 0.051 / 0.019 / 0.018 |
+| Hashes a transition, iteration two | 0.500 / 0.574 | not measured (iteration two) | not measured (iteration two) |
+| Commit of a block | 0.2 / 0.5 | 0.483 / 0.481 / 0.424 and 0.496 / 0.484 / 0.422 | 0.487 / 0.482 / 0.427 and 0.487 / 0.484 / 0.427 |
+| Write throughput, 8 threads, iteration two | 5× / 3× | not measured (iteration two) | not measured (iteration two) |
+| Bulk load of 1M transitions | 0.173 / 0.346 | 13.88 / 13.50 s against more than 616 / 625 s: under 0.0226 | 13.68 / 13.37 s against more than 627 / 620 s: under 0.0218 |
+| Point get, warm / settled | 0.225 / 0.562 | 0.852 / 0.756 and 0.799 / 0.770 | 0.821 / 0.745 and 0.820 / 0.710 |
+| Point query with proof, warm / settled | 0.136 / 0.272 | 0.692 / 0.538 and 0.621 / 0.611 | 0.679 / 0.540 and 0.677 / 0.555 |
+| 100 references with proof, warm / settled | 0.357 / 0.594 | 0.827 / 0.743 and 0.801 / 0.727 | 0.860 / 0.722 and 0.794 / 0.708 |
+| Page reads a transition | 2 / 3 pages | 2.87 / 3.09 / 2.82 and 2.86 / 3.10 / 2.82 | 2.87 / 3.12 / 2.80 and 2.87 / 3.10 / 2.80 |
+| Size after 1M transitions | 0.842 / 0.990 | 0.941 and 0.945 back to back; 0.952 paced | 0.933 and 0.870 back to back; 0.943 paced |
+| Checkpoint, flushed | 1.5 / 4.0 | 1.01 and 1.01 (3.37 / 3.29 ms); 1.20 paced (4.57 ms) | 1.26 and 0.868 (3.79 / 3.86 ms); 1.07 paced (4.42 ms) |
+| Reopen, flushed | 0.645 / 1.935 | 0.591 and 0.555; 0.701 paced | 0.624 and 0.355; 0.673 paced |
+| Crash recovery, 256 MB of log | 1 s / 5 s | 0.78 / 0.73 / 0.85 s and 0.77 / 0.71 / 0.82 s | 0.81 / 0.71 / 0.84 s and 0.78 / 0.76 / 0.84 s |
+| Root hash, proof bytes, `OperationCost` | identical | 430 of 430 traces as recorded | 430 of 430 traces as recorded |
+
+Bytes logged is within the accept in all three phases with the candidate, in both calls. No other row moves beyond what the base's own two calls differ by: LigninDB's wall time a transition is the same to within 0.8% (1,236 and 1,240 µs a delete with both binaries), and the ratio's moves of 0.01 to 0.03 are RocksDB's, whose calls beside the candidate were 1 to 1.5% faster; the commit of a block is the same or less; the checkpoint of the back-to-back runs took 0.4 to 0.5 ms more with the candidate, where the `fdatasync` probe before those calls was 0.2 ms slower (0.90 and 0.80 ms against 0.68 and 0.62 ms), and the paced loads' checkpoint took less with the candidate (4.42 against 4.57 ms).
