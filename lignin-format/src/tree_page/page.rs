@@ -405,6 +405,22 @@ impl<'a> TreePage<'a> {
         self.shaped_cell_at(index).map(|(cell, _)| cell)
     }
 
+    /// The key of the cell in `slot`, or `None` if the slot is free: the
+    /// key of [`Self::cell`], read without the rest of the cell, of a page
+    /// that was decoded or only changed through
+    /// [`TreePageMut`](super::TreePageMut), whose cells all are cells.
+    pub fn cell_key(&self, slot: SlotId) -> Option<&'a [u8]> {
+        let index = slot.index();
+        if index >= self.header.slot_count {
+            return None;
+        }
+        let offset = slot_offset(self.bytes, index);
+        if offset < self.header.cells_at() {
+            return None;
+        }
+        TreeCell::key_at_start(self.bytes.get(offset..)?)
+    }
+
     /// The cell in `slot` and its shape, or `None` if the slot is free.
     pub fn shaped_cell(&self, slot: SlotId) -> Option<(TreeCell<'a>, CellShape)> {
         self.shaped_cell_at(slot.index())

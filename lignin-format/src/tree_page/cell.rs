@@ -654,6 +654,24 @@ impl<'a> TreeCell<'a> {
         })
     }
 
+    /// The key of the cell at the start of `bytes`, read without the rest
+    /// of the cell: the key [`Self::at_start`] gives of a cell that it
+    /// takes, as every cell of a page that was decoded, or only changed
+    /// through [`TreePageMut`](super::TreePageMut), is.
+    pub(super) fn key_at_start(bytes: &'a [u8]) -> Option<&'a [u8]> {
+        let &[flags, key_len, feature_len, hosted_count, ..] = bytes.first_chunk::<LINKS_AT>()?;
+        let mut at = LINKS_AT;
+        for side in Side::BOTH {
+            if flags & side.flag() != 0 {
+                let aggregate_len = *bytes.get(at + TreeLink::FIXED_LEN - 1)?;
+                at += TreeLink::FIXED_LEN + usize::from(aggregate_len);
+            }
+        }
+        let key_at =
+            at + usize::from(hosted_count) * TreeCell::HOSTED_ROOT_LEN + usize::from(feature_len);
+        bytes.get(key_at..key_at + usize::from(key_len))
+    }
+
     /// The cell `shape` was taken of, from the bytes of its page.
     pub(super) fn of_shape(page: &'a [u8], shape: CellShape) -> Self {
         let end = shape.start.saturating_add(shape.layout.end);

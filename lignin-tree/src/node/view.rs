@@ -92,6 +92,14 @@ impl<'a> NodePage<'a> {
         self.resolve_shaped(handle).map(|(node, _)| node)
     }
 
+    /// The key of the node in `slot` and its handle, as [`Self::node`]
+    /// gives them, without reading the rest of the node's cell.
+    pub(super) fn key_and_handle(&self, slot: SlotId) -> Option<(&'a [u8], NodeHandle)> {
+        let key = self.page.cell_key(slot)?;
+        let address = CellAddress::new(self.id(), slot);
+        Some((key, NodeHandle::new(address, self.departures(), self.lease)))
+    }
+
     /// As [`Self::node`], with the shape of the node's cell.
     pub(super) fn shaped_node(&self, slot: SlotId) -> Option<(NodeRef<'a>, CellShape)> {
         let (cell, shape) = self.page.shaped_cell(slot)?;
