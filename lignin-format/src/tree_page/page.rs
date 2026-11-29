@@ -418,7 +418,9 @@ impl<'a> TreePage<'a> {
         if offset < self.header.cells_at() {
             return None;
         }
-        TreeCell::key_at_start(self.bytes.get(offset..)?)
+        let key = TreeCell::key_at_start(self.bytes.get(offset..)?);
+        debug_assert_eq!(key, self.cell(slot).map(|cell| cell.key()));
+        key
     }
 
     /// The cell in `slot` and its shape, or `None` if the slot is free.
@@ -511,14 +513,16 @@ impl<'a> TreePage<'a> {
     /// changed through [`TreePageMut`](super::TreePageMut), whose cells all
     /// are cells: read from each cell's flags and value location alone.
     pub fn has_pending_value_in_cells(&self) -> bool {
-        (0..self.header.slot_count).any(|index| {
+        let pending = (0..self.header.slot_count).any(|index| {
             let offset = slot_offset(self.bytes, index);
             offset >= self.header.cells_at()
                 && self
                     .bytes
                     .get(offset..)
                     .is_some_and(TreeCell::pending_at_start)
-        })
+        });
+        debug_assert_eq!(pending, self.has_pending_value());
+        pending
     }
 
     /// Appends the page's image to `out`: the header, the slot directory,

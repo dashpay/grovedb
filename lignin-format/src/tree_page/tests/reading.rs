@@ -231,6 +231,38 @@ fn the_scan_for_a_pending_value_answers_as_the_parse_of_every_cell() {
 }
 
 #[test]
+fn the_reads_of_a_changed_page_answer_as_the_parse_of_its_cells() {
+    let mut rng = Rng::new(0x51DE);
+    let mut answers = [0; 2];
+    for _ in 0..40 {
+        let model = random_model(&mut rng, 5, 12);
+        let mut frame = frame_of(&model, PageSize::DEFAULT);
+        let slots: Vec<u16> = model.cells.keys().copied().collect();
+        for _ in 0..20 {
+            let mut page = open(&mut frame, PageSize::DEFAULT);
+            let raw = slots[rng.below(slots.len())];
+            let inline = [7; 9];
+            let changed = match rng.below(4) {
+                0 => page.set_value(slot(raw), CellValue::Pending(rng.pending())),
+                1 => page.set_value(slot(raw), CellValue::OutOfLine(rng.pointer())),
+                2 => page.set_value(slot(raw), CellValue::Inline(&inline)),
+                _ => page.remove(slot(raw)),
+            };
+            let _ = changed;
+            let page = view(&frame);
+            let pending = page.has_pending_value();
+            assert_eq!(page.has_pending_value_in_cells(), pending);
+            answers[usize::from(pending)] += 1;
+            for &raw in &slots {
+                let key = page.cell(slot(raw)).map(|cell| cell.key());
+                assert_eq!(page.cell_key(slot(raw)), key);
+            }
+        }
+    }
+    assert!(answers.iter().all(|&count| count > 0), "{answers:?}");
+}
+
+#[test]
 fn a_page_longer_than_its_store_s_pages_is_refused() {
     let mut rng = Rng::new(0x10F6);
     let model = random_model(&mut rng, 5, 60);
