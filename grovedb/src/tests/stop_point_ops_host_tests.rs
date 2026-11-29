@@ -800,6 +800,75 @@ mod dump_and_load {
         open.close();
     }
 
+    /// The source of a load is its caller's. Where a read of it writes the
+    /// transaction on grove version 6 and that write stops, a load of
+    /// grove version 5 has a mark in its transaction that was not there
+    /// when it began: it asks once more when the source is read, and is
+    /// refused with nothing written.
+    #[test]
+    fn a_load_of_grove_version_5_is_refused_where_its_source_stopped_a_write() {
+        struct Stops<'a, F: FnMut()> {
+            dump: &'a [u8],
+            stop: F,
+            read: usize,
+        }
+        impl<F: FnMut()> std::io::Read for Stops<'_, F> {
+            fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+                if self.read == 0 {
+                    (self.stop)();
+                }
+                self.read += 1;
+                self.dump.read(into)
+            }
+        }
+
+        let twins = Twins::made_by(grove);
+        let open = twins.open();
+        let stream = dump_of_b(&open);
+        let a: &[&[u8]] = &[b"a"];
+        let stopped = open.stopped();
+        let source = Stops {
+            dump: stream.as_slice(),
+            stop: || {
+                put(
+                    stopped,
+                    &[b"a", b"b"],
+                    b"k",
+                    item(3),
+                    Some(&open.stopped_tx),
+                    &GROVE_V6,
+                )
+            },
+            read: 0,
+        };
+        let refused = stopped.load_subtree(a, b"e", source, Some(&open.stopped_tx), &GROVE_V5);
+        assert!(
+            matches!(
+                refused,
+                Err(DumpLoadError::Grove(Error::NotFinalized(asked)))
+                    if asked == crate::propagation::A_WRITE_THAT_CARRIES_TO_THE_ROOT
+            ),
+            "{refused:?}"
+        );
+        open.marked(&[&[b"a", b"b"]]);
+        let loaded = stopped.get(
+            [b"a".as_slice(), b"e"].as_ref(),
+            b"j",
+            Some(&open.stopped_tx),
+            &GROVE_V6,
+        );
+        assert!(loaded.unwrap().is_err(), "nothing of the load is written");
+        put(
+            open.carried(),
+            &[b"a", b"b"],
+            b"k",
+            item(3),
+            Some(&open.carried_tx),
+            &GROVE_V5,
+        );
+        open.close();
+    }
+
     #[test]
     fn a_load_refuses_a_dump_that_holds_the_boundary_of_a_stop_point() {
         let twins = Twins::made_by(grove);

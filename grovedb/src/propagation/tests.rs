@@ -412,6 +412,53 @@ fn a_write_that_was_given_no_boundary_reads_its_host_and_is_refused_beside_a_wri
     );
 }
 
+/// A call of grove version 5 looks for marks where a mark was ever put in
+/// the process. Through the view of a write scope that is a read of the
+/// unit of the marks, and a claim on it. Beside a scope that wrote that
+/// unit, by a write of grove version 6 that stopped with no boundary
+/// given, the call is refused as an overlap, also one that has nothing to
+/// write, which grove version 5 took before there were stop points. With
+/// no such scope beside it the call is taken, and charged nothing for the
+/// look.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_call_of_grove_version_5_through_a_scope_claims_the_unit_of_the_marks() {
+    use crate::engine::Engine;
+
+    let db = grove();
+    let tx = db.start_transaction();
+    let engine = db.engine();
+    let stops = engine.open_write_scope(&tx).expect("a scope");
+    let beside = engine.open_write_scope(&tx).expect("a scope beside it");
+    let item = Element::new_item(vec![1]);
+    let through = crate::LigninEngine::scope_transaction(&stops);
+    (db.insert(&[b"c"], b"k", item, None, Some(through), &GROVE_V6)
+        .unwrap())
+    .expect("a write that stops, with no boundary given");
+    let through = crate::LigninEngine::scope_transaction(&beside);
+    let refused = (db
+        .apply_batch(vec![], None, Some(through), &GROVE_V5)
+        .unwrap())
+    .expect_err("the batch of no operation reads the unit that the other scope wrote");
+    assert!(
+        format!("{refused:?}").contains("Overlap"),
+        "refused otherwise: {refused:?}"
+    );
+
+    let alone = grove();
+    let tx = alone.start_transaction();
+    let scope = alone.engine().open_write_scope(&tx).expect("a scope");
+    let through = crate::LigninEngine::scope_transaction(&scope);
+    let nothing = alone.apply_batch(vec![], None, Some(through), &GROVE_V5);
+    assert_eq!(nothing.cost, Default::default());
+    nothing.value.expect("a batch of no operation, alone");
+    let item = Element::new_item(vec![1]);
+    (alone
+        .insert(&[b"c"], b"k", item, None, Some(through), &GROVE_V5)
+        .unwrap())
+    .expect("a write of grove version 5 through a scope that is alone");
+}
+
 /// `transactions.md`, 18.8: two transactions that each create the root of
 /// one empty Merk write no node of that Merk in common, and from grove
 /// version 6 they do not rewrite its host before a finalize either. The
@@ -778,21 +825,55 @@ fn a_write_of_grove_version_5_is_refused_while_a_boundary_that_was_given_stands(
 
 /// A commit beside the transaction that takes away the Merk which holds
 /// the host of a subtree the transaction stopped at, or a Merk above that
-/// one, with all that is under it. The finalize opens the Merk of the host
-/// by its own host, which is no longer there: it is refused as the
-/// conflict it is, as where the host alone was taken away, and as no
-/// failure of a path. On grove version 5 the transaction rewrote the Merks
-/// that the other removed, and its commit is the conflict. Either way the
-/// grove is the one the first commit left.
+/// one, with all that is under it, and leaves nothing in its place, or an
+/// item, or a tree that keeps its data flat. The finalize opens the Merk of
+/// the host by its own host, which is no longer there or hosts no Merk: it
+/// is refused as the conflict it is, as where the host alone was taken
+/// away, and as no failure of a path. On grove version 5 the transaction
+/// rewrote the Merks that the other removed, and its commit is the
+/// conflict. Either way the grove is the one the first commit left.
 #[test]
 fn a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict() {
     use crate::operations::delete::DeleteOptions;
 
-    let cases: [(&str, &[&[u8]]); 2] = [
-        ("the Merk that holds the host", &[b"s", b"t"]),
-        ("the Merk above that one", &[b"r", b"s", b"t"]),
+    // The path of the stopped subtree, the segment of it that the other
+    // transaction takes away, and what it puts there.
+    type Case = (
+        &'static str,
+        &'static [&'static [u8]],
+        usize,
+        Option<fn() -> Element>,
+    );
+    let an_item: fn() -> Element = || Element::new_item(vec![7]);
+    let cases: [Case; 6] = [
+        ("the Merk that holds the host", &[b"s", b"t"], 0, None),
+        ("the Merk above that one", &[b"r", b"s", b"t"], 0, None),
+        (
+            "an item for the Merk that holds the host",
+            &[b"s", b"t"],
+            0,
+            Some(an_item),
+        ),
+        (
+            "an item for the Merk above that one",
+            &[b"r", b"s", b"t"],
+            0,
+            Some(an_item),
+        ),
+        (
+            "an item for the Merk that holds the host, under a Merk that stays",
+            &[b"r", b"s", b"t"],
+            1,
+            Some(an_item),
+        ),
+        (
+            "a tree that keeps its data flat for the Merk that holds the host",
+            &[b"s", b"t"],
+            0,
+            Some(Element::empty_mmr_tree),
+        ),
     ];
-    for (case, at) in cases {
+    for (case, at, taken, in_its_place) in cases {
         let ended = [&GROVE_V5, &GROVE_V6].map(|version| {
             let db = make_empty_grovedb();
             for depth in 0..at.len() {
@@ -822,9 +903,15 @@ fn a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict() {
                 deleting_non_empty_trees_returns_error: false,
                 ..Default::default()
             });
-            (db.delete(EMPTY, at[0], options, Some(&other), version)
+            (db.delete(&at[..taken], at[taken], options, Some(&other), version)
                 .unwrap())
             .expect("the trees are taken away beside");
+            if let Some(element) = in_its_place {
+                let (above, key) = (&at[..taken], at[taken]);
+                (db.insert(above, key, element(), None, Some(&other), version)
+                    .unwrap())
+                .expect("an element where the tree was");
+            }
             (db.finalize(&other, version).unwrap()).expect("the finalize beside");
             (db.commit_transaction(other).unwrap()).expect("the commit beside");
             let beside_left = db.root_hash(None, version).unwrap().unwrap();
@@ -852,6 +939,66 @@ fn a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict() {
         });
         assert_eq!(ended[0], ended[1], "{case}: on both grove versions");
     }
+}
+
+/// What the host of a stopped subtree is held to is read in the call that
+/// stops, as everything that call reads is. A commit beside that lands
+/// while a call of the transaction runs, between what the call reads and
+/// what it applies, is no more looked for than on grove version 5: the
+/// engine finds it or nothing does. Here a delete calls its caller for the
+/// split of a removal, with the Merk read and nothing applied, and the
+/// caller commits another transaction that wrote an item of that Merk.
+/// Whether the commit of the first is then taken, what the item is and the
+/// root hash of the grove are the same on both grove versions, and the
+/// grove verifies.
+#[test]
+fn a_commit_beside_that_lands_inside_a_call_ends_as_on_grove_version_5() {
+    use grovedb_costs::storage_cost::removal::StorageRemovedBytes;
+
+    let ended = [&GROVE_V5, &GROVE_V6].map(|version| {
+        let db = grove();
+        let flagged = Element::new_item_with_flags(vec![1], Some(vec![0]));
+        (db.insert(&[b"a"], b"f", flagged, None, None, &GROVE_V5)
+            .unwrap())
+        .expect("an item with flags");
+        let tx = db.start_transaction();
+        let called = std::cell::Cell::new(0);
+        let a: &[&[u8]] = &[b"a"];
+        db.delete_with_sectional_storage_function(
+            a.into(),
+            b"f",
+            None,
+            Some(&tx),
+            &mut |_: &mut crate::ElementFlags, key_bytes: u32, value_bytes: u32| {
+                if called.replace(called.get() + 1) == 0 {
+                    let other = db.start_transaction();
+                    let item = Element::new_item(vec![9]);
+                    (db.insert(a, b"i", item, None, Some(&other), version)
+                        .unwrap())
+                    .expect("the write beside");
+                    (db.finalize(&other, version).unwrap()).expect("the finalize beside");
+                    (db.commit_transaction(other).unwrap()).expect("the commit beside");
+                }
+                Ok((
+                    StorageRemovedBytes::BasicStorageRemoval(key_bytes),
+                    StorageRemovedBytes::BasicStorageRemoval(value_bytes),
+                ))
+            },
+            version,
+        )
+        .unwrap()
+        .expect("the delete");
+        assert_eq!(called.get(), 1, "the caller was called for the removal");
+        (db.finalize(&tx, version).unwrap()).expect("the finalize");
+        let taken = db.commit_transaction(tx).unwrap().is_ok();
+        let item = db.get(a, b"i", None, version).unwrap().expect("the item");
+        let issues = db
+            .verify_grovedb(None, true, false, version)
+            .expect("the grove is verified");
+        assert!(issues.is_empty(), "{issues:?}");
+        (taken, item, db.root_hash(None, version).unwrap().unwrap())
+    });
+    assert_eq!(ended[0], ended[1], "on both grove versions");
 }
 
 /// A commit beside the transaction that writes what a tree which keeps
@@ -1940,6 +2087,57 @@ fn a_write_after_a_finalize_that_did_not_take_its_record_away_is_carried() {
             .unwrap()
             .expect("no mark of the engine stands");
     }
+}
+
+/// After such a finalize a Merk whose boundary was given, that no write
+/// stopped at, and that the finalize carried a subtree into: its host was
+/// rewritten with it, and its record, which holds what the Merk above had
+/// of that host when the boundary was given, was not taken away. A write
+/// of the Merk then reads the host anew, as where a write had stopped at
+/// it, and the finalize after it is no conflict: the grove is that of
+/// grove version 5 with both writes.
+#[cfg(grovedb_test_engine = "lignin")]
+#[test]
+fn a_write_of_a_given_merk_after_a_finalize_that_carried_into_it_and_kept_its_record_is_carried() {
+    let write = |db: &TempGroveDb, tx: &crate::Transaction<'_>, path: &[&[u8]], version| {
+        let item = Element::new_item(vec![9]);
+        (db.insert(path, b"k", item, None, Some(tx), version)
+            .unwrap())
+        .expect("a write");
+    };
+    let (carried, _) = roots_of(&|db, tx, version| {
+        write(db, tx, &[b"a", b"b"], version);
+        write(db, tx, &[b"a"], version);
+    });
+    let db = grove();
+    let tx = db.start_transaction();
+    let above = path(&[b"a"]);
+    let record = || {
+        super::boundary_at(db.engine(), &above, &tx)
+            .expect("a read")
+            .expect("the boundary of the Merk that was given one")
+    };
+    db.give_boundary(&above, &tx, &GROVE_V6)
+        .expect("a boundary");
+    let before = commitment_of(&db, EMPTY, b"a", &tx);
+    assert_eq!(record().under, Some(before));
+    write(&db, &tx, &[b"a", b"b"], &GROVE_V6);
+    assert!(!record().stopped, "no write stopped at the Merk above");
+    let failed =
+        crate::engine::lignin::failing_to_take_a_mark_off(|| db.finalize(&tx, &GROVE_V6).unwrap());
+    failed.expect_err("the engine does not take its mark off");
+    let rewritten = commitment_of(&db, EMPTY, b"a", &tx);
+    assert_ne!(rewritten, before, "the finalize rewrote the host");
+    let kept = record();
+    assert!(kept.given && !kept.stopped && kept.carried, "{kept:?}");
+    write(&db, &tx, &[b"a"], &GROVE_V6);
+    assert_eq!(record().under, Some(rewritten));
+    (db.finalize(&tx, &GROVE_V6).unwrap()).expect("the finalize after the second write");
+    assert_eq!(
+        db.root_hash(Some(&tx), &GROVE_V6).unwrap().unwrap(),
+        carried
+    );
+    (db.commit_transaction(tx).unwrap()).expect("no mark of the engine stands");
 }
 
 /// On such an engine: a group that stops below two hosts has both marked

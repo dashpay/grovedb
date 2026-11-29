@@ -507,6 +507,9 @@ impl<E: Engine> GroveDb<E> {
             records[keyspace as usize - 1].push((key, value));
         }
         let [data, aux, roots, meta] = records;
+        // The source is read: it is the caller's, and may have stopped a
+        // write.
+        self.refuse_over_a_stop(transaction, grove_version)?;
         // A boundary is a record of a transaction that is not finalized,
         // which no dump is made of. Loaded, it would say what the subtree
         // is opened by in the place of the element. Its key is refused

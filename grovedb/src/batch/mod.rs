@@ -8075,6 +8075,9 @@ impl<E: Engine> GroveDb<E> {
             );
         }
 
+        // The callbacks have run: one of them may have stopped a write.
+        cost_return_on_error_no_add!(cost, self.refuse_over_a_stop(transaction, grove_version));
+
         // TODO: compute batch costs
         cost_return_on_error!(
             &mut cost,
@@ -8946,6 +8949,9 @@ impl<E: Engine> GroveDb<E> {
                 .settle_batch(&mut write_group, storage_batch)
                 .map_err(|e| e.into())
         );
+
+        // The callbacks have run: one of them may have stopped a write.
+        cost_return_on_error_no_add!(cost, self.refuse_over_a_stop(transaction, grove_version));
 
         // TODO: compute batch costs
         cost_return_on_error!(

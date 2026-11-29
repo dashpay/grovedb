@@ -375,6 +375,10 @@ impl<E: Engine> GroveDb<E> {
             )
         );
 
+        // The callback has run: it may have stopped a write.
+        if let Err(refused) = self.refuse_over_a_stop(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         cost_return_on_error!(
             &mut cost,
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)

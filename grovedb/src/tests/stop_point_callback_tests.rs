@@ -481,6 +481,139 @@ fn a_write_of_grove_version_5_is_refused_while_a_mark_stands() {
     groves.end_alike(carried_tx, stopped_tx, HOSTS);
 }
 
+/// A call of grove version 5 has its callbacks noted nowhere, and its
+/// caller may write the transaction from inside one. A write of grove
+/// version 6 there stops and puts a mark that was not there when the call
+/// began. The call would then put what it holds over that write and carry
+/// a root of its own to the root of the grove, while the boundary keeps
+/// the root of the write that stopped: where the call puts back what the
+/// subtree held, the host is as it was, and a finalize would name the
+/// stopped write's root over what the call stored. So a call that runs
+/// code of its caller asks for marks once more when that code has run:
+/// it is refused, with nothing of it applied, and says that the
+/// transaction is not finalized. The grove is the one grove version 5
+/// leaves after the write of the callback alone.
+#[test]
+fn a_call_of_grove_version_5_is_refused_where_its_callback_stopped_a_write() {
+    let not_finalized = |result: &Result<(), Error>| {
+        matches!(
+            result,
+            Err(Error::NotFinalized(asked))
+                if *asked == crate::propagation::A_WRITE_THAT_CARRIES_TO_THE_ROOT
+        )
+    };
+    let callbacks = [
+        "for the flags of a batch",
+        "for a removal of a batch",
+        "between the segments of a partial batch",
+        "for a removal of a delete",
+    ];
+    for callback in callbacks {
+        let groves = Groves::built_by(build);
+        let carried_tx = groves.carried.start_transaction();
+        let stopped_tx = groves.stopped.start_transaction();
+        let stopped = &groves.stopped;
+        let b: &[&[u8]] = &[b"a", b"b"];
+        let called = Cell::new(0);
+        let stop = || {
+            if called.replace(called.get() + 1) == 0 {
+                (stopped.insert(
+                    b,
+                    b"i",
+                    item(b"another"),
+                    None,
+                    Some(&stopped_tx),
+                    &GROVE_V6,
+                ))
+                .unwrap()
+                .expect("a write of grove version 6 from inside the callback");
+            }
+        };
+        let refused = match callback {
+            "for the flags of a batch" => stopped
+                .apply_batch_with_element_flags_update(
+                    vec![insert(ROOT, b"f", flagged(b"a longer value"))],
+                    None,
+                    |_: &StorageCost, _: Option<ElementFlags>, _: &mut ElementFlags| {
+                        stop();
+                        Ok(false)
+                    },
+                    not_sectioned,
+                    Some(&stopped_tx),
+                    &GROVE_V5,
+                )
+                .unwrap(),
+            "for a removal of a batch" => stopped
+                .apply_batch_with_element_flags_update(
+                    vec![QualifiedGroveDbOp::delete_op(vec![], b"f".to_vec())],
+                    None,
+                    flags_as_they_are,
+                    |flags: &mut ElementFlags, key_bytes: u32, value_bytes: u32| {
+                        stop();
+                        not_sectioned(flags, key_bytes, value_bytes)
+                    },
+                    Some(&stopped_tx),
+                    &GROVE_V5,
+                )
+                .unwrap(),
+            // The first segment puts back what the subtree holds, which
+            // leaves the host of the subtree as it was.
+            "between the segments of a partial batch" => stopped
+                .apply_partial_batch(
+                    vec![insert(b, b"i", item(b"in b"))],
+                    None,
+                    |_, _| {
+                        stop();
+                        Ok(vec![])
+                    },
+                    Some(&stopped_tx),
+                    &GROVE_V5,
+                )
+                .unwrap(),
+            _ => stopped
+                .delete_with_sectional_storage_function(
+                    ROOT.into(),
+                    b"f",
+                    None,
+                    Some(&stopped_tx),
+                    &mut |flags: &mut ElementFlags, key_bytes: u32, value_bytes: u32| {
+                        stop();
+                        not_sectioned(flags, key_bytes, value_bytes)
+                    },
+                    &GROVE_V5,
+                )
+                .unwrap(),
+        };
+        assert!(called.get() > 0, "the caller was called {callback}");
+        assert!(not_finalized(&refused), "{callback}: {refused:?}");
+        assert_eq!(
+            as_set(groves.marks(&stopped_tx)),
+            set_of(&[b]),
+            "{callback}"
+        );
+        let held = (stopped.get(b, b"i", Some(&stopped_tx), &GROVE_V6).unwrap())
+            .expect("what the callback wrote");
+        assert_eq!(held, item(b"another"), "{callback}");
+        let flagged_one = (stopped
+            .get(ROOT, b"f", Some(&stopped_tx), &GROVE_V6)
+            .unwrap())
+        .expect("what the call would have written over");
+        assert_eq!(flagged_one, flagged(b"first"), "{callback}");
+        (groves.carried)
+            .insert(
+                b,
+                b"i",
+                item(b"another"),
+                None,
+                Some(&carried_tx),
+                &GROVE_V5,
+            )
+            .unwrap()
+            .expect("the write of the callback, on grove version 5");
+        groves.end_alike(carried_tx, stopped_tx, HOSTS);
+    }
+}
+
 /// A batch asks its caller for the flags of a value it replaces while the
 /// nodes it changed are not applied: here the root Merk, which holds the
 /// host of the Merk above the write that stopped.

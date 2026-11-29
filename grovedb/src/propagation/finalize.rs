@@ -186,21 +186,11 @@ fn finalize_into<'db, E: Engine>(
     let charge = charge.insert(model.finalize().map_err(Error::MerkError)?);
     let mut pending = Pending::new();
     let batch = E::Batch::default();
-    for path in &marked {
-        // A boundary that was given and that no write stopped at has
-        // nothing to carry.
-        let stopped = |at: &Boundary| at.stopped;
-        let Some(boundary) = boundary_at(db, path, transaction)?.filter(stopped) else {
-            continue;
-        };
-        // The boundary is put as carried with the write that rewrites the
-        // host, through a handle that names the host: an engine that
-        // keeps the place of a hosted root in the host is told so there
-        // (`engine::lignin::stopped`). One that says it was carried is of
-        // a finalize that rewrote its host and failed before it took the
-        // record away: nothing is carried for it, since what it holds is
-        // of before that carry, and it is put again as it is, so that an
-        // engine which did not come to hear of the carry hears of it now.
+    // The boundary is put as carried with the write that rewrites the
+    // host, through a handle that names the host: an engine that keeps the
+    // place of a hosted root in the host is told so there
+    // (`engine::lignin::stopped`).
+    let put_as_carried = |path: &Path, boundary: &Boundary| -> Result<(), Error> {
         let carried = Boundary {
             carried: true,
             ..boundary.clone()
@@ -220,6 +210,28 @@ fn finalize_into<'db, E: Engine>(
                 Some(KeyValueStorageCost::prepaid()),
             )
             .unwrap()?;
+        Ok(())
+    };
+    // The boundaries that were given and that no write stopped at.
+    let mut given = BTreeMap::new();
+    for path in &marked {
+        let Some(boundary) = boundary_at(db, path, transaction)? else {
+            continue;
+        };
+        // A boundary that was given and that no write stopped at has
+        // nothing to carry.
+        if !boundary.stopped {
+            if !boundary.carried {
+                given.insert(path.clone(), boundary);
+            }
+            continue;
+        }
+        // One that says it was carried is of a finalize that rewrote its
+        // host and failed before it took the record away: nothing is
+        // carried for it, since what it holds is of before that carry,
+        // and it is put again as it is, so that an engine which did not
+        // come to hear of the carry hears of it now.
+        put_as_carried(path, &boundary)?;
         if let Some(left) = boundary.left.filter(|_| !boundary.carried) {
             carried_into(&mut pending, path, left, boundary.under);
         }
@@ -238,6 +250,17 @@ fn finalize_into<'db, E: Engine>(
         );
         charge.event(cost).map_err(Error::MerkError)?;
         if let Some(left) = carried? {
+            // A Merk whose boundary was given and that no write stopped at
+            // is carried here because a host in it was rewritten. Its
+            // record holds what the Merk above had of its own host when it
+            // was given, and that host is rewritten next. So the record is
+            // put as carried too: a write of the Merk after a finalize
+            // that did not come to take the record away reads the host
+            // anew, as it does where a write had stopped
+            // ([`super::stop_at`]).
+            if let Some(boundary) = given.remove(&host_path) {
+                put_as_carried(&host_path, &boundary)?;
+            }
             carried_into(&mut pending, &host_path, left, None);
             (charge.event(model.mark().map_err(Error::MerkError)?)).map_err(Error::MerkError)?;
         }
@@ -279,9 +302,9 @@ fn carry_into_hosts<'a, 'db: 'a, E: Engine>(
     let mut merk = match opened {
         Ok(merk) => merk,
         // A Merk that no write stopped at is opened by its own host. Where
-        // that host is no longer there, another commit took the Merk away
-        // with the hosts in it, as it would have taken one of them: the
-        // same conflict. A write of the transaction that removes a host
+        // that host is no longer there, or is no tree, another commit took
+        // the Merk away with the hosts in it, as it would have taken one of
+        // them: the same conflict. A write of the transaction that removes a host
         // takes the marks under it (SP6), so no finalize of one
         // transaction alone comes here. Any other failure of the open is
         // its own.

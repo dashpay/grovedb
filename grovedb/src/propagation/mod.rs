@@ -212,9 +212,10 @@ fn commitment_of_host<E: Engine>(
     })
 }
 
-/// Whether an element is under the key that hosts the subtree at `path`,
-/// as `transaction` holds it. The root Merk has no host and is always
-/// there.
+/// Whether a tree is under the key that hosts the subtree at `path`, as
+/// `transaction` holds it. An element that is no tree hosts no subtree, as
+/// no element does. The root Merk has no host and is always there. An
+/// error of the read is the read's.
 pub(crate) fn is_hosted<E: Engine>(
     db: &E,
     path: &[Vec<u8>],
@@ -228,7 +229,19 @@ pub(crate) fn is_hosted<E: Engine>(
     let storage = db
         .subtree(SubtreePath::from(refs.as_slice()), None, transaction)
         .unwrap();
-    Ok(host_commitment(&storage, key, grove_version)?.is_some())
+    let node = storage
+        .get_node(
+            key,
+            Some(&Element::value_defined_cost_for_serialized_value),
+            grove_version,
+        )
+        .unwrap()
+        .map_err(Error::MerkError)?;
+    let Some(node) = node else {
+        return Ok(false);
+    };
+    let host = Element::deserialize(node.value_as_slice(), grove_version)?;
+    Ok(host.tree_type().is_some())
 }
 
 /// The tree type of the subtree at `path`, from the element that hosts it.
@@ -601,6 +614,24 @@ impl<E: Engine> GroveDb<E> {
         grove_version: &GroveVersion,
     ) -> Result<(), Error> {
         self.refuse_inside_a_callback(transaction)?;
+        self.refuse_over_a_stop(transaction, grove_version)
+    }
+
+    /// Refuses a write of the trees through `transaction` on a grove
+    /// version whose writes carry to the root, where a mark stands in the
+    /// transaction ([`Self::refuse_a_write`], which asks this at the start
+    /// of a write).
+    ///
+    /// A write that runs code of its caller asks it once more when that
+    /// code has run and before it applies anything: the callbacks of a
+    /// batch and of a delete, and the source of a load. On those grove
+    /// versions a callback may write the transaction, and a write of it
+    /// that stops puts a mark that was not there at the start.
+    pub(crate) fn refuse_over_a_stop(
+        &self,
+        transaction: TransactionArg<'_, '_, E>,
+        grove_version: &GroveVersion,
+    ) -> Result<(), Error> {
         let Some(transaction) = transaction else {
             return Ok(());
         };
