@@ -166,6 +166,72 @@ pub(super) fn read_by_key() -> Error {
 /// compared and is hashed as the slice of its bytes.
 pub(super) type NodeKey = InlineBytes<38>;
 
+/// A map that a handle keeps by the keys of its nodes ([`NodeKey`]).
+pub(super) type ByKey<V> = HashMap<NodeKey, V, KeyHashing>;
+
+/// A set of the keys of a handle's nodes ([`NodeKey`]).
+pub(super) type KeySet = HashSet<NodeKey, KeyHashing>;
+
+/// How the maps of a handle hash the keys of its nodes: a word at a time,
+/// from a seed that the process draws once. A handle hashes a key for
+/// every node it reads, and a key of a Merk is no longer than 255 bytes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KeyHashing(u64);
+
+impl Default for KeyHashing {
+    fn default() -> Self {
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let seed = SEED.get_or_init(|| {
+            use std::hash::BuildHasher;
+            std::collections::hash_map::RandomState::new().hash_one(0u64)
+        });
+        Self(*seed)
+    }
+}
+
+impl std::hash::BuildHasher for KeyHashing {
+    type Hasher = KeyHasher;
+
+    fn build_hasher(&self) -> KeyHasher {
+        KeyHasher(self.0)
+    }
+}
+
+/// The hasher of [`KeyHashing`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KeyHasher(u64);
+
+impl KeyHasher {
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::MIX);
+    }
+}
+
+impl std::hash::Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.add(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(last));
+        }
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        let hash = self.0 ^ (self.0 >> 29);
+        hash.wrapping_mul(Self::MIX) ^ (hash >> 32)
+    }
+}
+
 /// A link of a written node: the child is named by its key.
 #[derive(Clone, Debug)]
 pub(super) struct LinkWrite {

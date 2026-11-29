@@ -176,7 +176,7 @@ mod view;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fmt,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -186,7 +186,9 @@ use grovedb_element::ElementType;
 use grovedb_storage::Error as StorageError;
 use grovedb_version::version::GroveVersion;
 
-use self::access::{Access, Child, Location, NodeKey, StoredLink, StoredNode};
+use self::access::{
+    Access, ByKey, Child, KeyHashing, KeySet, Location, NodeKey, StoredLink, StoredNode,
+};
 pub use self::feature::{aggregate_bytes, feature_bytes};
 pub use self::{
     access::{LigninEntryRefused, LigninWriter},
@@ -282,7 +284,7 @@ struct Held<'db> {
     subtree: LigninSubtree,
     mode: Mode<'db>,
     /// Where the cells of this subtree's nodes were last seen, by key.
-    hints: RefCell<HashMap<NodeKey, Location>>,
+    hints: RefCell<ByKey<Location>>,
     /// The handle each node's value was first read with, by key: that of
     /// the handle's first load of the node, and none where that load
     /// showed the transaction's own record. A node that is written with
@@ -290,12 +292,12 @@ struct Held<'db> {
     /// and not here, whether the read of its parent said it, a second load
     /// of the node or the report of a write: the caller may still hold the
     /// node as it was first loaded.
-    reads: RefCell<HashMap<NodeKey, Option<Location>>>,
+    reads: RefCell<ByKey<Option<Location>>>,
     /// The keys of the nodes that the handle loaded with the element of a
     /// tree as their value. A write that states another value for one of
     /// them is told to the batch that takes it
     /// ([`LigninSettled::over_trees`]).
-    trees: RefCell<HashSet<NodeKey>>,
+    trees: RefCell<KeySet>,
     /// Whether the writer of the handle's Merk began with no node, once
     /// the first change set of nodes was staged through the handle
     /// ([`LigninNodeStore::began_empty`]).
@@ -395,7 +397,7 @@ impl RootLeftBehind {
 /// took in since named as one. The handle shares the set with its change
 /// sets, which prepare a node by what the handle knows then.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Loose(Arc<Mutex<HashSet<Vec<u8>>>>);
+pub(super) struct Loose(Arc<Mutex<HashSet<Vec<u8>, KeyHashing>>>);
 
 impl Loose {
     pub(super) fn holds(&self, key: &[u8]) -> bool {
@@ -453,7 +455,7 @@ fn record_len(node: &StoredNode) -> Result<usize, Error> {
 
 /// Takes in that the cell of the node under `key` was seen at `location`.
 /// The key is copied only where the handle has seen no cell of the node.
-fn seen_at(hints: &mut HashMap<NodeKey, Location>, key: &[u8], location: Location) {
+fn seen_at(hints: &mut ByKey<Location>, key: &[u8], location: Location) {
     match hints.get_mut(key) {
         Some(at) => *at = location,
         None => {
@@ -507,9 +509,9 @@ impl<'db> LigninNodeStore<'db> {
                 access,
                 subtree,
                 mode,
-                hints: RefCell::new(HashMap::new()),
-                reads: RefCell::new(HashMap::new()),
-                trees: RefCell::new(HashSet::new()),
+                hints: RefCell::default(),
+                reads: RefCell::default(),
+                trees: RefCell::default(),
                 began: Cell::new(None),
                 placed: Cell::new(false),
                 path: None,
