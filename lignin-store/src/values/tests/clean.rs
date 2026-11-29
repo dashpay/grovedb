@@ -385,6 +385,47 @@ fn a_value_released_while_a_pass_runs_is_asked_for() {
 }
 
 #[test]
+fn a_rewrite_counted_but_not_reported_installed_lists_nothing_of_its_file() {
+    struct CountsAndRefuses;
+    impl ValueOwners for CountsAndRefuses {
+        type Found = ();
+        fn find(&self, _: PageId, _: ValuePointer) -> Result<Option<()>, OwnersError> {
+            Ok(Some(()))
+        }
+        fn rewrite(&self, step: PointerRewrite<'_>, (): ()) -> Result<Rewrite, OwnersError> {
+            drop(step.install(version(3)));
+            Ok(Rewrite::Refused(Refusal::Busy))
+        }
+    }
+
+    let mut store = Store::new();
+    let mut writer = store.writer();
+    let mut cleaner = store.writer();
+    let mut hold = ValueHold::new();
+    let pointers: Vec<ValuePointer> = (0..3u32)
+        .map(|at| (writer.append(&mut hold, page(1), &bytes(90, at as u8))).unwrap())
+        .collect();
+    writer.finish().unwrap();
+    store.commit();
+    store.apply(&acquired(&pointers), 1);
+    drop(hold);
+    store.apply(&released(&pointers[..1]), 2);
+    assert_eq!(store.values.released_listed(file_id(1)), (1, 1));
+
+    let cleaned = (store.values).clean(
+        file_id(1),
+        &mut cleaner,
+        &mut store.manifest,
+        &CountsAndRefuses,
+    );
+    assert!(
+        matches!(cleaned, Err(ValueStoreError::Miscounted { .. })),
+        "{cleaned:?}"
+    );
+    assert_eq!(store.values.released_listed(file_id(1)), (0, 0));
+}
+
+#[test]
 fn a_cleaned_file_outlives_the_snapshots_that_can_reach_it() {
     for (from, to) in [(1, 3), (2, 4), (1, 2), (2, 1)] {
         let mut run = started(2);
