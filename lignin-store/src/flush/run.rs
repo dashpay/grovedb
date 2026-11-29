@@ -354,7 +354,7 @@ impl WriteBack<'_> {
     }
 
     /// What a session does before it ends: writes back what it can, takes
-    /// a table checkpoint, seals the segment and closes the value-log file
+    /// a table checkpoint, seals the segments and closes the value-log file
     /// it was filling, and makes the log durable with a manifest that says
     /// so, so that the next session has no log file to write again.
     ///

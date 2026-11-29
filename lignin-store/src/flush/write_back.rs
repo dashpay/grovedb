@@ -889,13 +889,13 @@ impl<'s> WriteBack<'s> {
             }
             let age = chain_age(links, born);
             let hot = age.is_some_and(|age| files.lifetimes.is_young(age));
-            if form != Form::Run
-                && let Some(age) = age
-            {
-                files.lifetimes.ended(age);
-            }
             match self.store(files, page, frame, form, hot)? {
                 Outcome::Written(link) => {
+                    if form != Form::Run
+                        && let Some(age) = age
+                    {
+                        files.lifetimes.ended(age);
+                    }
                     links.push(link);
                     look.gap.clear();
                     let mut kept = lock(&self.state.kept);
@@ -1362,8 +1362,9 @@ impl<'s> WriteBack<'s> {
         result
     }
 
-    /// Appends one block to the segment write-back is filling, and starts
-    /// a segment first if it has none or the one it has is full.
+    /// Appends one block to the segment write-back is filling with the
+    /// blocks of young chains if `hot`, and with the others if not, and
+    /// starts a segment first if it has none or the one it has is full.
     pub(super) fn append(
         &self,
         files: &mut Files,
@@ -1475,9 +1476,9 @@ impl<'s> WriteBack<'s> {
         removed
     }
 
-    /// Seals the segment `file` if it is the one that write-back is
-    /// filling, so that the next block goes to a new segment. Returns
-    /// whether it was.
+    /// Seals the segment `file` if it is one of the two that write-back is
+    /// filling, so that the next block of its kind goes to a new segment.
+    /// Returns whether it was.
     ///
     /// A segment is not cleaned while it is written. Whoever cleans
     /// segments asks for this when the segment that is being filled holds

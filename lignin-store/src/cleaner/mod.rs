@@ -326,8 +326,8 @@
 //!
 //! **A segment is not cleaned while it is written.** Each of the two
 //! that write-back fills holds what the pages it wrote first have left
-//! behind since, and the one that takes the cleaner's copies holds copies that
-//! were superseded. A pass has such a segment sealed
+//! behind since, and each of the two that take the cleaner's copies holds
+//! copies that were superseded. A pass has such a segment sealed
 //! ([`WriteBack::seal_segment`]) once it holds
 //! [`CleanerConfig::min_segment_len`] and either its dead bytes are
 //! [`CleanerConfig::seal_dead_percent`] of the bytes of all blocks, or
