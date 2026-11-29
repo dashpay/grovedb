@@ -79,6 +79,7 @@ impl<'a> NodePage<'a> {
     /// This is how an address that a page stores is followed: the link of a
     /// parent, a hosted-root pointer, a directory entry. Such an address is
     /// exact (`tree-layout.md` S3).
+    #[inline]
     pub fn node(&self, slot: SlotId) -> Option<NodeRef<'a>> {
         let cell = self.page.cell(slot)?;
         Some(self.view(slot, cell))
@@ -87,6 +88,7 @@ impl<'a> NodePage<'a> {
     /// The node `handle` names, or `None` if the handle is no longer good
     /// here: it is of another page or another lease, or a cell has left the
     /// page since it was issued.
+    #[inline]
     pub fn resolve(&self, handle: NodeHandle) -> Option<NodeRef<'a>> {
         let good = handle.lease() == self.lease
             && handle.page() == self.id()
@@ -106,6 +108,7 @@ impl<'a> NodePage<'a> {
         }
     }
 
+    #[inline]
     fn view(&self, slot: SlotId, cell: TreeCell<'a>) -> NodeRef<'a> {
         NodeRef {
             handle: NodeHandle::new(
@@ -171,12 +174,14 @@ impl<'a> NodeRef<'a> {
     }
 
     /// The node's key.
+    #[inline]
     pub fn key(&self) -> &'a [u8] {
         self.cell.key()
     }
 
     /// The node's value, the pointer to it in the value log, or what stands
     /// for a value that is not in the value log yet.
+    #[inline]
     pub fn value(&self) -> CellValue<'a> {
         self.cell.value()
     }
@@ -188,22 +193,26 @@ impl<'a> NodeRef<'a> {
 
     /// The node's feature type with its aggregate data, as its writer
     /// encoded it (`tree-page.md` TP12).
+    #[inline]
     pub fn feature(&self) -> &'a [u8] {
         self.cell.feature()
     }
 
     /// The node's value hash.
+    #[inline]
     pub fn value_hash(&self) -> &'a Hash {
         self.cell.value_hash()
     }
 
     /// The node's key-value hash.
+    #[inline]
     pub fn kv_hash(&self) -> &'a Hash {
         self.cell.kv_hash()
     }
 
     /// One of the hashes the node stores. `None` for the hash of a child the
     /// node does not have.
+    #[inline]
     pub fn hash(&self, field: HashField) -> Option<&'a Hash> {
         self.cell.hash(field)
     }
@@ -216,6 +225,7 @@ impl<'a> NodeRef<'a> {
     /// The link to the child on `side`: the address of the child's cell, the
     /// child's hash, its heights, the length of its key and its aggregate
     /// data.
+    #[inline]
     pub fn link(&self, side: Side) -> Option<TreeLink<'a>> {
         self.cell.link(side)
     }

@@ -439,6 +439,7 @@ struct Layout {
 }
 
 impl Layout {
+    #[inline]
     fn parse(bytes: &[u8]) -> Result<Self, FormatError> {
         let truncated = |needed| FormatError::Truncated {
             needed,
@@ -610,6 +611,7 @@ impl<'a> TreeCell<'a> {
         Ok(cell)
     }
 
+    #[inline]
     pub(super) fn at_start(bytes: &'a [u8], version: FormatVersion) -> Result<Self, FormatError> {
         let layout = match version {
             FormatVersion::V1 => Layout::parse(bytes)?,
@@ -626,6 +628,7 @@ impl<'a> TreeCell<'a> {
             .try_for_each(|field| CellAddress::decode(*field).map(drop))
     }
 
+    #[inline]
     fn part(&self, start: usize, end: usize) -> &'a [u8] {
         self.bytes.get(start..end).unwrap_or_default()
     }
@@ -647,12 +650,14 @@ impl<'a> TreeCell<'a> {
     }
 
     /// The node's key.
+    #[inline]
     pub fn key(&self) -> &'a [u8] {
         self.part(self.layout.key_at, self.layout.value_at)
     }
 
     /// The node's feature type with its aggregate data, in the writer's
     /// encoding.
+    #[inline]
     pub fn feature(&self) -> &'a [u8] {
         self.part(self.layout.feature_at, self.layout.key_at)
     }
@@ -664,6 +669,7 @@ impl<'a> TreeCell<'a> {
 
     /// The node's value, the pointer to it, or what stands for a value that
     /// is not in the value log yet.
+    #[inline]
     pub fn value(&self) -> CellValue<'a> {
         match self.layout.place {
             Some(place) => CellValue::of_place(place),
@@ -701,16 +707,19 @@ impl<'a> TreeCell<'a> {
 
     /// One of the hashes the cell stores. `None` for the hash of a child the
     /// node does not have.
+    #[inline]
     pub fn hash(&self, field: HashField) -> Option<&'a Hash> {
         self.bytes.get(self.hash_at(field).ok()?..)?.first_chunk()
     }
 
     /// The node's value hash.
+    #[inline]
     pub fn value_hash(&self) -> &'a Hash {
         self.hash(HashField::Value).unwrap_or(&[0; HASH_LEN])
     }
 
     /// The node's key-value hash.
+    #[inline]
     pub fn kv_hash(&self) -> &'a Hash {
         self.hash(HashField::KeyValue).unwrap_or(&[0; HASH_LEN])
     }
@@ -721,6 +730,7 @@ impl<'a> TreeCell<'a> {
     }
 
     /// The link to the child on a side.
+    #[inline]
     pub fn link(&self, side: Side) -> Option<TreeLink<'a>> {
         let LinkAt { at, len, child } = self.layout.link(side)?;
         let (fixed, aggregate) = self

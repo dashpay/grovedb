@@ -177,6 +177,7 @@ impl<'r> PinnedPage<'r> {
     }
 
     /// The nodes of the page.
+    #[inline]
     pub fn view(&self) -> NodePage<'_> {
         NodePage::open(&self.frame, self.lease).expect("a tree page, checked when it was pinned")
     }
@@ -200,6 +201,7 @@ impl<'r> PinnedPage<'r> {
     /// handle is no longer good here ([`NodePage::resolve`]): for a reader
     /// that went from node to node inside the page and hands on the one it
     /// ended at, without asking the pool again.
+    #[inline]
     pub fn into_node(self, handle: NodeHandle) -> Option<PinnedNode<'r>> {
         self.view().resolve(handle)?;
         Some(PinnedNode {
@@ -220,12 +222,14 @@ pub struct PinnedNode<'r> {
 }
 
 impl<'r> PinnedNode<'r> {
+    #[inline]
     fn new(page: PinnedPage<'r>, slot: SlotId) -> Option<Self> {
         page.view().node(slot)?;
         Some(Self { page, slot })
     }
 
     /// The node.
+    #[inline]
     pub fn node(&self) -> NodeRef<'_> {
         self.page
             .view()
@@ -234,6 +238,7 @@ impl<'r> PinnedNode<'r> {
     }
 
     /// The node's name, to keep.
+    #[inline]
     pub fn handle(&self) -> NodeHandle {
         self.node().handle()
     }

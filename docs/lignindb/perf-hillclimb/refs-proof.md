@@ -38,3 +38,41 @@ The Mac's ratios are not those of the reference hosts: at the base the Mac's set
 | iterations 1 to 3 | 1,425 / 1,486 µs | 1,845 / 1,914 µs | 0.776 | 0.680 | 0.625 |
 
 On Linux the first three iterations leave the proof of 100 references where it was, and improve the point get. Iteration 1 saves the read of the root's value from the value log and the node's making, which on macOS cost far more than on Linux, while the cells it reads again to give its places under the reader's lease take about the pages it saves (1,458 pages asked a proof against 1,468).
+
+## Iterations on Linux
+
+From iteration 4 the changes are judged on the sandbox, 8 calls of each binary in turn.
+
+| # | Hypothesis | Change | Before (LigninDB / RocksDB, min / median of the calls' medians) | After | Profiler evidence (`perf`, Linux) | Kept |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 | The release build has no LTO, so the accessors of a cell that `lignin-tree` calls in `lignin-format` and `lignindb` calls in `lignin-tree` are not inlined across the crates, and each returns its view of a cell (an `Option<TreeCell>` of about 150 bytes) by a call to `memcpy` | `#[inline]` on the accessors of a cell and of a page that every read of a node goes through: `TreePage::cell`, `cell_at`, `from_validated`, `with_header`, the header's `read`, `slot_offset`, `u16_at`; `TreeCell::at_start`, the layout's `parse`, `key`, `feature`, `value`, `hash`, `value_hash`, `kv_hash`, `link`; `NodePage::node`, `resolve`, `view`, and `NodeRef`'s accessors; `PinnedPage::view`, `into_node`, `PinnedNode::new`, `node`, `handle` | 1,338 / 1,380 µs; RocksDB 1,798 / 1,830 µs (per-call ratio 0.749); point get 0.659; point proof 0.634 | 1,231 / 1,279 µs; RocksDB 1,783 / 1,809 µs (0.702); point get 0.609; point proof 0.622. On the Mac, 6 calls: 1,071 / 1,111 µs before, 1,029 / 1,073 µs after (ratio 0.843 to 0.816) | `memcpy` called from `NodePage::node`, `PinnedNode::node`, `Walk::find` and `PinnedNode::new` 9.6% of the run before; the three `memcpy` addresses 6.8% after, the rest from moves of `StoredNode` | yes |
+| 5 | A snapshot's read of a node pins the page of each child again to read the child's key, though the child is most often in the node's own page, which the read holds pinned | `child_keys` reads a child in the node's page from that page | 1,288 / 1,362 µs; RocksDB 1,852 / 1,900 µs (0.711) | 1,306 / 1,352 µs; RocksDB 1,822 / 1,886 µs (0.717): pages asked a proof 1,458 before, 1,138 after, point proof 0.632 to 0.600, the proof of 100 references the same | `BufferPool::get` and `unpin` 5.5% before | no: the target row did not move |
+| 6 | Every read through a snapshot opens its subtree from the snapshot's map of kept entries, under SipHash, and clones the entry it found (two `Arc`s) to resume from it | The map hashes its prefixes with `KeyHashing`, and the read resumes from the entry under the lock instead of from a clone | 1,214 / 1,241 µs; RocksDB 1,751 / 1,770 µs (0.702) | 1,206 / 1,236 µs; RocksDB 1,747 / 1,765 µs (0.698) | `LigninSnapshot::open` 3.0% self and `Operation::resume` 0.6% before | no: within noise |
+| 7 | The `StoredNode` of a read (about 500 bytes) is moved by `memcpy` through each function of the read that returns it by value | `#[inline]` on the functions it passes through in the store (`node_of`, `reissued`, `stored_node`, `with_child_keys`, `load`, `read`, `charged`, `node_inner`, `node_without_value`) | 1,274 / 1,361 µs; RocksDB 1,800 / 1,910 µs (0.714) | 1,307 / 1,364 µs; RocksDB 1,817 / 1,885 µs (0.721) | `memcpy` called from `LigninNodeStore::read`, `node_of`, `get_node_for_read`, `fetch_node_without_value` and `LigninSnapshot::node` 5.6% before | no |
+
+Iteration 4 passed the full suites: the LigninDB crates (2,143, 863 and 617 tests), Merk's suite on LigninDB (1,180), GroveDB's suite on LigninDB (4,433) and the golden corpus on LigninDB (430 of 430 traces as recorded). Iterations 5 to 7 are three in a row with no gain on the target row, which is where the hillclimb stops.
+
+## Where it stands
+
+The base and the head (iterations 1 to 4) on the sandbox, 8 calls each in turn, the settled proof of 100 references:
+
+| | LigninDB, min / median | RocksDB, min / median | Ratio (median of the calls' ratios) | Point get | Point proof |
+| --- | --- | --- | --- | --- | --- |
+| base, `42ef7f68` | 1,364 / 1,406 µs | 1,774 / 1,829 µs | 0.764 | 0.767 | 0.646 |
+| head | 1,239 / 1,278 µs | 1,759 / 1,785 µs | 0.708 | 0.645 | 0.630 |
+
+The target is 0.357 and the accept 0.594: neither is met. Proof bytes (52,586 B and 2,227 B), pages missed (5.2 a proof) and the root hash are the base's.
+
+**Why the hillclimb is stuck.** On Linux at the head, LigninDB's own share of a proof of 100 references (`perf`, the reference rows) is:
+
+- the descent of the read of each document by its key, a cell of the binary tree a level, about 20 levels, each a dependent load of memory (`Walk::find` with the cell parse inlined, `TreePage::cell_at`): about 15%;
+- the pages a proof misses in the pool of 256 MiB, 5.2 a proof, each a chain of blocks read, decompressed, applied and checked (`PageLoader::load`): 12.8%. The reads of the blocks and the copies of their payloads are about half; the checks of the page (`TreePage::decode`, `has_pending_value`) are what the format requires of a page read;
+- the read of each document's value from the value log, one `pread` each: about 7%;
+- moves of `StoredNode` and `TreeNode` between the functions of a read, and allocation: about 7% and 8%, the allocation mostly above the seam (GroveDB's paths and elements).
+
+Of the changes that cost no behavior, iterations 5 to 7 took the three largest that are left and none moved the row. The descent and the misses are what the layout and the pool's size make them.
+
+**What could still be taken, with a decision first.**
+
+1. The values of closed value-log files read through a read-only memory map instead of `pread`: the values in the cells, the costs and the answers are the same, but a read that fails on the device would end the process with `SIGBUS` instead of returning an error. About 7% of the row on Linux, more on macOS.
+2. The read advice of a chain's first block left out (`SegmentStore::will_read`): the first block is read right after the advice, so the advice for it overlaps nothing. `lignin-store`'s test `load/tests/chains.rs` holds that every block of a chain is advised, so its expectation would change. About 1% on Linux, 3% on macOS.
