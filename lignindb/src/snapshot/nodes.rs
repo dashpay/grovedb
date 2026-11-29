@@ -89,6 +89,29 @@ fn flat_or_unlinked<'a>(
 }
 
 impl Opened<'_, '_> {
+    /// The handle under the operation's lease of the node that `handle`
+    /// names, where a reader of the same version of the same database
+    /// issued `handle` under a lease of its own: the cell at the address
+    /// the handle holds, read at the operation's version, if no cell has
+    /// left its page since the handle was issued and the cell is the node
+    /// under `key`. `None` otherwise, and where the cell cannot be read:
+    /// the caller then reads the node by its key, which answers what that
+    /// read answers.
+    pub fn reissue(&self, handle: NodeHandle, key: &[u8]) -> Option<NodeHandle> {
+        let reader = self.operation.nodes();
+        // A handle of the operation's own lease is good under it as it is:
+        // it is checked where it is followed.
+        if handle.lease() == reader.lease() {
+            return Some(handle);
+        }
+        let node = reader
+            .node(handle.address(), &mut LoadBuffers::new())
+            .ok()?;
+        let node = node.node();
+        let same = node.handle().departures() == handle.departures() && node.key() == key;
+        same.then(|| node.handle())
+    }
+
     /// Shows `read` the node under `key` of the subtree's Merk, or `None`
     /// if the version has none: found from the root that the entry names,
     /// by its key (`transactions.md` RD5), or the unlinked record under

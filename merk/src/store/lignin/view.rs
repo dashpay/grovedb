@@ -14,6 +14,7 @@ use std::{
 };
 
 use grovedb_storage::Error as StorageError;
+use lignin_format::CommitVersion;
 use lignindb::{
     snapshot::{Kept, NodeWalk, Opened, Operation, ReadError, RecordWalk, Snapshot},
     txn::{ChildKeys, Column, StandIns, Subtree, Unit, WriteTxn},
@@ -22,7 +23,7 @@ use lignindb::{
 use super::{
     access::{
         column, stored_node, with_child_keys, Access, BatchPart, Child, LigninEntryRefused,
-        Location, Prefix, Seek, StoredNode, SubtreeChange, Walk, Write, Written,
+        Location, Prefix, Seek, StoredLink, StoredNode, SubtreeChange, Walk, Write, Written,
     },
     directory::keeps_flat_records,
     flat::{FlatAccess, FlatWalk},
@@ -120,6 +121,145 @@ fn remember(subtree: &Prefix, kept: &Kept) {
     });
 }
 
+/// How many sets of two node reads a thread remembers ([`LAST_READ`]).
+const READ_SETS: usize = 32;
+
+/// The longest value or flat record a remembered read holds.
+const LONGEST_REMEMBERED: usize = 2048;
+
+thread_local! {
+    /// The nodes this thread last read through a snapshot, each with what
+    /// names the read: the database, the version, the subtree, the key
+    /// and whether the value was read.
+    ///
+    /// The committed state of one version of one database does not
+    /// change, so a node read under those names is the node another read
+    /// under them finds. A read with no transaction is made on a snapshot
+    /// of its own, and the resolution of references into one tree reads
+    /// the element that holds the tree and the root of its Merk for every
+    /// reference: those reads are answered here. The places of a node that
+    /// was read through another snapshot were issued under that one's
+    /// lease, and each is issued anew under the reader's
+    /// ([`Opened::reissue`]): a read that finds one of them no longer good
+    /// reads the node by its key.
+    static LAST_READ: RefCell<LastRead> = const {
+        RefCell::new(LastRead {
+            reads: [const { None }; 2 * READ_SETS],
+            newer: [0; READ_SETS],
+        })
+    };
+}
+
+/// The node reads a thread remembers, in sets of two, with which of the
+/// two of each set was used last.
+struct LastRead {
+    reads: [Option<RememberedRead>; 2 * READ_SETS],
+    newer: [u8; READ_SETS],
+}
+
+struct RememberedRead {
+    database: u64,
+    at: CommitVersion,
+    subtree: Prefix,
+    key: Vec<u8>,
+    with_value: bool,
+    node: StoredNode,
+}
+
+/// Whether the thread remembers a read of the node under `key` of
+/// `subtree` through a snapshot of `snapshot`'s version and database.
+#[cfg(test)]
+pub(super) fn remembers_read(
+    snapshot: &Snapshot<'_>,
+    subtree: &Prefix,
+    key: &[u8],
+    with_value: bool,
+) -> bool {
+    let read = NodeRead {
+        database: snapshot.database(),
+        at: snapshot.version(),
+        subtree,
+        key,
+        with_value,
+    };
+    let set = read.set();
+    LAST_READ.with_borrow(|last| {
+        (0..2).any(|way| (last.reads[2 * set + way].as_ref()).is_some_and(|kept| read.is(kept)))
+    })
+}
+
+/// What names one read of a node through a snapshot.
+struct NodeRead<'a> {
+    database: u64,
+    at: CommitVersion,
+    subtree: &'a Prefix,
+    key: &'a [u8],
+    with_value: bool,
+}
+
+impl NodeRead<'_> {
+    fn set(&self) -> usize {
+        const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut first = [0; 8];
+        first.copy_from_slice(&self.subtree[..8]);
+        let mut hash = u64::from_le_bytes(first) ^ u64::from(self.with_value);
+        for chunk in self.key.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(MIX);
+        }
+        (hash.wrapping_mul(MIX) >> 32) as usize % READ_SETS
+    }
+
+    fn is(&self, read: &RememberedRead) -> bool {
+        read.database == self.database
+            && read.at == self.at
+            && read.with_value == self.with_value
+            && read.subtree == *self.subtree
+            && read.key == self.key
+    }
+
+    /// The node the thread remembers of this read.
+    fn remembered(&self) -> Option<StoredNode> {
+        let set = self.set();
+        let found = LAST_READ.try_with(|last| {
+            let mut last = last.try_borrow_mut().ok()?;
+            let way = (0..2).find(|way| {
+                (last.reads[2 * set + way].as_ref()).is_some_and(|read| self.is(read))
+            })?;
+            last.newer[set] = way as u8;
+            last.reads[2 * set + way]
+                .as_ref()
+                .map(|read| read.node.clone())
+        });
+        found.ok().flatten()
+    }
+
+    /// Remembers `node` as what this read found, in the place of the read
+    /// of its set that was used the longer ago.
+    fn remember(&self, node: &StoredNode) {
+        let long = |bytes: &Option<Vec<u8>>| bytes.as_ref().map_or(0, Vec::len);
+        if long(&node.value).max(long(&node.record)) > LONGEST_REMEMBERED {
+            return;
+        }
+        let set = self.set();
+        let _ = LAST_READ.try_with(|last| {
+            if let Ok(mut last) = last.try_borrow_mut() {
+                let way = 1 - usize::from(last.newer[set]);
+                last.newer[set] = way as u8;
+                last.reads[2 * set + way] = Some(RememberedRead {
+                    database: self.database,
+                    at: self.at,
+                    subtree: *self.subtree,
+                    key: self.key.to_vec(),
+                    with_value: self.with_value,
+                    node: node.clone(),
+                });
+            }
+        });
+    }
+}
+
 /// A snapshot of a LigninDB database as the store reads it: one committed
 /// version, pinned for as long as this lives (`transactions.md` RD1).
 ///
@@ -136,8 +276,13 @@ fn remember(subtree: &Prefix, kept: &Kept) {
 /// the engine, which follows it or searches by key
 /// (`Opened::follow_by_kind` of `lignindb` says when). A build that holds
 /// its reads (`lignindb/held_reads`) makes the lookup and the search
-/// beside every entry and location it takes this way. A write through it
-/// is refused with `SnapshotReadOnlyTransaction`.
+/// beside every entry and location it takes this way. A read of a node
+/// that the thread made before through a snapshot of the same version of
+/// the same database is answered with the node that read found, its
+/// places issued anew under this snapshot's lease ([`LAST_READ`]); the
+/// build that holds its reads does not make the search beside that
+/// answer. A write through it is refused with
+/// `SnapshotReadOnlyTransaction`.
 pub struct LigninSnapshot<'s> {
     snapshot: Snapshot<'s>,
     /// The subtrees that were opened, each with its entry, or with none
@@ -243,6 +388,28 @@ fn node_of(
         .map_err(unread)??;
     node.map(|node| with_child_keys(node, &mut children))
         .transpose()
+}
+
+/// `node`, which a read of the node under `key` found at the version of
+/// `opened`, with each of its places issued under the lease of `opened`
+/// ([`Opened::reissue`]), or `None` where one of them is no longer good.
+fn reissued(opened: &Opened<'_, '_>, key: &[u8], mut node: StoredNode) -> Option<StoredNode> {
+    let reissue = |location: &mut Option<Location>, key: &[u8]| match location {
+        Some(at) => opened.reissue(at.handle(), key).map(|handle| {
+            *at = Location::of(handle);
+        }),
+        None => Some(()),
+    };
+    reissue(&mut node.location, key)?;
+    for link in [&mut node.left, &mut node.right].into_iter().flatten() {
+        let StoredLink { key, location, .. } = link;
+        match key {
+            Some(key) => reissue(location, key)?,
+            None if location.is_some() => return None,
+            None => {}
+        }
+    }
+    Some(node)
 }
 
 macro_rules! walk_to {
@@ -392,7 +559,26 @@ impl Access for LigninSnapshot<'_> {
         hint: Option<Location>,
         with_value: bool,
     ) -> Result<Option<StoredNode>, Error> {
-        self.reading(subtree, |opened| node_of(opened, key, hint, with_value))
+        let read = NodeRead {
+            database: self.snapshot.database(),
+            at: self.snapshot.version(),
+            subtree,
+            key,
+            with_value,
+        };
+        let remembered = read.remembered();
+        let mut fresh = false;
+        let node = self.reading(subtree, |opened| {
+            if let Some(node) = remembered.and_then(|node| reissued(opened, key, node)) {
+                return Ok(Some(node));
+            }
+            fresh = true;
+            node_of(opened, key, hint, with_value)
+        })?;
+        if let Some(node) = node.as_ref().filter(|_| fresh) {
+            read.remember(node);
+        }
+        Ok(node)
     }
 
     fn committed_node(&self, subtree: &Prefix, key: &[u8]) -> Result<Option<StoredNode>, Error> {

@@ -1855,6 +1855,105 @@ fn a_subtree_that_is_said_not_to_be_under_a_node_keeps_its_values() {
     assert!(said.contains("twice"), "{said}");
 }
 
+/// A thread that reads a node through one snapshot after another, as reads
+/// with no transaction do, remembers what it read, and a read under the
+/// same names through another snapshot of the same version of the same
+/// database answers with that node and places of its own lease: not after
+/// a commit, not in another database, and not for a value longer than the
+/// thread keeps.
+#[test]
+fn a_thread_reads_a_node_it_read_before_from_what_it_kept_of_it() {
+    use super::super::view::remembers_read;
+
+    let write = |facade: &Facade, ops: &[(Vec<u8>, Op)]| {
+        let transaction = facade.db.begin();
+        let staged = LigninBatch::new();
+        let handle = LigninNodeStore::deferred(&transaction, ROOT, Some(&staged));
+        if handle.entry().expect("a lookup").is_none() {
+            handle.enter(TreeType::NormalTree).expect("entered");
+        }
+        let mut merk = open(handle, TreeType::NormalTree);
+        apply(&mut merk, ops);
+        drop(merk);
+        staged.apply(&transaction).unwrap().expect("a batch");
+        facade.commit(&transaction);
+    };
+    let node = |handle: &LigninNodeStore<'_>, key: &[u8]| {
+        let node = handle.get_node(key, NO_VALUE_DEFINED_COST, version());
+        node.unwrap().expect("a read").expect("a node")
+    };
+    let long = plain(500);
+    let mut ops = puts(1..60, 1);
+    ops.push((
+        long.clone(),
+        Op::Put(vec![5; 3_000], TreeFeatureType::BasicMerkNode),
+    ));
+
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            let facade = Facade::new();
+            write(&facade, &ops);
+            let key = plain(30);
+            let first = LigninSnapshot::new(facade.db.snapshot());
+            assert!(!remembers_read(first.snapshot(), &ROOT.prefix, &key, true));
+            let handle = LigninNodeStore::read_only(&first, ROOT);
+            let read = node(&handle, &key);
+            assert!(remembers_read(first.snapshot(), &ROOT.prefix, &key, true));
+            assert!(!remembers_read(first.snapshot(), &ROOT.prefix, &key, false));
+            let kept = handle.hint(&key).expect("a cell");
+            assert_eq!(kept.handle().lease(), first.snapshot().lease());
+
+            // Another snapshot of the same version: the same node, at the
+            // same cell, under the other snapshot's lease.
+            let second = LigninSnapshot::new(facade.db.snapshot());
+            let of_second = LigninNodeStore::read_only(&second, ROOT);
+            let again = node(&of_second, &key);
+            assert_eq!(again.value_as_slice(), read.value_as_slice());
+            assert_eq!(again.hash(), read.hash());
+            let links = |node: &TreeNode| {
+                let links = [true, false].into_iter().filter_map(|left| node.link(left));
+                links.map(|link| link.key().to_vec()).collect::<Vec<_>>()
+            };
+            assert_eq!(links(&again), links(&read));
+            let there = of_second.hint(&key).expect("a cell");
+            assert_ne!(there, kept);
+            assert_eq!(there.handle().address(), kept.handle().address());
+            assert_eq!(there.handle().lease(), second.snapshot().lease());
+
+            // A value longer than the thread keeps is read each time.
+            let value = node(&of_second, &long).value_as_slice().to_vec();
+            assert_eq!(value, vec![5; 3_000]);
+            assert!(!remembers_read(
+                second.snapshot(),
+                &ROOT.prefix,
+                &long,
+                true
+            ));
+
+            // After a commit the later version is read, and a snapshot from
+            // before it still reads its own.
+            write(&facade, &puts(1..60, 2));
+            let third = LigninSnapshot::new(facade.db.snapshot());
+            assert_ne!(third.snapshot().version(), first.snapshot().version());
+            assert!(!remembers_read(third.snapshot(), &ROOT.prefix, &key, true));
+            let later = node(&LigninNodeStore::read_only(&third, ROOT), &key);
+            assert_ne!(later.value_as_slice(), read.value_as_slice());
+            let before = node(&LigninNodeStore::read_only(&first, ROOT), &key);
+            assert_eq!(before.value_as_slice(), read.value_as_slice());
+
+            // Another database at the version of the first snapshot.
+            let elsewhere = Facade::new();
+            write(&elsewhere, &puts(1..60, 9));
+            let other = LigninSnapshot::new(elsewhere.db.snapshot());
+            assert_eq!(other.snapshot().version(), first.snapshot().version());
+            assert!(!remembers_read(other.snapshot(), &ROOT.prefix, &key, true));
+            let theirs = node(&LigninNodeStore::read_only(&other, ROOT), &key);
+            assert_ne!(theirs.value_as_slice(), read.value_as_slice());
+        });
+        run.join().expect("the reads");
+    });
+}
+
 /// A thread that reads a subtree through one snapshot after another, as
 /// reads with no transaction do, remembers the entry it last kept of the
 /// subtree, and what it reads is the Merk of each snapshot's version

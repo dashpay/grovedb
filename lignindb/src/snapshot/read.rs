@@ -199,6 +199,13 @@ impl<'s> Snapshot<'s> {
         self.pin.version()
     }
 
+    /// What tells the database the snapshot reads from every other open
+    /// database of the process: with [`Self::version`], what names the
+    /// committed state it reads.
+    pub fn database(&self) -> u64 {
+        self.pin.versions().id()
+    }
+
     /// The pin that keeps the version.
     pub fn pin(&self) -> &VersionPin<'s> {
         &self.pin
