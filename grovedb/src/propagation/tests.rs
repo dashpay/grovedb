@@ -114,6 +114,59 @@ fn a_commit_of_a_transaction_that_is_not_finalized_is_refused() {
     assert_eq!(db.root_hash(None, &GROVE_V6).unwrap().unwrap(), before);
 }
 
+/// A commit is given no grove version, and a write of grove version 5 is
+/// of one that has no stop points. Each asks the flag of the process
+/// whether a mark was ever put in it, and looks for the marks of its
+/// transaction only where one was: in a process that put none, the write
+/// and the commit after it read nothing for stop points, and leave the
+/// grove they leave elsewhere.
+///
+/// The tests of this binary share the flag, and this one puts a mark
+/// itself first. So the half before a mark is asked through the seam of
+/// the flag (`propagation::seam`), and a look is counted where the marks
+/// are read.
+#[test]
+fn a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none() {
+    use super::seam::{as_before_any_mark, looks_for_marks};
+
+    let stopped = grove();
+    let tx = stopped.start_transaction();
+    let item = Element::new_item(vec![9]);
+    (stopped.insert(&[b"a"], b"k", item, None, Some(&tx), &GROVE_V6))
+        .unwrap()
+        .expect("a write that stops, which puts a mark in this process");
+    assert!(matches!(
+        stopped.commit_transaction(tx).unwrap(),
+        Err(Error::NotFinalized("a commit"))
+    ));
+
+    let written_and_committed = |db: &TempGroveDb| {
+        let tx = db.start_transaction();
+        let item = Element::new_item(vec![9]);
+        let (written, for_the_write) =
+            looks_for_marks(|| db.insert(&[b"a"], b"k", item, None, Some(&tx), &GROVE_V5));
+        written.unwrap().expect("the write of grove version 5");
+        let (committed, for_the_commit) = looks_for_marks(|| db.commit_transaction(tx));
+        committed.unwrap().expect("the commit");
+        let root = db.root_hash(None, &GROVE_V5).unwrap().unwrap();
+        (for_the_write, for_the_commit, root)
+    };
+    let (for_the_write, for_the_commit, after_a_mark) = written_and_committed(&grove());
+    assert_eq!(
+        (for_the_write, for_the_commit),
+        (1, 1),
+        "where a mark was put, the write and the commit look once each"
+    );
+    let (for_the_write, for_the_commit, before_any) =
+        as_before_any_mark(|| written_and_committed(&grove()));
+    assert_eq!(
+        (for_the_write, for_the_commit),
+        (0, 0),
+        "where no mark was put, neither looks"
+    );
+    assert_eq!(before_any, after_a_mark);
+}
+
 #[test]
 fn a_write_with_no_transaction_finalizes_itself() {
     let carried = grove();

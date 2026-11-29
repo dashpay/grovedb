@@ -1072,7 +1072,7 @@ impl<E: Engine> GroveDb<E> {
         &'db self,
         transaction: Transaction<'db, E>,
     ) -> CostResult<(), Error> {
-        if let Err(error) = self.refuse_not_finalized(&transaction, "a commit") {
+        if let Err(error) = self.refuse_a_commit(&transaction) {
             return Err(error).wrap_with_cost(OperationCost::default());
         }
         self.db.commit_transaction(transaction).map_err(Into::into)

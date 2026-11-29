@@ -43,6 +43,8 @@ pub(crate) mod in_flight;
 pub(crate) mod observed;
 pub(crate) mod operations;
 pub(crate) mod record;
+#[cfg(test)]
+pub(crate) mod seam;
 #[cfg(all(test, feature = "full", grovedb_test_engine))]
 mod sequence_tests;
 #[cfg(all(test, feature = "full", grovedb_test_engine))]
@@ -120,8 +122,18 @@ pub(crate) fn writes_stop(grove_version: &GroveVersion) -> Result<bool, Error> {
 /// was given. It is never taken back. A mark is of a transaction, which is
 /// of one process, so while this says no there is no transaction with a
 /// mark, and a write of a grove version whose writes carry to the root
-/// reads nothing to learn that ([`GroveDb::refuse_a_write`]).
+/// reads nothing to learn that ([`GroveDb::refuse_a_write`]), and neither
+/// does a commit ([`GroveDb::refuse_a_commit`]).
 static A_MARK_WAS_PUT: AtomicBool = AtomicBool::new(false);
+
+/// Whether a mark was ever put in this process ([`A_MARK_WAS_PUT`]).
+fn a_mark_was_put() -> bool {
+    #[cfg(test)]
+    if seam::before_any_mark() {
+        return false;
+    }
+    A_MARK_WAS_PUT.load(Ordering::SeqCst)
+}
 
 /// Whether `path` has a segment that is longer than a key can be. No
 /// subtree is at or under such a path, so it has no boundary and no mark,
@@ -426,6 +438,8 @@ pub(crate) fn marked_under<E: Engine>(
     if names_no_subtree(path) {
         return Ok(Vec::new());
     }
+    #[cfg(test)]
+    seam::looked();
     let root = db
         .immediate_subtree(SubtreePath::empty(), transaction)
         .unwrap();
@@ -635,10 +649,24 @@ impl<E: Engine> GroveDb<E> {
         let Some(transaction) = transaction else {
             return Ok(());
         };
-        if !A_MARK_WAS_PUT.load(Ordering::SeqCst) || writes_stop(grove_version)? {
+        if !a_mark_was_put() || writes_stop(grove_version)? {
             return Ok(());
         }
         self.refuse_not_finalized(transaction, A_WRITE_THAT_CARRIES_TO_THE_ROOT)
+    }
+
+    /// Refuses the commit of a transaction that is not finalized.
+    ///
+    /// A commit is given no grove version to know by that its transaction
+    /// has no mark. It asks the flag of the process, as a write of a grove
+    /// version that carries to the root does: in a process in which no
+    /// mark was ever put it reads nothing. Elsewhere it reads the marks of
+    /// the transaction, one seek that is charged to nobody.
+    pub(crate) fn refuse_a_commit(&self, transaction: &Transaction<'_, E>) -> Result<(), Error> {
+        match a_mark_was_put() {
+            false => Ok(()),
+            true => self.refuse_not_finalized(transaction, "a commit"),
+        }
     }
 
     /// `transaction`, for a call on it that calls its caller back: the
