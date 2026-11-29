@@ -192,7 +192,7 @@ Both are the state that `Db::reopen` calls `Reopen::SegmentsNotDurable`,
 by their type, and the close's error carries no `Reopen` beside them.
 The second is what such a close answers where the cleaner lost no
 segment: so where a turn of write-back's own thread was refused the sync
-of write-back's segment, and that is all that was lost. The cause of
+of one of write-back's segments, and that is all that was lost. The cause of
 that refusal is not kept for the close.
 
 The look is two reads of what the store holds already: no operation on a

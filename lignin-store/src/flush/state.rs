@@ -348,6 +348,10 @@ pub(super) struct Rested {
 #[derive(Debug, Default)]
 pub(super) struct Files {
     pub(super) segment: Option<SegmentWriter>,
+    /// The segment that takes the blocks of pages whose chains are young
+    /// against the store's ([`Lifetimes`]): they die soon and together.
+    pub(super) hot: Option<SegmentWriter>,
+    pub(super) lifetimes: Lifetimes,
     /// The writers of segments whose sync failed. They are kept so that
     /// the blocks behind what was synced stay readable in this session.
     pub(super) failed: Vec<SegmentWriter>,
@@ -371,6 +375,49 @@ pub(super) struct Files {
     pub(super) run: Vec<u8>,
     pub(super) scratch: Vec<u8>,
     pub(super) value: Vec<u8>,
+}
+
+/// How long the chains of a store's pages last, as a mean over the chains
+/// that write-back ended with a new base image, the latest weighing most.
+///
+/// A page whose chain is much younger than that is one that commits change
+/// often, and its blocks die with the chain, soon and together. They go to
+/// a segment of their own, so that the blocks of the other pages are not
+/// left in segments that are mostly live once the young blocks have died,
+/// and the cleaner copies less. Where the chains last about alike, as in a
+/// young store, no chain is young against the others.
+#[derive(Debug, Default)]
+pub(super) struct Lifetimes {
+    /// The mean, in versions, times [`Self::WEIGHT`].
+    scaled: u64,
+}
+
+impl Lifetimes {
+    /// The weight of the mean against one chain's lifetime.
+    const WEIGHT: u64 = 64;
+    /// A chain is young when it is younger than the mean over this.
+    const YOUNG: u64 = 4;
+
+    /// A chain that lasted `age` versions has ended.
+    pub(super) fn ended(&mut self, age: u64) {
+        self.scaled = self.scaled - self.scaled / Self::WEIGHT + age.min(u64::MAX / Self::WEIGHT);
+    }
+
+    /// Whether a chain `age` versions old is young against the mean.
+    pub(super) fn is_young(&self, age: u64) -> bool {
+        u128::from(age) * u128::from(Self::YOUNG * Self::WEIGHT) < u128::from(self.scaled)
+    }
+}
+
+impl Files {
+    /// The segment write-back fills with the blocks of young chains, or
+    /// the one it fills with the others.
+    pub(super) fn writer(&mut self, hot: bool) -> &mut Option<SegmentWriter> {
+        match hot {
+            true => &mut self.hot,
+            false => &mut self.segment,
+        }
+    }
 }
 
 /// A table checkpoint with what keeps the log for it.

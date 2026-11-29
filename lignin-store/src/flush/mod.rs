@@ -300,6 +300,20 @@
 //! cleaner of a later one, as every chain is that an earlier session left
 //! with links under a newer base image.
 //!
+//! **Young chains go to a segment of their own.** Write-back fills two
+//! segments. A block of a page whose chain began much more recently than
+//! the chains of the store's pages last, as the mean over the chains a
+//! pass ended lately says, goes to the second: such a page is one that
+//! commits change often, and its blocks die with its chain, soon and
+//! together. The first takes every other block. Kept apart, the blocks
+//! that die soon leave segments that are nearly all dead, which are given
+//! back with little to move, and the blocks that live long are not left in
+//! segments that are mostly live once the others have died around them,
+//! which the cleaner would copy to give back their dead bytes. Where the
+//! chains last about alike, as in a young store, no chain is young and
+//! the second segment takes nothing. Which segment a block goes to changes
+//! nothing a reader is given.
+//!
 //! # Deferral
 //!
 //! Where every turn writes every page that waits, a page that every

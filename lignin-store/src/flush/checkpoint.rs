@@ -634,9 +634,8 @@ impl<'s> WriteBack<'s> {
     /// checkpoint is installed in this session any more.
     fn fail_segment(&self) {
         let mut files = lock(&self.state.files);
-        if let Some(writer) = files.segment.take() {
-            files.failed.push(writer);
-        }
+        let writers = [files.segment.take(), files.hot.take()];
+        files.failed.extend(writers.into_iter().flatten());
         count(&self.state.counters.segment_syncs_failed, 1);
         self.state.segments_failed.store(true, Ordering::Release);
     }
@@ -708,7 +707,7 @@ impl<'s> WriteBack<'s> {
                 born: newest.version,
             });
         }
-        let location = self.append_image(files, page)?;
+        let location = self.append_image(files, page, false)?;
         match table.consolidate(page, through, location) {
             Ok(version) => {
                 self.linked_image(files, page, version, location, true);
