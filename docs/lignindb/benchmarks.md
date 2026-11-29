@@ -29,7 +29,7 @@ harness runs on a thread with a 64 MiB stack.
 Times on the project's machines:
 
 - Apple M4 Max: about six minutes when the machine is quiet.
-- Linux x86_64 box (strixbox): one to two hours, because its CPU weight is
+- Linux x86_64 box: one to two hours, because its CPU weight is
   deliberately low and its I/O is shared.
 
 `--perf` attaches `perf stat -e instructions:u` to the measuring thread: a time
@@ -816,13 +816,13 @@ The values below are medians, on the reference workload.
 
 - **Apple M4 Max:** three runs at `d7a932fb`, made only while the machine's
   one-minute load was under 10.
-- **Linux x86_64 box (strixbox):** two runs, at `33eb751f` and `d7a932fb`.
+- **Linux x86_64 box:** two runs, at `33eb751f` and `d7a932fb`.
   These commits measure RocksDB identically on Linux. The box's CPU weight is
   deliberately low, and its storage is shared with other jobs (I/O pressure
   "full" 30 to 50%). Its wall times are therefore dominated by waiting, and
   its stable measure is the user-space instructions per sample.
 
-| Row | M4 Max | strixbox wall | strixbox instructions | Plan (M5 Ultra) |
+| Row | M4 Max | Linux box wall | Linux box instructions | Plan (M5 Ultra) |
 | --- | --- | --- | --- | --- |
 | Bulk load of 1M | 236 to 240 s | 5,031 and 13,552 s | 2.83 × 10¹² | 138 to 151 s |
 | Wall time per transition (create at size) | 210 to 215 µs | 266 and 510 µs | 2.59 and 2.64 M | 298 µs |
@@ -839,7 +839,7 @@ The values below are medians, on the reference workload.
 | Checkpoint, right after the load | 9.7 to 11.6 ms | 66.9 and 68.2 ms | 632 and 887 k | |
 | Reopen | 7.4 to 8.4 ms | 94.6 and 90.0 ms | 95.3 and 94.1 M | 31 ms |
 
-On strixbox, `perf` was dropped from the second run's bulk-load row after
+On the Linux box, `perf` was dropped from the second run's bulk-load row after
 one of its 50,000 enable/disable round trips timed out under the box's load.
 The row then reports no instructions rather than a partial count.
 
@@ -852,7 +852,7 @@ How well the runs agree, within 10%:
     the reopen after a flush, and the cold point get. They differ by 11 to 27%.
   - One run started while the five-minute load was 16, and it is the high one
     in every pair it misses.
-- **strixbox.** Wall time agrees on 5 of 19 rows. Instructions per sample
+- **The Linux box.** Wall time agrees on 5 of 19 rows. Instructions per sample
   agree on 15 of 16 rows, most within 2%. The miss is the checkpoint right
   after the load (+40%), which copies the live log, whose length at that
   moment varies.

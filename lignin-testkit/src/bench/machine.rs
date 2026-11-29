@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 /// The machine a run was made on.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
-    /// A label given on the command line, such as `strixbox`.
+    /// A label given on the command line, such as `linux-box`.
     pub label: Option<String>,
     /// `std::env::consts::OS`.
     pub os: String,

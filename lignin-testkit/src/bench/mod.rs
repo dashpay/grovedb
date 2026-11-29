@@ -187,7 +187,7 @@ pub struct RunOptions {
     /// The engines, measured one after another; RocksDB first, so the
     /// others' ratios have a base.
     pub engines: Vec<EngineChoice>,
-    /// A label for the machine, such as `strixbox`.
+    /// A label for the machine, such as `linux-box`.
     pub machine_label: Option<String>,
     /// The commit to report; found with `git` when not given.
     pub commit: Option<String>,
