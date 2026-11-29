@@ -8,10 +8,11 @@ for a load into the buffer pool (`PoolStats::loads`, counted at
 
 ## How it is measured
 
-Every number here is from strixbox (AMD Ryzen AI Max+ 395, 28 threads, a
-shared machine, its load named with each run), with the kept state of
-`docs/lignindb/scoring-run.md` section 11, host B, built once by the base
-binary on `/dev/shm`:
+The numbers of the iterations are from a shared development machine (AMD
+Ryzen AI Max+ 395, 28 threads, its load named with each run), over the kept
+state of `docs/lignindb/scoring-run.md` section 11, host B, built once by
+the base binary on a memory file system. Those of the gate run are from
+rented hosts ([below](#the-gate-run)). The iterations' calls:
 
 ```sh
 W="--churn 100000 --creates 200000 --updates 200000 --deletes 200000"
