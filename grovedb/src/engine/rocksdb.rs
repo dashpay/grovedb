@@ -232,8 +232,12 @@ impl Engine for RocksDbEngine {
     fn commit_transaction(&self, transaction: Tx<'_>) -> CostResult<(), Error> {
         // A transaction that is not finalized is refused here too, for a
         // commit that is made past `GroveDb::commit_transaction`. It is
-        // over, as after any commit that fails.
-        if let Err(refused) = super::finalized(self, &transaction) {
+        // over, as after any commit that fails. A snapshot is read-only,
+        // which the storage says of its commit: it is not asked for marks
+        // first.
+        if !transaction.is_snapshot_read()
+            && let Err(refused) = super::finalized(self, &transaction)
+        {
             return Err(refused).wrap_with_cost(OperationCost::default());
         }
         self.storage.commit_transaction(transaction)

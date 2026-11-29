@@ -190,6 +190,34 @@ fn a_commit_through_the_engine_of_a_transaction_that_is_not_finalized_is_refused
     assert_eq!(ended[0], ended[1]);
 }
 
+/// A snapshot is read-only, and the commit of one says so. The engine
+/// says it before it looks for marks, also in a process that put one: the
+/// answer of that commit is the storage's, whatever a look for marks
+/// would have met.
+#[test]
+fn the_commit_of_a_snapshot_by_the_engine_says_read_only_and_looks_for_no_mark() {
+    use super::seam::looks_for_marks;
+    use crate::engine::Engine;
+
+    let db = grove();
+    let tx = db.start_transaction();
+    let item = Element::new_item(vec![9]);
+    (db.insert(&[b"a"], b"k", item, None, Some(&tx), &GROVE_V6))
+        .unwrap()
+        .expect("a write that stops, which puts a mark in this process");
+    drop(tx);
+    let snapshot = db.engine().start_snapshot_read_transaction();
+    let (refused, looks) = looks_for_marks(|| db.engine().commit_transaction(snapshot).unwrap());
+    assert!(
+        matches!(
+            refused,
+            Err(grovedb_storage::Error::SnapshotReadOnlyTransaction(_))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(looks, 0, "the engine looked for marks first");
+}
+
 /// A commit is given no grove version, and a write of grove version 5 is
 /// of one that has no stop points. Each asks the flag of the process
 /// whether a mark was ever put in it, and looks for the marks of its

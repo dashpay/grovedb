@@ -347,9 +347,12 @@ impl<E: Engine> GroveDb<E> {
         // until a finalize, in its root key and in what it counts or sums:
         // a tree is held to it once it is carried. A mark at or under the
         // key says that a tree is there, so this is asked before the look
-        // at what is there, and the refusal reads no element.
+        // at what is there, and the refusal reads no element. A grove
+        // version whose writes carry to the root has no mark to ask for,
+        // and no path is made for the question.
         if let Some(transaction) = transaction
             && element.is_any_tree()
+            && cost_return_on_error_no_add!(cost, crate::propagation::writes_stop(grove_version))
         {
             let mut tree = subtree_path.to_vec();
             tree.push(key.to_vec());
