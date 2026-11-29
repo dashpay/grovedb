@@ -246,3 +246,252 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | A finalize whose batch the engine refuses, and a removal whose marks the engine does not take, return what the engine charged, leave the marks, and are put right by a second finalize or a rollback | `a_finalize_that_fails_returns_what_it_was_charged_and_is_made_again`, `a_removal_whose_marks_are_not_taken_returns_what_the_engine_charged_and_is_rolled_back` |
 | A root hash, a proof and a verification look for no mark on a grove version that carries to the root, and a commit does | `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
 | The engine's marks follow the boundaries where a step fails: a finalize made again, a group that is not applied, a write after a record that says it was carried (LigninDB) | `a_finalize_that_is_made_again_has_the_engine_take_the_marks_off_that_it_kept`, `a_group_that_is_not_applied_leaves_no_mark_of_the_engine`, `a_write_after_a_record_that_says_it_was_carried_has_its_host_marked_again` |
+
+**Planted faults.** A test that cannot fail holds nothing, so 202 faults were put into the code that this document describes, one at a time, and the tests that are to notice each were run on it, on RocksDB, and on LigninDB where the fault is of that engine or of both. A fault counts as found only where a test fails by its own assertion; a build that fails is no finding. Each of them is found, by the tests the second column names (the first two where there are more). The 98 faults of the rules of the cost model are in [cost-model.md](cost-model.md), section 16.7.
+
+**The boundary, the marks, the finalize and the refusals.**
+
+| Fault | Tests that fail |
+| --- | --- |
+| A write that stops leaves no mark | `a_commit_beside_that_lands_inside_a_call_ends_as_on_grove_version_5`, `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, and 21 more |
+| A mark is charged a seek | `sp3_a_write_is_charged_the_root_of_its_stop_point_and_nothing_for_the_mark` |
+| The read of a host at an open is charged on grove version 6 | `sp1_a_write_is_charged_nothing_above_its_stop_point`, `sp2_a_reference_and_its_finalize_cost_what_grove_version_5_charges_less_the_reads_of_hosts`, and 5 more |
+| A Merk whose host is behind is opened by its host | `a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict`, `a_host_is_rewritten_by_a_removal_beside_it_after_the_merks_under_it_were_emptied`, and 5 more |
+| The walk carries past its stop point | `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, `a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict`, and 17 more |
+| The stop point is the changed subtree whatever is above it | `sp5_a_write_below_an_indexed_tree_carries_to_the_primary_and_stops_there`, `sp5_a_write_under_an_indexed_tree_has_its_stop_point_at_the_primary` |
+| A finalize takes the shortest path first | `a_proof_is_refused_before_the_finalize_and_is_that_of_grove_version_5_after_it`, `a_write_stops_and_a_finalize_gives_the_root_hash_of_the_writes_carried_one_by_one`, and 1 more |
+| A finalize leaves the marks | `a_boundary_that_says_it_was_carried_is_removed_and_not_carried_again`, `a_boundary_that_was_given_and_not_written_is_removed_by_a_finalize`, and 20 more |
+| A finalize carries a root hash of its own making | `a_commit_beside_that_lands_inside_a_call_ends_as_on_grove_version_5`, `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, and 10 more |
+| A finalize carries no root key | `a_commit_beside_that_lands_inside_a_call_ends_as_on_grove_version_5`, `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, and 16 more |
+| A finalize carries no aggregate | `fz4_a_finalize_adds_and_removes_no_bytes_whatever_the_writes_did`, `sp1_a_write_and_its_finalize_cost_what_grove_version_5_charges_less_the_reads_of_hosts` |
+| A finalize returns no cost | `fz1_the_charge_of_a_finalize_is_no_part_of_a_write`, `fz2_a_host_of_many_changed_merks_is_rewritten_once_deepest_first` |
+| A root hash is answered of a transaction that is not finalized | `a_write_stops_and_a_finalize_gives_the_root_hash_of_the_writes_carried_one_by_one`, `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
+| A commit is taken of a transaction that is not finalized | `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, `a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict`, and 2 more |
+| A proof through a transaction that is not finalized is not refused as such | `a_proof_is_refused_before_the_finalize_and_is_that_of_grove_version_5_after_it`, `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
+| A verification of a transaction that is not finalized is not refused | `a_proof_is_refused_before_the_finalize_and_is_that_of_grove_version_5_after_it`, `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
+| A write with no transaction does not finalize before its commit: the dispatcher ends it as one that carries to the root | `a_page_after_a_local_offset_judges_a_row_that_is_a_tree_by_what_the_tree_holds`, `a_removal_whose_marks_are_not_taken_returns_what_the_engine_charged_and_is_rolled_back`, and 1 more |
+| A boundary is given with no mark | `a_boundary_that_was_given_and_not_written_is_removed_by_a_finalize`, `a_write_of_grove_version_5_is_refused_while_a_boundary_that_was_given_stands` |
+| A write of a subtree whose boundary was given puts the mark again | `a_write_of_a_child_and_a_write_of_an_ancestor_end_side_by_side` |
+| A finalize carries a boundary that was carried | `a_boundary_that_says_it_was_carried_is_removed_and_not_carried_again` |
+| The LigninDB engine does not mark a host that a group leaves behind | `a_group_that_is_not_applied_leaves_no_mark_of_the_engine`, `a_host_is_rewritten_by_a_removal_beside_it_after_the_merks_under_it_were_emptied`, and 1 more |
+| The LigninDB engine keeps its mark on a host that a finalize rewrote | `a_commit_beside_that_lands_inside_a_call_ends_as_on_grove_version_5`, `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, and 22 more |
+| The node of a host that a finalize rewrote names none of the Merks it hosts | `a_commit_beside_that_lands_inside_a_call_ends_as_on_grove_version_5`, `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, and 16 more |
+| The LigninDB engine keeps its mark on a host that is removed | `a_batch_that_removes_a_tree_takes_the_marks_at_and_under_it`, `a_clear_takes_the_marks_under_the_merk_it_clears_and_leaves_its_own`, and 6 more |
+| A boundary is written without whether it was carried | `a_boundary_is_read_as_it_was_written`, `a_boundary_that_says_it_was_carried_is_removed_and_not_carried_again`, and 24 more |
+| The key of a mark has no length before a segment | `the_key_of_a_mark_names_its_path_and_begins_the_keys_under_it` |
+| A finalize on a grove version with no finalize carries | `a_grove_version_whose_writes_carry_to_the_root_finalizes_nothing` |
+
+**The two ways of carrying, one function each.**
+
+| Fault | Tests that fail |
+| --- | --- |
+| The walk of one operation that stops is sent to the walk that carries to the root | `a_clear_of_a_merk_that_was_written_stops_at_it`, `a_clear_takes_the_marks_under_the_merk_it_clears_and_leaves_its_own`, and 49 more |
+| The walk of a batch that stops is sent to the walk that carries to the root | `a_batch_after_a_finalize_stops_again`, `a_batch_into_an_indexed_tree_inside_an_entry_stops_at_the_outermost_primary`, and 35 more |
+| A Merk is opened as on a grove version that carries to the root where writes stop | `a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict`, `a_host_is_rewritten_by_a_removal_beside_it_after_the_merks_under_it_were_emptied`, and 11 more |
+| The stop points of a batch that stops are those of one that carries to the root | `a_batch_after_a_finalize_stops_again`, `a_batch_into_an_indexed_tree_inside_an_entry_stops_at_the_outermost_primary`, and 36 more |
+| The end of the Merk cache of a write that stops carries to the root | `a_delete_of_a_tree_takes_the_referrers_of_what_was_put_in_it_since_the_last_finalize`, `a_merk_is_opened_through_a_cached_parent_by_what_its_boundary_names`, and 2 more |
+| The Merk cache opens a Merk through a cached parent as on a grove version that carries, where writes stop | `a_merk_is_opened_through_a_cached_parent_by_what_its_boundary_names`, `a_merk_opened_through_a_cached_parent_is_charged_as_one_opened_by_its_own_path_and_root`, and 1 more |
+| A batch opens a Merk as on a grove version that carries, where writes stop | `a_batch_is_charged_nothing_above_its_stop_points`, `a_batch_of_one_write_is_charged_what_the_write_is_charged_alone`, and 4 more |
+| A batch opens a Merk under an element it has read as on a grove version that carries, where writes stop | `the_emptiness_check_of_a_removal_is_charged_alike_whether_the_host_is_behind_or_not` |
+
+**Batches.**
+
+| Fault | Tests that fail |
+| --- | --- |
+| The tree cache of an apply leaves no Merk at its stop point | `a_batch_after_a_finalize_stops_again`, `a_batch_into_an_indexed_tree_inside_an_entry_stops_at_the_outermost_primary`, and 33 more |
+| A batch leaves a Merk at its stop point where it has an operation at the element that hosts it, or at one above | `a_batch_that_writes_under_a_tree_it_puts_or_removes_is_refused_as_before`, `a_batch_under_an_entry_of_an_indexed_tree_is_carried_to_its_primary`, and 5 more |
+| A batch takes no mark with a host it removes or writes over | `a_batch_that_puts_an_item_over_a_tree_takes_the_marks_at_and_under_it`, `a_batch_that_removes_a_tree_takes_the_marks_at_and_under_it`, and 3 more |
+| A batch opens a Merk by what its host names, behind or not | `a_merk_is_opened_at_one_charge_whether_its_host_is_behind_or_not`, `a_rollback_to_a_savepoint_takes_the_marks_of_the_batches_after_it`, and 3 more |
+| A batch carries a tree that keeps its data flat into its element | `an_append_to_a_tree_that_keeps_its_data_flat_stops_at_the_tree` |
+| The secondaries of an indexed tree are opened by the roots its element names, behind or not | `a_batch_under_an_entry_of_an_indexed_tree_is_carried_to_its_primary`, `an_insert_into_an_indexed_tree_and_a_delete_from_it_stop_at_its_primary` |
+| A move is taken while a mark stands at or under what it names | `a_move_from_a_key_that_a_write_stopped_under_waits_for_the_finalize` |
+| The walk of a batch ends at the first level it has no operation at | `a_batch_runs_its_operations_at_every_level_above_a_stop_point`, `a_batch_with_no_transaction_finalizes_itself`, and 2 more |
+| Whether a tree that keeps its data flat is empty is asked of its element, behind or not | `a_tree_that_keeps_its_data_flat_is_empty_by_the_counts_it_was_left_with` |
+| A batch is charged the read of a host at an open | `a_batch_is_charged_nothing_above_its_stop_points`, `a_batch_of_one_write_is_charged_what_the_write_is_charged_alone`, and 1 more |
+| A carry into a tree takes the marks at and under it | `a_batch_that_carries_into_a_tree_takes_no_mark_under_it` |
+| The plan of the backward references asks the element of a removed tree whether its Merk has a node, behind or not | `the_removal_of_a_tree_looks_at_what_an_earlier_batch_put_in_it` |
+| A batch asks the element of a removed tree whether its Merk has a node, behind or not | `the_removal_of_a_tree_by_a_partial_batch_looks_at_what_an_earlier_batch_put_in_it` |
+| A Merk under an element the batch has read is opened by the root that element names, behind or not | `the_emptiness_check_of_a_removal_is_charged_alike_whether_the_host_is_behind_or_not` |
+| A batch carries a Merk itself where it has an operation at the element that hosts it, and not at one above | `a_batch_that_writes_under_a_tree_it_puts_or_removes_is_refused_as_before` |
+| A batch that changes the root Merk is charged for its root | `a_batch_of_one_write_is_charged_what_the_write_is_charged_alone`, `a_batch_that_changes_the_root_merk_is_not_charged_for_its_root` |
+| A tree that keeps its data flat is left at its stop point where the batch has an operation at its host | `an_append_under_a_tree_the_batch_removes_is_refused_as_before` |
+
+**The operations that are no batches.**
+
+| Fault | Tests that fail |
+| --- | --- |
+| SP6 of a delete: the marks of a deleted host are left. | `a_delete_and_a_drop_of_a_tree_that_keeps_its_data_flat_take_its_mark`, `a_delete_of_a_tree_takes_the_marks_at_and_under_it`, and 3 more |
+| SP6 of an insert: the marks of a host that was written over are left. | `an_insert_of_a_tree_over_a_tree_takes_the_boundary_of_the_one_it_replaces`, `an_insert_over_a_tree_takes_the_marks_at_and_under_it` |
+| SP6 of a clear: the marks under the cleared Merk are left. | `a_clear_takes_the_marks_under_the_merk_it_clears_and_leaves_its_own` |
+| SP6 of a drop: the marks of the dropped subtree are left. | `a_delete_and_a_drop_of_a_tree_that_keeps_its_data_flat_take_its_mark`, `a_drop_of_a_flat_subtree_takes_the_marks_at_and_under_it` |
+| The Merk cache leaves no Merk at its stop point. | `a_delete_of_a_tree_takes_the_referrers_of_what_was_put_in_it_since_the_last_finalize`, `a_merk_is_opened_through_a_cached_parent_by_what_its_boundary_names`, and 3 more |
+| The Merk cache opens a Merk by what its host names, behind or not. | `a_merk_is_opened_through_a_cached_parent_by_what_its_boundary_names`, `a_merk_that_has_a_boundary_is_opened_through_a_cached_parent_with_no_read_of_its_host` |
+| A write of a flat tree never stops at the tree. | `a_batch_begins_its_appends_from_what_a_write_that_stopped_left`, `a_clear_of_a_tree_that_keeps_its_data_flat_stops_at_the_tree`, and 5 more |
+| A write of a flat tree takes the counts of its element, behind or not. | `a_batch_begins_its_appends_from_what_a_write_that_stopped_left`, `a_clear_of_a_tree_that_keeps_its_data_flat_stops_at_the_tree`, and 2 more |
+| A read of a flat tree takes the counts of its element, behind or not. | `a_clear_of_a_tree_that_keeps_its_data_flat_stops_at_the_tree`, `a_rollback_to_a_savepoint_takes_back_the_counts_an_append_left`, and 1 more |
+| The entries of a flat tree are those of its element, behind or not. | `a_clear_of_a_tree_that_keeps_its_data_flat_stops_at_the_tree`, `a_delete_and_a_drop_of_a_tree_that_keeps_its_data_flat_take_its_mark`, and 2 more |
+| Whether a Merk is populated is asked of its host, behind or not. | `a_delete_of_a_tree_takes_the_referrers_of_what_was_put_in_it_since_the_last_finalize`, `an_insert_over_a_tree_is_refused_for_what_was_put_in_it_since_the_last_finalize` |
+| The root of a secondary is the one the element names, behind or not. | `the_ranking_of_an_indexed_tree_is_read_as_a_write_that_stopped_left_it` |
+| Nothing is refused while a mark stands. | `a_conversion_to_a_big_sum_tree_is_refused_while_a_mark_stands_at_or_under_the_tree`, `a_dump_is_refused_while_a_mark_stands_at_or_under_the_subtree`, and 5 more |
+| A loaded boundary is taken. | `a_load_refuses_a_dump_that_holds_the_boundary_of_a_stop_point` |
+| A clear of a flat tree carries the tree into its element. | `a_clear_of_a_tree_that_keeps_its_data_flat_stops_at_the_tree` |
+| The Merk cache charges the read of a host at an open | `a_merk_opened_through_a_cached_parent_is_charged_as_one_opened_by_its_own_path_and_root` |
+| A write of a tree that keeps its data flat is charged the read of its element | `the_read_of_the_element_of_a_tree_at_its_open_is_charged_nothing` |
+| `is_empty_tree` takes the entries of a flat tree from its element. | `a_clear_of_a_tree_that_keeps_its_data_flat_stops_at_the_tree`, `an_append_stops_at_the_tree_and_the_tree_is_read_as_the_append_left_it` |
+| A delete takes them from the element. | `a_delete_and_a_drop_of_a_tree_that_keeps_its_data_flat_take_its_mark`, `a_tree_that_was_appended_to_since_the_last_finalize_is_not_deleted_as_an_empty_one` |
+| The operation built for a delete takes them from the element. | `a_tree_that_was_appended_to_since_the_last_finalize_is_not_deleted_as_an_empty_one` |
+| An insert over a tree asks its element whether it is populated. | `an_insert_over_a_tree_is_refused_for_what_was_put_in_it_since_the_last_finalize` |
+| A delete of a tree asks its element whether it is populated. | `a_delete_of_a_tree_takes_the_referrers_of_what_was_put_in_it_since_the_last_finalize` |
+| The ranking reads open a secondary by the root its element names. | `the_ranking_of_an_indexed_tree_is_read_as_a_write_that_stopped_left_it` |
+| The page after an offset enters the secondary at the root its element names. | `the_ranking_of_an_indexed_tree_is_read_as_a_write_that_stopped_left_it` |
+| An indexed tree element that names its roots is put over a marked tree. | `an_insert_of_an_indexed_tree_that_names_its_roots_is_refused_while_a_mark_stands_at_the_tree` |
+| The repair of the secondaries is not refused. | `a_repair_of_the_secondaries_is_refused_while_a_mark_stands_at_the_indexed_tree` |
+| The conversion is not refused. | `a_conversion_to_a_big_sum_tree_is_refused_while_a_mark_stands_at_or_under_the_tree` |
+| The cache stops a Merk under an indexed tree at itself. | `the_cache_refuses_a_merk_at_or_under_an_indexed_tree_as_it_does_on_grove_version_5` |
+| The cache stops the primary of an indexed tree, with no row written. | `the_cache_refuses_a_merk_at_or_under_an_indexed_tree_as_it_does_on_grove_version_5` |
+
+**A page with no room (LigninDB).**
+
+| Fault | Tests that fail |
+| --- | --- |
+| A group refused for a page with no room is not applied again | `a_batch_that_stops_at_two_merks_grows_a_root_in_a_page_with_no_room`, `a_batch_that_stops_under_the_node_above_another_element_grows_a_root_in_a_page_with_no_room`, and 3 more |
+| The node store does not tell a page with no room from any other refusal | `a_write_that_stops_grows_a_root_in_a_page_with_no_room`, `a_write_that_stops_grows_a_root_of_every_kind_of_tree_in_a_page_with_no_room` |
+| A batch that is applied by itself holds no element though it says so | `a_batch_that_stops_at_a_merk_holds_its_element_only_where_it_is_said_to`, `a_write_that_stops_grows_a_root_in_a_page_with_no_room`, and 1 more |
+| The node above a held element is put again though it hosts a Merk the holding hands over anchored | `a_batch_of_a_group_leaves_out_the_node_above_that_hosts_a_merk_it_hands_over_anchored`, `a_batch_that_stops_under_the_node_above_another_element_grows_a_root_in_a_page_with_no_room` |
+| Nothing is said of the elements above a Merk that the group stops at | `a_batch_that_stops_two_levels_apart_grows_a_root_in_a_page_with_no_room` |
+| The engine does not say which Merks a group stops at | `a_partial_batch_that_stops_in_a_page_with_room_holds_no_element` |
+| A batch of a group holds the element of a Merk it is said to stop at | `a_batch_that_stops_at_a_merk_holds_its_element_only_where_it_is_said_to`, `a_partial_batch_that_stops_in_a_page_with_room_holds_no_element` |
+| A group of several batches is refused where none of them puts the element of a Merk it stops at | `a_partial_batch_pauses_at_a_level_it_has_no_operation_at`, `a_partial_batch_stops_in_both_of_its_segments`, and 4 more |
+| A batch that is told to hold its hosts does not | `a_batch_that_stops_at_a_merk_holds_its_element_only_where_it_is_said_to`, `a_write_that_stops_grows_a_root_in_a_page_with_no_room`, and 1 more |
+| What a look said of stops is kept for the next look | `a_batch_that_stops_at_a_merk_holds_its_element_only_where_it_is_said_to` |
+
+**What the first three reviews of the branch found.**
+
+| Fault | Tests that fail |
+| --- | --- |
+| A tree is held to an element that is behind | `an_insert_of_a_tree_if_its_element_changed_is_refused_while_a_mark_stands_at_or_under_the_tree` |
+| A finalize whose batch is refused drops what the engine charged the application | `a_finalize_that_fails_returns_what_it_was_charged_and_is_made_again` |
+| A finalize that is made again says nothing of a record that was carried | `a_finalize_that_is_made_again_has_the_engine_take_the_marks_off_that_it_kept` |
+| A record that says it was carried is taken for a host that is marked | `a_write_after_a_record_that_says_it_was_carried_has_its_host_marked_again` |
+| A row of a page that is a tree is judged by its element, behind or not | `a_page_after_a_local_offset_judges_a_row_that_is_a_tree_by_what_the_tree_holds` |
+| A root hash looks for marks on a grove version whose writes carry to the root | `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
+| A refused removal of marks drops what the engine charged it | `a_removal_whose_marks_are_not_taken_returns_what_the_engine_charged_and_is_rolled_back` |
+| An append to an MMR leaves the counts of its element in its boundary | `fz2_an_mmr_is_carried_at_the_size_of_one_leaf_more` |
+| A write that stops at a subtree which a write stopped at before stages no mark | `a_write_that_stops_stages_its_mark_where_a_boundary_is_and_no_mark` |
+| A subtree that a write stopped at is not given its boundary where one is asked for | `a_write_of_a_child_and_a_write_of_an_ancestor_end_side_by_side` |
+| The marks of a group that is not applied are left on its hosts | `a_group_that_is_not_applied_leaves_no_mark_of_the_engine` |
+| The boundary of a path with a segment longer than a key is looked for | `a_write_of_a_flat_tree_under_a_path_that_names_no_subtree_is_refused_as_before` |
+| The Merk cache reads the element that hosts a Merk which has a boundary | `a_merk_that_has_a_boundary_is_opened_through_a_cached_parent_with_no_read_of_its_host` |
+
+**From inside a callback.**
+
+| Fault | Tests that fail |
+| --- | --- |
+| A finalize from inside a callback is made | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 5 more |
+| A write from inside a callback is not refused | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 6 more |
+| A call of a grove version that carries to the root has its callbacks noted | `a_call_of_grove_version_5_is_refused_where_its_callback_stopped_a_write`, `a_callback_is_noted_while_it_runs_where_writes_stop` |
+| A callback stays noted after it returned | `a_callback_is_noted_while_it_runs_where_writes_stop`, `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, and 6 more |
+| The callback of a batch for flags is not noted | `a_callback_is_noted_while_it_runs_where_writes_stop`, `a_finalize_from_inside_the_callback_for_flags_of_a_batch_is_refused`, and 1 more |
+| The callback of a batch for a removal is not noted | `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused` |
+| The callback of a batch in two segments for flags is not noted | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused` |
+| The callback of a batch in two segments for a removal is not noted | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused` |
+| The callback between the segments of a batch is not noted | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_caller_of_a_partial_batch_is_refused`, and 1 more |
+| The callback of a delete for a removal is not noted | `a_finalize_from_inside_the_callback_for_a_removal_of_a_delete_is_refused` |
+| The sink of a dump is not noted while it is written | `the_transaction_of_a_dump_is_not_written_from_inside_its_sink` |
+| A dump from inside a callback is made | `the_transaction_of_a_dump_is_not_written_from_inside_its_sink` |
+| A load from inside a callback is made | `the_transaction_of_a_dump_is_not_written_from_inside_its_sink` |
+| An insert from inside a callback is made | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 6 more |
+| A delete from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it`, and 1 more |
+| An append to a bulk tree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| An append to an MMR from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| An insert into a dense tree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| An insert into a commitment tree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| An insert into a private document store from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A conversion to a big sum tree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A replacement of the root of a subtree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A drop of a flat subtree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A clear from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A delete of an empty tree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A batch from inside a callback is made | `a_callback_is_noted_while_it_runs_where_writes_stop`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 2 more |
+| A batch in two segments from inside a callback is made | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_caller_of_a_partial_batch_is_refused`, and 1 more |
+| A delete with a function for the split from inside a callback is made | `a_finalize_from_inside_the_callback_for_a_removal_of_a_delete_is_refused` |
+| An insert into an indexed tree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A delete from an indexed tree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A repair of the secondaries of an indexed tree from inside a callback is made | `a_write_from_inside_a_callback_is_refused`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A boundary is given from inside a callback | `grovedb_refuses_by_itself_where_its_engine_hands_on_a_transaction_that_is_elsewhere` |
+| RocksDB opens a write scope from inside a callback | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 3 more |
+| LigninDB opens a write scope from inside a callback | `a_call_through_the_view_of_a_scope_is_not_written_from_inside_its_callback`, `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, and 4 more |
+| The view of a LigninDB write scope does not say which transaction it is of | `a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused`, `the_engine_applies_no_group_through_a_scope_from_inside_a_callback` |
+| LigninDB merges a write scope from inside a callback of a call on its transaction | `a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused` |
+| RocksDB rolls back to a savepoint from inside a callback | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 3 more |
+| RocksDB rolls a transaction back from inside a callback | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 3 more |
+| LigninDB rolls back to a savepoint from inside a callback | `a_call_through_the_view_of_a_scope_is_not_written_from_inside_its_callback`, `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, and 4 more |
+| LigninDB rolls a transaction back from inside a callback | `a_call_through_the_view_of_a_scope_is_not_written_from_inside_its_callback`, `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, and 4 more |
+| A dump writes its sink by write where the sink has a write_all of its own | `a_dump_writes_its_sink_by_the_sinks_own_write_all` |
+| The view of a write scope is not found by the transaction it is of | `a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_transaction`, `a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused` |
+| No view of a write scope is said to be of a transaction | `a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_transaction`, `a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused` |
+| The engine that holds one of two says its view is of no transaction | `a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_transaction` |
+| LigninDB says the view of a scope is of no transaction | `a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused` |
+| A view stays said to be of its transaction after its scope ended | `a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_transaction`, `a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused` |
+| The engine that holds RocksDB says that it opens no scope before it says that a callback runs | `a_write_scope_through_the_type_is_refused_as_from_inside_a_callback_first` |
+| An insert of a key that is not there looks for the key before it asks whether a callback runs | `a_write_from_inside_a_callback_is_refused`, `a_write_of_grove_version_5_is_refused_while_a_mark_stands` |
+| An insert that returns what is there reads it before it asks whether a callback runs | `a_write_from_inside_a_callback_is_refused`, `a_write_of_grove_version_5_is_refused_while_a_mark_stands` |
+| An insert of a changed value reads the value before it asks whether a callback runs | `a_write_from_inside_a_callback_is_refused`, `a_write_of_grove_version_5_is_refused_while_a_mark_stands` |
+| A delete that climbs plans its deletes before it asks whether a callback runs | `a_write_through_a_scope_of_the_transaction_from_inside_a_callback_is_refused` |
+| The count of the callbacks that run is never raised | `a_callback_is_noted_while_it_runs_where_writes_stop`, `a_finalize_from_inside_the_caller_of_a_partial_batch_is_refused`, and 1 more |
+| RocksDB applies a group of batches from inside a callback | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 3 more |
+| LigninDB applies a group of batches from inside a callback | `a_call_through_the_view_of_a_scope_is_not_written_from_inside_its_callback`, `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, and 4 more |
+| LigninDB adopts restored subtrees from inside a callback | `a_call_through_the_view_of_a_scope_is_not_written_from_inside_its_callback`, `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, and 5 more |
+| The engine that holds one of two hands the application of a batch on with nothing asked | `the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take` |
+| The engine that holds one of two hands the application of a group on with nothing asked | `the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take` |
+| The engine that holds one of two hands the adoption of restored subtrees on with nothing asked | `the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take` |
+| The engine that holds one of two hands a rollback to a savepoint on with nothing asked | `the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take` |
+| The engine that holds one of two hands a rollback of the transaction on with nothing asked | `the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take` |
+| A record beside the trees is put from inside a callback with nothing asked first | `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it`, `grovedb_refuses_by_itself_where_its_engine_hands_on_a_transaction_that_is_elsewhere` |
+| A record beside the trees is removed from inside a callback with nothing asked first | `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A batch takes its transaction up before it asks whether a callback runs | `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| The sink of a dump is not noted while it is flushed | `the_transaction_of_a_dump_is_not_written_from_inside_its_sink` |
+| A load reads its source before it asks whether a callback runs | `a_load_is_refused_while_a_mark_stands_at_the_subtree_and_follows_a_finalize`, `the_transaction_of_a_dump_is_not_written_from_inside_its_sink` |
+| LigninDB asks the view of a scope by the transaction its scope is of alone | `a_call_through_the_view_of_a_scope_is_not_written_from_inside_its_callback` |
+| LigninDB asks the view of a scope by its own place alone | `the_engine_applies_no_group_through_a_scope_from_inside_a_callback` |
+| RocksDB settles a batch before it asks whether a callback runs | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 3 more |
+| LigninDB settles a batch before it asks whether a callback runs | `a_call_through_the_view_of_a_scope_is_not_written_from_inside_its_callback`, `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, and 4 more |
+| RocksDB takes the adoption of restored subtrees from inside a callback | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 3 more |
+| A rollback to a savepoint is left to the engine | `grovedb_refuses_by_itself_where_its_engine_hands_on_a_transaction_that_is_elsewhere` |
+| A rollback of the transaction is left to the engine | `grovedb_refuses_by_itself_where_its_engine_hands_on_a_transaction_that_is_elsewhere` |
+| A boundary is given on a grove version whose writes carry to the root | `no_boundary_is_given_on_a_grove_version_whose_writes_carry_to_the_root` |
+
+**Between transactions.**
+
+| Fault | Tests that fail |
+| --- | --- |
+| A finalize rewrites a host that another commit wrote | `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, `a_commit_beside_that_writes_a_flat_tree_under_an_element_it_leaves_as_it_is_is_a_conflict`, and 1 more |
+| The host is not kept at the first stop | `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, `a_commit_beside_that_writes_a_flat_tree_under_an_element_it_leaves_as_it_is_is_a_conflict`, and 1 more |
+| A subtree that a host was rewritten in is carried into any host | `a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict` |
+| A boundary that is given does not hold its host | `a_boundary_that_was_given_and_not_written_is_removed_by_a_finalize` |
+| The host is held to its element as it is stored, and not to the root under it | `a_commit_beside_that_writes_a_flat_tree_under_an_element_it_leaves_as_it_is_is_a_conflict` |
+| A stop after a record that says it was carried keeps what the host had before the carry | `a_write_after_a_finalize_that_did_not_take_its_record_away_is_carried` |
+| A read of the host that fails in a finalize is taken for a conflict | `a_read_of_the_host_that_fails_in_a_finalize_is_no_conflict` |
+| A Merk above a stopped subtree that was taken away beside is a failure of a path | `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict` |
+| An open that fails in a finalize is taken for a conflict | `a_read_of_the_host_that_fails_in_a_finalize_is_no_conflict` |
+| An element that is no tree is taken for the host of the Merk a finalize cannot open | `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict` |
+| A boundary that was given keeps what it held of its host when a finalize rewrites the host | `a_write_of_a_given_merk_after_a_finalize_that_carried_into_it_and_kept_its_record_is_carried` |
+
+**One grove version from a stop to its finalize.**
+
+| Fault | Tests that fail |
+| --- | --- |
+| A write of grove version 5 is not refused while a mark stands | `a_write_of_grove_version_5_after_a_stop_is_refused_where_it_is_made`, `a_write_of_grove_version_5_is_refused_while_a_boundary_that_was_given_stands`, and 1 more |
+| A write that stops does not say that a mark was put | `a_write_of_grove_version_5_after_a_stop_is_refused_where_it_is_made` |
+| A boundary that is given does not say that a mark was put | `a_write_of_grove_version_5_is_refused_while_a_boundary_that_was_given_stands` |
+| A write of grove version 6 is refused while a mark stands | `a_write_of_grove_version_5_after_a_stop_is_refused_where_it_is_made`, `a_write_of_grove_version_5_is_refused_while_a_boundary_that_was_given_stands`, and 1 more |
+| A batch of grove version 5 is applied while a mark stands | `a_write_of_grove_version_5_is_refused_while_a_mark_stands`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A batch in two segments of grove version 5 is applied while a mark stands | `a_write_of_grove_version_5_is_refused_while_a_mark_stands`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| An append to a tree that keeps its data flat asks for the callback alone | `a_write_of_grove_version_5_is_refused_while_a_mark_stands`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A delete with a callback for its bytes asks for the callback alone | `a_write_of_grove_version_5_is_refused_while_a_mark_stands`, `every_write_that_takes_up_a_transaction_asks_whether_a_callback_runs_on_it` |
+| A load of grove version 5 asks for the callback alone | `a_load_is_refused_while_a_mark_stands_at_the_subtree_and_follows_a_finalize` |
+| A batch of grove version 5 does not ask for marks once its callbacks have run | `a_call_of_grove_version_5_is_refused_where_its_callback_stopped_a_write` |
+| A batch in two segments of grove version 5 does not ask for marks once its callbacks have run | `a_call_of_grove_version_5_is_refused_where_its_callback_stopped_a_write` |
+| A delete of grove version 5 does not ask for marks once its callback has run | `a_call_of_grove_version_5_is_refused_where_its_callback_stopped_a_write` |
+| A load of grove version 5 does not ask for marks once its source is read | `a_load_of_grove_version_5_is_refused_where_its_source_stopped_a_write` |
+| The second ask of a call refuses a call of grove version 6 too | `a_finalize_from_inside_each_callback_of_a_partial_batch_is_refused`, `a_finalize_from_inside_the_callback_for_a_removal_of_a_batch_is_refused`, and 4 more |
