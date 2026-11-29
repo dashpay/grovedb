@@ -871,12 +871,13 @@ impl Resolver<'_> {
     ) -> Result<Option<CellAddress>, TxnError> {
         let lease = tree.lease();
         let (subtree, root) = (&self.merks[merk].subtree, self.roots[merk]);
-        let place = seen.get(lease, subtree, key);
+        let place = seen.peek(lease, subtree, key);
         match place {
             // What a caller told is followed by a write as a handle that
             // the write names is.
             Some(Place::At(handle) | Place::Told(handle)) => {
                 if let Some(at) = follow(tree, lease, handle, key) {
+                    seen.asked(subtree, key);
                     #[cfg(any(test, feature = "held_reads"))]
                     {
                         let answer = match place {
@@ -889,7 +890,13 @@ impl Resolver<'_> {
                 }
             }
             // A Merk with no root has no cell, whatever was found of it.
+            // Where the cells walked say the same, as they do of a key new
+            // to its Merk that a write puts, the table is not taken to
+            // have answered.
             Some(Place::Absent) if root.is_some() => {
+                if tree.walked().find(root, key) != Some(None) {
+                    seen.asked(subtree, key);
+                }
                 #[cfg(any(test, feature = "held_reads"))]
                 places_held::to_the_search(tree, subtree, root, key, places_held::Answer::Absent)?;
                 return Ok(None);
@@ -2581,6 +2588,10 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             };
             let done = self.load(path, batch, &resolver, plan, stored, loaded);
             let done = done.map_err(Refused::dirty)?;
+            // The load made pages, under ids that a commit can have freed,
+            // and what the table took over of those ids goes before the
+            // layout below asks it.
+            self.settle_places();
             if again.is_some() {
                 // The write set has the places of a batch that is applied
                 // again: nobody takes these.
