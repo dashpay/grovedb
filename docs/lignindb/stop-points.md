@@ -252,7 +252,7 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | A root hash, a proof and a verification look for no mark on a grove version that carries to the root, and a commit does | `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
 | The engine's marks follow the boundaries where a step fails: a finalize made again, a group that is not applied, a write after a record that says it was carried (LigninDB) | `a_finalize_that_is_made_again_has_the_engine_take_the_marks_off_that_it_kept`, `a_group_that_is_not_applied_leaves_no_mark_of_the_engine`, `a_write_after_a_record_that_says_it_was_carried_has_its_host_marked_again` |
 
-**Planted faults.** A test that cannot fail holds nothing, so 205 faults were put into the code that this document describes, one at a time, and the tests that are to notice each were run on it, on RocksDB, and on LigninDB where the fault is of that engine or of both. A fault counts as found only where a test fails by its own assertion; a build that fails is no finding. Each of them is found, by the tests the second column names (the first two where there are more). The 98 faults of the rules of the cost model are in [cost-model.md](cost-model.md), section 16.7.
+**Planted faults.** A test that cannot fail holds nothing, so 210 faults were put into the code that this document describes, one at a time, and the tests that are to notice each were run on it, on RocksDB, and on LigninDB where the fault is of that engine or of both. A fault counts as found only where a test fails by its own assertion; a build that fails is no finding. Each of them is found, by the tests the second column names (the first two where there are more). The 98 faults of the rules of the cost model are in [cost-model.md](cost-model.md), section 16.7.
 
 **The boundary, the marks, the finalize and the refusals.**
 
@@ -287,6 +287,10 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | A finalize on a grove version with no finalize carries | `a_grove_version_whose_writes_carry_to_the_root_finalizes_nothing` |
 | A commit reads the marks in a process that put none | `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
 | A write of grove version 5 reads the marks in a process that put none | `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
+| The RocksDB engine commits a transaction that is not finalized | `a_commit_through_the_engine_of_a_transaction_that_is_not_finalized_is_refused`, `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
+| The LigninDB engine commits a transaction that is not finalized where no host is marked pending | `a_commit_through_the_engine_of_a_transaction_that_is_not_finalized_is_refused`, `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
+| The commit of an engine reads the marks in a process that put none | `a_mark_that_was_committed_past_grovedb_is_carried_by_a_finalize_in_a_later_process`, `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
+| A Merk whose boundary was given and that a finalize carries has its host held to nothing | `a_commit_beside_that_gives_another_root_to_a_merk_whose_boundary_was_given_is_a_conflict` |
 
 **The two ways of carrying, one function each.**
 
@@ -357,6 +361,7 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | The cache stops a Merk under an indexed tree at itself. | `the_cache_refuses_a_merk_at_or_under_an_indexed_tree_as_it_does_on_grove_version_5` |
 | The cache stops the primary of an indexed tree, with no row written. | `the_cache_refuses_a_merk_at_or_under_an_indexed_tree_as_it_does_on_grove_version_5` |
 | The primary of an indexed tree inside another is carried into its element with the hash of the primary for that of its secondary | `a_write_into_an_indexed_tree_inside_an_entry_stops_at_the_outermost_primary` |
+| An insert of a tree if its element changed reads the element before it asks for a mark | `an_insert_of_a_tree_if_its_element_changed_is_refused_while_a_mark_stands_at_or_under_the_tree` |
 
 **A page with no room (LigninDB).**
 
