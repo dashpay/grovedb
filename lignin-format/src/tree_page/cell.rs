@@ -439,6 +439,7 @@ struct Layout {
 }
 
 impl Layout {
+    #[inline]
     fn parse(bytes: &[u8]) -> Result<Self, FormatError> {
         let truncated = |needed| FormatError::Truncated {
             needed,
@@ -610,6 +611,7 @@ impl<'a> TreeCell<'a> {
         Ok(cell)
     }
 
+    #[inline]
     pub(super) fn at_start(bytes: &'a [u8], version: FormatVersion) -> Result<Self, FormatError> {
         let layout = match version {
             FormatVersion::V1 => Layout::parse(bytes)?,

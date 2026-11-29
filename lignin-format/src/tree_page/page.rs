@@ -397,10 +397,12 @@ impl<'a> TreePage<'a> {
     }
 
     /// The cell in `slot`, or `None` if the slot is free.
+    #[inline]
     pub fn cell(&self, slot: SlotId) -> Option<TreeCell<'a>> {
         self.cell_at(slot.index())
     }
 
+    #[inline]
     fn cell_at(&self, index: usize) -> Option<TreeCell<'a>> {
         if index >= self.header.slot_count {
             return None;
