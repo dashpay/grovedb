@@ -420,10 +420,21 @@ impl Writer<'_> {
 
 #[derive(Debug, Clone, Copy)]
 struct LinkAt {
-    at: usize,
-    len: usize,
+    at: u16,
+    len: u16,
     child: CellAddress,
 }
+
+/// The furthest a cell's value can start: every field before it has a
+/// length of one byte. So every offset of a [`Layout`] but its end fits
+/// 16 bits.
+const MAX_VALUE_AT: usize = LINKS_AT
+    + 2 * MAX_LINK_LEN
+    + MAX_FIELD_LEN * TreeCell::HOSTED_ROOT_LEN
+    + MAX_FIELD_LEN
+    + MAX_FIELD_LEN;
+
+const _: () = assert!(MAX_VALUE_AT <= u16::MAX as usize);
 
 /// Where a cell starts in its page and how its bytes are laid out, as
 /// [`TreePage::shaped_cell`](super::TreePage::shaped_cell) found them: to
@@ -449,10 +460,10 @@ struct Layout {
     flags: u8,
     value_len: u32,
     links: [Option<LinkAt>; 2],
-    hosted_at: usize,
-    feature_at: usize,
-    key_at: usize,
-    value_at: usize,
+    hosted_at: u16,
+    feature_at: u16,
+    key_at: u16,
+    value_at: u16,
     end: usize,
     place: Option<ValuePlace>,
 }
@@ -488,7 +499,11 @@ impl Layout {
             let child = CellAddress::decode(*address)?.ok_or(FormatError::MissingId)?;
             let aggregate_len = rest.last().copied().unwrap_or_default();
             let len = TreeLink::FIXED_LEN + usize::from(aggregate_len);
-            *link = Some(LinkAt { at, len, child });
+            *link = Some(LinkAt {
+                at: at as u16,
+                len: len as u16,
+                child,
+            });
             at += len;
         }
         let hosted_at = at;
@@ -519,10 +534,10 @@ impl Layout {
             flags,
             value_len,
             links,
-            hosted_at,
-            feature_at,
-            key_at,
-            value_at,
+            hosted_at: hosted_at as u16,
+            feature_at: feature_at as u16,
+            key_at: key_at as u16,
+            value_at: value_at as u16,
             end,
             place,
         })
@@ -659,9 +674,12 @@ impl<'a> TreeCell<'a> {
     }
 
     fn hosted_root_fields(&self) -> &'a [[u8; CellAddress::ENCODED_LEN]] {
-        self.part(self.layout.hosted_at, self.layout.feature_at)
-            .as_chunks()
-            .0
+        self.part(
+            self.layout.hosted_at as usize,
+            self.layout.feature_at as usize,
+        )
+        .as_chunks()
+        .0
     }
 
     /// The cell's bytes.
@@ -676,13 +694,13 @@ impl<'a> TreeCell<'a> {
 
     /// The node's key.
     pub fn key(&self) -> &'a [u8] {
-        self.part(self.layout.key_at, self.layout.value_at)
+        self.part(self.layout.key_at as usize, self.layout.value_at as usize)
     }
 
     /// The node's feature type with its aggregate data, in the writer's
     /// encoding.
     pub fn feature(&self) -> &'a [u8] {
-        self.part(self.layout.feature_at, self.layout.key_at)
+        self.part(self.layout.feature_at as usize, self.layout.key_at as usize)
     }
 
     /// The length of the node's value, wherever the value is.
@@ -695,7 +713,7 @@ impl<'a> TreeCell<'a> {
     pub fn value(&self) -> CellValue<'a> {
         match self.layout.place {
             Some(place) => CellValue::of_place(place),
-            None => CellValue::Inline(self.part(self.layout.value_at, self.layout.end)),
+            None => CellValue::Inline(self.part(self.layout.value_at as usize, self.layout.end)),
         }
     }
 
@@ -751,6 +769,7 @@ impl<'a> TreeCell<'a> {
     /// The link to the child on a side.
     pub fn link(&self, side: Side) -> Option<TreeLink<'a>> {
         let LinkAt { at, len, child } = self.layout.link(side)?;
+        let (at, len) = (usize::from(at), usize::from(len));
         let (fixed, aggregate) = self
             .part(at, at + len)
             .split_first_chunk::<{ TreeLink::FIXED_LEN }>()?;
@@ -780,7 +799,7 @@ impl<'a> TreeCell<'a> {
             HashField::Value => Ok(VALUE_HASH_AT),
             HashField::KeyValue => Ok(KV_HASH_AT),
             HashField::Child(side) => match self.layout.link(side) {
-                Some(link) => Ok(link.at + LINK_HASH_AT),
+                Some(link) => Ok(link.at as usize + LINK_HASH_AT),
                 None => Err(side),
             },
         }
@@ -788,25 +807,31 @@ impl<'a> TreeCell<'a> {
 
     pub(super) const fn link_extent(&self, side: Side) -> (usize, usize) {
         match (self.layout.link(side), side) {
-            (Some(link), _) => (link.at, link.at + link.len),
+            (Some(link), _) => (link.at as usize, link.at as usize + link.len as usize),
             (None, Side::Left) => (LINKS_AT, LINKS_AT),
             (None, Side::Right) => match self.layout.link(Side::Left) {
-                Some(left) => (left.at + left.len, left.at + left.len),
+                Some(left) => {
+                    let end = left.at as usize + left.len as usize;
+                    (end, end)
+                }
                 None => (LINKS_AT, LINKS_AT),
             },
         }
     }
 
     pub(super) const fn hosted_roots_extent(&self) -> (usize, usize) {
-        (self.layout.hosted_at, self.layout.feature_at)
+        (
+            self.layout.hosted_at as usize,
+            self.layout.feature_at as usize,
+        )
     }
 
     pub(super) const fn feature_extent(&self) -> (usize, usize) {
-        (self.layout.feature_at, self.layout.key_at)
+        (self.layout.feature_at as usize, self.layout.key_at as usize)
     }
 
     pub(super) const fn value_extent(&self) -> (usize, usize) {
-        (self.layout.value_at, self.layout.end)
+        (self.layout.value_at as usize, self.layout.end)
     }
 }
 
