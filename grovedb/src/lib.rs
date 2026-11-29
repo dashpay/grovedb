@@ -1068,6 +1068,14 @@ impl<E: Engine> GroveDb<E> {
     /// Before that the commit is refused with [`Error::NotFinalized`], and
     /// the transaction is over, as after any commit that fails:
     /// [`Self::is_finalized`] says beforehand whether a commit is taken.
+    ///
+    /// The marks are looked for where a write stopped, or a boundary was
+    /// given, in this process. A mark that came into the database past
+    /// this call, by a commit made below `GroveDb` or by records ingested
+    /// past the transactions, is outside what it holds: a process that put
+    /// no mark commits over it. [`Self::is_finalized`] of a transaction
+    /// tells of such a mark, and a [`Self::finalize`] on a grove version
+    /// that stops carries it and takes it away.
     pub fn commit_transaction<'db>(
         &'db self,
         transaction: Transaction<'db, E>,

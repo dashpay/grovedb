@@ -167,6 +167,68 @@ fn a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none() {
     assert_eq!(before_any, after_a_mark);
 }
 
+/// A mark is in no committed state that the commit of GroveDB left. One
+/// comes there past it: here by the engine's own commit of a transaction
+/// in which an append stopped at a tree that keeps its data flat. A later
+/// process does not know of it. Its flag is unset: a write of grove
+/// version 5 and a commit look for no mark, and are taken over this one,
+/// while `is_finalized` of a transaction says that it is not. A finalize
+/// of grove version 6 reads the marks whatever the flag says: it carries
+/// what stopped and takes the mark away, and the grove is that of grove
+/// version 5 with the same writes.
+#[test]
+fn a_mark_that_was_committed_past_grovedb_is_carried_by_a_finalize_in_a_later_process() {
+    use super::seam::as_before_any_mark;
+    use crate::engine::Engine;
+
+    let with_a_flat_tree = || {
+        let db = grove();
+        let tree = Element::empty_mmr_tree();
+        (db.insert(EMPTY, b"m", tree, None, None, &GROVE_V5).unwrap()).expect("a flat tree");
+        db
+    };
+    let item = || Element::new_item(vec![9]);
+
+    let stopped = with_a_flat_tree();
+    let tx = stopped.start_transaction();
+    (stopped.mmr_tree_append(EMPTY, b"m", vec![1; 8], Some(&tx), &GROVE_V6))
+        .unwrap()
+        .expect("an append that stops");
+    (stopped.engine().commit_transaction(tx).unwrap())
+        .expect("the engine's own commit, past the commit of GroveDB");
+
+    as_before_any_mark(|| {
+        let tx = stopped.start_transaction();
+        assert!(!stopped.is_finalized(Some(&tx)).expect("the marks are read"));
+        (stopped.insert(&[b"c"], b"k", item(), None, Some(&tx), &GROVE_V5))
+            .unwrap()
+            .expect("a write of grove version 5 over the mark");
+        (stopped.commit_transaction(tx).unwrap()).expect("a commit over the mark");
+
+        let tx = stopped.start_transaction();
+        assert!(!stopped.is_finalized(Some(&tx)).expect("the marks are read"));
+        (stopped.finalize(&tx, &GROVE_V6).unwrap()).expect("the finalize of the later process");
+        assert!(stopped.is_finalized(Some(&tx)).expect("the marks are read"));
+        (stopped.commit_transaction(tx).unwrap()).expect("the commit after it");
+    });
+
+    let carried = with_a_flat_tree();
+    (carried.mmr_tree_append(EMPTY, b"m", vec![1; 8], None, &GROVE_V5))
+        .unwrap()
+        .expect("the append, carried");
+    (carried.insert(&[b"c"], b"k", item(), None, None, &GROVE_V5))
+        .unwrap()
+        .expect("the write, carried");
+    assert_eq!(
+        stopped.root_hash(None, &GROVE_V6).unwrap().unwrap(),
+        carried.root_hash(None, &GROVE_V5).unwrap().unwrap()
+    );
+    let issues = stopped
+        .verify_grovedb(None, true, false, &GROVE_V6)
+        .expect("the grove is verified");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
 #[test]
 fn a_write_with_no_transaction_finalizes_itself() {
     let carried = grove();
@@ -999,24 +1061,32 @@ fn a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict() {
 /// while a call of the transaction runs, between what the call reads and
 /// what it applies, is no more looked for than on grove version 5: the
 /// engine finds it or nothing does. Here a delete calls its caller for the
-/// split of a removal, with the Merk read and nothing applied, and the
-/// caller commits another transaction that wrote an item of that Merk.
-/// Whether the commit of the first is then taken, what the item is and the
-/// root hash of the grove are the same on both grove versions, and the
-/// grove verifies.
+/// split of a removal, with the node above the removed one read and
+/// nothing applied, and the caller commits another transaction that wrote
+/// the item of that node. Whether the commit of the first is then taken,
+/// what the item is and the root hash of the grove are the same on both
+/// grove versions, and the grove verifies.
+///
+/// The Merk is the tree `t` with the items `a`, `c` and `i` and then `f`,
+/// which is a leaf under `i`: the delete of `f` writes `i` again as it
+/// read it.
 #[test]
 fn a_commit_beside_that_lands_inside_a_call_ends_as_on_grove_version_5() {
     use grovedb_costs::storage_cost::removal::StorageRemovedBytes;
 
     let ended = [&GROVE_V5, &GROVE_V6].map(|version| {
         let db = grove();
+        let a: &[&[u8]] = &[b"t"];
+        let tree = Element::empty_tree();
+        (db.insert(EMPTY, b"t", tree, None, None, &GROVE_V5).unwrap()).expect("a tree");
+        for key in [b"a", b"c", b"i"] {
+            let item = Element::new_item(vec![2]);
+            (db.insert(a, key, item, None, None, &GROVE_V5).unwrap()).expect("an item");
+        }
         let flagged = Element::new_item_with_flags(vec![1], Some(vec![0]));
-        (db.insert(&[b"a"], b"f", flagged, None, None, &GROVE_V5)
-            .unwrap())
-        .expect("an item with flags");
+        (db.insert(a, b"f", flagged, None, None, &GROVE_V5).unwrap()).expect("an item with flags");
         let tx = db.start_transaction();
         let called = std::cell::Cell::new(0);
-        let a: &[&[u8]] = &[b"a"];
         db.delete_with_sectional_storage_function(
             a.into(),
             b"f",
@@ -1052,6 +1122,20 @@ fn a_commit_beside_that_lands_inside_a_call_ends_as_on_grove_version_5() {
         (taken, item, db.root_hash(None, version).unwrap().unwrap())
     });
     assert_eq!(ended[0], ended[1], "on both grove versions");
+    // What the engine does with it. RocksDB holds a transaction to a key
+    // from its first write of it: the commit is taken, and the write of
+    // the other transaction is gone. LigninDB holds a transaction to what
+    // it read: its commit is a conflict, and the grove is the other's.
+    #[cfg(grovedb_test_engine = "rocksdb")]
+    assert_eq!(
+        (ended[0].0, &ended[0].1),
+        (true, &Element::new_item(vec![2]))
+    );
+    #[cfg(grovedb_test_engine = "lignin")]
+    assert_eq!(
+        (ended[0].0, &ended[0].1),
+        (false, &Element::new_item(vec![9]))
+    );
 }
 
 /// A commit beside the transaction that writes what a tree which keeps

@@ -693,7 +693,9 @@ impl<E: Engine> GroveDb<E> {
     /// hash, a proof and a commit are refused of a transaction that is
     /// not. Without a transaction the answer is of the committed state,
     /// which every commit through [`Self::commit_transaction`] leaves
-    /// finalized: nothing is read for it.
+    /// finalized: nothing is read for it. With one, the marks are read
+    /// whatever this process wrote, so the answer is also of a mark that
+    /// came into the database past that commit.
     pub fn is_finalized(&self, transaction: TransactionArg<'_, '_, E>) -> Result<bool, Error> {
         match transaction {
             None => Ok(true),

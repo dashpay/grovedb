@@ -463,6 +463,13 @@ impl<E: Engine> GroveDb<E> {
     /// is refused. Nothing is written before the dump is read to its end,
     /// its checksum holds and those refusals are past.
     ///
+    /// A dump that holds a meta record under the key of the boundary of a
+    /// stop point is refused, on every grove version: the key is kept for
+    /// GroveDB. No dump that GroveDB made of a subtree it wrote holds one.
+    /// A caller that wrote one itself, through a handle of an engine,
+    /// writes it under another key where the dump was made, and makes the
+    /// dump again.
+    ///
     /// The look at the subtree is no lock. On the RocksDB engine a caller
     /// lets no other writer into the subtree from the load until the
     /// replacement is committed.
