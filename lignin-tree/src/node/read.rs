@@ -110,6 +110,22 @@ impl<'r, G: OperationGuard + ?Sized> NodeReader<'r, G> {
         PinnedNode::new(page, address.slot()).ok_or(NodeError::NoNode { address })
     }
 
+    /// The node at `address`, as [`Self::node`] reads it. Where `address`
+    /// is in the page of `near`, a node this reader read, the page is the
+    /// one `near` keeps pinned, which is the version this reader reads, and
+    /// the pool is not asked for it again.
+    pub fn node_near(
+        &self,
+        near: &PinnedNode<'r>,
+        address: CellAddress,
+        buffers: &mut LoadBuffers,
+    ) -> Result<PinnedNode<'r>, NodeError> {
+        if address.page() != near.page().id() {
+            return self.node(address, buffers);
+        }
+        PinnedNode::new(near.page().clone(), address.slot()).ok_or(NodeError::NoNode { address })
+    }
+
     /// The node `handle` names, or `None` if the handle is no longer good:
     /// it is of another lease, its page is no page or a flat page at the
     /// reader's version, or a cell has left the page since the handle was
