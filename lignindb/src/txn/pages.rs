@@ -687,8 +687,12 @@ impl Pages for TreePages<'_> {
         // transaction's own copy: no page step is installed beside a
         // private copy (CL6), where a committed page that is only read can
         // lose the cells of a dropped Merk between the plan and the write.
-        self.copy(page).map_err(TxnError::into_pages)?;
-        self.page(page, read).map_err(TxnError::into_pages)
+        let lease = self.lease;
+        let copy = self.copy(page).map_err(TxnError::into_pages)?;
+        let latch = copy.frame.read();
+        let view =
+            NodePage::open(&latch, lease).map_err(|error| TxnError::from(error).into_pages())?;
+        Ok(read(view))
     }
 
     fn write<R>(
