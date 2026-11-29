@@ -246,7 +246,7 @@ impl Db {
             .expect("an address");
         let mut group = GroupWriter::new(version, address, &mut state.log).expect("a group");
         values
-            .log_values(&mut pages, &source, &mut group)
+            .log_values(&mut pages, &source, &mut group, None)
             .expect("the values");
         state.carried.push(values.values_carried());
         let mut ids: Vec<(PageId, bool)> = pages

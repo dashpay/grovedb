@@ -588,6 +588,7 @@ impl<'s> WriteBack<'s> {
         }
         drop(manifest);
         state.in_force = Some(named);
+        self.stores.values.release_named(covers);
         state.turned = false;
         count(&counters.checkpoints, 1);
         self.state.logged.store(0, Ordering::Relaxed);
@@ -617,7 +618,9 @@ impl<'s> WriteBack<'s> {
             .table_checkpoint()
             .is_some_and(|table| table.file() == info.file());
         if is_named {
+            let covers = named.covers;
             state.in_force = Some(named);
+            self.stores.values.release_named(covers);
             state.turned = false;
             count(&self.state.counters.checkpoints, 1);
         } else {
