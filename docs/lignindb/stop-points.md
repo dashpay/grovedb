@@ -229,7 +229,7 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | What | Test |
 | --- | --- |
 | Writes that stop and one finalize give the root hash of the same writes carried one by one; a root hash is refused in between; what was written is read back in between | `a_write_stops_and_a_finalize_gives_the_root_hash_of_the_writes_carried_one_by_one` |
-| A commit of a transaction that is not finalized is refused, and the database is as it was: by GroveDB, and by the engine at its own commit, for a stop at a Merk, a stop at a flat tree and a boundary that was given | `a_commit_of_a_transaction_that_is_not_finalized_is_refused`, `a_commit_through_the_engine_of_a_transaction_that_is_not_finalized_is_refused` |
+| A commit of a transaction that is not finalized is refused, and the database is as it was: by GroveDB, and by the engine at its own commit, for a stop at a Merk, a stop at a flat tree and a boundary that was given. A snapshot's commit is answered as read-only by the engine, which looks for no mark first | `a_commit_of_a_transaction_that_is_not_finalized_is_refused`, `a_commit_through_the_engine_of_a_transaction_that_is_not_finalized_is_refused`, `the_commit_of_a_snapshot_by_the_engine_says_read_only_and_looks_for_no_mark` |
 | A write of grove version 5 and a commit look for the marks once each where a mark was put in the process, and not at all where none was | `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
 | A mark that a commit below the engines left in the database: a later process commits over it, `is_finalized` tells of it, and a finalize of grove version 6 carries it | `a_mark_that_was_committed_past_grovedb_is_carried_by_a_finalize_in_a_later_process` |
 | A proof and a verification are refused before the finalize, and the proofs after it are byte for byte those of grove version 5 | `a_proof_is_refused_before_the_finalize_and_is_that_of_grove_version_5_after_it` |
@@ -252,7 +252,7 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | A root hash, a proof and a verification look for no mark on a grove version that carries to the root, and a commit does | `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
 | The engine's marks follow the boundaries where a step fails: a finalize made again, a group that is not applied, a write after a record that says it was carried (LigninDB) | `a_finalize_that_is_made_again_has_the_engine_take_the_marks_off_that_it_kept`, `a_group_that_is_not_applied_leaves_no_mark_of_the_engine`, `a_write_after_a_record_that_says_it_was_carried_has_its_host_marked_again` |
 
-**Planted faults.** A test that cannot fail holds nothing, so 210 faults were put into the code that this document describes, one at a time, and the tests that are to notice each were run on it, on RocksDB, and on LigninDB where the fault is of that engine or of both. A fault counts as found only where a test fails by its own assertion; a build that fails is no finding. Each of them is found, by the tests the second column names (the first two where there are more). The 98 faults of the rules of the cost model are in [cost-model.md](cost-model.md), section 16.7.
+**Planted faults.** A test that cannot fail holds nothing, so 211 faults were put into the code that this document describes, one at a time, and the tests that are to notice each were run on it, on RocksDB, and on LigninDB where the fault is of that engine or of both. A fault counts as found only where a test fails by its own assertion; a build that fails is no finding. Each of them is found, by the tests the second column names (the first two where there are more). The 98 faults of the rules of the cost model are in [cost-model.md](cost-model.md), section 16.7.
 
 **The boundary, the marks, the finalize and the refusals.**
 
@@ -291,6 +291,7 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | The LigninDB engine commits a transaction that is not finalized where no host is marked pending | `a_commit_through_the_engine_of_a_transaction_that_is_not_finalized_is_refused`, `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
 | The commit of an engine reads the marks in a process that put none | `a_mark_that_was_committed_past_grovedb_is_carried_by_a_finalize_in_a_later_process`, `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
 | A Merk whose boundary was given and that a finalize carries has its host held to nothing | `a_commit_beside_that_gives_another_root_to_a_merk_whose_boundary_was_given_is_a_conflict` |
+| The RocksDB engine looks for marks before it says that a snapshot is read-only | `the_commit_of_a_snapshot_by_the_engine_says_read_only_and_looks_for_no_mark` |
 
 **The two ways of carrying, one function each.**
 
