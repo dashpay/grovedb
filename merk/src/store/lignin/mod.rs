@@ -454,15 +454,11 @@ fn record_len(node: &StoredParts) -> Result<usize, Error> {
     )
 }
 
-/// Takes in that the cell of the node under `key` was seen at `location`.
-/// The key is copied only where the handle has seen no cell of the node.
+/// Takes in that the cell of the node under `key` was seen at `location`,
+/// with one lookup of the key. The key is copied each time, which for a
+/// key longer than a `NodeKey` holds in place is a copy on the heap.
 fn seen_at(hints: &mut KeyMap<Location>, key: &[u8], location: Location) {
-    match hints.get_mut(key) {
-        Some(at) => *at = location,
-        None => {
-            hints.insert(NodeKey::new(key), location);
-        }
-    }
+    hints.insert(NodeKey::new(key), location);
 }
 
 fn reference(link: Option<StoredLink>) -> Result<Option<Link>, Error> {
