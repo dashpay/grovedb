@@ -268,6 +268,17 @@
 //! copies are durable before anything depends on them, because a segment
 //! is deleted only under a table checkpoint that was named after them.
 //!
+//! **The copies of chains that are soon to end go to a second segment.**
+//! A chain ends whole, base image and runs, when write-back gives its page
+//! a new base image, and it does so once the chain has its most runs
+//! (`FlushConfig::max_chain_deltas`). So the blocks of a chain that has
+//! half of those runs or more, and the blocks behind a newer base image,
+//! which wait only for their trim, die soon after they are copied, and
+//! together. Kept apart from the copies of chains that have most of their
+//! life before them, they leave a segment that is nearly all dead instead
+//! of a share of every copy segment, which the cleaner would copy again.
+//! Which segment a copy goes to changes nothing a reader is given.
+//!
 //! # Deleting
 //!
 //! A segment is deleted in two steps (CL3, PN6).

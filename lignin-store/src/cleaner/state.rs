@@ -57,6 +57,10 @@ pub(super) struct Seen {
 pub(super) struct Work {
     /// The segment that takes the moved blocks.
     pub(super) segment: Option<SegmentWriter>,
+    /// The segment that takes the moved blocks of chains that are soon
+    /// to end: those behind a newer base image, and those of a chain that
+    /// has half the delta runs it may have or more. They die together.
+    pub(super) dying: Option<SegmentWriter>,
     /// The writers of segments whose sync failed. They are kept so that
     /// the blocks behind what was synced stay readable in this session.
     pub(super) failed: Vec<SegmentWriter>,
@@ -90,6 +94,17 @@ pub(super) struct Work {
     pub(super) unreadable: BTreeSet<FileId>,
     /// What the store was like when a pass last found nothing to do.
     pub(super) idle_at: Option<Seen>,
+}
+
+impl Work {
+    /// The segment that takes the moved blocks of chains that are soon to
+    /// end, or the one that takes the others.
+    pub(super) fn writer(&mut self, dying: bool) -> &mut Option<SegmentWriter> {
+        match dying {
+            true => &mut self.dying,
+            false => &mut self.segment,
+        }
+    }
 }
 
 /// The state of the cleaner for one open store.
