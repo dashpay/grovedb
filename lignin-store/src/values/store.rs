@@ -302,19 +302,30 @@ struct Counted {
     /// no cell of the current version holds them (a change is applied
     /// after the pages that stopped holding its pointers are installed or
     /// freed), so a cleaning pass knows them for dead without a look at
-    /// their owners' pages ([`ValueStore::begin_pass`]). A page step whose
-    /// rewrite was counted although it reported another outcome lists its
-    /// old pointer too, and its file is kept from cleaning from then on.
-    /// Emptied when the file's count reaches zero. A release that the counts did not include
-    /// is not listed, nor one past [`MAX_RELEASED`] in the store.
+    /// their owners' pages ([`ValueStore::begin_pass`]). Not listed: a
+    /// release that the counts did not include, an offset past `u32::MAX`,
+    /// and a release past [`MAX_RELEASED`] in the store. Emptied when the
+    /// file's count reaches zero and when the count is found wrong, after
+    /// which no pass of the cleaner takes the file
+    /// ([`ValueStore::cleanable`]).
     released: Vec<u32>,
     /// The highest offset `released` has held since it was last emptied:
     /// an acquired pointer past it is not in the list.
     released_max: u32,
 }
 
+impl Counted {
+    /// Empties the list of released values, and says how many it held.
+    fn unlist(&mut self) -> usize {
+        let listed = self.released.len();
+        self.released = Vec::new();
+        self.released_max = 0;
+        listed
+    }
+}
+
 /// The most offsets of released values that the counts list, over all the
-/// files of a store: 4 MiB of them. A release past it is not listed, and a
+/// files of a store: 4 MiB of offsets. A release past it is not listed, and a
 /// cleaning pass asks the owners of that value as it asks for any other.
 const MAX_RELEASED: usize = 1 << 20;
 
@@ -368,10 +379,8 @@ impl Counts {
             };
             let extent = pointer.extent_len(counted.file.version());
             let released = counted.account.release(extent, latest, applied);
-            if counted.account.values == 0 {
-                self.released -= counted.released.len();
-                counted.released = Vec::new();
-                counted.released_max = 0;
+            if counted.account.values == 0 || counted.account.miscounted {
+                self.released -= counted.unlist();
             } else if let (Ok(()), Ok(offset), true) = (
                 &released,
                 u32::try_from(pointer.offset()),
@@ -390,9 +399,9 @@ impl Counts {
             };
             let extent = pointer.extent_len(counted.file.version());
             counted.account.acquire(extent, applied);
-            // A value is acquired where it was appended, past every value
-            // before it: no listed offset is ever acquired again, and the
-            // list is looked through only for one that is not past it.
+            // A value is acquired once, after it was appended: no listed
+            // offset is acquired again, and the list is looked through only
+            // for an offset that is not past the highest it has held.
             let listed = u32::try_from(pointer.offset())
                 .ok()
                 .filter(|&offset| !counted.released.is_empty() && offset <= counted.released_max)
@@ -1021,14 +1030,14 @@ impl ValueStore {
         (applied, released)
     }
 
-    /// How many offsets of released values the counts list for `file`.
+    /// How many offsets of released values the counts list for `file`, and
+    /// in the whole store.
     #[cfg(test)]
-    pub(super) fn released_listed(&self, file: FileId) -> usize {
+    pub(super) fn released_listed(&self, file: FileId) -> (usize, usize) {
         let counts = self.counts_mut();
-        counts
-            .accounts
-            .get(&file)
-            .map_or(0, |counted| counted.released.len())
+        let listed = counts.accounts.get(&file);
+        let listed = listed.map_or(0, |counted| counted.released.len());
+        (listed, counts.released)
     }
 
     /// Ends a pass over `file` that began when the changes had reached
@@ -1051,9 +1060,12 @@ impl ValueStore {
 
     /// Keeps `file` whatever its count says from now on.
     pub(super) fn mark_miscounted(&self, file: FileId) {
-        if let Some(counted) = self.counts_mut().accounts.get_mut(&file) {
+        let mut counts = self.counts_mut();
+        let unlisted = counts.accounts.get_mut(&file).map_or(0, |counted| {
             counted.account.miscounted = true;
-        }
+            counted.unlist()
+        });
+        counts.released -= unlisted;
     }
 
     /// A hold on every file the store has now, the ones it has dropped and
