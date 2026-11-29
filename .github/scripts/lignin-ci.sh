@@ -380,9 +380,13 @@ features)
     the_cfg_is_silent cargo test -p grovedb --no-default-features --features lignin_storage --test default_engine
     # Which default the test of the default engine was built for is asked
     # of the names of its tests, apart from the cfg they are compiled under.
+    # The list is taken whole before it is searched: `grep -q` leaves at
+    # its first match, and the writer of a pipe it has left fails.
     built_for() {
-        cargo test -p grovedb --features lignin_storage --test default_engine -- --list |
-            grep -q "^$1: test\$" || fail "default_engine has no test $1 in this build"
+        local names
+        names=$(cargo test -p grovedb --features lignin_storage --test default_engine -- --list) ||
+            fail "default_engine does not list its tests in this build"
+        grep -q "^$1: test\$" <<<"$names" || fail "default_engine has no test $1 in this build"
     }
     # With both engines it is in force: the integration tests and the doc
     # tests are built with the engine chosen at the open as the default.
