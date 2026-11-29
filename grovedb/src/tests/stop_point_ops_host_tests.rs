@@ -426,6 +426,24 @@ mod dump_and_load {
         put(db, &[b"a", b"b"], b"j", item(2), None, v);
     }
 
+    /// The source of a load, which is its caller's: it runs `before` at its
+    /// first read.
+    struct Source<'a, F: FnMut()> {
+        dump: &'a [u8],
+        before: F,
+        reads: usize,
+    }
+
+    impl<F: FnMut()> std::io::Read for Source<'_, F> {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads == 0 {
+                (self.before)();
+            }
+            self.reads += 1;
+            self.dump.read(into)
+        }
+    }
+
     fn refused_dump_or_load<T: std::fmt::Debug>(result: Result<T, DumpLoadError>) {
         match result {
             Err(DumpLoadError::Grove(error)) => refused_until_a_finalize::<()>(Err(error)),
@@ -765,14 +783,16 @@ mod dump_and_load {
         );
         refused_dump_or_load(refused);
         // A load of grove version 5 is a write of that grove version, and
-        // is refused for the mark alone, wherever the mark stands.
-        let of_grove_version_5 = (open.stopped()).load_subtree(
-            a,
-            b"b",
-            stream.as_slice(),
-            Some(&open.stopped_tx),
-            &GROVE_V5,
-        );
+        // is refused for the mark alone, wherever the mark stands, before
+        // it reads anything of its source.
+        let read = std::cell::Cell::new(false);
+        let source = Source {
+            dump: stream.as_slice(),
+            before: || read.set(true),
+            reads: 0,
+        };
+        let of_grove_version_5 =
+            (open.stopped()).load_subtree(a, b"b", source, Some(&open.stopped_tx), &GROVE_V5);
         assert!(
             matches!(
                 of_grove_version_5,
@@ -781,6 +801,7 @@ mod dump_and_load {
             ),
             "{of_grove_version_5:?}"
         );
+        assert!(!read.get(), "the source of the load is not read");
         open.is_not_finalized();
         open.finalize();
         // The three calls of an apply, after the finalize: the subtree is
@@ -807,29 +828,14 @@ mod dump_and_load {
     /// refused with nothing written.
     #[test]
     fn a_load_of_grove_version_5_is_refused_where_its_source_stopped_a_write() {
-        struct Stops<'a, F: FnMut()> {
-            dump: &'a [u8],
-            stop: F,
-            read: usize,
-        }
-        impl<F: FnMut()> std::io::Read for Stops<'_, F> {
-            fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
-                if self.read == 0 {
-                    (self.stop)();
-                }
-                self.read += 1;
-                self.dump.read(into)
-            }
-        }
-
         let twins = Twins::made_by(grove);
         let open = twins.open();
         let stream = dump_of_b(&open);
         let a: &[&[u8]] = &[b"a"];
         let stopped = open.stopped();
-        let source = Stops {
+        let source = Source {
             dump: stream.as_slice(),
-            stop: || {
+            before: || {
                 put(
                     stopped,
                     &[b"a", b"b"],
@@ -839,7 +845,7 @@ mod dump_and_load {
                     &GROVE_V6,
                 )
             },
-            read: 0,
+            reads: 0,
         };
         let refused = stopped.load_subtree(a, b"e", source, Some(&open.stopped_tx), &GROVE_V5);
         assert!(
