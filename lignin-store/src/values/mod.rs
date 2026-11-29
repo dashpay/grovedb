@@ -238,7 +238,10 @@
 //! 2. It asks [`ValueOwners::find`] whether the current version of that page
 //!    holds the pointer. A hit proves the value is live, and comes with what
 //!    the implementation needs to know the page version again. A miss proves
-//!    nothing: the pass does nothing with the value and goes on (O4).
+//!    nothing: the pass does nothing with the value and goes on (O4). A
+//!    value that a change of this session released, and none acquired again
+//!    before the pass began, is not asked for: the counts list it, and it is
+//!    taken as a miss.
 //! 3. It appends each value that was hit to the other file, with the same
 //!    back pointer. The value's bytes, length and owner do not change.
 //!
