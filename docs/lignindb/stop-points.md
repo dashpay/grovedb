@@ -248,7 +248,7 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | A root hash, a proof and a verification look for no mark on a grove version that carries to the root, and a commit does | `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
 | The engine's marks follow the boundaries where a step fails: a finalize made again, a group that is not applied, a write after a record that says it was carried (LigninDB) | `a_finalize_that_is_made_again_has_the_engine_take_the_marks_off_that_it_kept`, `a_group_that_is_not_applied_leaves_no_mark_of_the_engine`, `a_write_after_a_record_that_says_it_was_carried_has_its_host_marked_again` |
 
-**Planted faults.** A test that cannot fail holds nothing, so 203 faults were put into the code that this document describes, one at a time, and the tests that are to notice each were run on it, on RocksDB, and on LigninDB where the fault is of that engine or of both. A fault counts as found only where a test fails by its own assertion; a build that fails is no finding. Each of them is found, by the tests the second column names (the first two where there are more). The 98 faults of the rules of the cost model are in [cost-model.md](cost-model.md), section 16.7.
+**Planted faults.** A test that cannot fail holds nothing, so 205 faults were put into the code that this document describes, one at a time, and the tests that are to notice each were run on it, on RocksDB, and on LigninDB where the fault is of that engine or of both. A fault counts as found only where a test fails by its own assertion; a build that fails is no finding. Each of them is found, by the tests the second column names (the first two where there are more). The 98 faults of the rules of the cost model are in [cost-model.md](cost-model.md), section 16.7.
 
 **The boundary, the marks, the finalize and the refusals.**
 
@@ -267,7 +267,7 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | A finalize carries no aggregate | `fz4_a_finalize_adds_and_removes_no_bytes_whatever_the_writes_did`, `sp1_a_write_and_its_finalize_cost_what_grove_version_5_charges_less_the_reads_of_hosts` |
 | A finalize returns no cost | `fz1_the_charge_of_a_finalize_is_no_part_of_a_write`, `fz2_a_host_of_many_changed_merks_is_rewritten_once_deepest_first` |
 | A root hash is answered of a transaction that is not finalized | `a_write_stops_and_a_finalize_gives_the_root_hash_of_the_writes_carried_one_by_one`, `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
-| A commit is taken of a transaction that is not finalized | `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, `a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict`, and 2 more |
+| A commit is taken of a transaction that is not finalized | `a_commit_beside_that_removes_a_merk_above_a_stopped_subtree_is_a_conflict`, `a_commit_beside_that_writes_the_host_of_a_stopped_subtree_is_a_conflict`, and 3 more |
 | A proof through a transaction that is not finalized is not refused as such | `a_proof_is_refused_before_the_finalize_and_is_that_of_grove_version_5_after_it`, `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
 | A verification of a transaction that is not finalized is not refused | `a_proof_is_refused_before_the_finalize_and_is_that_of_grove_version_5_after_it`, `the_calls_of_a_grove_version_that_carries_to_the_root_look_for_no_mark` |
 | A write with no transaction does not finalize before its commit: the dispatcher ends it as one that carries to the root | `a_page_after_a_local_offset_judges_a_row_that_is_a_tree_by_what_the_tree_holds`, `a_removal_whose_marks_are_not_taken_returns_what_the_engine_charged_and_is_rolled_back`, and 1 more |
@@ -281,6 +281,8 @@ Every test below runs on RocksDB and on LigninDB, but for those that say an engi
 | A boundary is written without whether it was carried | `a_boundary_is_read_as_it_was_written`, `a_boundary_that_says_it_was_carried_is_removed_and_not_carried_again`, and 24 more |
 | The key of a mark has no length before a segment | `the_key_of_a_mark_names_its_path_and_begins_the_keys_under_it` |
 | A finalize on a grove version with no finalize carries | `a_grove_version_whose_writes_carry_to_the_root_finalizes_nothing` |
+| A commit reads the marks in a process that put none | `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
+| A write of grove version 5 reads the marks in a process that put none | `a_write_and_a_commit_look_for_no_mark_in_a_process_that_put_none` |
 
 **The two ways of carrying, one function each.**
 
