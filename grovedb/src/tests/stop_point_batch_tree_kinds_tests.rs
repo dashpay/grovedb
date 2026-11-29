@@ -488,7 +488,19 @@ impl Indexed {
         tx: Option<&Transaction<'db>>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
-        let at: &[&[u8]] = &[b"x", self.key()];
+        self.insert_entry_at(db, &[b"x", self.key()], key, entry, tx, grove_version)
+    }
+
+    /// [`Self::insert_entry`], into the indexed tree of this kind at `at`.
+    fn insert_entry_at<'db>(
+        self,
+        db: &'db GroveDb,
+        at: &[&[u8]],
+        key: &[u8],
+        entry: Element,
+        tx: Option<&Transaction<'db>>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
         match self {
             Indexed::Count => db.insert_into_count_indexed_tree(at, key, entry, tx, grove_version),
             Indexed::Sum => {
@@ -521,7 +533,18 @@ impl Indexed {
         tx: Option<&Transaction<'db>>,
         grove_version: &GroveVersion,
     ) -> CostResult<bool, Error> {
-        let at: &[&[u8]] = &[b"x", self.key()];
+        self.delete_entry_at(db, &[b"x", self.key()], key, tx, grove_version)
+    }
+
+    /// [`Self::delete_entry`], from the indexed tree of this kind at `at`.
+    fn delete_entry_at<'db>(
+        self,
+        db: &'db GroveDb,
+        at: &[&[u8]],
+        key: &[u8],
+        tx: Option<&Transaction<'db>>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<bool, Error> {
         match self {
             Indexed::Count => db.delete_from_count_indexed_tree(at, key, tx, grove_version),
             Indexed::Sum => db.delete_from_provable_sum_indexed_tree(at, key, tx, grove_version),
@@ -712,6 +735,60 @@ fn a_batch_into_an_indexed_tree_inside_an_entry_stops_at_the_outermost_primary()
         stopped_tx,
         &[(&[b"x"], Indexed::CountSum.key()), (outer, b"nested")],
     );
+}
+
+/// The same by the calls that are no batches, for an indexed tree of each
+/// kind inside an entry of one of its own kind: an entry is put into the
+/// tree inside, one is changed, so that its rows move, and one is removed.
+/// Then an element is put under an entry of the tree inside that is a
+/// tree: the walk of that write carries the tree into its entry, the
+/// primary inside into its element, which is an entry of the primary
+/// outside, with the rows of both, and stops there.
+#[test]
+fn a_write_into_an_indexed_tree_inside_an_entry_stops_at_the_outermost_primary() {
+    let groves = Groves::built_by(|db, grove_version| {
+        build_indexed(db, grove_version);
+        let inside = (INDEXED.iter())
+            .map(|kind| insert(&[b"x", kind.key()], b"nested", kind.empty()))
+            .collect();
+        db.apply_batch(inside, None, None, grove_version)
+            .unwrap()
+            .expect("an indexed tree as an entry of another, for each kind");
+    });
+    let carried_tx = groves.carried.start_transaction();
+    let stopped_tx = groves.stopped.start_transaction();
+    groves.write(&carried_tx, &stopped_tx, |db, tx, grove_version| {
+        for kind in INDEXED {
+            let inner: &[&[u8]] = &[b"x", kind.key(), b"nested"];
+            for (key, number) in [(b"n1", 4), (b"n2", 9), (b"n2", 1)] {
+                kind.insert_entry_at(db, inner, key, kind.entry(number), Some(tx), grove_version)
+                    .unwrap()
+                    .expect("an entry of the tree inside");
+            }
+            assert!(kind
+                .delete_entry_at(db, inner, b"n1", Some(tx), grove_version)
+                .unwrap()
+                .expect("an entry of the tree inside is removed"));
+            let (tree, under) = kind.tree_entry();
+            kind.insert_entry_at(db, inner, b"tree", tree, Some(tx), grove_version)
+                .unwrap()
+                .expect("an entry of the tree inside that is a tree");
+            let below: &[&[u8]] = &[b"x", kind.key(), b"nested", b"tree"];
+            db.insert(below, b"k", under, None, Some(tx), grove_version)
+                .unwrap()
+                .expect("an element under that entry");
+        }
+    });
+    assert_eq!(as_set(groves.marks(&stopped_tx)), primaries());
+    // The element of each tree outside, and in it the element of the tree
+    // inside.
+    let outside: Vec<[&[u8]; 2]> = (INDEXED.iter())
+        .map(|kind| [b"x".as_slice(), kind.key()])
+        .collect();
+    let hosts: Vec<(&[&[u8]], &[u8])> = (INDEXED.iter().map(|kind| (UNDER_X, kind.key())))
+        .chain((outside.iter()).map(|outer| (outer.as_slice(), b"nested".as_slice())))
+        .collect();
+    groves.end_alike(carried_tx, stopped_tx, &hosts);
 }
 
 #[test]
