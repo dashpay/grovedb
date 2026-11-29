@@ -659,6 +659,29 @@ impl<'a> TreeCell<'a> {
     /// takes, as every cell of a page that was decoded, or only changed
     /// through [`TreePageMut`](super::TreePageMut), is.
     pub(super) fn key_at_start(bytes: &'a [u8]) -> Option<&'a [u8]> {
+        bytes.get(Self::key_extent_at_start(bytes)?)
+    }
+
+    /// Whether the cell at the start of `bytes` has a pending value: what
+    /// [`Self::pending_value`] says of the cell [`Self::at_start`] gives, of
+    /// a cell that it takes, read from the cell's flags and value location
+    /// alone.
+    pub(super) fn pending_at_start(bytes: &[u8]) -> bool {
+        let Some(&flags) = bytes.first() else {
+            return false;
+        };
+        if flags & OUT_OF_LINE == 0 {
+            return false;
+        }
+        let Some(value_at) = Self::key_extent_at_start(bytes).map(|key| key.end) else {
+            return false;
+        };
+        let file = bytes.get(value_at..).and_then(<[u8]>::first_chunk::<4>);
+        file.is_some_and(|file| u32::from_le_bytes(*file) == FileId::RESERVED)
+    }
+
+    /// Where the key of the cell at the start of `bytes` is.
+    fn key_extent_at_start(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
         let &[flags, key_len, feature_len, hosted_count, ..] = bytes.first_chunk::<LINKS_AT>()?;
         let mut at = LINKS_AT;
         for side in Side::BOTH {
@@ -669,7 +692,7 @@ impl<'a> TreeCell<'a> {
         }
         let key_at =
             at + usize::from(hosted_count) * TreeCell::HOSTED_ROOT_LEN + usize::from(feature_len);
-        bytes.get(key_at..key_at + usize::from(key_len))
+        Some(key_at..key_at + usize::from(key_len))
     }
 
     /// The cell `shape` was taken of, from the bytes of its page.

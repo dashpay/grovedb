@@ -455,7 +455,11 @@ impl<'s> PageLoader<'s> {
             (flat.as_bytes().len(), flat.id(), flat.has_pending_value())
         } else {
             let tree = TreePage::decode(image, version, self.size).map_err(refused)?;
-            (tree.encoded_len(), tree.id(), tree.has_pending_value())
+            (
+                tree.encoded_len(),
+                tree.id(),
+                tree.has_pending_value_in_cells(),
+            )
         };
         if image_len != image.len() {
             return Err(LoadError::TrailingBytes {
@@ -531,7 +535,7 @@ impl<'s> PageLoader<'s> {
         }
         apply_chain(page, frame, self.size, version, [&changes]).map_err(refused)?;
         let after = TreePage::from_validated(frame, version).map_err(refused)?;
-        if after.has_pending_value() {
+        if after.has_pending_value_in_cells() {
             return Err(LoadError::PendingValue { page, location });
         }
         Ok(())

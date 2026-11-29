@@ -507,6 +507,20 @@ impl<'a> TreePage<'a> {
         self.pending_values().next().is_some()
     }
 
+    /// [`Self::has_pending_value`] of a page that was decoded, or only
+    /// changed through [`TreePageMut`](super::TreePageMut), whose cells all
+    /// are cells: read from each cell's flags and value location alone.
+    pub fn has_pending_value_in_cells(&self) -> bool {
+        (0..self.header.slot_count).any(|index| {
+            let offset = slot_offset(self.bytes, index);
+            offset >= self.header.cells_at()
+                && self
+                    .bytes
+                    .get(offset..)
+                    .is_some_and(TreeCell::pending_at_start)
+        })
+    }
+
     /// Appends the page's image to `out`: the header, the slot directory,
     /// and the cells in slot order with no unused byte.
     ///

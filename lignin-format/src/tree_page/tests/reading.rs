@@ -214,6 +214,23 @@ fn a_cell_read_again_by_its_shape_is_the_cell_its_slot_reads() {
 }
 
 #[test]
+fn the_scan_for_a_pending_value_answers_as_the_parse_of_every_cell() {
+    let mut rng = Rng::new(0x9E4D);
+    let mut answers = [0; 2];
+    for cells in [0, 1, 2, 3, 5, 8, 13, 30] {
+        for _ in 0..40 {
+            let model = random_model(&mut rng, 5, cells);
+            let frame = frame_of(&model, PageSize::DEFAULT);
+            let page = view(&frame);
+            let pending = page.has_pending_value();
+            assert_eq!(page.has_pending_value_in_cells(), pending);
+            answers[usize::from(pending)] += 1;
+        }
+    }
+    assert!(answers.iter().all(|&count| count > 0), "{answers:?}");
+}
+
+#[test]
 fn a_page_longer_than_its_store_s_pages_is_refused() {
     let mut rng = Rng::new(0x10F6);
     let model = random_model(&mut rng, 5, 60);
