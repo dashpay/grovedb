@@ -468,7 +468,19 @@ impl<'a> TreePage<'a> {
     /// `docs/lignindb/page-delta.md`). Whoever writes a page to a segment
     /// asks this of the page as it is after the last change it writes.
     pub fn has_pending_value(&self) -> bool {
-        self.pending_values().next().is_some()
+        let cells_at = self.header.cells_at();
+        (0..self.header.slot_count).any(|index| {
+            let offset = slot_offset(self.bytes, index);
+            offset >= cells_at
+                && self
+                    .bytes
+                    .get(offset)
+                    .is_some_and(|flags| TreeCell::flags_place_value(*flags))
+                && SlotId::from_index(index).is_some()
+                && self
+                    .cell_at(index)
+                    .is_some_and(|cell| cell.pending_value().is_some())
+        })
     }
 
     /// Appends the page's image to `out`: the header, the slot directory,

@@ -680,6 +680,12 @@ impl<'a> TreeCell<'a> {
         }
     }
 
+    /// Whether a cell whose first byte is `flags` keeps its value out of
+    /// line: only such a cell can have a pending value.
+    pub(super) const fn flags_place_value(flags: u8) -> bool {
+        flags & OUT_OF_LINE != 0
+    }
+
     /// The pending value, if the node's value is out of line and not in
     /// the value log yet.
     pub const fn pending_value(&self) -> Option<PendingValue> {
