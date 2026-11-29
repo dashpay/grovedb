@@ -216,6 +216,7 @@ only.
 | `physical_bytes_to_flushed` | B | engine: log plus flush plus compaction (cleaner) bytes from the end of the load to the `flushed` size, what the background work did after the last commit of the load included; a total, not per transition. Each detail of the engine (below) has a row `<detail>_to_flushed` of the same span |
 | `point_proof_bytes`, `references_proof_bytes` | B | proof lengths |
 | `wall_per_transition`, `block_commit`, `bulk_load` | µs, ms, s | `Instant` around apply and commit |
+| `other_threads_cpu_per_transition` | µs | the process's CPU clock less the measuring thread's, from a write phase's first block to the end of the background work it set off, for one transition: the CPU of the engine's background threads (measured). Under `--perf` it also holds the harness's threads that read each `perf`'s replies, which wait in a read between its calls. The measuring thread's own CPU is the `cpu_per_sample` of the phase's time rows, which covers its applies and commits only and is there only where the system reports a thread's time (Linux; on macOS it is empty and this row is not) |
 | `point_get`, `point_query_proof`, `references_proof` | µs | `Instant` around one read |
 | `<read>_pages_asked`, `<read>_pages_missed` | pages | engine: the page versions that were read from storage over the timed reads of one kind (`_pages_missed`), and those together with the asks its buffer pool answered from memory (`_pages_asked`), for one read (LigninDB only; measured, since the engine counts its background threads too; no row for a kind of which no read was timed) |
 | `page_reads_per_transition`, `pages_asked_per_transition` | pages | engine: the page versions that were read from storage over a write phase, and those together with the asks its buffer pool answered from memory, for one transition. A page version that is read is a base image and the runs after it, read in full for a load; a writer's first copy of a page that the pool does not hold is one, and so is a load that found the page put there by another thread meanwhile. It is the loads that are counted and not the pool's misses (the detail `pool_misses`), which count an ask for a page that does not exist and miss the writer's copy (LigninDB only; measured, since the engine counts its background threads too) |
@@ -690,6 +691,24 @@ cargo test --release -p lignin-testkit --test bench batches_of_ten_thousand -- -
 ```
 
 It is no part of a `lignin-bench` report.
+
+As measured on 26 November 2026, before and after a batch came to write each
+leaf of the subtree directory once for the records it puts there (TXN-03;
+`lignin-tree::directory`, "The records of a batch"). Both are release builds
+on one host that other work shared, each from a clean export of its commit in
+a target directory of its own, run in turns (after, before, before, after),
+ten rounds each. A ratio is of the two engines in one round:
+
+| Batch | LigninDB applies, before | after | Of RocksDB's time, before | after |
+| --- | --- | --- | --- | --- |
+| moves | 1,027 to 1,317 ms | 384 to 511 ms | 7.3 to 9.5 | 2.7 to 3.1 |
+| mixed | 88 to 134 ms | 98 to 125 ms | 1.4 to 1.9 | 1.5 to 1.7 |
+
+RocksDB applied the moves in 127 to 170 ms and the mixed batch in 57 to 81
+ms. The mixed batch enters, moves and drops no subtree, so it puts few
+records into the directory, and it is as it was. The commits are within
+each other's spread: LigninDB commits the moves in 25 to 60 ms where it
+did in 20 to 69 ms.
 
 ## RocksDB baseline and the plan's recorded values
 
