@@ -245,14 +245,21 @@ const REASONS: [(&str, &str, &str); 46] = [
 /// engine, by file and the words their definition begins with: every message they build
 /// (`Error::…(…)`) is quoted in a row that names the file. Errors that
 /// answer an application's misuse of the API are elsewhere, and left out.
-const GROVEDB_FUNCTIONS: [(&str, &str); 14] = [
+const GROVEDB_FUNCTIONS: [(&str, &str); 15] = [
     (
         "grovedb/src/lib.rs",
         "pub fn open_with_cidx_integrity_check<",
     ),
     ("grovedb/src/lib.rs", "fn verify_elements_up_to_a_tree<"),
     ("grovedb/src/lib.rs", "fn open_transactional_merk_at_path<"),
-    ("grovedb/src/util/compat.rs", "pub(crate) fn open_merk<"),
+    (
+        "grovedb/src/util/compat/open_merk/v0.rs",
+        "pub(super) fn open_merk_v0<",
+    ),
+    (
+        "grovedb/src/util/compat/open_merk/v1.rs",
+        "pub(super) fn open_merk_v1<",
+    ),
     (
         "grovedb-element/src/element/serialize.rs",
         "pub fn deserialize(",
