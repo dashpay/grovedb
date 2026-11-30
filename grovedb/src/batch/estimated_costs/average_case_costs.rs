@@ -1223,11 +1223,18 @@ impl AverageCaseTreeCacheKnownPaths {
                 path.0.iter().map(|k| hex::encode(k.as_slice())).join("/")
             ))
         })?;
-        let flags = layer
+        // A layer gives the size of its flags in 32 bits, and any: one that
+        // does not fit with the bytes of its length is refused.
+        let flags = match layer
             .estimated_layer_sizes
             .layered_flags_size()
             .map_err(Error::MerkError)?
-            .map_or(0, |flags| flags + flags.required_space() as u32);
+        {
+            None => 0,
+            Some(flags) => flags
+                .checked_add(flags.required_space() as u32)
+                .ok_or(Error::Overflow("overflow for the flags of a host"))?,
+        };
         Ok((layer.tree_type, flags))
     }
 
@@ -1290,9 +1297,6 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
             return Ok(()).wrap_with_cost(cost);
         }
         let on_the_path = cost_return_on_error_no_add!(cost, self.merks_on_the_path(path));
-        // The tree type of the Merk of this level, and the bytes of the
-        // flags its layer gives a tree, with their length.
-        let host_layer = cost_return_on_error_no_add!(cost, self.layer_of_a_host(path));
         let mut appended_trees: HashSet<Vec<u8>> = HashSet::new();
         // The carries of the trees that do not stop at themselves. They go
         // into the level when every append is out of it: the key of a
@@ -1341,6 +1345,12 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                 // for a tree however many appends it has. The element is
                 // read before the append, in the Merk of this level,
                 // which is opened for that read as for any other.
+                // The tree type of the Merk of this level, and the bytes
+                // of the flags its layer gives a tree, with their length:
+                // asked for a carried tree alone, since a tree that stops
+                // at itself is estimated with no layer of the Merk that
+                // holds its element.
+                let host_layer = cost_return_on_error_no_add!(cost, self.layer_of_a_host(path));
                 if first_of_its_tree {
                     if let Some(carry) = op.carry_of_an_append(chunk_power) {
                         carries.push((

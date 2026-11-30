@@ -1222,6 +1222,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         // There is however a hash call that creates the prefix
         worst_case_cost.hash_node_calls += 1;
         self.cached_merks.insert(inserted_path);
+        cost_return_on_error_no_add!(worst_case_cost, self.counted(&worst_case_cost));
         Ok(None).wrap_with_cost(worst_case_cost)
     }
 
@@ -1299,9 +1300,25 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                 crate::batch::SubelementsDeletionBehavior::DropFlat,
             ) = &op
             {
+                // By itself, and then added: the cost of the operations
+                // before it may be at the most a field holds, and the
+                // estimate that is told the tree types refuses such a sum
+                // where the other adds up to that most.
+                let mut record = OperationCost::default();
                 crate::operations::delete::flat_drop::add_flat_drop_record_put_estimate(
-                    &mut cost, path, &key, tree_type,
+                    &mut record,
+                    path,
+                    &key,
+                    tree_type,
                 );
+                if self.tree_types.is_some() {
+                    cost_return_on_error_no_add!(
+                        cost,
+                        crate::estimated_costs::add_in_full(&mut cost, record)
+                    );
+                } else {
+                    cost += record;
+                }
             }
             cost_return_on_error!(
                 &mut cost,
@@ -1409,6 +1426,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
             );
             self.cached_merks.insert(base_path);
         }
+        cost_return_on_error_no_add!(cost, self.counted(&cost));
         Ok(()).wrap_with_cost(cost)
     }
 }

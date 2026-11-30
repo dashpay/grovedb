@@ -652,6 +652,13 @@ pub enum EstimatedCostsType {
     /// A level is sized by its own tree type, and the primary of an
     /// indexed tree with the rows of each entry the batch touches
     /// (`GroveDb::worst_case_indexed_secondary_mirror`). A grove version
-    /// whose writes carry to the root is refused.
+    /// whose writes carry to the root is refused, and so is an estimate
+    /// that does not fit a cost.
+    ///
+    /// Like every worst case of a batch it is told the length of no value
+    /// that is stored, and takes each at `MERK_BIGGEST_VALUE_SIZE`, 65,535
+    /// bytes: a node of a Merk, and a leaf of an MMR that an append reads
+    /// beside its own. A grove that holds a longer one loads more bytes
+    /// than this for it.
     WorstCaseCostsTypeWithTreeTypes(HashMap<KeyInfoPath, (TreeType, WorstCaseLayerInformation)>),
 }

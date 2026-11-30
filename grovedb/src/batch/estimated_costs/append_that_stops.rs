@@ -361,16 +361,17 @@ impl GroveOp {
                 cost.hash_node_calls = cost.hash_node_calls.saturating_add(1);
             }
             // The root of an MMR is asked for once, when the batch has
-            // pushed. In the worst case the last peak is a leaf: the one
-            // pushed, or another append's, taken at the longest value a
-            // worst case takes a node to have.
-            GroveOp::MmrTreeAppend { value } => {
+            // pushed. In the worst case one of its peaks is a leaf. The
+            // leaf that a push reads, beside a merge or as the last peak,
+            // is one: the estimate of the push has it at the longer of
+            // the leaf pushed and the longest value a worst case takes a
+            // node to have, and this one is taken at that value.
+            GroveOp::MmrTreeAppend { .. } => {
                 let root = match worst {
                     false => mmr_root(MMR_AVERAGE_PEAKS, 0),
                     true => mmr_root(
                         MMR_MOST_MERGES,
-                        MMR_LEAF_NODE_OVERHEAD
-                            .saturating_add(MERK_BIGGEST_VALUE_SIZE.max(value.len() as u32)),
+                        MMR_LEAF_NODE_OVERHEAD.saturating_add(MERK_BIGGEST_VALUE_SIZE),
                     ),
                 };
                 cost += root;

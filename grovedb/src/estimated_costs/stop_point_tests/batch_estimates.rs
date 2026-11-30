@@ -1184,9 +1184,18 @@ fn es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in() {
     let written = db.apply_batch(ops(), None, Some(&tx), &GROVE_V6);
     written.value.expect("the append");
     let charged = written.cost;
-    // Three handles of a path of 30 keys of 200 bytes and more: the open
-    // for the read, the open of the batch, and the tree's own.
-    assert!(charged.hash_node_calls > 3 * 94);
+    // Three handles of a path of 30 keys of 200 bytes and more, 95 blocks
+    // of the hash each: the open for the read, the open of the batch, and
+    // the tree's own.
+    assert!(charged.hash_node_calls > 3 * 95);
+    // A layer gives the size of its flags in 32 bits: one that does not
+    // fit with the bytes of its length is refused.
+    let mut with_the_longest_flags = layers.clone();
+    with_the_longest_flags
+        .get_mut(&known(&primary))
+        .expect("the layer of the primary")
+        .estimated_layer_sizes = AllSubtrees(3, NoSumTrees, Some(u32::MAX));
+    assert!(average_of(ops(), with_the_longest_flags, &GROVE_V6).is_err());
     assert!(
         average.hash_node_calls >= charged.hash_node_calls,
         "charged {charged:?}, average {average:?}"
@@ -1246,7 +1255,15 @@ fn es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree() {
         };
         let mut first = known(&primary);
         first.push(first_key);
-        let second = known(&child(&primary, b"b"));
+        // The second tree is named by one byte and described as nine
+        // long: its append, the second of the batch, is filed under the
+        // nine bytes that are its place in the batch and that byte, at a
+        // length of nine.
+        let mut second = known(&primary);
+        second.push(KeyInfo::MaxKeySize {
+            unique_id: b"b".to_vec(),
+            max_size: 9,
+        });
         layers.insert(first.clone(), mmr);
         layers.insert(second.clone(), mmr);
         let append_to = |tree: &KeyInfoPath| QualifiedGroveDbOp {
@@ -1260,13 +1277,23 @@ fn es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree() {
             &GROVE_V6,
         )
         .expect("the batch is estimated");
-        let one = average_of(vec![append_to(&second)], layers, &GROVE_V6)
+        let one = average_of(vec![append_to(&second)], layers.clone(), &GROVE_V6)
             .expect("the batch is estimated");
-        (both, one)
+        // The worst case that is told the tree types, of the same two.
+        let worst = |ops| {
+            worst_of_typed(ops, typed(&layers, 2), &GROVE_V6).expect("the batch is estimated")
+        };
+        let worst_of_both = worst(vec![append_to(&first), append_to(&second)]);
+        let worst_of_one = worst(vec![append_to(&second)]);
+        assert!(
+            worst_of_both.storage_cost.replaced_bytes > worst_of_one.storage_cost.replaced_bytes
+        );
+        (both, one, worst_of_both)
     };
-    let (both, one) = estimate(&named_like_the_other_append, None);
-    let (both_otherwise, one_otherwise) = estimate(&named_otherwise, None);
+    let (both, one, worst) = estimate(&named_like_the_other_append, None);
+    let (both_otherwise, one_otherwise, worst_otherwise) = estimate(&named_otherwise, None);
     assert_eq!(one, one_otherwise);
+    assert_eq!(worst, worst_otherwise);
     // Two carries, with the rows of two entries: what one tree adds to the
     // other does not follow how it is named.
     assert_eq!(both, both_otherwise);
@@ -1275,9 +1302,10 @@ fn es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree() {
     // A tree whose key is described by its longest length is carried under
     // a key of that length: nine bytes named by one are estimated as nine
     // bytes that are known.
-    let (described, _) = estimate(&[7], Some(9));
-    let (known_key, _) = estimate(&[7; 9], None);
+    let (described, _, worst_described) = estimate(&[7], Some(9));
+    let (known_key, _, worst_known) = estimate(&[7; 9], None);
     assert_eq!(described, known_key);
+    assert_eq!(worst_described, worst_known);
 }
 
 #[test]
@@ -1592,6 +1620,40 @@ fn es2_the_worst_case_of_an_append_holds_at_the_smallest_epoch_and_for_a_long_va
     assert!(worst.seek_count >= charged.seek_count);
     assert!(worst.hash_node_calls >= charged.hash_node_calls);
     assert!(worst.storage_cost.added_bytes >= charged.storage_cost.added_bytes);
+
+    // The worst case that is told no tree type has, for an append, the
+    // model of the grove versions before, which has no read of a leaf back
+    // for the root: a value of 1 MiB appended to an empty MMR, the one
+    // element of the root Merk, loads more than it has. So that estimate
+    // is no bound of an append in general, on any grove version.
+    let db = crate::tests::make_empty_grovedb();
+    (db.insert(
+        &[] as &[&[u8]],
+        b"mmr",
+        Element::empty_mmr_tree(),
+        None,
+        None,
+        &GROVE_V5,
+    )
+    .unwrap())
+    .expect("the tree");
+    let ops = || {
+        vec![QualifiedGroveDbOp::mmr_tree_append_op(
+            path(&[b"mmr"]),
+            vec![7; 1 << 20],
+        )]
+    };
+    let told_no_tree_type = worst_of(
+        ops(),
+        HashMap::from([(known(&[]), WorstCaseLayerInformation::MaxElementsNumber(1))]),
+        &GROVE_V6,
+    )
+    .expect("the append is estimated");
+    let tx = db.start_transaction();
+    let written = db.apply_batch(ops(), None, Some(&tx), &GROVE_V6);
+    written.value.expect("the append");
+    assert_eq!(written.cost.storage_loaded_bytes, (1 << 20) + 37);
+    assert_eq!(told_no_tree_type.storage_loaded_bytes, 397_114);
 }
 
 #[test]
@@ -1617,7 +1679,12 @@ fn es2_several_appends_to_one_tree_are_estimated_with_what_the_batch_does_once()
     // An MMR is asked for its root once when the batch has pushed: three
     // seeks and two hash calls for each push of the average shape, and two
     // seeks and a hash call for the root, with the hash of the handle.
-    let (_db, layers) = grove_of_a_flat_tree(b"mmr", &Element::empty_mmr_tree());
+    let (_db, mut layers) = grove_of_a_flat_tree(b"mmr", &Element::empty_mmr_tree());
+    // The tree stops at itself, and the Merk that holds its element is no
+    // part of the estimate: it is made with no layer of the root Merk.
+    layers
+        .remove(&known(&[]))
+        .expect("the layer of the root Merk");
     for appends in [1u8, 2, 5] {
         let ops: Vec<QualifiedGroveDbOp> = (0..appends).map(|n| append(&[], b"mmr", n)).collect();
         let average = average_of(ops, layers.clone(), &GROVE_V6).expect("the batch is estimated");
@@ -1652,7 +1719,19 @@ fn es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow() {
             )
         })
         .collect();
-    assert!(worst_of_typed(ops, layers.clone(), &GROVE_V6).is_err());
+    assert!(worst_of_typed(ops.clone(), layers.clone(), &GROVE_V6).is_err());
+    // With the removal of a tree that keeps its data flat behind them,
+    // whose record is added to what they come to: refused as they are.
+    let mut with_a_flat_drop = ops;
+    with_a_flat_drop.push(QualifiedGroveDbOp {
+        path: known(&primary),
+        key: Some(KeyInfo::KnownKey(vec![0xFF; 3])),
+        op: crate::batch::GroveOp::DeleteTree(
+            TreeType::MmrTree,
+            crate::batch::SubelementsDeletionBehavior::DropFlat,
+        ),
+    });
+    assert!(worst_of_typed(with_a_flat_drop, layers.clone(), &GROVE_V6).is_err());
     // 700 puts that owe no upkeep: the rows of their entries replace more
     // bytes than a cost counts, and nothing else of the estimate is at its
     // most. Refused all the same.
