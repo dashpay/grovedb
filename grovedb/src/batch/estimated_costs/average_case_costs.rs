@@ -1003,6 +1003,89 @@ impl AverageCaseTreeCacheKnownPaths {
         Ok(on_the_path)
     }
 
+    /// The epoch of the tree that the append `op` writes, or for a dense
+    /// tree its height, as the layer of the tree declares it: an append is
+    /// sized by it, and does not carry it. `op` is at `path` under `key`,
+    /// the key it was filed under for the estimate, which has the key of
+    /// the tree.
+    fn append_tree_chunk_power(
+        &self,
+        path: &KeyInfoPath,
+        key: &KeyInfo,
+        op: &GroveOp,
+    ) -> Option<u8> {
+        if !matches!(
+            op,
+            GroveOp::CommitmentTreeInsert { .. }
+                | GroveOp::PrivateDocumentStoreInsert { .. }
+                | GroveOp::BulkAppend { .. }
+                | GroveOp::DenseTreeInsert { .. }
+        ) {
+            return None;
+        }
+        crate::batch::batch_structure::keyless_op_tree_key(key).and_then(|tree_key| {
+            // Match the declared layer by KEY BYTES, not by
+            // `KeyInfo` equality. A caller may legitimately declare a
+            // layer with `KeyInfo::MaxKeySize { unique_id, .. }`, and
+            // `KeyInfo`'s `PartialEq` deliberately reports
+            // `KnownKey` and `MaxKeySize` as unequal — so an exact
+            // `paths.get` with a synthesized `KnownKey` misses such a
+            // declaration and the estimate then fails with
+            // `PathNotFoundInCacheForEstimatedCosts` even though the
+            // layer WAS declared. `KeyInfo::as_slice` yields the key
+            // for `KnownKey` and the `unique_id` for `MaxKeySize`,
+            // which is the identity callers declare with in both
+            // cases.
+            let parent_segments: Vec<&[u8]> = path.0.iter().map(|k| k.as_slice()).collect();
+            self.paths
+                .iter()
+                .find(|(declared, _)| {
+                    declared.0.len() == parent_segments.len() + 1
+                        && declared
+                            .0
+                            .iter()
+                            .map(|k| k.as_slice())
+                            .zip(
+                                parent_segments
+                                    .iter()
+                                    .copied()
+                                    .chain(std::iter::once(tree_key)),
+                            )
+                            .all(|(a, b)| a == b)
+                })
+                .and_then(|(_, layer)| {
+                    // The declared layer must be the RIGHT KIND of
+                    // append tree for this op. Accepting either kind
+                    // would let a store's epoch be estimated from a
+                    // commitment tree's declaration (or vice versa),
+                    // silently producing a confident but wrong
+                    // figure; a mismatch should fall through to the
+                    // loud "declare your layer" error instead.
+                    let chunk_power = match (op, layer.tree_type) {
+                        (GroveOp::CommitmentTreeInsert { .. }, TreeType::CommitmentTree(cp))
+                        | (
+                            GroveOp::PrivateDocumentStoreInsert { .. },
+                            TreeType::PrivateDocumentStore(cp),
+                        )
+                        | (GroveOp::BulkAppend { .. }, TreeType::BulkAppendTree(cp)) => cp,
+                        // The dense tree's height plays the same
+                        // role as an epoch scale: its buffer holds
+                        // `2^height - 1` positions.
+                        (
+                            GroveOp::DenseTreeInsert { .. },
+                            TreeType::DenseAppendOnlyFixedSizeTree(cp),
+                        ) => cp,
+                        _ => return None,
+                    };
+                    // A declared chunk power outside the range the
+                    // constructors accept cannot describe a real
+                    // tree, so treat it as undeclared rather than
+                    // estimating from it.
+                    (1..=16).contains(&chunk_power).then_some(chunk_power)
+                })
+        })
+    }
+
     /// SP5: whether a write of the Merk at `path` stops at that Merk. Under
     /// an indexed tree it does not: the batch carries it up to the primary
     /// of the outermost one.
@@ -1034,6 +1117,63 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         _axes: &Option<Vec<crate::propagation::LeftAxis>>,
     ) -> CostResult<bool, Error> {
         self.stops_at(path).wrap_with_cost(OperationCost::default())
+    }
+
+    /// ES2, for a tree that keeps its data flat: an append that stops at
+    /// its tree is taken out of the level with its own work. The element of
+    /// the tree is no part of it: its read is the open of the tree, and its
+    /// replacement is the finalize's. Under an indexed tree the append
+    /// stays in its level, and is estimated with the carry into its
+    /// element, as the batch makes it.
+    fn leave_appended_trees(
+        &mut self,
+        path: &KeyInfoPath,
+        ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        let appended: Vec<(KeyInfo, TreeType)> = ops_at_path_by_key
+            .iter()
+            .filter_map(|(key, op)| match op {
+                GroveOp::ReplaceNonMerkTreeRoot { meta, .. } => {
+                    Some((key.clone(), meta.to_tree_type()))
+                }
+                op => op.appended_tree_type().map(|tree| (key.clone(), tree)),
+            })
+            .collect();
+        if appended.is_empty() {
+            return Ok(()).wrap_with_cost(cost);
+        }
+        let on_the_path = cost_return_on_error_no_add!(cost, self.merks_on_the_path(path));
+        for (key, tree_type) in appended {
+            // SP5: the stop point of the tree, with every subtree above it.
+            let mut to_the_tree = on_the_path.clone();
+            to_the_tree.push(tree_type);
+            if self.rules.stop_point(&to_the_tree) != path.0.len() + 1 {
+                continue;
+            }
+            let Some(op) = ops_at_path_by_key.remove(&key) else {
+                continue;
+            };
+            // A carry by itself is the finalize's, in full.
+            if matches!(op, GroveOp::ReplaceNonMerkTreeRoot { .. }) {
+                continue;
+            }
+            let chunk_power = self.append_tree_chunk_power(path, &key, &op);
+            // The key an append is filed under for an estimate is as long
+            // as the key of its tree.
+            let mut tree_path = path.clone();
+            tree_path.push(key.clone());
+            let own_work = cost_return_on_error_no_add!(
+                cost,
+                op.average_case_append_that_stops(&tree_path, chunk_power, grove_version)
+            );
+            cost_return_on_error_no_add!(
+                cost,
+                crate::estimated_costs::add_in_full(&mut cost, own_work)
+            );
+        }
+        Ok(()).wrap_with_cost(cost)
     }
 
     /// Report a secondary mirror for layers that are indexed primaries, so the
@@ -1161,80 +1301,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
             // `TreeType::CommitmentTree(chunk_power)` — as Dash Platform
             // does — the estimate uses the tree's ACTUAL epoch scale
             // instead of the constructor-enforced cap.
-            let append_tree_chunk_power = if matches!(
-                op,
-                GroveOp::CommitmentTreeInsert { .. }
-                    | GroveOp::PrivateDocumentStoreInsert { .. }
-                    | GroveOp::BulkAppend { .. }
-                    | GroveOp::DenseTreeInsert { .. }
-            ) {
-                crate::batch::batch_structure::keyless_op_tree_key(&key).and_then(|tree_key| {
-                    // Match the declared layer by KEY BYTES, not by
-                    // `KeyInfo` equality. A caller may legitimately declare a
-                    // layer with `KeyInfo::MaxKeySize { unique_id, .. }`, and
-                    // `KeyInfo`'s `PartialEq` deliberately reports
-                    // `KnownKey` and `MaxKeySize` as unequal — so an exact
-                    // `paths.get` with a synthesized `KnownKey` misses such a
-                    // declaration and the estimate then fails with
-                    // `PathNotFoundInCacheForEstimatedCosts` even though the
-                    // layer WAS declared. `KeyInfo::as_slice` yields the key
-                    // for `KnownKey` and the `unique_id` for `MaxKeySize`,
-                    // which is the identity callers declare with in both
-                    // cases.
-                    let parent_segments: Vec<&[u8]> = path.0.iter().map(|k| k.as_slice()).collect();
-                    self.paths
-                        .iter()
-                        .find(|(declared, _)| {
-                            declared.0.len() == parent_segments.len() + 1
-                                && declared
-                                    .0
-                                    .iter()
-                                    .map(|k| k.as_slice())
-                                    .zip(
-                                        parent_segments
-                                            .iter()
-                                            .copied()
-                                            .chain(std::iter::once(tree_key)),
-                                    )
-                                    .all(|(a, b)| a == b)
-                        })
-                        .and_then(|(_, layer)| {
-                            // The declared layer must be the RIGHT KIND of
-                            // append tree for this op. Accepting either kind
-                            // would let a store's epoch be estimated from a
-                            // commitment tree's declaration (or vice versa),
-                            // silently producing a confident but wrong
-                            // figure; a mismatch should fall through to the
-                            // loud "declare your layer" error instead.
-                            let chunk_power = match (&op, layer.tree_type) {
-                                (
-                                    GroveOp::CommitmentTreeInsert { .. },
-                                    TreeType::CommitmentTree(cp),
-                                )
-                                | (
-                                    GroveOp::PrivateDocumentStoreInsert { .. },
-                                    TreeType::PrivateDocumentStore(cp),
-                                )
-                                | (GroveOp::BulkAppend { .. }, TreeType::BulkAppendTree(cp)) => cp,
-                                // The dense tree's height plays the same
-                                // role as an epoch scale: its buffer holds
-                                // `2^height - 1` positions.
-                                (
-                                    GroveOp::DenseTreeInsert { .. },
-                                    TreeType::DenseAppendOnlyFixedSizeTree(cp),
-                                ) => cp,
-                                _ => return None,
-                            };
-                            // A declared chunk power outside the range the
-                            // constructors accept cannot describe a real
-                            // tree, so treat it as undeclared rather than
-                            // estimating from it.
-                            (1..=16).contains(&chunk_power).then_some(chunk_power)
-                        })
-                })
-            } else {
-                None
-            };
+            let append_tree_chunk_power = self.append_tree_chunk_power(path, &key, &op);
             // A flat drop additionally stages a redo record (issue #848);
             // charged here because the record's size depends on the op's
             // full path, which the per-op dispatch below does not see.

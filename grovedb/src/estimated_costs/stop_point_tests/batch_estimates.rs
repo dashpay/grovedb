@@ -17,14 +17,17 @@ use super::{
     chain, child, element,
     estimates::{known, layers, worst_layers, write_estimates},
     grove::Change,
-    key, put, tree_type_of, trees, Shape, Write,
+    key, path, put, tree_type_of, trees, Shape, Write,
 };
 use crate::{
     batch::{
         estimated_costs::EstimatedCostsType::{AverageCaseCostsType, WorstCaseCostsType},
         KeyInfoPath, QualifiedGroveDbOp,
     },
-    tests::TempGroveDb,
+    tests::{
+        stop_point_batch_tree_kinds_tests::{append, flat_trees},
+        TempGroveDb,
+    },
     Element, Error, GroveDb,
 };
 
@@ -115,8 +118,12 @@ fn es2_the_estimate_of_a_batch_is_that_of_the_write_of_its_own_level() {
                     &added,
                     &GROVE_V6,
                 );
-                let average = average_of(batch_of(&[write.clone()]), layers(&shape), &GROVE_V6)
-                    .expect("the batch is estimated");
+                let average = average_of(
+                    batch_of(std::slice::from_ref(&write)),
+                    layers(&shape),
+                    &GROVE_V6,
+                )
+                .expect("the batch is estimated");
                 let case = format!("{tree_type}, {depth} deep, {elements} elements");
                 // The open of the Merk, the insert and the nodes on the way
                 // to the root of the Merk: nothing of a level above it.
@@ -158,8 +165,12 @@ fn es2_the_estimate_of_a_batch_has_no_level_above_its_stop_points() {
     let below = estimate_at(1, &GROVE_V6);
     let shape = Shape::default();
     let at_the_root = put(&[], key(200), element(TreeType::NormalTree, 3));
-    let root = average_of(batch_of(&[at_the_root.clone()]), layers(&shape), &GROVE_V6)
-        .expect("the batch is estimated");
+    let root = average_of(
+        batch_of(std::slice::from_ref(&at_the_root)),
+        layers(&shape),
+        &GROVE_V6,
+    )
+    .expect("the batch is estimated");
     let (root_write, _) = write_estimates(
         &[],
         TreeType::NormalTree,
@@ -184,7 +195,7 @@ fn es2_an_estimate_that_stops_is_given_the_layer_of_every_subtree_above_its_writ
             .expect("a layer of the shape");
         let refused = GroveDb::estimated_case_operations_for_batch(
             AverageCaseCostsType(given),
-            batch_of(&[write.clone()]),
+            batch_of(std::slice::from_ref(&write)),
             None,
             |_cost, _old_flags, _new_flags| Ok(false),
             |_flags, _key_bytes, _value_bytes| Ok((NoStorageRemoval, NoStorageRemoval)),
@@ -244,6 +255,248 @@ fn es2_a_batch_that_puts_a_tree_and_fills_it_is_estimated_at_both_levels() {
         stopped.seek_count > alone.seek_count,
         "stopped {stopped:?}, alone {alone:?}, carried {carried:?}, applied {charged:?}"
     );
-    let _ = worst_layers(&shape);
-    let _ = worst_of;
+}
+
+/// The trees beside which a tree that keeps its data flat stands in the
+/// groves of these tests: plain ones, so that a node above the tree is one a
+/// layer has a word for.
+const BESIDE: [&[u8]; 5] = [b"a", b"c", b"g", b"x", b"z"];
+
+/// A grove with the tree `tree` under `key` in the root Merk and under a
+/// tree `f`, in each beside plain trees, and the layers of its Merks.
+fn grove_of_a_flat_tree(
+    key: &[u8],
+    tree: &Element,
+) -> (TempGroveDb, HashMap<KeyInfoPath, EstimatedLayerInformation>) {
+    use grovedb_merk::estimated_costs::average_case_costs::{
+        EstimatedLayerCount::{ApproximateElements, EstimatedLevel},
+        EstimatedLayerSizes::{AllItems, AllSubtrees},
+        EstimatedSumTrees::NoSumTrees,
+    };
+    let db = crate::tests::make_empty_grovedb();
+    let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+        db.insert(at, key, element, None, None, &GROVE_V5)
+            .unwrap()
+            .expect("a tree of the grove");
+    };
+    insert(&[], b"f", Element::empty_tree());
+    for at in [&[][..], &[b"f".as_slice()][..]] {
+        for beside in BESIDE {
+            insert(at, beside, Element::empty_tree());
+        }
+        insert(at, key, tree.clone());
+    }
+    let mut layers = HashMap::new();
+    for at in [path(&[]), path(&[b"f"])] {
+        layers.insert(
+            known(&at),
+            EstimatedLayerInformation {
+                tree_type: TreeType::NormalTree,
+                // Seven elements are four levels at the most, where their
+                // count alone says three.
+                estimated_layer_count: EstimatedLevel(4, false),
+                // Every key at the length of the longest, which is the
+                // key of the tree.
+                estimated_layer_sizes: AllSubtrees(key.len() as u8, NoSumTrees, None),
+            },
+        );
+    }
+    for at in [path(&[key]), path(&[b"f", key])] {
+        layers.insert(
+            known(&at),
+            EstimatedLayerInformation {
+                tree_type: tree_type_of(tree),
+                estimated_layer_count: ApproximateElements(1),
+                estimated_layer_sizes: AllItems(8, 64, None),
+            },
+        );
+    }
+    (db, layers)
+}
+
+/// How many internal nodes the push of the leaf after `leaves` writes, and
+/// how many peaks the MMR has then.
+fn merges_and_peaks(leaves: u64) -> (u32, u32) {
+    (leaves.trailing_ones(), (leaves + 1).count_ones())
+}
+
+#[test]
+fn es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself() {
+    let mut compared = 0;
+    for (key, tree) in flat_trees() {
+        let (db, layers) = grove_of_a_flat_tree(key, &tree);
+        let worst_layers: HashMap<KeyInfoPath, WorstCaseLayerInformation> = layers
+            .keys()
+            .map(|at| (at.clone(), WorstCaseLayerInformation::MaxElementsNumber(7)))
+            .collect();
+        // A dense tree of three levels holds seven values.
+        let appends: u64 = if key == b"dense" { 7 } else { 40 };
+        let mut estimates_of_the_kind = Vec::new();
+        for at in [&[][..], &[b"f".as_slice()][..]] {
+            let tx = db.start_transaction();
+            let mut tree_path = path(at);
+            tree_path.push(key.to_vec());
+            let mut short_of_an_append = Vec::new();
+            for position in 0..appends {
+                let ops = || vec![append(at, key, position as u8 + 1)];
+                let average =
+                    average_of(ops(), layers.clone(), &GROVE_V6).expect("the append is estimated");
+                let worst = worst_of(ops(), worst_layers.clone(), &GROVE_V6)
+                    .expect("the append is estimated");
+                let written = db.apply_batch(ops(), None, Some(&tx), &GROVE_V6);
+                written.value.expect("the append");
+                let charged = written.cost;
+                let case = format!(
+                    "{} under {at:?}, append {position}: charged {charged:?}, average \
+                     {average:?}, worst {worst:?}",
+                    String::from_utf8_lossy(key)
+                );
+                // The write by itself: the append's own work, and nothing
+                // of the element of its tree.
+                assert!(worst.worse_or_eq_than(&charged), "{case}");
+                if !average.worse_or_eq_than(&charged) {
+                    short_of_an_append.push(position);
+                }
+                match key {
+                    // The models of these are of every position.
+                    b"bulk" => assert_eq!(average, charged, "{case}"),
+                    b"dense" | b"commitments" | b"documents" => {
+                        assert!(average.worse_or_eq_than(&charged), "{case}");
+                        assert_eq!(average.seek_count, charged.seek_count, "{case}");
+                        assert_eq!(
+                            average.storage_loaded_bytes, charged.storage_loaded_bytes,
+                            "{case}"
+                        );
+                    }
+                    // The average case of an MMR is of a push that merges
+                    // once into an MMR of two peaks: it holds for one that
+                    // does no more, and where it is short the push did
+                    // more of one or of the other.
+                    _ => {
+                        let (merges, peaks) = merges_and_peaks(position);
+                        if merges <= 1 && peaks <= 2 {
+                            assert!(average.worse_or_eq_than(&charged), "{case}");
+                        }
+                        if !average.worse_or_eq_than(&charged) {
+                            assert!(merges > 1 || peaks > 2, "{case}");
+                        }
+                    }
+                }
+                if position == 0 {
+                    estimates_of_the_kind.push((average.clone(), worst.clone()));
+                }
+
+                // The finalize by itself: the element of the tree, and the
+                // nodes above it.
+                let finalized = db.finalize(&tx, &GROVE_V6);
+                finalized.value.expect("the finalize");
+                let carried = finalized.cost;
+                let average = GroveDb::average_case_finalize(
+                    &[known(&tree_path)],
+                    &std::collections::HashSet::new(),
+                    &layers,
+                    &GROVE_V6,
+                )
+                .cost_as_result()
+                .expect("the finalize is estimated");
+                let worst = GroveDb::worst_case_finalize(
+                    &[known(&tree_path)],
+                    &worst_layers,
+                    grovedb_merk::estimated_costs::worst_case_costs::MERK_BIGGEST_VALUE_SIZE,
+                    &GROVE_V6,
+                )
+                .cost_as_result()
+                .expect("the finalize is estimated");
+                let case = format!(
+                    "{} under {at:?}, the finalize after append {position}: charged \
+                     {carried:?}, average {average:?}, worst {worst:?}",
+                    String::from_utf8_lossy(key)
+                );
+                assert!(average.worse_or_eq_than(&carried), "{case}");
+                assert!(worst.worse_or_eq_than(&carried), "{case}");
+                assert_eq!(carried.storage_cost.added_bytes, 0, "{case}");
+                compared += 1;
+            }
+            assert_eq!(key == b"mmr", !short_of_an_append.is_empty());
+        }
+        // The estimate of an append has no level of a Merk: it is the same
+        // in the root Merk and a level below it, where the prefix of a path
+        // of one segment more takes no block more.
+        assert_eq!(estimates_of_the_kind[0], estimates_of_the_kind[1]);
+    }
+    assert_eq!(compared, 2 * (4 * 40 + 7));
+}
+
+#[test]
+fn es3_a_finalize_in_the_root_merk_puts_its_root_key_record_below_the_root() {
+    let hosted: Vec<Vec<u8>> = (0..6).map(key).collect();
+    let mut at_the_root = 0;
+    let mut below_it = 0;
+    for under in [super::Path::new(), path(&[b"f"])] {
+        for marked in &hosted {
+            let mut shape = Shape::default();
+            if !under.is_empty() {
+                shape.tree(under.clone(), &Element::empty_tree());
+            }
+            for name in &hosted {
+                shape.filled(child(&under, name), &Element::empty_tree(), 1, 1);
+            }
+            let leaf = child(&under, marked);
+            let write = put(&leaf, key(200), element(TreeType::NormalTree, 2));
+            let db = shape.build();
+            let tx = db.start_transaction();
+            let mut grove = super::grove::Grove::new(&db, &tx, &GROVE_V6);
+            grove.write(&write.path, &write.changes);
+            let applied = grove.finalize();
+            let found = shape.after(&[write]);
+            let average = GroveDb::average_case_finalize(
+                &[known(&leaf)],
+                &std::collections::HashSet::new(),
+                &layers(&found),
+                &GROVE_V6,
+            )
+            .cost_as_result()
+            .expect("the finalize is estimated");
+            let worst = GroveDb::worst_case_finalize(
+                &[known(&leaf)],
+                &worst_layers(&found),
+                grovedb_merk::estimated_costs::worst_case_costs::MERK_BIGGEST_VALUE_SIZE,
+                &GROVE_V6,
+            )
+            .cost_as_result()
+            .expect("the finalize is estimated");
+            let case = format!(
+                "under {under:?}, marked {marked:?}: applied {applied:?}, average {average:?}"
+            );
+            // The bytes a finalize loads are an estimate in every shape
+            // (ES3): a node is sized with one link and loaded with those to
+            // its children.
+            assert!(average.seek_count >= applied.seek_count, "{case}");
+            assert!(
+                average.storage_cost.replaced_bytes >= applied.storage_cost.replaced_bytes,
+                "{case}"
+            );
+            assert!(average.hash_node_calls >= applied.hash_node_calls, "{case}");
+            assert!(worst.worse_or_eq_than(&applied), "{case}");
+            // A Merk of six elements has three levels. Its root is opened
+            // and put: the root Merk reads its root key record for that,
+            // and a Merk below it does not.
+            let open_and_put = if under.is_empty() { 3 } else { 3 + 2 };
+            if applied.seek_count == open_and_put {
+                at_the_root += 1;
+            } else {
+                below_it += 1;
+            }
+            // The estimate takes the marked element to be at the last
+            // level: the fetches and the puts of two levels below the
+            // root, the read of the element by its key, and in the root
+            // Merk the put of its root key record, which the node at the
+            // root being written again brings.
+            let estimated = open_and_put + 2 * 2 + 1 + u32::from(under.is_empty());
+            assert_eq!(average.seek_count, estimated, "{case}");
+            assert!(applied.seek_count <= estimated, "{case}");
+        }
+    }
+    // One of six is the root of its Merk, in the root Merk and below it.
+    assert_eq!((at_the_root, below_it), (2, 10));
 }

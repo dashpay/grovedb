@@ -88,7 +88,11 @@ impl GroveDb {
                 if leaves {
                     cost_return_on_error!(
                         &mut cost,
-                        merk_tree_cache.leave_appended_trees(&path, &mut ops_at_path)
+                        merk_tree_cache.leave_appended_trees(
+                            &path,
+                            &mut ops_at_path,
+                            grove_version
+                        )
                     );
                     // Its Merk has nothing to run, and is not opened.
                     if ops_at_path.is_empty() {

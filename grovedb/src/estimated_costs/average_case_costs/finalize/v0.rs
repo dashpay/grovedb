@@ -197,6 +197,22 @@ impl GroveDb {
                 // Merk, a marked element or a node above one, each with its
                 // two hash calls. `host` is a sum in full, so they are in it.
                 host.hash_node_calls = host.hash_node_calls.saturating_sub(2);
+                // The root Merk puts its root key record again whenever the
+                // node at its root is written as a node on the way to
+                // another, whether or not its key changed. The bytes of the
+                // record are free for the root Merk, and the put is a seek.
+                // The marked elements are taken to be at the last level, so
+                // the seek is there where the Merk has a level below its
+                // root.
+                if layer.estimated_layer_count.fewest_levels() > 1 {
+                    add_in_full(
+                        &mut host,
+                        OperationCost {
+                            seek_count: 1,
+                            ..Default::default()
+                        },
+                    )?;
+                }
             }
             add_in_full(&mut cost, host)?;
         }

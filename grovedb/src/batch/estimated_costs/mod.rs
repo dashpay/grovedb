@@ -17,6 +17,8 @@ use grovedb_merk::estimated_costs::{
 use crate::batch::KeyInfoPath;
 
 #[cfg(feature = "engine_generic")]
+mod append_that_stops;
+#[cfg(feature = "engine_generic")]
 pub mod average_case_costs;
 #[cfg(feature = "engine_generic")]
 pub mod worst_case_costs;

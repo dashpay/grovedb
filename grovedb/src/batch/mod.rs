@@ -2536,11 +2536,13 @@ trait TreeCache<G, SR> {
     /// or at one above it. Takes out every carry of a tree that keeps its
     /// data flat whose tree stops at itself, and leaves that tree with what
     /// the carry has: the element that hosts it is for a finalize to
-    /// rewrite.
+    /// rewrite. An estimate has the appends themselves at `path`, and
+    /// takes each out with its own work.
     fn leave_appended_trees(
         &mut self,
         _path: &KeyInfoPath,
         _ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        _grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         Ok(()).wrap_with_cost(OperationCost::default())
     }
@@ -3555,6 +3557,7 @@ where
         &mut self,
         path: &KeyInfoPath,
         ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        _grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
         let appended_trees: Vec<KeyInfo> = ops_at_path_by_key
@@ -6115,8 +6118,12 @@ impl GroveDb {
                         ops,
                         update_element_flags_function,
                         split_removal_bytes_function,
-                        WorstCaseTreeCacheKnownPaths::new_with_worst_case_layer_information(
-                            worst_case_layer_information
+                        cost_return_on_error_no_add!(
+                            cost,
+                            WorstCaseTreeCacheKnownPaths::new_with_worst_case_layer_information(
+                                worst_case_layer_information,
+                                grove_version
+                            )
                         ),
                         grove_version
                     )

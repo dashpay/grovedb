@@ -104,6 +104,23 @@ impl GroveDb {
                     )?),
                 )?;
             }
+            // The root Merk puts its root key record again whenever the
+            // node at its root is written as a node on the way to another,
+            // whether or not its key changed: a seek, and no bytes. A Merk
+            // of one node has no node below its root.
+            let below_the_root = match layer {
+                WorstCaseLayerInformation::MaxElementsNumber(elements) => *elements > 1,
+                WorstCaseLayerInformation::NumberOfLevels(levels) => *levels > 1,
+            };
+            if host_path.is_empty() && below_the_root {
+                add_in_full(
+                    &mut host,
+                    OperationCost {
+                        seek_count: 1,
+                        ..Default::default()
+                    },
+                )?;
+            }
             add_in_full(&mut cost, host)?;
         }
         Ok(cost)

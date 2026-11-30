@@ -11,6 +11,8 @@ use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
 };
 #[cfg(feature = "engine_generic")]
+use grovedb_merk::cost_model::{Carrier, PropagationCostModel};
+#[cfg(feature = "engine_generic")]
 use grovedb_merk::estimated_costs::worst_case_costs::{
     add_worst_case_get_merk_node, add_worst_case_merk_has_value, worst_case_merk_propagate,
     WorstCaseLayerInformation, MERK_BIGGEST_KEY_SIZE, MERK_BIGGEST_VALUE_SIZE,
@@ -799,10 +801,13 @@ fn add_worst_case_backward_references_fan_out(
 
 #[cfg(feature = "engine_generic")]
 /// Cache for subtree paths for worst case scenario costs.
-#[derive(Default)]
 pub(in crate::batch) struct WorstCaseTreeCacheKnownPaths {
     paths: HashMap<KeyInfoPath, WorstCaseLayerInformation>,
     cached_merks: HashSet<KeyInfoPath>,
+    /// The rules by which a batch of the grove version that is estimated
+    /// carries what it changes. Where its writes stop, the estimate stops
+    /// where the batch does (`docs/lignindb/cost-model.md`, ES2).
+    rules: PropagationCostModel,
 }
 
 #[cfg(feature = "engine_generic")]
@@ -810,11 +815,13 @@ impl WorstCaseTreeCacheKnownPaths {
     /// Updates the cache with the default settings and the given paths
     pub(in crate::batch) fn new_with_worst_case_layer_information(
         paths: HashMap<KeyInfoPath, WorstCaseLayerInformation>,
-    ) -> Self {
-        WorstCaseTreeCacheKnownPaths {
+        grove_version: &GroveVersion,
+    ) -> Result<Self, Error> {
+        Ok(WorstCaseTreeCacheKnownPaths {
             paths,
             cached_merks: HashSet::default(),
-        }
+            rules: crate::propagation::rules(grove_version)?,
+        })
     }
 }
 
@@ -827,6 +834,65 @@ impl fmt::Debug for WorstCaseTreeCacheKnownPaths {
 
 #[cfg(feature = "engine_generic")]
 impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
+    fn stops_at_stop_points(&self) -> bool {
+        self.rules.carrier() == Carrier::Finalize
+    }
+
+    /// ES2, for a tree that keeps its data flat: an append is taken out of
+    /// the level with its own work, and the element of its tree is the
+    /// finalize's. A worst case is told the tree type of no Merk and takes
+    /// each to be of the plain kind, as it sizes each, so no tree is under
+    /// an indexed one and each append stops at its tree (SP5).
+    fn leave_appended_trees(
+        &mut self,
+        path: &KeyInfoPath,
+        ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        let appended: Vec<KeyInfo> = ops_at_path_by_key
+            .iter()
+            .filter(|(_, op)| {
+                matches!(op, GroveOp::ReplaceNonMerkTreeRoot { .. })
+                    || op.appended_tree_type().is_some()
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in appended {
+            let Some(op) = ops_at_path_by_key.remove(&key) else {
+                continue;
+            };
+            // A carry by itself is the finalize's, in full.
+            if matches!(op, GroveOp::ReplaceNonMerkTreeRoot { .. }) {
+                continue;
+            }
+            // The key an append is filed under for an estimate is as long
+            // as the key of its tree.
+            let mut tree_path = path.clone();
+            tree_path.push(key.clone());
+            let own_work = cost_return_on_error_no_add!(
+                cost,
+                op.worst_case_append_that_stops(&tree_path, grove_version)
+            );
+            cost_return_on_error_no_add!(
+                cost,
+                crate::estimated_costs::add_in_full(&mut cost, own_work)
+            );
+        }
+        Ok(()).wrap_with_cost(cost)
+    }
+
+    /// ES2: nothing is added for the stop itself. Every Merk is taken to
+    /// be of the plain kind, and stops at itself.
+    fn leave_at_stop_point(
+        &mut self,
+        _path: &KeyInfoPath,
+        _root: &RootHashKeyAndAggregateData,
+        _axes: &Option<Vec<crate::propagation::LeftAxis>>,
+    ) -> CostResult<bool, Error> {
+        Ok(true).wrap_with_cost(OperationCost::default())
+    }
+
     fn insert(
         &mut self,
         path: &KeyInfoPath,
