@@ -232,9 +232,11 @@ fn history<E: Engine>(db: &GroveDb<E>, v: &GroveVersion) -> Vec<Answer> {
     let tx = db.start_transaction();
     let through = Some(&tx);
     let put = db.insert(TREE, b"t1", item(101), None, through, v);
+    take(a, "finalize", db.finalize(&tx, v));
     wrote!("insert in a transaction", put, through);
     plain(a, "set a savepoint", db.set_savepoint(&tx));
     let put = db.insert(TREE, b"t2", item(102), None, through, v);
+    take(a, "finalize", db.finalize(&tx, v));
     wrote!("insert after the savepoint", put, through);
     plain(
         a,
@@ -251,6 +253,7 @@ fn history<E: Engine>(db: &GroveDb<E>, v: &GroveVersion) -> Vec<Answer> {
     let tx = db.start_transaction();
     let through = Some(&tx);
     let put = db.insert(TREE, b"t3", item(103), None, through, v);
+    take(a, "finalize", db.finalize(&tx, v));
     wrote!("insert to roll back", put, through);
     plain(a, "roll back", db.rollback_transaction(&tx));
     take(a, "root after the rollback", db.root_hash(through, v));
@@ -1176,6 +1179,7 @@ fn a_write_scope_of_lignindb_is_lignindbs() {
         Err(StorageError::WriteScope(WriteScopeError::ScopesOpen))
     ));
     engine.merge_write_scope(scope).expect("a merge");
+    db.finalize(&tx, v).unwrap().expect("the finalize");
     db.commit_transaction(tx).unwrap().expect("a commit");
     assert!(db.get(TREE, b"merged", None, v).unwrap().is_ok());
     assert!(db.get(TREE, b"dropped", None, v).unwrap().is_err());
@@ -1432,6 +1436,7 @@ fn what_is_of_the_other_engine_is_refused_in_words() {
         let in_it = beside.get(TREE, b"theirs", Some(&tx), v).unwrap().ok();
         let committed = || beside.get(TREE, b"theirs", None, v).unwrap().ok();
         assert_eq!((in_it, committed()), (Some(item(3)), None));
+        beside.finalize(&tx, v).unwrap().expect("the finalize");
         of_other.commit_transaction(tx).unwrap().expect("a commit");
         assert_eq!(committed(), Some(item(3)));
 
