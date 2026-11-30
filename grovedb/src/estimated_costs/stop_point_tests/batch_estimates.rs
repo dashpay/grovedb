@@ -2322,21 +2322,31 @@ fn es2_the_worst_case_with_tree_types_takes_every_operation_that_writes_an_eleme
         assert!(matches!(refused, Error::ElementError(_)), "{refused:?}");
     }
     // A Merk that is given a height no count of 64 bits has nodes for: the
-    // nodes its operations rewrite are those of one way for each, and
-    // more than under a height that has a count.
-    let put = || {
-        vec![QualifiedGroveDbOp::insert_or_replace_op(
-            path(&[b"a"]),
-            b"k".to_vec(),
-            Element::new_item(vec![1]),
-        )
-        .dont_check_for_backwards_references()]
+    // nodes its operations rewrite are those of one way for each of them,
+    // whatever their number.
+    let puts = |number: u8| -> Vec<QualifiedGroveDbOp> {
+        (0..number)
+            .map(|key| {
+                QualifiedGroveDbOp::insert_or_replace_op(
+                    path(&[b"a"]),
+                    vec![key],
+                    Element::new_item(vec![1]),
+                )
+                .dont_check_for_backwards_references()
+            })
+            .collect()
     };
-    let under = |levels: u32| {
+    let under = |levels: u32, number: u8| {
         let layers = layers_of(WorstCaseLayerInformation::NumberOfLevels(levels));
-        worst_of_typed(put(), layers, &GROVE_V6).expect("the put is estimated")
+        worst_of_typed(puts(number), layers, &GROVE_V6).expect("the puts are estimated")
     };
-    assert!(under(70).seek_count > under(62).seek_count);
+    let (one, two, three) = (under(70, 1), under(70, 2), under(70, 3));
+    assert!(two.seek_count > one.seek_count);
+    assert_eq!(
+        three.seek_count - two.seek_count,
+        two.seek_count - one.seek_count
+    );
+    assert!(one.seek_count > under(62, 1).seek_count);
 }
 
 #[test]
