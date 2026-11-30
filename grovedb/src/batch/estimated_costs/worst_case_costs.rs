@@ -1507,6 +1507,8 @@ mod tests {
     use grovedb_merk::estimated_costs::worst_case_costs::WorstCaseLayerInformation::MaxElementsNumber;
     use grovedb_merk::estimated_costs::worst_case_costs::WorstCaseLayerInformation;
     use grovedb_merk::tree_type::TreeType;
+    #[cfg(grovedb_test_engine)]
+    use grovedb_version::version::v5::GROVE_V5;
     use grovedb_version::version::GroveVersion;
 
     #[cfg(grovedb_test_engine)]
@@ -1523,7 +1525,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_tree_insert_op_worst_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -1580,7 +1582,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_tree_with_flags_insert_op_worst_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -1637,7 +1639,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_item_insert_op_worst_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -1694,7 +1696,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_tree_insert_op_under_element_worst_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -1762,7 +1764,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_tree_insert_op_in_sub_tree_worst_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -2856,7 +2858,7 @@ mod tests {
     /// (`worst_case_sum_item_cost_size`).
     #[test]
     fn test_batch_sum_bearing_item_worst_case_sizing_tracks_actual() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         for (element, baseline) in sum_bearing_items_with_baselines() {
             let (worst_case, applied) =
                 count_sum_tree_child_costs(element.clone(), false, grove_version);
