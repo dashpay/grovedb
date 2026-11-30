@@ -272,7 +272,9 @@ fn a_merk_that_is_stated_anew_has_its_new_type_and_place() {
 /// as it was: of a subtree that is not entered, of one that the batch also
 /// enters, drops or clears, of one twice, with a tree type that is too
 /// long, at a place that a Merk holds, and at a place for a Merk with no
-/// host.
+/// host. Of several subtrees that a batch states anew and also enters,
+/// drops or clears, the refusal names the one of them whose statement
+/// anew comes first in the batch.
 #[test]
 fn a_statement_that_cannot_stand_is_refused_whole() {
     let (db, versions) = Db::new(160);
@@ -321,6 +323,40 @@ fn a_statement_that_cannot_stand_is_refused_whole() {
         stated(ENTERED + 40, WIDE, None),
     ]));
     assert_eq!(error, BatchError::SubtreeTwice { subtree: missing });
+    // Of eight that the batch states anew and then drops, clears or
+    // enters in the other order, the first that it states anew is named,
+    // whichever of the eight that is.
+    let several: Vec<u8> = (0..8).map(|name| ENTERED + 41 + name).collect();
+    for turn in 0..several.len() {
+        let mut order = several.clone();
+        order.rotate_left(turn);
+        let anew = order.iter().map(|name| stated(*name, WIDE, None));
+        let beside = order.iter().rev().enumerate().map(|(count, name)| {
+            let subtree = model::subtree(*name);
+            match count % 3 {
+                0 => OwnedSubtree::Drop(subtree),
+                1 => OwnedSubtree::Clear(subtree),
+                _ => OwnedSubtree::Enter(subtree, None),
+            }
+        });
+        let error = batch_error(subtrees(anew.chain(beside).collect()));
+        let subtree = model::subtree(order[0]);
+        assert_eq!(error, BatchError::SubtreeTwice { subtree });
+    }
+    // It is the first that the batch also enters, drops or clears, and
+    // not the first statement anew, nor the first of the others: of
+    // three stated anew, the third dropped and then the second entered,
+    // the second is named.
+    let [first, second, third] = [several[0], several[1], several[2]];
+    let error = batch_error(subtrees(vec![
+        stated(first, WIDE, None),
+        stated(second, WIDE, None),
+        stated(third, WIDE, None),
+        OwnedSubtree::Drop(model::subtree(third)),
+        OwnedSubtree::Enter(model::subtree(second), None),
+    ]));
+    let subtree = model::subtree(second);
+    assert_eq!(error, BatchError::SubtreeTwice { subtree });
     let error = batch_error(subtrees(vec![stated(SUM, &[7; 256], None)]));
     let long = BatchError::TreeTypeTooLong {
         subtree: sum,

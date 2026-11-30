@@ -167,11 +167,19 @@ pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError>
             }
         }
     }
-    // A subtree that is stated anew stays as it is otherwise.
-    if let Some(subtree) =
-        (stated.iter()).find(|subtree| entered.contains(subtree) || left.contains(subtree))
+    // A subtree that is stated anew stays as it is otherwise. Of several
+    // that the batch also enters, drops or clears, the one whose
+    // statement anew comes first in the batch is named.
+    let beside = |write: &&SubtreeWrite<'_>| {
+        let subtree = write.subtree();
+        matches!(write, SubtreeWrite::Convert { .. })
+            && (entered.contains(&subtree) || left.contains(&subtree))
+    };
+    if !stated.is_empty()
+        && let Some(write) = batch.subtrees.iter().find(beside)
     {
-        return Err(BatchError::SubtreeTwice { subtree: *subtree });
+        let subtree = write.subtree();
+        return Err(BatchError::SubtreeTwice { subtree });
     }
     let value_len = |len: usize| match len > MAX_VALUE_LEN {
         true => Err(BatchError::ValueTooLong { len }),
@@ -282,11 +290,15 @@ fn if_entered(
             return refused(*subtree);
         }
     }
-    let Some(first) = removing.iter().next() else {
+    if removing.is_empty() {
         return Ok(());
-    };
-    if batch.merks.iter().any(is_load) {
-        return refused(*first);
+    }
+    // A load beside them is refused, and of several subtrees that the
+    // batch removes under, the one that it states first is named.
+    if batch.merks.iter().any(is_load)
+        && let Some(first) = batch.removing_if_entered().next()
+    {
+        return refused(first);
     }
     for merk in batch.merks {
         let puts = !merk.nodes.is_empty() || matches!(merk.root, RootPut::Set(Some(_)));

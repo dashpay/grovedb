@@ -397,8 +397,8 @@ pub enum BatchError {
     /// ([`SubtreeWrite::RemoveIfEntered`](super::SubtreeWrite::RemoveIfEntered))
     /// and puts a node or a record under it or states a root key for its
     /// Merk; or it holds a load, a change set of any subtree that says it
-    /// is the whole Merk and has a node, and the refusal names one of the
-    /// subtrees it removes under.
+    /// is the whole Merk and has a node, and the refusal names the first
+    /// of the subtrees that the batch states it removes under.
     IfEntered {
         /// The subtree.
         subtree: Subtree,
@@ -408,7 +408,9 @@ pub enum BatchError {
     /// states twice that it removes under it if it is entered, says twice
     /// that it is not entered under a node,
     /// or its moves take a subtree from one prefix twice or bring two to
-    /// one.
+    /// one. Where a batch states several subtrees anew that it also
+    /// enters, drops or clears, the one of them whose statement anew
+    /// comes first in the batch is named.
     SubtreeTwice {
         /// The subtree.
         subtree: Subtree,
