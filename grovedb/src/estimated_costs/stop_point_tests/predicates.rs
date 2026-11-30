@@ -1185,3 +1185,106 @@ fn a_finalize_is_estimated_for_the_hosts_above_its_stop_points_each_once() {
         assert_eq!(charged.storage_cost.added_bytes, 0, "{case}");
     }
 }
+
+/// FINDING, of the loaded bytes alone. Which element is read before a
+/// write, where the write may displace a tree that holds elements with
+/// referrers.
+///
+/// A put that says the element it displaces may keep referrers, over a
+/// tree that holds elements, has the whole tree read for them before the
+/// walk (`expand_backward_references_ops`, `removes_a_populated_merk`,
+/// `backward_reference_participants`). What that reads grows with what
+/// the tree holds. The estimate has the upkeep of one displaced element
+/// and nothing of the tree: over a tree of three items the batch loads
+/// more bytes than the average case has. In the form that says the
+/// element keeps none, the tree is not read, and the estimate holds.
+///
+/// The right answer is the one of the removal of a tree: a count of what
+/// the tree holds from the caller, or a statement that the estimate is of
+/// a put over no tree.
+#[test]
+fn a_put_over_a_tree_that_may_hold_referrers_reads_the_tree_and_the_estimate_does_not() {
+    let tree = Element::empty_tree();
+    let (mut shape, leaf) = chain(&tree, 2, 1, 0);
+    shape.filled(child(&leaf, b"sub"), &tree, 3, 2);
+    let layers = layers(&shape);
+    let over = QualifiedGroveDbOp::insert_or_replace_op(leaf, b"sub".to_vec(), item());
+    let db = shape.build();
+    let charged = applied(&db, vec![over.clone()], None);
+    let average = average_of(vec![over.clone()], None, &layers).expect("the average case");
+    assert_eq!(
+        short_in(&average, &charged),
+        ["loaded bytes"],
+        "applied {charged:?}, average {average:?}"
+    );
+    let db = shape.build();
+    let unread = applied(&db, vec![unchecked(over.clone())], None);
+    assert!(unread.storage_loaded_bytes < charged.storage_loaded_bytes);
+    let average = average_of(vec![unchecked(over)], None, &layers).expect("the average case");
+    assert!(
+        short_in(&average, &unread).is_empty(),
+        "{unread:?} {average:?}"
+    );
+}
+
+/// When an estimate is refused. A batch that the apply refuses for what
+/// its operations are, with no look at the grove, is estimated all the
+/// same: an estimate does not ask whether its batch can be applied.
+///
+/// Two such batches: the removal of a tree that leaves its data in place
+/// (`DropFlat`) in the form that says the tree may hold elements with
+/// referrers, which the apply refuses before it reads anything; and a
+/// tree that keeps its data flat put and appended to in one batch, which
+/// the apply refuses as two operations at odds. Not a finding of a cost:
+/// nothing is charged that an estimate is under. It is held so that the
+/// difference is known.
+#[test]
+fn a_batch_that_the_apply_refuses_for_its_operations_alone_is_estimated() {
+    let tree = Element::empty_tree();
+    let (mut shape, leaf) = chain(&tree, 2, 1, 0);
+    shape.tree(child(&leaf, b"sub"), &tree);
+    let layers = layers(&shape);
+    let flat_drop = QualifiedGroveDbOp::delete_tree_op(
+        leaf,
+        b"sub".to_vec(),
+        TreeType::NormalTree,
+        SubelementsDeletionBehavior::DropFlat,
+    );
+    let db = shape.build();
+    let tx = db.start_transaction();
+    let refused = db
+        .apply_batch(vec![flat_drop.clone()], None, Some(&tx), &GROVE_V6)
+        .unwrap()
+        .expect_err("a flat drop that may hold referrers");
+    assert!(matches!(refused, Error::NotSupported(_)), "{refused:?}");
+    average_of(vec![flat_drop], None, &layers).expect("the average case");
+
+    let (db, mut layers) = grove_of_flat_trees();
+    let at: &[&[u8]] = &[b"f", b"a"];
+    let (key, mmr) = flat_trees()
+        .into_iter()
+        .find(|(key, _)| *key == b"mmr")
+        .expect("an MMR");
+    let mut tree_path = path(at);
+    tree_path.push(key.to_vec());
+    layers.insert(
+        known(&tree_path),
+        EstimatedLayerInformation {
+            tree_type: tree_type_of(&mmr),
+            estimated_layer_count: ApproximateElements(1),
+            estimated_layer_sizes: AllItems(8, 64, None),
+        },
+    );
+    let ops = || vec![put(&path(at), key, mmr.clone()), append(at, key, 1)];
+    let tx = db.start_transaction();
+    let refused = db
+        .apply_batch(ops(), None, Some(&tx), &GROVE_V6)
+        .unwrap()
+        .expect_err("a flat tree put and appended to in one batch");
+    assert!(
+        matches!(refused, Error::InvalidBatchOperation(_)),
+        "{refused:?}"
+    );
+    average_of(ops(), None, &layers).expect("the average case");
+    worst_of(ops(), None, &layers, 9).expect("the worst case");
+}
