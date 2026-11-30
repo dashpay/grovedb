@@ -2205,8 +2205,31 @@ fn a_write_that_rocksdb_alone_takes_below_a_plain_delete_ends_the_case_counted_a
             assert_eq!(families.answer_seed[10], Some(29), "{what}");
             assert_eq!(run.tally.closes.checked, 1, "{what}");
             let check = run.reference_check.expect("the reference's own check");
+            // On a grove version whose writes stop, the write that RocksDB
+            // alone takes stops at a subtree whose element no node of the
+            // tree above links. The finalize of its block puts that element
+            // as a new node, which adds bytes, and a finalize refuses an
+            // event that does: the block is not finalized at its first
+            // asking, and the check is not reached
+            // (`a_write_below_a_plain_delete_of_a_tree_is_finalized_at_the_second_asking`
+            // in GroveDB's `stop_point_reach_tests`). The removal of the
+            // last history writes nothing below the old key.
+            let stops = lignin_testkit::workload::stop_points::writes_stop(grove_version)
+                .expect("a known grove version");
+            let refused_at_the_finalize = stops && history != 4;
+            if refused_at_the_finalize {
+                assert_eq!(
+                    check,
+                    lignin_testkit::diff::ReferenceCheck::Failed,
+                    "{what}"
+                );
+            }
             let found_nothing = check == lignin_testkit::diff::ReferenceCheck::Nothing;
-            assert_eq!(found_nothing, *nothing, "{what}: {check:?}");
+            assert_eq!(
+                found_nothing,
+                *nothing && !refused_at_the_finalize,
+                "{what}: {check:?}"
+            );
         }
     }
 }
