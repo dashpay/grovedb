@@ -242,6 +242,14 @@ jobs:
       fail-fast: false
       matrix:
         suite: ${{ fromJSON(needs.detect-changes.outputs.engine-suites) }}
+    env:
+      # The unit tests of `grovedb` with every feature and every engine are
+      # one executable. With full debug info its debug sections passed
+      # 4 GiB, which a 32-bit offset into one does not reach, and the link
+      # failed: "relocation R_X86_64_32 out of range", named for RocksDB's
+      # objects. A panic still names its file and line
+      # (docs/lignindb/ci.md, "The link of the engine suites").
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
         with:

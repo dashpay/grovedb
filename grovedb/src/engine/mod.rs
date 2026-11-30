@@ -43,6 +43,66 @@ use grovedb_costs::{
 use grovedb_merk::store::NodeStore;
 use grovedb_path::SubtreePath;
 pub use grovedb_storage::error::{CommitError, WriteScopeError};
+
+/// Refuses a call of an engine that writes `transaction`, takes it back
+/// or opens a write scope on it, from inside a callback of a call of
+/// `GroveDb` on it (`propagation::in_flight`). Each engine asks it in
+/// every such call: the application of a group of batches, the adoption
+/// of restored subtrees, the two rollbacks and the open of a write scope.
+/// A handle writes with no call of the engine, and is not asked.
+///
+/// LigninDB asks by what its transaction says of itself
+/// (`LigninTransaction::not_inside_a_callback`): the view of a write scope
+/// is asked by the transaction its scope is of.
+#[cfg(feature = "rocksdb_storage")]
+pub(crate) fn not_inside_a_callback<T>(transaction: &T) -> Result<(), grovedb_storage::Error> {
+    match crate::propagation::callback_runs_on(transaction) {
+        true => Err(grovedb_storage::Error::NotSupported(
+            crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+        )),
+        false => Ok(()),
+    }
+}
+/// What the commit of an engine says of a transaction that is not
+/// finalized.
+#[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
+pub(crate) const NOT_FINALIZED: &str = "not finalized: a commit was asked of a transaction with a \
+                                        write that stopped at a stop point and no finalize since";
+
+/// Refuses the commit of `transaction` while a mark of a stop point stands
+/// in it: a write stopped, or a boundary was given, and no finalize has
+/// carried it since. The hosts above are behind, and the state the commit
+/// would leave is no grove.
+///
+/// `GroveDb::commit_transaction` asks this itself and says
+/// `Error::NotFinalized`. Each engine of this crate asks it at its own
+/// commit too, which a caller reaches through `GroveDb::engine`: a commit
+/// made past GroveDB's is refused as GroveDB's is. It asks the flag of the
+/// process first, as that commit does: in a process in which no mark was
+/// put nothing is read. Elsewhere the marks are read, one seek that is
+/// charged to nobody.
+#[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
+pub(crate) fn finalized<E: Engine>(
+    engine: &E,
+    transaction: &E::Transaction<'_>,
+) -> Result<(), grovedb_storage::Error> {
+    if !crate::propagation::a_mark_was_put() {
+        return Ok(());
+    }
+    let marked =
+        crate::propagation::marked_under(engine, &[], transaction).map_err(
+            |error| match error {
+                crate::Error::StorageError(error) => error,
+                other => grovedb_storage::Error::StorageError(other.to_string()),
+            },
+        )?;
+    match marked.is_empty() {
+        true => Ok(()),
+        false => Err(grovedb_storage::Error::NotSupported(
+            NOT_FINALIZED.to_owned(),
+        )),
+    }
+}
 #[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
 use grovedb_storage::RawIterator;
 use grovedb_storage::{

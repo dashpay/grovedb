@@ -169,6 +169,20 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
         ))
         .wrap_with_cost(cost);
     }
+    // While the host is behind a write that stopped at the tree, the tree
+    // is entered at the root its own boundary names
+    // (`docs/lignindb/stop-points.md`). The committed state has none.
+    let root_key = match transaction {
+        None => root_key,
+        Some(_) => {
+            let named: Vec<Vec<u8>> = path.iter().map(|segment| segment.to_vec()).collect();
+            let left = cost_return_on_error_no_add!(
+                cost,
+                crate::propagation::operations::opened_by(storage, &named, tx.as_ref(), v)
+            );
+            left.map_or(root_key, |(left, _)| left)
+        }
+    };
     #[cfg(test)]
     if let Some(hook) = test_hooks::AFTER_HOST_ELEMENT.with(|hook| hook.borrow_mut().take()) {
         hook();
@@ -192,13 +206,36 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
         )
         .map_err(Error::MerkError)
     );
+    // The committed state has no boundary, and neither has a transaction
+    // of a grove version whose writes carry to the root.
+    let judged_by_its_boundary = transaction.is_some()
+        && cost_return_on_error_no_add!(cost, crate::propagation::writes_stop(v));
     let mut results = Vec::new();
     for (key, value) in rows {
         let element = cost_return_on_error_no_add!(
             cost,
             Element::deserialize(&value, v).map_err(Error::from)
         );
-        if element.is_non_empty_tree() {
+        // A row that is a tree is judged by what the tree holds. While its
+        // element is behind a write that stopped at the tree, that is what
+        // the tree's boundary names.
+        let non_empty_tree = match transaction {
+            Some(_) if judged_by_its_boundary && element.is_any_tree() => {
+                let mut row: Vec<Vec<u8>> = path.iter().map(|segment| segment.to_vec()).collect();
+                row.push(key.clone());
+                cost_return_on_error_no_add!(
+                    cost,
+                    crate::propagation::operations::is_non_empty_tree_where_writes_stop(
+                        storage,
+                        &row,
+                        &element,
+                        tx.as_ref(),
+                    )
+                )
+            }
+            _ => element.is_non_empty_tree(),
+        };
+        if non_empty_tree {
             return Err(Error::NotSupported(
                 "local count-unit pages cannot return nonempty trees".to_string(),
             ))

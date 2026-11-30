@@ -116,6 +116,12 @@ const SUBTREE_DUMP: Status = Status::LeftOut(
      other",
 );
 
+const STOP_POINTS: Status = Status::LeftOut(
+    "of a transaction with a write that stopped at a stop point, which a write does from grove \
+     version 6 on; that grove version is defined and not listed, and a stream is of a grove \
+     version that is listed. `grovedb::propagation::tests` runs it on both engines",
+);
+
 const AGGREGATE_READER: Status = inside("run_path_query");
 
 /// Every public method of `GroveDb`, the methods of the traits implemented
@@ -376,6 +382,7 @@ pub const PUBLIC_OPERATIONS: &[(&str, Status)] = &[
             Operation::EntriesChunk,
         ]),
     ),
+    ("finalize", STOP_POINTS),
     (
         "find_subtrees",
         inside_but(
@@ -467,6 +474,7 @@ pub const PUBLIC_OPERATIONS: &[(&str, Status)] = &[
         produced(&[Operation::IndexedInsertSum]),
     ),
     ("is_empty_tree", produced(&[Operation::IsEmptyTree])),
+    ("is_finalized", STOP_POINTS),
     ("load_subtree", SUBTREE_DUMP),
     ("mmr_tree_append", produced(&[Operation::MmrAppend])),
     ("mmr_tree_get_value", produced(&[Operation::MmrValue])),

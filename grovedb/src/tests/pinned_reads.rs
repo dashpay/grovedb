@@ -215,6 +215,25 @@ impl Engine for PinnedReads {
         self.engine.apply_write_group(group, transaction)
     }
 
+    fn apply_batch(
+        &self,
+        batch: Self::Batch,
+        transaction: &Self::Transaction<'_>,
+    ) -> CostResult<Self::Applied, StorageError> {
+        self.engine.apply_batch(batch, transaction)
+    }
+
+    fn adopt_restored_subtrees<'b, B>(
+        &self,
+        path: SubtreePath<'b, B>,
+        transaction: &Self::Transaction<'_>,
+    ) -> Result<(), StorageError>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        self.engine.adopt_restored_subtrees(path, transaction)
+    }
+
     fn retarget_cursor<'db>(
         cursor: SubtreeCursor<'db, Self>,
         prefix: SubtreePrefix,

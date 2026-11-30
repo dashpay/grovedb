@@ -3107,7 +3107,9 @@ those can be different keys. On existing GroveVersions the two still meet,
 in the element that hosts the Merk, which both rewrite (GM1). In iteration
 two a write can stop below the host, and then they share no key until
 finalize. GROVE-11 has to settle that case where it defines stop points
-(section 18, open point 1).
+(section 18, open point 1), and does: every write that stops writes the
+boundary of its Merk and its mark, which the two transactions then share
+(`stop-points.md`, section 6).
 
 **GM4. Aux and tree writes do not meet.** A transaction that wrote only aux
 keys is not disturbed by a tree change outside it, and the reverse (cases B3,
@@ -3167,9 +3169,11 @@ commit that touch different Merks, until finalize runs. A transaction that
 wrote Merk *M* is then not disturbed by a foreign commit to a sibling of *M*:
 finalize reads the committed parent, adds *M*'s new root to it, and the
 commit succeeds with both changes. A foreign commit to *M* itself still
-conflicts (GM3), if *M* had a root when the transaction first wrote it.
+conflicts (GM3), if *M* had a root when the transaction first wrote it. A
+foreign commit that wrote the element which hosts *M* is a conflict at the
+finalize, which carries *M* into the host it stopped under and into no other.
 RocksDB is gone by then, so there is nothing to match; GROVE-11 should state
-this where it defines finalize.
+this where it defines finalize, and does (`stop-points.md`, section 6).
 
 ### 14.5 Every deliberate difference from the RocksDB engine
 
@@ -3967,7 +3971,10 @@ are listed so the owner can overrule one before code depends on it.
     Page ids, slots and offsets can depend on which scope allocated first.
 13. **Pending marks are an engine feature** (SC9), so that the engine can
     refuse a commit of an unfinalized tree and so that marks roll back with
-    scopes and savepoints. GROVE-11 could instead keep them itself.
+    scopes and savepoints. GROVE-11 could instead keep them itself. It keeps
+    marks of its own, as records, for what a finalize has to carry, and has
+    the engine's marks set and taken off by them (`stop-points.md`, sections
+    5 and 8).
 14. **Two scopes never modify one private frame at the same time** (LT4):
     each has its own copy, and the copies are reconciled at merge by a
     second application through the tree layer. TREE-01 decided against the
@@ -3979,7 +3986,8 @@ are listed so the owner can overrule one before code depends on it.
 16. **Checkpoint sampling takes the commit lock** (CK2), briefly. Commits
     continue during the fsync and the linking (CK5).
 17. **In iteration two the conflict rule reaches less far** (14.4), because
-    ancestors are written at finalize. GROVE-11 should state it.
+    ancestors are written at finalize. GROVE-11 should state it
+    (`stop-points.md`, section 6).
 18. **Wipe is one commit** (CV3), where the RocksDB engine takes four steps
     (14.5 D2).
 19. **A subtree drop removes its records in the drop's commit** (CV9), where
@@ -4130,7 +4138,8 @@ task it names:
    share no key in iteration two** until finalize (GM3, 14.4). Nothing is
    wrong on existing GroveVersions. GROVE-11 owes the rule for the new
    version, for example a record of the Merk's unit that every change of
-   its root writes.
+   its root writes. It is that record: the boundary of the Merk, which
+   every write that stops at the Merk writes (`stop-points.md`, section 6).
 2. **Whether a pending value may be placed under a private copy.** It may
    not: the owner ruled for choice 24 of section 17, as PV7 has it for a
    value move. A pending value on a page that a transaction has copied then

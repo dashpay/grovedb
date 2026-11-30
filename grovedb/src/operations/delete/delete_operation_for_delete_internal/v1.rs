@@ -12,7 +12,9 @@
 
 use std::collections::BTreeSet;
 
-use grovedb_costs::{cost_return_on_error, CostResult, CostsExt, OperationCost};
+use grovedb_costs::{
+    cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
+};
 use grovedb_merk::{element::tree_type::ElementTreeTypeExtensions, MaybeTree};
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
@@ -20,6 +22,7 @@ use grovedb_version::version::GroveVersion;
 use super::super::{DeleteOptions, PendingOperations};
 use crate::{
     batch::{GroveOp, QualifiedGroveDbOp, SubelementsDeletionBehavior},
+    propagation,
     util::{compat, TxRef},
     Engine, Error, GroveDb, TransactionArg,
 };
@@ -127,22 +130,36 @@ impl<E: Engine> GroveDb<E> {
                 // element-level entry count instead.
                 let mut is_empty = if tree_type.uses_non_merk_data_storage() {
                     // If we already fetched the element, use it; otherwise
-                    // fetch it now to check the entry count.
-                    let count = if let Some(ref el) = element {
-                        el.non_merk_entry_count().unwrap_or(0)
-                    } else {
-                        let el = cost_return_on_error!(
-                            &mut cost,
-                            self.get_raw(
-                                path.clone(),
-                                key.as_ref(),
-                                Some(tx.as_ref()),
-                                grove_version,
-                            )
-                        );
-                        el.non_merk_entry_count().unwrap_or(0)
+                    // fetch it now to check the entry count. While the
+                    // element is behind, the count is the one the tree's
+                    // boundary names.
+                    let fetched;
+                    let host = match element {
+                        Some(ref el) => el,
+                        None => {
+                            fetched = cost_return_on_error!(
+                                &mut cost,
+                                self.get_raw(
+                                    path.clone(),
+                                    key.as_ref(),
+                                    Some(tx.as_ref()),
+                                    grove_version,
+                                )
+                            );
+                            &fetched
+                        }
                     };
-                    count == 0
+                    let count = cost_return_on_error_no_add!(
+                        cost,
+                        propagation::operations::flat_entry_count(
+                            &self.db,
+                            &subtree_merk_path_vec,
+                            host,
+                            tx.as_ref(),
+                            grove_version,
+                        )
+                    );
+                    count.unwrap_or(0) == 0
                 } else {
                     let subtree = cost_return_on_error!(
                         &mut cost,

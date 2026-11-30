@@ -1279,3 +1279,153 @@ fn a_merk_is_named_in_its_element_by_a_write_that_holds_the_element() {
     assert_eq!(writes(), before);
     assert!(matches!(lignin.commit(&transaction), Outcome::Committed(_)));
 }
+
+/// A batch that is said to stop at a Merk hands that Merk over anchored
+/// in a group of several too: no batch of the group puts the node of its
+/// element, which a later write of the transaction names the Merk in,
+/// and nothing of the parent is written. Once the batch is said to hold
+/// its hosts, it holds the element of that Merk as a batch of a group
+/// does, and also where it is applied by itself: the transaction is then
+/// handed the node of the element and the node above it besides the
+/// nodes of the batch, and the element's node names the Merk. A batch
+/// that does not hold the element leaves its cell behind, and the Merk
+/// is named in it by a later write, before the commit.
+#[test]
+fn a_batch_that_stops_at_a_merk_holds_its_element_only_where_it_is_said_to() {
+    let writes_of = |stops: bool, holds: bool| {
+        let lignin = Lignin::new();
+        let transaction = lignin.path().begin();
+        let [parent_root, first_root, ..] = made(&transaction);
+        let expected = held_for(&transaction, &parent_root, HOST);
+        let mut writing = part(&transaction, &[(FIRST, HOST, &first_root)], &None, &[]);
+        writing.host(&element(HOST, &[FIRST, THIRD]));
+        if stops {
+            writing.stop_at(&FIRST);
+            assert!(!BatchPart::holds(&writing));
+            assert_eq!(BatchPart::host_of(&writing, Subtree::new(FIRST)), None);
+            assert_eq!(shown(&transaction, &writing, true, PARENT.prefix), None);
+            let stopped = shown(&transaction, &writing, true, FIRST).expect("the Merk");
+            assert!(stopped.anchored, "{stopped:?}");
+            let alone = shown(&transaction, &writing, false, FIRST);
+            assert_eq!(Some(stopped), alone);
+        }
+        if holds {
+            writing.hold_hosts();
+            assert!(BatchPart::holds(&writing));
+            let held = shown(&transaction, &writing, true, PARENT.prefix).expect("the parent");
+            assert_eq!(held.nodes, expected);
+            assert_eq!(held.names, [(be(HOST), vec![FIRST, THIRD])]);
+            assert!(!held.anchored && held.root_kept, "{held:?}");
+            let named = shown(&transaction, &writing, true, FIRST).expect("the Merk");
+            assert!(!named.anchored, "{named:?}");
+        }
+        let before = transaction.stats().writes;
+        let applied = LigninSettled::apply(vec![writing], &transaction, &[]);
+        applied.unwrap().expect("the batch is applied by itself");
+        let writes = transaction.stats().writes - before;
+        if !holds {
+            LigninNodeStore::immediate(&transaction, PARENT)
+                .name_hosted(&be(HOST), &[FIRST, THIRD], &[])
+                .expect("the element is named");
+        }
+        assert!(matches!(lignin.commit(&transaction), Outcome::Committed(_)));
+        writes
+    };
+    let alone = writes_of(false, false);
+    assert_eq!(writes_of(true, false), alone);
+    assert_eq!(writes_of(true, true), alone + 2);
+    assert_eq!(writes_of(false, true), alone + 2);
+
+    // A statement that is taken back leaves the batch as one of a group.
+    let lignin = Lignin::new();
+    let transaction = lignin.path().begin();
+    let [_, first_root, ..] = made(&transaction);
+    let mut writing = part(&transaction, &[(FIRST, HOST, &first_root)], &None, &[]);
+    writing.host(&element(HOST, &[FIRST, THIRD]));
+    writing.stop_at(&FIRST);
+    writing.forget_stops();
+    let held = shown(&transaction, &writing, true, PARENT.prefix).expect("the parent");
+    assert_eq!(held.names, [(be(HOST), vec![FIRST, THIRD])]);
+}
+
+/// A Merk under an element of the second Merk that is not its root, with
+/// nine nodes. The subtree as its handle names it, and its root.
+fn below_an_element(
+    transaction: &WriteTxn<'_>,
+    second_root: &Option<Vec<u8>>,
+    key: u64,
+) -> (LigninSubtree, Option<Vec<u8>>) {
+    assert_ne!(second_root.as_ref(), Some(&be(key)), "no root");
+    let lower = LigninSubtree {
+        prefix: LOWER,
+        host: Some(LigninHost {
+            subtree: SECOND,
+            key: be(key),
+            hosted: vec![LOWER],
+        }),
+    };
+    let staged = LigninBatch::new();
+    staged.enter(&lower, b"tree").expect("the Merk is entered");
+    let upper = LigninNodeStore::deferred(transaction, under(SECOND, OTHER, SECOND), Some(&staged));
+    let again = Op::Put(b"an element".to_vec(), TreeFeatureType::BasicMerkNode);
+    apply(
+        &mut open_layered(upper, second_root.clone()),
+        &[(be(key), again)],
+    );
+    let below = LigninNodeStore::deferred(transaction, lower.clone(), Some(&staged));
+    let mut below = open_layered(below, None);
+    apply(&mut below, &nodes());
+    let root = below.root_key();
+    drop(below);
+    (staged.apply(transaction).unwrap()).expect("the batch is applied");
+    (lower, root)
+}
+
+/// A batch of a group that writes Merks of two levels with nothing of
+/// the Merk between them: the first Merk, under an element of the
+/// parent, and a Merk under an element of the second Merk, which is no
+/// root. The batch holds that element, and hands the second Merk over
+/// with its root kept and anchored, since nothing holds the element of
+/// the second Merk. That element's node is the node above the element of
+/// the first Merk. Put again as a node that keeps what it hosts, its
+/// cell would name the root that the write names for the second Merk:
+/// it is left out, and the element of the first Merk is held without
+/// it. The group is applied and committed, and the store is sound at
+/// its close.
+#[test]
+fn a_batch_of_a_group_leaves_out_the_node_above_that_hosts_a_merk_it_hands_over_anchored() {
+    let lignin = Lignin::new();
+    let transaction = lignin.path().begin();
+    let [parent_root, first_root, second_root, _] = made(&transaction);
+    let both = held_for(&transaction, &parent_root, HOST);
+    assert_eq!(keys(&both), [be(OTHER), be(HOST)]);
+    let (lower, lower_root) = below_an_element(&transaction, &second_root, 0);
+
+    let staged = LigninBatch::new();
+    let below = LigninNodeStore::deferred(&transaction, lower, Some(&staged));
+    apply(&mut open_layered(below, lower_root), &more());
+    let first = LigninNodeStore::deferred(&transaction, under(FIRST, HOST, FIRST), Some(&staged));
+    apply(&mut open_layered(first, first_root), &more());
+    let mut writing = staged
+        .settle(&transaction)
+        .unwrap()
+        .expect("a settled batch");
+    writing.host(&element(HOST, &[FIRST, THIRD]));
+
+    let between = shown(&transaction, &writing, true, SECOND).expect("the second Merk");
+    assert!(between.anchored && between.root_kept, "{between:?}");
+    assert_eq!(between.names, [(be(0), vec![LOWER])]);
+    assert!(!shown(&transaction, &writing, true, LOWER).unwrap().anchored);
+
+    let held = shown(&transaction, &writing, true, PARENT.prefix).expect("the parent");
+    assert_eq!(keys(&held.nodes), [be(HOST)]);
+    assert_eq!(held.nodes, both[1..]);
+    assert_eq!(held.names, [(be(HOST), vec![FIRST, THIRD])]);
+    assert!(!held.anchored && held.root_kept, "{held:?}");
+    assert!(!shown(&transaction, &writing, true, FIRST).unwrap().anchored);
+
+    let second = record(&transaction);
+    let applied = LigninSettled::apply(vec![writing, second], &transaction, &[]);
+    applied.unwrap().expect("the group is applied");
+    assert!(matches!(lignin.commit(&transaction), Outcome::Committed(_)));
+}

@@ -3,12 +3,15 @@
 use crate::BackwardsReferences;
 use std::option::Option::None;
 
-use grovedb_costs::{cost_return_on_error, CostResult, CostsExt, OperationCost};
+use grovedb_costs::{
+    cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
+};
 use grovedb_merk::MerkOptions;
 use grovedb_path::SubtreePath;
 use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
 
 use crate::{
+    propagation,
     util::{check_v1_slot_enabled, TxRef, MAX_KEY_LENGTH},
     Element, Engine, Error, GroveDb, TransactionArg,
 };
@@ -144,12 +147,15 @@ impl<E: Engine> GroveDb<E> {
         let subtree_path: SubtreePath<B> = path.into();
         let batch = E::Batch::default();
 
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
 
-        cost_return_on_error!(
+        let put_over = cost_return_on_error!(
             &mut cost,
             self.insert_on_transaction(
-                subtree_path,
+                subtree_path.clone(),
                 key,
                 element,
                 options.unwrap_or_default(),
@@ -164,7 +170,22 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        // An element that was put over a tree element took the host of a
+        // subtree, and the marks at and under that subtree go with it.
+        if put_over.may_be_a_host() {
+            cost_return_on_error!(
+                &mut cost,
+                propagation::operations::take_marks_of_host(
+                    &self.db,
+                    &subtree_path,
+                    key,
+                    tx.as_ref(),
+                    grove_version,
+                )
+            );
+        }
+
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     /// Insert if not exists
@@ -208,6 +229,11 @@ impl<E: Engine> GroveDb<E> {
 
         let mut cost = OperationCost::default();
         cost_return_on_error!(&mut cost, validate_key_length(key));
+        // Asked before the look at what is there, so that a refusal reads
+        // nothing.
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let subtree_path: SubtreePath<_> = path.into();
 
         if cost_return_on_error!(
@@ -264,6 +290,11 @@ impl<E: Engine> GroveDb<E> {
 
         let mut cost = OperationCost::default();
         cost_return_on_error!(&mut cost, validate_key_length(key));
+        // Asked before the look at what is there, so that a refusal reads
+        // nothing.
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let subtree_path: SubtreePath<_> = path.into();
 
         let previous_element = cost_return_on_error!(
@@ -305,8 +336,37 @@ impl<E: Engine> GroveDb<E> {
 
         let mut cost = OperationCost::default();
         cost_return_on_error!(&mut cost, validate_key_length(key));
+        // Asked before the look at what is there, so that a refusal reads
+        // nothing.
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let subtree_path: SubtreePath<B> = path.into();
 
+        // The element of a tree that a write stopped at or under is behind
+        // until a finalize, in its root key and in what it counts or sums:
+        // a tree is held to it once it is carried. A mark at or under the
+        // key says that a tree is there, so this is asked before the look
+        // at what is there, and the refusal reads no element. A grove
+        // version whose writes carry to the root has no mark to ask for,
+        // and no path is made for the question.
+        if let Some(transaction) = transaction
+            && element.is_any_tree()
+            && cost_return_on_error_no_add!(cost, crate::propagation::writes_stop(grove_version))
+        {
+            let mut tree = subtree_path.to_vec();
+            tree.push(key.to_vec());
+            cost_return_on_error_no_add!(
+                cost,
+                crate::propagation::operations::refuse_while_marked(
+                    &self.db,
+                    &tree,
+                    "an insert of a tree if its element changed",
+                    transaction,
+                    grove_version,
+                )
+            );
+        }
         let previous_element = cost_return_on_error!(
             &mut cost,
             self.get_raw_optional(subtree_path.clone(), key, transaction, grove_version)

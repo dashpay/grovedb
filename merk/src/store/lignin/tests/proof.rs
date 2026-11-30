@@ -743,6 +743,10 @@ impl Access for Refusing<'_> {
     fn name_hosted(&self, hosts: &[LigninHost]) -> Result<(), Error> {
         self.under.name_hosted(hosts)
     }
+
+    fn set_pending(&self, subtree: &Prefix, key: &[u8], pending: bool) -> Result<(), Error> {
+        self.under.set_pending(subtree, key, pending)
+    }
 }
 
 impl FlatAccess for Refusing<'_> {

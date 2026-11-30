@@ -88,7 +88,10 @@ impl<E: Engine> GroveDb<E> {
                 self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
             );
 
-            return tx.commit_local().map(|_| true).wrap_with_cost(cost);
+            return tx
+                .commit_finalized(grove_version)
+                .map_ok(|_| true)
+                .add_cost(cost);
         }
 
         if options.check_for_subtrees {
@@ -165,6 +168,8 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local().map(|_| true).wrap_with_cost(cost)
+        tx.commit_finalized(grove_version)
+            .map_ok(|_| true)
+            .add_cost(cost)
     }
 }

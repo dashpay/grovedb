@@ -28,7 +28,8 @@ use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 
 use crate::{
-    batch::{GroveOp, QualifiedGroveDbOp},
+    batch::{GroveOp, NonMerkTreeMeta, QualifiedGroveDbOp},
+    propagation::operations::FlatTreeAtWrite,
     util::TxRef,
     Element, Engine, Error, GroveDb, Transaction, TransactionArg,
 };
@@ -114,12 +115,18 @@ impl<E: Engine> GroveDb<E> {
     {
         let path: SubtreePath<B> = path.into();
         let mut cost = OperationCost::default();
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
 
         // 1. Validate the element at path/key is a CommitmentTree
-        let element = cost_return_on_error!(
+        let FlatTreeAtWrite {
+            element,
+            stops_here,
+        } = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path.clone(), key, true, transaction, grove_version)
+            self.flat_tree_at_write(path.clone(), key, transaction, tx.as_ref(), grove_version)
         );
 
         // Look through NonCounted: a wrapped CommitmentTree is still one.
@@ -191,6 +198,30 @@ impl<E: Engine> GroveDb<E> {
 
         // Drop ct (and its storage context) before opening merk
         drop(ct);
+
+        // A write that stops at the tree leaves the Merk above it alone: the
+        // tree's boundary takes what the write left, in the batch of the
+        // records it put, and a finalize carries it into the tree's element.
+        if stops_here {
+            cost_return_on_error!(
+                &mut cost,
+                self.leave_flat_tree(
+                    &ct_path_vec,
+                    NonMerkTreeMeta::CommitmentTree {
+                        total_count: new_total_count,
+                        chunk_power,
+                    },
+                    combined_root,
+                    data_batch,
+                    tx.as_ref(),
+                    grove_version,
+                )
+            );
+            return tx
+                .commit_finalized(grove_version)
+                .map_ok(|()| (new_sinsemilla_root, position))
+                .add_cost(cost);
+        }
 
         // Commit data batch to make writes visible in the transaction.
         // Note: this commits subtree data before the parent element update
@@ -275,9 +306,9 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local()
-            .map(|()| (new_sinsemilla_root, position))
-            .wrap_with_cost(cost)
+        tx.commit_finalized(grove_version)
+            .map_ok(|()| (new_sinsemilla_root, position))
+            .add_cost(cost)
     }
 
     /// Get the Orchard `Anchor` for a CommitmentTree subtree.
@@ -303,7 +334,7 @@ impl<E: Engine> GroveDb<E> {
         // Read element to get total_count and chunk_power
         let element = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path.clone(), key, true, transaction, grove_version)
+            self.flat_tree_at_read(path.clone(), key, transaction, grove_version)
         );
 
         // Look through NonCounted: a wrapped CommitmentTree is still one.
@@ -361,7 +392,7 @@ impl<E: Engine> GroveDb<E> {
 
         let element = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path.clone(), key, true, transaction, grove_version)
+            self.flat_tree_at_read(path.clone(), key, transaction, grove_version)
         );
 
         // Look through NonCounted: a wrapped CommitmentTree is still one.
@@ -463,7 +494,7 @@ impl<E: Engine> GroveDb<E> {
 
         let element = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path.clone(), key, true, transaction, grove_version)
+            self.flat_tree_at_read(path.clone(), key, transaction, grove_version)
         );
 
         // Look through NonCounted: a wrapped CommitmentTree is still one.
@@ -520,7 +551,7 @@ impl<E: Engine> GroveDb<E> {
 
         let element = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path, key, true, transaction, grove_version)
+            self.flat_tree_at_read(path, key, transaction, grove_version)
         );
 
         // Look through NonCounted: a wrapped CommitmentTree is still one.
@@ -608,13 +639,14 @@ impl<E: Engine> GroveDb<E> {
 
             let element = cost_return_on_error!(
                 &mut cost,
-                self.get_raw_caching_optional(
+                self.flat_tree_at_write(
                     subtree_path.clone(),
                     key_bytes.as_slice(),
-                    true,
                     Some(transaction),
+                    transaction,
                     grove_version
                 )
+                .map_ok(|at_write| at_write.element)
             );
 
             // Look through NonCounted: a wrapped CommitmentTree is still one.

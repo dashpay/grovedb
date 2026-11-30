@@ -53,6 +53,7 @@ use grovedb_element::indexed::{
     encode_big_sum_sort_key, encode_count_sort_key, encode_sum_sort_key, IndexAxis,
 };
 use grovedb_merk::{
+    cost_model::Carrier,
     element::{
         costs::ElementCostExtensions, decode::ElementDecodeExtensions,
         delete::ElementDeleteFromStorageExtensions, get::ElementFetchFromStorageExtensions,
@@ -536,7 +537,44 @@ impl<E: Engine> GroveDb<E> {
     ///
     /// Returns them in the element's canonical axis order so the caller's
     /// per-axis state stays aligned with the axes digest.
+    ///
+    /// From grove version 6 a secondary is opened by its own root, and the
+    /// element is not read through the Merk that holds it
+    /// ([`Self::axes_left_for_batch`]).
     pub(crate) fn open_indexed_secondaries_for_batch<'a, 'db: 'a, 'b, B>(
+        &'db self,
+        path: SubtreePath<'b, B>,
+        fresh_element: Option<&Element>,
+        batch: &'a E::Batch,
+        tx: &'a Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Vec<(IndexAxis, Merk<E::Subtree<'a>>)>, Error>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        match crate::propagation::rules(grove_version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.open_indexed_secondaries_for_batch_v0(
+                path,
+                fresh_element,
+                batch,
+                tx,
+                grove_version,
+            ),
+            Ok(Carrier::Finalize) => self.open_indexed_secondaries_for_batch_v1(
+                path,
+                fresh_element,
+                batch,
+                tx,
+                grove_version,
+            ),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    /// The open on a grove version whose writes carry to the root of the
+    /// grove: by the roots the element of the tree names, read through the
+    /// Merk that holds it.
+    fn open_indexed_secondaries_for_batch_v0<'a, 'db: 'a, 'b, B>(
         &'db self,
         path: SubtreePath<'b, B>,
         fresh_element: Option<&Element>,
@@ -599,6 +637,105 @@ impl<E: Engine> GroveDb<E> {
             merks.push((axis, merk));
         }
         Ok(merks).wrap_with_cost(cost)
+    }
+
+    /// The open where writes stop at stop points: a secondary is opened by
+    /// its own root, and the element is not read through the Merk that
+    /// holds it ([`Self::axes_left_for_batch`]).
+    fn open_indexed_secondaries_for_batch_v1<'a, 'db: 'a, 'b, B>(
+        &'db self,
+        path: SubtreePath<'b, B>,
+        fresh_element: Option<&Element>,
+        batch: &'a E::Batch,
+        tx: &'a Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Vec<(IndexAxis, Merk<E::Subtree<'a>>)>, Error>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let mut cost = OperationCost::default();
+        // A primary CREATED in this same batch has no stored element yet; the
+        // caller hands its in-batch element over instead, and every axis
+        // opens as an empty Merk at its derived prefix. Any other is opened
+        // by the roots its boundary names, or its element where it has no
+        // boundary, read for nothing ([`Self::axes_left_for_batch`]).
+        let element = fresh_element.cloned();
+        let axes: Vec<(IndexAxis, Option<Vec<u8>>)> = match element {
+            Some(element) => cost_return_on_error_no_add!(
+                cost,
+                indexed_element_axes(&element).map_err(|e| Error::CorruptedData(format!(
+                    "open_indexed_secondaries_for_batch: {e}"
+                )))
+            ),
+            None => cost_return_on_error!(
+                &mut cost,
+                self.axes_left_for_batch(path.clone(), batch, tx, grove_version)
+            ),
+        };
+
+        let mut merks = Vec::with_capacity(axes.len());
+        for (axis, root_key) in axes {
+            let merk = cost_return_on_error!(
+                &mut cost,
+                self.open_indexed_secondary_at_path(
+                    path.clone(),
+                    axis,
+                    root_key,
+                    tx,
+                    Some(batch),
+                    grove_version,
+                )
+            );
+            merks.push((axis, merk));
+        }
+        Ok(merks).wrap_with_cost(cost)
+    }
+
+    /// The axes of the indexed tree whose primary is at `path`, each with
+    /// the key of the root of its secondary, for a batch of a grove version
+    /// whose writes stop: those the tree's boundary names where a write
+    /// stopped at it, and otherwise those of its element, which is read
+    /// for nothing ([`Self::axes_of_indexed_tree_for_carry`]). While the
+    /// element is behind, the roots it names are those the secondaries had.
+    fn axes_left_for_batch<'a, 'db: 'a, 'b, B>(
+        &'db self,
+        path: SubtreePath<'b, B>,
+        batch: &'a E::Batch,
+        tx: &'a Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Vec<(IndexAxis, Option<Vec<u8>>)>, Error>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let mut cost = OperationCost::default();
+        let Some((container_path, indexed_key)) = path.derive_parent() else {
+            return Err(Error::InvalidPath(
+                "cannot open indexed secondaries at root path".to_string(),
+            ))
+            .wrap_with_cost(cost);
+        };
+        let (axes, _) = cost_return_on_error!(
+            &mut cost,
+            self.axes_of_indexed_tree_for_carry(
+                container_path,
+                indexed_key,
+                "open_indexed_secondaries_for_batch: expected an indexed-tree element",
+                tx,
+                batch,
+                grove_version,
+            )
+        );
+        let mut named = Vec::with_capacity(axes.len());
+        for (tag, root_key) in axes {
+            let axis = cost_return_on_error_no_add!(
+                cost,
+                IndexAxis::try_from_tag(tag).map_err(|e| Error::CorruptedData(format!(
+                    "open_indexed_secondaries_for_batch: {e}"
+                )))
+            );
+            named.push((axis, root_key));
+        }
+        Ok(named).wrap_with_cost(cost)
     }
 
     /// Clear orphaned child-subtree storage (and any indexed-secondary
@@ -696,6 +833,9 @@ impl<E: Engine> GroveDb<E> {
             .wrap_with_cost(cost);
         }
 
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let probe_batch = E::Batch::default();
         let primary_merk = cost_return_on_error!(
@@ -781,7 +921,7 @@ impl<E: Engine> GroveDb<E> {
             }
         };
         cost_return_on_error_no_add!(cost, written);
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     /// The two writes of a dedicated insert, made through `transaction`: the
@@ -859,6 +999,9 @@ impl<E: Engine> GroveDb<E> {
             .wrap_with_cost(cost);
         }
 
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let probe_batch = E::Batch::default();
         let primary_merk = cost_return_on_error!(
@@ -913,7 +1056,7 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             self.apply_batch(vec![op], None, Some(tx.as_ref()), grove_version)
         );
-        cost_return_on_error_no_add!(cost, tx.commit_local());
+        cost_return_on_error!(&mut cost, tx.commit_finalized(grove_version));
         Ok(true).wrap_with_cost(cost)
     }
 
@@ -1068,6 +1211,9 @@ impl<E: Engine> GroveDb<E> {
 
         let path: SubtreePath<B> = path.into();
         let batch = E::Batch::default();
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let tx_ref = tx.as_ref();
 
@@ -1088,7 +1234,7 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx_ref).map_err(Into::into)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     fn reconcile_indexed_tree_secondaries_on_transaction<'a, 'db: 'a, 'b, B: AsRef<[u8]>>(
@@ -1111,6 +1257,19 @@ impl<E: Engine> GroveDb<E> {
                 .wrap_with_cost(cost);
             }
         };
+        // The repair opens every secondary by the root the tree's element
+        // names and writes the element again, and the element is behind
+        // while a write stopped at the tree.
+        cost_return_on_error_no_add!(
+            cost,
+            crate::propagation::operations::refuse_while_marked(
+                &self.db,
+                &path.to_vec(),
+                "the repair of the secondaries of an indexed tree",
+                transaction,
+                grove_version,
+            )
+        );
 
         // 1. Open the primary and confirm it is an indexed primary of any
         //    variant.
@@ -1788,6 +1947,7 @@ impl<E: Engine> GroveDb<E> {
             ))
             .wrap_with_cost(cost);
         };
+        let primary_path = path.to_vec();
         let parent_prefix = build_prefix(parent_path.clone()).unwrap_add_cost(&mut cost);
         let primary_prefix = build_prefix(path).unwrap_add_cost(&mut cost);
         let secondary_prefix = secondary_prefix_for(&primary_prefix, axis_storage_tag(axis))
@@ -1825,6 +1985,20 @@ impl<E: Engine> GroveDb<E> {
             cost,
             axis_secondary_root_key_from_element(axis, &element)
         );
+        // While the tree's element is behind, the root of the secondary is
+        // the one the tree's boundary names: a record of this transaction,
+        // which no other writer of the tree changes.
+        let secondary_root_key = cost_return_on_error_no_add!(
+            cost,
+            crate::propagation::operations::secondary_root_left(
+                &self.db,
+                &primary_path,
+                axis.tag(),
+                tx_ref,
+                grove_version,
+            )
+        )
+        .unwrap_or(secondary_root_key);
         let view = E::retarget_cursor(view, secondary_prefix);
         // A cursor that could not be pointed at the secondary shows no
         // record, as the cursor of an empty secondary does.
@@ -3340,7 +3514,23 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             Element::get(&parent_merk, indexed_key, true, grove_version).map_err(Error::MerkError)
         );
-        axis_secondary_root_key_from_element(axis, &element).wrap_with_cost(cost)
+        let named = cost_return_on_error_no_add!(
+            cost,
+            axis_secondary_root_key_from_element(axis, &element)
+        );
+        // While the tree's element is behind, the root of the secondary is
+        // the one the tree's boundary names.
+        let left = cost_return_on_error_no_add!(
+            cost,
+            crate::propagation::operations::secondary_root_left(
+                &self.db,
+                &path.to_vec(),
+                axis.tag(),
+                transaction,
+                grove_version,
+            )
+        );
+        Ok(left.unwrap_or(named)).wrap_with_cost(cost)
     }
 
     /// Delete an item from a `CountIndexedTree` element. Removes the

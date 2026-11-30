@@ -264,6 +264,7 @@ impl Left {
                     || restated.any(|(_, stated, _)| stated.prefix == subtree)
             }
             LigninEntryRefused::EnteredOtherwise(subtree) => self.drops.contains(&subtree),
+            LigninEntryRefused::NoRoom => false,
         }
     }
 
@@ -274,7 +275,7 @@ impl Left {
     pub(super) fn own_doing(&self, refused: LigninEntryRefused) -> bool {
         match refused {
             LigninEntryRefused::NotEntered(subtree) => self.bare.contains(&subtree),
-            LigninEntryRefused::EnteredOtherwise(_) => false,
+            LigninEntryRefused::EnteredOtherwise(_) | LigninEntryRefused::NoRoom => false,
         }
     }
 }

@@ -74,6 +74,7 @@ mod hosted;
 mod moved;
 mod over;
 mod restore;
+mod stopped;
 #[cfg(test)]
 mod tests;
 
@@ -94,8 +95,9 @@ use grovedb_merk::{
     store::{
         lignin::{
             hash::MerkHashRules, keeps_flat_records, tree_type_bytes, LigninApplied, LigninBatch,
-            LigninCursor, LigninFlatCursor, LigninHost, LigninKeyspace, LigninNodeStore,
-            LigninSettled, LigninSnapshot, LigninSubtree, LigninView, LigninWriter,
+            LigninCursor, LigninEntryRefused, LigninFlatCursor, LigninHost, LigninKeyspace,
+            LigninNodeStore, LigninSettled, LigninSnapshot, LigninSubtree, LigninView,
+            LigninWriter,
         },
         NodeStore,
     },
@@ -344,6 +346,16 @@ thread_local! {
     /// thread and in their order, for a test to read.
     static REFUSED: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// A test's word that every group which stops below an element holds
+    /// that element from its first application on this thread, as a group
+    /// does once the tree pages found no room.
+    static HOLDS_FROM_THE_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test's word that a group of this thread fails where it has marked
+    /// as many hosts as this and one more.
+    static FAILS_TO_MARK_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// A test's word that the next group of this thread that takes a
+    /// pending mark off is applied and then fails where it takes it off.
+    static FAILS_TO_TAKE_A_MARK_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What a test has happen on its own thread inside a look, once: the
     /// number of reads of an entry that it comes after, and what it is.
     static AFTER_ENTRY_READS: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> =
@@ -376,6 +388,74 @@ fn look_step() {
 #[cfg(test)]
 fn look_steps_taken() -> u64 {
     LOOK_STEPS.replace(0)
+}
+
+/// Whether a group that stops below an element holds that element from
+/// its first application: a test said so for its thread
+/// ([`holding_from_the_start`]), or the tests were started with
+/// `GROVEDB_TEST_HOLD_HOSTS` set, which has every test of the run do it.
+#[cfg(test)]
+fn holds_from_the_start() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HOLDS_FROM_THE_START.get()
+        || *ASKED.get_or_init(|| std::env::var_os("GROVEDB_TEST_HOLD_HOSTS").is_some())
+}
+
+/// Runs `run` with every group of this thread that stops below an element
+/// holding that element from its first application, and gives what `run`
+/// returns.
+#[cfg(test)]
+pub(crate) fn holding_from_the_start<T>(run: impl FnOnce() -> T) -> T {
+    let before = HOLDS_FROM_THE_START.replace(true);
+    let done = run();
+    HOLDS_FROM_THE_START.set(before);
+    done
+}
+
+/// How many applications of a group the tree pages have refused on this
+/// thread for a page with no room.
+#[cfg(test)]
+pub(crate) fn found_no_room() -> usize {
+    let no_room = |refused: &&String| refused.contains("is full of cells the write does not hold");
+    REFUSED.with_borrow(|all| all.iter().filter(no_room).count())
+}
+
+/// Whether the group that has just marked its host of the place `set`
+/// fails there, by a test's word, which is taken with a yes.
+#[cfg(test)]
+fn fails_to_mark(set: usize) -> bool {
+    let fails = FAILS_TO_MARK_AFTER.get() == Some(set);
+    if fails {
+        FAILS_TO_MARK_AFTER.set(None);
+    }
+    fails
+}
+
+/// Runs `run` with the first group of this thread that marks more than
+/// `after` hosts failing once it has marked one more than `after`.
+#[cfg(all(test, feature = "full", grovedb_test_engine = "lignin"))]
+pub(crate) fn failing_to_mark_after<T>(after: usize, run: impl FnOnce() -> T) -> T {
+    FAILS_TO_MARK_AFTER.set(Some(after));
+    let done = run();
+    FAILS_TO_MARK_AFTER.set(None);
+    done
+}
+
+/// Whether the group that is about to take a pending mark off fails there,
+/// by a test's word, which is taken with the answer.
+#[cfg(test)]
+fn fails_to_take_a_mark_off() -> bool {
+    FAILS_TO_TAKE_A_MARK_OFF.replace(false)
+}
+
+/// Runs `run` with the first group of this thread that takes a pending
+/// mark off failing after it is applied, where it takes the mark off.
+#[cfg(all(test, feature = "full", grovedb_test_engine = "lignin"))]
+pub(crate) fn failing_to_take_a_mark_off<T>(run: impl FnOnce() -> T) -> T {
+    FAILS_TO_TAKE_A_MARK_OFF.set(true);
+    let done = run();
+    FAILS_TO_TAKE_A_MARK_OFF.set(false);
+    done
 }
 
 /// Has `happens` happen beside a group. A group that it applies itself
@@ -520,6 +600,10 @@ pub struct LigninTransaction<'db> {
     kind: Kind<'db>,
     /// The database of the engine that began it.
     db: &'db Db,
+    /// For the view of a write scope, the place of the transaction the
+    /// scope is of, by which a callback that runs on that transaction is
+    /// found (`propagation::in_flight`). Zero for any other.
+    scope_of: usize,
 }
 
 impl std::fmt::Debug for LigninTransaction<'_> {
@@ -533,10 +617,31 @@ impl std::fmt::Debug for LigninTransaction<'_> {
 }
 
 impl<'db> LigninTransaction<'db> {
+    /// Refuses a write of the transaction from inside a callback of a
+    /// call of `GroveDb` on it (`propagation::in_flight`). A call notes
+    /// the transaction it was handed. For the view of a write scope that
+    /// is the view, where the call was made through it, or the
+    /// transaction its scope is of, which the view was told at its open:
+    /// it is asked by both.
+    fn not_inside_a_callback(&self) -> Result<(), Error> {
+        let own = crate::propagation::in_flight::place(self);
+        let of_a_scope = self.scope_of != 0 && crate::propagation::callback_runs_at(self.scope_of);
+        match of_a_scope || crate::propagation::callback_runs_at(own) {
+            true => Err(Error::NotSupported(
+                crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+            )),
+            false => Ok(()),
+        }
+    }
+
     fn snapshot(db: &'db Db) -> Self {
         let snapshot = Box::new(LigninSnapshot::new(db.snapshot()));
         let kind = Kind::Snapshot(snapshot, AtomicUsize::new(0));
-        Self { kind, db }
+        Self {
+            kind,
+            db,
+            scope_of: 0,
+        }
     }
 
     fn view(&self) -> LigninView<'_> {
@@ -573,6 +678,44 @@ impl<'db> LigninTransaction<'db> {
             }
         });
         answer
+    }
+}
+
+impl LigninEngine {
+    /// [`Engine::open_write_scope`], for a transaction that a call notes
+    /// by `noted_at` while its caller's code runs: its own place, or the
+    /// place of what an engine around this one hands out for it. No scope
+    /// is opened from inside a callback of a call on the transaction.
+    pub(super) fn open_write_scope_of<'a>(
+        &'a self,
+        transaction: &'a LigninTransaction<'_>,
+        noted_at: usize,
+    ) -> Result<LigninWriteScope<'a>, Error> {
+        if crate::propagation::callback_runs_at(noted_at) {
+            return Err(Error::NotSupported(
+                crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+            ));
+        }
+        let db = transaction.db;
+        match &transaction.kind {
+            Kind::Write(transaction) => {
+                let writer: Box<dyn ScopeView + '_> = transaction.scope()?;
+                let view = Box::new(LigninTransaction {
+                    kind: Kind::Scope(writer),
+                    db,
+                    scope_of: noted_at,
+                });
+                let view_of = crate::propagation::in_flight::view_of(&*view, noted_at);
+                Ok(LigninWriteScope {
+                    view_of: Some(view_of),
+                    view,
+                })
+            }
+            Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("write scope")),
+            Kind::Scope(_) => Err(not_supported(
+                "a write scope that is opened on the view of another",
+            )),
+        }
     }
 }
 
@@ -625,8 +768,26 @@ impl<'db> SubtreeHandle<'db> for LigninNodeStore<'db> {
 
 /// One writer's part of a write transaction of the LigninDB engine. A
 /// scope that is dropped is rolled back.
+///
+/// The transaction that shows it is on the heap, in one place for as long
+/// as the scope lives, and is said to be the view of the transaction the
+/// scope is of (`propagation::in_flight`).
 pub struct LigninWriteScope<'db> {
-    view: LigninTransaction<'db>,
+    /// `None` for a scope that an engine around this one shows by a
+    /// transaction of its own, which says it there. It is before the
+    /// view, and so ends before the view leaves its place.
+    view_of: Option<crate::propagation::in_flight::ViewOf>,
+    view: Box<LigninTransaction<'db>>,
+}
+
+impl<'db> LigninWriteScope<'db> {
+    /// The transaction that shows the scope, taken from its place once it
+    /// is said nowhere any more.
+    fn end(self) -> LigninTransaction<'db> {
+        let Self { view_of, view } = self;
+        drop(view_of);
+        *view
+    }
 }
 
 #[cfg(feature = "rocksdb_storage")]
@@ -634,12 +795,15 @@ impl<'db> LigninWriteScope<'db> {
     /// The scope as the transaction that shows it. Dropped, it is rolled
     /// back, as the scope is.
     pub(super) fn into_view(self) -> LigninTransaction<'db> {
-        self.view
+        self.end()
     }
 
     /// The scope of the transaction that [`Self::into_view`] gave.
     pub(super) fn from_view(view: LigninTransaction<'db>) -> Self {
-        Self { view }
+        Self {
+            view_of: None,
+            view: Box::new(view),
+        }
     }
 }
 
@@ -1008,6 +1172,7 @@ impl Engine for LigninEngine {
         LigninTransaction {
             kind: Kind::Write(Box::new(self.db.begin())),
             db: &self.db,
+            scope_of: 0,
         }
     }
 
@@ -1020,10 +1185,20 @@ impl Engine for LigninEngine {
     }
 
     fn commit_transaction(&self, transaction: LigninTransaction<'_>) -> CostResult<(), Error> {
-        let committed = match &transaction.kind {
-            Kind::Write(transaction) => transaction.commit(&self.db),
-            Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("commit")),
-            Kind::Scope(_) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
+        // A transaction that is not finalized is refused here too, for a
+        // commit that is made past `GroveDb::commit_transaction`: the
+        // engine's own refusal (CM1) is of a host that is marked pending,
+        // which a stop at a tree that keeps its data flat does not make
+        // one.
+        let not_finalized = match &transaction.kind {
+            Kind::Write(_) => super::finalized(self, &transaction),
+            Kind::Snapshot(..) | Kind::Scope(_) => Ok(()),
+        };
+        let committed = match (&transaction.kind, not_finalized) {
+            (Kind::Write(_), Err(refused)) => Err(refused),
+            (Kind::Write(transaction), Ok(())) => transaction.commit(&self.db),
+            (Kind::Snapshot(..), _) => Err(Error::SnapshotReadOnlyTransaction("commit")),
+            (Kind::Scope(_), _) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
         };
         // A commit ends its transaction however it ends (CM6): one that
         // the engine left open is given up here.
@@ -1032,6 +1207,7 @@ impl Engine for LigninEngine {
     }
 
     fn rollback_transaction(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
+        transaction.not_inside_a_callback()?;
         match &transaction.kind {
             Kind::Write(transaction) => transaction.rollback(&self.db),
             Kind::Snapshot(..) => Ok(()),
@@ -1051,6 +1227,7 @@ impl Engine for LigninEngine {
     }
 
     fn rollback_to_savepoint(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
+        transaction.not_inside_a_callback()?;
         match &transaction.kind {
             Kind::Write(transaction) => transaction.rollback_to_savepoint(),
             Kind::Snapshot(_, savepoints) => savepoints
@@ -1069,22 +1246,10 @@ impl Engine for LigninEngine {
         &'a self,
         transaction: &'a LigninTransaction<'_>,
     ) -> Result<LigninWriteScope<'a>, Error> {
-        let db = transaction.db;
-        match &transaction.kind {
-            Kind::Write(transaction) => {
-                let writer: Box<dyn ScopeView + 'a> = transaction.scope()?;
-                Ok(LigninWriteScope {
-                    view: LigninTransaction {
-                        kind: Kind::Scope(writer),
-                        db,
-                    },
-                })
-            }
-            Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("write scope")),
-            Kind::Scope(_) => Err(not_supported(
-                "a write scope that is opened on the view of another",
-            )),
-        }
+        self.open_write_scope_of(
+            transaction,
+            crate::propagation::in_flight::place(transaction),
+        )
     }
 
     fn scope_transaction<'s, 'a: 's>(scope: &'s LigninWriteScope<'a>) -> &'s LigninTransaction<'a> {
@@ -1092,14 +1257,24 @@ impl Engine for LigninEngine {
     }
 
     fn merge_write_scope(&self, scope: LigninWriteScope<'_>) -> Result<(), Error> {
-        if let Kind::Scope(scope) = scope.view.kind {
+        // A merge is a write of the transaction the scope is of. From
+        // inside a callback of a call on that transaction the scope is
+        // not merged: it ends here as one that is dropped does.
+        let view = scope.end();
+        if view.scope_of != 0 && crate::propagation::callback_runs_at(view.scope_of) {
+            return Err(Error::NotSupported(
+                crate::propagation::INSIDE_A_CALLBACK.to_owned(),
+            ));
+        }
+        if let Kind::Scope(scope) = view.kind {
             scope.merge();
         }
         Ok(())
     }
 
     fn rollback_write_scope(&self, scope: LigninWriteScope<'_>) -> Result<(), Error> {
-        if let Kind::Scope(scope) = scope.view.kind {
+        let view = scope.end();
+        if let Kind::Scope(scope) = view.kind {
             scope.rollback();
         }
         Ok(())
@@ -1192,7 +1367,29 @@ impl Engine for LigninEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
+        transaction.not_inside_a_callback()?;
         restore::adopt(transaction.view(), path)
+    }
+
+    /// What the trait provides, asked first whether a callback runs: a
+    /// batch that is refused is not settled, which reads and is charged.
+    fn apply_batch(
+        &self,
+        batch: LigninBatch,
+        transaction: &LigninTransaction<'_>,
+    ) -> CostResult<LigninApplied, Error> {
+        let mut cost = OperationCost::default();
+        if let Err(refused) = transaction.not_inside_a_callback() {
+            return Err(refused).wrap_with_cost(cost);
+        }
+        let mut group = LigninWriteGroup::default();
+        match self
+            .settle_batch(&mut group, batch)
+            .unwrap_add_cost(&mut cost)
+        {
+            Ok(()) => self.apply_write_group(group, transaction).add_cost(cost),
+            Err(error) => Err(error).wrap_with_cost(cost),
+        }
     }
 
     fn settle_batch(
@@ -1226,6 +1423,11 @@ impl Engine for LigninEngine {
             let refused = failed("the transaction was begun by another engine");
             return Err(refused).wrap_with_cost(OperationCost::default());
         }
+        // A write of the transaction from inside a callback of a call on
+        // it, also through the view of a scope of it.
+        if let Err(refused) = transaction.not_inside_a_callback() {
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
         let view = transaction.view();
         let mut parts = group.parts;
         // A snapshot refuses the writes itself, and is asked for nothing
@@ -1239,11 +1441,28 @@ impl Engine for LigninEngine {
         if let Err(error) = moved::found_none(&parts) {
             return Err(error).wrap_with_cost(OperationCost::default());
         }
+        // What the group says of stop points: the hosts it leaves behind,
+        // names again or takes away ([`stopped`]).
+        let stops = match stopped::look(view, &parts) {
+            Ok(stops) => stops,
+            Err(error) => return Err(error).wrap_with_cost(OperationCost::default()),
+        };
         // A group in which a batch enters, drops or clears a subtree
         // itself, or states one anew, can be refused for an entry by its
         // own doing, with nothing published beside it: it is not looked
         // for again.
         let own = parts.iter().any(LigninSettled::writes_directory);
+        // Whether the batches hold the elements of the Merks that the
+        // group stops at: they do once the tree pages have refused the
+        // group for a page with no room.
+        let mut holding = false;
+        #[cfg(test)]
+        if holds_from_the_start() && !stops.stopping.is_empty() {
+            holding = true;
+            for part in &mut parts {
+                part.hold_hosts();
+            }
+        }
         loop {
             // A commit that is published from here on is one the look may
             // not have read.
@@ -1255,7 +1474,7 @@ impl Engine for LigninEngine {
             let looked = gone::gone(view, &parts, own, &over::Left::default()).and_then(|gone| {
                 // What the enters were worked out with.
                 let before = gone.unentered();
-                let owed = enter::owed(view, &parts, &before)?;
+                let owed = enter::owed(view, &parts, &before, &stops.stopping)?;
                 let left = over::left(view, &parts, &gone.left_out)?;
                 let gone = match left.drops.is_empty() {
                     true => gone,
@@ -1265,6 +1484,14 @@ impl Engine for LigninEngine {
             });
             let (owed, left, gone, left_before, moved) = match looked {
                 Ok(looked) => looked,
+                Err(error) => return Err(error).wrap_with_cost(OperationCost::default()),
+            };
+            let above = match holding {
+                true => stopped::above(view, &parts, &stops.stopping),
+                false => Ok(Vec::new()),
+            };
+            let above = match above {
+                Ok(above) => above,
                 Err(error) => return Err(error).wrap_with_cost(OperationCost::default()),
             };
             #[cfg(test)]
@@ -1281,8 +1508,17 @@ impl Engine for LigninEngine {
                 part.forget_drops();
                 part.forget_moves();
                 part.forget_stated();
-                let stated = (owed.hosts.iter().chain(&owed.apart)).chain(&left.hosts);
-                for host in stated.chain(&moved.hosts) {
+                part.forget_stops();
+                for merk in &stops.stopping {
+                    part.stop_at(merk);
+                }
+                // What the elements above the Merks that the group stops
+                // at host is said first, where the batches hold their
+                // hosts: every other statement of an element stands over
+                // it.
+                let stated = (above.iter().chain(&owed.hosts)).chain(&owed.apart);
+                let stated = stated.chain(&left.hosts).chain(&moved.hosts);
+                for host in stated.chain(&stops.carried) {
                     part.host(host);
                 }
                 for left_out in &gone.left_out {
@@ -1413,14 +1649,39 @@ impl Engine for LigninEngine {
             let owed_enters = (owed.enters.iter())
                 .filter(|(subtree, _)| !again(&subtree.prefix) && !since(subtree));
             let enters: Vec<_> = entered_again.chain(owed_enters).cloned().collect();
+            if let Err(error) = stops.fall_behind(view) {
+                return Err(error).wrap_with_cost(OperationCost::default());
+            }
             let applied = LigninSettled::apply_kept(&mut parts, view, &enters);
             let Err(refused) = &applied.value else {
+                if let Err(error) = stops.applied(view) {
+                    return Err(error).wrap_with_cost(applied.cost);
+                }
                 return applied.map_err(|refused| merk_error(refused.error));
             };
+            if let Err(error) = stops.refused(view) {
+                return Err(error).wrap_with_cost(applied.cost);
+            }
             #[cfg(test)]
             {
                 REFUSED.with_borrow_mut(|all| all.push(refused.error.to_string()));
                 happen(&AFTER_A_REFUSAL, transaction);
+            }
+            // A write that stops below an element leaves the root of its
+            // Merk in its page, and the tree pages refuse it where the
+            // cell of that root grows in a page with no room
+            // (`tree-layout.md` T3). The group is applied once more with
+            // each batch holding the elements of the Merks it stops at:
+            // the node of the element and the node above it are put
+            // again as they are, and the root can leave its page
+            // ([`stopped`]).
+            let full = refused.entry == Some(LigninEntryRefused::NoRoom);
+            if full && !holding && !stops.stopping.is_empty() {
+                holding = true;
+                for part in &mut parts {
+                    part.hold_hosts();
+                }
+                continue;
             }
             // The group is looked for and applied again where the
             // transaction found the entry of a subtree otherwise than

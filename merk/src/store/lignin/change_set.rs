@@ -1224,6 +1224,11 @@ pub struct LigninSettled {
     /// was settled ([`Self::host`]): the element's subtree and key, and
     /// the Merks it hosts.
     hosts: Hosts,
+    /// The Merks that the batch stops at ([`Self::stop_at`]).
+    stops: BTreeSet<Subtree>,
+    /// Whether the batch holds the elements of its Merks
+    /// ([`Self::hold_hosts`]).
+    holds: bool,
     /// The nodes that handles put in the place of the element of a tree.
     over_trees: BTreeSet<(Prefix, Vec<u8>)>,
     /// Where handles first read the elements of trees that they put or
@@ -1595,6 +1600,9 @@ impl BatchPart for LigninSettled {
     /// that the handle of the Merk named ([`LigninSubtree::host`]), if
     /// nothing was said of that element since.
     fn host_of(&self, merk: Subtree) -> Option<LigninHost> {
+        if self.stops.contains(&merk) && !self.holds {
+            return None;
+        }
         if let Some((subtree, key, hosted)) = self.hosts.of_merk(&merk) {
             return Some(LigninHost {
                 subtree: *subtree.as_bytes(),
@@ -1605,6 +1613,10 @@ impl BatchPart for LigninSettled {
         let named = self.written.get(merk.as_bytes())?.host.clone()?;
         let since = self.hosts.hosted(Subtree::new(named.subtree), &named.key);
         since.is_none().then_some(named)
+    }
+
+    fn holds(&self) -> bool {
+        self.holds
     }
 }
 
@@ -1642,6 +1654,8 @@ impl LigninSettled {
             pending,
             two_hosts: marks.two_hosts.iter().any(|prefix| live.contains(prefix)),
             hosts: Hosts::default(),
+            stops: BTreeSet::new(),
+            holds: false,
             over_trees: marks.over_trees,
             tree_reads: marks.tree_reads,
             moved: Vec::new(),
@@ -2096,6 +2110,36 @@ impl LigninSettled {
         self.hosts.clear();
     }
 
+    /// Says that the batch stops at the Merk `merk`: it writes nodes of
+    /// the Merk, and the node of the element that hosts it is written by
+    /// a later write of the transaction and by no batch of its group
+    /// (`tree-layout.md` T3). The Merk is handed over anchored, in a
+    /// group of more than one batch too: no batch holds its element for
+    /// it (`node-store.md`, "A batch that stops below an element"), and
+    /// whoever applies the batch has marked that element pending.
+    pub fn stop_at(&mut self, merk: &[u8; 32]) {
+        self.stops.insert(Subtree::new(*merk));
+    }
+
+    /// Takes back every statement of [`Self::stop_at`].
+    pub fn forget_stops(&mut self) {
+        self.stops.clear();
+    }
+
+    /// Has the batch hold the element of each Merk that it hands over
+    /// anchored, those it stops at among them ([`Self::stop_at`]), and
+    /// also where it is applied by itself: the node of the element and
+    /// the node above it are put again as the transaction holds them,
+    /// and the Merk is anchored no more, as in a batch of a group of
+    /// several. It is what a caller says of batches that the tree pages
+    /// refused for a page with no room ([`LigninEntryRefused::NoRoom`])
+    /// before it applies them again: a root that the write holds the
+    /// element of can leave its page. The element keeps its value, and
+    /// its mark where it has one.
+    pub fn hold_hosts(&mut self) {
+        self.holds = true;
+    }
+
     /// The storage cost of the batch, which is owed once the transaction
     /// took its writes.
     pub fn pending_cost(&self) -> &OperationCost {
@@ -2231,9 +2275,8 @@ impl LigninSettled {
     /// batches that were handed in, and the transaction holds no write of
     /// them; a write scope of the caller's keeps what the application
     /// claimed in it. The refusal says where the transaction refused
-    /// them with one of the two refusals that [`LigninEntryRefused`]
-    /// names. Where the transaction took the batches, `parts` is left
-    /// with none.
+    /// them with one of the refusals that [`LigninEntryRefused`] names.
+    /// Where the transaction took the batches, `parts` is left with none.
     pub fn apply_kept<'v>(
         parts: &mut Vec<Self>,
         view: impl Into<LigninView<'v>>,
@@ -2360,7 +2403,8 @@ pub struct LigninRefused {
     /// Why, as [`LigninSettled::apply`] answers it.
     pub error: Error,
     /// The entry of a subtree as the transaction found it, where it
-    /// refused the batches with `NotEntered` or `EnteredOtherwise`, and
+    /// refused the batches with `NotEntered` or `EnteredOtherwise`; that
+    /// the tree pages had no room, where they refused them so; and
     /// `None` with any other refusal.
     pub entry: Option<LigninEntryRefused>,
 }

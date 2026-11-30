@@ -122,6 +122,12 @@ The 38 executables are the 35 test binaries and the programs `lignin-diff`, `lig
 
 Each of those jobs prints the runner's cores, memory, swap and free disk at its start (`lignin-ci.sh machine`), and again every minute while the tests build and run, so a runner that dies leaves its last sample in the log. On macOS the memory printed is what is installed, and the swap what is in use.
 
+### The link of the engine suites
+
+The jobs that run a suite on each engine of its registry (`Test grovedb on …`, `Test grovedb-merk on …`) build with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` as well.
+
+Why: the unit tests of `grovedb` with every feature and every engine are one executable, and with full debug info its debug sections grew past 4 GiB on Linux x86_64. A 32-bit offset from one debug section into another does not reach that far, and the link failed with `relocation R_X86_64_32 out of range: 4355514543 is not in [0, 4294967295]`, named for RocksDB's objects, with no test run. It was first seen on the pull request that added the tests of stop points (GROVE-11, #1092), on `either-rocksdb` and on `either-lignin`, about 60 MB past the limit, where the base it was cut from linked. The test shards build the same tests instrumented for coverage, in a target directory of their own, and linked.
+
 ## Nightly
 
 `.github/workflows/lignindb-nightly.yml`, at 02:17 UTC, and by hand from the Actions tab. GitHub runs a scheduled workflow from the default branch only, so these start once the workflow is on `develop`. A pull request that changes the workflow or `lignin-ci.sh` runs every job briefly instead, to show that its commands work.

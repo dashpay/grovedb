@@ -23,7 +23,8 @@ use grovedb_private_document_store::{PrivateDocumentStore, RangePage};
 use grovedb_version::version::GroveVersion;
 
 use crate::{
-    batch::{GroveOp, QualifiedGroveDbOp},
+    batch::{GroveOp, NonMerkTreeMeta, QualifiedGroveDbOp},
+    propagation::operations::FlatTreeAtWrite,
     util::TxRef,
     Element, Engine, Error, GroveDb, Transaction, TransactionArg,
 };
@@ -136,12 +137,18 @@ impl<E: Engine> GroveDb<E> {
             )
         );
 
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
 
         // 1. Validate the element at path/key is a PrivateDocumentStore.
-        let element = cost_return_on_error!(
+        let FlatTreeAtWrite {
+            element,
+            stops_here,
+        } = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path.clone(), key, true, transaction, grove_version)
+            self.flat_tree_at_write(path.clone(), key, transaction, tx.as_ref(), grove_version)
         );
 
         // Look through NonCounted: a wrapped PrivateDocumentStore is still
@@ -194,6 +201,31 @@ impl<E: Engine> GroveDb<E> {
 
         // Drop the store (and its storage context) before opening merk.
         drop(store);
+
+        // A write that stops at the tree leaves the Merk above it alone: the
+        // tree's boundary takes what the write left, in the batch of the
+        // records it put, and a finalize carries it into the tree's element.
+        if stops_here {
+            cost_return_on_error!(
+                &mut cost,
+                self.leave_flat_tree(
+                    &store_path_vec,
+                    NonMerkTreeMeta::PrivateDocumentStore {
+                        total_count: new_total_count,
+                        entry_size,
+                        chunk_power,
+                    },
+                    new_state_root,
+                    data_batch,
+                    tx.as_ref(),
+                    grove_version,
+                )
+            );
+            return tx
+                .commit_finalized(grove_version)
+                .map_ok(|()| (new_state_root, position))
+                .add_cost(cost);
+        }
 
         // Commit data batch to make writes visible in the transaction.
         // Note: this commits subtree data before the parent element update
@@ -276,9 +308,9 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local()
-            .map(|()| (new_state_root, position))
-            .wrap_with_cost(cost)
+        tx.commit_finalized(grove_version)
+            .map_ok(|()| (new_state_root, position))
+            .add_cost(cost)
     }
 
     /// Get an entry from a PrivateDocumentStore by its global 0-based
@@ -318,7 +350,7 @@ impl<E: Engine> GroveDb<E> {
 
         let element = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path.clone(), key, true, transaction, grove_version)
+            self.flat_tree_at_read(path.clone(), key, transaction, grove_version)
         );
 
         // Look through NonCounted: a wrapped PrivateDocumentStore is still one.
@@ -407,7 +439,7 @@ impl<E: Engine> GroveDb<E> {
 
         let element = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path.clone(), key, true, transaction, grove_version)
+            self.flat_tree_at_read(path.clone(), key, transaction, grove_version)
         );
 
         // Look through NonCounted: a wrapped PrivateDocumentStore is still one.
@@ -475,7 +507,7 @@ impl<E: Engine> GroveDb<E> {
 
         let element = cost_return_on_error!(
             &mut cost,
-            self.get_raw_caching_optional(path, key, true, transaction, grove_version)
+            self.flat_tree_at_read(path, key, transaction, grove_version)
         );
 
         // Look through NonCounted: a wrapped PrivateDocumentStore is still one.
@@ -571,13 +603,14 @@ impl<E: Engine> GroveDb<E> {
 
             let element = cost_return_on_error!(
                 &mut cost,
-                self.get_raw_caching_optional(
+                self.flat_tree_at_write(
                     subtree_path.clone(),
                     key_bytes.as_slice(),
-                    true,
                     Some(transaction),
+                    transaction,
                     grove_version
                 )
+                .map_ok(|at_write| at_write.element)
             );
 
             // Look through NonCounted: a wrapped PrivateDocumentStore is

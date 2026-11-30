@@ -11,7 +11,7 @@ use grovedb_version::version::GroveVersion;
 use super::super::TreeCacheMerkByPath;
 use crate::{Element, Error};
 
-impl<'db, S, F, F2> TreeCacheMerkByPath<S, F, F2>
+impl<'db, S, F, F2, P> TreeCacheMerkByPath<S, F, F2, P>
 where
     F: FnMut(&[Vec<u8>], bool) -> CostResult<Merk<S>, Error>,
     F2: FnMut(

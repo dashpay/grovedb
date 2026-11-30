@@ -1181,6 +1181,188 @@ fn a_write_scope_of_lignindb_is_lignindbs() {
     assert!(db.get(TREE, b"dropped", None, v).unwrap().is_err());
 }
 
+/// A call of `GroveDb` notes the transaction it is handed, which is this
+/// engine's. The transaction of the engine inside it need not be at the
+/// same place, so this engine asks with its own before it hands a call
+/// on: the application of a batch and of a group that is settled, the two
+/// rollbacks and the adoption of restored subtrees are each refused from
+/// inside a callback, and nothing of them is in the transaction
+/// afterwards.
+#[test]
+fn the_type_refuses_from_inside_a_callback_what_the_engine_inside_would_take() {
+    use grovedb_path::SubtreePath;
+    use grovedb_version::version::v6::GROVE_V6;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    filled(dir.path(), EngineKind::RocksDb, GroveVersion::latest());
+    let db = open(dir.path(), EngineKind::RocksDb);
+    let engine = db.engine();
+    let tx = db.start_transaction();
+    let staged = || {
+        let batch = EitherBatch::default();
+        let root = (engine.subtree(SubtreePath::empty(), Some(&batch), &tx)).unwrap();
+        (root.aux().put(b"by the engine", b"1", None).unwrap()).expect("a record is staged");
+        drop(root);
+        batch
+    };
+    let asked = std::cell::Cell::new(0);
+    let tree = TREE.iter().map(|segment| segment.to_vec()).collect();
+    let ops = vec![QualifiedGroveDbOp::insert_or_replace_op(
+        tree,
+        b"by the batch".to_vec(),
+        item(2),
+    )];
+    db.apply_partial_batch(
+        ops,
+        None,
+        |_, _| {
+            let mut group = EitherWriteGroup::default();
+            (engine.settle_batch(&mut group, staged()).unwrap()).expect("the batch is settled");
+            let refused = [
+                refusal(engine.apply_batch(staged(), &tx).unwrap()),
+                refusal(engine.apply_write_group(group, &tx).unwrap()),
+                refusal(engine.rollback_to_savepoint(&tx)),
+                refusal(engine.rollback_transaction(&tx)),
+                refusal(engine.adopt_restored_subtrees(SubtreePath::from(TREE), &tx)),
+            ];
+            for words in refused {
+                assert!(words.contains("from inside a callback"), "{words}");
+            }
+            asked.set(asked.get() + 1);
+            Ok(vec![])
+        },
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the batch is applied");
+    assert_eq!(asked.get(), 1);
+    let beside = db.get_aux(b"by the engine", Some(&tx)).unwrap();
+    assert_eq!(beside.expect("a read"), None);
+    assert!(db
+        .get(TREE, b"by the batch", Some(&tx), &GROVE_V6)
+        .unwrap()
+        .is_ok());
+}
+
+/// A call of `GroveDb` notes the transaction it is handed while its
+/// caller's code runs, which is this engine's and not LigninDB's inside
+/// it. From inside a callback no write scope is opened on that
+/// transaction and it is not rolled back. A write through the view of a
+/// scope that was open before the call is refused before it reads
+/// anything: the view is asked for the tree that the batch writes, and
+/// the batch is applied. A merge of such a scope is refused too.
+#[test]
+fn a_write_scope_of_lignindb_is_refused_from_inside_a_callback_of_a_call_on_the_transaction() {
+    use grovedb_version::version::v6::GROVE_V6;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    filled(dir.path(), EngineKind::Lignin, GroveVersion::latest());
+    let db = open(dir.path(), EngineKind::Lignin);
+    const OTHER: &[&[u8]] = &[b"other"];
+    let other = Element::empty_tree();
+    (db.insert(ROOT, b"other", other, None, None, GroveVersion::latest()))
+        .unwrap()
+        .expect("a second tree");
+    let engine = db.engine();
+    let tx = db.start_transaction();
+    let views = || {
+        let place = crate::propagation::in_flight::place(&tx);
+        crate::propagation::in_flight::views_of(place)
+    };
+    let before = engine
+        .open_write_scope(&tx)
+        .expect("a scope, before the call");
+    let beside = std::cell::Cell::new(Some(
+        (engine.open_write_scope(&tx)).expect("a scope beside it"),
+    ));
+    // Each scope is shown by one view of this engine, and the view of
+    // LigninDB inside it is said nowhere.
+    assert_eq!(views(), 2);
+    let view = EitherEngine::scope_transaction(&before);
+    let through_the_view =
+        |at: &[&[u8]], key: &[u8]| db.insert(at, key, item(1), None, Some(view), &GROVE_V6);
+    let asked = std::cell::Cell::new(0);
+    let tree = TREE.iter().map(|segment| segment.to_vec()).collect();
+    let ops = vec![QualifiedGroveDbOp::insert_or_replace_op(
+        tree,
+        b"by the batch".to_vec(),
+        item(2),
+    )];
+    db.apply_partial_batch(
+        ops,
+        None,
+        |_, _| {
+            let words = refusal(engine.open_write_scope(&tx));
+            assert!(words.contains("from inside a callback"), "{words}");
+            for rollback in [
+                engine.rollback_to_savepoint(&tx),
+                engine.rollback_transaction(&tx),
+            ] {
+                let words = refusal(rollback);
+                assert!(words.contains("from inside a callback"), "{words}");
+            }
+            let refused = through_the_view(TREE, b"inside");
+            assert_eq!(refused.cost, OperationCost::default());
+            let words = refusal(refused.value);
+            assert!(words.contains("from inside a callback"), "{words}");
+            let beside = beside.take().expect("the scope beside");
+            let words = refusal(engine.merge_write_scope(beside));
+            assert!(words.contains("from inside a callback"), "{words}");
+            asked.set(asked.get() + 1);
+            Ok(vec![])
+        },
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the batch is applied");
+    assert_eq!(asked.get(), 1);
+    (through_the_view(OTHER, b"outside").unwrap()).expect("the view writes outside a callback");
+    engine.merge_write_scope(before).expect("a merge");
+    assert_eq!(views(), 0);
+    let reads = |at: &[&[u8]], key: &[u8]| db.get(at, key, Some(&tx), &GROVE_V6).unwrap().is_ok();
+    assert!(reads(TREE, b"by the batch") && reads(OTHER, b"outside") && !reads(TREE, b"inside"));
+}
+
+/// The engine that holds RocksDB opens no write scope, and says so. From
+/// inside a callback of a call on the transaction it says that first, as
+/// every engine does.
+#[test]
+fn a_write_scope_through_the_type_is_refused_as_from_inside_a_callback_first() {
+    use grovedb_version::version::v6::GROVE_V6;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    filled(dir.path(), EngineKind::RocksDb, GroveVersion::latest());
+    let db = open(dir.path(), EngineKind::RocksDb);
+    let engine = db.engine();
+    let tx = db.start_transaction();
+    let words = refusal(engine.open_write_scope(&tx));
+    assert!(words.contains("a write scope of RocksDB"), "{words}");
+    let asked = std::cell::Cell::new(0);
+    let tree = TREE.iter().map(|segment| segment.to_vec()).collect();
+    let ops = vec![QualifiedGroveDbOp::insert_or_replace_op(
+        tree,
+        b"by the batch".to_vec(),
+        item(2),
+    )];
+    db.apply_partial_batch(
+        ops,
+        None,
+        |_, _| {
+            let words = refusal(engine.open_write_scope(&tx));
+            assert!(words.contains("from inside a callback"), "{words}");
+            asked.set(asked.get() + 1);
+            Ok(vec![])
+        },
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the batch is applied");
+    assert_eq!(asked.get(), 1);
+}
+
 /// The words of a panic of `call`.
 fn panics(call: impl FnOnce()) -> String {
     let panic = catch_unwind(AssertUnwindSafe(call)).expect_err("a panic");

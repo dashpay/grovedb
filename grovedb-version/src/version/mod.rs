@@ -50,7 +50,9 @@ impl GroveVersion {
 
 /// The grove versions that are in force somewhere, oldest first.
 ///
-/// [`GROVE_V6`](v6::GROVE_V6) is defined and is not listed: it charges a
-/// write as one that stops at a stop point, and no write stops at one yet
-/// (`v6.rs`).
+/// [`GROVE_V6`](v6::GROVE_V6) is defined and is not listed. A write of
+/// it stops at a stop point and a finalize carries it. What it is listed
+/// with is not there yet: the estimates of a batch that stops, the
+/// recorded corpus of the version, and the look at a database that is
+/// opened (`docs/lignindb/cost-model.md`, section 16.9).
 pub const GROVE_VERSIONS: &[GroveVersion] = &[GROVE_V1, GROVE_V2, GROVE_V3, GROVE_V4, GROVE_V5];

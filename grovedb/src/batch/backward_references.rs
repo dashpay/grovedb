@@ -66,7 +66,6 @@
 //!   processing drops the pending derived op and plans the bookkeeping its
 //!   own overwrite requires, preserving sequential semantics.
 
-use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -88,8 +87,8 @@ use grovedb_version::version::GroveVersion;
 pub(super) type PreparedMerks<'db, E> = HashMap<Vec<Vec<u8>>, Merk<<E as Engine>::Subtree<'db>>>;
 
 use super::{
-    just_in_time_value_update::predict_provided_value_hash_put, key_info::KeyInfo, GroveOp,
-    KeyInfoPath, QualifiedGroveDbOp,
+    just_in_time_value_update::predict_provided_value_hash_put, key_info::KeyInfo, stop_points,
+    GroveOp, KeyInfoPath, QualifiedGroveDbOp,
 };
 use crate::{
     bidirectional_references::semantics::{
@@ -1013,17 +1012,30 @@ where
                     | GroveOp::DeleteTree(..)
                     | GroveOp::DeleteTreeDontCheckForBackwardsReferences(..)
             );
-        if removes_unread_subtree
-            && previous.as_ref().is_some_and(|old| {
-                old.is_any_tree()
-                    && !old.uses_non_merk_data_storage()
-                    && old
-                        .root_key_and_tree_type()
-                        .is_some_and(|(root, _)| root.is_some())
-            })
-        {
-            let mut qualified = path;
-            qualified.push(key);
+        let mut qualified = path;
+        qualified.push(key);
+        // While the element is behind a write that stopped at its Merk, the
+        // root key it names is the one the Merk had.
+        let removes_a_populated_merk = match previous.as_ref() {
+            Some(old)
+                if removes_unread_subtree
+                    && old.is_any_tree()
+                    && !old.uses_non_merk_data_storage() =>
+            {
+                cost_return_on_error_no_add!(
+                    cost,
+                    stop_points::hosts_a_merk_with_a_node(
+                        &db.db,
+                        old,
+                        &qualified,
+                        tx,
+                        grove_version
+                    )
+                )
+            }
+            _ => false,
+        };
+        if removes_a_populated_merk {
             let participants = cost_return_on_error!(
                 &mut cost,
                 db.backward_reference_participants(&qualified, tx, grove_version)

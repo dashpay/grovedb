@@ -99,7 +99,7 @@ use grovedb_storage::{
 use grovedb_version::version::{FeatureVersion, GroveVersion};
 use grovedb_visualize::DebugByteVectors;
 
-use crate::{util::TxRef, Element, Engine, Error, GroveDb, TransactionArg};
+use crate::{propagation, util::TxRef, Element, Engine, Error, GroveDb, TransactionArg};
 
 /// Reject a flat-drop entry point whose capability slot is not active.
 ///
@@ -251,6 +251,9 @@ impl<E: Engine> GroveDb<E> {
             )).wrap_with_cost(cost);
         }
 
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let batch = E::Batch::default();
 
@@ -349,9 +352,15 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
+        // The drop took the host of the subtree, and the marks at and under
+        // the subtree go with it.
+        cost_return_on_error!(
+            &mut cost,
+            propagation::take_marks_under(&self.db, &record.path, tx.as_ref(), grove_version)
+        );
 
         let owns_tx = tx.is_owned();
-        cost_return_on_error_no_add!(cost, tx.commit_local());
+        cost_return_on_error!(&mut cost, tx.commit_finalized(grove_version));
 
         if owns_tx {
             // Best-effort immediate reclamation. On failure the record

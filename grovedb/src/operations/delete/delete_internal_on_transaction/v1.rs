@@ -42,8 +42,8 @@ use grovedb_storage::{
 };
 use grovedb_version::version::GroveVersion;
 
-use super::super::DeleteOptions;
-use crate::{Element, Engine, Error, GroveDb, Transaction};
+use super::super::{DeleteOptions, Deleted};
+use crate::{propagation, Element, Engine, Error, GroveDb, Transaction};
 
 impl<E: Engine> GroveDb<E> {
     /// Delete on a transaction, reusing the already-open (correctly labeled)
@@ -65,7 +65,7 @@ impl<E: Engine> GroveDb<E> {
         >,
         batch: &E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         let mut cost = OperationCost::default();
 
         let element = cost_return_on_error!(
@@ -116,7 +116,7 @@ impl<E: Engine> GroveDb<E> {
         >,
         batch: &'a E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         let mut cost = OperationCost::default();
 
         // A generic delete cannot mirror the removed child's ordering value
@@ -151,9 +151,20 @@ impl<E: Engine> GroveDb<E> {
 
             // For non-Merk data trees the raw_iter check would see non-Merk
             // keys and wrongly report the tree as non-empty.  Use the
-            // element's own count instead.
+            // element's own count instead, or while the element is behind
+            // the count the tree's boundary names.
             let is_empty = if non_merk_data {
-                element.non_merk_entry_count().unwrap_or(0) == 0
+                let entries = cost_return_on_error_no_add!(
+                    cost,
+                    propagation::operations::flat_entry_count(
+                        &self.db,
+                        &subtree_merk_path.to_vec(),
+                        &element,
+                        transaction,
+                        grove_version,
+                    )
+                );
+                entries.unwrap_or(0) == 0
             } else {
                 subtree_of_tree_we_are_deleting
                     .is_empty_tree()
@@ -168,7 +179,7 @@ impl<E: Engine> GroveDb<E> {
                     ))
                     .wrap_with_cost(cost)
                 } else {
-                    Ok(false).wrap_with_cost(cost)
+                    Ok(Deleted::Nothing).wrap_with_cost(cost)
                 };
             }
 
@@ -362,6 +373,6 @@ impl<E: Engine> GroveDb<E> {
             );
         }
 
-        Ok(true).wrap_with_cost(cost)
+        Ok(Deleted::of(&element)).wrap_with_cost(cost)
     }
 }

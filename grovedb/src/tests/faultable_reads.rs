@@ -296,6 +296,53 @@ pub(crate) fn with_one_failed_drain_step<T>(
     (result, fired)
 }
 
+/// The message of the injected failure of an application.
+pub(crate) const INJECTED_APPLICATION_FAILURE: &str = "injected application failure";
+
+thread_local! {
+    /// How many applications go through before the one that fails, what
+    /// that one is charged, and whether it has failed.
+    static ARMED_APPLICATION: RefCell<Option<(usize, OperationCost, bool)>> =
+        const { RefCell::new(None) };
+}
+
+/// Runs `body` with one application of a group of batches failing in a
+/// [`RefusedReads`] engine, with a storage error and the cost `charged`:
+/// the one after `passes` went through. Nothing of that group is applied.
+/// Also returns whether `body` got as far as that application.
+#[cfg(feature = "full")]
+pub(crate) fn with_one_failed_application<T>(
+    passes: usize,
+    charged: OperationCost,
+    body: impl FnOnce() -> T,
+) -> (T, bool) {
+    let outer = ARMED_APPLICATION.replace(Some((passes, charged, false)));
+    let result = body();
+    let armed = ARMED_APPLICATION.replace(outer);
+    (result, armed.is_some_and(|(.., fired)| fired))
+}
+
+/// What the application that is about to be made is charged for failing,
+/// if it is the armed one. It is counted either way.
+fn failed_application() -> Option<OperationCost> {
+    ARMED_APPLICATION.with_borrow_mut(|armed| {
+        let (passes, charged, fired) = armed.as_mut()?;
+        if *fired {
+            return None;
+        }
+        match passes.checked_sub(1) {
+            Some(left) => {
+                *passes = left;
+                None
+            }
+            None => {
+                *fired = true;
+                Some(charged.clone())
+            }
+        }
+    })
+}
+
 /// The failure of the step of the drain that is about to be made, if it
 /// is the armed one. It is counted either way.
 fn failed_drain_step(step: DrainStep) -> Result<(), StorageError> {
@@ -468,8 +515,92 @@ fn injected_failure<T>(key: &[u8], fetch: bool) -> Option<CostResult<T, Error>> 
         })
 }
 
+thread_local! {
+    /// How often a node was put under each key through a handle of
+    /// [`RefusedReads`] on this thread, while [`with_counted_puts`] runs.
+    static PUTS: RefCell<Option<std::collections::BTreeMap<Vec<u8>, usize>>> =
+        const { RefCell::new(None) };
+}
+
+/// Runs `body` and counts the nodes that it hands to the engine: for each
+/// key, how often a node was put under it in a change set of a handle of
+/// [`RefusedReads`], in any subtree. A node that a commit of a Merk writes
+/// is put once in that commit's change set, whichever of its parts
+/// changed.
+#[cfg(feature = "full")]
+pub(crate) fn with_counted_puts<T>(
+    body: impl FnOnce() -> T,
+) -> (T, std::collections::BTreeMap<Vec<u8>, usize>) {
+    let before = PUTS.replace(Some(Default::default()));
+    let answer = body();
+    let counted = PUTS.replace(before).unwrap_or_default();
+    (answer, counted)
+}
+
+/// A change set that counts the nodes put into it ([`with_counted_puts`]).
+pub(crate) struct CountedPuts<C>(C);
+
+impl<C: grovedb_merk::store::NodeChangeSet> grovedb_merk::store::NodeChangeSet for CountedPuts<C> {
+    type Prepared = C::Prepared;
+
+    fn prepare_node(&mut self, node: &TreeNode, change: NodeChange) -> Self::Prepared {
+        self.0.prepare_node(node, change)
+    }
+
+    fn put_node(
+        &mut self,
+        key: &[u8],
+        node: Self::Prepared,
+        cost: Option<grovedb_merk::store::NodeWriteCost>,
+    ) -> Result<(), Error> {
+        PUTS.with_borrow_mut(|puts| {
+            if let Some(puts) = puts {
+                *puts.entry(key.to_vec()).or_default() += 1;
+            }
+        });
+        self.0.put_node(key, node, cost)
+    }
+
+    fn delete_node(&mut self, key: &[u8], cost: Option<KeyValueStorageCost>) {
+        self.0.delete_node(key, cost)
+    }
+
+    fn state_root(&mut self, root_key: Option<&[u8]>) {
+        self.0.state_root(root_key)
+    }
+
+    fn state_whole_merk(&mut self) {
+        self.0.state_whole_merk()
+    }
+
+    fn put_root_key(
+        &mut self,
+        root_key: &[u8],
+        cost: Option<KeyValueStorageCost>,
+    ) -> Result<(), Error> {
+        self.0.put_root_key(root_key, cost)
+    }
+
+    fn delete_root_key(&mut self, cost: Option<KeyValueStorageCost>) {
+        self.0.delete_root_key(cost)
+    }
+
+    fn put_aux_record(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        cost: Option<KeyValueStorageCost>,
+    ) -> Result<(), Error> {
+        self.0.put_aux_record(key, value, cost)
+    }
+
+    fn delete_aux_record(&mut self, key: &[u8], cost: Option<KeyValueStorageCost>) {
+        self.0.delete_aux_record(key, cost)
+    }
+}
+
 impl<'db, S: NodeStore<'db>> NodeStore<'db> for FaultableReads<S> {
-    type ChangeSet = S::ChangeSet;
+    type ChangeSet = CountedPuts<S::ChangeSet>;
     type Cursor = RefusedMoves<S::Cursor>;
 
     fn get_node(
@@ -544,11 +675,11 @@ impl<'db, S: NodeStore<'db>> NodeStore<'db> for FaultableReads<S> {
     }
 
     fn change_set(&self) -> Self::ChangeSet {
-        self.0.change_set()
+        CountedPuts(self.0.change_set())
     }
 
     fn commit(&self, change_set: Self::ChangeSet) -> CostResult<(), Error> {
-        self.0.commit(change_set)
+        self.0.commit(change_set.0)
     }
 
     fn get_aux_record(&self, key: &[u8]) -> CostResult<Option<Vec<u8>>, Error> {
@@ -826,6 +957,12 @@ impl<E: Engine> Engine for RefusedReads<E> {
         group: Self::WriteGroup,
         transaction: &Self::Transaction<'_>,
     ) -> CostResult<Self::Applied, StorageError> {
+        if let Some(cost) = failed_application() {
+            return Err(StorageError::StorageError(
+                INJECTED_APPLICATION_FAILURE.to_owned(),
+            ))
+            .wrap_with_cost(cost);
+        }
         self.0.apply_write_group(group, transaction)
     }
 

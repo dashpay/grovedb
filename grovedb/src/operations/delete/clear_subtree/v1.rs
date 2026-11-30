@@ -32,7 +32,11 @@ use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 
 use super::super::{ClearOptions, DeleteOptions};
-use crate::{util::TxRef, Element, Engine, Error, GroveDb, TransactionArg};
+use crate::{
+    propagation::{self, operations::FlatTreeAtWrite},
+    util::TxRef,
+    Element, Engine, Error, GroveDb, TransactionArg,
+};
 
 impl<E: Engine> GroveDb<E> {
     /// Clear a subtree — version 1 (see the module documentation).
@@ -86,14 +90,19 @@ impl<E: Engine> GroveDb<E> {
                 ))
             );
 
-            // The stored element, wrapper and flags included.
-            let stored_element = cost_return_on_error!(
+            // The stored element, wrapper and flags included, or where
+            // the clear stops at the tree and the tree has a boundary, an
+            // element of the tree's kind that was not read.
+            let FlatTreeAtWrite {
+                element: stored_element,
+                stops_here,
+            } = cost_return_on_error!(
                 &mut cost,
-                self.get_raw_caching_optional(
+                self.flat_tree_at_write(
                     parent_path.clone(),
                     parent_key,
-                    true,
                     Some(tx.as_ref()),
+                    tx.as_ref(),
                     grove_version,
                 )
             );
@@ -155,6 +164,41 @@ impl<E: Engine> GroveDb<E> {
 
             drop(merk_to_clear);
 
+            // A clear that stops at the tree leaves the Merk above it
+            // alone: the tree's boundary takes its empty state, and a
+            // finalize carries it into the tree's element.
+            if stops_here {
+                let emptied = cost_return_on_error_no_add!(
+                    cost,
+                    propagation::operations::counts_of(&emptied_element).ok_or(
+                        Error::CorruptedCodeExecution(
+                            "a tree that keeps its data flat has an element with no counts",
+                        )
+                    )
+                );
+                cost_return_on_error!(
+                    &mut cost,
+                    propagation::operations::stop_at_flat_tree(
+                        &self.db,
+                        &subtree_path.to_vec(),
+                        emptied,
+                        empty_child_hash,
+                        &batch,
+                        tx.as_ref(),
+                        grove_version,
+                    )
+                );
+                drop(storage);
+                cost_return_on_error!(
+                    &mut cost,
+                    self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
+                );
+                return tx
+                    .commit_finalized(grove_version)
+                    .map_ok(|_| true)
+                    .add_cost(cost);
+            }
+
             // Rewrite the parent element and propagate the new child hash,
             // refreshing the entry's canonical secondary row when the
             // parent is an indexed primary — the same walk the typed
@@ -213,7 +257,10 @@ impl<E: Engine> GroveDb<E> {
                 self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
             );
 
-            return tx.commit_local().map(|_| true).wrap_with_cost(cost);
+            return tx
+                .commit_finalized(grove_version)
+                .map_ok(|_| true)
+                .add_cost(cost);
         }
 
         // Validate the entire removal before any child delete can modify the
@@ -308,7 +355,20 @@ impl<E: Engine> GroveDb<E> {
             &mut cost,
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
+        // The clear removed every host in the Merk, and the marks under it
+        // go with them. The mark at it is of the cleared Merk itself.
+        cost_return_on_error!(
+            &mut cost,
+            propagation::take_marks_inside(
+                &self.db,
+                &subtree_path.to_vec(),
+                tx.as_ref(),
+                grove_version,
+            )
+        );
 
-        tx.commit_local().map(|_| true).wrap_with_cost(cost)
+        tx.commit_finalized(grove_version)
+            .map_ok(|_| true)
+            .add_cost(cost)
     }
 }

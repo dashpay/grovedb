@@ -1,6 +1,7 @@
 //! Tests
 
 pub mod common;
+pub(crate) mod elsewhere_engine;
 pub(crate) mod faultable_reads;
 #[cfg(feature = "rocksdb_storage")]
 pub(crate) mod pinned_reads;
@@ -62,6 +63,11 @@ mod private_document_store_tests;
 mod reference_cycle_on_overwrite_tests;
 mod reference_to_tree_terminal_tests;
 mod repeated_keyless_appends_tests;
+mod stop_point_ops_common;
+mod stop_point_ops_flat_tests;
+mod stop_point_ops_host_tests;
+mod stop_point_ops_merk_tests;
+mod stop_point_ops_reference_tests;
 mod tree_insert_above_emptied_level_tests;
 mod unbound_empty_tree_tests;
 mod unreported_empty_tree_row_budget_tests;
@@ -169,6 +175,11 @@ mod replication_version_tests;
 mod run_path_query_tests;
 mod snapshot_fetch_node_tests;
 mod snapshot_read_transaction_tests;
+mod stop_point_batch_partial_and_move_tests;
+mod stop_point_batch_support;
+mod stop_point_batch_tests;
+pub(crate) mod stop_point_batch_tree_kinds_tests;
+mod stop_point_callback_tests;
 mod succinctness_gap_test;
 mod sum_budget_proof_tests;
 mod test_compaction_sizes;

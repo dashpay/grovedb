@@ -1,6 +1,10 @@
 pub(crate) mod compat;
 pub(crate) mod visitor;
 
+use grovedb_costs::{cost_return_on_error, CostResult, CostsExt, OperationCost};
+use grovedb_merk::cost_model::Carrier;
+use grovedb_version::version::GroveVersion;
+
 use crate::{Engine, Error, Transaction, TransactionArg};
 
 /// The transaction of one operation: the caller's, or one the operation
@@ -33,6 +37,35 @@ impl<'a, 'db, E: Engine> TxRef<'a, 'db, E> {
     /// commit in `commit_local`) rather than borrowed from the caller.
     pub(crate) fn is_owned(&self) -> bool {
         matches!(self, TxRef::Owned(..))
+    }
+
+    /// Ends a write as the grove version carries one. Where a write
+    /// carries to the root of the grove it is [`Self::commit_local`], at no
+    /// cost. Where it stops at a stop point it is
+    /// [`Self::commit_finalized_v1`].
+    pub(crate) fn commit_finalized(self, grove_version: &GroveVersion) -> CostResult<(), Error> {
+        match crate::propagation::rules(grove_version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.commit_local().wrap_with_cost(OperationCost::default()),
+            Ok(Carrier::Finalize) => self.commit_finalized_v1(grove_version),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    /// Ends a write that stopped at a stop point: commits the transaction
+    /// if the write started it, and before that carries what the write
+    /// changed to the root of the grove ([`crate::GroveDb::finalize`]): a
+    /// commit takes a finalized tree. The cost is that of the finalize. A
+    /// transaction that was received from outside is left as it is, for
+    /// its owner to finalize and commit.
+    fn commit_finalized_v1(self, grove_version: &GroveVersion) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        if let TxRef::Owned(db, tx) = &self {
+            cost_return_on_error!(
+                &mut cost,
+                crate::propagation::finalize(*db, tx, grove_version)
+            );
+        }
+        self.commit_local().wrap_with_cost(cost)
     }
 
     /// Commit the transaction if it wasn't received from outside

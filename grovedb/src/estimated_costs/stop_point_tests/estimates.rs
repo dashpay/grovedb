@@ -23,7 +23,7 @@ use grovedb_merk::{
 use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion, GROVE_VERSIONS};
 
 use super::{
-    chain, child, element, every_kind, key, model::Grove, path, put, tree_type_of, trees, Path,
+    chain, child, element, every_kind, grove::Grove, key, path, put, tree_type_of, trees, Path,
     Shape, Write,
 };
 use crate::{

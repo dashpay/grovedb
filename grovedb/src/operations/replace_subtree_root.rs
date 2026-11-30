@@ -31,7 +31,8 @@
 use std::collections::HashMap;
 
 use grovedb_costs::{
-    cost_return_on_error, cost_return_on_error_into, CostResult, CostsExt, OperationCost,
+    cost_return_on_error, cost_return_on_error_into, cost_return_on_error_no_add, CostResult,
+    CostsExt, OperationCost,
 };
 use grovedb_merk::element::{
     get::ElementFetchFromStorageExtensions, insert::ElementInsertToStorageExtensions,
@@ -40,7 +41,11 @@ use grovedb_merk::element::{
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 
-use crate::{util::TxRef, Element, Engine, Error, GroveDb, TransactionArg};
+use crate::{
+    propagation,
+    util::{subtree_path_with_key, TxRef},
+    Element, Engine, Error, GroveDb, TransactionArg,
+};
 
 impl<E: Engine> GroveDb<E> {
     /// Replace the child hash + element data of a subtree leaf in its parent
@@ -72,8 +77,26 @@ impl<E: Engine> GroveDb<E> {
         }
 
         let path: SubtreePath<B> = path.into();
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
         let batch = E::Batch::default();
+
+        // The caller names what the element is to hold of a subtree that no
+        // write changed since. A subtree that a write stopped at or under
+        // is carried into its element by a finalize, which would write over
+        // what the caller gives.
+        cost_return_on_error_no_add!(
+            cost,
+            propagation::operations::refuse_while_marked(
+                &self.db,
+                &subtree_path_with_key(&path, key),
+                "the replacement of the root of a subtree",
+                tx.as_ref(),
+                grove_version,
+            )
+        );
 
         let mut parent_merk = cost_return_on_error!(
             &mut cost,
@@ -133,6 +156,6 @@ impl<E: Engine> GroveDb<E> {
             self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 }

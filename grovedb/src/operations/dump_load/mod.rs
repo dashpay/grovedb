@@ -51,7 +51,7 @@ use grovedb_version::version::GroveVersion;
 
 use self::format::{DumpReader, DumpWriter, Keyspace};
 use crate::{
-    engine::SubtreeHandle, util::TxRef, Element, Engine, Error, GroveDb, Transaction,
+    engine::SubtreeHandle, propagation, util::TxRef, Element, Engine, Error, GroveDb, Transaction,
     TransactionArg,
 };
 
@@ -75,6 +75,30 @@ pub enum DumpLoadError {
     /// An error of the grove.
     #[error(transparent)]
     Grove(#[from] Error),
+}
+
+/// The sink of a dump, which is its caller's: the transaction of the dump
+/// is noted while the sink runs (`propagation::in_flight`).
+struct CallersSink<W> {
+    out: W,
+    calling_back: Option<propagation::CallsBack>,
+}
+
+/// A dump writes its sink by `write_all` and flushes it once, and each is
+/// the sink's own of that name: a sink that has its own `write_all` is
+/// written by it, as it was before there was this type around it.
+impl<W: Write> Write for CallersSink<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        propagation::inside(self.calling_back, || self.out.write(bytes))
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        propagation::inside(self.calling_back, || self.out.write_all(bytes))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        propagation::inside(self.calling_back, || self.out.flush())
+    }
 }
 
 /// What a dump wrote, and what a load read.
@@ -366,16 +390,35 @@ impl<E: Engine> GroveDb<E> {
         W: Write,
     {
         let path: SubtreePath<B> = path.into();
+        let subtree = path.derive_owned_with_child(key);
+        // `out` is the caller's, and is written while the dump reads.
+        let out = CallersSink {
+            out,
+            calling_back: self.calling_back(transaction, grove_version)?,
+        };
         let pinned;
         let tx = match transaction {
-            Some(transaction) => transaction,
+            Some(transaction) => {
+                // A dump states the element that hosts the subtree, which
+                // is behind while a write stopped at or under the subtree,
+                // and would carry the boundary of that write. None stops
+                // there while the dump runs: the transaction is not
+                // written from inside `out`.
+                propagation::operations::refuse_while_marked(
+                    &self.db,
+                    &subtree.to_vec(),
+                    "the dump of a subtree",
+                    transaction,
+                    grove_version,
+                )?;
+                transaction
+            }
             None => {
                 pinned = self.db.start_snapshot_read_transaction();
                 &pinned
             }
         };
         let element = self.dumped_element(path.clone(), key, tx, grove_version)?;
-        let subtree = path.derive_owned_with_child(key);
         let handle = self.db.subtree((&subtree).into(), None, tx).unwrap();
         let named = if element.uses_non_merk_data_storage() {
             element.non_merk_entry_count() != Some(0)
@@ -420,6 +463,13 @@ impl<E: Engine> GroveDb<E> {
     /// is refused. Nothing is written before the dump is read to its end,
     /// its checksum holds and those refusals are past.
     ///
+    /// A dump that holds a meta record under the key of the boundary of a
+    /// stop point is refused, on every grove version: the key is kept for
+    /// GroveDB. No dump that GroveDB made of a subtree it wrote holds one.
+    /// A caller that wrote one itself, through a handle of an engine,
+    /// writes it under another key where the dump was made, and makes the
+    /// dump again.
+    ///
     /// The look at the subtree is no lock. On the RocksDB engine a caller
     /// lets no other writer into the subtree from the load until the
     /// replacement is committed.
@@ -453,6 +503,8 @@ impl<E: Engine> GroveDb<E> {
         R: Read,
     {
         let path: SubtreePath<B> = path.into();
+        // Asked before anything is read of `input`, which is the caller's.
+        self.refuse_a_write(transaction, grove_version)?;
         let (mut input, stated, root) = DumpReader::open(input)?;
         let element = Element::deserialize(&stated, grove_version)
             .map_err(|_| DumpLoadError::Malformed("the element of the dump"))?;
@@ -462,6 +514,19 @@ impl<E: Engine> GroveDb<E> {
             records[keyspace as usize - 1].push((key, value));
         }
         let [data, aux, roots, meta] = records;
+        // The source is read: it is the caller's, and may have stopped a
+        // write.
+        self.refuse_over_a_stop(transaction, grove_version)?;
+        // A boundary is a record of a transaction that is not finalized,
+        // which no dump is made of. Loaded, it would say what the subtree
+        // is opened by in the place of the element. Its key is refused
+        // on every grove version: no dump of GroveDB holds it.
+        let meta_keys = meta.iter().map(|(key, _)| key.as_slice());
+        if propagation::operations::holds_a_boundary(meta_keys) {
+            return Err(DumpLoadError::Malformed(
+                "a meta record of the dump is the boundary of a stop point",
+            ));
+        }
         let flat = element.uses_non_merk_data_storage();
         let (merk_nodes, flat_records) = if flat || data.is_empty() {
             (None, data)
@@ -483,13 +548,22 @@ impl<E: Engine> GroveDb<E> {
         }
 
         let tx = TxRef::new(&self.db, transaction);
+        let subtree = path.derive_owned_with_child(key);
+        // The load is into a subtree that holds nothing, under an element
+        // that says so. An element that is behind says nothing of it.
+        propagation::operations::refuse_while_marked(
+            &self.db,
+            &subtree.to_vec(),
+            "the load of a subtree",
+            tx.as_ref(),
+            grove_version,
+        )?;
         let target = self.dumped_element(path.clone(), key, tx.as_ref(), grove_version)?;
         if target.tree_type() != element.tree_type() {
             return Err(DumpLoadError::Refused(
                 "the element is a tree of another type than the dumped one",
             ));
         }
-        let subtree = path.derive_owned_with_child(key);
         let look = self
             .db
             .subtree((&subtree).into(), None, tx.as_ref())

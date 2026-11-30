@@ -230,10 +230,21 @@ impl Engine for RocksDbEngine {
     }
 
     fn commit_transaction(&self, transaction: Tx<'_>) -> CostResult<(), Error> {
+        // A transaction that is not finalized is refused here too, for a
+        // commit that is made past `GroveDb::commit_transaction`. It is
+        // over, as after any commit that fails. A snapshot is read-only,
+        // which the storage says of its commit: it is not asked for marks
+        // first.
+        if !transaction.is_snapshot_read()
+            && let Err(refused) = super::finalized(self, &transaction)
+        {
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
         self.storage.commit_transaction(transaction)
     }
 
     fn rollback_transaction(&self, transaction: &Tx<'_>) -> Result<(), Error> {
+        super::not_inside_a_callback(transaction)?;
         self.storage.rollback_transaction(transaction)
     }
 
@@ -244,6 +255,7 @@ impl Engine for RocksDbEngine {
     }
 
     fn rollback_to_savepoint(&self, transaction: &Tx<'_>) -> Result<(), Error> {
+        super::not_inside_a_callback(transaction)?;
         self.refuse_while_its_scope_is_open(transaction)?;
         transaction.rollback_to_savepoint()
     }
@@ -255,6 +267,7 @@ impl Engine for RocksDbEngine {
         if transaction.is_snapshot_read() {
             return Err(Error::SnapshotReadOnlyTransaction("write scope"));
         }
+        super::not_inside_a_callback(transaction)?;
         self.scope_of
             .compare_exchange(
                 NO_SCOPE,
@@ -349,11 +362,46 @@ impl Engine for RocksDbEngine {
             .map_ok(|settled| *pending_cost += settled)
     }
 
+    /// What the trait provides, asked first whether a callback runs: a
+    /// batch that is refused is not settled, which reads and is charged.
+    fn apply_batch(&self, batch: StorageBatch, transaction: &Tx<'_>) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        if let Err(refused) = super::not_inside_a_callback(transaction) {
+            return Err(refused).wrap_with_cost(cost);
+        }
+        let mut group = RocksDbWriteGroup::default();
+        match self
+            .settle_batch(&mut group, batch)
+            .unwrap_add_cost(&mut cost)
+        {
+            Ok(()) => self.apply_write_group(group, transaction).add_cost(cost),
+            Err(error) => Err(error).wrap_with_cost(cost),
+        }
+    }
+
+    /// RocksDB keeps nothing of a subtree beside its records and adopts
+    /// nothing. From inside a callback the call is refused all the same,
+    /// as it is by every engine.
+    fn adopt_restored_subtrees<'b, B>(
+        &self,
+        path: SubtreePath<'b, B>,
+        transaction: &Tx<'_>,
+    ) -> Result<(), Error>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let _ = path;
+        super::not_inside_a_callback(transaction)
+    }
+
     fn apply_write_group(
         &self,
         group: RocksDbWriteGroup,
         transaction: &Tx<'_>,
     ) -> CostResult<(), Error> {
+        if let Err(refused) = super::not_inside_a_callback(transaction) {
+            return Err(refused).wrap_with_cost(OperationCost::default());
+        }
         self.storage
             .commit_db_write_batch(group.batch, group.pending_cost, Some(transaction))
     }
