@@ -64,7 +64,7 @@ use grovedb_storage::{
     prefix::build_prefix,
     Error as StorageError, FlatStore, RawIterator,
 };
-use grovedb_version::version::{v5::GROVE_V5, GroveVersion, GROVE_VERSIONS};
+use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion, GROVE_VERSIONS};
 use lignindb::{txn::Subtree, Db, Options};
 
 use self::cases::{Grove, A, B};
@@ -150,6 +150,22 @@ fn the_recorded_raw_cases_give_their_results_on_rocksdb() {
 fn the_recorded_grovedb_cases_give_their_results_on_rocksdb() {
     let seen = cases::grove_cases::<crate::RocksDbEngine>();
     compare("RocksDB", seen, cases::GROVE);
+}
+
+/// The same cases on grove version 6, whose writes stop: LigninDB answers
+/// each as the table of that grove version has it.
+#[test]
+fn the_grovedb_cases_give_their_results_where_writes_stop_on_lignindb() {
+    let seen = cases::grove_cases_on::<LigninEngine>(&GROVE_V6);
+    compare("LigninDB", seen, cases::GROVE_THAT_STOPS);
+}
+
+/// And RocksDB answers each the same.
+#[cfg(feature = "rocksdb_storage")]
+#[test]
+fn the_grovedb_cases_give_their_results_where_writes_stop_on_rocksdb() {
+    let seen = cases::grove_cases_on::<crate::RocksDbEngine>(&GROVE_V6);
+    compare("RocksDB", seen, cases::GROVE_THAT_STOPS);
 }
 
 /// The root hash of a grove that holds exactly `items`, each in the tree
