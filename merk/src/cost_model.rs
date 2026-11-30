@@ -316,6 +316,18 @@ pub(crate) fn longest_node_record_len(
     node_record_len_from_sizes(model, value_len, &feature, child(), child())
 }
 
+/// The grove versions whose writes carry what they changed to the root of
+/// the grove themselves, by name: 1 to 5. The tests that hold what those
+/// versions charge and estimate, as they were admitted with it, run on
+/// these.
+#[cfg(test)]
+pub(crate) fn versions_that_carry() -> [&'static GroveVersion; 5] {
+    use grovedb_version::version::{
+        v1::GROVE_V1, v2::GROVE_V2, v3::GROVE_V3, v4::GROVE_V4, v5::GROVE_V5,
+    };
+    [&GROVE_V1, &GROVE_V2, &GROVE_V3, &GROVE_V4, &GROVE_V5]
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -439,10 +451,19 @@ mod tests {
         .unwrap()
     }
 
-    /// The grove versions in force, and the one that is defined for stop
-    /// points.
+    /// The listed grove versions: those whose writes carry to the root of
+    /// the grove, and grove version 6, the last of them, whose writes stop.
     fn defined_versions() -> impl Iterator<Item = &'static GroveVersion> {
-        GROVE_VERSIONS.iter().chain([&GROVE_V6])
+        let listed = GROVE_VERSIONS.iter();
+        assert!(std::ptr::eq(
+            listed.clone().last().expect("a listed version"),
+            &GROVE_VERSIONS[5]
+        ));
+        assert_eq!(
+            GROVE_VERSIONS[5].protocol_version,
+            GROVE_V6.protocol_version
+        );
+        listed
     }
 
     fn seeks(seek_count: u32) -> OperationCost {
@@ -468,7 +489,7 @@ mod tests {
 
     #[test]
     fn sp1_a_write_carries_to_the_root_on_grove_versions_1_to_5_and_stops_on_6() {
-        for grove_version in GROVE_VERSIONS {
+        for grove_version in versions_that_carry() {
             let model = propagation_cost_model(grove_version).expect("a known version");
             assert_eq!(model, PropagationCostModel::V0);
             assert_eq!(model.carrier(), Carrier::Write);
