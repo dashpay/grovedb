@@ -352,14 +352,16 @@ fn a_page_after_a_local_offset_returns_a_tree_that_a_write_left_with_no_node() {
             .query_raw(&query, true, true, true, rows, Some(&tx), grove_version)
             .unwrap()
             .expect("the page");
-        let keys = found.to_key_elements().into_iter();
-        pages.push(keys.map(|(key, _)| key).collect::<Vec<_>>());
+        pages.push(found.to_key_elements());
     }
-    assert_eq!(pages, [[b"b".to_vec()], [b"b".to_vec()]]);
+    // The one row is the tree, with the element of a tree that holds
+    // nothing: the write that stopped left its element as it was.
+    let the_row = vec![(b"b".to_vec(), Element::empty_tree())];
+    assert_eq!(pages, [the_row.clone(), the_row]);
 }
 
 #[test]
-fn a_reference_that_keeps_its_referrers_into_no_subtree_is_refused_as_before() {
+fn a_bidirectional_reference_into_no_subtree_is_refused_as_before() {
     type Refusal = fn(&Error) -> bool;
     let cases: [(&[&[u8]], Refusal); 2] = [
         // Into a subtree that is not there.
@@ -390,7 +392,7 @@ fn a_reference_that_keeps_its_referrers_into_no_subtree_is_refused_as_before() {
 }
 
 #[test]
-fn an_item_that_keeps_its_referrers_is_put_in_the_root_merk_with_no_mark() {
+fn an_item_that_may_have_referrers_is_put_in_the_root_merk_with_no_mark() {
     let groves = Groves::built_by(small);
     let carried_tx = groves.carried.start_transaction();
     let stopped_tx = groves.stopped.start_transaction();
@@ -459,7 +461,7 @@ fn the_removal_of_a_flat_tree_that_its_caller_names_asks_the_count_the_tree_was_
 }
 
 #[test]
-fn a_tree_that_holds_an_item_with_referrers_is_not_removed_as_an_empty_one() {
+fn a_tree_that_holds_an_item_that_may_have_referrers_is_not_removed_as_an_empty_one() {
     for grove_version in [&GROVE_V5, &GROVE_V6] {
         let db = make_empty_grovedb();
         small(&db, &GROVE_V5);
