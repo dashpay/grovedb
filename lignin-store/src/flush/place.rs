@@ -230,9 +230,11 @@ impl<'s> WriteBack<'s> {
                         .for_each(|part| files.value.extend_from_slice(part)),
                     LoggedValue::Carried(carried) => {
                         let mut buf = Vec::new();
-                        let value = (self.stores.values)
-                            .read(carried.source(), carried.source_owner(), &mut buf)
-                            .map_err(|_| FlushError::PendingValue { page, born })?;
+                        let value = (self.stores.values).read(
+                            carried.source(),
+                            carried.source_owner(),
+                            &mut buf,
+                        )?;
                         value
                             .parts()
                             .for_each(|part| files.value.extend_from_slice(part));

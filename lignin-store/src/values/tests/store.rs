@@ -1445,3 +1445,26 @@ fn a_checkpoint_in_force_ends_the_holds_of_the_commits_it_covers() {
     assert_eq!(store.values.named_held(), 0);
     assert_eq!(store.drop_empty(10), [1]);
 }
+
+/// A sync on another thread can make the change of the page step that
+/// places a named value durable before the step says that it placed it:
+/// the hold ends all the same, when the step says so.
+#[test]
+fn a_named_value_placed_after_its_change_is_durable_holds_its_file_no_more() {
+    let mut store = Store::new();
+    let name = [7; 8];
+    named_in_file(&mut store, name);
+
+    let mut writer = store.writer();
+    let mut hold = ValueHold::new();
+    let copy = writer.append(&mut hold, page(3), b"named").unwrap();
+    writer.finish().unwrap();
+    store.cover();
+    store.apply(&acquired(&[copy]), 3);
+    drop(hold);
+    store.all_durable();
+    assert_eq!(store.values.named_held(), 1);
+    store.values.placed_named(name);
+    assert_eq!(store.values.named_held(), 0);
+    assert_eq!(store.drop_empty(10), [1]);
+}

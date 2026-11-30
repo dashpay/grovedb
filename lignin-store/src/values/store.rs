@@ -946,6 +946,13 @@ impl ValueStore {
             counts.durable = counts.durable.max(mark.change.min(counts.applied));
             counts.durable
         };
+        self.end_placed(durable);
+        Ok(())
+    }
+
+    /// Ends the holds of the named values whose placing changes are at or
+    /// below `durable`, the changes made durable.
+    fn end_placed(&self, durable: u64) {
         let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
         let NamedHolds { held, placed } = &mut *named;
         placed.retain(|&(change, name)| {
@@ -955,7 +962,6 @@ impl ValueStore {
             }
             !ended
         });
-        Ok(())
     }
 
     /// The live values of each file, as of the last change applied. A file
@@ -1096,15 +1102,27 @@ impl ValueStore {
 
     /// Says that a page step has given the pending value `name` its place,
     /// and has counted it: its hold ends once that change is durable.
+    ///
+    /// The step's change can be made durable, by a sync on another thread,
+    /// before this is told: the placing is noted first and the durable
+    /// changes are read after, so that either this call or the
+    /// [`Self::mark_durable`] that follows the sync ends the hold.
     pub fn placed_named(&self, name: ValueId) {
         let lock = || self.named.lock().unwrap_or_else(PoisonError::into_inner);
         if !lock().held.contains_key(&name) {
             return;
         }
         let change = self.applied_so_far();
-        let mut named = lock();
-        if named.held.contains_key(&name) {
+        {
+            let mut named = lock();
+            if !named.held.contains_key(&name) {
+                return;
+            }
             named.placed.push((change, name));
+        }
+        let durable = self.counts_mut().durable;
+        if change <= durable {
+            self.end_placed(durable);
         }
     }
 
