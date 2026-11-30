@@ -194,6 +194,9 @@ pub(crate) fn make_tree_with_bidi_references(version: &GroveVersion) -> TempGrov
     .unwrap()
     .unwrap();
 
+    db.finalize(&transaction, version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(transaction).unwrap().unwrap();
 
     db
