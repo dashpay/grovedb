@@ -687,3 +687,56 @@ fn es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimate
     }
     assert_eq!(compared, 5 * 4);
 }
+
+#[test]
+fn es2_the_worst_case_of_a_batch_is_that_of_the_write_of_its_own_level() {
+    let tree = Element::empty_tree();
+    let added = element(TreeType::NormalTree, 3);
+    let mut compared = 0;
+    for depth in [1, 3, 8] {
+        for elements in [0u8, 1, 7, 30] {
+            let (shape, leaf) = chain(&tree, depth, 1, elements);
+            let write = put(&leaf, key(200), added.clone());
+            let (_, worst_of_the_write) = write_estimates(
+                &leaf,
+                TreeType::NormalTree,
+                elements,
+                &element(TreeType::NormalTree, 2),
+                &added,
+                &GROVE_V6,
+            );
+            // The layer of the Merk the batch writes, and of no other: a
+            // worst case takes every Merk to be of the plain kind, so it
+            // asks for no layer above to learn where the write stops.
+            let own = HashMap::from([(
+                known(&leaf),
+                WorstCaseLayerInformation::MaxElementsNumber(u32::from(elements)),
+            )]);
+            let worst = worst_of(
+                batch_of(std::slice::from_ref(&write)),
+                own.clone(),
+                &GROVE_V6,
+            )
+            .expect("the batch is estimated");
+            let case = format!("{depth} deep, {elements} elements");
+            // The open of the Merk, the insert and the worst of its level,
+            // as the grove version estimates a level: nothing of a level
+            // above it.
+            assert_eq!(worst, worst_of_the_write, "{case}");
+            let db = shape.build();
+            let charged = applied(&db, batch_of(std::slice::from_ref(&write)), &GROVE_V6);
+            assert!(
+                worst.worse_or_eq_than(&charged),
+                "{case}: applied {charged:?}, worst {worst:?}"
+            );
+            // Grove version 5 carries to the root, and is given no layer
+            // above the write here.
+            assert!(matches!(
+                worst_of(batch_of(&[write]), own, &GROVE_V5),
+                Err(Error::PathNotFoundInCacheForEstimatedCosts(_))
+            ));
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 12);
+}

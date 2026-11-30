@@ -14,8 +14,9 @@ use grovedb_costs::{
 use grovedb_merk::cost_model::{Carrier, PropagationCostModel};
 #[cfg(feature = "engine_generic")]
 use grovedb_merk::estimated_costs::worst_case_costs::{
-    add_worst_case_get_merk_node, add_worst_case_merk_has_value, worst_case_merk_propagate,
-    WorstCaseLayerInformation, MERK_BIGGEST_KEY_SIZE, MERK_BIGGEST_VALUE_SIZE,
+    add_worst_case_get_merk_node, add_worst_case_merk_has_value,
+    add_worst_case_merk_propagate_versioned, WorstCaseLayerInformation, MERK_BIGGEST_KEY_SIZE,
+    MERK_BIGGEST_VALUE_SIZE,
 };
 #[cfg(feature = "engine_generic")]
 use grovedb_merk::estimated_costs::{
@@ -131,6 +132,7 @@ impl GroveOp {
                 fan_out,
                 in_parent_tree_type,
                 worst_case_layer_element_estimates,
+                grove_version,
             ) {
                 Ok(()) => base.add_cost(extra),
                 Err(e) => Err(e).wrap_with_cost(extra),
@@ -703,6 +705,19 @@ impl GroveOp {
 }
 
 #[cfg(feature = "engine_generic")]
+/// The worst case of the nodes a write rewrites on the way to a key of one
+/// Merk, as `grove_version` estimates it. Grove versions 1 to 5 estimate it
+/// by `worst_case_merk_propagate`, which takes no version and is what
+/// `add_worst_case_merk_propagate_versioned` gives for them.
+fn worst_case_propagate_of_a_level(
+    layer: &WorstCaseLayerInformation,
+    grove_version: &GroveVersion,
+) -> CostResult<(), grovedb_merk::Error> {
+    let mut cost = OperationCost::default();
+    add_worst_case_merk_propagate_versioned(&mut cost, layer, grove_version).wrap_with_cost(cost)
+}
+
+#[cfg(feature = "engine_generic")]
 /// Charge the derived backward-references fan-out at its worst (see the
 /// model in `super`): each rewrite is a biggest-node load plus a same-size
 /// biggest-node rewrite with the family's hash calls, each resolution a
@@ -713,6 +728,7 @@ fn add_worst_case_backward_references_fan_out(
     fan_out: super::BackwardReferencesFanOut,
     in_parent_tree_type: TreeType,
     worst_case_layer_element_estimates: &WorstCaseLayerInformation,
+    grove_version: &GroveVersion,
 ) -> Result<(), Error> {
     let node_type = in_parent_tree_type.inner_node_type();
     for _ in 0..fan_out.rewrites {
@@ -747,7 +763,7 @@ fn add_worst_case_backward_references_fan_out(
         .added_bytes
         .saturating_add(fan_out.registration_added_bytes);
     for _ in 0..fan_out.propagations {
-        worst_case_merk_propagate(worst_case_layer_element_estimates)
+        worst_case_propagate_of_a_level(worst_case_layer_element_estimates, grove_version)
             .unwrap_add_cost(cost)
             .map_err(Error::MerkError)?;
     }
@@ -787,7 +803,7 @@ fn add_worst_case_backward_references_fan_out(
         in_parent_tree_type,
     );
     // …and the in-Merk propagation to that Merk's root.
-    worst_case_merk_propagate(worst_case_layer_element_estimates)
+    worst_case_propagate_of_a_level(worst_case_layer_element_estimates, grove_version)
         .unwrap_add_cost(&mut level_cost)
         .map_err(Error::MerkError)?;
     super::add_saturating_scaled(
@@ -983,7 +999,8 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
 
         cost_return_on_error!(
             &mut cost,
-            worst_case_merk_propagate(worst_case_layer_element_estimates).map_err(Error::MerkError)
+            worst_case_propagate_of_a_level(worst_case_layer_element_estimates, grove_version)
+                .map_err(Error::MerkError)
         );
         Ok(([0u8; 32], None, AggregateData::NoAggregateData)).wrap_with_cost(cost)
     }
