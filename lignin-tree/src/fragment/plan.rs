@@ -11,6 +11,7 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     hash::{BuildHasherDefault, Hasher},
+    mem::size_of,
 };
 
 use lignin_format::{
@@ -85,6 +86,20 @@ const PAGES_FOR_ONE: usize = 4;
 /// size, which grow: what a write names is not held to be true before it
 /// is planned, and a size made of it must not be one that cannot be had.
 const SIZED_FOR: usize = 1 << 16;
+
+/// The most nodes that a write puts, and the most that it removes, that
+/// its plan's lists of cells and of pages are sized for before the plan
+/// is made. What a plan knows of a cell is far larger than an entry of
+/// the map of them, so those lists are sized for fewer cells than the
+/// maps are: a write that names more starts with lists of this size,
+/// which grow as they did.
+const LISTED_FOR: usize = 1 << 10;
+
+/// The list of cells that a plan starts with is of at most this many
+/// bytes, whatever its write names.
+const CELLS_AT_FIRST: usize = 4 << 20;
+
+const _: () = assert!((KNOWN_FOR_ONE + 1) * LISTED_FOR * size_of::<Cell>() <= CELLS_AT_FIRST);
 
 const SLOT: usize = TreePage::SLOT_LEN;
 
@@ -723,15 +738,24 @@ impl<'p, 'w, P: Pages> Planner<'p, 'w, P> {
     /// A planner of `write` that has read nothing.
     fn new(layout: &Layout, hints: &'p Hints, pages: &'p mut P, write: &'w Write<'w>) -> Self {
         let named = (write.nodes.len() + write.removed.len()).min(SIZED_FOR);
+        // The lists of cells and of pages start with room by the
+        // estimates the maps have for each node the write puts, and with
+        // room for one cell and one page for each node it removes, up to
+        // `LISTED_FOR` of each. The two lists of the write's own nodes
+        // start with room for those. A list that has room does not grow,
+        // and a growth can copy what the list holds.
+        let put = write.nodes.len().min(LISTED_FOR);
+        let removed = write.removed.len().min(LISTED_FOR);
+        let nodes = write.nodes.len().min(SIZED_FOR);
         Self {
             layout: *layout,
             hints,
             pages,
             plan: Plan {
                 write,
-                cells: Vec::new(),
-                pages: Vec::new(),
-                of_node: Vec::new(),
+                cells: Vec::with_capacity(KNOWN_FOR_ONE * put + removed),
+                pages: Vec::with_capacity(PAGES_FOR_ONE * put + removed),
+                of_node: Vec::with_capacity(nodes),
                 roots: Vec::new(),
                 unpointed: Vec::new(),
                 unmarked: Vec::new(),
@@ -747,7 +771,11 @@ impl<'p, 'w, P: Pages> Planner<'p, 'w, P> {
                 #[cfg(any(test, feature = "held_reads"))]
                 taken: 0,
             },
-            held: Vec::new(),
+            // The roots of what a plan moves are held beside the nodes.
+            held: Vec::with_capacity(match nodes {
+                0 => 0,
+                nodes => nodes.max(4),
+            }),
             shrunk: Vec::new(),
             queue: Vec::new(),
             stuck: Vec::new(),
