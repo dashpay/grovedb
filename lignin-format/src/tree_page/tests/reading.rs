@@ -61,6 +61,14 @@ fn exercise(bytes: &[u8]) {
         page.is_empty(),
     );
     let _ = (page.free_bytes(PageSize::MIN), page.used_bytes());
+    // The pending values are found without reading every cell whole, and
+    // are what reading every cell whole lists, whatever the bytes are.
+    let whole: Vec<(SlotId, PendingValue)> = page
+        .cells()
+        .filter_map(|(slot, cell)| Some((slot, cell.pending_value()?)))
+        .collect();
+    assert_eq!(page.pending_values().collect::<Vec<_>>(), whole);
+    assert_eq!(page.has_pending_value(), !whole.is_empty());
     let mut seen = 0;
     for (slot, cell) in page.cells().chain(page.cells().rev()) {
         seen += 1;
@@ -476,6 +484,199 @@ fn a_page_lists_the_cells_whose_value_is_pending() {
     assert_eq!(page.pending_values().next(), None);
     let empty = ModelPage::new(8, 0).assemble();
     assert!(!view(&empty).has_pending_value());
+}
+
+/// What reading the cell that starts `bytes` whole says of its pending
+/// value.
+fn pending_read_whole(bytes: &[u8]) -> Option<PendingValue> {
+    TreeCell::at_start(bytes, V1)
+        .ok()
+        .and_then(|cell| cell.pending_value())
+}
+
+/// A search for pending values reads whole only the cells that have one:
+/// a value in the cell and a value in the value log are told from a
+/// pending one by the cell's flags and the file id of its value's place.
+#[test]
+fn a_valid_cell_is_read_whole_for_a_pending_value_only_where_it_has_one() {
+    let mut rng = Rng::new(0x9E4D_0001);
+    let reserved = FileId::RESERVED.to_le_bytes();
+    let mut kinds = [0; 3];
+    for round in 0..3_000 {
+        let mut cell = rng.cell(page_id(9), 300);
+        // A value in the cell that begins as a pending value's place does.
+        if round % 10 == 0 {
+            let mut value = reserved.to_vec();
+            let more = rng.below(40);
+            value.extend(rng.bytes(more));
+            cell.value = ModelValue::Inline(value);
+        }
+        let bytes = cell.assemble();
+        let pending = match cell.value {
+            ModelValue::Pending(pending) => Some(pending),
+            ModelValue::OutOfLine(_) | ModelValue::Inline(_) => None,
+        };
+        kinds[match cell.value {
+            ModelValue::Pending(_) => 0,
+            ModelValue::OutOfLine(_) => 1,
+            ModelValue::Inline(_) => 2,
+        }] += 1;
+        assert_eq!(TreeCell::may_be_pending(&bytes, V1), pending.is_some());
+        assert_eq!(TreeCell::pending_at(&bytes, V1), pending);
+        assert_eq!(pending_read_whole(&bytes), pending);
+        // In a page other cells follow.
+        let mut followed = bytes.clone();
+        let more = rng.below(60);
+        followed.extend(rng.bytes(more));
+        assert_eq!(TreeCell::may_be_pending(&followed, V1), pending.is_some());
+        assert_eq!(TreeCell::pending_at(&followed, V1), pending);
+    }
+    assert_eq!(
+        kinds,
+        [500, 517, 1983],
+        "pending, in the value log, in the cell"
+    );
+    // A file whose id is the reserved one but for one of its four bytes is
+    // a file: its value is in the value log.
+    for file in [
+        0x00FF_FFFF,
+        0xFF00_FFFF,
+        0xFFFF_00FF,
+        0xFFFF_FF00,
+        u32::MAX - 1,
+    ] {
+        let mut cell = rng.cell(page_id(9), 300);
+        cell.value = ModelValue::OutOfLine(pointer(file, 20, 1));
+        let bytes = cell.assemble();
+        assert!(!TreeCell::may_be_pending(&bytes, V1), "file {file:#x}");
+        assert_eq!(TreeCell::pending_at(&bytes, V1), None);
+    }
+}
+
+/// The search of a page passes over the cells that cannot have a pending
+/// value, and does not read them whole to say so: it reads whole the
+/// cells that may have one, and, in a build with debug assertions, each
+/// cell it passes over once.
+#[test]
+fn a_page_is_searched_for_pending_values_past_the_cells_that_have_none() {
+    use super::super::cell::{PASSED_OVER, READ_WHOLE};
+    // The cells passed over and the cells read whole since this was last
+    // asked.
+    let counted = || {
+        (
+            PASSED_OVER.with(|passed| passed.replace(0)),
+            READ_WHOLE.with(|read| read.replace(0)),
+        )
+    };
+    // The whole reads of a search that passes over `passed` cells and
+    // comes to `pending` cells that may have a pending value.
+    let whole = |passed: usize, pending: usize| match cfg!(debug_assertions) {
+        true => passed + pending,
+        false => pending,
+    };
+    let mut model = ModelPage::new(8, 0);
+    let values = [
+        ModelValue::OutOfLine(pointer(3, 20, 500)),
+        ModelValue::Pending(pending(1, 500)),
+        ModelValue::Inline(vec![0xFF; 16]),
+        ModelValue::Pending(pending(20, 500)),
+        ModelValue::Inline(Vec::new()),
+        ModelValue::OutOfLine(pointer(u32::MAX - 1, 20, 500)),
+    ];
+    for (index, value) in values.iter().enumerate() {
+        let mut cell = ModelCell::leaf(&[index as u8], b"");
+        cell.value = value.clone();
+        model.cells.insert(2 * index as u16 + 1, cell);
+    }
+    let image = model.assemble();
+    let page = decode(&image).expect("valid");
+    // Eleven slots, six cells, two of them pending: four are passed over,
+    // and a free slot is no cell.
+    assert_eq!(page.slot_count(), 11);
+    counted();
+    assert_eq!(page.pending_values().count(), 2);
+    assert_eq!(counted(), (4, whole(4, 2)));
+    // Nothing is passed over or read that was not asked for: the search is
+    // made as its list is taken.
+    let mut pending_values = page.pending_values();
+    assert_eq!(counted(), (0, 0));
+    assert_eq!(pending_values.next(), Some((slot(3), pending(1, 500))));
+    assert_eq!(counted(), (1, whole(1, 1)));
+
+    model.cells.remove(&3);
+    model.cells.remove(&7);
+    let image = model.assemble();
+    let page = decode(&image).expect("valid");
+    counted();
+    assert_eq!(page.pending_values().next(), None);
+    assert_eq!(counted(), (4, whole(4, 0)));
+}
+
+/// On bytes that are no cell, or another cell than was written, the search
+/// says what reading them whole says: nothing where they are refused.
+#[test]
+fn a_pending_value_is_found_or_not_as_reading_the_cell_whole_finds_it() {
+    let mut rng = Rng::new(0x9E4D_0002);
+    let (mut found, mut refused) = (0, 0);
+    for _ in 0..240 {
+        let mut cell = rng.cell(page_id(9), 120);
+        if rng.chance(60) {
+            cell.value = ModelValue::Pending(rng.pending());
+        }
+        let bytes = cell.assemble();
+        let mut same = |bytes: &[u8]| {
+            let whole = pending_read_whole(bytes);
+            assert_eq!(TreeCell::pending_at(bytes, V1), whole);
+            assert!(TreeCell::may_be_pending(bytes, V1) || whole.is_none());
+            found += usize::from(whole.is_some());
+            refused += usize::from(TreeCell::at_start(bytes, V1).is_err());
+        };
+        for len in 0..=bytes.len() {
+            same(&bytes[..len]);
+        }
+        for at in 0..bytes.len() {
+            for change in [0x01, 0x02, 0x04, 0x08, 0x80, 0xFF] {
+                let mut changed = bytes.clone();
+                changed[at] ^= change;
+                same(&changed);
+            }
+            for byte in [0x00, 0xFF] {
+                let mut changed = bytes.clone();
+                changed[at] = byte;
+                same(&changed);
+            }
+        }
+    }
+    assert_eq!((found, refused), (387_764, 83_089));
+}
+
+/// A slot that points before the cells holds no cell, so it has no pending
+/// value, whatever the bytes it points at would read as.
+#[test]
+fn a_slot_that_points_before_the_cells_has_no_pending_value() {
+    let mut cell = ModelCell::leaf(b"k", b"");
+    cell.value = ModelValue::Pending(pending(7, 500));
+    let cell = cell.assemble();
+    // The directory holds the bytes of a cell with a pending value, two to
+    // a slot, and the last slot points at them.
+    let slots = cell.len().div_ceil(2) + 1;
+    let cells_at = DIRECTORY_AT + 2 * slots;
+    let mut bytes = ModelPage::new(8, 0).assemble();
+    bytes.resize(cells_at, 0);
+    put16(&mut bytes, 2, cells_at as u16);
+    put16(&mut bytes, 8, slots as u16);
+    bytes[DIRECTORY_AT..DIRECTORY_AT + cell.len()].copy_from_slice(&cell);
+    put16(&mut bytes, cells_at - 2, DIRECTORY_AT as u16);
+    let page = view(&bytes);
+    assert_eq!(page.slot_count(), slots);
+    assert_eq!(
+        TreeCell::pending_at(&bytes[DIRECTORY_AT..], V1),
+        Some(pending(7, 500))
+    );
+    assert!(page.cell(slot(slots as u16)).is_none());
+    assert_eq!(page.pending_values().next(), None);
+    assert!(!page.has_pending_value());
+    exercise(&bytes);
 }
 
 #[test]
