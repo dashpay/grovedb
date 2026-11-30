@@ -2,7 +2,7 @@ lignin-golden-trace 1
 name legacy-query-in-provable-count-provable-sum-tree
 seed 0x0
 grove-version 6
-engine 56f30d8f7d96a30cb068e40b69c519179c5b905e
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
 workload legacy-query-in-provable-count-provable-sum-tree
 cff5creb64
   step 0

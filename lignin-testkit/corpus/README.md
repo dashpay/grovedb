@@ -30,7 +30,7 @@ from:
 | Traces | Recorded from |
 | --- | --- |
 | grove versions 1 to 5 | `2cfc1ce1f8e413cb97952f4c6b81128ae5576e89` (`develop`, "convert a tree with a 64-bit sum to its 128-bit counterpart in place", #1063) |
-| grove version 6 | `56f30d8f7d96a30cb068e40b69c519179c5b905e` (`lignin/GROVE-11-listing`, "the tests of the estimates, with grove version 6 listed") |
+| grove version 6 | `8f26fabf7f0ff064ce28fa6421318ee832258d9f` (`lignin/GROVE-11-listing`, "the operations that leave Merks entered otherwise than their element names them are those that are known") |
 
 The workspace manifest is not part of a pin: LigninDB adds its crates to
 it. `Cargo.lock` is not committed in this repository, so a commit pins
