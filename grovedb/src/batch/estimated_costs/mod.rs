@@ -642,6 +642,15 @@ pub enum EstimatedCostsType {
     /// to the root of the grove, on every grove version, and it has
     /// nothing for the rows of an indexed tree.
     ///
+    /// It carries with the models of a level of the grove version it is
+    /// asked for. So on a grove version whose writes stop it does not give
+    /// the numbers of the grove version before for the same batch and the
+    /// same layers: the open of a Merk, and the put, the replacement and
+    /// the patch of an element are that version's; the nodes of a level
+    /// are five for each level and one; and a Merk that is given more than
+    /// 91 levels is refused, where the grove version before returns a
+    /// number.
+    ///
     /// On a grove version whose writes stop it is held to be no less than
     /// the write and the finalize after it together for a put into a
     /// plain tree, and for an append of a few bytes to a tree that keeps

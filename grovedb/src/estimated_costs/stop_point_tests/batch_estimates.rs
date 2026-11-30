@@ -1754,6 +1754,52 @@ fn es2_the_worst_case_of_a_batch_has_the_nodes_that_all_its_operations_rewrite()
 }
 
 #[test]
+fn es2_the_worst_case_of_many_puts_into_a_merk_that_is_declared_empty_holds() {
+    // 64 puts into a tree of the plain kind that holds nothing, declared
+    // with no element, and into one that holds one element, declared with
+    // one: the batch builds a Merk of 64 nodes, and of 65.
+    for held in [0u8, 1] {
+        let mut shape = Shape::default();
+        let at = shape.tree(path(&[b"t"]), &Element::empty_tree());
+        for number in 0..held {
+            shape
+                .elements
+                .push((at.clone(), vec![200 + number], Element::new_item(vec![1])));
+        }
+        let db = shape.build();
+        let ops = |count: u8| -> Vec<QualifiedGroveDbOp> {
+            (0..count)
+                .map(|number| {
+                    QualifiedGroveDbOp::insert_or_replace_op(
+                        at.clone(),
+                        vec![number],
+                        Element::new_item(vec![2]),
+                    )
+                    .dont_check_for_backwards_references()
+                })
+                .collect()
+        };
+        let mut layers = typed(&layers(&shape), 1);
+        layers
+            .get_mut(&known(&at))
+            .expect("the layer of the tree")
+            .1 = WorstCaseLayerInformation::MaxElementsNumber(u32::from(held));
+        for count in [1u8, 2, 64] {
+            let worst = worst_of_typed(ops(count), layers.clone(), &GROVE_V6)
+                .expect("the batch is estimated");
+            let charged = applied(&db, ops(count), &GROVE_V6);
+            // In a Merk with no node the nodes the batch builds are those
+            // of its puts, which the estimate of each put has: its seek,
+            // its bytes and its hashes.
+            assert!(
+                worst.worse_or_eq_than(&charged),
+                "{held} held, {count} puts: applied {charged:?}, worst {worst:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn es2_the_worst_case_of_an_append_holds_at_the_smallest_epoch_and_for_a_long_value() {
     // The share of a compaction is at its most at the smallest epoch, and
     // the model of the buffer at the longest: the worst case takes each
@@ -2456,4 +2502,63 @@ fn es2_a_carry_of_a_flat_tree_that_a_caller_writes_is_taken_as_the_batch_would_m
         .expect("the carry is estimated");
     assert!(carried.storage_cost.replaced_bytes > 0);
     assert!(carried.seek_count > rows.seek_count);
+}
+
+#[test]
+fn es2_the_worst_case_that_is_told_no_tree_type_has_the_models_of_its_grove_version() {
+    // Told no tree type the worst case carries to the root on every grove
+    // version, with the models of a level of the grove version it is asked
+    // for. So on grove version 6 it does not give the numbers of grove
+    // version 5 for the same batch and the same layers.
+    let ops = || {
+        vec![QualifiedGroveDbOp::insert_or_replace_op(
+            path(&[b"a"]),
+            b"k".to_vec(),
+            Element::new_item(vec![1]),
+        )
+        .dont_check_for_backwards_references()]
+    };
+    let under = |levels: u32, version: &GroveVersion| {
+        let layers: HashMap<_, _> = [known(&path(&[])), known(&path(&[b"a"]))]
+            .into_iter()
+            .map(|at| (at, WorstCaseLayerInformation::NumberOfLevels(levels)))
+            .collect();
+        worst_of(ops(), layers, version)
+    };
+    let on_5 = under(10, &GROVE_V5).expect("the put is estimated");
+    let on_6 = under(10, &GROVE_V6).expect("the put is estimated");
+    // The nodes of a level are one for each level and one beside it on
+    // grove version 5, and five for each level and one on grove version 6.
+    assert_eq!((on_5.seek_count, on_6.seek_count), (30, 209));
+    assert_eq!(on_5.storage_cost.added_bytes, on_6.storage_cost.added_bytes);
+    // A height that no Merk can have is a number on grove version 5, and
+    // refused on grove version 6.
+    assert!(under(91, &GROVE_V5).is_ok() && under(91, &GROVE_V6).is_ok());
+    for levels in [92, 200] {
+        assert!(under(levels, &GROVE_V5).is_ok());
+        let refused = under(levels, &GROVE_V6).expect_err("more levels than a Merk can have");
+        assert!(
+            matches!(refused, Error::MerkError(grovedb_merk::Error::Overflow(_))),
+            "{refused:?}"
+        );
+    }
+    // Told the tree types, the nodes that several operations rewrite are
+    // counted by what the estimate of a level has for one way: another
+    // version of that estimate than the one the count is of is refused.
+    let mut another = GROVE_V6.clone();
+    another
+        .merk_versions
+        .worst_case_costs
+        .add_worst_case_merk_propagate = 0;
+    let typed_layers: HashMap<_, _> = [known(&path(&[])), known(&path(&[b"a"]))]
+        .into_iter()
+        .map(|at| {
+            let count = WorstCaseLayerInformation::MaxElementsNumber(7);
+            (at, (TreeType::NormalTree, count))
+        })
+        .collect();
+    worst_of_typed(ops(), typed_layers.clone(), &GROVE_V6).expect("the put is estimated");
+    let refused =
+        worst_of_typed(ops(), typed_layers, &another).expect_err("another count of nodes");
+    assert!(matches!(refused, Error::VersionError(_)), "{refused:?}");
 }

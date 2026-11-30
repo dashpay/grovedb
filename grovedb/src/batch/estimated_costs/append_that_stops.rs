@@ -76,7 +76,7 @@ const MMR_MOST_MERGES: u32 = 64;
 /// leaf pushed where that is longer; the others are internal nodes. It
 /// hashes its leaf and each merge.
 fn mmr_push(value_len: usize, merges: u32, longest_leaf: u32) -> OperationCost {
-    let leaf = MMR_LEAF_NODE_OVERHEAD.saturating_add(value_len as u32);
+    let leaf = MMR_LEAF_NODE_OVERHEAD.saturating_add(length_of(value_len));
     let internal_put = MMR_INTERNAL_NODE_SIZE + super::PER_PUT_OVERHEAD;
     let loaded = match merges {
         0 => 0,
@@ -118,6 +118,12 @@ fn mmr_root(peaks: u32, a_leaf_among_them: u32) -> OperationCost {
         hash_node_calls: peaks.saturating_sub(1),
         ..Default::default()
     }
+}
+
+/// A length in the 32 bits a cost counts bytes in: one that does not fit is
+/// taken at the most they hold, as the sums beside it are.
+fn length_of(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 /// The key of the tree that a keyless append is filed under `filed` for an
@@ -263,7 +269,7 @@ impl GroveOp {
             GroveOp::PrivateDocumentStoreInsert { entry } => {
                 NonMerkTreeMeta::PrivateDocumentStore {
                     total_count: 0,
-                    entry_size: entry.len() as u32,
+                    entry_size: length_of(entry.len()),
                     chunk_power,
                 }
             }
@@ -418,7 +424,7 @@ impl GroveOp {
                 Ok(mmr_push(value.len(), MMR_AVERAGE_MERGES, 0))
             }
             GroveOp::BulkAppend { value } => {
-                let entry_size = value.len() as u32;
+                let entry_size = length_of(value.len());
                 let buffer = super::dense_buffer_model(
                     chunk_power.unwrap_or(super::PHYSICAL_MAX_CHUNK_POWER),
                 );
@@ -481,7 +487,7 @@ impl GroveOp {
                 let chunk_power = chunk_power
                     .ok_or_else(|| undeclared("CommitmentTreeInsert", "CommitmentTree"))?;
                 less_the_read_of_the_element(super::commitment_tree_insert_op_cost(
-                    payload.len() as u32,
+                    length_of(payload.len()),
                     chunk_power,
                     0,
                     grovedb_bulk_append_tree::amortized_compaction_added_bytes(1u64 << chunk_power),
@@ -492,7 +498,7 @@ impl GroveOp {
                     undeclared("PrivateDocumentStoreInsert", "PrivateDocumentStore")
                 })?;
                 less_the_read_of_the_element(super::private_document_store_insert_op_cost(
-                    entry.len() as u32,
+                    length_of(entry.len()),
                     chunk_power,
                     0,
                     grovedb_bulk_append_tree::amortized_compaction_added_bytes(1u64 << chunk_power),
@@ -500,7 +506,7 @@ impl GroveOp {
             }
             GroveOp::DenseTreeInsert { value } => {
                 less_the_read_of_the_element(super::dense_tree_insert_op_cost(
-                    value.len() as u32,
+                    length_of(value.len()),
                     chunk_power.unwrap_or(super::PHYSICAL_MAX_CHUNK_POWER),
                 ))
             }
@@ -548,7 +554,7 @@ impl GroveOp {
             }
             GroveOp::BulkAppend { value } => {
                 const PER_PUT_KEY_AND_LENGTHS: u32 = 50;
-                let value_size = value.len() as u32;
+                let value_size = length_of(value.len());
                 let buffer = super::dense_buffer_model(super::PHYSICAL_MAX_CHUNK_POWER);
                 // With the varint of the value's length.
                 let paid_value = value_size.saturating_add(5);
@@ -591,7 +597,7 @@ impl GroveOp {
                         .worst_case_commitment_tree_insert,
                 )?;
                 less_the_read_of_the_element(super::commitment_tree_insert_op_cost(
-                    payload.len() as u32,
+                    length_of(payload.len()),
                     super::PHYSICAL_MAX_CHUNK_POWER,
                     0,
                     super::max_amortized_compaction_added_bytes(),
@@ -600,7 +606,7 @@ impl GroveOp {
             }
             GroveOp::PrivateDocumentStoreInsert { entry } => {
                 less_the_read_of_the_element(super::private_document_store_insert_op_cost(
-                    entry.len() as u32,
+                    length_of(entry.len()),
                     super::PHYSICAL_MAX_CHUNK_POWER,
                     0,
                     super::max_amortized_compaction_added_bytes(),
@@ -609,7 +615,7 @@ impl GroveOp {
             }
             GroveOp::DenseTreeInsert { value } => {
                 less_the_read_of_the_element(super::dense_tree_insert_op_cost(
-                    value.len() as u32,
+                    length_of(value.len()),
                     super::PHYSICAL_MAX_CHUNK_POWER,
                 ))
             }
@@ -623,7 +629,15 @@ impl GroveOp {
 
 #[cfg(test)]
 mod tests {
-    use super::{mmr_push, MMR_INTERNAL_NODE_SIZE};
+    use super::{length_of, mmr_push, MMR_INTERNAL_NODE_SIZE};
+
+    #[test]
+    fn a_length_that_32_bits_do_not_hold_is_taken_at_their_most() {
+        assert_eq!(length_of(9), 9);
+        assert_eq!(length_of(u32::MAX as usize), u32::MAX);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(length_of(u32::MAX as usize + 1), u32::MAX);
+    }
 
     /// No estimate asks for a push that merges nothing: the average case
     /// merges once and the worst case 64 times. Such a push reads no node,

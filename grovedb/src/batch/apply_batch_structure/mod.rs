@@ -5,10 +5,13 @@
 //! is given (`TreeCache::stops_at_stop_points`):
 //!
 //! - v0 carries every changed Merk into the element that hosts it, up to
-//!   the root of the grove. Grove versions 1 to 5 apply a batch so, and
-//!   every grove version estimates one so.
+//!   the root of the grove. Grove versions 1 to 5 apply a batch so and
+//!   estimate one so. The worst case of a batch that is told no tree type
+//!   is estimated so on every grove version: it cannot tell where a batch
+//!   stops.
 //! - v1 leaves a changed Merk at its stop point, for a finalize to carry
-//!   from. Grove version 6 applies a batch so.
+//!   from. Grove version 6 applies a batch so, and estimates one so in
+//!   the average case and in the worst case that is told the tree types.
 
 mod v0;
 mod v1;

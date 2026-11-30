@@ -755,6 +755,30 @@ fn most_levels_of(layer: &WorstCaseLayerInformation) -> Result<u32, Error> {
 }
 
 #[cfg(feature = "engine_generic")]
+/// The nodes that the estimate of a level has for one way to the root of a
+/// Merk of `levels` levels: five for each level and one, and none for a
+/// Merk with no node. That is what version 1 of
+/// `add_worst_case_merk_propagate_versioned` counts, which
+/// [`worst_case_propagate_of_a_level`] asks. A version of it that counts
+/// otherwise is refused here, so that the two stay together.
+fn nodes_of_one_way(levels: u32, grove_version: &GroveVersion) -> Result<u64, Error> {
+    match grove_version
+        .merk_versions
+        .worst_case_costs
+        .add_worst_case_merk_propagate
+    {
+        1 => Ok(u64::from(levels) * 5 + u64::from(levels > 0)),
+        version => Err(Error::VersionError(
+            GroveVersionError::UnknownVersionMismatch {
+                method: "worst_case_propagate_of_operations".to_string(),
+                known_versions: vec![1],
+                received: version,
+            },
+        )),
+    }
+}
+
+#[cfg(feature = "engine_generic")]
 /// The worst case of the nodes that `operations` operations of one Merk
 /// rewrite between them, on a grove version whose writes stop.
 ///
@@ -775,9 +799,7 @@ fn worst_case_propagate_of_operations(
         .cost_as_result()
         .map_err(Error::MerkError)?;
     let levels = most_levels_of(layer)?;
-    // The nodes of one way, as the estimate of a level counts them: none
-    // for a Merk with no node.
-    let nodes_of_one = u64::from(levels) * 5 + u64::from(levels > 0);
+    let nodes_of_one = nodes_of_one_way(levels, grove_version)?;
     if nodes_of_one == 0 || operations <= 1 {
         return Ok(of_one);
     }
@@ -1158,7 +1180,11 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                 // carry takes the place of the append in its level, once
                 // for a tree however many appends it has. The element is
                 // read before the append, in the Merk of this level,
-                // which is opened for that read as for any other.
+                // which is opened for that read as for any other. That
+                // open is the append's, made before the walk of the
+                // batch, and the walk opens the Merk again for the carry:
+                // the apply opens it twice, and so does the estimate, here
+                // and where the level is run.
                 if first_of_its_tree {
                     if let Some(carry) = op.carry_of_an_append(None) {
                         carries.push((

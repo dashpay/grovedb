@@ -1121,7 +1121,8 @@ impl AverageCaseTreeCacheKnownPaths {
             let above = KeyInfoPath(path.0[..depth].to_vec());
             let layer = self.paths.get(&above).ok_or_else(|| {
                 Error::PathNotFoundInCacheForEstimatedCosts(format!(
-                    "the layer of a subtree on the path of a write that stops, which says                      whether it is the primary of an indexed tree: {}",
+                    "the layer of a subtree on the path of a write that stops, which says whether \
+                     it is the primary of an indexed tree: {}",
                     above.0.iter().map(|k| hex::encode(k.as_slice())).join("/")
                 ))
             })?;
@@ -1381,7 +1382,11 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                 // carry takes the place of the append in its level, once
                 // for a tree however many appends it has. The element is
                 // read before the append, in the Merk of this level,
-                // which is opened for that read as for any other.
+                // which is opened for that read as for any other. That
+                // open is the append's, made before the walk of the
+                // batch, and the walk opens the Merk again for the carry:
+                // the apply opens it twice, and so does the estimate, here
+                // and where the level is run.
                 // The tree type of the Merk of this level, and the bytes
                 // of the flags its layer gives a tree, with their length:
                 // asked for a carried tree alone, since a tree that stops
