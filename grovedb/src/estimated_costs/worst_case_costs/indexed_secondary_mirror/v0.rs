@@ -48,6 +48,12 @@ impl GroveDb {
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
+        // A tree that is no primary of an indexed tree has no row, whatever
+        // its layer says.
+        let axes = axes_of_an_indexed_tree(primary_tree_type);
+        if axes.is_empty() {
+            return Ok(()).wrap_with_cost(cost);
+        }
         // A height no Merk can have is refused before a level is counted:
         // the estimate of a level of grove versions 1 to 5 multiplies by
         // the height it is given.
@@ -57,7 +63,7 @@ impl GroveDb {
                 grovedb_merk::estimated_costs::checked_levels(*levels).map_err(Error::MerkError)
             );
         }
-        for axis in axes_of_an_indexed_tree(primary_tree_type) {
+        for axis in axes {
             let secondary_tree_type = axis_secondary_tree_type(*axis);
             // The row of the longest key, with the longest count and sum
             // it can bind, built by the function the rows are written

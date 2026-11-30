@@ -915,6 +915,10 @@ pub(in crate::batch) struct WorstCaseTreeCacheKnownPaths {
     /// are still to be carried, each by the bytes of its path with its
     /// tree type: a carry of one is sized as an indexed tree.
     indexed_primaries: HashMap<Vec<Vec<u8>>, TreeType>,
+    /// What the estimate that is told the tree types has added up so far,
+    /// over every level: a sum that does not fit a cost is refused, where
+    /// the walk of a batch adds up to the most a field holds and stops.
+    estimated: OperationCost,
 }
 
 #[cfg(feature = "engine_generic")]
@@ -930,6 +934,7 @@ impl WorstCaseTreeCacheKnownPaths {
             rules: crate::propagation::rules(grove_version)?,
             tree_types: None,
             indexed_primaries: HashMap::default(),
+            estimated: OperationCost::default(),
         })
     }
 
@@ -960,7 +965,61 @@ impl WorstCaseTreeCacheKnownPaths {
             rules,
             tree_types: Some(tree_types),
             indexed_primaries: HashMap::default(),
+            estimated: OperationCost::default(),
         })
+    }
+
+    /// Counts `part`, which the estimate that is told the tree types hands
+    /// to the walk of its batch, into what it has added up, or refuses.
+    /// The costs of the operations of a level, of their rows and of the
+    /// upkeep of backward references are added up to the most a field
+    /// holds, so a field of `part` that is at its most is a sum that did
+    /// not fit; and the walk adds the parts the same way, so the total is
+    /// kept here, added in full. The estimate that is told no tree type
+    /// returns what it adds up, at the most a field holds, as on the grove
+    /// versions before.
+    fn counted(&mut self, part: &OperationCost) -> Result<(), Error> {
+        if self.tree_types.is_none() {
+            return Ok(());
+        }
+        let overflow = || Error::Overflow("overflow for the worst case of a batch");
+        let at_its_most = part.seek_count == u32::MAX
+            || part.hash_node_calls == u32::MAX
+            || part.sinsemilla_hash_calls == u32::MAX
+            || part.storage_cost.added_bytes == u32::MAX
+            || part.storage_cost.replaced_bytes == u32::MAX
+            || part.storage_loaded_bytes == u64::MAX;
+        if at_its_most {
+            return Err(overflow());
+        }
+        let total = &mut self.estimated;
+        total.seek_count = total
+            .seek_count
+            .checked_add(part.seek_count)
+            .ok_or_else(overflow)?;
+        total.hash_node_calls = total
+            .hash_node_calls
+            .checked_add(part.hash_node_calls)
+            .ok_or_else(overflow)?;
+        total.sinsemilla_hash_calls = total
+            .sinsemilla_hash_calls
+            .checked_add(part.sinsemilla_hash_calls)
+            .ok_or_else(overflow)?;
+        total.storage_loaded_bytes = total
+            .storage_loaded_bytes
+            .checked_add(part.storage_loaded_bytes)
+            .ok_or_else(overflow)?;
+        total.storage_cost.added_bytes = total
+            .storage_cost
+            .added_bytes
+            .checked_add(part.storage_cost.added_bytes)
+            .ok_or_else(overflow)?;
+        total.storage_cost.replaced_bytes = total
+            .storage_cost
+            .replaced_bytes
+            .checked_add(part.storage_cost.replaced_bytes)
+            .ok_or_else(overflow)?;
+        Ok(())
     }
 
     /// The tree type of the Merk at `path`, where the estimate is told the
@@ -1039,6 +1098,10 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         let on_the_path =
             cost_return_on_error_no_add!(cost, Self::merks_on_the_path(tree_types, path));
         let mut appended_trees: HashSet<Vec<u8>> = HashSet::new();
+        // The carries of the trees that do not stop at themselves. They go
+        // into the level when every append is out of it: the key of a
+        // tree is told apart from the keys the appends are filed under.
+        let mut carries: Vec<(KeyInfo, GroveOp)> = Vec::new();
         for (key, tree_type) in appended {
             // SP5: the stop point of the tree, with every subtree above it.
             let mut to_the_tree = on_the_path.clone();
@@ -1073,11 +1136,27 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                 // Under an indexed tree the batch carries the tree into
                 // its element, which is an entry whose rows follow it: the
                 // carry takes the place of the append in its level, once
-                // for a tree however many appends it has.
-                if let Some(carry) = op.carry_of_an_append(None) {
-                    let tree_key = crate::batch::batch_structure::keyless_op_tree_key(&key)
-                        .map_or_else(|| key.clone(), |bytes| KeyInfo::KnownKey(bytes.to_vec()));
-                    ops_at_path_by_key.entry(tree_key).or_insert(carry);
+                // for a tree however many appends it has. The element is
+                // read before the append, in the Merk of this level,
+                // which is opened for that read as for any other.
+                if first_of_its_tree {
+                    if let Some(carry) = op.carry_of_an_append(None) {
+                        carries.push((
+                            super::append_that_stops::key_of_the_appended_tree(&key),
+                            carry,
+                        ));
+                    }
+                    let host_tree_type =
+                        cost_return_on_error_no_add!(cost, Self::tree_type_at(tree_types, path));
+                    cost_return_on_error_no_add!(
+                        cost,
+                        GroveDb::add_worst_case_get_merk_at_path_engine_free(
+                            &mut cost,
+                            path,
+                            host_tree_type,
+                            grove_version,
+                        )
+                    );
                 }
                 op.worst_case_append_that_is_carried(&tree_path, first_of_its_tree, grove_version)
             };
@@ -1087,6 +1166,10 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                 crate::estimated_costs::add_in_full(&mut cost, own_work)
             );
         }
+        for (tree_key, carry) in carries {
+            ops_at_path_by_key.entry(tree_key).or_insert(carry);
+        }
+        cost_return_on_error_no_add!(cost, self.counted(&cost));
         Ok(()).wrap_with_cost(cost)
     }
 
@@ -1296,6 +1379,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
             }
             self.indexed_primaries.insert(path.to_path(), in_tree_type);
         }
+        cost_return_on_error_no_add!(cost, self.counted(&cost));
         // An aggregate of the kind of the Merk, so that a carry of it is
         // sized as the tree it is.
         let aggregate = AggregateData::from(in_tree_type.empty_tree_feature_type());

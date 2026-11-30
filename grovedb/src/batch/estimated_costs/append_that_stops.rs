@@ -36,12 +36,12 @@ use grovedb_merk::{
     cost_model::storage_cost_model, estimated_costs::worst_case_costs::MERK_BIGGEST_VALUE_SIZE,
     tree_type::TreeType,
 };
-use grovedb_storage::worst_case_costs::get_storage_context_cost;
+use grovedb_storage::worst_case_costs::{get_storage_context_cost, WorstKeyLength};
 use grovedb_version::{error::GroveVersionError, version::GroveVersion};
 use integer_encoding::VarInt;
 
 use crate::{
-    batch::{GroveOp, KeyInfoPath, NonMerkTreeMeta},
+    batch::{key_info::KeyInfo, GroveOp, KeyInfoPath, NonMerkTreeMeta},
     estimated_costs::add_in_full,
     Error,
 };
@@ -53,25 +53,38 @@ const MMR_INTERNAL_NODE_SIZE: u32 = 33;
 /// length of the value.
 const MMR_LEAF_NODE_OVERHEAD: u32 = 37;
 
+/// The merges of a push into an MMR in the average case: half the counts
+/// of leaves end in a one, a quarter in two.
+const MMR_AVERAGE_MERGES: u32 = 1;
+
+/// The peaks of an MMR in the average case. They grow with the MMR, which
+/// an estimate is not told: two are taken.
+const MMR_AVERAGE_PEAKS: u32 = 2;
+
 /// The most internal nodes one push into an MMR writes, and the most peaks
 /// an MMR has: one for each bit of a count of leaves.
 const MMR_MOST_MERGES: u32 = 64;
 
-/// What one push into an MMR is estimated at: it writes its leaf and
-/// `merges` internal nodes, reads the node beside each merge, and reads
-/// `peaks` peaks for the root. A put adds the bytes of its value and of its
-/// key under the prefix of the tree, with their lengths
-/// (`PER_PUT_OVERHEAD`). One of the nodes it reads can be a leaf: the one
-/// beside the first merge, or, where it merges nothing, its own, which is
-/// then a peak. That one is taken at `longest_leaf` bytes, and every other
-/// node it reads is an internal one. It hashes its leaf, each merge, and
-/// the peaks into one, a call for each peak but the first.
-fn mmr_push(value_len: usize, merges: u32, peaks: u32, longest_leaf: u32) -> OperationCost {
+/// What one push into an MMR is estimated at, beside the root, which a
+/// batch asks for once when it has pushed ([`mmr_root`]): it writes its
+/// leaf and `merges` internal nodes, and reads the node beside each merge.
+/// A put adds the bytes of its value and of its key under the prefix of the
+/// tree, with their lengths (`PER_PUT_OVERHEAD`). The node beside the first
+/// merge is a leaf, taken at `longest_leaf` bytes or at the length of the
+/// leaf pushed where that is longer; the others are internal nodes. It
+/// hashes its leaf and each merge.
+fn mmr_push(value_len: usize, merges: u32, longest_leaf: u32) -> OperationCost {
     let leaf = MMR_LEAF_NODE_OVERHEAD.saturating_add(value_len as u32);
     let internal_put = MMR_INTERNAL_NODE_SIZE + super::PER_PUT_OVERHEAD;
-    let reads = merges.saturating_add(peaks);
+    let loaded = match merges {
+        0 => 0,
+        merges => {
+            u64::from(longest_leaf.max(leaf))
+                + u64::from(MMR_INTERNAL_NODE_SIZE) * u64::from(merges - 1)
+        }
+    };
     OperationCost {
-        seek_count: (1 + merges).saturating_add(reads),
+        seek_count: 1u32.saturating_add(merges.saturating_mul(2)),
         storage_cost: StorageCost {
             added_bytes: leaf
                 .saturating_add(super::PER_PUT_OVERHEAD)
@@ -79,12 +92,45 @@ fn mmr_push(value_len: usize, merges: u32, peaks: u32, longest_leaf: u32) -> Ope
             replaced_bytes: 0,
             removed_bytes: StorageRemovedBytes::NoStorageRemoval,
         },
-        storage_loaded_bytes: u64::from(longest_leaf.max(leaf))
-            + u64::from(MMR_INTERNAL_NODE_SIZE) * u64::from(reads.saturating_sub(1)),
-        hash_node_calls: 1u32
-            .saturating_add(merges)
-            .saturating_add(peaks.saturating_sub(1)),
+        storage_loaded_bytes: loaded,
+        hash_node_calls: 1u32.saturating_add(merges),
         sinsemilla_hash_calls: 0,
+    }
+}
+
+/// The root of an MMR of `peaks` peaks, which a batch asks for once for a
+/// tree when it has pushed: the read of each peak, and their hash into
+/// one, a call for each peak but the first. A peak is an internal node,
+/// but the last, which is the leaf that was pushed last where that push
+/// merged nothing: `a_leaf_among_them` is its length where the estimate has
+/// one of the peaks be a leaf, and nothing where it has none.
+fn mmr_root(peaks: u32, a_leaf_among_them: u32) -> OperationCost {
+    let internal = match a_leaf_among_them {
+        0 => peaks,
+        _ => peaks.saturating_sub(1),
+    };
+    OperationCost {
+        seek_count: peaks,
+        storage_loaded_bytes: u64::from(a_leaf_among_them)
+            + u64::from(MMR_INTERNAL_NODE_SIZE) * u64::from(internal),
+        hash_node_calls: peaks.saturating_sub(1),
+        ..Default::default()
+    }
+}
+
+/// The key of the tree that a keyless append is filed under `filed` for an
+/// estimate, as long as the key of the tree is given to be: the key
+/// itself where its bytes are that long, and a key of that length with the
+/// bytes for its name otherwise.
+pub(in crate::batch) fn key_of_the_appended_tree(filed: &KeyInfo) -> KeyInfo {
+    let bytes = crate::batch::batch_structure::keyless_op_tree_key(filed)
+        .map_or_else(|| filed.as_slice().to_vec(), <[u8]>::to_vec);
+    match bytes.len() == usize::from(filed.max_length()) {
+        true => KeyInfo::KnownKey(bytes),
+        false => KeyInfo::MaxKeySize {
+            unique_id: bytes,
+            max_size: filed.max_length(),
+        },
     }
 }
 
@@ -211,13 +257,15 @@ impl GroveOp {
     /// element by the batch: the append's own work
     /// ([`Self::average_case_append_that_stops`]) and the read of the
     /// element before it, which is charged as a read where the tree does
-    /// not stop at itself. The carry is estimated in its level
-    /// ([`Self::carry_of_an_append`]).
+    /// not stop at itself, with `host_flags` bytes of flags. The open of
+    /// the Merk the element is read in is its caller's to add, and the
+    /// carry is estimated in its level ([`Self::carry_of_an_append`]).
     pub(in crate::batch) fn average_case_append_that_is_carried(
         &self,
         tree_path: &KeyInfoPath,
         chunk_power: Option<u8>,
         first_of_its_tree: bool,
+        host_flags: u32,
         grove_version: &GroveVersion,
     ) -> Result<OperationCost, Error> {
         let mut cost = self.average_case_append_that_stops(
@@ -226,9 +274,12 @@ impl GroveOp {
             first_of_its_tree,
             grove_version,
         )?;
-        // The element is read once for a tree.
+        // The element is read once for a tree, with the flags the layer
+        // of its Merk gives a tree.
         if first_of_its_tree {
-            add_in_full(&mut cost, read_of_the_element())?;
+            let mut read = read_of_the_element();
+            read.storage_loaded_bytes += u64::from(host_flags);
+            add_in_full(&mut cost, read)?;
         }
         Ok(cost)
     }
@@ -283,7 +334,7 @@ impl GroveOp {
         first_of_its_tree: bool,
         grove_version: &GroveVersion,
     ) -> Result<OperationCost, Error> {
-        let mut cost = self.once_for_a_tree(tree_path, first_of_its_tree, grove_version);
+        let mut cost = self.once_for_a_tree(tree_path, first_of_its_tree, false, grove_version);
         add_in_full(
             &mut cost,
             self.average_case_records_of_an_append(chunk_power, grove_version)?,
@@ -298,14 +349,33 @@ impl GroveOp {
         &self,
         tree_path: &KeyInfoPath,
         first_of_its_tree: bool,
+        worst: bool,
         grove_version: &GroveVersion,
     ) -> OperationCost {
         if !first_of_its_tree {
             return OperationCost::default();
         }
         let mut cost = handle_of_the_tree(tree_path, grove_version);
-        if matches!(self, GroveOp::BulkAppend { .. }) {
-            cost.hash_node_calls = cost.hash_node_calls.saturating_add(1);
+        match self {
+            GroveOp::BulkAppend { .. } => {
+                cost.hash_node_calls = cost.hash_node_calls.saturating_add(1);
+            }
+            // The root of an MMR is asked for once, when the batch has
+            // pushed. In the worst case the last peak is a leaf: the one
+            // pushed, or another append's, taken at the longest value a
+            // worst case takes a node to have.
+            GroveOp::MmrTreeAppend { value } => {
+                let root = match worst {
+                    false => mmr_root(MMR_AVERAGE_PEAKS, 0),
+                    true => mmr_root(
+                        MMR_MOST_MERGES,
+                        MMR_LEAF_NODE_OVERHEAD
+                            .saturating_add(MERK_BIGGEST_VALUE_SIZE.max(value.len() as u32)),
+                    ),
+                };
+                cost += root;
+            }
+            _ => {}
         }
         cost
     }
@@ -322,9 +392,7 @@ impl GroveOp {
                 // one merge on the average. The peaks grow with the MMR,
                 // which the estimate is not told: two are taken. The leaf
                 // beside is taken to be as long as the one appended.
-                const AVG_MERGES: u32 = 1;
-                const AVG_PEAKS: u32 = 2;
-                Ok(mmr_push(value.len(), AVG_MERGES, AVG_PEAKS, 0))
+                Ok(mmr_push(value.len(), MMR_AVERAGE_MERGES, 0))
             }
             GroveOp::BulkAppend { value } => {
                 let entry_size = value.len() as u32;
@@ -431,7 +499,7 @@ impl GroveOp {
         first_of_its_tree: bool,
         grove_version: &GroveVersion,
     ) -> Result<OperationCost, Error> {
-        let mut cost = self.once_for_a_tree(tree_path, first_of_its_tree, grove_version);
+        let mut cost = self.once_for_a_tree(tree_path, first_of_its_tree, true, grove_version);
         add_in_full(
             &mut cost,
             self.worst_case_records_of_an_append(grove_version)?,
@@ -453,12 +521,7 @@ impl GroveOp {
                 // value a worst case takes a node to have. An MMR that
                 // holds a longer one loads more than this for it.
                 let leaf_beside = MMR_LEAF_NODE_OVERHEAD.saturating_add(MERK_BIGGEST_VALUE_SIZE);
-                Ok(mmr_push(
-                    value.len(),
-                    MMR_MOST_MERGES,
-                    MMR_MOST_MERGES,
-                    leaf_beside,
-                ))
+                Ok(mmr_push(value.len(), MMR_MOST_MERGES, leaf_beside))
             }
             GroveOp::BulkAppend { value } => {
                 const PER_PUT_KEY_AND_LENGTHS: u32 = 50;

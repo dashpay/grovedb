@@ -84,11 +84,6 @@ impl GroveOp {
             .operations
             .average_case
             .average_case_backward_references_fan_out;
-        // An operation that owes no upkeep never asks the model, so a
-        // version of it that is not known is refused here.
-        if let Err(e) = backward_references_ancestor_levels(grove_version) {
-            return Err(e).wrap_with_cost(OperationCost::default());
-        }
         // The derived fan-out charged on top of an op's own model, per the
         // documented shape (see the model in `super`). `None` when the op
         // triggers no bookkeeping or the flag/version leaves it inactive.
@@ -1087,6 +1082,10 @@ pub(in crate::batch) struct AverageCaseTreeCacheKnownPaths {
     /// carries what it changes. Where its writes stop, the estimate stops
     /// where the batch does (`docs/lignindb/cost-model.md`, ES2).
     rules: PropagationCostModel,
+    /// The levels above a derived write that the model of the upkeep of
+    /// backward references has: read when the cache is made, so that a
+    /// version of the model that is not known is refused.
+    _fan_out_model: u32,
 }
 
 #[cfg(feature = "engine_generic")]
@@ -1102,6 +1101,10 @@ impl AverageCaseTreeCacheKnownPaths {
             pending_cidx_secondary: HashSet::default(),
             pending_cidx_axes: HashMap::default(),
             rules: crate::propagation::rules(grove_version)?,
+            // An estimate may have no operation that asks the model of the
+            // upkeep of backward references: a version of it that is not
+            // known is refused here, for every estimate.
+            _fan_out_model: backward_references_ancestor_levels(grove_version)?,
         })
     }
 
@@ -1210,6 +1213,24 @@ impl AverageCaseTreeCacheKnownPaths {
         })
     }
 
+    /// The tree type of the Merk at `path`, and the bytes of the flags that
+    /// its layer gives a tree it holds, with their length: what the read
+    /// of the element of a tree in it loads beyond the element.
+    fn layer_of_a_host(&self, path: &KeyInfoPath) -> Result<(TreeType, u32), Error> {
+        let layer = self.paths.get(path).ok_or_else(|| {
+            Error::PathNotFoundInCacheForEstimatedCosts(format!(
+                "the layer of a Merk that holds a tree a batch appends to: {}",
+                path.0.iter().map(|k| hex::encode(k.as_slice())).join("/")
+            ))
+        })?;
+        let flags = layer
+            .estimated_layer_sizes
+            .layered_flags_size()
+            .map_err(Error::MerkError)?
+            .map_or(0, |flags| flags + flags.required_space() as u32);
+        Ok((layer.tree_type, flags))
+    }
+
     /// SP5: whether a write of the Merk at `path` stops at that Merk. Under
     /// an indexed tree it does not: the batch carries it up to the primary
     /// of the outermost one.
@@ -1269,7 +1290,14 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
             return Ok(()).wrap_with_cost(cost);
         }
         let on_the_path = cost_return_on_error_no_add!(cost, self.merks_on_the_path(path));
+        // The tree type of the Merk of this level, and the bytes of the
+        // flags its layer gives a tree, with their length.
+        let host_layer = cost_return_on_error_no_add!(cost, self.layer_of_a_host(path));
         let mut appended_trees: HashSet<Vec<u8>> = HashSet::new();
+        // The carries of the trees that do not stop at themselves. They go
+        // into the level when every append is out of it: the key of a
+        // tree is told apart from the keys the appends are filed under.
+        let mut carries: Vec<(KeyInfo, GroveOp)> = Vec::new();
         for (key, tree_type) in appended {
             // SP5: the stop point of the tree, with every subtree above it.
             let mut to_the_tree = on_the_path.clone();
@@ -1310,16 +1338,32 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                 // Under an indexed tree the batch carries the tree into
                 // its element, which is an entry whose rows follow it: the
                 // carry takes the place of the append in its level, once
-                // for a tree however many appends it has.
-                if let Some(carry) = op.carry_of_an_append(chunk_power) {
-                    let tree_key = crate::batch::batch_structure::keyless_op_tree_key(&key)
-                        .map_or_else(|| key.clone(), |bytes| KeyInfo::KnownKey(bytes.to_vec()));
-                    ops_at_path_by_key.entry(tree_key).or_insert(carry);
+                // for a tree however many appends it has. The element is
+                // read before the append, in the Merk of this level,
+                // which is opened for that read as for any other.
+                if first_of_its_tree {
+                    if let Some(carry) = op.carry_of_an_append(chunk_power) {
+                        carries.push((
+                            super::append_that_stops::key_of_the_appended_tree(&key),
+                            carry,
+                        ));
+                    }
+                    cost_return_on_error_no_add!(
+                        cost,
+                        GroveDb::add_average_case_get_merk_at_path_engine_free(
+                            &mut cost,
+                            path,
+                            false,
+                            host_layer.0,
+                            grove_version,
+                        )
+                    );
                 }
                 op.average_case_append_that_is_carried(
                     &tree_path,
                     chunk_power,
                     first_of_its_tree,
+                    host_layer.1,
                     grove_version,
                 )
             };
@@ -1328,6 +1372,9 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                 cost,
                 crate::estimated_costs::add_in_full(&mut cost, own_work)
             );
+        }
+        for (tree_key, carry) in carries {
+            ops_at_path_by_key.entry(tree_key).or_insert(carry);
         }
         Ok(()).wrap_with_cost(cost)
     }
