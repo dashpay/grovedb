@@ -12,7 +12,7 @@ use grovedb_merk::{
     Error as MerkError, Merk, TreeType,
 };
 use grovedb_storage::{FlatStore, RawIterator};
-use grovedb_version::version::{v4::GROVE_V4, GroveVersion, GROVE_VERSIONS};
+use grovedb_version::version::{v4::GROVE_V4, v5::GROVE_V5, GroveVersion, GROVE_VERSIONS};
 
 use crate::{
     bidirectional_references::BidirectionalReference,
@@ -92,7 +92,12 @@ fn hop_query() -> PathQuery {
 
 #[test]
 fn should_return_the_storage_error_when_the_parent_read_fails_on_a_single_read() {
-    for grove_version in GROVE_VERSIONS {
+    // The seek counted below is the read of the parent element at the open
+    // of the subtree, which the listed versions up to grove version 5 charge.
+    for grove_version in GROVE_VERSIONS
+        .iter()
+        .filter(|version| version.protocol_version <= GROVE_V5.protocol_version)
+    {
         let db = db_with_item(grove_version);
         let path = [TEST_LEAF, PARENT];
 
@@ -173,7 +178,12 @@ fn should_return_the_storage_error_when_the_parent_read_fails_in_a_path_query() 
 
 #[test]
 fn should_still_report_a_missing_parent_key_as_absence() {
-    for grove_version in GROVE_VERSIONS {
+    // The seek counted below is the read of the parent element at the open
+    // of the subtree, which the listed versions up to grove version 5 charge.
+    for grove_version in GROVE_VERSIONS
+        .iter()
+        .filter(|version| version.protocol_version <= GROVE_V5.protocol_version)
+    {
         let db = db_with_item(grove_version);
         let path = [TEST_LEAF, b"missing".as_slice()];
 
@@ -306,6 +316,9 @@ fn should_not_reclaim_a_dropped_path_whose_liveness_read_fails() {
     )
     .unwrap()
     .expect("drop in a transaction");
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(tx).unwrap().expect("commit");
     db.insert(
         [TEST_LEAF].as_ref(),
@@ -374,6 +387,9 @@ fn should_reclaim_a_dropped_path_once_its_liveness_read_succeeds_again() {
     )
     .unwrap()
     .expect("drop in a transaction");
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(tx).unwrap().expect("commit");
 
     let flush = || db.flush_pending_prefix_drops(grove_version).expect("flush");
