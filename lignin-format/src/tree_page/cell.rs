@@ -33,6 +33,17 @@ const LINK_KEY_LEN_AT: usize = LINK_HEIGHTS_AT + 2;
 const LINK_AGGREGATE_LEN_AT: usize = LINK_KEY_LEN_AT + 1;
 
 const VALUE_OFFSET_LEN: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// How many cells [`TreeCell::pending_at`] passed over on this thread:
+    /// cells of which [`TreeCell::may_be_pending`] was false.
+    pub(super) static PASSED_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many cells [`TreeCell::pending_at`] read whole on this thread,
+    /// those that a debug assertion read among them.
+    pub(super) static READ_WHOLE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const MAX_FIELD_LEN: usize = u8::MAX as usize;
 const MAX_LINK_LEN: usize = LINK_AGGREGATE_LEN_AT + 1 + MAX_FIELD_LEN;
 
@@ -512,6 +523,41 @@ impl Layout {
     const fn link(&self, side: Side) -> Option<LinkAt> {
         self.links[side as usize]
     }
+
+    /// Whether the cell that starts `bytes` may have a pending value: its
+    /// flags say that its value is out of line, and the place of the value
+    /// starts with the reserved file id.
+    ///
+    /// Where this is false, [`Self::parse`] gives no pending value, whether
+    /// it reads the cell or refuses it: it finds the place of the value by
+    /// the same lengths, and reads a pending value only from a place with
+    /// that file id. Where this is true, only `parse` says. Total on bytes
+    /// of any length.
+    fn may_be_pending(bytes: &[u8]) -> bool {
+        let Some(&[flags, key_len, feature_len, hosted_count, ..]) =
+            bytes.first_chunk::<LINKS_AT>()
+        else {
+            return false;
+        };
+        if flags & OUT_OF_LINE == 0 {
+            return false;
+        }
+        let mut at = LINKS_AT;
+        for side in Side::BOTH {
+            if flags & side.flag() == 0 {
+                continue;
+            }
+            let Some(aggregate_len) = bytes.get(at + LINK_AGGREGATE_LEN_AT) else {
+                return false;
+            };
+            at += TreeLink::FIXED_LEN + usize::from(*aggregate_len);
+        }
+        let value_at = at
+            + usize::from(hosted_count) * TreeCell::HOSTED_ROOT_LEN
+            + usize::from(feature_len)
+            + usize::from(key_len);
+        bytes.get(value_at..).is_some_and(ValuePlace::names_no_file)
+    }
 }
 
 /// The cell of one node, borrowed from a page or from its own bytes.
@@ -692,6 +738,45 @@ impl<'a> TreeCell<'a> {
     /// Where the node's value is, if it is not in the cell.
     pub const fn value_place(&self) -> Option<ValuePlace> {
         self.layout.place
+    }
+
+    /// Whether the cell that starts `bytes` may have a pending value, by
+    /// its flags and the first bytes of the place of its value alone. A
+    /// cell of which this is false has none, and neither have bytes that
+    /// are no cell.
+    pub(super) fn may_be_pending(bytes: &[u8], version: FormatVersion) -> bool {
+        match version {
+            FormatVersion::V1 => Layout::may_be_pending(bytes),
+        }
+    }
+
+    /// The pending value of the cell that starts `bytes`: what
+    /// [`Self::at_start`] and [`Self::pending_value`] give, and `None` for
+    /// bytes that `at_start` refuses. `at_start` is what is meant by
+    /// reading a cell whole here, as it is for [`TreePage::cell`]: it does
+    /// not check the hosted roots, which [`Self::decode`] does.
+    ///
+    /// A cell that [`may have one`](Self::may_be_pending) is read whole. A
+    /// cell that may not, which is one whose value is in the cell or in
+    /// the value log, is passed over. A build with debug assertions reads
+    /// it whole all the same, to check that it has none.
+    ///
+    /// [`TreePage::cell`]: super::TreePage::cell
+    pub(super) fn pending_at(bytes: &[u8], version: FormatVersion) -> Option<PendingValue> {
+        let whole = || {
+            #[cfg(test)]
+            READ_WHOLE.with(|read| read.set(read.get() + 1));
+            TreeCell::at_start(bytes, version)
+                .ok()
+                .and_then(|cell| cell.pending_value())
+        };
+        if !Self::may_be_pending(bytes, version) {
+            #[cfg(test)]
+            PASSED_OVER.with(|passed| passed.set(passed.get() + 1));
+            debug_assert_eq!(whole(), None, "a cell passed over has no pending value");
+            return None;
+        }
+        whole()
     }
 
     /// Whether the cell is marked as the root of a fragment.

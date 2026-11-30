@@ -456,9 +456,24 @@ impl<'a> TreePage<'a> {
 
     /// The cells whose value is out of line and not in the value log yet,
     /// each with its slot, in slot order.
+    ///
+    /// This is what [`Self::cells`] and [`TreeCell::pending_value`] list,
+    /// on any bytes. A cell is told by its flags and by the place of its
+    /// value: one that those say may have a pending value is read whole,
+    /// as `cells` reads it, and any other is passed over. A build with
+    /// debug assertions reads those whole as well, to check that they
+    /// have none.
     pub fn pending_values(&self) -> impl Iterator<Item = (SlotId, PendingValue)> + use<'a> {
-        self.cells()
-            .filter_map(|(slot, cell)| Some((slot, cell.pending_value()?)))
+        let page = *self;
+        (0..self.header.slot_count).filter_map(move |index| {
+            let slot = SlotId::from_index(index)?;
+            let offset = slot_offset(page.bytes, index);
+            if offset < page.header.cells_at() {
+                return None;
+            }
+            let pending = TreeCell::pending_at(page.bytes.get(offset..)?, page.version)?;
+            Some((slot, pending))
+        })
     }
 
     /// Whether a cell of the page has a pending value.

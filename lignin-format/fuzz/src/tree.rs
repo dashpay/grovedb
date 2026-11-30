@@ -25,9 +25,16 @@ pub fn touch_page(page: &TreePage<'_>, size: PageSize) {
         page.free_bytes(size),
         page.used_bytes(),
     );
-    let _ = (page.lowest_free_slot(), page.has_pending_value());
+    let _ = page.lowest_free_slot();
     let _ = page.fragment_roots().count();
-    let _ = page.pending_values().count();
+    // The pending values are found without reading every cell whole, and
+    // are what reading every cell whole lists.
+    let whole: Vec<(SlotId, PendingValue)> = page
+        .cells()
+        .filter_map(|(slot, cell)| Some((slot, cell.pending_value()?)))
+        .collect();
+    assert_eq!(page.pending_values().collect::<Vec<_>>(), whole);
+    assert_eq!(page.has_pending_value(), !whole.is_empty());
     for (_, cell) in page.cells() {
         touch_cell(&cell);
         if let Some(pointer) = cell.value_pointer() {
