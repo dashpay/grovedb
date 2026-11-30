@@ -10,6 +10,12 @@ engine returned, step by step, for every workload on every grove version:
 - for each read GroveDB proves, the proof bytes, the cost of proving it and
   whether the proof verifies.
 
+On grove version 6, whose writes stop at a stop point, a root hash is to be
+had only of a transaction that is finalized. There a trace also records each
+finalize its runner made, with its cost and the root hash after it, and the
+root hash after a write only where the transaction is finalized ("Grove
+version 6" below).
+
 A replay runs the same operations again and compares every one of those
 values. The code is `lignin-testkit::golden`; its module documentation
 describes the design.
@@ -18,15 +24,45 @@ describes the design.
 
 Every trace names the commit of the engine it was recorded from, in its
 `engine` line: the newest commit that touched a workspace crate outside
-LigninDB. The corpus here was recorded from
-`2cfc1ce1f8e413cb97952f4c6b81128ae5576e89` (`develop`, "convert a tree with a
-64-bit sum to its 128-bit counterpart in place", #1063). The workspace
-manifest is not part of that: LigninDB adds its crates to it. `Cargo.lock`
-is not committed in this repository, so the commit pins GroveDB's own code
-and not the versions of its dependencies. `record` refuses to run when an
-engine crate has uncommitted changes.
+LigninDB. The corpus has two pins, one for each engine its traces come
+from:
 
-The pin has moved three times. The corpus was first recorded from
+| Traces | Recorded from |
+| --- | --- |
+| grove versions 1 to 5 | `2cfc1ce1f8e413cb97952f4c6b81128ae5576e89` (`develop`, "convert a tree with a 64-bit sum to its 128-bit counterpart in place", #1063) |
+| grove version 6 | `56f30d8f7d96a30cb068e40b69c519179c5b905e` (`lignin/GROVE-11-listing`, "the tests of the estimates, with grove version 6 listed") |
+
+The workspace manifest is not part of a pin: LigninDB adds its crates to
+it. `Cargo.lock` is not committed in this repository, so a commit pins
+GroveDB's own code and not the versions of its dependencies. `record`
+refuses to run when an engine crate has uncommitted changes.
+
+**The pin of grove version 6 is a commit of the LigninDB branch.** `develop`
+has no grove version 6, so its commit cannot be the engine of those traces.
+By the rule above their pin is the newest commit that touched a workspace
+crate outside LigninDB when they were recorded, which is at or after the
+commit that lists the version (`4f372326`, "grove version 6 is listed").
+The traces are committed after it: a trace cannot name the commit that
+holds it. Three things follow for as long as that is so:
+
+- Grove version 6 is listed and not activated on any chain. Until it is,
+  its traces may be recorded again, from a later commit of the branch, by a
+  decision that is recorded in dashpay/grovedb#1052. No byte of a trace of
+  grove versions 1 to 5 changes with it, and their pin stays where it is.
+- The pin is a commit of the branch, and a merge into `develop` may not
+  keep it: a squash leaves no such commit. Where the merge does not keep
+  it, the traces of grove version 6 are recorded anew from the commit of
+  `develop` that the merge made, and the table above is brought up to
+  date.
+- `every_trace_names_its_workload_seed_and_grove_version`
+  (`tests/golden.rs`) holds one engine commit for each of the two: one
+  for the traces of grove versions 1 to 5, one for those of grove version
+  6, and says which. A grove version that is listed after these fails it
+  until it is said which pin its traces have.
+
+The pin of grove versions 1 to 5 has a history of its own, which follows.
+
+That pin has moved three times. The corpus was first recorded from
 `22f163c2b82d9bc5c985a77034529a32ef9a7c04` (`develop`, "range aggregates and
 count offsets on a ProvableCountProvableBigSumTree"). When `develop` was
 merged into `feat/LigninDB` up to `f1016919`, it brought #1059, which takes
@@ -88,10 +124,16 @@ cargo test -p lignin-testkit --test golden                           replay, as 
 cargo run --release -p lignin-testkit --bin lignin-golden -- replay  the same, as a command
 cargo run --release -p lignin-testkit --bin lignin-golden -- replay --engine lignindb
                                                                      replay on LigninDB
-cargo run --release -p lignin-testkit --bin lignin-golden -- record  record the whole corpus again
+cargo run --release -p lignin-testkit --bin lignin-golden -- record --grove-version 6
+                                                                     record grove version 6 again, from this checkout
 cargo run --release -p lignin-testkit --bin lignin-golden -- dump --out DIR
 cargo run --release -p lignin-testkit --bin lignin-golden -- list
 ```
+
+`record` with no `--grove-version` records every grove version from the
+checkout it runs in, and so gives the traces of grove versions 1 to 5 the
+engine of that checkout, which is not their pin: those are recorded with
+`record-at-pin.sh`, below.
 
 `--only NAME` and `--grove-version N` select traces, `--reference` selects
 the reference scale, `--scratch DIR` says where the databases are created and
@@ -123,23 +165,50 @@ without it, and compare the two files.
 but a new recording. Record again only when the operation streams change or
 when a change to an existing grove version's results has been decided; a
 replay that differs for any other reason is a bug in the change under test.
+For grove version 6, which no chain has activated, that decision is one
+recorded in dashpay/grovedb#1052 ("Pinned engine" above), and the recording
+is two commands, both scales, from a checkout whose engine crates are
+committed:
+
+```text
+cargo run --release -p lignin-testkit --bin lignin-golden -- record --grove-version 6
+cargo run --release -p lignin-testkit --bin lignin-golden -- record --grove-version 6 --reference
+```
+
+The traces then name the engine commit of that checkout: bring the table of
+"Pinned engine" up to date with it.
 
 **Recording from the pinned engine.** A recording comes from the engine
 crates of the checkout it runs in, and `feat/LigninDB` changes those crates.
-To add to the corpus without moving the pin, record with
+To add to the corpus without moving a pin, record with
 `lignin-testkit/corpus/record-at-pin.sh` on the branch that has the new
 workloads, into that branch's corpus:
 
 ```text
 lignin-testkit/corpus/record-at-pin.sh lignin-testkit/corpus              the standard scale
 lignin-testkit/corpus/record-at-pin.sh lignin-testkit/corpus --reference  the reference scale
+lignin-testkit/corpus/record-at-pin.sh lignin-testkit/corpus --grove-version 6
+                                                                          one grove version, from its pin
 ```
 
 The directory to record into comes first; any argument of `record` may
-follow it. The script makes a detached worktree of the commit the traces
-name (`LIGNIN_PIN=<commit>` names another) under `target/record-at-pin`,
-records there and removes the worktree; the build stays for the next run.
-One run at a time uses that directory, and a second is turned away.
+follow it. The script records each grove version from the commit its traces
+name. With `--grove-version N` that is one recording, from the pin of that
+grove version. Without it the script records every grove version: for each
+pin it makes one worktree and one build, and records the grove versions of
+that pin there, one after another. `LIGNIN_PIN=<commit>` names another
+commit, for one recording with the arguments as they are. The worktree is a
+detached one of the pinned commit under `target/record-at-pin`; the script
+records there and removes it, and the build stays for the next run. One run
+at a time uses that directory, and a second is turned away.
+
+What the script does to the worktree depends on the pinned engine. One that
+has the LigninDB engine, as the pin of grove version 6 has (GroveDB and Merk
+there have the feature `lignin_storage`), is given the workspace manifest
+and the LigninDB crates of the checkout and nothing else is changed: the
+pinned GroveDB is built against the LigninDB crates of the checkout, and the
+test kit in the form it has on the branch. What follows is for a pinned
+engine that has none, as the pin of grove versions 1 to 5.
 
 `2cfc1ce1` is a commit of `develop`, so it has no LigninDB crate: the script
 takes the workspace manifest and every member whose name begins with
@@ -199,7 +268,7 @@ the script shows that.
 
 ## What is recorded
 
-For each grove version (`v1` to `v5`):
+For each grove version (`v1` to `v6`):
 
 | Trace | Database | Seed | Steps written out in full |
 | --- | --- | --- | --- |
@@ -212,7 +281,10 @@ A workload is generated for the features of the grove version
 another grove version. Each segment of a trace closes with the number of
 operations and the digest of its stream, the one BASE-01's tests pin.
 
-What a step holds depends on its operation:
+What a step holds depends on its operation. The root hashes of this table
+are those of grove versions 1 to 5, where a root hash is to be had after
+every write. On grove version 6 a step records the root hash named here only
+where its transaction is finalized after it ("Grove version 6" below):
 
 | Operation | Result | Root hash | Proof |
 | --- | --- | --- | --- |
@@ -275,7 +347,7 @@ which grove version 5 adds: a `CountBigSumTree`, with a count and a sum
 next to its root key, and a `ProvableBigSumTree`, whose sum is in every
 node hash. Grove versions 1 to 4 refuse to create either, so there the
 same ledgers are a `CountSumTree` and a `ProvableSumTree` and the amounts
-are small: the five traces of the workload hold one shape with a narrow
+are small: the six traces of the workload hold one shape with a narrow
 and with a wide total. The totals are in the elements the reads return and
 in the sum of a range of keys of the second ledger, which is a `BigSum`
 step on grove version 5 and an aggregate `PathQuery` before. No other
@@ -324,15 +396,138 @@ version the stream was generated for. Such a proof is verified with
 against the streams: a step has a proof exactly when its read is one of
 these.
 
-The standard scale is 430 traces and 235,858 steps in 6.6 MB: for each
-grove version the 32 workloads of the suite, `suite` and 53 hand-written
-cases. On the machine it was recorded on (28 cores, shared), recording it
-takes under a minute in a release build and the replay test about a minute
-in a debug build, eight traces at a time.
+The standard scale is 516 traces and 285,355 steps in 7.9 MB: for each
+of the six grove versions the 32 workloads of the suite, `suite` and 53
+hand-written cases, 86 traces and 49,497 steps on grove version 6 as on
+grove version 5, whose streams it has. On the machine grove versions 1 to 5
+were recorded on (28 cores, shared), recording them takes under a minute in
+a release build and the replay test about a minute in a debug build, eight
+traces at a time.
 
 A consumer that computes with the steps, as a cost model checked against
 every recorded `OperationCost` does, takes them as values from
 `golden::record::each_step` over the traces of `golden::plan::plan`.
+
+### Grove version 6: what its runner does, and what a trace records
+
+From grove version 6 a write stops at a stop point: it carries nothing
+above the subtree it changed, and `GroveDb::finalize` carries every stopped
+subtree to the root of the grove, once (`docs/lignindb/stop-points.md`).
+Until then the transaction is not finalized, and a root hash, a proof and a
+commit are refused of it, as are some operations of a subtree that a write
+stopped at or under. So the runner of the corpus does on grove version 6
+what an application does there, by one rule for every engine, and a trace
+records each thing it did. Whether a grove version stops is asked of the
+rules of the engine (`propagation_cost_model`), and no code of the corpus
+names a version.
+
+1. **Before the commit of a block** the runner finalizes the block's
+   transaction. The trace records the finalize: its cost, and the root hash
+   after it.
+2. **A batch that moves a subtree is the first write of its transaction.**
+   Where the block's transaction has been asked to write anything before
+   such a batch, the runner finalizes, commits the block, and applies the
+   batch in the next transaction. The trace records the finalize and the
+   commit, each with its cost and its root hash. A batch moves a subtree
+   when one of its moves is from or to a key that holds a tree, which the
+   runner reads through the block's transaction; what that read costs is
+   in no step. "Asked to write" is every operation since the transaction
+   began that is not a read and does not leave the writes of the
+   transaction as they are, whether or not it was taken and whether or not
+   a rollback took it back since.
+3. **Where any other operation is refused because it needs a finalized
+   tree** (`Error::NotFinalized`, or `Error::NotSupported` that asks for a
+   finalize), the runner finalizes and applies the operation again. The
+   trace records the first application, with its cost and the name of its
+   error, then the finalize, and the step is what the second application
+   returned.
+4. **After every step that is not a read** the runner asks
+   `GroveDb::is_finalized`, and records the root hash inside the transaction
+   only where the answer is yes. A write of the root Merk leaves no mark,
+   since the root Merk has no host, and has a root hash; a write below it
+   has none until the next finalize. A commit and a rollback of the whole
+   transaction always have one, and so has a write that GroveDB commits by
+   itself, which a stream makes only where its block holds no write.
+
+**Why rule 2.** The engines differ in one thing on grove version 6. RocksDB
+moves a subtree in the transaction that wrote under it, once that
+transaction is finalized. LigninDB lays a move out on its pages, and
+refuses a move that names a subtree in which a host was behind at any
+earlier point of the transaction, after a finalize too
+(`stop-points.md`, "One difference of the engines on grove version 6").
+The corpus holds what both engines answer alike, so its runner must not
+come to that difference, and must not look at the engine to avoid it. In a
+transaction that has written nothing no host was ever behind, so there
+both engines take the move. The runner knows whether its transaction has
+written and not where its writes stopped: `GroveDb` tells a caller whether
+a transaction is finalized, and not which subtrees are marked. Two tests of
+`golden::record` hold the rule: a stream that writes into a tree inside a
+subtree and then moves the subtree is recorded as the same trace on both
+engines, and the same operations with a finalize and no commit before the
+move are taken by RocksDB and refused by LigninDB.
+
+The commit of rule 2 ends the block's transaction where the stream does
+not. A rollback of the whole transaction, or to a savepoint that was set
+before the move, then takes back less than on grove version 5, and such a
+stream would end in another grove than on grove version 5 or record a
+rollback that fails. No stream of the corpus does: the test of the root
+hashes below would fail, or the tally of the trace would not be clean.
+
+**What the 86 traces of the standard scale hold of it:** 1,971 finalizes,
+1,893 of them before the commit of a block, 68 after a first application
+that was refused, and 10 before a move; 68 first applications that were
+refused, all `NotSupported` (28 conversions of a tree to its counterpart
+with a 128-bit sum and 40 repairs of the rankings of an indexed tree, in
+`conversions`, `indexed-writes`, `wide-ranks`, `suite` and three of the
+hand-written cases); and 10 commits before a move, 5 in `index-rekey` and
+the same 5 in `suite`. The other 75 batches that move a subtree are the
+first write of their block and are applied as they come. No finalize of the
+corpus fails.
+
+**What reads behind.** A read goes through the block's transaction, on
+grove version 6 as before. In the middle of a block it answers for the
+element of a tree that a write stopped at or under as the last finalize left
+it: its root key, and what it counts or sums (`stop-points.md`, section 4).
+A trace of grove version 6 records such a read as it comes, so the result of
+a read inside a block can differ from the one grove version 5 records at the
+same step. A read that GroveDB proves is proved from committed state, which
+is finalized.
+
+**The same groves as grove version 5.** Grove version 6 has the features of
+grove version 5, so the two have the same streams, operation for operation,
+and step N of a trace is the same operation on both. Every root hash a
+trace of grove version 6 records is the one the trace of grove version 5
+records at the same step, which
+`every_root_hash_of_grove_version_6_is_the_one_of_grove_version_5`
+(`tests/golden.rs`) holds from the committed files:
+
+- the root hash of a step, against the one of that step;
+- the root hash after a finalize before the commit of a block, against the
+  one of that step, which is the commit's;
+- the root hash after any other finalize and after a commit before a move,
+  against the one of the last step before it that records one: they are
+  made before the operation of their step is applied.
+
+It compares 4,778 root hashes, of 87 pairs of traces, the 86 of the
+standard scale and the one of the reference scale: 2,796 of steps, 1,972
+after a finalize and 10 after a commit before a move, and asserts those
+numbers. A trace of the standard scale has a line for a step and no more,
+and a line holds 16 bits of the digest of a root hash, so 4,776 of the
+comparisons are of 16 bits each. The 545 root hashes that both traces write
+out in full are compared in all their 256 bits: 543 of them a second time,
+in the hand-written cases, in `tree-deletes` and in the sampled steps the
+two traces share, and the two of the commit of the reference scale after its
+million documents. `tests/stop_points.rs` applies the streams on both grove
+versions and compares the whole root hash after every commit, on RocksDB
+and on LigninDB.
+
+What a stream writes after its last commit is in no root hash of a trace of
+grove version 6: the runner finalizes for the commit of a block, and a
+stream that ends inside a block has none. `tests/stop_points.rs` commits it
+and compares.
+
+The tallies of the hand-written cases are those of grove version 5, case
+for case ("Older grove versions" below).
 
 ### What the corpus does not see
 
@@ -371,21 +566,55 @@ a `stream` line closes them.
   operation, `r` the root hash, `q` the cost of proving and `p` the proof
   with what the verifier made of it. Sixteen bits are enough to say which
   part of which step differs.
+- On grove version 6, each thing the runner did before the operation of a
+  step is a line of its own before the line of the step: a word, and the
+  letters of a step line for its cost, its error and its root hash.
+
+  ```text
+  c8a41                 a write after which a mark stands: a cost, and no root hash
+  refused cb7dde41f4    the first application of the next step, refused: its cost and its error
+  finalize ce476r73c4   a finalize: its cost and the root hash after it (`e` and no `r` if it failed)
+  commit cb7ddrb566     a commit before a move: its cost and the root hash of the committed state
+  cff24r0a7e            the step
+  ```
+
+  They come in the order they were made: `refused`, then `finalize`, then
+  `commit`, at most one of each, and a step line follows them. No trace of
+  grove versions 1 to 5 has such a line.
 - A step written out in full follows its line as an indented block: its
   number in the trace, the operation and any error message as `#` remarks
   (not compared), then every value. A result that is neither one element
   nor plain rows is a `result <kind>` line and a line for each of its
   fields; a list is its length and an `item` line for each entry, bytes
-  written as `0x` and hex.
+  written as `0x` and hex. What the runner did before the operation comes
+  first in the block, each value on a line under the word of its line:
+  `refused cost …` and `refused failed <error>`; `finalize cost …` and
+  `finalize root …`, or `finalize failed <error>`; `commit cost …`,
+  `commit failed <error>` if it failed, and `commit root …`. Then the
+  `cost` line of the step, and a `root` line only where the step has a root
+  hash.
 - `tally` counts the operations that failed, the queries that could not be
   proved and the proofs that do not verify. All three are zero for every
-  generated workload.
+  generated workload. A finalize or a commit of the runner that fails is
+  counted as a failed operation. A first application that was refused is
+  not: the operation is applied again, and the step says what that
+  returned.
 - `end` carries the number of steps and one 256-bit digest over every byte
   of every step. That digest, not the short lines, decides whether a replay
-  is the same.
+  is the same. The bytes of a step end with what the runner did before it,
+  where it did anything: how many things, and for each its kind, its cost,
+  its error or none, and its root hash or none. A step with nothing before
+  it has the bytes it had before a step could have any, so the digest of a
+  trace of grove versions 1 to 5 is what it was.
+
+The first step of each kind that is written out in full is, on grove
+version 6, also the first of each kind with something before it: a trace
+shows a finalize before a commit, a first application that was refused and
+a commit before a move, for each kind of operation that has one.
 
 A trace too long for a line per step (the reference scale) has `@steps
-digest` checkpoints in their place.
+digest` checkpoints in place of the lines of the steps and of what came
+before them: the digests cover both.
 
 ## Older grove versions: the hand-written cases
 
@@ -397,6 +626,16 @@ few operations on an empty database (`lignin-testkit::golden::legacy`),
 recorded in full. The numbers are the tally of the trace: operations that
 failed / reads that could not be proved / proofs that do not verify. A case
 the tables do not give numbers for records none of the three.
+
+**Grove version 6 tallies what grove version 5 does, in every case.** The
+tables below name grove versions 1 to 5, and the column of grove version 5
+is the one of grove version 6 too: what grove version 6 changes is how a
+write is carried to the root of the grove, which its runner sees to, and
+nothing a case is there for. The tests of `golden::legacy` hold each case to
+it, and `only_the_hand_written_cases_record_a_failure` holds the committed
+traces. What differs in a trace of grove version 6 is what "Grove version 6"
+above says: the finalizes, the root hashes that are not to be had, and the
+costs.
 
 **1. `GroveDb::delete` of a populated tree when the tree or its parent
 commits an aggregate into its node hashes.** Grove versions 1 to 3 reopen
@@ -780,18 +1019,33 @@ transition, twenty transitions per block, 1,050,008 operations. It is
 recorded and replayed only on request (`--reference`, or the ignored test
 `the_reference_scale_replays_green`):
 
-- Recording or replaying one grove version takes 7 to 8 minutes on the
-  machine above, in a release build with the database on a memory-backed
-  directory (`--scratch /dev/shm/…`), and a gigabyte of scratch. One after
-  another, which is the default, all five take 40 minutes. Three at a time
-  (`--jobs 3`) they took 13 minutes.
+- Recording or replaying one of grove versions 1 to 5 takes 7 to 8 minutes
+  on the machine above, in a release build with the database on a
+  memory-backed directory (`--scratch /dev/shm/…`), and a gigabyte of
+  scratch. One after another, which is the default, those five take 40
+  minutes. Three at a time (`--jobs 3`) they took 13 minutes.
 - When the machine is short of memory the same run takes several times as
   long, on a disk or in memory: RocksDB reads through memory-mapped files,
   and those pages are the first to be evicted. Five at a time on that
   machine took 37 minutes for that reason.
 
+The trace of grove version 6 is recorded as the others, from its own pin.
+Its runner finalizes before each commit of the stream, and the costs of
+those finalizes are in the digests of its checkpoints. It takes RocksDB
+several times as long as a trace of grove versions 1 to 5. On the machine
+it was recorded on (30 cores, shared, the databases on its disk) the
+recording took 39 minutes, 33 of them of CPU, and a replay 42 minutes,
+where a replay of grove version 5 beside them took 13 minutes and 6 of
+CPU. A sample of the replay had about seven tenths of its time in the looks
+for the marks of the transaction (`grovedb::propagation::marked_under`, in
+RocksDB's iterator): GroveDB makes five of them in a block, and the runner
+one after every step that is no read, when it asks whether the transaction
+is finalized.
+
 The file has a checkpoint every 1,000 steps and then, in full, the root
-hash and the two named proofs:
+hash and the two named proofs. On grove version 6 the commit that writes
+the root hash out also has, before it, the finalize of the block with its
+cost and the root hash after it, which is the same one:
 
 - the **point proof** of document 500,000 by its id
   (`Documents::point_query`);
@@ -801,7 +1055,7 @@ hash and the two named proofs:
 | Grove version | Point proof | 100-document proof |
 | --- | --- | --- |
 | 1, 2 | 2,222 bytes | 52,545 bytes |
-| 3, 4, 5 | 2,227 bytes | 52,552 bytes |
+| 3, 4, 5, 6 | 2,227 bytes | 52,552 bytes |
 
 The state is the same on every grove version (one root hash). Grove
 versions 3 and later wrap a proof in an envelope that names its version,
