@@ -41,7 +41,7 @@ use grovedb_version::{error::GroveVersionError, version::GroveVersion};
 use integer_encoding::VarInt;
 
 use crate::{
-    batch::{GroveOp, KeyInfoPath},
+    batch::{GroveOp, KeyInfoPath, NonMerkTreeMeta},
     estimated_costs::add_in_full,
     Error,
 };
@@ -58,18 +58,20 @@ const MMR_LEAF_NODE_OVERHEAD: u32 = 37;
 const MMR_MOST_MERGES: u32 = 64;
 
 /// What one push into an MMR is estimated at: it writes its leaf and
-/// `merges` internal nodes, reads the node beside each, and reads `peaks`
-/// peaks for the root. The first node it merges with is a leaf and so may
-/// one peak be: each is taken to be `leaf_beside` bytes long. A put adds the
-/// bytes of its value and of its key under the prefix of the tree, with
-/// their lengths (`PER_PUT_OVERHEAD`). It hashes its leaf, each merge and
-/// the bag of the peaks, and the value it is given.
-fn mmr_push(value_len: usize, merges: u32, peaks: u32, leaf_beside: u32) -> OperationCost {
+/// `merges` internal nodes, reads the node beside each merge, and reads
+/// `peaks` peaks for the root. A put adds the bytes of its value and of its
+/// key under the prefix of the tree, with their lengths
+/// (`PER_PUT_OVERHEAD`). One of the nodes it reads can be a leaf: the one
+/// beside the first merge, or, where it merges nothing, its own, which is
+/// then a peak. That one is taken at `longest_leaf` bytes, and every other
+/// node it reads is an internal one. It hashes its leaf, each merge, and
+/// the peaks into one, a call for each peak but the first.
+fn mmr_push(value_len: usize, merges: u32, peaks: u32, longest_leaf: u32) -> OperationCost {
     let leaf = MMR_LEAF_NODE_OVERHEAD.saturating_add(value_len as u32);
     let internal_put = MMR_INTERNAL_NODE_SIZE + super::PER_PUT_OVERHEAD;
-    let internal_reads = (merges.saturating_sub(1)).saturating_add(peaks.saturating_sub(1));
+    let reads = merges.saturating_add(peaks);
     OperationCost {
-        seek_count: (1 + merges).saturating_add(merges).saturating_add(peaks),
+        seek_count: (1 + merges).saturating_add(reads),
         storage_cost: StorageCost {
             added_bytes: leaf
                 .saturating_add(super::PER_PUT_OVERHEAD)
@@ -77,9 +79,11 @@ fn mmr_push(value_len: usize, merges: u32, peaks: u32, leaf_beside: u32) -> Oper
             replaced_bytes: 0,
             removed_bytes: StorageRemovedBytes::NoStorageRemoval,
         },
-        storage_loaded_bytes: 2 * u64::from(leaf_beside)
-            + u64::from(MMR_INTERNAL_NODE_SIZE) * u64::from(internal_reads),
-        hash_node_calls: 2u32.saturating_add(merges).saturating_add(peaks),
+        storage_loaded_bytes: u64::from(longest_leaf.max(leaf))
+            + u64::from(MMR_INTERNAL_NODE_SIZE) * u64::from(reads.saturating_sub(1)),
+        hash_node_calls: 1u32
+            .saturating_add(merges)
+            .saturating_add(peaks.saturating_sub(1)),
         sinsemilla_hash_calls: 0,
     }
 }
@@ -121,6 +125,24 @@ fn less_the_read_of_the_element(mut model: OperationCost) -> Result<OperationCos
     Ok(model)
 }
 
+/// `model`, which was made at the longest epoch, where the model of the
+/// buffer is at its most, with the share of a compaction that the smallest
+/// epoch has, where that share is at its most: its hashes and its seeks.
+/// The two are taken each at its own worst, as the bytes a compaction adds
+/// already are.
+fn with_the_compaction_of_the_smallest_epoch(mut model: OperationCost) -> OperationCost {
+    let power = super::PHYSICAL_MAX_CHUNK_POWER;
+    model.hash_node_calls = model.hash_node_calls.saturating_add(
+        grovedb_bulk_append_tree::max_amortized_compaction_hashes()
+            .saturating_sub(grovedb_bulk_append_tree::amortized_compaction_hashes(power)),
+    );
+    model.seek_count = model.seek_count.saturating_add(
+        grovedb_bulk_append_tree::max_amortized_compaction_seeks()
+            .saturating_sub(grovedb_bulk_append_tree::amortized_compaction_seeks(power)),
+    );
+    model
+}
+
 /// The model of the commitment tree's append that `version` selects: one
 /// that stops is estimated by the model of the append as it is built from
 /// grove version 4, and by no other.
@@ -147,6 +169,90 @@ fn undeclared(op: &str, tree_type: &str) -> Error {
 }
 
 impl GroveOp {
+    /// The carry of the tree that the operation appends to into its
+    /// element, as a batch makes it where the tree does not stop at itself:
+    /// under an indexed tree, where the element is an entry whose rows
+    /// follow it. The estimate of a batch has the append's own work beside
+    /// it. `chunk_power` is the epoch, or for a dense tree the height, that
+    /// the layer of the tree declares; the counts are of no weight in an
+    /// estimate.
+    pub(in crate::batch) fn carry_of_an_append(&self, chunk_power: Option<u8>) -> Option<GroveOp> {
+        let chunk_power = chunk_power.unwrap_or(0);
+        let meta = match self {
+            GroveOp::MmrTreeAppend { .. } => NonMerkTreeMeta::MmrTree { mmr_size: 0 },
+            GroveOp::BulkAppend { .. } => NonMerkTreeMeta::BulkAppendTree {
+                total_count: 0,
+                chunk_power,
+            },
+            GroveOp::DenseTreeInsert { .. } => NonMerkTreeMeta::DenseTree {
+                count: 0,
+                height: chunk_power,
+            },
+            GroveOp::CommitmentTreeInsert { .. } => NonMerkTreeMeta::CommitmentTree {
+                total_count: 0,
+                chunk_power,
+            },
+            GroveOp::PrivateDocumentStoreInsert { entry } => {
+                NonMerkTreeMeta::PrivateDocumentStore {
+                    total_count: 0,
+                    entry_size: entry.len() as u32,
+                    chunk_power,
+                }
+            }
+            _ => return None,
+        };
+        Some(GroveOp::ReplaceNonMerkTreeRoot {
+            hash: [0u8; 32],
+            meta,
+        })
+    }
+
+    /// The average case of an append whose tree is carried into its
+    /// element by the batch: the append's own work
+    /// ([`Self::average_case_append_that_stops`]) and the read of the
+    /// element before it, which is charged as a read where the tree does
+    /// not stop at itself. The carry is estimated in its level
+    /// ([`Self::carry_of_an_append`]).
+    pub(in crate::batch) fn average_case_append_that_is_carried(
+        &self,
+        tree_path: &KeyInfoPath,
+        chunk_power: Option<u8>,
+        first_of_its_tree: bool,
+        grove_version: &GroveVersion,
+    ) -> Result<OperationCost, Error> {
+        let mut cost = self.average_case_append_that_stops(
+            tree_path,
+            chunk_power,
+            first_of_its_tree,
+            grove_version,
+        )?;
+        // The element is read once for a tree.
+        if first_of_its_tree {
+            add_in_full(&mut cost, read_of_the_element())?;
+        }
+        Ok(cost)
+    }
+
+    /// The worst case of an append whose tree is carried into its element
+    /// by the batch: [`Self::worst_case_append_that_stops`] and the read
+    /// of the element, with flags as long as a value can be.
+    pub(in crate::batch) fn worst_case_append_that_is_carried(
+        &self,
+        tree_path: &KeyInfoPath,
+        first_of_its_tree: bool,
+        grove_version: &GroveVersion,
+    ) -> Result<OperationCost, Error> {
+        let mut cost =
+            self.worst_case_append_that_stops(tree_path, first_of_its_tree, grove_version)?;
+        // The element is read once for a tree.
+        if first_of_its_tree {
+            let mut read = read_of_the_element();
+            read.storage_loaded_bytes += u64::from(MERK_BIGGEST_VALUE_SIZE);
+            add_in_full(&mut cost, read)?;
+        }
+        Ok(cost)
+    }
+
     /// The tree type of the tree that the operation appends to, where it is
     /// an append to a tree that keeps its data flat. An epoch or a height
     /// that the operation does not carry is given as none.
@@ -164,18 +270,44 @@ impl GroveOp {
     /// The average case of an append that stops at its tree, which is at
     /// `tree_path`: the append's own work. `chunk_power` is the epoch, or
     /// for a dense tree the height, that the layer of the tree declares.
+    ///
+    /// `first_of_its_tree` says that the batch has no append to the same
+    /// tree before this one. What a batch does once for a tree however
+    /// many appends it has is in the estimate of the first: the handle of
+    /// the tree, and for a bulk append tree the state root that is worked
+    /// out when the batch has appended.
     pub(in crate::batch) fn average_case_append_that_stops(
         &self,
         tree_path: &KeyInfoPath,
         chunk_power: Option<u8>,
+        first_of_its_tree: bool,
         grove_version: &GroveVersion,
     ) -> Result<OperationCost, Error> {
-        let mut cost = handle_of_the_tree(tree_path, grove_version);
+        let mut cost = self.once_for_a_tree(tree_path, first_of_its_tree, grove_version);
         add_in_full(
             &mut cost,
             self.average_case_records_of_an_append(chunk_power, grove_version)?,
         )?;
         Ok(cost)
+    }
+
+    /// What a batch does once for a tree that it appends to, however many
+    /// appends it has: the prefix of the tree's handle, and for a bulk
+    /// append tree the state root it works out when it has appended.
+    fn once_for_a_tree(
+        &self,
+        tree_path: &KeyInfoPath,
+        first_of_its_tree: bool,
+        grove_version: &GroveVersion,
+    ) -> OperationCost {
+        if !first_of_its_tree {
+            return OperationCost::default();
+        }
+        let mut cost = handle_of_the_tree(tree_path, grove_version);
+        if matches!(self, GroveOp::BulkAppend { .. }) {
+            cost.hash_node_calls = cost.hash_node_calls.saturating_add(1);
+        }
+        cost
     }
 
     /// The average case of an append beside the handle of its tree.
@@ -192,8 +324,7 @@ impl GroveOp {
                 // beside is taken to be as long as the one appended.
                 const AVG_MERGES: u32 = 1;
                 const AVG_PEAKS: u32 = 2;
-                let leaf = MMR_LEAF_NODE_OVERHEAD.saturating_add(value.len() as u32);
-                Ok(mmr_push(value.len(), AVG_MERGES, AVG_PEAKS, leaf))
+                Ok(mmr_push(value.len(), AVG_MERGES, AVG_PEAKS, 0))
             }
             GroveOp::BulkAppend { value } => {
                 let entry_size = value.len() as u32;
@@ -237,13 +368,13 @@ impl GroveOp {
                         removed_bytes: StorageRemovedBytes::NoStorageRemoval,
                     },
                     storage_loaded_bytes: buffer.cost.storage_loaded_bytes,
-                    // The state root of the append, and the one a batch
-                    // works out when it has appended.
+                    // The state root of the append. The one a batch works
+                    // out when it has appended is once for a tree.
                     hash_node_calls: buffer
                         .cost
                         .hash_node_calls
                         .saturating_add(compaction_hashes)
-                        .saturating_add(2),
+                        .saturating_add(1),
                     sinsemilla_hash_calls: 0,
                 })
             }
@@ -292,12 +423,15 @@ impl GroveOp {
     /// The worst case of an append that stops at its tree, which is at
     /// `tree_path`: the append's own work, at the epoch and the height that
     /// bound every tree of its kind, since a worst case is told neither.
+    /// `first_of_its_tree` is as in
+    /// [`Self::average_case_append_that_stops`].
     pub(in crate::batch) fn worst_case_append_that_stops(
         &self,
         tree_path: &KeyInfoPath,
+        first_of_its_tree: bool,
         grove_version: &GroveVersion,
     ) -> Result<OperationCost, Error> {
-        let mut cost = handle_of_the_tree(tree_path, grove_version);
+        let mut cost = self.once_for_a_tree(tree_path, first_of_its_tree, grove_version);
         add_in_full(
             &mut cost,
             self.worst_case_records_of_an_append(grove_version)?,
@@ -313,10 +447,11 @@ impl GroveOp {
         match self {
             GroveOp::MmrTreeAppend { value } => {
                 // The most merges and the most peaks, each by itself: no
-                // count of leaves has both. A leaf that is read is another
-                // append's, of a length the estimate is not told: it is
-                // taken at the longest value a worst case takes a node to
-                // have.
+                // count of leaves has both. The leaf that is read is the
+                // one appended, or another append's, of a length the
+                // estimate is not told: that one is taken at the longest
+                // value a worst case takes a node to have. An MMR that
+                // holds a longer one loads more than this for it.
                 let leaf_beside = MMR_LEAF_NODE_OVERHEAD.saturating_add(MERK_BIGGEST_VALUE_SIZE);
                 Ok(mmr_push(
                     value.len(),
@@ -350,13 +485,13 @@ impl GroveOp {
                         removed_bytes: StorageRemovedBytes::NoStorageRemoval,
                     },
                     storage_loaded_bytes: buffer.cost.storage_loaded_bytes,
-                    // The state root of the append, and the one a batch
-                    // works out when it has appended.
+                    // The state root of the append. The one a batch works
+                    // out when it has appended is once for a tree.
                     hash_node_calls: buffer
                         .cost
                         .hash_node_calls
                         .saturating_add(grovedb_bulk_append_tree::max_amortized_compaction_hashes())
-                        .saturating_add(2),
+                        .saturating_add(1),
                     sinsemilla_hash_calls: 0,
                 })
             }
@@ -375,6 +510,7 @@ impl GroveOp {
                     0,
                     super::max_amortized_compaction_added_bytes(),
                 ))
+                .map(with_the_compaction_of_the_smallest_epoch)
             }
             GroveOp::PrivateDocumentStoreInsert { entry } => {
                 less_the_read_of_the_element(super::private_document_store_insert_op_cost(
@@ -383,6 +519,7 @@ impl GroveOp {
                     0,
                     super::max_amortized_compaction_added_bytes(),
                 ))
+                .map(with_the_compaction_of_the_smallest_epoch)
             }
             GroveOp::DenseTreeInsert { value } => {
                 less_the_read_of_the_element(super::dense_tree_insert_op_cost(

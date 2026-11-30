@@ -1301,6 +1301,14 @@ fn the_estimates_of_an_operation_are_gated_to_v6() {
     assert_eq!(average.average_case_indexed_secondary_mirror, 1);
     assert_eq!(average.average_case_layer_key_size, 1);
     assert_eq!(average.average_case_backward_references_fan_out, 2);
+    assert_eq!(
+        GROVE_V6.grovedb_versions.apply_batch.indexed_mirror_row_key,
+        1
+    );
+    assert_eq!(
+        GROVE_V5.grovedb_versions.apply_batch.indexed_mirror_row_key,
+        0
+    );
     average.add_average_case_get_merk_at_path = 0;
     average.average_case_merk_insert_element = 1;
     average.average_case_merk_replace_element = 0;

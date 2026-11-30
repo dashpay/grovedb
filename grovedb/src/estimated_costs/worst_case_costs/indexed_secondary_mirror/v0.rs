@@ -48,6 +48,15 @@ impl GroveDb {
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
+        // A height no Merk can have is refused before a level is counted:
+        // the estimate of a level of grove versions 1 to 5 multiplies by
+        // the height it is given.
+        if let WorstCaseLayerInformation::NumberOfLevels(levels) = primary_layer {
+            cost_return_on_error_no_add!(
+                cost,
+                grovedb_merk::estimated_costs::checked_levels(*levels).map_err(Error::MerkError)
+            );
+        }
         for axis in axes_of_an_indexed_tree(primary_tree_type) {
             let secondary_tree_type = axis_secondary_tree_type(*axis);
             // The row of the longest key, with the longest count and sum
@@ -75,7 +84,9 @@ impl GroveDb {
             );
             cost.hash_node_calls = cost.hash_node_calls.saturating_add(1);
             // A row is a reference that is committed with the hash of its
-            // target: one hash beyond a plain put.
+            // target: one hash beyond a plain put. The estimate of an insert
+            // has that hash itself from grove version 6, so this is one
+            // call over for each axis there, as in the average case.
             cost.hash_node_calls = cost.hash_node_calls.saturating_add(1);
 
             let row_key = KeyInfo::MaxKeySize {

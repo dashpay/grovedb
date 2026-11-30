@@ -6076,6 +6076,18 @@ impl GroveDb {
             just_in_time_value_update::flags_update_answers(update_element_flags_function);
         let mut cost = OperationCost::default();
 
+        // The worst case that is told the tree types is of a grove version
+        // whose writes stop, also for a batch of no operation.
+        if matches!(
+            estimated_costs_type,
+            EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes(_)
+        ) {
+            cost_return_on_error_no_add!(
+                cost,
+                WorstCaseTreeCacheKnownPaths::new_with_tree_types(HashMap::new(), grove_version)
+                    .map(drop)
+            );
+        }
         if ops.is_empty() {
             return Ok(()).wrap_with_cost(cost);
         }

@@ -84,6 +84,11 @@ impl GroveOp {
             .operations
             .average_case
             .average_case_backward_references_fan_out;
+        // An operation that owes no upkeep never asks the model, so a
+        // version of it that is not known is refused here.
+        if let Err(e) = backward_references_ancestor_levels(grove_version) {
+            return Err(e).wrap_with_cost(OperationCost::default());
+        }
         // The derived fan-out charged on top of an op's own model, per the
         // documented shape (see the model in `super`). `None` when the op
         // triggers no bookkeeping or the flag/version leaves it inactive.
@@ -813,6 +818,48 @@ impl GroveOp {
 }
 
 #[cfg(feature = "engine_generic")]
+/// The levels above the Merk a derived write is in that the average case
+/// of the upkeep of backward references has for each subtree it writes.
+///
+/// Dispatches on `operations.average_case.average_case_backward_references_fan_out`:
+/// `1` (V4, V5) is [`backward_references_ancestor_levels_v1`], `2` (V6) is
+/// [`backward_references_ancestor_levels_v2`]. Version `0` (V1..V3) has no
+/// upkeep to estimate, and is given the levels of version 1 as it was
+/// before the versions were told apart here.
+fn backward_references_ancestor_levels(grove_version: &GroveVersion) -> Result<u32, Error> {
+    match grove_version
+        .grovedb_versions
+        .operations
+        .average_case
+        .average_case_backward_references_fan_out
+    {
+        0 | 1 => Ok(backward_references_ancestor_levels_v1()),
+        2 => Ok(backward_references_ancestor_levels_v2()),
+        version => Err(Error::VersionError(
+            GroveVersionError::UnknownVersionMismatch {
+                method: "average_case_backward_references_fan_out".to_string(),
+                known_versions: vec![0, 1, 2],
+                received: version,
+            },
+        )),
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+/// Version 1: a derived write is carried to the root of the grove, and the
+/// average case has a shallow walk above it.
+fn backward_references_ancestor_levels_v1() -> u32 {
+    super::BACKWARD_REFERENCES_AVERAGE_ANCESTOR_LEVELS
+}
+
+#[cfg(feature = "engine_generic")]
+/// Version 2: a derived write stops at the subtree it is in, and the
+/// levels above are a finalize's.
+fn backward_references_ancestor_levels_v2() -> u32 {
+    0
+}
+
+#[cfg(feature = "engine_generic")]
 /// Charge the derived backward-references fan-out (see the model in
 /// `super`): each rewrite is a node load plus a same-size node rewrite
 /// with the family's hash calls, each resolution a node load, and each
@@ -855,29 +902,7 @@ fn add_average_case_backward_references_fan_out(
         .storage_cost
         .added_bytes
         .saturating_add(fan_out.registration_added_bytes);
-    // The levels above the Merk a derived write is in, by the version of
-    // the model. Where a write stops at its own subtree there is none: the
-    // levels above are a finalize's.
-    let ancestor_levels = match grove_version
-        .grovedb_versions
-        .operations
-        .average_case
-        .average_case_backward_references_fan_out
-    {
-        // The model is asked for from version 1 on; version 0 has no
-        // upkeep to estimate and does not come here.
-        0 | 1 => super::BACKWARD_REFERENCES_AVERAGE_ANCESTOR_LEVELS,
-        2 => 0,
-        version => {
-            return Err(Error::VersionError(
-                GroveVersionError::UnknownVersionMismatch {
-                    method: "average_case_backward_references_fan_out".to_string(),
-                    known_versions: vec![0, 1, 2],
-                    received: version,
-                },
-            ))
-        }
-    };
+    let ancestor_levels = backward_references_ancestor_levels(grove_version)?;
     for _ in 0..fan_out.propagations {
         average_case_merk_propagate(layer_element_estimates, grove_version)
             .unwrap_add_cost(cost)
@@ -933,10 +958,9 @@ fn indexed_axes_for_tree_type(tree_type: TreeType) -> Vec<grovedb_element::index
 /// `primary` is the layer of the primary. A row is keyed by the key of its
 /// entry and names it.
 ///
-/// Dispatches on `apply_batch.indexed_mirror_row_key`: `0` (V1..V5) is the
-/// layer of the primary as it is given, so the rows are sized by the keys
-/// it gives; `1` (V6) is a layer of the same entries whose keys are the
-/// longer of those and the key of the entry.
+/// Dispatches on `apply_batch.indexed_mirror_row_key`: `0` (V1..V5) is
+/// [`layer_of_the_rows_of_an_entry_v0`], `1` (V6) is
+/// [`layer_of_the_rows_of_an_entry_v1`].
 fn layer_of_the_rows_of_an_entry(
     primary: &EstimatedLayerInformation,
     entry_key_len: u8,
@@ -947,27 +971,8 @@ fn layer_of_the_rows_of_an_entry(
         .apply_batch
         .indexed_mirror_row_key
     {
-        0 => Ok(EstimatedLayerInformation {
-            tree_type: primary.tree_type,
-            estimated_layer_count: primary.estimated_layer_count,
-            estimated_layer_sizes: primary.estimated_layer_sizes,
-        }),
-        1 => {
-            let of_the_layer = u8::try_from(crate::estimated_costs::layer_key_size(
-                &primary.estimated_layer_sizes,
-            ))
-            .unwrap_or(u8::MAX);
-            Ok(EstimatedLayerInformation {
-                tree_type: primary.tree_type,
-                estimated_layer_count: primary.estimated_layer_count,
-                estimated_layer_sizes:
-                    grovedb_merk::estimated_costs::average_case_costs::EstimatedLayerSizes::AllItems(
-                        of_the_layer.max(entry_key_len),
-                        0,
-                        None,
-                    ),
-            })
-        }
+        0 => Ok(layer_of_the_rows_of_an_entry_v0(primary)),
+        1 => Ok(layer_of_the_rows_of_an_entry_v1(primary, entry_key_len)),
         version => Err(Error::VersionError(
             GroveVersionError::UnknownVersionMismatch {
                 method: "indexed_mirror_row_key".to_string(),
@@ -975,6 +980,43 @@ fn layer_of_the_rows_of_an_entry(
                 received: version,
             },
         )),
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+/// Version 0 (V1..V5): the layer of the primary as it is given, so the rows
+/// are sized by the keys it gives. An entry under a longer key has rows
+/// estimated shorter than they are written.
+fn layer_of_the_rows_of_an_entry_v0(
+    primary: &EstimatedLayerInformation,
+) -> EstimatedLayerInformation {
+    EstimatedLayerInformation {
+        tree_type: primary.tree_type,
+        estimated_layer_count: primary.estimated_layer_count,
+        estimated_layer_sizes: primary.estimated_layer_sizes,
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+/// Version 1 (V6): a layer of the same entries whose keys are the longer
+/// of those the layer of the primary gives and the key of the entry.
+fn layer_of_the_rows_of_an_entry_v1(
+    primary: &EstimatedLayerInformation,
+    entry_key_len: u8,
+) -> EstimatedLayerInformation {
+    let of_the_layer = u8::try_from(crate::estimated_costs::layer_key_size(
+        &primary.estimated_layer_sizes,
+    ))
+    .unwrap_or(u8::MAX);
+    EstimatedLayerInformation {
+        tree_type: primary.tree_type,
+        estimated_layer_count: primary.estimated_layer_count,
+        estimated_layer_sizes:
+            grovedb_merk::estimated_costs::average_case_costs::EstimatedLayerSizes::AllItems(
+                of_the_layer.max(entry_key_len),
+                0,
+                None,
+            ),
     }
 }
 
@@ -1227,29 +1269,61 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
             return Ok(()).wrap_with_cost(cost);
         }
         let on_the_path = cost_return_on_error_no_add!(cost, self.merks_on_the_path(path));
+        let mut appended_trees: HashSet<Vec<u8>> = HashSet::new();
         for (key, tree_type) in appended {
             // SP5: the stop point of the tree, with every subtree above it.
             let mut to_the_tree = on_the_path.clone();
             to_the_tree.push(tree_type);
-            if self.rules.stop_point(&to_the_tree) != path.0.len() + 1 {
+            let stops_at_the_tree = self.rules.stop_point(&to_the_tree) == path.0.len() + 1;
+            // A carry by itself: the finalize's, in full, where the tree
+            // stops at itself, and the batch's where it does not.
+            if matches!(
+                ops_at_path_by_key.get(&key),
+                Some(GroveOp::ReplaceNonMerkTreeRoot { .. })
+            ) {
+                if stops_at_the_tree {
+                    ops_at_path_by_key.remove(&key);
+                }
                 continue;
             }
             let Some(op) = ops_at_path_by_key.remove(&key) else {
                 continue;
             };
-            // A carry by itself is the finalize's, in full.
-            if matches!(op, GroveOp::ReplaceNonMerkTreeRoot { .. }) {
-                continue;
-            }
             let chunk_power = self.append_tree_chunk_power(path, &key, &op);
             // The key an append is filed under for an estimate is as long
             // as the key of its tree.
             let mut tree_path = path.clone();
             tree_path.push(key.clone());
-            let own_work = cost_return_on_error_no_add!(
-                cost,
-                op.average_case_append_that_stops(&tree_path, chunk_power, grove_version)
-            );
+            // What a batch does once for a tree is in the estimate of
+            // its first append.
+            let tree_key = crate::batch::batch_structure::keyless_op_tree_key(&key)
+                .map_or_else(|| key.as_slice().to_vec(), <[u8]>::to_vec);
+            let first_of_its_tree = appended_trees.insert(tree_key);
+            let own_work = if stops_at_the_tree {
+                op.average_case_append_that_stops(
+                    &tree_path,
+                    chunk_power,
+                    first_of_its_tree,
+                    grove_version,
+                )
+            } else {
+                // Under an indexed tree the batch carries the tree into
+                // its element, which is an entry whose rows follow it: the
+                // carry takes the place of the append in its level, once
+                // for a tree however many appends it has.
+                if let Some(carry) = op.carry_of_an_append(chunk_power) {
+                    let tree_key = crate::batch::batch_structure::keyless_op_tree_key(&key)
+                        .map_or_else(|| key.clone(), |bytes| KeyInfo::KnownKey(bytes.to_vec()));
+                    ops_at_path_by_key.entry(tree_key).or_insert(carry);
+                }
+                op.average_case_append_that_is_carried(
+                    &tree_path,
+                    chunk_power,
+                    first_of_its_tree,
+                    grove_version,
+                )
+            };
+            let own_work = cost_return_on_error_no_add!(cost, own_work);
             cost_return_on_error_no_add!(
                 cost,
                 crate::estimated_costs::add_in_full(&mut cost, own_work)
