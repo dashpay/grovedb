@@ -3,16 +3,21 @@
 //! write stops at a stop point and a finalize carries (LigninDB task
 //! GROVE-11, `docs/lignindb/stop-points.md`).
 //!
-//! Grove version 6 is defined and not listed, so the corpus has no trace
-//! of it. Here the streams that the traces of grove version 5 were recorded
-//! from are generated again and applied to two fresh databases of one
-//! engine, one on each grove version. Each step is taken on both or
-//! refused on both, and the root hash after every commit of a block, and at
-//! the end of the stream, is the same for both. On LigninDB the physical
-//! checker reads each store at the end of its stream and finds it sound.
+//! The corpus has the traces of both grove versions, and a test of
+//! `tests/golden.rs` holds the root hashes they record to each other
+//! (`every_root_hash_of_grove_version_6_is_the_one_of_grove_version_5`): 16
+//! bits of each, which is what a line of a trace holds, and all of the ones
+//! written out in full. Here the streams of grove version 5 are generated
+//! again and applied to two fresh databases of one engine, one on each
+//! grove version. Each step is taken on both or refused on both, and the
+//! whole root hash after every commit of a block, and at the end of the
+//! stream, is the same for both. On LigninDB the physical checker reads
+//! each store at the end of its stream and finds it sound.
 //!
 //! Whoever applies a stream on grove version 6 does what an application
-//! does there, and nothing else differs between the two runs:
+//! does there, and nothing else differs between the two runs. This test
+//! makes each finalize itself (`Transactions::apply_alone`), and counts
+//! them:
 //!
 //! - it finalizes the block's transaction before it commits it;
 //! - where an operation is refused because it needs a finalized tree (a
@@ -21,6 +26,12 @@
 //! - where LigninDB refuses a move after the finalize, because a host was
 //!   behind in the moved subtree earlier in the transaction, it commits
 //!   the transaction and applies the move in the next.
+//!
+//! The third is the one thing an engine decides, so the runner of the
+//! corpus, whose traces are to be the same on both engines, has a rule that
+//! does not look at the engine instead: a batch that moves a subtree is the
+//! first write of its transaction (`golden::run`). This test shows what
+//! LigninDB itself asks for: in the streams of the corpus, no such commit.
 //!
 //! What a step that is taken answers and what it costs is not compared
 //! here: grove version 6 charges a write nothing above its stop point, and
@@ -42,7 +53,7 @@ use grovedb_merk::store::lignin::hash::MerkHashRules;
 use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 use lignin_testkit::{
     golden::{plan, run::STACK_BYTES},
-    workload::{Op, Outcome, StreamEngine, Transactions},
+    workload::{stop_points::asks_for_a_finalize, Op, Outcome, StreamEngine, Transactions},
 };
 
 /// How often a run did each of the three things an application does on a
@@ -53,16 +64,6 @@ struct Asked {
     finalizes: usize,
     /// Commits that a move asked for, in the middle of a block.
     commits: usize,
-}
-
-/// Whether `refused` is the refusal of an operation that needs a finalized
-/// tree.
-fn asks_for_a_finalize(refused: &Error) -> bool {
-    match refused {
-        Error::NotFinalized(_) => true,
-        Error::NotSupported(why) => why.contains("finalize"),
-        _ => false,
-    }
 }
 
 /// Whether `refused` is LigninDB's refusal of a move that names a subtree in

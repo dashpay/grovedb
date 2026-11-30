@@ -183,8 +183,25 @@ fn dead_share(bytes: u64, live: u64) -> f64 {
 pub trait Block {
     /// Applies one operation through [`crate::workload::apply()`] and returns
     /// what GroveDB charged for it.
+    ///
+    /// On a grove version whose writes stop at a stop point, an operation
+    /// that is refused because it needs a finalized tree is applied again
+    /// after a finalize of the block, as an application applies it
+    /// ([`crate::workload::apply_finalized`]), and the cost is that of all
+    /// of it.
     fn apply(&mut self, op: &Op, grove_version: &GroveVersion)
         -> Result<OperationCost, BenchError>;
+
+    /// Finalizes the block, and returns what GroveDB charged for it: on a
+    /// grove version whose writes stop at a stop point, what the writes of
+    /// the block left behind is carried to the root of the grove, and a
+    /// commit is refused of a block that was not finalized. Whoever runs a
+    /// block calls it before [`Block::commit`], as work of the block and
+    /// not of its commit. On a grove version whose writes carry to the
+    /// root themselves it does nothing and is charged nothing.
+    fn finalize(&mut self, _grove_version: &GroveVersion) -> Result<OperationCost, BenchError> {
+        Ok(OperationCost::default())
+    }
 
     /// Commits the block.
     fn commit(self) -> Result<(), BenchError>;

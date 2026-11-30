@@ -425,7 +425,12 @@ mod tests {
             let versions = GROVE_VERSIONS.iter().filter(|v| scene.is_for(v));
             versions.map(|v| v.protocol_version).collect()
         };
-        assert_eq!(versions(Scene::PlainDelete), [1, 2, 3, 4, 5]);
+        // Every grove version that is listed, and the first three.
+        let every: Vec<u32> = (GROVE_VERSIONS.iter())
+            .map(|grove_version| grove_version.protocol_version)
+            .collect();
+        assert_eq!(every, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(Scene::PlainDelete), every);
         assert_eq!(versions(Scene::RootDelete), [1, 2, 3]);
 
         const SEEDS: u64 = 4000;

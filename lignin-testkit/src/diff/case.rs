@@ -745,9 +745,12 @@ mod tests {
                 1855usize,
                 "a56907dc731bf1c8b8cb70ebb76ff9e7b3af3b15aac0b37f5fe52d2d9753d5e9",
             ),
+            // A seed takes its grove version among those that are listed:
+            // with six of them this one takes the fourth, where it took
+            // the third of five. The stream is the one it was.
             (
                 0x4c49_474e_494e,
-                3,
+                4,
                 380,
                 "2126dd306b5141c9f2f0022c1904b200f9fcd81d41743fb355c00f4d05a99068",
             ),

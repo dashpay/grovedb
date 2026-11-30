@@ -406,6 +406,34 @@ pub fn apply<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine>(
     }
 }
 
+/// [`apply`], for a caller that keeps the transaction of its block itself
+/// and applies a stream as an application does: where the operation is
+/// refused because it needs a finalized tree, which a grove version whose
+/// writes stop at a stop point does, `transaction` is finalized and the
+/// operation applied again. The cost is that of both applications and of
+/// the finalize between them. Such a caller finalizes its transaction
+/// before it commits it ([`stop_points::finalize`]).
+pub fn apply_finalized<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine>(
+    db: &'db Db<E>,
+    op: &Op,
+    transaction: &Tx<'db, E>,
+    grove_version: &GroveVersion,
+) -> CostResult<Outcome, Error> {
+    let mut cost = OperationCost::default();
+    let applied = apply(db, op, Some(transaction), grove_version).unwrap_add_cost(&mut cost);
+    if !applied
+        .as_ref()
+        .is_err_and(stop_points::asks_for_a_finalize)
+    {
+        return applied.wrap_with_cost(cost);
+    }
+    cost_return_on_error!(
+        &mut cost,
+        stop_points::finalize(db, transaction, grove_version)
+    );
+    apply(db, op, Some(transaction), grove_version).add_cost(cost)
+}
+
 fn free<T>(result: Result<T, Error>) -> CostResult<T, Error> {
     result.wrap_with_cost(OperationCost::default())
 }

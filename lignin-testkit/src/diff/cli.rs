@@ -695,9 +695,17 @@ mod tests {
         let (code, text) = ran("fuzz --cases 3 --jobs 2 --max-ops 60", scratch.path());
         assert_eq!(code, 0, "{text}");
         let lines: Vec<&str> = text.lines().collect();
+        // Every grove version that is listed.
+        let versions: Vec<String> = (grovedb_version::version::GROVE_VERSIONS.iter())
+            .map(|grove_version| grove_version.protocol_version.to_string())
+            .collect();
+        assert_eq!(versions.len(), 6);
         assert_eq!(
             lines[0],
-            "RocksDbEngine against LigninEngine: seed 0x1, 2 at once, grove versions 1 2 3 4 5, 3 cases"
+            format!(
+                "RocksDbEngine against LigninEngine: seed 0x1, 2 at once, grove versions {}, 3 cases",
+                versions.join(" ")
+            )
         );
         let [.., run, held, verdict] = lines[..] else {
             panic!("{text}")

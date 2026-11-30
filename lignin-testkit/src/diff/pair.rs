@@ -837,10 +837,19 @@ fn compared<A: StreamEngine, B: StreamEngine>(
                 // check answers with that write in its block is kept,
                 // and the case is not held to it.
                 let reference_check = (family == Family::TakenBelowPlainDelete).then(|| {
-                    let block = reference_runner.transactions().block();
+                    let transactions = reference_runner.transactions();
+                    let block = transactions.block();
                     let version = case.grove_version;
-                    let checked =
-                        catching(|| reference_db.verify_grovedb(Some(block), true, false, version));
+                    // A verification of the grove is refused of a
+                    // transaction that is not finalized, on a grove
+                    // version whose writes stop. The case ends here, and
+                    // its block is finalized as an application finalizes
+                    // one before it asks.
+                    let checked = catching(|| {
+                        (transactions.finalize(version).unwrap()).and_then(|()| {
+                            reference_db.verify_grovedb(Some(block), true, false, version)
+                        })
+                    });
                     match checked {
                         Ok(Ok(issues)) if issues.is_empty() => ReferenceCheck::Nothing,
                         Ok(Ok(_)) => ReferenceCheck::Places,
@@ -1355,8 +1364,15 @@ mod tests {
     /// behind while the drop is pending: an engine may hide them at the
     /// drop. A subtree that is deleted is looked into once more, and holds
     /// nothing.
+    ///
+    /// The numbers are those of a grove version whose writes carry to the
+    /// root of the grove: there the records a walk reaches after an
+    /// append are those it reaches after the commit. Where a write stops,
+    /// the element of the tree is behind until the finalize, and the walk
+    /// before it reaches less.
     #[test]
     fn what_a_flat_drop_leaves_until_it_is_flushed_is_not_compared() {
+        let case = |ops: Vec<Op>| Case::of(0, &grovedb_version::version::v5::GROVE_V5, ops);
         let records = |ops: Vec<Op>| {
             let run = compared(&case(ops), &rocksdb(), &stand_in(), Stored::Every(1));
             assert_eq!((run.divergence, run.cut_short), (None, None));

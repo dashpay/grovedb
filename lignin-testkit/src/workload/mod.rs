@@ -74,7 +74,7 @@ use grovedb::TreeType;
 use grovedb_version::version::GroveVersion;
 
 pub use self::{
-    apply::{apply, Outcome, Transactions},
+    apply::{apply, apply_finalized, Outcome, Transactions},
     coverage::{Coverage, Operation},
     op::{
         AppendEntry, BatchOp, ChunkIds, Fetch, HandoverBatch, IndexedTree, Op, PartialBatch, Path,
