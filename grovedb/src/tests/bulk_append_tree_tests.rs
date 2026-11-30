@@ -920,6 +920,9 @@ fn test_bulk_transaction_commit() {
         .expect("count outside tx");
     assert_eq!(count_outside, 0);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(tx).unwrap().expect("commit");
 
     // After commit, should see 1
@@ -1424,6 +1427,9 @@ fn test_bulk_batch_with_transaction() {
         .expect("count inside tx");
     assert_eq!(count_inside, 2, "data should be visible inside tx");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit the transaction
     db.commit_transaction(tx).unwrap().expect("commit tx");
 
@@ -2064,6 +2070,9 @@ fn test_bulk_successful_batch_after_failed_batch() {
         .unwrap()
         .expect("second batch should succeed");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit the transaction
     db.commit_transaction(tx)
         .unwrap()

@@ -501,6 +501,7 @@ mod tests {
                     .unwrap()
                     .expect("update child root");
                 }
+                db.finalize(&tx, version).unwrap().expect("the finalize");
                 db.commit_transaction(tx).unwrap().expect("atomic commit");
                 committed_tx.send(()).expect("resume generation");
             });
