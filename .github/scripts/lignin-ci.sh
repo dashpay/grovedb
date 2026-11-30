@@ -577,12 +577,12 @@ corpus-at-pin)
         awk 'FNR == 4 { version = $2 } FNR == 5 { print $2, version; nextfile }' {} +) |
         sort -k 1,1 -k 2,2n | awk '
             { traces[$1]++ }
-            !(($1, $2) in seen) { seen[$1, $2] = 1; versions[$1] = versions[$1] " " $2 }
+            !(($1, $2) in seen) { seen[$1, $2] = 1; versions[$1] = versions[$1] " " $2; several[$1]++ }
             !($1 in listed) { listed[$1] = 1; pins[++count] = $1 }
             END {
                 for (pin = 1; pin <= count; pin++)
-                    printf "%d traces of grove version%s from the engine at %s, all as committed\n",
-                        traces[pins[pin]], versions[pins[pin]], pins[pin]
+                    printf "%d traces of grove version%s%s from the engine at %s, all as committed\n",
+                        traces[pins[pin]], (several[pins[pin]] > 1 ? "s" : ""), versions[pins[pin]], pins[pin]
             }'
     ;;
 
