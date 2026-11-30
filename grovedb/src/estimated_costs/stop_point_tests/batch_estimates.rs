@@ -438,6 +438,14 @@ fn es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itse
                 let finalized = db.finalize(&tx, &GROVE_V6);
                 finalized.value.expect("the finalize");
                 let carried = finalized.cost;
+                // The worst case that is told no tree type is a bound for
+                // the append and the finalize after it together.
+                let together = charged.clone() + carried.clone();
+                assert!(
+                    carried_to_the_root.worse_or_eq_than(&together),
+                    "{case}: with its finalize {together:?}, told no tree type \
+                     {carried_to_the_root:?}"
+                );
                 let average = GroveDb::average_case_finalize(
                     &[known(&tree_path)],
                     &std::collections::HashSet::new(),
@@ -835,16 +843,28 @@ fn es2_the_worst_case_of_a_batch_that_is_told_the_tree_types_is_that_of_the_writ
             // Told no tree type, the worst case cannot tell where a batch
             // stops, and carries to the root of the grove on every grove
             // version: no less in any field, and more by the levels above.
-            let legacy: HashMap<KeyInfoPath, WorstCaseLayerInformation> = layers
-                .keys()
-                .map(|at| {
-                    let count = WorstCaseLayerInformation::MaxElementsNumber(u32::from(elements));
-                    (at.clone(), count)
-                })
-                .collect();
-            let carried = worst_of(ops(), legacy, &GROVE_V6).expect("the batch is estimated");
+            // Each Merk at the count it has, the Merks above the write
+            // among them: this estimate rewrites a node in each.
+            let carried =
+                worst_of(ops(), worst_layers(&shape), &GROVE_V6).expect("the batch is estimated");
             assert!(carried.worse_or_eq_than(&worst), "{case}");
             assert!(carried.seek_count > worst.seek_count, "{case}");
+            // It is a bound for the write that stops and the finalize after
+            // it together: the levels it has above the write are those the
+            // finalize rewrites.
+            let with_its_finalize = {
+                let tx = db.start_transaction();
+                let written = db.apply_batch(ops(), None, Some(&tx), &GROVE_V6);
+                written.value.expect("the batch is applied");
+                let finalized = db.finalize(&tx, &GROVE_V6);
+                finalized.value.expect("the finalize");
+                written.cost + finalized.cost
+            };
+            assert!(
+                carried.worse_or_eq_than(&with_its_finalize),
+                "{case}: the write and its finalize {with_its_finalize:?}, told no tree type \
+                 {carried:?}"
+            );
 
             // A layer above the write says whether it is the primary of an
             // indexed tree: without one the estimate is refused.
