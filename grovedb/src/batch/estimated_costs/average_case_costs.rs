@@ -1225,23 +1225,35 @@ impl AverageCaseTreeCacheKnownPaths {
         })?;
         // A layer gives the size of its flags in 32 bits, and any. The
         // carry of the tree adds the bytes of a node to them in 32 bits:
-        // sizes that leave no room for those are refused, as the estimate
-        // of the nodes of a level refuses them.
-        layer
-            .estimated_layer_sizes
-            .check_sizes()
-            .map_err(Error::MerkError)?;
-        let flags = match layer
+        // sizes that leave no room for those are refused, and those that
+        // are left have room for the bytes of their length.
+        self.sizes_of_a_level_can_be_counted(layer)?;
+        let flags = layer
             .estimated_layer_sizes
             .layered_flags_size()
             .map_err(Error::MerkError)?
-        {
-            None => 0,
-            Some(flags) => flags
-                .checked_add(flags.required_space() as u32)
-                .ok_or(Error::Overflow("overflow for the flags of a host"))?,
-        };
+            .map(|flags| flags + flags.required_space() as u32)
+            .unwrap_or_default();
         Ok((layer.tree_type, flags))
+    }
+
+    /// On a grove version whose writes stop, refuses a layer whose sizes
+    /// leave no room in 32 bits for the bytes of a node, before an
+    /// operation of the level is sized by them: the estimate of the nodes
+    /// of the level refuses such a layer, and comes after the operations.
+    /// On the grove versions before, the sizes are taken as they are
+    /// given.
+    fn sizes_of_a_level_can_be_counted(
+        &self,
+        layer: &EstimatedLayerInformation,
+    ) -> Result<(), Error> {
+        match self.rules.carrier() {
+            Carrier::Write => Ok(()),
+            Carrier::Finalize => layer
+                .estimated_layer_sizes
+                .check_sizes()
+                .map_err(Error::MerkError),
+        }
     }
 
     /// SP5: whether a write of the Merk at `path` stops at that Merk. Under
@@ -1468,6 +1480,11 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                     paths
                 ))
             })
+        );
+
+        cost_return_on_error_no_add!(
+            cost,
+            self.sizes_of_a_level_can_be_counted(layer_element_estimates)
         );
 
         let layer_should_be_empty = layer_element_estimates

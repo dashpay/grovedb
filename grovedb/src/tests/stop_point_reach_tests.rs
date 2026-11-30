@@ -6,7 +6,6 @@
 use std::collections::BTreeSet;
 
 use grovedb_path::SubtreePath;
-use grovedb_storage::StorageBatch;
 use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
 use super::{
@@ -18,7 +17,7 @@ use crate::{
     operations::delete::DeleteOptions,
     query_result_type::QueryResultType,
     reference_path::ReferencePathType,
-    tests::make_empty_grovedb,
+    tests::{make_empty_grovedb, SuiteBatch},
     Element, Error, GroveDb, MaybeTree, PathQuery, Query, SizedQuery, TreeType,
 };
 
@@ -275,7 +274,7 @@ fn the_root_merk_of_an_empty_grove_is_opened_for_a_batch_with_no_node() {
     for grove_version in [&GROVE_V5, &GROVE_V6] {
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
-        let batch = StorageBatch::new();
+        let batch = SuiteBatch::default();
         let merk = db
             .open_batch_transactional_merk_at_path(
                 &batch,

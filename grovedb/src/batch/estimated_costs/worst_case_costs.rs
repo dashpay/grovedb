@@ -929,8 +929,7 @@ pub(in crate::batch) struct WorstCaseTreeCacheKnownPaths {
     /// does (`docs/lignindb/cost-model.md`, ES2). Without them it cannot
     /// tell where that is, since a write under an indexed tree is carried
     /// up to its primary, and it estimates a batch that carries every
-    /// Merk it changes to the root of the grove, on every grove version:
-    /// a bound for one that stops.
+    /// Merk it changes to the root of the grove, on every grove version.
     tree_types: Option<HashMap<KeyInfoPath, TreeType>>,
     /// The primaries of indexed trees whose level was estimated and that
     /// are still to be carried, each by the bytes of its path with its

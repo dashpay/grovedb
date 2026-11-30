@@ -1208,6 +1208,35 @@ fn es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in() {
         );
     }
     with_flags_of(70_000).expect("flags an estimate can count");
+    // So it is one level on: a tree of the plain kind that is an entry of
+    // the primary and holds an MMR. The append stops at its tree, the
+    // batch carries the tree that holds it into its entry, and that carry
+    // is sized by the flags of the primary.
+    let entry = child(&primary, b"tree");
+    let below = child(&entry, b"mmr");
+    let one_level_on = |flags: Option<u32>| {
+        let mut layers = layers.clone();
+        layers
+            .get_mut(&known(&primary))
+            .expect("the layer of the primary")
+            .estimated_layer_sizes = AllSubtrees(4, NoSumTrees, flags);
+        layers.insert(
+            known(&entry),
+            EstimatedLayerInformation {
+                tree_type: TreeType::NormalTree,
+                estimated_layer_count: ApproximateElements(1),
+                estimated_layer_sizes: AllSubtrees(3, NoSumTrees, None),
+            },
+        );
+        let append = QualifiedGroveDbOp::mmr_tree_append_op(below.clone(), vec![1]);
+        average_of(vec![append], layers, &GROVE_V6)
+    };
+    one_level_on(None).expect("the append is estimated");
+    let refused = one_level_on(Some(u32::MAX - 5)).expect_err("flags too long to count");
+    assert!(
+        matches!(refused, Error::MerkError(grovedb_merk::Error::Overflow(_))),
+        "{refused:?}"
+    );
     assert!(
         average.hash_node_calls >= charged.hash_node_calls,
         "charged {charged:?}, average {average:?}"
