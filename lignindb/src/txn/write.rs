@@ -769,7 +769,10 @@ pub enum SubtreeWrite<'a> {
     /// left by another of the batch. The cell of the host points at its
     /// subtrees in the new order where a batch puts the host's node and
     /// states what it hosts in that order ([`Hosted::Set`]), which is its
-    /// caller's to do, in the batch that states the places.
+    /// caller's to do, in the batch that states the places. Of a subtree
+    /// whose Merk has no root the cell points at no root, at whatever
+    /// place: a caller that states only such subtrees anew may leave the
+    /// put of the host's node to a later batch.
     ///
     /// The subtree is entered before the batch, which neither enters nor
     /// drops nor clears it. A batch that moves a subtree states none anew
