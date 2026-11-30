@@ -155,14 +155,14 @@ fn the_recorded_grovedb_cases_give_their_results_on_rocksdb() {
 /// The root hash of a grove that holds exactly `items`, each in the tree
 /// of its first letter, written with no transaction.
 fn root_of<E: Engine>(items: &[&[u8]]) -> [u8; 32] {
-    let grove = Grove::<E>::on(&GROVE_V5);
+    let grove = Grove::<E>::new();
     for item in items {
         let tree = if item[0] == b'a' { A } else { B };
         grove.insert(tree, item, None);
     }
     grove
         .db
-        .root_hash(None, &GROVE_V5)
+        .root_hash(None, version())
         .unwrap()
         .expect("a root")
 }
@@ -172,10 +172,9 @@ fn root_of<E: Engine>(items: &[&[u8]]) -> [u8; 32] {
 /// transaction is open and has written. What each step observed, and what
 /// each call was charged.
 ///
-/// The trace is of writes that carry every Merk they change to the root
-/// of the grove: the transaction reads its own root after each of its
-/// writes, and its commit is a conflict with a write that changed another
-/// tree. So it is made on `GROVE_V5`, by name.
+/// The transaction is finalized before each root hash it reads, which a
+/// grove version whose writes stop asks for and which does nothing on
+/// one whose writes carry to the root of the grove.
 fn mainnet_trace<E: Engine>() -> (Vec<String>, Vec<OperationCost>, Vec<[u8; 32]>) {
     fn root<'db, E: Engine>(
         grove: &'db Grove<E>,
@@ -183,7 +182,10 @@ fn mainnet_trace<E: Engine>() -> (Vec<String>, Vec<OperationCost>, Vec<[u8; 32]>
         costs: &mut Vec<OperationCost>,
         roots: &mut Vec<[u8; 32]>,
     ) -> [u8; 32] {
-        let read = grove.db.root_hash(through, &GROVE_V5);
+        if let Some(transaction) = through {
+            (grove.db.finalize(transaction, version()).unwrap()).expect("the finalize");
+        }
+        let read = grove.db.root_hash(through, version());
         costs.push(read.cost.clone());
         let root = read.unwrap().expect("a root");
         roots.push(root);
@@ -197,12 +199,12 @@ fn mainnet_trace<E: Engine>() -> (Vec<String>, Vec<OperationCost>, Vec<[u8; 32]>
         costs: &mut Vec<OperationCost>,
     ) {
         let item = Element::new_item(key.to_vec());
-        let inserted = (grove.db).insert([tree].as_ref(), key, item, None, through, &GROVE_V5);
+        let inserted = (grove.db).insert([tree].as_ref(), key, item, None, through, version());
         costs.push(inserted.cost.clone());
         inserted.unwrap().expect("an insert");
     }
     let h = |items: &[&[u8]]| root_of::<E>(items);
-    let grove = Grove::<E>::on(&GROVE_V5);
+    let grove = Grove::<E>::new();
     let mut seen = Vec::new();
     let mut costs = Vec::new();
     let mut roots = Vec::new();
@@ -219,7 +221,7 @@ fn mainnet_trace<E: Engine>() -> (Vec<String>, Vec<OperationCost>, Vec<[u8; 32]>
     let own = root(&grove, Some(&t), &mut costs, &mut roots) == h(&[b"a1"]);
     seen.push(format!("2 {none} {own}"));
     // 3. T reads B/b1: it never wrote that node.
-    let read = (grove.db).get([B].as_ref(), b"b1", Some(&t), &GROVE_V5);
+    let read = (grove.db).get([B].as_ref(), b"b1", Some(&t), version());
     costs.push(read.cost.clone());
     let read = read.unwrap().expect("a read through the open transaction");
     seen.push(format!("3 {}", read == Element::new_item(b"b1".to_vec())));
