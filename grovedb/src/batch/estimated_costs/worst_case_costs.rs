@@ -1281,7 +1281,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         path: &KeyInfoPath,
         ops_at_path_by_key: BTreeMap<KeyInfo, GroveOp>,
         _ops_by_qualified_paths: &BTreeMap<Vec<Vec<u8>>, GroveOp>,
-        _batch_apply_options: &BatchApplyOptions,
+        batch_apply_options: &BatchApplyOptions,
         _flags_update: &mut G,
         _split_removal_bytes: &mut SR,
         grove_version: &GroveVersion,
@@ -1385,6 +1385,14 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                     false,
                     grove_version
                 )
+            );
+            // The look that an option of the batch gives a put, on a grove
+            // version whose writes stop.
+            cost += super::look_before_a_put::worst_case_look_by_the_option(
+                &op,
+                &key,
+                batch_apply_options,
+                self.rules.carrier(),
             );
         }
 

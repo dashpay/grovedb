@@ -1483,7 +1483,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         path: &KeyInfoPath,
         ops_at_path_by_key: BTreeMap<KeyInfo, GroveOp>,
         _ops_by_qualified_paths: &BTreeMap<Vec<Vec<u8>>, GroveOp>,
-        _batch_apply_options: &BatchApplyOptions,
+        batch_apply_options: &BatchApplyOptions,
         _flags_update: &mut G,
         _split_removal_bytes: &mut SR,
         grove_version: &GroveVersion,
@@ -1585,6 +1585,18 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                     op.backwards_references(),
                     false,
                     grove_version
+                )
+            );
+            // The look that an option of the batch gives a put, on a grove
+            // version whose writes stop.
+            cost += cost_return_on_error_no_add!(
+                cost,
+                super::look_before_a_put::average_case_look_by_the_option(
+                    &op,
+                    &key,
+                    batch_apply_options,
+                    self.rules.carrier(),
+                    grove_version,
                 )
             );
         }

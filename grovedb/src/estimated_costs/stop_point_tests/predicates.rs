@@ -3,10 +3,13 @@
 //! thing by a predicate of their own (`docs/lignindb/cost-model.md`,
 //! section 16.5, "The estimate of a batch stops where the batch stops").
 //!
-//! The first four tests each hold a place where the estimate decides
-//! otherwise than the apply. Each asserts what the code does today, and
-//! says in its comment what the finding is and what the right answer would
-//! be. The tests after them hold places where the two decide alike.
+//! Some of the tests hold a place where the estimate decides otherwise
+//! than the apply: their comments begin with "FINDING". Each asserts what
+//! the code does today, and says what the finding is and what the right
+//! answer would be. One finding of the read these tests were written for
+//! is put right, and its test holds the answer
+//! (`a_put_that_looks_whether_its_key_is_taken_is_estimated_with_that_look`).
+//! The other tests hold places where the two decide alike.
 
 use std::collections::{HashMap, HashSet};
 
@@ -635,8 +638,7 @@ fn the_removal_of_a_tree_is_estimated_without_the_look_into_it_and_the_cleanup_a
     );
 }
 
-/// FINDING. Which element is read before a put, to see whether its key is
-/// taken.
+/// Which element is read before a put, to see whether its key is taken.
 ///
 /// The apply makes that read for an insert that looks first, and for
 /// every put where the batch is applied with
@@ -646,22 +648,21 @@ fn the_removal_of_a_tree_is_estimated_without_the_look_into_it_and_the_cleanup_a
 /// `execute_ops_on_path` that puts an element). It is a read of the key by
 /// itself: a seek.
 ///
-/// The estimate has it for `GroveOp::InsertIfNotExists` alone. Both tree
-/// caches of an estimate are handed the options and look at none of them.
+/// This was a finding of the read these tests were written for: the
+/// estimate had the look for `GroveOp::InsertIfNotExists` alone, and both
+/// tree caches were handed the options and looked at none of them. One put
+/// under a new key into a Merk with no element, with the option on, is 2
+/// seeks, where the average case had 1; two puts into a Merk the worst
+/// case is told is empty are 4 seeks, where it had 3, and eight are 16,
+/// where it had 9.
 ///
-/// One put under a new key into a Merk with no element, with the option
-/// on: 2 seeks, where the average case has 1. Into a Merk of one element:
-/// 4 and 3. From two elements on the node beside the way has room for the
-/// one seek of one put. The worst case has room for one, and is under two
-/// puts into a Merk it is told is empty: 4 seeks applied and 3 estimated,
-/// and 16 and 9 for eight.
-///
-/// On grove version 5 the levels above the write have room for it.
-///
-/// The right answer is for both estimates to decide as the apply does, by
-/// the option they are handed: a seek for each put that looks first.
+/// On grove version 6 both estimates now decide as the apply does, by the
+/// option they are handed (`batch/estimated_costs/look_before_a_put.rs`):
+/// a seek for each put the option looks for, with the bytes of what can be
+/// under the key. Grove versions 1 to 5 keep the estimate they have, with
+/// no look: there the levels above the write have room for it.
 #[test]
-fn a_put_that_looks_whether_its_key_is_taken_is_estimated_without_that_look() {
+fn a_put_that_looks_whether_its_key_is_taken_is_estimated_with_that_look() {
     let tree = Element::empty_tree();
     let looking = || {
         Some(BatchApplyOptions {
@@ -675,6 +676,23 @@ fn a_put_that_looks_whether_its_key_is_taken_is_estimated_without_that_look() {
             ..Default::default()
         })
     };
+    // The average case of a batch on grove version 5, which estimates no
+    // look for the option.
+    let average_on_v5 =
+        |ops: Vec<QualifiedGroveDbOp>, options: Option<BatchApplyOptions>, layers: &Layers| {
+            GroveDb::estimated_case_operations_for_batch(
+                AverageCaseCostsType(layers.clone()),
+                ops,
+                options,
+                |_cost, _old_flags, _new_flags| Ok(false),
+                |_flags, _removed_key_bytes, _removed_value_bytes| {
+                    Ok((NoStorageRemoval, NoStorageRemoval))
+                },
+                &GROVE_V5,
+            )
+            .cost_as_result()
+            .expect("the average case of grove version 5")
+        };
     for elements in [0u8, 1] {
         let (shape, leaf) = chain(&tree, 2, 1, elements);
         let layers = layers(&shape);
@@ -687,37 +705,72 @@ fn a_put_that_looks_whether_its_key_is_taken_is_estimated_without_that_look() {
         assert_eq!(looked.storage_loaded_bytes, plain.storage_loaded_bytes);
         assert_eq!(looked.hash_node_calls, plain.hash_node_calls);
         assert_eq!(looked.storage_cost, plain.storage_cost);
-        // The estimate is the same with the option and without.
+        // The estimate with the option is the estimate without it and the
+        // look: a seek, and the bytes of the key and of an element like the
+        // one that is put, as an insert that looks first is estimated.
+        let without = average_of(one(), None, &layers).expect("the average case");
         let average = average_of(one(), looking(), &layers).expect("the average case");
+        let item_len = item().serialized_size(&GROVE_V6).expect("a size") as u64;
+        assert_eq!(average.seek_count, without.seek_count + 1);
         assert_eq!(
-            average,
-            average_of(one(), None, &layers).expect("the average case")
+            average.storage_loaded_bytes,
+            without.storage_loaded_bytes + key(200).len() as u64 + item_len
         );
-        assert_eq!(average.seek_count, plain.seek_count);
-        assert_eq!(short_in(&average, &looked), ["seeks"]);
-        // The worst case of one put has room for it.
+        assert_eq!(average.hash_node_calls, without.hash_node_calls);
+        assert_eq!(average.storage_cost, without.storage_cost);
+        // Without the look the estimate was a seek under the charge.
+        assert_eq!(short_in(&without, &looked), ["seeks"]);
+        assert!(
+            short_in(&average, &looked).is_empty(),
+            "{looked:?} {average:?}"
+        );
+        // Grove version 5 estimates the same with the option and without.
+        assert_eq!(
+            average_on_v5(one(), looking(), &layers),
+            average_on_v5(one(), None, &layers)
+        );
+        // The worst case of one put holds, with the look.
         let worst = worst_of(one(), looking(), &layers, u32::from(elements)).expect("the worst");
         assert!(short_in(&worst, &looked).is_empty(), "{looked:?} {worst:?}");
+        let worst_without = worst_of(one(), None, &layers, u32::from(elements)).expect("the worst");
+        assert_eq!(worst.seek_count, worst_without.seek_count + 1);
+        assert_eq!(
+            worst.storage_loaded_bytes,
+            worst_without.storage_loaded_bytes
+                + key(200).len() as u64
+                + u64::from(MERK_BIGGEST_VALUE_SIZE)
+        );
 
         // The option that keeps a put from a tree reads through the node
-        // the write loads all the same: nothing more is charged.
+        // the write loads all the same: nothing more is charged, and
+        // nothing more is estimated.
         assert_eq!(applied(&db, one(), not_over_a_tree()), plain);
+        assert_eq!(
+            average_of(one(), not_over_a_tree(), &layers).expect("the average case"),
+            without
+        );
 
-        // An insert that looks first is estimated with its look.
+        // An insert that looks first is estimated with its look, once: the
+        // option adds no second look to it.
         let first = QualifiedGroveDbOp::insert_if_not_exists_op(leaf.clone(), key(200), item());
         let charged = applied(&db, vec![first.clone()], None);
-        let average = average_of(vec![first], None, &layers).expect("the average case");
+        let average = average_of(vec![first.clone()], None, &layers).expect("the average case");
         assert!(
             short_in(&average, &charged).is_empty(),
             "{charged:?} {average:?}"
         );
+        assert_eq!(
+            average_of(vec![first], looking(), &layers).expect("the average case"),
+            average
+        );
     }
 
     // Several puts into a Merk with no element: the worst case that is told
-    // the tree types is under them, by a seek for each put but one.
+    // the tree types has a seek for the look of each, and holds. Without
+    // the look it was under them by a seek for each put but one.
     let (shape, leaf) = chain(&tree, 2, 1, 0);
     let layers = layers(&shape);
-    for (puts, seeks, estimated) in [(2u8, 4, 3), (8, 16, 9)] {
+    for (puts, seeks, without_the_look) in [(2u8, 4, 3), (8, 16, 9)] {
         let ops = || -> Vec<QualifiedGroveDbOp> {
             (0..puts)
                 .map(|number| put(&leaf, &key(100 + number * 13), item()))
@@ -727,13 +780,16 @@ fn a_put_that_looks_whether_its_key_is_taken_is_estimated_without_that_look() {
         let charged = applied(&db, ops(), looking());
         let worst = worst_of(ops(), looking(), &layers, 0).expect("the worst case");
         let case = format!("{puts} puts: applied {charged:?}, worst {worst:?}");
-        assert_eq!(short_in(&worst, &charged), ["seeks"], "{case}");
+        assert!(short_in(&worst, &charged).is_empty(), "{case}");
+        assert_eq!(charged.seek_count, seeks, "{case}");
         assert_eq!(
-            (charged.seek_count, worst.seek_count),
-            (seeks, estimated),
+            worst.seek_count,
+            without_the_look + u32::from(puts),
             "{case}"
         );
-        // Without the option it holds.
+        // Without the option the estimate is what it was, and holds.
+        let worst = worst_of(ops(), None, &layers, 0).expect("the worst case");
+        assert_eq!(worst.seek_count, without_the_look, "{case}");
         let charged = applied(&db, ops(), None);
         assert!(short_in(&worst, &charged).is_empty(), "{case}");
     }
