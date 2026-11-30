@@ -48,11 +48,10 @@ impl GroveDb {
     /// short. A caller that does not know gives every one, and is a byte
     /// over for those that are not.
     ///
-    /// Visible in the crate and no further until the grove version is
-    /// listed: the change that builds finalize calls it, and makes it
-    /// public for a caller that estimates one.
-    #[allow(dead_code)]
-    pub(crate) fn average_case_finalize(
+    /// It is the estimate of the finalize by itself. A write is estimated
+    /// by itself too, with no level above its stop point: a caller that
+    /// estimates writes and the finalize after them adds the two.
+    pub fn average_case_finalize(
         stop_points: &[KeyInfoPath],
         wrapped: &HashSet<KeyInfoPath>,
         paths: &HashMap<KeyInfoPath, EstimatedLayerInformation>,
