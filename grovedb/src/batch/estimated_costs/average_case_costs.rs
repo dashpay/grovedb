@@ -11,6 +11,8 @@ use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
 };
 #[cfg(feature = "engine_generic")]
+use grovedb_merk::cost_model::{Carrier, PropagationCostModel};
+#[cfg(feature = "engine_generic")]
 use grovedb_merk::estimated_costs::average_case_costs::{
     add_average_case_get_merk_node, add_average_case_merk_has_value, average_case_merk_propagate,
     EstimatedLayerInformation,
@@ -948,7 +950,6 @@ fn indexed_mirror_entry_read_node_fetches_v1(levels: u32) -> u32 {
 
 #[cfg(feature = "engine_generic")]
 /// Cache for subtree paths for average case scenario costs.
-#[derive(Default)]
 pub(in crate::batch) struct AverageCaseTreeCacheKnownPaths {
     paths: HashMap<KeyInfoPath, EstimatedLayerInformation>,
     cached_merks: HashMap<KeyInfoPath, TreeType>,
@@ -958,6 +959,10 @@ pub(in crate::batch) struct AverageCaseTreeCacheKnownPaths {
     /// The axes each pending path maintains, so the emitted op carries one
     /// entry per axis exactly as a real apply would.
     pending_cidx_axes: HashMap<Vec<Vec<u8>>, Vec<grovedb_element::indexed::IndexAxis>>,
+    /// The rules by which a batch of the grove version that is estimated
+    /// carries what it changes. Where its writes stop, the estimate stops
+    /// where the batch does (`docs/lignindb/cost-model.md`, ES2).
+    rules: PropagationCostModel,
 }
 
 #[cfg(feature = "engine_generic")]
@@ -965,13 +970,45 @@ impl AverageCaseTreeCacheKnownPaths {
     /// Updates the cache to the default setting with the given subtree paths
     pub(in crate::batch) fn new_with_estimated_layer_information(
         paths: HashMap<KeyInfoPath, EstimatedLayerInformation>,
-    ) -> Self {
-        AverageCaseTreeCacheKnownPaths {
+        grove_version: &GroveVersion,
+    ) -> Result<Self, Error> {
+        Ok(AverageCaseTreeCacheKnownPaths {
             paths,
             cached_merks: HashMap::default(),
             pending_cidx_secondary: HashSet::default(),
             pending_cidx_axes: HashMap::default(),
+            rules: crate::propagation::rules(grove_version)?,
+        })
+    }
+
+    /// The tree type of every subtree on the way to the one at `path`, the
+    /// root Merk first and that subtree last, as the layers of the estimate
+    /// give them. A stop point is worked out from them (SP5), so an
+    /// estimate that stops is given the layer of every subtree above a
+    /// Merk it estimates, as an estimate that carries to the root is.
+    fn merks_on_the_path(&self, path: &KeyInfoPath) -> Result<Vec<TreeType>, Error> {
+        let mut on_the_path = Vec::with_capacity(path.0.len() + 1);
+        // The root Merk has no host, and is a tree of the plain kind.
+        on_the_path.push(TreeType::NormalTree);
+        for depth in 1..=path.0.len() {
+            let above = KeyInfoPath(path.0[..depth].to_vec());
+            let layer = self.paths.get(&above).ok_or_else(|| {
+                Error::PathNotFoundInCacheForEstimatedCosts(format!(
+                    "the layer of a subtree on the path of a write that stops, which says                      whether it is the primary of an indexed tree: {}",
+                    above.0.iter().map(|k| hex::encode(k.as_slice())).join("/")
+                ))
+            })?;
+            on_the_path.push(layer.tree_type);
         }
+        Ok(on_the_path)
+    }
+
+    /// SP5: whether a write of the Merk at `path` stops at that Merk. Under
+    /// an indexed tree it does not: the batch carries it up to the primary
+    /// of the outermost one.
+    fn stops_at(&self, path: &KeyInfoPath) -> Result<bool, Error> {
+        let on_the_path = self.merks_on_the_path(path)?;
+        Ok(self.rules.stop_point(&on_the_path) == path.0.len())
     }
 }
 
@@ -984,6 +1021,21 @@ impl fmt::Debug for AverageCaseTreeCacheKnownPaths {
 
 #[cfg(feature = "engine_generic")]
 impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
+    fn stops_at_stop_points(&self) -> bool {
+        self.rules.carrier() == Carrier::Finalize
+    }
+
+    /// ES2: nothing is added for the stop itself. The hash of the root is
+    /// among the hashes of the level, and the mark is free.
+    fn leave_at_stop_point(
+        &mut self,
+        path: &KeyInfoPath,
+        _root: &RootHashKeyAndAggregateData,
+        _axes: &Option<Vec<crate::propagation::LeftAxis>>,
+    ) -> CostResult<bool, Error> {
+        self.stops_at(path).wrap_with_cost(OperationCost::default())
+    }
+
     /// Report a secondary mirror for layers that are indexed primaries, so the
     /// bubble-up emits `ReplaceAggregateIndexedTreeRootKeys` — the op a real
     /// `apply_batch` produces — instead of a plain `ReplaceTreeRootKey`. The

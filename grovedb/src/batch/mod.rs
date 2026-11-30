@@ -6088,8 +6088,12 @@ impl GroveDb {
                         ops,
                         update_element_flags_function,
                         split_removal_bytes_function,
-                        AverageCaseTreeCacheKnownPaths::new_with_estimated_layer_information(
-                            estimated_layer_information
+                        cost_return_on_error_no_add!(
+                            cost,
+                            AverageCaseTreeCacheKnownPaths::new_with_estimated_layer_information(
+                                estimated_layer_information,
+                                grove_version
+                            )
                         ),
                         grove_version
                     )

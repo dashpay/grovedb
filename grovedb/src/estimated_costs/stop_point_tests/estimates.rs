@@ -41,7 +41,7 @@ use crate::{
 const LONGEST_RECORD_OF_THE_BIGGEST_VALUE: u64 =
     65_535 + 64 + 64 + 27 + 2 * (1 + 1 + 255 + 32 + 2 + 27);
 
-fn known(path: &[Vec<u8>]) -> KeyInfoPath {
+pub(super) fn known(path: &[Vec<u8>]) -> KeyInfoPath {
     KeyInfoPath::from_known_owned_path(path.to_vec())
 }
 
@@ -337,7 +337,7 @@ fn layer_of_elements(tree_type: TreeType, count: u8, like: &Element) -> Estimate
 /// The two estimates of the write that puts `added` under a new key of the
 /// Merk at `leaf`, which holds `elements` elements like `like`: its open
 /// and its own level.
-fn write_estimates(
+pub(super) fn write_estimates(
     leaf: &[Vec<u8>],
     tree_type: TreeType,
     elements: u8,
@@ -507,7 +507,7 @@ fn sum_trees_of(tree_type: TreeType) -> EstimatedSumTrees {
 }
 
 /// The layers of every Merk of `shape`, as its trees and elements are.
-fn layers(shape: &Shape) -> HashMap<KeyInfoPath, EstimatedLayerInformation> {
+pub(super) fn layers(shape: &Shape) -> HashMap<KeyInfoPath, EstimatedLayerInformation> {
     let mut paths: Vec<Path> = shape.trees.iter().map(|(at, _)| at.clone()).collect();
     paths.push(Path::new());
     paths
@@ -570,7 +570,7 @@ fn wrapped(shape: &Shape) -> HashSet<KeyInfoPath> {
         .collect()
 }
 
-fn worst_layers(shape: &Shape) -> HashMap<KeyInfoPath, WorstCaseLayerInformation> {
+pub(super) fn worst_layers(shape: &Shape) -> HashMap<KeyInfoPath, WorstCaseLayerInformation> {
     layers(shape)
         .into_keys()
         .map(|at| {
