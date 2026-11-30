@@ -98,10 +98,11 @@
 //!
 //! **This version is not in [`GROVE_VERSIONS`](super::GROVE_VERSIONS) yet**,
 //! so `GroveVersion::latest()` is still version 5. The slots above decide
-//! what is charged and estimated. What a write does is decided by the code
-//! that applies it, and that code still carries every write to the root:
-//! stop points and finalize are built by a later change, which lists this
-//! version when a write stops where this version charges it.
+//! what is charged and estimated, and what a write does follows
+//! `cost_model.propagation`: on this version a write stops at its stop
+//! points, a finalize carries from there, and a batch is estimated as one
+//! that stops (`docs/lignindb/stop-points.md`). It is listed by the change
+//! that moves the tests which name no version and records its corpus.
 
 use super::{
     grovedb_versions::{
