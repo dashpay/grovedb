@@ -454,16 +454,11 @@ mod tests {
     /// The listed grove versions: those whose writes carry to the root of
     /// the grove, and grove version 6, the last of them, whose writes stop.
     fn defined_versions() -> impl Iterator<Item = &'static GroveVersion> {
-        let listed = GROVE_VERSIONS.iter();
-        assert!(std::ptr::eq(
-            listed.clone().last().expect("a listed version"),
-            &GROVE_VERSIONS[5]
-        ));
         assert_eq!(
-            GROVE_VERSIONS[5].protocol_version,
-            GROVE_V6.protocol_version
+            GROVE_VERSIONS.last().map(|last| last.protocol_version),
+            Some(GROVE_V6.protocol_version)
         );
-        listed
+        GROVE_VERSIONS.iter()
     }
 
     fn seeks(seek_count: u32) -> OperationCost {
