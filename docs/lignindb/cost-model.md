@@ -1339,7 +1339,7 @@ The tests run on the engine the suite is built for, on RocksDB and on LigninDB a
 | ES3: the longest record is that of a node with no aggregates | `es3_a_worst_case_finalize_in_one_merk_bounds_every_changed_node`, `es3_the_estimate_of_a_finalize_is_its_seeks_its_bytes_and_its_hashes_in_full_merks`, and 2 more `es3_` tests |
 | ES3: the worst-case finalize looks at what it is told before it finds no mark | `es3_a_finalize_that_finds_no_mark_is_estimated_at_no_cost_whatever_it_is_told` |
 
-**The faults of the estimate of a batch.** With the second part of GROVE-11, 38 faults more were planted, one at a time, in the estimates of a batch on grove version 6 and in what that part changed beside them, each run with the tests of `grovedb/src/estimated_costs/stop_point_tests/batch_estimates.rs` and of stop points that are to notice it (`cargo test -p grovedb --lib`, on RocksDB). A fault counts as caught only when a test fails by name. All 38 are caught. One of them is a fault of grove versions 4 and 5: the record of a flat drop made by itself and added up to the most a field holds, where those versions count on in the cost of the level. The second column has the tests that fail, or the first two of them.
+**The faults of the estimate of a batch.** With the second part of GROVE-11, 43 faults more were planted, one at a time, in the estimates of a batch on grove version 6 and in what that part changed beside them, each run with the tests of `grovedb/src/estimated_costs/stop_point_tests/batch_estimates.rs` and of stop points that are to notice it (`cargo test -p grovedb --lib`, on RocksDB). A fault counts as caught only when a test fails by name. All 43 are caught. One of them is a fault of grove versions 4 and 5: the record of a flat drop made by itself and added up to the most a field holds, where those versions count on in the cost of the level. The second column has the tests that fail, or the first two of them.
 
 | Fault | Tests that fail |
 | --- | --- |
@@ -1357,6 +1357,9 @@ The tests run on the engine the suite is built for, on RocksDB and on LigninDB a
 | The leaf a push into an MMR reads is taken no longer than the longest value of a worst case | `es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself`; `es2_the_worst_case_of_an_append_holds_at_the_smallest_epoch_and_for_a_long_value` |
 | An append that stops asks for the layer of the Merk that holds its tree | `es2_several_appends_to_one_tree_are_estimated_with_what_the_batch_does_once` |
 | The sizes of the layer of a host are not checked before the flags of a carried tree are sized | `es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in` |
+| The estimate of an append to a commitment tree takes a model that is not known | `es2_a_version_of_a_model_that_is_not_known_is_refused_where_an_estimate_stops` |
+| A carried append to a bulk append tree is filed with no carry of its tree | `es2_an_append_to_each_kind_of_flat_tree_under_an_indexed_tree_has_its_carry_once` |
+| A carry of a flat tree that a caller writes is estimated where the tree stops at itself | `es2_a_carry_of_a_flat_tree_that_a_caller_writes_is_taken_as_the_batch_would_make_it` |
 | A carried append is estimated without the open of the Merk its element is read in | `es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in` |
 | An append under an indexed tree is estimated without the carry of its tree | `es2_an_append_under_an_indexed_tree_is_estimated_with_the_carry_into_its_entry`; `es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree` |
 | The carry of an appended tree is filed under the bytes that name its key | `es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree` |
@@ -1365,6 +1368,8 @@ The tests run on the engine the suite is built for, on RocksDB and on LigninDB a
 | The worst case of a finalize has no put of the root key record of the root Merk | `es3_a_finalize_in_the_root_merk_puts_its_root_key_record_below_the_root` |
 | The rows of an entry are sized by the keys of the layer alone on grove version 6 | `es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimated_by_itself` |
 | The worst case of the rows has one axis for a tree that names its axes | `es2_the_worst_case_of_the_rows_of_an_indexed_tree_has_every_axis_the_tree_can_have` |
+| An appended tree in a level the batch carries is no entry whose rows are written | `es2_an_append_in_a_level_that_the_batch_carries_has_the_rows_of_its_entry` |
+| Each append to one tree in a level the batch carries is an entry of its own | `es2_an_append_in_a_level_that_the_batch_carries_has_the_rows_of_its_entry` |
 | The worst case of the rows multiplies by a height no Merk can have | `es2_the_worst_case_of_the_rows_of_an_indexed_tree_has_every_axis_the_tree_can_have` |
 | The keys of a layer are those of three kinds on grove version 6 | `es2_the_reads_of_a_touched_entry_are_sized_by_the_keys_of_any_kind_its_layer_names` |
 | The average case of the upkeep of backward references keeps its levels above on grove version 6 | `es2_the_upkeep_of_backward_references_has_no_level_above_the_merks_it_writes` |
