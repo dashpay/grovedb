@@ -4238,6 +4238,7 @@ mod tests {
     fn a_cost_is_of_the_family_by_the_seeks_the_bytes_loaded_and_the_subtrees_opened() {
         let step = |seeks: u32, loaded: u64, hashes: u32, removed: u32| {
             Step {
+            before: Vec::new(),
             cost: OperationCost {
                 seek_count: seeks,
                 storage_loaded_bytes: loaded,

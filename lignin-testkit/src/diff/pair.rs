@@ -106,6 +106,10 @@ pub enum Stored {
 /// What two engines can differ in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Part {
+    /// What the runner did before the operation, on a grove version whose
+    /// writes stop: a finalize, a commit before a move, a first application
+    /// that was refused, each with its cost and its root hash or error.
+    Before,
     /// The `OperationCost` of the operation.
     Cost,
     /// The value the operation returned.
@@ -135,6 +139,7 @@ impl Part {
     /// The name of the part in a report.
     pub fn name(self) -> &'static str {
         match self {
+            Part::Before => "what was made before the operation",
             Part::Cost => "cost",
             Part::Result => "result",
             Part::Error => "error",
@@ -517,12 +522,16 @@ pub fn differences(reference: &Step, candidate: &Step) -> Vec<Part> {
     // Every field by name, so that a field a step gains is compared or
     // does not compile.
     let Step {
+        before,
         cost,
         outcome,
         root_hash,
         proof,
     } = reference;
     let mut parts = Vec::new();
+    if *before != candidate.before {
+        parts.push(Part::Before);
+    }
     if *cost != candidate.cost {
         parts.push(Part::Cost);
     }
@@ -1671,6 +1680,7 @@ mod tests {
             step.proof.as_mut().expect("a proof")
         }
         let step = || Step {
+            before: Vec::new(),
             cost: OperationCost::default(),
             outcome: Outcome::Returned(Value::Element(vec![1])),
             root_hash: Some([1; 32]),

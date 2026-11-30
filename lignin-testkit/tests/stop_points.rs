@@ -133,18 +133,20 @@ fn run_of<E: StreamEngine>(
         if matches!(op, Op::Commit) {
             finalize(&db, &transactions, grove_version)?;
         }
-        let mut applied = transactions.apply(op, grove_version).unwrap();
+        let mut applied = transactions.apply_alone(op, grove_version).unwrap();
         if applied.as_ref().is_err_and(asks_for_a_finalize) {
             finalize(&db, &transactions, grove_version)?;
             asked.finalizes += 1;
-            applied = transactions.apply(op, grove_version).unwrap();
+            applied = transactions.apply_alone(op, grove_version).unwrap();
         }
         if applied.as_ref().is_err_and(asks_for_the_next_transaction) {
             finalize(&db, &transactions, grove_version)?;
-            (transactions.apply(&Op::Commit, grove_version).unwrap())
-                .map_err(|error| format!("the commit before the move of step {step}: {error}"))?;
+            (transactions
+                .apply_alone(&Op::Commit, grove_version)
+                .unwrap())
+            .map_err(|error| format!("the commit before the move of step {step}: {error}"))?;
             asked.commits += 1;
-            applied = transactions.apply(op, grove_version).unwrap();
+            applied = transactions.apply_alone(op, grove_version).unwrap();
         }
         match &applied {
             Ok(Outcome::EndOfBlock) => committed(&mut roots)?,
@@ -156,8 +158,10 @@ fn run_of<E: StreamEngine>(
         refused.push(applied.err().map(|error| format!("{error:?}")));
     }
     finalize(&db, &transactions, grove_version)?;
-    (transactions.apply(&Op::Commit, grove_version).unwrap())
-        .map_err(|error| format!("the last commit: {error}"))?;
+    (transactions
+        .apply_alone(&Op::Commit, grove_version)
+        .unwrap())
+    .map_err(|error| format!("the last commit: {error}"))?;
     committed(&mut roots)?;
     drop(transactions);
     checked(&db, grove_version)?;

@@ -26,6 +26,19 @@
 //! [`Transactions`] does all of this for a caller that has no reason to do
 //! it itself.
 //!
+//! # A grove version whose writes stop
+//!
+//! From grove version 6 a write stops at a stop point, and a commit is
+//! refused of a transaction that `GroveDb::finalize` has not carried to the
+//! root of the grove (`docs/lignindb/stop-points.md`). [`apply`] finalizes
+//! nothing: it is one call of GroveDB. [`Transactions::apply`] does what an
+//! application does there, so that a stream applies on such a grove version
+//! as it does on the ones before: it finalizes the block's transaction
+//! before it commits it, and where an operation is refused because it needs
+//! a finalized tree it finalizes and applies the operation again.
+//! [`Transactions::apply_alone`] is for a caller that makes its finalizes
+//! itself, as the runner of the golden corpus does to record each of them.
+//!
 //! # Storage-flag callbacks
 //!
 //! GroveDB takes two callbacks with a batch, and Drive passes them with
@@ -122,7 +135,7 @@ use super::pinned::Savepoints as _;
 // The one engine there is where `GroveDb` is not generic over its engine.
 #[cfg(not(grovedb_engine_seam))]
 use super::pinned::Upstream as E;
-use super::pinned::{Db, DefaultEngine, StreamEngine, Tx, TxArg};
+use super::pinned::{stop_points, Db, DefaultEngine, StreamEngine, Tx, TxArg};
 
 // The RocksDB engine's transactions say what they are themselves.
 #[cfg(grovedb_engine_seam)]
@@ -479,12 +492,75 @@ impl<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine> Transactions<'db, E> {
         self.snapshot.as_ref()
     }
 
-    /// Applies one operation.
+    /// Applies one operation as an application does.
+    ///
+    /// On a grove version whose writes carry to the root of the grove this
+    /// is [`Self::apply_alone`]. On one whose writes stop at a stop point
+    /// ([`stop_points::writes_stop`]) it also finalizes the block's
+    /// transaction: before the commit of the block, and where the operation
+    /// is refused because it needs a finalized tree, after which the
+    /// operation is applied again. The cost is that of everything it did:
+    /// of an [`Op::Commit`], the finalize and the commit, and of an
+    /// operation that was applied again, both applications and the
+    /// finalize between them.
+    ///
+    /// A commit that fails is the error returned, and the next block has
+    /// started all the same. So it has after a finalize that failed before
+    /// a commit: the error returned is the finalize's, and the block is
+    /// given up.
+    pub fn apply(&mut self, op: &Op, grove_version: &GroveVersion) -> CostResult<Outcome, Error> {
+        let mut cost = OperationCost::default();
+        let stops = cost_return_on_error_no_add!(cost, stop_points::writes_stop(grove_version));
+        if !stops {
+            return self.apply_alone(op, grove_version);
+        }
+        if matches!(op, Op::Commit) {
+            let finalized = self.finalize(grove_version).unwrap_add_cost(&mut cost);
+            let committed = self
+                .apply_alone(op, grove_version)
+                .unwrap_add_cost(&mut cost);
+            // A commit after a finalize that failed is refused, and ends
+            // the block: what went wrong is the finalize.
+            return finalized.and(committed).wrap_with_cost(cost);
+        }
+        let applied = self
+            .apply_alone(op, grove_version)
+            .unwrap_add_cost(&mut cost);
+        if !applied
+            .as_ref()
+            .is_err_and(stop_points::asks_for_a_finalize)
+        {
+            return applied.wrap_with_cost(cost);
+        }
+        cost_return_on_error!(&mut cost, self.finalize(grove_version));
+        self.apply_alone(op, grove_version).add_cost(cost)
+    }
+
+    /// Finalizes the block's transaction: every subtree that a write of it
+    /// stopped at is carried to the root of the grove. Nothing, for
+    /// nothing, on a grove version whose writes carry there themselves.
+    pub fn finalize(&self, grove_version: &GroveVersion) -> CostResult<(), Error> {
+        stop_points::finalize(self.db, self.block(), grove_version)
+    }
+
+    /// Whether the block's transaction is finalized: no write of it has
+    /// stopped at a stop point since its last finalize. A root hash, a
+    /// proof and a commit are refused of one that is not.
+    pub fn is_finalized(&self) -> Result<bool, Error> {
+        stop_points::is_finalized(self.db, self.block())
+    }
+
+    /// Applies one operation, and finalizes nothing: one call of GroveDB,
+    /// and what its outcome asks of the caller of [`apply`].
     ///
     /// The cost of an [`Op::Commit`] is the cost of the commit. A commit
     /// that fails is the error returned, and the next block has started all
     /// the same.
-    pub fn apply(&mut self, op: &Op, grove_version: &GroveVersion) -> CostResult<Outcome, Error> {
+    pub fn apply_alone(
+        &mut self,
+        op: &Op,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Outcome, Error> {
         let transaction = match op {
             Op::Transaction(TransactionOp::SnapshotRead(_)) => match &self.snapshot {
                 Some(snapshot) => snapshot,
