@@ -64,7 +64,7 @@ use grovedb_storage::{
     prefix::build_prefix,
     Error as StorageError, FlatStore, RawIterator,
 };
-use grovedb_version::version::GroveVersion;
+use grovedb_version::version::{v5::GROVE_V5, GroveVersion, GROVE_VERSIONS};
 use lignindb::{txn::Subtree, Db, Options};
 
 use self::cases::{Grove, A, B};
@@ -78,6 +78,19 @@ type Lignin = GroveDb<LigninEngine>;
 
 fn version() -> &'static GroveVersion {
     GroveVersion::latest()
+}
+
+/// The grove versions whose writes carry every Merk they change into
+/// the element that hosts it, up to the root of the grove: the listed
+/// ones up to `GROVE_V5`, which is named. From grove version 6 a write
+/// stops at a stop point and a finalize carries
+/// (`docs/lignindb/stop-points.md`). A test that holds the numbers, the
+/// conflicts or the pages of writes that carry is run on these.
+fn carrying() -> impl Iterator<Item = &'static GroveVersion> + Clone {
+    let last = GROVE_V5.protocol_version;
+    GROVE_VERSIONS
+        .iter()
+        .filter(move |version| version.protocol_version <= last)
 }
 
 const ROOT: SubtreePath<'static, [u8; 0]> = SubtreePath::empty();
@@ -142,14 +155,14 @@ fn the_recorded_grovedb_cases_give_their_results_on_rocksdb() {
 /// The root hash of a grove that holds exactly `items`, each in the tree
 /// of its first letter, written with no transaction.
 fn root_of<E: Engine>(items: &[&[u8]]) -> [u8; 32] {
-    let grove = Grove::<E>::new();
+    let grove = Grove::<E>::on(&GROVE_V5);
     for item in items {
         let tree = if item[0] == b'a' { A } else { B };
         grove.insert(tree, item, None);
     }
     grove
         .db
-        .root_hash(None, version())
+        .root_hash(None, &GROVE_V5)
         .unwrap()
         .expect("a root")
 }
@@ -158,6 +171,11 @@ fn root_of<E: Engine>(items: &[&[u8]]) -> [u8; 32] {
 /// heights 32326 to 32328: a write with no transaction lands while a write
 /// transaction is open and has written. What each step observed, and what
 /// each call was charged.
+///
+/// The trace is of writes that carry every Merk they change to the root
+/// of the grove: the transaction reads its own root after each of its
+/// writes, and its commit is a conflict with a write that changed another
+/// tree. So it is made on `GROVE_V5`, by name.
 fn mainnet_trace<E: Engine>() -> (Vec<String>, Vec<OperationCost>, Vec<[u8; 32]>) {
     fn root<'db, E: Engine>(
         grove: &'db Grove<E>,
@@ -165,7 +183,7 @@ fn mainnet_trace<E: Engine>() -> (Vec<String>, Vec<OperationCost>, Vec<[u8; 32]>
         costs: &mut Vec<OperationCost>,
         roots: &mut Vec<[u8; 32]>,
     ) -> [u8; 32] {
-        let read = grove.db.root_hash(through, version());
+        let read = grove.db.root_hash(through, &GROVE_V5);
         costs.push(read.cost.clone());
         let root = read.unwrap().expect("a root");
         roots.push(root);
@@ -179,12 +197,12 @@ fn mainnet_trace<E: Engine>() -> (Vec<String>, Vec<OperationCost>, Vec<[u8; 32]>
         costs: &mut Vec<OperationCost>,
     ) {
         let item = Element::new_item(key.to_vec());
-        let inserted = (grove.db).insert([tree].as_ref(), key, item, None, through, version());
+        let inserted = (grove.db).insert([tree].as_ref(), key, item, None, through, &GROVE_V5);
         costs.push(inserted.cost.clone());
         inserted.unwrap().expect("an insert");
     }
     let h = |items: &[&[u8]]| root_of::<E>(items);
-    let grove = Grove::<E>::new();
+    let grove = Grove::<E>::on(&GROVE_V5);
     let mut seen = Vec::new();
     let mut costs = Vec::new();
     let mut roots = Vec::new();
@@ -201,7 +219,7 @@ fn mainnet_trace<E: Engine>() -> (Vec<String>, Vec<OperationCost>, Vec<[u8; 32]>
     let own = root(&grove, Some(&t), &mut costs, &mut roots) == h(&[b"a1"]);
     seen.push(format!("2 {none} {own}"));
     // 3. T reads B/b1: it never wrote that node.
-    let read = (grove.db).get([B].as_ref(), b"b1", Some(&t), version());
+    let read = (grove.db).get([B].as_ref(), b"b1", Some(&t), &GROVE_V5);
     costs.push(read.cost.clone());
     let read = read.unwrap().expect("a read through the open transaction");
     seen.push(format!("3 {}", read == Element::new_item(b"b1".to_vec())));
@@ -483,6 +501,7 @@ fn history<E: Engine>(db: &GroveDb<E>) -> Vec<Answer> {
         "what was rolled back",
         db.get(path![b"sums"], b"t2", Some(&tx), v)
     );
+    db.finalize(&tx, v).unwrap().expect("the finalize");
     let root = db.root_hash(Some(&tx), v);
     answers.push((
         "the transaction's root",
@@ -665,7 +684,7 @@ fn a_wipe_leaves_a_grove_that_is_written_again() {
     grove.insert(A, b"a2", None);
     assert!(grove.finds(A, b"a2", None));
     assert!(!grove.finds(A, b"a1", None));
-    let Grove { dir, db } = grove;
+    let Grove { dir, db, .. } = grove;
     drop(db);
     check(dir.path());
 }
@@ -1562,8 +1581,9 @@ fn a_subtree_is_entered_under_what_its_handle_and_its_batch_say() {
 fn two_transactions_that_both_write_first_into_one_subtree() {
     // Two inserts into a tree that nothing was written into: both enter
     // its subtree and both change the root Merk, so the second to commit
-    // meets the first as a conflict, as on RocksDB.
-    let grove = Grove::<LigninEngine>::new();
+    // meets the first as a conflict, as on RocksDB. That is of writes
+    // that carry to the root of the grove: `GROVE_V5`, by name.
+    let grove = Grove::<LigninEngine>::on(&GROVE_V5);
     let first = grove.db.start_transaction();
     let second = grove.db.start_transaction();
     grove.insert(A, b"a1", Some(&first));
@@ -1573,7 +1593,7 @@ fn two_transactions_that_both_write_first_into_one_subtree() {
     let lost = lost.expect_err("the second commit");
     assert!(lost.is_commit_conflict(), "{lost}");
     assert!(grove.finds(A, b"a2", None) && !grove.finds(A, b"a1", None));
-    let Grove { dir, db } = grove;
+    let Grove { dir, db, .. } = grove;
     drop(db);
     check(dir.path());
 
