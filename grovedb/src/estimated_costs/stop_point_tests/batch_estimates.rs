@@ -1092,6 +1092,151 @@ fn es2_an_append_under_an_indexed_tree_is_estimated_with_the_carry_into_its_entr
 }
 
 #[test]
+fn es2_an_append_in_a_level_that_the_batch_carries_has_the_rows_of_its_entry() {
+    use grovedb_merk::estimated_costs::average_case_costs::{
+        EstimatedLayerCount::ApproximateElements, EstimatedLayerSizes::AllItems,
+    };
+    // The batch has an operation at the element of a tree above the
+    // primary, so it carries every Merk under that element itself, and
+    // an append under it is not taken out of its level: it is estimated
+    // there with the replacement of the element of its tree, as grove
+    // version 5 estimates it. Here that element is an entry of the primary
+    // of an indexed tree, and the batch writes the rows of the entry
+    // again.
+    let kind = Indexed::Count;
+    let (db, mut layers) = grove_of_an_indexed_tree(kind);
+    let primary: [&[u8]; 2] = [b"x", kind.key()];
+    kind.insert_entry_at(
+        &db,
+        &primary,
+        b"mmr",
+        Element::empty_mmr_tree(),
+        None,
+        &GROVE_V5,
+    )
+    .unwrap()
+    .expect("an entry that keeps its data flat");
+    layers.insert(
+        known(&path(&[b"x", kind.key(), b"mmr"])),
+        EstimatedLayerInformation {
+            tree_type: TreeType::MmrTree,
+            estimated_layer_count: ApproximateElements(1),
+            estimated_layer_sizes: AllItems(8, 64, None),
+        },
+    );
+    let ops = |appends: u8| -> Vec<QualifiedGroveDbOp> {
+        let above = QualifiedGroveDbOp::insert_if_not_exists_op(
+            Vec::new(),
+            b"x".to_vec(),
+            Element::empty_tree(),
+        );
+        std::iter::once(above)
+            .chain((1..=appends).map(|index| append(&primary, b"mmr", index)))
+            .collect()
+    };
+    // The same layers with the primary described as a tree of the plain
+    // kind: a level that has no rows.
+    let mut with_no_rows = layers.clone();
+    with_no_rows
+        .get_mut(&known(&path(&primary)))
+        .expect("the layer of the primary")
+        .tree_type = TreeType::NormalTree;
+    let rows = GroveDb::average_case_indexed_secondary_mirror(
+        &known(&path(&primary)),
+        layers
+            .get(&known(&path(&primary)))
+            .expect("the layer of the primary"),
+        &[grovedb_element::indexed::IndexAxis::Count],
+        &GROVE_V6,
+    )
+    .cost_as_result()
+    .expect("the rows are estimated");
+    let worst_rows = GroveDb::worst_case_indexed_secondary_mirror(
+        &known(&path(&primary)),
+        tree_type_of(&kind.empty()),
+        &WorstCaseLayerInformation::MaxElementsNumber(7),
+        &GROVE_V6,
+    )
+    .cost_as_result()
+    .expect("the rows are estimated");
+    assert!(rows.seek_count > 0 && worst_rows.seek_count > 0);
+    let mut beyond = Vec::new();
+    for appends in [1u8, 3] {
+        let average =
+            average_of(ops(appends), layers.clone(), &GROVE_V6).expect("the batch is estimated");
+        let plain = average_of(ops(appends), with_no_rows.clone(), &GROVE_V6)
+            .expect("the batch is estimated");
+        assert!(
+            average.seek_count >= plain.seek_count + rows.seek_count,
+            "{appends} appends: {average:?} against {plain:?} and the rows {rows:?}"
+        );
+        let worst = worst_with_tree_types_of(ops(appends), &layers, 7, &GROVE_V6)
+            .expect("the batch is estimated");
+        let worst_plain = worst_with_tree_types_of(ops(appends), &with_no_rows, 7, &GROVE_V6)
+            .expect("the batch is estimated");
+        assert!(
+            worst.seek_count >= worst_plain.seek_count + worst_rows.seek_count,
+            "{appends} appends: {worst:?} against {worst_plain:?} and the rows {worst_rows:?}"
+        );
+        beyond.push((
+            average.seek_count - plain.seek_count,
+            worst.seek_count - worst_plain.seek_count,
+        ));
+    }
+    // The rows are those of one entry however many appends the tree has.
+    assert_eq!(beyond[0], beyond[1]);
+    // No batch that an apply takes was found to have an append in a level
+    // it carries itself, so the estimate is compared with no charge. This
+    // one is refused, as each of these is, by grove version 5 too: the
+    // tree above put if it is not there, or put again; the indexed tree
+    // put again or replaced; the tree above removed; and a new indexed
+    // tree with a new MMR in it and an append to that, whose element the
+    // append reads from the store.
+    let put = QualifiedGroveDbOp::insert_or_replace_op;
+    let above: Vec<Vec<u8>> = Vec::new();
+    let refused: [Vec<QualifiedGroveDbOp>; 6] = [
+        ops(1),
+        vec![
+            put(above.clone(), b"x".to_vec(), Element::empty_tree()),
+            append(&primary, b"mmr", 1),
+        ],
+        vec![
+            put(path(&[b"x"]), kind.key().to_vec(), kind.empty()),
+            append(&primary, b"mmr", 1),
+        ],
+        vec![
+            QualifiedGroveDbOp::replace_op(path(&[b"x"]), kind.key().to_vec(), kind.empty()),
+            append(&primary, b"mmr", 1),
+        ],
+        vec![
+            QualifiedGroveDbOp::delete_tree_op(
+                above,
+                b"x".to_vec(),
+                TreeType::NormalTree,
+                crate::batch::SubelementsDeletionBehavior::DeleteChildren,
+            ),
+            append(&primary, b"mmr", 1),
+        ],
+        vec![
+            put(path(&[b"x"]), b"new".to_vec(), kind.empty()),
+            put(
+                path(&[b"x", b"new"]),
+                b"mmr".to_vec(),
+                Element::empty_mmr_tree(),
+            ),
+            append(&[b"x", b"new"], b"mmr", 1),
+        ],
+    ];
+    for (number, batch) in refused.into_iter().enumerate() {
+        for version in [&GROVE_V5, &GROVE_V6] {
+            let tx = db.start_transaction();
+            let applied = db.apply_batch(batch.clone(), None, Some(&tx), version);
+            assert!(applied.value.is_err(), "batch {number}");
+        }
+    }
+}
+
+#[test]
 fn es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in() {
     use grovedb_merk::estimated_costs::average_case_costs::{
         EstimatedLayerCount::ApproximateElements,
@@ -1900,4 +2045,358 @@ fn es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow() {
         estimate_under(&inner_described),
         estimate_under(&inner_known)
     );
+}
+
+/// The layers of [`grove_of_an_indexed_tree`] with a tree of `tree`'s kind
+/// as the entry `key` of the primary, and the path of that tree.
+fn layers_with_a_flat_entry(
+    kind: Indexed,
+    key: &[u8],
+    tree: &Element,
+) -> (HashMap<KeyInfoPath, EstimatedLayerInformation>, super::Path) {
+    use grovedb_merk::estimated_costs::average_case_costs::{
+        EstimatedLayerCount::ApproximateElements, EstimatedLayerSizes::AllItems,
+    };
+    let (_db, mut layers) = grove_of_an_indexed_tree(kind);
+    let at = path(&[b"x", kind.key(), key]);
+    layers.insert(
+        known(&at),
+        EstimatedLayerInformation {
+            tree_type: tree_type_of(tree),
+            estimated_layer_count: ApproximateElements(1),
+            estimated_layer_sizes: AllItems(8, 64, None),
+        },
+    );
+    (layers, at)
+}
+
+#[test]
+fn es2_an_append_to_each_kind_of_flat_tree_under_an_indexed_tree_has_its_carry_once() {
+    // The five kinds that keep their data flat, each as an entry of the
+    // primary of a tree indexed by count, with one append and with three.
+    // The batch carries the tree into its entry: the estimate replaces
+    // bytes, where an append that stops replaces none of the tree's
+    // element. What three appends have beyond one is their own work, which
+    // is what it is for a tree that is no entry: the carry, the rows, the
+    // read of the element and its open are once for a tree.
+    let kind = Indexed::Count;
+    let primary: [&[u8]; 2] = [b"x", kind.key()];
+    for (key, tree) in flat_trees() {
+        let name = String::from_utf8_lossy(key).into_owned();
+        let (layers, _) = layers_with_a_flat_entry(kind, key, &tree);
+        let (_flat, flat_layers) = grove_of_a_flat_tree(key, &tree);
+        let under = |appends: u8| -> Vec<QualifiedGroveDbOp> {
+            (1..=appends)
+                .map(|index| append(&primary, key, index))
+                .collect()
+        };
+        let alone = |appends: u8| -> Vec<QualifiedGroveDbOp> {
+            (1..=appends).map(|index| append(&[], key, index)).collect()
+        };
+        let average = |ops, layers: &HashMap<_, _>| {
+            average_of(ops, layers.clone(), &GROVE_V6).expect("the appends are estimated")
+        };
+        let worst = |ops, layers: &HashMap<_, _>| {
+            worst_with_tree_types_of(ops, layers, 7, &GROVE_V6).expect("the appends are estimated")
+        };
+        let (one, three) = (average(under(1), &layers), average(under(3), &layers));
+        let (stops_one, stops_three) = (
+            average(alone(1), &flat_layers),
+            average(alone(3), &flat_layers),
+        );
+        assert!(
+            one.storage_cost.replaced_bytes > stops_one.storage_cost.replaced_bytes,
+            "{name}"
+        );
+        assert!(one.seek_count > stops_one.seek_count, "{name}");
+        assert_eq!(
+            three.seek_count - one.seek_count,
+            stops_three.seek_count - stops_one.seek_count,
+            "{name}"
+        );
+        assert_eq!(
+            three.storage_cost.replaced_bytes - one.storage_cost.replaced_bytes,
+            stops_three.storage_cost.replaced_bytes - stops_one.storage_cost.replaced_bytes,
+            "{name}"
+        );
+        let (one, three) = (worst(under(1), &layers), worst(under(3), &layers));
+        let (stops_one, stops_three) =
+            (worst(alone(1), &flat_layers), worst(alone(3), &flat_layers));
+        assert!(
+            one.storage_cost.replaced_bytes > stops_one.storage_cost.replaced_bytes,
+            "{name}"
+        );
+        assert!(one.seek_count > stops_one.seek_count, "{name}");
+        assert_eq!(
+            three.seek_count - one.seek_count,
+            stops_three.seek_count - stops_one.seek_count,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn es2_an_append_whose_tree_is_given_no_epoch_is_refused_or_taken_at_the_smallest() {
+    // The estimate of an append to a commitment tree and to a private
+    // document store is sized by the epoch of the tree, which the layer of
+    // the tree declares: with no such layer it is refused, where the
+    // append stops at its tree and where the batch carries the tree, as
+    // grove version 5 refuses it.
+    let kind = Indexed::Count;
+    let primary: [&[u8]; 2] = [b"x", kind.key()];
+    let no_epoch = |refused: Error| {
+        assert!(
+            matches!(refused, Error::PathNotFoundInCacheForEstimatedCosts(_)),
+            "{refused:?}"
+        );
+    };
+    for (key, tree) in flat_trees() {
+        if !matches!(key, b"commitments" | b"documents") {
+            continue;
+        }
+        let (_flat, mut flat_layers) = grove_of_a_flat_tree(key, &tree);
+        flat_layers.remove(&known(&path(&[key])));
+        for version in [&GROVE_V5, &GROVE_V6] {
+            let stops = average_of(vec![append(&[], key, 1)], flat_layers.clone(), version);
+            no_epoch(stops.expect_err("no epoch"));
+        }
+        let (mut layers, tree_path) = layers_with_a_flat_entry(kind, key, &tree);
+        layers.remove(&known(&tree_path));
+        let carried = average_of(vec![append(&primary, key, 1)], layers, &GROVE_V6);
+        no_epoch(carried.expect_err("no epoch"));
+    }
+    // A bulk append tree whose layer is not declared, or is declared as
+    // another kind of tree, is taken at the smallest epoch, where the
+    // share of a compaction is at its most.
+    let (key, tree) = flat_trees()
+        .into_iter()
+        .find(|(key, _)| *key == b"bulk")
+        .expect("a bulk append tree");
+    let (_flat, declared) = grove_of_a_flat_tree(key, &tree);
+    let at = known(&path(&[key]));
+    let mut undeclared = declared.clone();
+    undeclared.remove(&at);
+    let mut as_another = declared.clone();
+    as_another
+        .get_mut(&at)
+        .expect("the layer of the tree")
+        .tree_type = TreeType::MmrTree;
+    let estimate = |layers: HashMap<_, _>| {
+        average_of(vec![append(&[], key, 1)], layers, &GROVE_V6).expect("the append is estimated")
+    };
+    let (declared, undeclared, as_another) = (
+        estimate(declared),
+        estimate(undeclared),
+        estimate(as_another),
+    );
+    assert_eq!(undeclared, as_another);
+    assert!(undeclared.worse_or_eq_than(&declared));
+    assert!(undeclared.hash_node_calls > declared.hash_node_calls);
+}
+
+#[test]
+fn es2_a_version_of_a_model_that_is_not_known_is_refused_where_an_estimate_stops() {
+    let unknown = |refused: Error| {
+        assert!(matches!(refused, Error::VersionError(_)), "{refused:?}");
+    };
+    // The model of an append to a commitment tree, in both estimates.
+    let (key, tree) = flat_trees()
+        .into_iter()
+        .find(|(key, _)| *key == b"commitments")
+        .expect("a commitment tree");
+    let (_flat, flat_layers) = grove_of_a_flat_tree(key, &tree);
+    let ops = || vec![append(&[], key, 1)];
+    let mut version = GROVE_V6.clone();
+    version
+        .grovedb_versions
+        .operations
+        .average_case
+        .average_case_commitment_tree_insert = 9;
+    unknown(average_of(ops(), flat_layers.clone(), &version).expect_err("an unknown model"));
+    let mut version = GROVE_V6.clone();
+    version
+        .grovedb_versions
+        .operations
+        .worst_case
+        .worst_case_commitment_tree_insert = 9;
+    unknown(
+        worst_with_tree_types_of(ops(), &flat_layers, 7, &version).expect_err("an unknown model"),
+    );
+    // The keys the rows of an entry are sized by, and the worst case of
+    // the rows.
+    let kind = Indexed::Count;
+    let (_db, layers) = grove_of_an_indexed_tree(kind);
+    let entry = || {
+        vec![QualifiedGroveDbOp::insert_or_replace_op(
+            path(&[b"x", kind.key()]),
+            b"e9".to_vec(),
+            kind.entry(7),
+        )
+        .dont_check_for_backwards_references()]
+    };
+    let mut version = GROVE_V6.clone();
+    version.grovedb_versions.apply_batch.indexed_mirror_row_key = 9;
+    unknown(average_of(entry(), layers.clone(), &version).expect_err("an unknown rule"));
+    let mut version = GROVE_V6.clone();
+    version
+        .grovedb_versions
+        .operations
+        .worst_case
+        .worst_case_indexed_secondary_mirror = 9;
+    unknown(worst_with_tree_types_of(entry(), &layers, 7, &version).expect_err("unknown rows"));
+    let rows = GroveDb::worst_case_indexed_secondary_mirror(
+        &known(&path(&[b"x", kind.key()])),
+        tree_type_of(&kind.empty()),
+        &WorstCaseLayerInformation::MaxElementsNumber(7),
+        &version,
+    );
+    unknown(rows.cost_as_result().expect_err("unknown rows"));
+}
+
+#[test]
+fn es2_the_worst_case_with_tree_types_takes_every_operation_that_writes_an_element() {
+    use crate::batch::GroveOp;
+    // Each operation that hands an element to the upkeep of backward
+    // references is held to what an element may declare first: one that
+    // declares too many referrers is refused, and one that declares what
+    // it may is estimated.
+    let at = known(&path(&[b"a"]));
+    let layers_of = |levels: WorstCaseLayerInformation| -> HashMap<_, _> {
+        [
+            (known(&path(&[])), TreeType::NormalTree),
+            (at.clone(), TreeType::NormalTree),
+        ]
+        .into_iter()
+        .map(|(path, tree_type)| (path, (tree_type, levels.clone())))
+        .collect()
+    };
+    let layers = layers_of(WorstCaseLayerInformation::MaxElementsNumber(7));
+    let item = |referrers: u16| {
+        Element::ItemWithBackwardsReferences(
+            vec![1],
+            grovedb_element::BackwardReferences::with_max_incoming(referrers),
+            None,
+        )
+    };
+    let operations = |element: Element| -> Vec<GroveOp> {
+        vec![
+            GroveOp::InsertOrReplace {
+                element: element.clone(),
+            },
+            GroveOp::InsertOrReplaceDontCheckForBackwardsReferences {
+                element: element.clone(),
+            },
+            GroveOp::InsertWithKnownToNotAlreadyExist {
+                element: element.clone(),
+            },
+            QualifiedGroveDbOp::insert_if_not_exists_op(Vec::new(), Vec::new(), element.clone()).op,
+            GroveOp::Replace {
+                element: element.clone(),
+            },
+            GroveOp::ReplaceDontCheckForBackwardsReferences {
+                element: element.clone(),
+            },
+            GroveOp::Patch {
+                element: element.clone(),
+                change_in_bytes: 0,
+            },
+            GroveOp::PatchDontCheckForBackwardsReferences {
+                element,
+                change_in_bytes: 0,
+            },
+        ]
+    };
+    let estimate = |op: GroveOp| {
+        let op = QualifiedGroveDbOp {
+            path: at.clone(),
+            key: Some(crate::batch::key_info::KeyInfo::KnownKey(b"k".to_vec())),
+            op,
+        };
+        worst_of_typed(vec![op], layers.clone(), &GROVE_V6)
+    };
+    for op in operations(item(4)) {
+        estimate(op).expect("an element that declares what it may");
+    }
+    for op in operations(item(u16::MAX)) {
+        let refused = estimate(op).expect_err("more referrers than an element may declare");
+        assert!(matches!(refused, Error::ElementError(_)), "{refused:?}");
+    }
+    // A Merk that is given a height no count of 64 bits has nodes for: the
+    // nodes its operations rewrite are those of one way for each, and
+    // more than under a height that has a count.
+    let put = || {
+        vec![QualifiedGroveDbOp::insert_or_replace_op(
+            path(&[b"a"]),
+            b"k".to_vec(),
+            Element::new_item(vec![1]),
+        )
+        .dont_check_for_backwards_references()]
+    };
+    let under = |levels: u32| {
+        let layers = layers_of(WorstCaseLayerInformation::NumberOfLevels(levels));
+        worst_of_typed(put(), layers, &GROVE_V6).expect("the put is estimated")
+    };
+    assert!(under(70).seek_count > under(62).seek_count);
+}
+
+#[test]
+fn es2_a_carry_of_a_flat_tree_that_a_caller_writes_is_taken_as_the_batch_would_make_it() {
+    use crate::batch::{key_info::KeyInfo, GroveOp, NonMerkTreeMeta};
+    // An estimate may be handed the operation that a batch makes of an
+    // append when it is applied, the new root of a tree that keeps its
+    // data flat at the key of the tree. Where the tree stops at itself,
+    // that root is the finalize's to write, and the estimate has nothing
+    // for it. Under an indexed tree the batch writes it, with the rows of
+    // the entry.
+    let (key, tree) = flat_trees()
+        .into_iter()
+        .find(|(key, _)| *key == b"mmr")
+        .expect("an MMR");
+    let carry = |at: &[Vec<u8>]| QualifiedGroveDbOp {
+        path: known(at),
+        key: Some(KeyInfo::KnownKey(key.to_vec())),
+        op: GroveOp::ReplaceNonMerkTreeRoot {
+            hash: [7; 32],
+            meta: NonMerkTreeMeta::MmrTree { mmr_size: 1 },
+        },
+    };
+    let (_flat, flat_layers) = grove_of_a_flat_tree(key, &tree);
+    let under_a_plain_tree = path(&[b"f"]);
+    let stops = average_of(
+        vec![carry(&under_a_plain_tree)],
+        flat_layers.clone(),
+        &GROVE_V6,
+    )
+    .expect("the carry is estimated");
+    assert_eq!(stops, OperationCost::default());
+    let stops =
+        worst_with_tree_types_of(vec![carry(&under_a_plain_tree)], &flat_layers, 7, &GROVE_V6)
+            .expect("the carry is estimated");
+    assert_eq!(stops, OperationCost::default());
+    // A grove version whose writes carry has it, with the levels above.
+    let carries = average_of(vec![carry(&under_a_plain_tree)], flat_layers, &GROVE_V5)
+        .expect("the carry is estimated");
+    assert!(carries.seek_count > 0 && carries.storage_cost.replaced_bytes > 0);
+
+    let kind = Indexed::Count;
+    let (layers, _) = layers_with_a_flat_entry(kind, key, &tree);
+    let primary = path(&[b"x", kind.key()]);
+    let rows = GroveDb::average_case_indexed_secondary_mirror(
+        &known(&primary),
+        layers
+            .get(&known(&primary))
+            .expect("the layer of the primary"),
+        &[grovedb_element::indexed::IndexAxis::Count],
+        &GROVE_V6,
+    )
+    .cost_as_result()
+    .expect("the rows are estimated");
+    let carried = average_of(vec![carry(&primary)], layers.clone(), &GROVE_V6)
+        .expect("the carry is estimated");
+    assert!(carried.storage_cost.replaced_bytes > 0);
+    assert!(carried.seek_count > rows.seek_count);
+    let carried = worst_with_tree_types_of(vec![carry(&primary)], &layers, 7, &GROVE_V6)
+        .expect("the carry is estimated");
+    assert!(carried.storage_cost.replaced_bytes > 0);
+    assert!(carried.seek_count > rows.seek_count);
 }

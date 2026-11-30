@@ -1256,6 +1256,25 @@ impl AverageCaseTreeCacheKnownPaths {
         }
     }
 
+    /// The lengths of the keys of the entries of a level whose rows a batch
+    /// writes again. On a grove version whose writes carry to the root that
+    /// is an entry for each operation that can change a count, and an
+    /// append is none. On one whose writes stop, an appended tree is one
+    /// too (`entries_whose_rows_are_written`).
+    fn keys_of_the_touched_entries(&self, ops: &BTreeMap<KeyInfo, GroveOp>) -> Vec<u8> {
+        match self.rules.carrier() {
+            Carrier::Write => ops
+                .iter()
+                .filter(|(_, op)| op.can_mutate_child_count())
+                .map(|(key, _)| key.max_length())
+                .collect(),
+            Carrier::Finalize => super::append_that_stops::entries_whose_rows_are_written(ops)
+                .iter()
+                .map(KeyInfo::max_length)
+                .collect(),
+        }
+    }
+
     /// SP5: whether a write of the Merk at `path` stops at that Merk. Under
     /// an indexed tree it does not: the batch carries it up to the primary
     /// of the outermost one.
@@ -1525,11 +1544,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         // real mirror (`apply_cidx_secondary_mirror_post_apply`) does one
         // delete+insert per captured key, so charging a single key's worth
         // per level undercharges in proportion to batch width.
-        let mirrored_keys: Vec<u8> = ops_at_path_by_key
-            .iter()
-            .filter(|(_, op)| op.can_mutate_child_count())
-            .map(|(key, _)| key.max_length())
-            .collect();
+        let mirrored_keys: Vec<u8> = self.keys_of_the_touched_entries(&ops_at_path_by_key);
 
         for (key, op) in ops_at_path_by_key.into_iter() {
             // A CommitmentTreeInsert arrives under a synthetic key carrying

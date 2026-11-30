@@ -1299,10 +1299,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         // The entries of the primary of an indexed tree that the batch
         // touches: each has rows in every axis, which follow it.
         let touched_entries = if in_tree_type.is_indexed_primary() {
-            ops_at_path_by_key
-                .values()
-                .filter(|op| op.can_mutate_child_count())
-                .count()
+            super::append_that_stops::entries_whose_rows_are_written(&ops_at_path_by_key).len()
         } else {
             0
         };

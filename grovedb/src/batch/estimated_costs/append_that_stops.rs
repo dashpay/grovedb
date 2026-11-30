@@ -28,6 +28,8 @@
 //! whose root is bagged from two peaks, and the worst case one that merges
 //! 64 times, the most a count of 64 bits allows, into one of 64 peaks.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use grovedb_costs::{
     storage_cost::{removal::StorageRemovedBytes, StorageCost},
     OperationCost,
@@ -132,6 +134,26 @@ pub(in crate::batch) fn key_of_the_appended_tree(filed: &KeyInfo) -> KeyInfo {
             max_size: filed.max_length(),
         },
     }
+}
+
+/// The entries of the primary of an indexed tree whose rows a batch writes
+/// again, by the operations of the level of the primary, on a grove
+/// version whose writes stop: an entry for each operation that can change
+/// what an entry counts or sums, and one for each tree that an append of
+/// the level appends to. An append that the batch has taken out of its
+/// level is in it by the carry of its tree. One that is still there is in
+/// a level the batch carries itself, having an operation at an element
+/// above it: the batch writes the new root of the tree into its element,
+/// which is the entry, and the rows of the entry with it.
+pub(in crate::batch) fn entries_whose_rows_are_written(
+    ops: &BTreeMap<KeyInfo, GroveOp>,
+) -> BTreeSet<KeyInfo> {
+    ops.iter()
+        .filter_map(|(key, op)| match op.appended_tree_type() {
+            Some(_) => Some(key_of_the_appended_tree(key)),
+            None => op.can_mutate_child_count().then(|| key.clone()),
+        })
+        .collect()
 }
 
 /// P1: the prefix of the handle of the tree at `tree_path`, which an append
@@ -596,5 +618,26 @@ impl GroveOp {
                  such tree",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mmr_push, MMR_INTERNAL_NODE_SIZE};
+
+    /// No estimate asks for a push that merges nothing: the average case
+    /// merges once and the worst case 64 times. Such a push reads no node,
+    /// and each merge beyond the first reads an internal node.
+    #[test]
+    fn a_push_that_merges_nothing_reads_no_node() {
+        let none = mmr_push(9, 0, 0);
+        assert_eq!(none.storage_loaded_bytes, 0);
+        assert_eq!(none.seek_count, 1);
+        let (once, twice) = (mmr_push(9, 1, 0), mmr_push(9, 2, 0));
+        assert!(once.storage_loaded_bytes > 0);
+        assert_eq!(
+            twice.storage_loaded_bytes - once.storage_loaded_bytes,
+            u64::from(MMR_INTERNAL_NODE_SIZE)
+        );
     }
 }
