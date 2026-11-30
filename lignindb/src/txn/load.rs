@@ -21,6 +21,7 @@ use lignin_tree::{
     fragment::{FragmentError, PageMut, Pages, Values},
     hash::{HashRules, Refusal},
     node::{NodeError, NodeHandle, NodePage, NodeRef},
+    seeded,
     value::{read_placed, ValueBuf},
 };
 
@@ -714,7 +715,7 @@ pub(super) struct LoadPages<'a, 's> {
     /// How many cells each page the load fills holds.
     cells: HashMap<PageId, usize>,
     /// The nodes of the change set that is being loaded, by key.
-    keys: Option<&'a HashMap<&'a [u8], usize>>,
+    keys: Option<&'a seeded::HashMap<&'a [u8], usize>>,
     /// The handle of each node of that change set whose cell is in a page.
     handles: Vec<Option<NodeHandle>>,
 }
@@ -730,7 +731,7 @@ impl<'a, 's> LoadPages<'a, 's> {
     }
 
     /// Goes on to a change set: `keys` has its nodes.
-    pub(super) fn start(&mut self, keys: &'a HashMap<&'a [u8], usize>) {
+    pub(super) fn start(&mut self, keys: &'a seeded::HashMap<&'a [u8], usize>) {
         self.keys = Some(keys);
         self.handles = vec![None; keys.len()];
     }
@@ -792,7 +793,7 @@ impl Pages for LoadPages<'_, '_> {
 /// states it: none for the root. `keys` has the nodes by key.
 pub(super) fn stated_hashes<'a>(
     write: &MerkWrite<'a>,
-    keys: &HashMap<&[u8], usize>,
+    keys: &seeded::HashMap<&[u8], usize>,
 ) -> Vec<Option<&'a Hash>> {
     let mut hashes = vec![None; write.nodes.len()];
     let links = write.nodes.iter().flat_map(|node| [node.left, node.right]);
