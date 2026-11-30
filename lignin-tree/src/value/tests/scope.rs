@@ -334,7 +334,7 @@ fn a_cell_carried_while_its_value_is_pending_takes_the_bytes_along() {
     let source = db.source();
     scope
         .values
-        .log_values(&mut scope.pages, &source, &mut group)
+        .log_values(&mut scope.pages, &source, &mut group, None)
         .expect("the values");
     drop((group, source));
     assert_eq!(scope.values.values_carried(), carried);
@@ -386,7 +386,7 @@ fn a_group_that_is_written_again_names_the_values_anew() {
     let source = db.source();
     scope
         .values
-        .log_values(&mut scope.pages, &source, &mut group)
+        .log_values(&mut scope.pages, &source, &mut group, None)
         .expect("the values");
     drop(group);
     assert!(
@@ -603,7 +603,7 @@ fn a_pending_value_that_the_scope_did_not_make_fails_its_commit() {
     let mut group = GroupWriter::new(version(1), address, &mut log).expect("a group");
     let refused = scope
         .values
-        .log_values(&mut scope.pages, &source, &mut group)
+        .log_values(&mut scope.pages, &source, &mut group, None)
         .expect_err("lost");
     assert!(matches!(refused, ValueError::NoValue { .. }), "{refused}");
     assert_eq!(group.encoded_len(), 0);
@@ -630,7 +630,7 @@ fn the_values_of_a_scope_are_those_its_cells_hold() {
         let mut group = GroupWriter::new(version(1), address, &mut log).expect("a group");
         let logged = scope
             .values
-            .log_values(&mut scope.pages, &source, &mut group);
+            .log_values(&mut scope.pages, &source, &mut group, None);
         let attached: Vec<Result<(), ValueError>> = scope
             .pages
             .copies

@@ -3,13 +3,14 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 use lignin_format::{
     delta::{Delta, DeltaRun, DeltaRunWriter},
-    tree_page::Side,
-    CellAddress, CommitVersion, PageId, PageSize,
+    tree_page::{CellValue, HashField, Side, TreeCell},
+    value_log::ValuePointer,
+    CellAddress, CommitVersion, PageId, PageSize, SlotId,
 };
 use lignin_store::{
     alloc::PageAllocator,
@@ -372,20 +373,143 @@ pub(crate) fn follow<P: NodePages>(
 /// The sink of one private copy: every change the page took is put into
 /// the run of that page, which the commit writes to the log
 /// (`page-delta.md` PD1).
+///
+/// A record that gives a cell's field what an earlier record of the run
+/// gave it, with nothing in between that the field's bytes depend on, is
+/// written over the bytes of the earlier one instead of after the run: the
+/// run then takes the page to the same bytes with one record fewer. So it
+/// is for a hash ([`Merges::hashes`]) and for the place of a value out of
+/// line ([`Merges::places`]).
 struct RunSink<'r> {
     run: &'r mut Vec<u8>,
+    merges: &'r mut Merges,
+}
+
+/// Where the fields that a later record of a run may still overwrite are
+/// in it ([`RunSink`]).
+#[derive(Debug, Default)]
+struct Merges {
+    /// The hash of the last hash record of each field of a cell, while no
+    /// later record set the link of that side or put, replaced or removed
+    /// the cell.
+    hashes: HashMap<(SlotId, HashField), usize>,
+    /// The place of the value of a cell, in the last record that gave it a
+    /// value out of line, while no later record gave it a value in line or
+    /// removed it.
+    places: HashMap<SlotId, Place>,
+}
+
+/// Where a run holds the place of a cell's value out of line.
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    /// In a value record: the 16 bytes of the place.
+    Record(usize),
+    /// In the cell of an insert or a replace record: the value's length and
+    /// the 12 bytes at the end of the cell.
+    Cell { len: usize, place: usize },
+}
+
+/// Bytes of a record before its fields: the kind and the slot
+/// (`page-delta.md` 2.2).
+const RECORD_HEADER_LEN: usize = 1 + SlotId::ENCODED_LEN;
+/// Bytes of a cell record before the cell: the header and the cell's
+/// length, a `u16`.
+const CELL_RECORD_HEADER_LEN: usize = RECORD_HEADER_LEN + 2;
+/// Where a cell holds the length of its value, a `u32` (`tree-page.md`
+/// 2.3). [`RunSink`] checks it against the length the cell decodes to.
+const CELL_VALUE_LEN_AT: usize = 4;
+/// Bytes of the place of a value out of line at the end of its cell, and
+/// in a value record.
+const CELL_PLACE_LEN: usize = TreeCell::VALUE_LOCATION_LEN;
+const RECORD_PLACE_LEN: usize = ValuePointer::ENCODED_LEN;
+
+impl Merges {
+    fn clear(&mut self) {
+        self.hashes.clear();
+        self.places.clear();
+    }
+
+    fn forget(&mut self, slot: SlotId) {
+        if !self.hashes.is_empty() {
+            for field in HashField::ALL {
+                self.hashes.remove(&(slot, field));
+            }
+        }
+        self.places.remove(&slot);
+    }
 }
 
 impl ChangeSink for RunSink<'_> {
     fn created(&mut self, page: PageId, departures: u64) {
         self.run.clear();
+        self.merges.clear();
         DeltaRunWriter::new(page, Some(departures), self.run);
     }
 
     fn changed(&mut self, _: PageId, change: &Delta<'_>) {
+        let start = self.run.len();
+        match *change {
+            Delta::Hash { slot, field, hash } => {
+                if let Some(&at) = self.merges.hashes.get(&(slot, field)) {
+                    self.run[at..at + hash.len()].copy_from_slice(hash);
+                    return;
+                }
+                let at = start + change.encoded_len() - hash.len();
+                self.merges.hashes.insert((slot, field), at);
+            }
+            Delta::Insert { slot, .. } | Delta::Replace { slot, .. } | Delta::Remove { slot } => {
+                self.merges.forget(slot);
+            }
+            Delta::Link { slot, side, .. } => {
+                self.merges.hashes.remove(&(slot, HashField::Child(side)));
+            }
+            Delta::Value {
+                slot,
+                value: CellValue::Inline(_),
+            } => {
+                self.merges.places.remove(&slot);
+            }
+            _ => {}
+        }
         change
             .encode_into(self.run)
             .expect("a record that a page took is one a run takes");
+        match *change {
+            Delta::Insert { slot, cell } | Delta::Replace { slot, cell } => {
+                if cell.value_place().is_some() {
+                    let len = start + CELL_RECORD_HEADER_LEN + CELL_VALUE_LEN_AT;
+                    debug_assert_eq!(
+                        self.run[len..len + 4],
+                        cell.value_len().to_le_bytes(),
+                        "the length of the value is where the cell's layout has it"
+                    );
+                    let place = self.run.len() - CELL_PLACE_LEN;
+                    self.merges.places.insert(slot, Place::Cell { len, place });
+                }
+            }
+            Delta::Value {
+                slot,
+                value: CellValue::OutOfLine(_) | CellValue::Pending(_),
+            } => {
+                let new = start + RECORD_HEADER_LEN;
+                match self.merges.places.get(&slot) {
+                    Some(&Place::Record(at)) => {
+                        self.run.copy_within(new..new + RECORD_PLACE_LEN, at);
+                        self.run.truncate(start);
+                    }
+                    Some(&Place::Cell { len, place }) => {
+                        self.run.copy_within(new..new + CELL_PLACE_LEN, place);
+                        self.run
+                            .copy_within(new + CELL_PLACE_LEN..new + RECORD_PLACE_LEN, len);
+                        self.run.truncate(start);
+                    }
+                    None => {
+                        self.merges.places.insert(slot, Place::Record(new));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -400,6 +524,8 @@ pub(crate) struct TreeCopy<'s> {
     /// what it is, in the order they were made (`DeltaRun`). A copy that is
     /// as the page was has a run with no record.
     pub(crate) run: Vec<u8>,
+    /// What a later record may still overwrite in the run ([`RunSink`]).
+    merges: Merges,
 }
 
 impl TreeCopy<'_> {
@@ -535,6 +661,7 @@ impl<'s> TreePages<'s> {
                     frame,
                     created,
                     run,
+                    merges: Merges::default(),
                 },
             );
         }
@@ -699,7 +826,10 @@ impl Pages for TreePages<'_> {
         let (size, lease) = (self.size, self.lease);
         let copy = self.copy(page).map_err(TxnError::into_pages)?;
         let mut latch = (copy.frame.write()).map_err(|error| TxnError::from(error).into_pages())?;
-        let mut sink = RunSink { run: &mut copy.run };
+        let mut sink = RunSink {
+            run: &mut copy.run,
+            merges: &mut copy.merges,
+        };
         let sink: &mut dyn ChangeSink = &mut sink;
         let mut open = NodePageMut::open(&mut latch, size, lease, sink)?;
         Ok(change(&mut open)?)
@@ -723,11 +853,15 @@ impl Pages for TreePages<'_> {
                 frame,
                 created,
                 run,
+                merges: Merges::default(),
             },
         );
         let copy = self.copies.get_mut(&page).expect("the copy was just made");
         let mut latch = (copy.frame.write()).map_err(|error| pages(error.into()))?;
-        let mut sink = RunSink { run: &mut copy.run };
+        let mut sink = RunSink {
+            run: &mut copy.run,
+            merges: &mut copy.merges,
+        };
         let sink: &mut dyn ChangeSink = &mut sink;
         NodePageMut::create(&mut latch, self.size, page, self.lease, sink)?;
         Ok(page)
@@ -778,3 +912,6 @@ impl Pages for TreePages<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

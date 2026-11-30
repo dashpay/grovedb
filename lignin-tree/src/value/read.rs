@@ -5,12 +5,12 @@ use std::cell::RefCell;
 use lignin_format::{
     tree_page::CellValue,
     value_log::{PendingValue, ValuePointer},
-    CommitVersion, PageId,
+    CommitVersion, FileId, PageId,
 };
 use lignin_store::{
     cache::PageRef,
     load::{LoadBuffers, PageLoader},
-    values::ValueStore,
+    values::{ValueHold, ValueStore},
 };
 
 use super::error::ValueError;
@@ -104,6 +104,12 @@ impl<'s> ValueSource<'s> {
         buf: &'a mut ValueBuf,
     ) -> Result<&'a [u8], ValueError> {
         read_placed(self.store, pointer, owner, buf)
+    }
+
+    /// A hold on the value-log file `file`, or `None` if the store does
+    /// not have it ([`ValueStore::hold_file`]).
+    pub(super) fn hold_file(&self, file: FileId) -> Option<ValueHold> {
+        self.store.hold_file(file)
     }
 
     /// The value of `node`, a node of the committed page in `frame`, which
