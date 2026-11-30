@@ -1339,7 +1339,7 @@ The tests run on the engine the suite is built for, on RocksDB and on LigninDB a
 | ES3: the longest record is that of a node with no aggregates | `es3_a_worst_case_finalize_in_one_merk_bounds_every_changed_node`, `es3_the_estimate_of_a_finalize_is_its_seeks_its_bytes_and_its_hashes_in_full_merks`, and 2 more `es3_` tests |
 | ES3: the worst-case finalize looks at what it is told before it finds no mark | `es3_a_finalize_that_finds_no_mark_is_estimated_at_no_cost_whatever_it_is_told` |
 
-**The faults of the estimate of a batch.** With the second part of GROVE-11, 43 faults more were planted, one at a time, in the estimates of a batch on grove version 6 and in what that part changed beside them, each run with the tests of `grovedb/src/estimated_costs/stop_point_tests/batch_estimates.rs` and of stop points that are to notice it (`cargo test -p grovedb --lib`, on RocksDB). A fault counts as caught only when a test fails by name. All 43 are caught. One of them is a fault of grove versions 4 and 5: the record of a flat drop made by itself and added up to the most a field holds, where those versions count on in the cost of the level. The second column has the tests that fail, or the first two of them.
+**The faults of the estimate of a batch.** With the second part of GROVE-11, 45 faults more were planted, one at a time, in the estimates of a batch on grove version 6 and in what that part changed beside them, each run with the tests of `grovedb/src/estimated_costs/stop_point_tests/batch_estimates.rs` and of stop points that are to notice it (`cargo test -p grovedb --lib`, on RocksDB). A fault counts as caught only when a test fails by name. All 45 are caught. One of them is a fault of grove versions 4 and 5: the record of a flat drop made by itself and added up to the most a field holds, where those versions count on in the cost of the level. The second column has the tests that fail, or the first two of them.
 
 | Fault | Tests that fail |
 | --- | --- |
@@ -1360,6 +1360,7 @@ The tests run on the engine the suite is built for, on RocksDB and on LigninDB a
 | The estimate of an append to a commitment tree takes a model that is not known | `es2_a_version_of_a_model_that_is_not_known_is_refused_where_an_estimate_stops` |
 | A carried append to a bulk append tree is filed with no carry of its tree | `es2_an_append_to_each_kind_of_flat_tree_under_an_indexed_tree_has_its_carry_once` |
 | A carry of a flat tree that a caller writes is estimated where the tree stops at itself | `es2_a_carry_of_a_flat_tree_that_a_caller_writes_is_taken_as_the_batch_would_make_it` |
+| A length that 32 bits do not hold wraps | `a_length_that_32_bits_do_not_hold_is_taken_at_their_most` |
 | A carried append is estimated without the open of the Merk its element is read in | `es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in` |
 | An append under an indexed tree is estimated without the carry of its tree | `es2_an_append_under_an_indexed_tree_is_estimated_with_the_carry_into_its_entry`; `es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree` |
 | The carry of an appended tree is filed under the bytes that name its key | `es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree` |
@@ -1382,6 +1383,7 @@ The tests run on the engine the suite is built for, on RocksDB and on LigninDB a
 | A part of the worst case that is at the most a field holds is returned | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
 | The record of a flat drop is added unchecked to a worst case that is told the tree types | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
 | The upkeep of an element that declares more referrers than an element may is worked out before it is refused | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
+| The nodes of one way are counted for a version of the estimate of a level that the count is not of | `es2_the_worst_case_that_is_told_no_tree_type_has_the_models_of_its_grove_version` |
 | The carry of an indexed primary is looked up by a key that is known | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
 | A batch of no operation is estimated with tree types on a grove version that carries | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
 | The look for marks of a conditional insert of a tree finds none | `an_insert_of_a_tree_if_its_element_changed_is_refused_while_a_mark_stands_at_or_under_the_tree` |
