@@ -460,6 +460,15 @@ fn a_move_is_taken_after_a_rollback_to_a_savepoint_that_was_set_before_the_stop(
     groves.end_alike(carried_tx, stopped_tx, &[(&[], b"a"), (&[b"a"], b"b2")]);
 }
 
+/// Whether grove version 5 takes a partial batch whose second segment is a
+/// trusted refresh of a reference at the element of a tree one level above
+/// the tree its first segment wrote into. RocksDB does. LigninDB refuses
+/// it: the subtree that was written into has no tree to be entered under.
+const TAKEN_BY_THE_CARRY: bool = !cfg!(any(
+    grovedb_test_engine = "lignin",
+    grovedb_test_engine = "either-lignin"
+));
+
 #[test]
 fn the_second_segment_of_a_partial_batch_is_refused_every_operation_at_a_tree_its_first_wrote_into()
 {
@@ -537,11 +546,14 @@ fn the_second_segment_of_a_partial_batch_is_refused_every_operation_at_a_tree_it
     // And a trusted refresh at the element of a tree above the one the
     // first segment wrote into: `a` in the root Merk, and `b` in `a`.
     //
-    // Grove version 5 refuses the first and takes the second: `b` is a
-    // reference afterwards, and what `b` held is behind an element that is
-    // no tree. That is held to be what grove version 5 does, and not held
-    // to be right: a refresh that is trusted is a caller's word that a
-    // reference is there, and here the word is false.
+    // Grove version 5 refuses the first. The second it takes on RocksDB:
+    // `b` is a reference afterwards, and what `b` held is behind an
+    // element that is no tree. LigninDB refuses that batch as a storage
+    // error, since the subtree the first segment wrote into has no tree
+    // element to be entered under once the batch is applied. Each is held
+    // to be what grove version 5 does there, and not held to be right: a
+    // refresh that is trusted is a caller's word that a reference is
+    // there, and here the word is false.
     let into_c: Second = || vec![insert(&[b"a", b"b", b"c"], b"k", item(b"1"))];
     let above_the_tree: [Case; 2] = [
         (
@@ -584,7 +596,19 @@ fn the_second_segment_of_a_partial_batch_is_refused_every_operation_at_a_tree_it
                 );
                 refused_on_both += 1;
             }
-            (Ok(()), None) => {
+            (Err(Error::StorageError(refused)), None) if !TAKEN_BY_THE_CARRY => {
+                assert!(
+                    format!("{refused:?}").contains("is not entered"),
+                    "{what}: {refused:?}"
+                );
+                assert_eq!(
+                    root(&groves.carried, Some(&carried_tx), &GROVE_V5),
+                    committed,
+                    "{what}"
+                );
+                taken_by_the_carry += 1;
+            }
+            (Ok(()), None) if TAKEN_BY_THE_CARRY => {
                 let b = groves
                     .carried
                     .get_raw(
@@ -651,6 +675,8 @@ fn the_second_segment_of_a_partial_batch_is_refused_every_operation_at_a_tree_it
             "{what}"
         );
     }
+    // Six that both grove versions refuse, and the one that grove version
+    // 5 answers by its engine.
     assert_eq!((refused_on_both, taken_by_the_carry), (6, 1));
 
     // A write beside the first segment's, into the same tree, is at no
