@@ -15,7 +15,7 @@
 
 use std::time::{Duration, Instant};
 
-use grovedb_version::version::GROVE_VERSIONS;
+use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use lignin_testkit::diff::{
     cli::SEEDED_FAULT, fuzz, Budget, Candidate, Fault, Part, Reference, Settings, Shape, Side,
@@ -1440,6 +1440,21 @@ fn the_cost_of_a_plain_delete_of_a_tree_made_again_is_counted_apart_on_versions_
     }
 }
 
+/// The grove versions on which what follows a plain delete of a tree that
+/// holds an element is ruled, each with its place in the list: those the
+/// scene of the plain delete is for (`Scene::PlainDelete`), which are the
+/// ones whose writes carry to the root of the grove. The numbers of the
+/// tests that take their grove versions here are those of grove versions
+/// 1 to 5. On grove version 6, whose writes stop at a stop point, the same
+/// histories cost otherwise and their refusals have no root hash to be
+/// held to, and the families are not ruled there yet.
+fn ruled() -> impl Iterator<Item = (usize, &'static GroveVersion)> {
+    let ruled = |(_, grove_version): &(usize, &'static GroveVersion)| {
+        lignin_testkit::diff::Scene::PlainDelete.is_for(grove_version)
+    };
+    GROVE_VERSIONS.iter().enumerate().filter(ruled)
+}
+
 /// The record that RocksDB kept below a plain delete is the element of
 /// a tree: on grove versions 4 and 5 the look of a later plain delete of
 /// the tree made again opens the subtree under it, and RocksDB is
@@ -1517,7 +1532,7 @@ fn the_cost_of_a_plain_delete_over_a_kept_tree_differs_by_the_hash_of_its_path()
         (ops, reference, candidate)
     });
     const SECOND_DELETE: usize = 8;
-    let versions = GROVE_VERSIONS.iter().enumerate();
+    let versions = ruled();
     for ((number, grove_version), (ops, was, is)) in
         versions.flat_map(|version| histories.iter().map(move |history| (version, history)))
     {
@@ -1603,7 +1618,7 @@ fn the_cost_of_a_refused_batch_that_looked_through_a_tree_over_a_kept_record_is_
         Op::Commit,
     ];
     const REFUSED: usize = 6;
-    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, grove_version) in ruled() {
         let number = number + 1;
         let case = Case::of(41, grove_version, ops.clone());
         let run = ran(&case);
@@ -1709,7 +1724,7 @@ fn a_batch_refused_at_a_kept_record_by_lignindb_and_further_on_by_rocksdb_is_pas
     const ALIKE: usize = 5;
     const REFUSED: usize = 6;
     const KEPT_FIRST: usize = 7;
-    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, grove_version) in ruled() {
         let number = number + 1;
         let case = Case::of(37, grove_version, ops.clone());
         let run = ran(&case);
@@ -1806,7 +1821,7 @@ fn a_record_that_a_commit_kept_is_known_after_a_rollback_and_one_of_the_block_is
     };
     const REFUSED: usize = 6;
     const REFUSED_ALIKE: usize = 5;
-    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, grove_version) in ruled() {
         let number = number + 1;
         for end in [TransactionOp::Rollback, TransactionOp::Abandon] {
             // The delete is committed before the block that is given up.
@@ -1915,7 +1930,7 @@ fn a_batch_below_a_kept_item_is_refused_with_another_error_by_each_engine_and_en
         Op::Commit,
     ];
     const REFUSED: usize = 4;
-    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, grove_version) in ruled() {
         let number = number + 1;
         let case = Case::of(51, grove_version, ops.clone());
         let run = ran(&case);

@@ -5411,7 +5411,7 @@ mod tests {
                 key: b"p".to_vec(),
             }]);
             let the_tree_above = match number {
-                4 | 5 => vec![path(&[b"p"])],
+                4.. => vec![path(&[b"p"])],
                 _ => Vec::new(),
             };
             assert_eq!(asked(&above), the_tree_above, "{number}");

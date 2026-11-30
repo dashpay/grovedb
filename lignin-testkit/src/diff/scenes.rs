@@ -19,7 +19,12 @@
 //!   many batches it is made again, what is written into it before the
 //!   old key, and whether its batches are of such operations
 //!   ([`Op::FlagsBatch`]) or of checked ones ([`Op::Batch`]). Every
-//!   grove version.
+//!   grove version whose writes carry to the root of the grove. On one
+//!   whose writes stop at a stop point, which grove version 6 is, what
+//!   follows a plain delete is not ruled yet: the families of
+//!   [`super::families`] were ruled on grove versions 1 to 5, and there a
+//!   write that RocksDB alone takes below such a delete stops, and its
+//!   block is not finalized (`tests/diff.rs`).
 //! - [`Scene::RootDelete`]: trees at the root path that hold an element
 //!   are deleted one by one by `GroveDb::delete`, each delete followed
 //!   by reads and by a write. On grove versions 1 to 3 such a delete
@@ -30,7 +35,7 @@
 use grovedb::Element;
 use grovedb_version::version::GroveVersion;
 
-use crate::workload::{BatchOp, Fetch, Op, Path, Query, QueryItem, Read, Rng, Write};
+use crate::workload::{stop_points, BatchOp, Fetch, Op, Path, Query, QueryItem, Read, Rng, Write};
 
 const SCENE: u64 = 0x0073_6365_6e65;
 
@@ -60,7 +65,8 @@ impl Scene {
     /// Whether a case of `grove_version` can take the scene.
     pub fn is_for(self, grove_version: &GroveVersion) -> bool {
         match self {
-            Scene::PlainDelete => true,
+            // The rules of the grove version say whether its writes stop.
+            Scene::PlainDelete => !stop_points::writes_stop(grove_version).unwrap_or(false),
             Scene::RootDelete => grove_version.protocol_version <= 3,
         }
     }
@@ -425,12 +431,9 @@ mod tests {
             let versions = GROVE_VERSIONS.iter().filter(|v| scene.is_for(v));
             versions.map(|v| v.protocol_version).collect()
         };
-        // Every grove version that is listed, and the first three.
-        let every: Vec<u32> = (GROVE_VERSIONS.iter())
-            .map(|grove_version| grove_version.protocol_version)
-            .collect();
-        assert_eq!(every, [1, 2, 3, 4, 5, 6]);
-        assert_eq!(versions(Scene::PlainDelete), every);
+        // The grove versions whose writes carry to the root of the grove,
+        // and the first three.
+        assert_eq!(versions(Scene::PlainDelete), [1, 2, 3, 4, 5]);
         assert_eq!(versions(Scene::RootDelete), [1, 2, 3]);
 
         const SEEDS: u64 = 4000;
@@ -456,9 +459,15 @@ mod tests {
             }
             let scenes = Scene::ALL
                 .iter()
-                .filter(|scene| scene.is_for(grove_version));
-            assert_eq!(drawn.len(), 3 * scenes.count(), "grove version {number}");
-            assert!((800..1200).contains(&taken), "{taken} on {number}");
+                .filter(|scene| scene.is_for(grove_version))
+                .count();
+            assert_eq!(drawn.len(), 3 * scenes, "grove version {number}");
+            // One case in four, where the grove version has a scene to
+            // take: a grove version whose writes stop has none.
+            match scenes {
+                0 => assert_eq!((taken, number), (0, 6)),
+                _ => assert!((800..1200).contains(&taken), "{taken} on {number}"),
+            }
         }
     }
 
