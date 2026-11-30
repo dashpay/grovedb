@@ -71,6 +71,18 @@
 //!   estimated shorter than they are written. Gated because the estimate is
 //!   the admission bound.
 //!
+//! - `operations.average_case.average_case_layer_key_size: 1`: a batch's
+//!   estimate takes the keys of a layer the same way where it sizes a node
+//!   by them: for the probe of a tree that is removed, for the upkeep of
+//!   backward references, and for the reads of a touched entry of an indexed
+//!   tree. Gated because the estimate is the admission bound.
+//!
+//! - `apply_batch.indexed_mirror_row_key: 1`: the average case of a batch
+//!   sizes the rows of a touched entry of an indexed tree by the longer of
+//!   the keys of the layer and the key of the entry. V1..V5 size them by the
+//!   layer alone, short for an entry under a longer key. Gated because the
+//!   estimate is the admission bound.
+//!
 //! `GroveDb::average_case_finalize`, `GroveDb::worst_case_finalize` and
 //! Merk's `add_average_case_merk_finalize` and `add_worst_case_merk_finalize`
 //! are served from this version on: they refuse a version whose
@@ -85,7 +97,7 @@
 
 use super::{
     grovedb_versions::{
-        GroveDBOperationsAverageCaseVersions, GroveDBOperationsVersions,
+        GroveDBApplyBatchVersions, GroveDBOperationsAverageCaseVersions, GroveDBOperationsVersions,
         GroveDBOperationsWorstCaseVersions, GroveDBVersions,
     },
     merk_versions::{
@@ -99,6 +111,11 @@ use super::{
 pub const GROVE_V6: GroveVersion = GroveVersion {
     protocol_version: 6,
     grovedb_versions: GroveDBVersions {
+        apply_batch: GroveDBApplyBatchVersions {
+            // changed: the rows of an entry, by the key of the entry too
+            indexed_mirror_row_key: 1,
+            ..GROVE_V5.grovedb_versions.apply_batch
+        },
         operations: GroveDBOperationsVersions {
             average_case: GroveDBOperationsAverageCaseVersions {
                 add_average_case_get_merk_at_path: 1, // changed: the host is not read
@@ -110,6 +127,8 @@ pub const GROVE_V6: GroveVersion = GroveVersion {
                 average_case_merk_delete_tree: 1,
                 // changed: the keys of a primary, by any kind its layer names
                 average_case_indexed_secondary_mirror: 1,
+                // changed: the keys of a layer, by any kind it names
+                average_case_layer_key_size: 1,
                 ..GROVE_V5.grovedb_versions.operations.average_case
             },
             worst_case: GroveDBOperationsWorstCaseVersions {

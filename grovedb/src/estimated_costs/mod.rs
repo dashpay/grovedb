@@ -29,6 +29,7 @@
 //! Estimated costs
 
 mod average_case_costs;
+pub(crate) use average_case_costs::{layer_key_size, layer_key_size_of_a_batch};
 #[cfg(all(test, feature = "full", grovedb_test_engine))]
 mod stop_point_tests;
 #[cfg(all(test, feature = "rocksdb_storage"))]

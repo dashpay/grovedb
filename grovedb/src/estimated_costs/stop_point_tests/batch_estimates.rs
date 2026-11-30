@@ -15,7 +15,7 @@ use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
 use super::{
     chain, child, element,
-    estimates::{known, layers, worst_layers, write_estimates},
+    estimates::{known, layers, sum_trees_of_any, worst_layers, write_estimates},
     grove::Change,
     key, path, put, tree_type_of, trees, Shape, Write,
 };
@@ -25,7 +25,7 @@ use crate::{
         KeyInfoPath, QualifiedGroveDbOp,
     },
     tests::{
-        stop_point_batch_tree_kinds_tests::{append, flat_trees},
+        stop_point_batch_tree_kinds_tests::{append, flat_trees, Indexed, INDEXED},
         TempGroveDb,
     },
     Element, Error, GroveDb,
@@ -499,4 +499,191 @@ fn es3_a_finalize_in_the_root_merk_puts_its_root_key_record_below_the_root() {
     }
     // One of six is the root of its Merk, in the root Merk and below it.
     assert_eq!((at_the_root, below_it), (2, 10));
+}
+
+/// A grove with an indexed tree of `kind` under a tree `x`, beside plain
+/// trees, with two entries and an entry `tree` that is a tree; and the
+/// layers of its Merks.
+fn grove_of_an_indexed_tree(
+    kind: Indexed,
+) -> (TempGroveDb, HashMap<KeyInfoPath, EstimatedLayerInformation>) {
+    use grovedb_merk::estimated_costs::average_case_costs::{
+        EstimatedLayerCount::{ApproximateElements, EstimatedLevel},
+        EstimatedLayerSizes::{AllItems, AllSubtrees, Mix},
+        EstimatedSumTrees::NoSumTrees,
+    };
+    let db = crate::tests::make_empty_grovedb();
+    let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+        db.insert(at, key, element, None, None, &GROVE_V5)
+            .unwrap()
+            .expect("a tree of the grove");
+    };
+    insert(&[], b"x", Element::empty_tree());
+    for beside in BESIDE {
+        insert(&[b"x"], beside, Element::empty_tree());
+    }
+    insert(&[b"x"], kind.key(), kind.empty());
+    let primary: [&[u8]; 2] = [b"x", kind.key()];
+    for (key, number) in [(b"e1", 30), (b"e2", 10)] {
+        kind.insert_entry_at(&db, &primary, key, kind.entry(number), None, &GROVE_V5)
+            .unwrap()
+            .expect("an entry of the indexed tree");
+    }
+    let (tree_entry, under) = kind.tree_entry();
+    kind.insert_entry_at(&db, &primary, b"tree", tree_entry.clone(), None, &GROVE_V5)
+        .unwrap()
+        .expect("an entry that is a tree");
+
+    let size = |element: &Element| element.serialized_size(&GROVE_V6).expect("a size") as u32;
+    let primary = path(&primary);
+    let mut layers = HashMap::new();
+    layers.insert(
+        known(&[]),
+        EstimatedLayerInformation {
+            tree_type: TreeType::NormalTree,
+            estimated_layer_count: ApproximateElements(1),
+            estimated_layer_sizes: AllSubtrees(1, NoSumTrees, None),
+        },
+    );
+    layers.insert(
+        known(&path(&[b"x"])),
+        EstimatedLayerInformation {
+            tree_type: TreeType::NormalTree,
+            // Six trees are three levels.
+            estimated_layer_count: EstimatedLevel(3, false),
+            // Every key at the length of the longest, the indexed tree's.
+            estimated_layer_sizes: AllSubtrees(kind.key().len() as u8, NoSumTrees, None),
+        },
+    );
+    layers.insert(
+        known(&primary),
+        EstimatedLayerInformation {
+            tree_type: tree_type_of(&kind.empty()),
+            // Three entries, and those the tests add: three levels.
+            estimated_layer_count: EstimatedLevel(3, false),
+            estimated_layer_sizes: Mix {
+                subtrees_size: Some((4, sum_trees_of_any(&tree_entry), None, 1)),
+                items_size: Some((4, size(&kind.entry(30)), None, 3)),
+                references_size: None,
+                items_with_sum_item_size: None,
+                references_with_sum_item_size: None,
+            },
+        },
+    );
+    layers.insert(
+        known(&child(&primary, b"tree")),
+        EstimatedLayerInformation {
+            tree_type: tree_type_of(&tree_entry),
+            estimated_layer_count: ApproximateElements(1),
+            estimated_layer_sizes: AllItems(1, size(&under), None),
+        },
+    );
+    (db, layers)
+}
+
+#[test]
+fn es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimated_by_itself() {
+    use grovedb_merk::estimated_costs::average_case_costs::EstimatedLayerCount::EstimatedLevel;
+    let mut compared = 0;
+    for kind in INDEXED {
+        let (db, layers) = grove_of_an_indexed_tree(kind);
+        let primary = path(&[b"x", kind.key()]);
+        let (_, under) = kind.tree_entry();
+        let put_at = |at: &[Vec<u8>], key: &[u8], element: Element| {
+            vec![
+                QualifiedGroveDbOp::insert_or_replace_op(at.to_vec(), key.to_vec(), element)
+                    .dont_check_for_backwards_references(),
+            ]
+        };
+        let below = child(&primary, b"tree");
+        let cases = [
+            ("a new entry", put_at(&primary, b"e3", kind.entry(20))),
+            // In each axis a row goes and a row comes.
+            (
+                "an entry whose rows move",
+                put_at(&primary, b"e2", kind.entry(50)),
+            ),
+            // It is carried into the entry, and the rows of the entry
+            // follow.
+            (
+                "a write below an entry",
+                put_at(&below, b"k", under.clone()),
+            ),
+            // A row is keyed by the key of its entry and names it.
+            (
+                "an entry under a longer key than the layer gives",
+                put_at(&primary, &[7; 80], kind.entry(20)),
+            ),
+        ];
+        let tx = db.start_transaction();
+        for (name, ops) in cases {
+            let average =
+                average_of(ops.clone(), layers.clone(), &GROVE_V6).expect("the batch is estimated");
+            let written = db.apply_batch(ops.clone(), None, Some(&tx), &GROVE_V6);
+            written.value.expect("the batch");
+            let charged = written.cost;
+            let case = format!(
+                "{}, {name}: charged {charged:?}, average {average:?}",
+                String::from_utf8_lossy(kind.key())
+            );
+            // The write by itself: every level up to the primary, with the
+            // rows, and nothing above the primary.
+            assert!(average.worse_or_eq_than(&charged), "{case}");
+            let mut far_above = layers.clone();
+            for at in [known(&[]), known(&path(&[b"x"]))] {
+                let layer = far_above.get_mut(&at).expect("a layer above the primary");
+                layer.estimated_layer_count = EstimatedLevel(30, false);
+            }
+            assert_eq!(
+                average_of(ops.clone(), far_above, &GROVE_V6).expect("the batch is estimated"),
+                average,
+                "{case}"
+            );
+            if name.starts_with("an entry under a longer key") {
+                // By the keys of the layer alone, as on the grove versions
+                // before, the rows are estimated shorter than they are
+                // written.
+                let mut by_the_layer_alone = GROVE_V6.clone();
+                by_the_layer_alone
+                    .grovedb_versions
+                    .apply_batch
+                    .indexed_mirror_row_key = 0;
+                let short = average_of(ops.clone(), layers.clone(), &by_the_layer_alone)
+                    .expect("the batch is estimated");
+                assert!(
+                    short.storage_cost.added_bytes < charged.storage_cost.added_bytes,
+                    "{case}: by the layer alone {short:?}"
+                );
+            }
+
+            // The finalize by itself: the element of the indexed tree with
+            // the roots its write left, and the nodes above it.
+            let finalized = db.finalize(&tx, &GROVE_V6);
+            finalized.value.expect("the finalize");
+            let carried = finalized.cost;
+            let average = GroveDb::average_case_finalize(
+                &[known(&primary)],
+                &std::collections::HashSet::new(),
+                &layers,
+                &GROVE_V6,
+            )
+            .cost_as_result()
+            .expect("the finalize is estimated");
+            let case = format!(
+                "{}, the finalize after {name}: charged {carried:?}, average {average:?}",
+                String::from_utf8_lossy(kind.key())
+            );
+            // The bytes a finalize loads are an estimate in every shape
+            // (ES3).
+            assert!(average.seek_count >= carried.seek_count, "{case}");
+            assert!(
+                average.storage_cost.replaced_bytes >= carried.storage_cost.replaced_bytes,
+                "{case}"
+            );
+            assert!(average.hash_node_calls >= carried.hash_node_calls, "{case}");
+            assert_eq!(carried.storage_cost.added_bytes, 0, "{case}");
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 5 * 4);
 }

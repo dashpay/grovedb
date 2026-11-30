@@ -439,7 +439,7 @@ impl Indexed {
         }
     }
 
-    fn empty(self) -> Element {
+    pub(crate) fn empty(self) -> Element {
         match self {
             Indexed::Count => Element::empty_provable_count_indexed_tree(),
             Indexed::Sum => Element::empty_provable_sum_indexed_tree(),
@@ -492,7 +492,7 @@ impl Indexed {
     }
 
     /// [`Self::insert_entry`], into the indexed tree of this kind at `at`.
-    fn insert_entry_at<'db>(
+    pub(crate) fn insert_entry_at<'db>(
         self,
         db: &'db GroveDb,
         at: &[&[u8]],

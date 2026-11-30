@@ -450,6 +450,7 @@ pub const GROVE_V4: GroveVersion = GroveVersion {
             filled_tree_insert_checks: 0,
             // v0: the mirror reads an entry with `Merk::get`.
             indexed_mirror_entry_read: 0,
+            indexed_mirror_row_key: 0,
         },
         element: GroveDBElementMethodVersions {
             delete: 0,
@@ -675,6 +676,7 @@ pub const GROVE_V4: GroveVersion = GroveVersion {
                 average_case_sum_item_cost_size: 1,
                 average_case_finalize: 0,
                 average_case_indexed_secondary_mirror: 0,
+                average_case_layer_key_size: 0,
             },
             worst_case: GroveDBOperationsWorstCaseVersions {
                 add_worst_case_get_merk_at_path: 0,

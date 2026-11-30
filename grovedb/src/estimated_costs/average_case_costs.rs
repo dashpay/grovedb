@@ -70,6 +70,32 @@ pub(crate) fn layer_key_size(sizes: &EstimatedLayerSizes) -> u32 {
     }
 }
 
+/// How long a batch's estimate takes the keys of a layer to be, where it
+/// sizes a node by them: `average_case_layer_key_size` on grove versions 1
+/// to 5, and [`layer_key_size`] from grove version 6
+/// (`GroveDBOperationsAverageCaseVersions::average_case_layer_key_size`).
+pub(crate) fn layer_key_size_of_a_batch(
+    sizes: &EstimatedLayerSizes,
+    grove_version: &GroveVersion,
+) -> Result<u32, Error> {
+    match grove_version
+        .grovedb_versions
+        .operations
+        .average_case
+        .average_case_layer_key_size
+    {
+        0 => Ok(GroveDb::average_case_layer_key_size(sizes)),
+        1 => Ok(layer_key_size(sizes)),
+        version => Err(Error::VersionError(
+            GroveVersionError::UnknownVersionMismatch {
+                method: "average_case_layer_key_size".to_string(),
+                known_versions: vec![0, 1],
+                received: version,
+            },
+        )),
+    }
+}
+
 impl GroveDb {
     /// The estimate of [`Self::add_average_case_get_merk_at_path_engine_free`], for a
     /// caller that names a storage engine. `S` is not used: the estimate

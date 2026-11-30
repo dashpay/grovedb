@@ -484,6 +484,11 @@ fn sum_trees_among(kinds: &[TreeType]) -> EstimatedSumTrees {
     }
 }
 
+/// How a layer describes a tree like `tree` among the trees it holds.
+pub(super) fn sum_trees_of_any(tree: &Element) -> EstimatedSumTrees {
+    sum_trees_of(tree_type_of(tree))
+}
+
 fn sum_trees_of(tree_type: TreeType) -> EstimatedSumTrees {
     match tree_type {
         TreeType::NormalTree => EstimatedSumTrees::NoSumTrees,

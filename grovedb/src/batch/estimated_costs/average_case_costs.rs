@@ -147,12 +147,18 @@ impl GroveOp {
         // The flagged apply path probes a deleted tree's child subtree for
         // emptiness (a merk open and its root read) before admitting the
         // deletion — charged whenever the fan-out is active.
+        // How long the keys of the layer are taken to be, by the rule of
+        // the grove version.
+        let key_width = match crate::estimated_costs::layer_key_size_of_a_batch(
+            &layer_element_estimates.estimated_layer_sizes,
+            grove_version,
+        ) {
+            Ok(key_width) => key_width,
+            Err(e) => return Err(e).wrap_with_cost(OperationCost::default()),
+        };
         let flagged_delete_probe = || {
             let mut probe = OperationCost::default();
             if fan_out_version != 0 && backwards_references.should_check() {
-                let key_width = GroveDb::average_case_layer_key_size(
-                    &layer_element_estimates.estimated_layer_sizes,
-                );
                 let node_value_size = layer_element_estimates
                     .estimated_layer_sizes
                     .value_with_feature_and_flags_size(grove_version)
@@ -819,8 +825,10 @@ fn add_average_case_backward_references_fan_out(
     layer_element_estimates: &EstimatedLayerInformation,
     grove_version: &GroveVersion,
 ) -> Result<(), Error> {
-    let key_width =
-        GroveDb::average_case_layer_key_size(&layer_element_estimates.estimated_layer_sizes);
+    let key_width = crate::estimated_costs::layer_key_size_of_a_batch(
+        &layer_element_estimates.estimated_layer_sizes,
+        grove_version,
+    )?;
     let node_value_size = layer_element_estimates
         .estimated_layer_sizes
         .value_with_feature_and_flags_size(grove_version)
@@ -893,6 +901,57 @@ fn indexed_axes_for_tree_type(tree_type: TreeType) -> Vec<grovedb_element::index
             vec![IndexAxis::Count, IndexAxis::Avg, IndexAxis::BigSum]
         }
         _ => vec![IndexAxis::Count],
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+/// The layer by which the rows of a touched entry of an indexed tree are
+/// estimated, where the entry is under a key of `entry_key_len` bytes and
+/// `primary` is the layer of the primary. A row is keyed by the key of its
+/// entry and names it.
+///
+/// Dispatches on `apply_batch.indexed_mirror_row_key`: `0` (V1..V5) is the
+/// layer of the primary as it is given, so the rows are sized by the keys
+/// it gives; `1` (V6) is a layer of the same entries whose keys are the
+/// longer of those and the key of the entry.
+fn layer_of_the_rows_of_an_entry(
+    primary: &EstimatedLayerInformation,
+    entry_key_len: u8,
+    grove_version: &GroveVersion,
+) -> Result<EstimatedLayerInformation, Error> {
+    match grove_version
+        .grovedb_versions
+        .apply_batch
+        .indexed_mirror_row_key
+    {
+        0 => Ok(EstimatedLayerInformation {
+            tree_type: primary.tree_type,
+            estimated_layer_count: primary.estimated_layer_count,
+            estimated_layer_sizes: primary.estimated_layer_sizes,
+        }),
+        1 => {
+            let of_the_layer = u8::try_from(crate::estimated_costs::layer_key_size(
+                &primary.estimated_layer_sizes,
+            ))
+            .unwrap_or(u8::MAX);
+            Ok(EstimatedLayerInformation {
+                tree_type: primary.tree_type,
+                estimated_layer_count: primary.estimated_layer_count,
+                estimated_layer_sizes:
+                    grovedb_merk::estimated_costs::average_case_costs::EstimatedLayerSizes::AllItems(
+                        of_the_layer.max(entry_key_len),
+                        0,
+                        None,
+                    ),
+            })
+        }
+        version => Err(Error::VersionError(
+            GroveVersionError::UnknownVersionMismatch {
+                method: "indexed_mirror_row_key".to_string(),
+                known_versions: vec![0, 1],
+                received: version,
+            },
+        )),
     }
 }
 
@@ -1289,10 +1348,11 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         // real mirror (`apply_cidx_secondary_mirror_post_apply`) does one
         // delete+insert per captured key, so charging a single key's worth
         // per level undercharges in proportion to batch width.
-        let mirrored_key_count = ops_at_path_by_key
-            .values()
-            .filter(|op| op.can_mutate_child_count())
-            .count();
+        let mirrored_keys: Vec<u8> = ops_at_path_by_key
+            .iter()
+            .filter(|(_, op)| op.can_mutate_child_count())
+            .map(|(key, _)| key.max_length())
+            .collect();
 
         for (key, op) in ops_at_path_by_key.into_iter() {
             // A CommitmentTreeInsert arrives under a synthetic key carrying
@@ -1366,8 +1426,12 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
             // `average_case_indexed_secondary_mirror` because the reads
             // are per-key while that function is per-axis additive — one
             // capture feeds every axis's rewrite.
-            let primary_key_width = GroveDb::average_case_layer_key_size(
-                &layer_element_estimates.estimated_layer_sizes,
+            let primary_key_width = cost_return_on_error_no_add!(
+                cost,
+                crate::estimated_costs::layer_key_size_of_a_batch(
+                    &layer_element_estimates.estimated_layer_sizes,
+                    grove_version,
+                )
             );
             let primary_element_size = cost_return_on_error_no_add!(
                 cost,
@@ -1387,7 +1451,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
             );
             // Once per mutated key, not once per level: the mirror rewrites
             // every captured key's row on every axis.
-            for _ in 0..mirrored_key_count {
+            for entry_key_len in mirrored_keys {
                 for _ in 0..entry_read_node_fetches {
                     cost_return_on_error_no_add!(
                         cost,
@@ -1400,11 +1464,19 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                         .map_err(Error::MerkError)
                     );
                 }
+                let layer_of_the_rows = cost_return_on_error_no_add!(
+                    cost,
+                    layer_of_the_rows_of_an_entry(
+                        layer_element_estimates,
+                        entry_key_len,
+                        grove_version
+                    )
+                );
                 cost_return_on_error!(
                     &mut cost,
                     GroveDb::average_case_indexed_secondary_mirror(
                         path,
-                        layer_element_estimates,
+                        &layer_of_the_rows,
                         &axes,
                         grove_version,
                     )
