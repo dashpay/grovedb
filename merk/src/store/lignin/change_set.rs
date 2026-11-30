@@ -1,7 +1,7 @@
 //! The change set of a Merk on LigninDB, and the batch of one operation.
 
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fmt,
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -12,7 +12,10 @@ use grovedb_costs::{
 };
 use grovedb_storage::Error as StorageError;
 use lignin_format::tree_page::{HashField, Side};
-use lignin_tree::node::NodeHandle;
+use lignin_tree::{
+    node::NodeHandle,
+    seeded::{self, HashMap, HashSet},
+};
 use lignindb::{
     batch::{Resolved, StagedBatch, Written as Staged},
     txn::{
@@ -1281,7 +1284,7 @@ impl<K, T> Default for Once<K, T> {
     fn default() -> Self {
         Self {
             stated: Vec::new(),
-            of: HashSet::new(),
+            of: HashSet::default(),
         }
     }
 }
@@ -1540,7 +1543,7 @@ impl BatchPart for LigninSettled {
             // What is removed under a subtree if it is entered is said of
             // each such subtree that the batch hands a write for.
             let handed: HashSet<Subtree> = match self.removing.is_empty() {
-                true => HashSet::new(),
+                true => HashSet::default(),
                 false => (merks.iter().map(|merk| merk.subtree))
                     .chain(records.iter().map(|record| record.unit().subtree))
                     .collect(),
@@ -2293,7 +2296,7 @@ impl LigninSettled {
                 return false;
             }
             // Every pair that a stated move is of, or takes along.
-            let mut taken: HashSet<(Subtree, Subtree)> = HashSet::new();
+            let mut taken: HashSet<(Subtree, Subtree)> = HashSet::default();
             for moved in &part.moved {
                 taken.insert((moved.from, moved.to));
                 taken.extend(moved.below.iter().copied());
@@ -2324,7 +2327,7 @@ impl LigninSettled {
             .map(|(subtree, _)| parts.iter().position(|part| part.needs(&subtree.prefix)))
             .collect();
         // The first of `enters` that is of each subtree.
-        let mut first: HashMap<Prefix, usize> = HashMap::with_capacity(enters.len());
+        let mut first: HashMap<Prefix, usize> = seeded::map(enters.len());
         for (at, (subtree, _)) in enters.iter().enumerate() {
             first.entry(subtree.prefix).or_insert(at);
         }

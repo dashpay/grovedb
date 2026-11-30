@@ -176,7 +176,6 @@ mod view;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -185,6 +184,7 @@ use grovedb_costs::{CostResult, CostsExt, OperationCost};
 use grovedb_element::ElementType;
 use grovedb_storage::Error as StorageError;
 use grovedb_version::version::GroveVersion;
+use lignin_tree::seeded::{HashMap, HashSet};
 
 use self::access::{Access, Child, Location, NodeKey, StoredLink, StoredNode};
 pub use self::feature::{aggregate_bytes, feature_bytes};
@@ -507,9 +507,9 @@ impl<'db> LigninNodeStore<'db> {
                 access,
                 subtree,
                 mode,
-                hints: RefCell::new(HashMap::new()),
-                reads: RefCell::new(HashMap::new()),
-                trees: RefCell::new(HashSet::new()),
+                hints: RefCell::new(HashMap::default()),
+                reads: RefCell::new(HashMap::default()),
+                trees: RefCell::new(HashSet::default()),
                 began: Cell::new(None),
                 placed: Cell::new(false),
                 path: None,
