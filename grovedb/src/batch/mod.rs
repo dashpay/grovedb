@@ -10422,6 +10422,9 @@ mod tests {
         .expect("insert into recreated commitment tree");
 
         // Verify the recreated tree has exactly 1 note (fresh start).
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         let elem = db
             .get(EMPTY_PATH, b"ct", Some(&tx), grove_version)
             .unwrap()
@@ -10585,6 +10588,9 @@ mod tests {
         .unwrap()
         .expect("insert into recreated dense tree");
 
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         let elem = db
             .get(EMPTY_PATH, b"dense", Some(&tx), grove_version)
             .unwrap()
