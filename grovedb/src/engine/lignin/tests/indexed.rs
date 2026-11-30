@@ -4227,17 +4227,17 @@ fn an_element_is_written_over_a_tree_of_every_kind_on_every_grove_version() {
             }
         }
     }
-    // Five grove versions, four old trees filled and emptied, six
+    // Six grove versions, four old trees filled and emptied, six
     // elements, a batch whole and in parts.
-    assert_eq!(cases, 5 * 4 * 2 * 6 * 2);
+    assert_eq!(cases, 6 * 4 * 2 * 6 * 2);
     // Refused: the tree of the count axis under one of its own kind, and
     // the tree of three axes under each of the three, on three grove
     // versions, whole and in parts.
     assert_eq!(refused.len(), 3 * (1 + 3) * 2);
     assert!(refused.iter().all(|(number, ..)| *number <= 3));
     // Left behind: three kinds of indexed tree over a filled sum tree on
-    // five grove versions, and the two that share no axis with the tree
+    // six grove versions, and the two that share no axis with the tree
     // of the count axis over that tree on three, whole and in parts.
     #[cfg(feature = "rocksdb_storage")]
-    assert_eq!(left_behind.len(), (5 * 3 + 3 * 2) * 2);
+    assert_eq!(left_behind.len(), (6 * 3 + 3 * 2) * 2);
 }

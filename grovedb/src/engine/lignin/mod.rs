@@ -1550,8 +1550,9 @@ impl Engine for LigninEngine {
             }
             // A secondary that hangs under an indexed tree whose element
             // hosts it no more leaves with the batch that writes the
-            // element, and what the group removes from it is not handed
-            // over.
+            // element, or with the first batch where none does and the
+            // secondary has no node, and what the group removes from it
+            // is not handed over.
             for (part, stray) in &owed.strays {
                 parts[*part].drop_subtree(stray);
                 for part in &mut parts {
@@ -1561,7 +1562,8 @@ impl Engine for LigninEngine {
             // A Merk of an indexed tree that its element names at another
             // place, or as a tree of another type, than it is entered
             // with is stated anew with the batch that puts the element's
-            // node.
+            // node, or with the first batch where none does and the Merk
+            // has no node.
             for (part, subtree, tree_type) in owed.restated.iter().chain(&left.restated) {
                 if let Err(error) = parts[*part].state_anew(subtree, tree_type) {
                     return Err(merk_error(error)).wrap_with_cost(OperationCost::default());
