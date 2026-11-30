@@ -106,6 +106,7 @@ mod tests {
             .commit_multi_context_batch(batch, Some(&tx))
             .unwrap()
             .expect("commit");
+        db.finalize(&tx, gv).unwrap().expect("the finalize");
         tx.commit().expect("tx commit");
     }
 
@@ -339,6 +340,7 @@ mod tests {
             .commit_multi_context_batch(batch, Some(&tx))
             .unwrap()
             .expect("commit");
+        db.finalize(&tx, gv).unwrap().expect("the finalize");
         tx.commit().expect("tx commit");
     }
 

@@ -1225,6 +1225,7 @@ mod tests {
             .apply_batch(batch, &tx)
             .unwrap()
             .expect("commit axis drift");
+        db.finalize(&tx, gv).unwrap().expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("tx commit");
     }
 
