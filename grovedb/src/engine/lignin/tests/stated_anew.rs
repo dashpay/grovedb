@@ -637,7 +637,7 @@ fn a_merk_that_has_a_node_is_not_stated_anew_where_no_batch_puts_its_element() {
     use grovedb_merk::{element::costs::ElementCostExtensions, Merk, Op, TreeFeatureType};
     use grovedb_storage::{Error as StorageError, FlatStore};
 
-    use crate::{engine::SubtreeHandle, operations::indexed_tree::indexed_element_axes};
+    use crate::operations::indexed_tree::indexed_element_axes;
 
     for (number, v) in VERSIONS {
         for keeps in [
