@@ -639,9 +639,17 @@ pub enum EstimatedCostsType {
     /// It is told the tree type of no Merk, so it cannot tell where a
     /// batch stops: a write under an indexed tree carries up to its
     /// primary. It estimates a batch that carries every Merk it changes
-    /// to the root of the grove, on every grove version, which is a bound
-    /// for one that stops, and it has nothing for the rows of an indexed
-    /// tree.
+    /// to the root of the grove, on every grove version, and it has
+    /// nothing for the rows of an indexed tree.
+    ///
+    /// On a grove version whose writes stop it is held to be no less than
+    /// the write and the finalize after it together for a put into a
+    /// plain tree, and for an append of a few bytes to a tree that keeps
+    /// its data flat. It is no bound of an append in general, on any
+    /// grove version: its model of an append to an MMR has no read of a
+    /// leaf back for the root, so an append of a long value loads more
+    /// than it has. `docs/lignindb/cost-model.md`, section 16.5, has the
+    /// shapes and the numbers.
     WorstCaseCostsType(HashMap<KeyInfoPath, WorstCaseLayerInformation>),
     /// Worst case estimated costs type, with the tree type of each Merk,
     /// for a grove version whose writes stop at stop points.

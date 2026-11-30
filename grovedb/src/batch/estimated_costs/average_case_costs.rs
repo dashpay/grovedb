@@ -1223,8 +1223,14 @@ impl AverageCaseTreeCacheKnownPaths {
                 path.0.iter().map(|k| hex::encode(k.as_slice())).join("/")
             ))
         })?;
-        // A layer gives the size of its flags in 32 bits, and any: one that
-        // does not fit with the bytes of its length is refused.
+        // A layer gives the size of its flags in 32 bits, and any. The
+        // carry of the tree adds the bytes of a node to them in 32 bits:
+        // sizes that leave no room for those are refused, as the estimate
+        // of the nodes of a level refuses them.
+        layer
+            .estimated_layer_sizes
+            .check_sizes()
+            .map_err(Error::MerkError)?;
         let flags = match layer
             .estimated_layer_sizes
             .layered_flags_size()

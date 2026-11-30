@@ -11,7 +11,7 @@ use grovedb_merk::{
     },
     tree_type::TreeType,
 };
-use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
+use grovedb_version::version::{v4::GROVE_V4, v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
 use super::{
     chain, child, element,
@@ -425,7 +425,7 @@ fn es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itse
                 if position == 0 && key == b"mmr" {
                     // A leaf of nine bytes into an empty MMR adds 88 bytes:
                     // its 37 and nine, and 42 for the key it is put under
-                    // with the lengths. The model of grove versions 1 to 5
+                    // with the lengths. The model of grove versions 4 and 5
                     // has the 46 and an internal node of 33 at the length
                     // of its value alone, 79, and nothing for a key.
                     assert_eq!(charged.storage_cost.added_bytes, 88, "{case}");
@@ -1099,7 +1099,7 @@ fn es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in() {
         EstimatedSumTrees::NoSumTrees,
     };
     // An MMR that is an entry of a tree indexed by count, 30 trees deep
-    // under keys of 200 bytes: the prefix of the path of the primary is 94
+    // under keys of 200 bytes: the prefix of the path of the primary is 95
     // blocks of the hash. The element of the MMR is read before the
     // append, in the primary, which is opened for that read; the batch
     // opens it again for the carry.
@@ -1188,14 +1188,26 @@ fn es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in() {
     // of the hash each: the open for the read, the open of the batch, and
     // the tree's own.
     assert!(charged.hash_node_calls > 3 * 95);
-    // A layer gives the size of its flags in 32 bits: one that does not
-    // fit with the bytes of its length is refused.
-    let mut with_the_longest_flags = layers.clone();
-    with_the_longest_flags
-        .get_mut(&known(&primary))
-        .expect("the layer of the primary")
-        .estimated_layer_sizes = AllSubtrees(3, NoSumTrees, Some(u32::MAX));
-    assert!(average_of(ops(), with_the_longest_flags, &GROVE_V6).is_err());
+    // A layer gives the size of its flags in 32 bits, and the carry of
+    // the tree adds the bytes of a node to them: flags that leave no room
+    // for those are refused. At five bytes under the most, the flags fit
+    // with the bytes of their length and the node does not.
+    let with_flags_of = |flags: u32| {
+        let mut layers = layers.clone();
+        layers
+            .get_mut(&known(&primary))
+            .expect("the layer of the primary")
+            .estimated_layer_sizes = AllSubtrees(3, NoSumTrees, Some(flags));
+        average_of(ops(), layers, &GROVE_V6)
+    };
+    for flags in [u32::MAX, u32::MAX - 5, u32::MAX - 65_535] {
+        let refused = with_flags_of(flags).expect_err("flags too long to count");
+        assert!(
+            matches!(refused, Error::MerkError(grovedb_merk::Error::Overflow(_))),
+            "{flags}: {refused:?}"
+        );
+    }
+    with_flags_of(70_000).expect("flags an estimate can count");
     assert!(
         average.hash_node_calls >= charged.hash_node_calls,
         "charged {charged:?}, average {average:?}"
@@ -1726,12 +1738,82 @@ fn es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow() {
     with_a_flat_drop.push(QualifiedGroveDbOp {
         path: known(&primary),
         key: Some(KeyInfo::KnownKey(vec![0xFF; 3])),
-        op: crate::batch::GroveOp::DeleteTree(
+        op: crate::batch::GroveOp::DeleteTreeDontCheckForBackwardsReferences(
             TreeType::MmrTree,
             crate::batch::SubelementsDeletionBehavior::DropFlat,
         ),
     });
-    assert!(worst_of_typed(with_a_flat_drop, layers.clone(), &GROVE_V6).is_err());
+    // The record is added in full to a cost that is at its most when the
+    // removal is come to, and does not fit.
+    assert!(matches!(
+        worst_of_typed(with_a_flat_drop, layers.clone(), &GROVE_V6),
+        Err(Error::MerkError(grovedb_merk::Error::Overflow(_)))
+    ));
+    // Told no tree type, the record counts on in the cost of the level
+    // itself from the most a field holds, as on the grove versions in
+    // force: with overflow checks that is a panic, and without them the
+    // seeks start again from none, and the batch ends at the seek of the
+    // removal, the 15 of one way through 13 levels and that of the root
+    // key record.
+    let root_alone: HashMap<_, _> = [(
+        known(&path(&[])),
+        WorstCaseLayerInformation::NumberOfLevels(13),
+    )]
+    .into();
+    let at_the_root: Vec<QualifiedGroveDbOp> = (0..4096u16)
+        .map(|number| {
+            QualifiedGroveDbOp::insert_or_replace_op(
+                Vec::new(),
+                number.to_be_bytes().to_vec(),
+                Element::new_item(vec![1]),
+            )
+        })
+        .chain(std::iter::once(QualifiedGroveDbOp {
+            path: known(&path(&[])),
+            key: Some(KeyInfo::KnownKey(vec![0xFF; 3])),
+            op: crate::batch::GroveOp::DeleteTreeDontCheckForBackwardsReferences(
+                TreeType::MmrTree,
+                crate::batch::SubelementsDeletionBehavior::DropFlat,
+            ),
+        }))
+        .collect();
+    for grove_version in [&GROVE_V4, &GROVE_V5] {
+        let ops = at_the_root.clone();
+        let layers = root_alone.clone();
+        let counted_on = std::panic::catch_unwind(move || worst_of(ops, layers, grove_version));
+        match counted_on {
+            Err(panic) => {
+                let said = panic.downcast_ref::<&str>().copied();
+                assert!(
+                    said.is_some_and(|said| said.contains("overflow")),
+                    "{said:?}"
+                );
+            }
+            Ok(estimate) => {
+                let estimate = estimate.expect("the batch is estimated");
+                assert_eq!(estimate.seek_count, 17);
+            }
+        }
+    }
+    // An item that declares more referrers than an element may is refused
+    // as it is where it is written, before its upkeep is worked out: the
+    // upkeep is a sum over what it declares.
+    let declares_too_many = Element::ItemWithBackwardsReferences(
+        vec![1],
+        grovedb_element::BackwardReferences::with_max_incoming(u16::MAX),
+        None,
+    );
+    let refused = worst_of_typed(
+        vec![QualifiedGroveDbOp::insert_or_replace_op(
+            primary.clone(),
+            b"it".to_vec(),
+            declares_too_many,
+        )],
+        layers.clone(),
+        &GROVE_V6,
+    )
+    .expect_err("more referrers than an element may declare");
+    assert!(matches!(refused, Error::ElementError(_)), "{refused:?}");
     // 700 puts that owe no upkeep: the rows of their entries replace more
     // bytes than a cost counts, and nothing else of the estimate is at its
     // most. Refused all the same.

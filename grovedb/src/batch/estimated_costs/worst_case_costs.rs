@@ -46,6 +46,27 @@ use crate::{BackwardsReferences, Element};
 
 #[cfg(feature = "engine_generic")]
 impl GroveOp {
+    /// Refuses an operation that writes an element which declares more
+    /// referrers than an element may, or carries more than it declares:
+    /// what the element is refused with where it is written. The worst
+    /// case of the upkeep of backward references is a sum over what the
+    /// element declares, and is not worked out for such a one.
+    fn referrers_it_declares_can_be_counted(&self) -> Result<(), Error> {
+        match self {
+            GroveOp::InsertOrReplace { element }
+            | GroveOp::InsertOrReplaceDontCheckForBackwardsReferences { element }
+            | GroveOp::InsertWithKnownToNotAlreadyExist { element }
+            | GroveOp::InsertIfNotExists { element, .. }
+            | GroveOp::Replace { element }
+            | GroveOp::ReplaceDontCheckForBackwardsReferences { element }
+            | GroveOp::Patch { element, .. }
+            | GroveOp::PatchDontCheckForBackwardsReferences { element, .. } => element
+                .validate_backward_references_limits()
+                .map_err(Error::ElementError),
+            _ => Ok(()),
+        }
+    }
+
     fn worst_case_cost(
         &self,
         // The op's own path: sizes the inverted-registration growth bound
@@ -1300,25 +1321,36 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                 crate::batch::SubelementsDeletionBehavior::DropFlat,
             ) = &op
             {
-                // By itself, and then added: the cost of the operations
-                // before it may be at the most a field holds, and the
-                // estimate that is told the tree types refuses such a sum
-                // where the other adds up to that most.
-                let mut record = OperationCost::default();
-                crate::operations::delete::flat_drop::add_flat_drop_record_put_estimate(
-                    &mut record,
-                    path,
-                    &key,
-                    tree_type,
-                );
                 if self.tree_types.is_some() {
+                    // By itself, and then added in full: the cost of the
+                    // operations before it may be at the most a field
+                    // holds, and the estimate that is told the tree types
+                    // refuses a sum that does not fit.
+                    let mut record = OperationCost::default();
+                    crate::operations::delete::flat_drop::add_flat_drop_record_put_estimate(
+                        &mut record,
+                        path,
+                        &key,
+                        tree_type,
+                    );
                     cost_return_on_error_no_add!(
                         cost,
                         crate::estimated_costs::add_in_full(&mut cost, record)
                     );
                 } else {
-                    cost += record;
+                    // Into the cost of the level itself, as on every grove
+                    // version in force: the record counts on from what the
+                    // operations before it came to, whatever that is.
+                    crate::operations::delete::flat_drop::add_flat_drop_record_put_estimate(
+                        &mut cost, path, &key, tree_type,
+                    );
                 }
+            }
+            if self.tree_types.is_some() {
+                // An element that declares more referrers than an element
+                // may is refused before its upkeep is worked out: the
+                // upkeep is a sum over what the element declares.
+                cost_return_on_error_no_add!(cost, op.referrers_it_declares_can_be_counted());
             }
             cost_return_on_error!(
                 &mut cost,
