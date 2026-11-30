@@ -1004,8 +1004,12 @@ impl<E: Engine> GroveDb<E> {
     ///     .unwrap()?;
     /// assert_eq!(result_with_transaction, Element::empty_tree());
     ///
+    /// // A write with a transaction stops at the subtree it changed. A finalize
+    /// // carries it to the root of the grove, and a commit is refused without one.
+    /// db.finalize(&tx, grove_version).unwrap()?;
+    ///
     /// // After transaction is committed, the value from it can be accessed normally.
-    /// let _ = db.commit_transaction(tx);
+    /// db.commit_transaction(tx).unwrap()?;
     /// let result = db
     ///     .get([TEST_LEAF].as_ref(), subtree_key, None, grove_version)
     ///     .unwrap()?;

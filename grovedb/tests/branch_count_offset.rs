@@ -1443,8 +1443,11 @@ fn typed_encoded_many_ignores_parent_echoes_under_v4_and_v5() {
     )
     .unwrap()
     .unwrap();
+    // Grove version 4, grove version 5 by name, and the latest, which
+    // answers as grove version 5 does.
     for v in [
         &grovedb_version::version::v4::GROVE_V4,
+        &grovedb_version::version::v5::GROVE_V5,
         GroveVersion::latest(),
     ] {
         for shape in 0..3 {
@@ -1467,7 +1470,7 @@ fn typed_encoded_many_ignores_parent_echoes_under_v4_and_v5() {
                 )
                 .unwrap()
                 .unwrap();
-            assert_eq!(raw.len(), if v.protocol_version == 5 { 2 } else { 1 });
+            assert_eq!(raw.len(), if v.protocol_version >= 5 { 2 } else { 1 });
         }
     }
 }
