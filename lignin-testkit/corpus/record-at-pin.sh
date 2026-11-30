@@ -84,7 +84,7 @@ else
     # The grove version and the engine commit of each trace, from its
     # header: `grove-version` is its fourth line and `engine` its fifth.
     named=$(find "$here" -name '*.trace' -exec \
-        awk 'FNR == 4 { version = $2 } FNR == 5 { print version, $2; nextfile }' {} + | sort -u | sort -n)
+        awk 'FNR == 4 { version = $2 } FNR == 5 { print version, $2 }' {} + | sort -u | sort -n)
     [ -n "$named" ] || fail "no trace under $here names an engine commit." \
         "Say which to record from with LIGNIN_PIN=<commit>."
     if [ -n "$asked" ]; then

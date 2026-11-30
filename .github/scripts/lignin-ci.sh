@@ -574,7 +574,7 @@ corpus-at-pin)
     # What came from which pin: the engine commit is the fifth line of a
     # trace and its grove version the fourth.
     (cd "$into" && find . -name '*.trace' -exec \
-        awk 'FNR == 4 { version = $2 } FNR == 5 { print $2, version; nextfile }' {} +) |
+        awk 'FNR == 4 { version = $2 } FNR == 5 { print $2, version }' {} +) |
         sort -k 1,1 -k 2,2n | awk '
             { traces[$1]++ }
             !(($1, $2) in seen) { seen[$1, $2] = 1; versions[$1] = versions[$1] " " $2; several[$1]++ }
