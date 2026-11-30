@@ -1286,10 +1286,11 @@ mod tests {
     #[test]
     fn element_estimates_size_the_trees_as_layered() {
         use grovedb_merk::tree_type::TreeType;
+        use grovedb_version::version::v5::GROVE_V5;
 
         use crate::batch::key_info::KeyInfo::KnownKey;
 
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let key = KnownKey(b"tree".to_vec());
         for (element, tree_type) in [
             (

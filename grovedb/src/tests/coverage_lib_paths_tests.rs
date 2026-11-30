@@ -486,7 +486,9 @@ mod tests {
         // indexed primary", so the element above it must be an indexed
         // element. Hand the loop a deferred secondary above a plain `Tree`
         // and the mismatch must be reported, not silently folded in.
-        let grove_version = GroveVersion::latest();
+        use grovedb_version::version::v5::GROVE_V5;
+
+        let grove_version = &GROVE_V5;
         let db = make_test_grovedb(grove_version);
         db.insert(
             [TEST_LEAF].as_ref(),
@@ -646,7 +648,9 @@ mod tests {
         // whose committed H1-A hash is stale with respect to its primary,
         // then show that this branch heals exactly that binding while
         // leaving the (genuine) content drift reported.
-        let grove_version = GroveVersion::latest();
+        use grovedb_version::version::v5::GROVE_V5;
+
+        let grove_version = &GROVE_V5;
         let db = make_test_grovedb(grove_version);
         db.insert(
             [TEST_LEAF].as_ref(),
@@ -733,7 +737,9 @@ mod tests {
         // The axes list is read back from the element, so a tag outside
         // 0..=2 (only plantable by bypassing the constructors) must be
         // rejected rather than silently skipped.
-        let grove_version = GroveVersion::latest();
+        use grovedb_version::version::v5::GROVE_V5;
+
+        let grove_version = &GROVE_V5;
         let db = make_test_grovedb(grove_version);
         db.insert(
             [TEST_LEAF].as_ref(),
