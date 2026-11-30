@@ -292,6 +292,11 @@ macro_rules! as_on_rocksdb {
                     answers
                 };
                 check(dir.path(), v);
+                // Without RocksDB among the crates there is nothing to hold
+                // the answers to: every call was taken, and the store is
+                // sound.
+                #[cfg(not(feature = "rocksdb_storage"))]
+                drop(on_lignin);
                 #[cfg(feature = "rocksdb_storage")]
                 {
                     let dir = tempfile::tempdir().expect("a directory");
