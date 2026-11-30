@@ -80,12 +80,13 @@
 //!   (`docs/lignindb/stop-points.md`) puts it in none of its batches,
 //!   and the finalize that puts it is a later group, which holds no
 //!   named write for the Merks and works nothing out for them. Two
-//!   operations leave Merks entered otherwise than the element names
-//!   them, and both leave them without a node: the conversion of a tree
-//!   that was emptied, and a batch that puts an empty indexed tree of
-//!   other axes over one that was emptied. Which grove version wrote
-//!   the group is not asked: what decides is whether a batch of the
-//!   group puts the node. A Merk that has a node is as it was for such a
+//!   operations of GroveDB are known to leave Merks entered otherwise
+//!   than the element names them, and both leave them without a node:
+//!   the conversion of a tree that was emptied, and a batch that puts an
+//!   empty indexed tree of other axes over one that was emptied. That
+//!   there is no other is not shown. Which grove version wrote the
+//!   group is not asked: what decides is whether a batch of the group
+//!   puts the node. A Merk that has a node is as it was for such a
 //!   group: one at its place keeps the tree type of its entry, one at
 //!   another place refuses the group (below), and a secondary that the
 //!   element has no more stays entered.
