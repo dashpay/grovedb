@@ -8,6 +8,7 @@
 mod batch_estimates;
 mod estimates;
 mod grove;
+mod predicates;
 
 use grovedb_costs::{
     storage_cost::removal::StorageRemovedBytes::{
