@@ -911,6 +911,117 @@ They **become a finding of higher severity if**:
   version that does not fit, or a crash to leave one (VER-10-17): the id
   would then be held on a store that no hand changed.
 
+### 8.1 The hasher of a write's maps (after the review)
+
+This is not a row of the review. It is a choice made after it that bears
+on the third attacker, and it is here so that the two are read together.
+
+A write transaction and a Merk's handle on LigninDB keep maps and sets
+under the keys of the nodes they read and write and under the prefixes of
+their subtrees, and some under numbers of the engine's own. A user chooses
+the keys, and can try many paths for a prefix, which is a hash of the
+path. Those maps had std's hasher:
+SipHash-1-3 under two words of the map's own, which is made so that whoever
+chooses the keys cannot make them fall on one place of a table. The maps of
+six modules have the hasher of `lignin_tree::seeded` in its place: the
+batch check, the frames and the write set of a write transaction
+(`lignindb::txn::check`, `frames`, `write_set`), the write of the subtree
+directory (`lignin_tree::directory::write`), and a Merk's handle and its
+change set (`merk::store::lignin`, the handle and `change_set`).
+
+**What a user could do if it failed.** Keys that all fall on one place of a
+table make each lookup walk the others, so a map takes time in proportion
+to the square of its keys and no more memory. How many keys a map comes to
+depends on how long it lives, and each of these is the application's to
+limit:
+
+- a map of the batch check, of the directory's write or of a change set
+  lives for one batch, and has the keys of that batch. Where a batch moves
+  a subtree, the frames' sets for that write take the subtrees that the
+  directory holds below it as well, which the batch does not name;
+- a Merk's handle keeps an entry for each node it has read, and for each
+  node whose place a write that was applied reported to it, for as long as
+  the handle is open, whether or not anything is written through it. Its
+  set of the keys that hold an unlinked record is shared with its change
+  sets, and lives as long as the last of them;
+- the write set lives for the write transaction, and has what the
+  transaction wrote;
+- what the frames keep between writes lives for the write transaction
+  too, and one map of it grows by reads: whether a subtree holds a record
+  in its data column is kept for each subtree it was looked up for, so a
+  transaction that wrote one key can have as many of those as the
+  subtrees it read in.
+
+**What holds it.** Every multiply of the hasher has, in each operand, a
+word that only the process has. The seed is drawn once for a process and
+the word a thread's maps start from once for a thread, each map from that
+word moved on by one, both from the keys of std's `RandomState`, and they
+are as secret as those keys. On Linux and macOS std takes them from the
+operating system, on Linux early in a boot before the pool they come from
+is ready, if need be. A forked process has what its parent had drawn until
+it runs another program: the seed, and the keys std keeps for the thread
+that forked, of which a seed and that thread's starts are made. No word of
+them is written, printed or sent, and none of the six modules takes a hash
+out of the map it was made for. The test
+`keys_made_to_collide_under_a_constant_do_not_collide_here` makes keys that
+collide under a mixer with a constant in the seed's place, whatever that
+mixer starts from, and they do not collide here under 64 seeds.
+
+**What is accepted.** The hasher has the step of wyhash and foldhash, the
+folded multiply, and is neither of them. It is not SipHash:
+
+- that whoever does not know the seed cannot make keys that collide is
+  assumed of this hasher. It is not proved, and what is known of the
+  hashers that share its step is not known of it by that;
+- its output is not made to say nothing of its seed. Whoever learned
+  hashes, or the order of a map, could work towards the seed. Four things
+  that depend on them leave the process, each as it did under std's
+  hasher, which is designed so that nothing computed from its output
+  helps to find its keys:
+  - how long a lookup takes;
+  - which subtree a refusal names where several could be named:
+    `SubtreeTwice` and `IfEntered` of `lignindb::txn::check` name the first
+    that a walk of a set comes to. Both are reached through the engine's
+    own surface (`Scope::apply`); whether GroveDB can be brought to make
+    such a batch was not looked into;
+  - what `Debug` prints of the types of Merk's store that hold sets and
+    maps of these and derive it, a settled batch among them
+    (`LigninSettled`, and `Hosts` in it): they are printed in their order;
+  - where a commit looks at what was committed beside it
+    (`lignindb::scope::engine`), the order in which it reads the directory
+    for the subtrees of a key set. Where one of those reads would show
+    that a commit wrote below a subtree this one drops, and another would
+    fail, the order decides whether the caller is told of the conflict or
+    of the read that failed; where two would fail, of which. The key set's
+    own map has std's hasher still. It is filled in the order of a walk of
+    the write set's map, which has this one.
+
+  What each of the other walks of these maps makes of its order was not
+  gone through one by one;
+- a product does not say which operand was which, so sixteen bytes hash as
+  the sixteen that give the two operands the other way round; which those
+  are depends on the seed and on the map's start
+  (`sixteen_bytes_hash_as_those_that_turn_the_operands_round`);
+- an operand that is zero makes the product zero whatever the other is, so
+  keys that differ only in that other operand hash alike. To make one on
+  purpose takes the word the operand is combined with;
+- a seed that draws zero, under which every state folds to zero, or the
+  word of all ones, under which every state but zero folds to that word,
+  has another word in its place; under no other word do all states but
+  zero fold alike. That is of a word as it is drawn: where a word is
+  combined with bytes of a key before it multiplies, what multiplies can
+  be either. Other words mix less well than most, down to 1, which leaves
+  a state as it is. That such words are few is assumed: the tests of the
+  spread are of the eight seeds they name and bound no share of them.
+
+It **becomes a finding** if a hash of a map under this hasher, or the order
+of such a map, comes to be stored, sent, or to decide a result, a cost or
+anything else a user or a peer can read beyond the four above; if the seed
+comes to be read or set from outside the process, by an option, a variable
+of the environment or a print; or if keys are found that crowd a table
+under a seed that their maker does not have, by hashing alike or by
+falling on few of its places with hashes that differ.
+
 ## 9. Code and tests
 
 - `grovedb/src/engine/lignin/tests/sync/peers.rs`: the state-sync peer
