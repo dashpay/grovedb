@@ -563,7 +563,8 @@ pub struct HostPut<'a> {
 ///   deletes; and no change set of the batch, of any subtree, is a load:
 ///   one that says it is the whole Merk and has a node
 ///   ([`BatchError::IfEntered`](super::BatchError::IfEntered), which
-///   names one of the subtrees that the batch removes under).
+///   names the first of the subtrees that the batch states it removes
+///   under).
 /// - [`Self::NotUnder`] says that the subtree is not entered under the
 ///   node it names. It writes nothing and drops nothing, and is no entry
 ///   of the write set and no key of a commit: it is what a writer says

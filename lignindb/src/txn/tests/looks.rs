@@ -921,6 +921,48 @@ fn a_batch_states_nothing_else_of_a_subtree_that_it_writes_if_it_is_entered() {
     world.check(&tx);
 }
 
+/// A batch that removes under subtrees if they are entered holds no load,
+/// and of several such subtrees the refusal names the one that the batch
+/// states first, whichever of them that is.
+#[test]
+fn a_load_beside_removals_if_entered_is_refused_for_the_first_of_them() {
+    let (db, versions) = Db::new(128);
+    let world = grown(&db, &versions);
+    let tx = world.begin();
+    let scope = tx.txn.scope().expect("a scope");
+    let loaded = [model::subtree(NEW)];
+    let items: super::load::Items = [(b"k".to_vec(), b"v".to_vec())].into();
+    let several: Vec<u8> = (0..8).map(|name| ENTERED + 42 + name).collect();
+    for turn in 0..several.len() {
+        let mut order = several.clone();
+        order.rotate_left(turn);
+        let removing = order
+            .iter()
+            .map(|name| OwnedSubtree::RemoveIfEntered(model::subtree(*name)));
+        let batch = OwnedBatch {
+            merks: vec![super::load::whole(NEW, &items)],
+            subtrees: [enter(NEW)].into_iter().chain(removing).collect(),
+            ..OwnedBatch::default()
+        };
+        let subtree = model::subtree(order[0]);
+        assert_eq!(
+            refusal(batch.loading(&loaded, |batch| scope.apply(batch))),
+            BatchError::IfEntered { subtree }
+        );
+    }
+    // With no removal the load is taken, so it is the load beside them
+    // that was refused.
+    let alone = OwnedBatch {
+        merks: vec![super::load::whole(NEW, &items)],
+        subtrees: vec![enter(NEW)],
+        ..OwnedBatch::default()
+    };
+    let taken = alone.loading(&loaded, |batch| scope.apply(batch));
+    assert!(taken.is_ok(), "{taken:?}");
+    scope.rollback();
+    world.check(&tx);
+}
+
 /// A subtree under the node `host` of `OUTER`, entered if it is absent,
 /// with one record of its own and no node: a first write into a tree
 /// that writes no node above it.
