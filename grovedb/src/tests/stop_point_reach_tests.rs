@@ -497,7 +497,8 @@ fn a_second_segment_that_writes_into_a_tree_the_first_put_and_filled_answers_as_
     // meets that insert. Grove version 5 refuses the batch, with "we can
     // not do this operation twice", and nothing is staged. Grove version 6
     // answers as grove version 5 does, in the walk that stops. That is
-    // held here to be the same on both, and is not held to be right: the
+    // held here to be the same on both, and is not held to be right
+    // (issue #1098): the
     // same second segment is taken after a first that only puts the tree,
     // and after one into a tree that was there, which the two cases below
     // hold on both grove versions.
@@ -602,7 +603,7 @@ fn with_a_store(
 /// the store had before the append, by every grove version: the call does
 /// not write the row again as the batch does, and `verify_grovedb` says so
 /// of both groves. That is held here to be the same on both, and is not
-/// held to be right.
+/// held to be right (issue #1099).
 fn append_to_the_store(groves: &Groves, primary: &[&[u8]], marked: &[&[u8]]) {
     let carried_tx = groves.carried.start_transaction();
     let stopped_tx = groves.stopped.start_transaction();
