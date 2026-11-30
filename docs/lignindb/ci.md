@@ -126,7 +126,9 @@ Each of those jobs prints the runner's cores, memory, swap and free disk at its 
 
 The jobs that run a suite on each engine of its registry (`Test grovedb on …`, `Test grovedb-merk on …`) build with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` as well.
 
-Why: the unit tests of `grovedb` with every feature and every engine are one executable, and with full debug info its debug sections grew past 4 GiB on Linux x86_64. A 32-bit offset from one debug section into another does not reach that far, and the link failed with `relocation R_X86_64_32 out of range: 4355514543 is not in [0, 4294967295]`, named for RocksDB's objects, with no test run. It was first seen on the pull request that added the tests of stop points (GROVE-11, #1092), on `either-rocksdb` and on `either-lignin`, about 60 MB past the limit, where the base it was cut from linked. The test shards build the same tests instrumented for coverage, in a target directory of their own, and linked.
+Why: the unit tests of `grovedb` with every feature and every engine are one executable, and with full debug info its debug sections grew past 4 GiB on Linux x86_64. A 32-bit offset from one debug section into another does not reach that far, and the link failed with `relocation R_X86_64_32 out of range: 4355514543 is not in [0, 4294967295]`, named for RocksDB's objects, with no test run. It was first seen on the pull request that added the tests of stop points (GROVE-11, #1092), on `either-rocksdb` and on `either-lignin`, about 60 MB past the limit, where the base it was cut from linked. The test shards build the same tests instrumented for coverage, in a target directory of their own, and linked then.
+
+They passed the limit in their turn on the pull request that added the tests of the estimates of a batch (GROVE-11, #1097): `relocation R_X86_64_32 out of range: 4309443726 is not in [0, 4294967295]`, about 14 MB past it, in the shard that came to the link first. The shards (`Test Ubuntu (n/3)`) build with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` since. Coverage is read from the instrumentation that `cargo llvm-cov` adds, and not from the debug info.
 
 ## Nightly
 

@@ -151,6 +151,16 @@ jobs:
       fail-fast: false
       matrix:
         partition: [1, 2, 3]
+    env:
+      # The shards build the unit tests of `grovedb` with every feature,
+      # instrumented for coverage, as one executable. With full debug info
+      # its debug sections passed 4 GiB in their turn, and the link failed
+      # as that of the engine suites had: "relocation R_X86_64_32 out of
+      # range", named for RocksDB's objects. Coverage is read from the
+      # instrumentation and not from the debug info, and a panic still
+      # names its file and line (docs/lignindb/ci.md, "The link of the
+      # engine suites").
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
         with:
