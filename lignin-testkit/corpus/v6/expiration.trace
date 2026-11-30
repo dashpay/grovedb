@@ -1,0 +1,645 @@
+lignin-golden-trace 1
+name expiration
+seed 0x1
+grove-version 6
+engine 56f30d8f7d96a30cb068e40b69c519179c5b905e
+workload expiration
+ccd39r5db3
+  step 0
+  # Write(Insert { path: [], key: [70], element: tree: None })
+  cost seeks=3 loaded=0 added=109 replaced=0 removed=- hashes=3 sinsemilla=0
+  root 542abd612a659a1ba6b748528b2975d6275f255e294f3cc6ff14831acbb480d3
+c868d
+c7e27
+c6b6d
+c7e27
+c0fa4
+finalize c78aerb0b2
+cb7ddrb0b2
+  step 6
+  # Commit
+  finalize cost seeks=9 loaded=293 added=0 replaced=349 removed=- hashes=22 sinsemilla=0
+  finalize root 3abe20b7a40475f2d3aaa699380057bd7ed530a2575945d995585a687471c441
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 3abe20b7a40475f2d3aaa699380057bd7ed530a2575945d995585a687471c441
+c0d87
+  step 7
+  # Batch([InsertOnly { path: [[70], [7, 96, 32, 174, 167, 182, 79, 178, 160, 88, 196, 234, 29, 234, 91, 169, 40, 131, 219, 233, 139, 238, 78, 236, 216, 247, 4, 52, 45, 17, 199, 146], [1], [115, 101, 115, 115, 105, 111, 110], [0]], key: [234, 179, 221, 183, 92, 113, 253, 121, 136, 49, 187, 189, 159, 96, 12, 51, 171, 45, 149, 182, 105, 133, 122, 79, 107, 150, 221, 241, 21, 180, 8, 148], element: item: … (1649 characters)
+  cost seeks=4 loaded=0 added=788 replaced=0 removed=- hashes=30 sinsemilla=0
+c576f
+c52d8
+c202f
+c311f
+c9546
+finalize c9493rba83
+cb7ddrba83
+c10e7ved60qdd4bp4479
+  step 14
+  # Read(Query(Query { path: [[70], [7, 96, 32, 174, 167, 182, 79, 178, 160, 88, 196, 234, 29, 234, 91, 169, 40, 131, 219, 233, 139, 238, 78, 236, 216, 247, 4, 52, 45, 17, 199, 146], [1], [115, 101, 115, 115, 105, 111, 110], [36, 101, 120, 112, 105, 114, 101, 115, 65, 116]], items: [RangeTo([0, 0, 0, 0, 0, 0, 0, 4])], subquery_path: Some([[0]]), subquery_all: true, limit: Some(20), left_to_right: true… (416 characters)
+  cost seeks=8 loaded=1629 added=0 replaced=0 removed=- hashes=4 sinsemilla=0
+  rows 1
+  row 46/076020aea7b64fb2a058c4ea1dea5ba92883dbe98bee4eecd8f704342d11c792/01/73657373696f6e/24657870697265734174/0000000000000002/00 b8ececd42c376c543031b8e087f8fccc5a1369fbe7dc12279069c9ebe872a3c7 0060555fa03e6c08839e1e180f478c7028a11123a76ee25a2c69000b4bb95c55481bb744027e2e21d71d521488c2112fa7f0b403fd69c513f3ec37569a996e235346db296d8eb12e0a20637b6773919f1c16a5d2618e1faf0426f348af1d4298a9aa0103000000
+  prove-cost seeks=14 loaded=1766 added=0 replaced=0 removed=- hashes=11 sinsemilla=0
+  proof 854 0100490401460024020120076020aea7b64fb2a058c4ea1dea5ba92883dbe98bee4eecd8f704342d11c79200c5939c707f59b13d66e967ab5dd6df064a0b94c8da9e890b3237da75ee41632c010146004d0420076020aea7b64fb2a058c4ea1dea5ba92883dbe98bee4eecd8f704342d11c79200090201010101030000003d25481ccfbca38b5a5f49bd56864ccac50a08196107e5726a4c5555112b59520120076020aea7b64fb2a058c4ea1dea5ba92883dbe98bee4eecd8f704342d11c7920034040101000f02010773657373696f6e01030000000e0d5e72918514d6e075a901ff6259f13c3bd3bd831113f5a66f85976eaf058d0101010034040773657373696f6e0009020101000103000000e227a0d3a13fa5e92b3e3068dd339d3dff6bf7d736b824ea6bcae9bb517a77e9010773657373696f6e0060026508a348ce6ec1676c74d6062464eff75da40402d51cf9b9842f582176c4fbb7040a246578706972657341740010020108000000000000000601030000003a139b6b8258e040fe871e0995f48f515a9ea15a6b399c0f555a1812ef2449db11010a2465787069726573417400a4040800000000000000020009020101000103000000b55c2bf3d8dd83b4014685cb3ee26af315614d3098c08f0ff6f21685690367c9050800000000000000055d647430c8b79f794609952e81215a74cead649dbb38627cbd3e2504bcba5fb91102489a472c881bff74c41be651df9b1a141cfbb2012930c0099d56f489fea588751001c55b4477f32437f7b4815fca5f457cf192db5b5b74650a40d11c338d40d0a10d1101080000000000000002004d0401000028020120b8ececd42c376c543031b8e087f8fccc5a1369fbe7dc12279069c9ebe872a3c70103000000a09e77bd4e6889f57ec79b7094d686806ec86c529a3e10ef4257c8a2de3b8a9401010000ab0620b8ececd42c376c543031b8e087f8fccc5a1369fbe7dc12279069c9ebe872a3c700670060555fa03e6c08839e1e180f478c7028a11123a76ee25a2c69000b4bb95c55481bb744027e2e21d71d521488c2112fa7f0b403fd69c513f3ec37569a996e235346db296d8eb12e0a20637b6773919f1c16a5d2618e1faf0426f348af1d4298a9aa0103000000b26af921632859e31a72e8055cc666fa65ac8f1a0b133b8124996157a96e42e600
+  verification verified
+c3d69vb18bq311dpdd9d
+c6febv4c7e
+  step 16
+  # Read(Get { path: [[70], [7, 96, 32, 174, 167, 182, 79, 178, 160, 88, 196, 234, 29, 234, 91, 169, 40, 131, 219, 233, 139, 238, 78, 236, 216, 247, 4, 52, 45, 17, 199, 146], [1], [115, 101, 115, 115, 105, 111, 110], [0]], key: [184, 236, 236, 212, 44, 55, 108, 84, 48, 49, 184, 224, 135, 248, 252, 204, 90, 19, 105, 251, 231, 220, 18, 39, 144, 105, 201, 235, 232, 114, 163, 199] })
+  cost seeks=2 loaded=612 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 0060555fa03e6c08839e1e180f478c7028a11123a76ee25a2c69000b4bb95c55481bb744027e2e21d71d521488c2112fa7f0b403fd69c513f3ec37569a996e235346db296d8eb12e0a20637b6773919f1c16a5d2618e1faf0426f348af1d4298a9aa0103000000
+c1450
+c845b
+c5c8b
+c460c
+c656d
+c67f3
+cb5b0
+c377b
+  step 24
+  # Write(DropFlat { path: [[70], [7, 96, 32, 174, 167, 182, 79, 178, 160, 88, 196, 234, 29, 234, 91, 169, 40, 131, 219, 233, 139, 238, 78, 236, 216, 247, 4, 52, 45, 17, 199, 146], [1], [115, 101, 115, 115, 105, 111, 110], [36, 101, 120, 112, 105, 114, 101, 115, 65, 116], [0, 0, 0, 0, 0, 0, 0, 2]], key: [0] })
+  cost seeks=4 loaded=214 added=168 replaced=0 removed=113 hashes=6 sinsemilla=0
+c4087
+finalize cf5a9r7513
+cb7ddr7513
+cb7ddvd2b1r7513
+  step 27
+  # FlushPendingDrops
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  result reclaimed
+  reclaimed 2
+  skipped-live 0
+  unresolved 0
+  root ee2be3087f3d83c9b98f43f2d6421d66150076d6ddc6f40eccd477ca9933f13b
+c1ad7v0a10q835ape606
+c3d69vb18bq311dpda50
+ce988v0a5b
+cc611
+c7f64
+cf377
+ced9b
+c3632
+cbb17
+finalize c37d9r6df2
+cb7ddr6df2
+c7eb4v25aeq265bp74d4
+c3d69vb18bq311dpf438
+ce988v0b60
+c77a7
+c452e
+c5c8b
+c914c
+c99b1
+c2c60
+c0dc0
+c377b
+c58cf
+finalize c623fr7713
+cb7ddr7713
+cb7ddvd2b1r7713
+cfffavf831q4deepde5f
+c3d69vb18bq748cp29c0
+ce988vd879
+c5c8b
+c99b1
+cffa7
+c7dc2
+c09e5
+cbe40
+ca819
+c377b
+c4087
+finalize c58b5r776c
+cb7ddr776c
+cb7ddvd2b1r776c
+ca1d2vf9cdqeac9p3ef4
+c3d69vb18bq311dpdf9a
+c6febv9aa6
+c143c
+c7dc2
+cd75b
+ccfce
+c2c60
+cbe40
+c27a4
+c7afa
+c188f
+finalize c5c12r7bea
+cb7ddr7bea
+cb7ddvd2b1r7bea
+c4273v318eqf8f8pe87c
+c3d69vb18bq748cpe216
+c6f19v7659
+c5fc0
+cf92f
+c914c
+c1b05
+c3632
+cc881
+ce886
+c377b
+c58cf
+finalize cd897r3214
+cb7ddr3214
+cb7ddvd2b1r3214
+ccba4v6b84q20d5pefe9
+c3d69vb18bq5e2cp3054
+ce988v6b48
+c221f
+c12e2
+c99b1
+c815b
+cf92f
+c83ed
+c4b69
+c377b
+cb065
+finalize c57d4rb85a
+cb7ddrb85a
+cb7ddvd2b1rb85a
+cebe4vb2c2qef0bpf484
+c3d69vb18bq748cp643d
+c6febv4842
+ce9bd
+c99b1
+cf92f
+ced9b
+c5fc0
+cbe40
+ce68b
+c7afa
+c4789
+finalize cc2fdr7acc
+cb7ddr7acc
+cb7ddvd2b1r7acc
+cc5fbv5d29qf74cp8b30
+c3d69vb18bq311dpfff8
+ccda0va8c2
+c12e2
+cc881
+c3f39
+c3f1e
+c2c60
+c9380
+c84bd
+c377b
+c58cf
+finalize cd8a5r5e22
+cb7ddr5e22
+cb7ddvd2b1r5e22
+cd065v461cq9d78p0ca9
+c3d69vb18bq748cpb6ea
+ce988vef51
+c37c7
+cbe40
+cacd2
+c452e
+c225d
+c2c60
+c7b4f
+c377b
+c4087
+finalize c63acrc93b
+cb7ddrc93b
+cb7ddvd2b1rc93b
+cc3dav5eeaq7091pcec6
+c3d69vb18bq311dp8888
+ce988v9aa1
+c143c
+cbb20
+c17fe
+c225d
+ccfce
+c5c8b
+c97a6
+c7afa
+c188f
+finalize c9d7cr72af
+cb7ddr72af
+cb7ddvd2b1r72af
+cbfd6ve239qf7e7p3517
+c3d69vb18bq748cp70bb
+c6febva29e
+c452e
+c5c8b
+c99b1
+c452e
+cffa7
+cbe40
+c8dc8
+c377b
+c58cf
+finalize c7233rd67f
+cb7ddrd67f
+cb7ddvd2b1rd67f
+c9c27vdb6dqe953p6b63
+c3d69vb18bq5e2cp45b8
+c6febvf293
+c452e
+c09e5
+cf92f
+cbe40
+cbb17
+cf084
+c3dea
+c377b
+cb065
+finalize cdc8ar5e91
+cb7ddr5e91
+cb7ddvd2b1r5e91
+ce47fv1648q34c7pd6b7
+c3d69vb18bq748cp1e68
+c6febv1a5d
+cf92f
+cbe40
+c17fe
+c221f
+c225d
+c46ce
+c7c04
+c7afa
+c4789
+finalize cfc75r4383
+cb7ddr4383
+cb7ddvd2b1r4383
+ce23dv4cdaqfd07p454c
+c3d69vb18bq311dp23d4
+ce988veac4
+c3632
+c37c7
+cf7f9
+c41bd
+cbb17
+c67f3
+cac3d
+c377b
+c58cf
+finalize c57d4r3239
+cb7ddr3239
+cb7ddvd2b1r3239
+cbfd6v3cd7q3f7dp57e2
+c3d69vb18bq748cpab19
+c6febv623e
+c9b6d
+cbe40
+c2c60
+cbe40
+cf92f
+ce96b
+cd6dd
+c377b
+c4087
+finalize c1ae8rce9f
+cb7ddrce9f
+cb7ddvd2b1rce9f
+c885fv71b7q847cpeac6
+c3d69vb18bq311dp1ba9
+c6febvd312
+cc881
+c162a
+ced9b
+cf92f
+c17fe
+c7c66
+cd0b1
+c7afa
+cd62a
+finalize cc885r0ff9
+cb7ddr0ff9
+cb7ddvd2b1r0ff9
+c5069v3d23q3907pd6c4
+c3d69vb18bq748cp2b65
+c6febvf64c
+ce96b
+c37c7
+c143c
+c9254
+cbb17
+cf7f9
+c5051
+c377b
+c4087
+finalize c2ed8r3ca4
+cb7ddr3ca4
+cb7ddvd2b1r3ca4
+c038bvc2d5q5d6epfddb
+c3d69vb18bq311dp7811
+ce988v9996
+c225d
+c452e
+c7c66
+cc881
+cc881
+c5fc0
+c4194
+c377b
+c58cf
+finalize c58dbr7661
+cb7ddr7661
+cb7ddvd2b1r7661
+cafc5v3ebdqb22ep43b6
+c3d69vb18bq748cp41a7
+ce988v8b2e
+ced9b
+c143c
+ced9b
+c99b1
+cf92f
+c7dc2
+cfa5a
+c7afa
+c4789
+finalize c4239ra2fe
+cb7ddra2fe
+cb7ddvd2b1ra2fe
+c15acv6e36q0294p53ec
+c3d69vb18bq311dp621d
+ccda0v8be1
+cbb2f
+cbb2f
+cbb17
+cacd2
+c73aa
+c6e39
+cfa5a
+c377b
+c58cf
+finalize c57d4r021e
+cb7ddr021e
+cb7ddvd2b1r021e
+c7c47v42cfq9d4ep7bfb
+c3d69vb18bq748cp5dec
+c6febvab5f
+c99b1
+c221f
+c5c8b
+c3632
+c452e
+cd75b
+c1cdd
+c377b
+c4087
+finalize cd897r69fc
+cb7ddr69fc
+cb7ddvd2b1r69fc
+c1cb9v28e9q8dc5p52b7
+c3d69vb18bq311dpbfa7
+ccda0ve0b0
+c452e
+cf7f9
+cbb17
+cbb17
+cbb17
+cbb17
+cb55e
+c7afa
+cd62a
+finalize cd52fra789
+cb7ddra789
+cb7ddvd2b1ra789
+ceddevde52qa72apc981
+c3d69vb18bq748cpdfff
+c6febv35ec
+c956e
+c99b1
+cbb17
+c143c
+c7c66
+c5656
+ce3df
+c377b
+c4087
+finalize cf29dr2654
+cb7ddr2654
+cb7ddvd2b1r2654
+c266dv7b67q6649p7bda
+c3d69vb18bq311dpdcde
+c6febv5c48
+c2c60
+cbe40
+cbb17
+c815b
+ccfce
+c12e2
+ce9b9
+c377b
+cee82
+finalize c93e0rf054
+cb7ddrf054
+cb7ddvd2b1rf054
+c25adv1b95q128cp0524
+c3d69vb18bq748cp1f3a
+ce988vc138
+ca174
+cc881
+c9380
+c1e42
+ce96b
+cc881
+c8046
+c7afa
+c77f6
+finalize c6d1ard50c
+cb7ddrd50c
+cb7ddvd2b1rd50c
+c5806v121eqbfd4p97f7
+c3d69vb18bq5e2cp9337
+ce988v5632
+c9380
+c225d
+c956e
+c37c7
+c56e9
+c67f3
+ca9c4
+c377b
+cb065
+finalize c57d4rf976
+cb7ddrf976
+cb7ddvd2b1rf976
+cb5c4v4f6bq0080p245c
+c3d69vb18bq748cp9709
+c6febvc03a
+c7dc2
+c87b5
+c452e
+cf7f9
+c09e5
+c55d5
+cd849
+c377b
+c4087
+finalize c4239r54f5
+cb7ddr54f5
+cb7ddvd2b1r54f5
+cdd98v2ba6qc733pc34b
+c3d69vb18bq311dp8408
+c6febv7d58
+cbdba
+c3632
+cbe40
+cbb17
+c99b1
+ccfce
+c7d2e
+c7afa
+c188f
+finalize c58dbrc049
+cb7ddrc049
+cb7ddvd2b1rc049
+cbfd6v87c9qf7e7p13db
+c3d69vb18bq748cp0e63
+c6febv3555
+c3632
+cc881
+c2c60
+c99b1
+cbe40
+c09e5
+c3879
+c377b
+c58cf
+finalize cd8a5rc28a
+cb7ddrc28a
+cb7ddvd2b1rc28a
+c4264v8516qd216p81a2
+c3d69vb18bq5e2cpe56c
+c6febv3be9
+c1b05
+c99b1
+c221f
+c99b1
+c2837
+cf7f9
+c703d
+c377b
+cb065
+finalize c8c90r993b
+cb7ddr993b
+cb7ddvd2b1r993b
+c050dv4159q90capbb29
+c3d69vb18bq748cpa33a
+ce988vc93b
+c2c60
+cbe40
+cbe40
+c7c66
+c815b
+c5fc0
+c4699
+c7afa
+c4789
+finalize cfd33rdc2d
+cb7ddrdc2d
+cb7ddvd2b1rdc2d
+ca4b5v5460qe93cp5a57
+c3d69vb18bq311dp9c9c
+ce988v749f
+c67f3
+c12e2
+c3632
+ccfce
+c2c60
+c6eb9
+c1572
+c377b
+cee82
+finalize cf047r7491
+cb7ddr7491
+cb7ddvd2b1r7491
+c3c48v2350q6a4cpadc7
+c3d69vb18bq748cp3272
+ce988v2be8
+c452e
+c3318
+cbe40
+c2837
+cbb17
+c7dc2
+c1768
+c377b
+c58cf
+finalize ce7b5r6967
+cb7ddr6967
+cb7ddvd2b1r6967
+c9045v4967qaa64pa74a
+c3d69vb18bq5e2cp320f
+c6febv24f2
+c99b1
+c452e
+c7dc2
+ced9b
+c143c
+cbe40
+c1675
+c7afa
+cb30c
+finalize c9d7cr3c30
+cb7ddr3c30
+cb7ddvd2b1r3c30
+c8cd3vfdf3q6d70p4020
+c3d69vb18bq748cpe536
+ccda0v091a
+c5fc0
+cf92f
+c7c66
+cffa7
+c99b1
+c7dc2
+c61ef
+c377b
+c4087
+finalize ce7b5r6b1d
+cb7ddr6b1d
+cb7ddvd2b1r6b1d
+ca4b5vc669qe93cp6509
+c3d69vb18bq311dpe32e
+c6febvd4ab
+cffa7
+c1e42
+cbe40
+cf7f9
+c12e2
+cbb2f
+c2769
+c377b
+c58cf
+finalize cd8a5r2e8f
+cb7ddr2e8f
+cb7ddvd2b1r2e8f
+c8ccfvcee2qb6bcp62f8
+c3d69vb18bq748cp7d29
+ce988v5815
+c87b5
+c17fe
+cd850
+c7c66
+c12e2
+c99b1
+c7e3c
+c7afa
+c4789
+finalize c4c95r0b09
+cb7ddr0b09
+cb7ddvd2b1r0b09
+c0a2bv47ccqc2bcpe4c6
+c3d69vb18bq311dpf947
+ce988vf87c
+ccfce
+c37c7
+c99b1
+c162a
+c452e
+c12e2
+ce3df
+c377b
+cee82
+finalize c8bafr7827
+cb7ddr7827
+cb7ddvd2b1r7827
+c2eb5va2cfqfed7p17f5
+c3d69vb18bq748cpb4a8
+ce988v2087
+stream 559 a1e894ffe395c4d42af1510481d97d983dffe314e1c57fa15c27ab485b1cba0a
+tally failed=0 unproved=0 unverified=0
+end 559 00e53cddd47bc09bcf953f6d2c46b87f87b415177f103d35ff58566b319f992f

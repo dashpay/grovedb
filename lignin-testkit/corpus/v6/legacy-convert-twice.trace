@@ -1,0 +1,341 @@
+lignin-golden-trace 1
+name legacy-convert-twice
+seed 0x0
+grove-version 6
+engine 56f30d8f7d96a30cb068e40b69c519179c5b905e
+workload legacy-convert-twice
+cff5creb64
+  step 0
+  # Write(Insert { path: [], key: [116, 111, 112], element: tree: None })
+  cost seeks=3 loaded=0 added=113 replaced=0 removed=- hashes=3 sinsemilla=0
+  root bc7e7e6ba01aa5da8673cb316923855d015ac4198ef19223380b58a72def3171
+cc811
+  step 1
+  # Write(Insert { path: [[116, 111, 112]], key: [115, 117, 109], element: sum_tree: None 0 })
+  cost seeks=1 loaded=0 added=122 replaced=0 removed=- hashes=6 sinsemilla=0
+c80ae
+  step 2
+  # Write(Insert { path: [[116, 111, 112], [115, 117, 109]], key: [97], element: item_with_sum_item: [hex: 76, str: v] 7 })
+  cost seeks=1 loaded=0 added=166 replaced=0 removed=- hashes=5 sinsemilla=0
+ca48f
+  step 3
+  # Write(Insert { path: [[116, 111, 112], [115, 117, 109]], key: [98], element: item_with_sum_item: [hex: 76, str: v] -3 })
+  cost seeks=3 loaded=73 added=166 replaced=132 removed=- hashes=7 sinsemilla=0
+c699f
+  step 4
+  # Write(Insert { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109], element: count_sum_tree: Nonecount: 0, sum 0 })
+  cost seeks=3 loaded=71 added=143 replaced=86 removed=- hashes=8 sinsemilla=0
+c284d
+  step 5
+  # Write(Insert { path: [[116, 111, 112], [99, 111, 117, 110, 116, 45, 115, 117, 109]], key: [97], element: item_with_sum_item: [hex: 76, str: v] 7 })
+  cost seeks=1 loaded=0 added=182 replaced=0 removed=- hashes=5 sinsemilla=0
+c1d78
+  step 6
+  # Write(Insert { path: [[116, 111, 112], [99, 111, 117, 110, 116, 45, 115, 117, 109]], key: [98], element: item_with_sum_item: [hex: 76, str: v] -3 })
+  cost seeks=3 loaded=74 added=182 replaced=148 removed=- hashes=7 sinsemilla=0
+c291a
+  step 7
+  # Write(Insert { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], element: provable_sum_tree: None 0 })
+  cost seeks=5 loaded=188 added=140 replaced=187 removed=- hashes=10 sinsemilla=0
+c80ae
+  step 8
+  # Write(Insert { path: [[116, 111, 112], [112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109]], key: [97], element: item_with_sum_item: [hex: 76, str: v] 7 })
+  cost seeks=1 loaded=0 added=166 replaced=0 removed=- hashes=5 sinsemilla=0
+ca48f
+  step 9
+  # Write(Insert { path: [[116, 111, 112], [112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109]], key: [98], element: item_with_sum_item: [hex: 76, str: v] -3 })
+  cost seeks=3 loaded=73 added=166 replaced=132 removed=- hashes=7 sinsemilla=0
+c505c
+  step 10
+  # Write(Insert { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 115, 117, 109], element: provable_count_sum_tree: Nonecount: 0, sum 0 })
+  cost seeks=5 loaded=227 added=161 replaced=196 removed=- hashes=10 sinsemilla=0
+c284d
+  step 11
+  # Write(Insert { path: [[116, 111, 112], [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 115, 117, 109]], key: [97], element: item_with_sum_item: [hex: 76, str: v] 7 })
+  cost seeks=1 loaded=0 added=182 replaced=0 removed=- hashes=5 sinsemilla=0
+c1d78
+  step 12
+  # Write(Insert { path: [[116, 111, 112], [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 115, 117, 109]], key: [98], element: item_with_sum_item: [hex: 76, str: v] -3 })
+  cost seeks=3 loaded=74 added=182 replaced=148 removed=- hashes=7 sinsemilla=0
+c4355
+  step 13
+  # Write(Insert { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], element: provable_count_provable_sum_tree: Nonecount: 0, sum 0 })
+  cost seeks=7 loaded=353 added=179 replaced=306 removed=- hashes=12 sinsemilla=0
+c284d
+  step 14
+  # Write(Insert { path: [[116, 111, 112], [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109]], key: [97], element: item_with_sum_item: [hex: 76, str: v] 7 })
+  cost seeks=1 loaded=0 added=182 replaced=0 removed=- hashes=5 sinsemilla=0
+c1d78
+  step 15
+  # Write(Insert { path: [[116, 111, 112], [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109]], key: [98], element: item_with_sum_item: [hex: 76, str: v] -3 })
+  cost seeks=3 loaded=74 added=182 replaced=148 removed=- hashes=7 sinsemilla=0
+c230b
+  step 16
+  # Write(Insert { path: [[116, 111, 112]], key: [115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], element: provable_sum_indexed_tree: primary=None, secondary=None, sum: 0 })
+  cost seeks=5 loaded=244 added=139 replaced=181 removed=- hashes=11 sinsemilla=0
+c9e90
+  step 17
+  # Write(IndexedInsert { path: [[116, 111, 112], [115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100]], key: [97], element: item_with_sum_item: [hex: 76, str: v] 7, tree: Sum })
+  cost seeks=5 loaded=0 added=359 replaced=0 removed=- hashes=13 sinsemilla=0
+c86c5
+  step 18
+  # Write(IndexedInsert { path: [[116, 111, 112], [115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100]], key: [98], element: item_with_sum_item: [hex: 76, str: v] -3, tree: Sum })
+  cost seeks=8 loaded=223 added=359 replaced=283 removed=- hashes=17 sinsemilla=0
+cfd3e
+  step 19
+  # Write(Insert { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], element: provable_count_provable_sum_indexed_tree: primary=None, count: 0, sum: 0, axes: [(0, None), (1, None), (2, None)] })
+  cost seeks=7 loaded=416 added=166 replaced=315 removed=- hashes=15 sinsemilla=0
+c4b8c
+  step 20
+  # Write(IndexedInsert { path: [[116, 111, 112], [99, 111, 117, 110, 116, 45, 115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100]], key: [97], element: item_with_sum_item: [hex: 76, str: v] 7, tree: CountSum })
+  cost seeks=11 loaded=0 added=777 replaced=0 removed=- hashes=27 sinsemilla=0
+c5385
+  step 21
+  # Write(IndexedInsert { path: [[116, 111, 112], [99, 111, 117, 110, 116, 45, 115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100]], key: [98], element: item_with_sum_item: [hex: 76, str: v] -3, tree: CountSum })
+  cost seeks=14 loaded=379 added=777 replaced=609 removed=- hashes=35 sinsemilla=0
+finalize c7280r5cd2
+cb7ddr5cd2
+  step 22
+  # Commit
+  finalize cost seeks=23 loaded=1520 added=0 replaced=799 removed=- hashes=43 sinsemilla=0
+  finalize root 2f1d99f26aa9e648b4d5716fb360147fa71bc0fcb7bf2f1586ae75e8f746b5fb
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 2f1d99f26aa9e648b4d5716fb360147fa71bc0fcb7bf2f1586ae75e8f746b5fb
+c4ef6
+  step 23
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [115, 117, 109], own_transaction: false })
+  cost seeks=9 loaded=599 added=39 replaced=445 removed=- hashes=15 sinsemilla=0
+c78aae72a5
+  step 24
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [115, 117, 109], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=295 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+c5a9c
+  step 25
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109], own_transaction: false })
+  cost seeks=11 loaded=789 added=39 replaced=611 removed=- hashes=17 sinsemilla=0
+ceefd
+  step 26
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], own_transaction: false })
+  cost seeks=6 loaded=359 added=39 replaced=359 removed=- hashes=13 sinsemilla=0
+c0c55e72a5
+  step 27
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=1 loaded=175 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+c4bef
+  step 28
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 115, 117, 109], own_transaction: false })
+  cost seeks=11 loaded=683 added=39 replaced=627 removed=- hashes=17 sinsemilla=0
+c05e0
+  step 29
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], own_transaction: false })
+  cost seeks=9 loaded=708 added=39 replaced=517 removed=- hashes=15 sinsemilla=0
+cc2f8e72a5
+  step 30
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=348 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+c6da3
+  step 31
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], own_transaction: false })
+  cost seeks=23 loaded=2401 added=457 replaced=554 removed=386 hashes=30 sinsemilla=0
+c0f85
+  step 32
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], own_transaction: false })
+  cost seeks=40 loaded=5004 added=457 replaced=1066 removed=386 hashes=58 sinsemilla=0
+c65d5e72a5
+  step 33
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=302 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+finalize c1710rd863
+cb7ddrd863
+  step 34
+  # Commit
+  finalize cost seeks=3 loaded=86 added=0 replaced=77 removed=- hashes=3 sinsemilla=0
+  finalize root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c6ac5v7750q5da7p9324
+  step 35
+  # Read(PathQuery { query: PathQuery { path: [[116, 111, 112]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: None, offset: None } }, proven: true })
+  cost seeks=15 loaded=2460 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 7
+  row 746f70 636f756e742d73756d 1e010161020800
+  row 746f70 636f756e742d73756d2d696e6465786564 210101610208030001090000000000000001610201118000000000000003cb71f51fc558000061030111800000000000000000000000000000076100
+  row 746f70 70726f7661626c652d636f756e742d70726f7661626c652d73756d 1d010161020800
+  row 746f70 70726f7661626c652d636f756e742d73756d 1d010161020800
+  row 746f70 70726f7661626c652d73756d 1f0101610800
+  row 746f70 73756d 050101610800
+  row 746f70 73756d2d696e6465786564 20010161011180000000000000000000000000000007610800
+  skipped 0
+  prove-cost seeks=20 loaded=2489 added=0 replaced=0 removed=- hashes=40 sinsemilla=0
+  proof 870 0100370403746f70001002010c70726f7661626c652d73756d00ed7b71d7fbe895354ec9130c9d7d64fd80c7a100297fb3871e4d2b51a58b46040103746f7000fb027e1c09636f756e742d73756d00071e0101610208006e8382fe3b95616ae86be7a4c8083b1e99e58cb332638a25647cfbe32a66381100f5b328807d7caf27398ccf36b68a3145856e409b79e9a5c15a6fa331ec6f2ed30411636f756e742d73756d2d696e6465786564003c210101610208030001090000000000000001610201118000000000000003cb71f51fc558000061030111800000000000000000000000000000076100f2110415a976d61df9e95d06cda4f7a626985d2fabdda49822ccf6432c512275111c1b70726f7661626c652d636f756e742d70726f7661626c652d73756d00071d010161020800a193f440e68411ccb5d0a38ea952929a7110d4a9b1eae699dff7796179a9df790081f345deb5661c0f67823338ed5c3c8abb9515d29db0474c2da82fffe0da20f4101c1270726f7661626c652d636f756e742d73756d00071d010161020800a193f440e68411ccb5d0a38ea952929a7110d4a9b1eae699dff7796179a9df790081f345deb5661c0f67823338ed5c3c8abb9515d29db0474c2da82fffe0da20f4111c0c70726f7661626c652d73756d00061f010161080053416449b88971652169cb247e31529e29b6bb56da364f0cc0fe8a4b30051ad600c0757bc3beebc1152725ec481b14d61fa785a2bc843ddc2c1f6e96adb26ee7b7101c0373756d0006050101610800a6ad782c61f36184a848dfd9a8212d2766a98c519a02fe4a3e3b6c03c1927bca00f5b328807d7caf27398ccf36b68a3145856e409b79e9a5c15a6fa331ec6f2ed3040b73756d2d696e6465786564001920010161011180000000000000000000000000000007610800648de9d6878153967c036abdf51bea7e726f19db22dc0d16a9062fefc1c1ca3311110211636f756e742d73756d2d696e646578656406407dc55da7b16b9f3f8ee9c77d74b9b89900ea07e01cb78af35cc8e90d12bee3be81f345deb5661c0f67823338ed5c3c8abb9515d29db0474c2da82fffe0da20f4000b73756d2d696e64657865640640dea3b5391954972e00ef0883a9d2d3e50814d9e4cb6aac60af696f0978bbb10dc0757bc3beebc1152725ec481b14d61fa785a2bc843ddc2c1f6e96adb26ee7b700
+  verification verified
+c78aae72a5rd863
+  step 36
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [115, 117, 109], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=295 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c65d5e72a5rd863
+  step 37
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=302 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c0c55e72a5rd863
+  step 38
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=1 loaded=175 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c4a52e72a5rd863
+  step 39
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 115, 117, 109], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=249 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+cc2f8e72a5rd863
+  step 40
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=348 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+cd7c2e72a5rd863
+  step 41
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=267 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c65d5e72a5rd863
+  step 42
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], own_transaction: false })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=302 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+finalize cb7ddrd863
+cb7ddrd863
+  step 43
+  # Commit
+  finalize cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  finalize root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c78aae72a5rd863
+  step 44
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [115, 117, 109], own_transaction: true })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=295 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c65d5e72a5rd863
+  step 45
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109], own_transaction: true })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=302 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c0c55e72a5rd863
+  step 46
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], own_transaction: true })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=1 loaded=175 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c4a52e72a5rd863
+  step 47
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 115, 117, 109], own_transaction: true })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=249 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+cc2f8e72a5rd863
+  step 48
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109], own_transaction: true })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=348 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+cd7c2e72a5rd863
+  step 49
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], own_transaction: true })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=267 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c65d5e72a5rd863
+  step 50
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100], own_transaction: true })
+  # failed: invalid input: only a tree that keeps a 64-bit sum and has a counterpart with a 128-bit sum can be converted to a big sum tree (SumTree, CountSumTree, ProvableSumTree, ProvableCountSumTree, ProvableCountProvableSumTree, ProvableSumIndexedTree or ProvableCountProvableSumIndexedTree)
+  cost seeks=2 loaded=302 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidInput
+  root 6b5f51f8aa880d43665a4ac93aa081513d123a2ca16645f51aeb38364f852943
+c78aav807c
+  step 51
+  # Read(Get { path: [[116, 111, 112]], key: [115, 117, 109] })
+  cost seeks=2 loaded=295 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 050101610800
+c65d5v770c
+  step 52
+  # Read(Get { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109] })
+  cost seeks=2 loaded=302 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 1e010161020800
+c0c55v0133
+  step 53
+  # Read(Get { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109] })
+  cost seeks=1 loaded=175 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 1f0101610800
+c4a52v388b
+  step 54
+  # Read(Get { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 115, 117, 109] })
+  cost seeks=2 loaded=249 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 1d010161020800
+cc2f8v388b
+  step 55
+  # Read(Get { path: [[116, 111, 112]], key: [112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 115, 117, 109] })
+  cost seeks=2 loaded=348 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 1d010161020800
+cd7c2v8008
+  step 56
+  # Read(Get { path: [[116, 111, 112]], key: [115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100] })
+  cost seeks=2 loaded=267 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 20010161011180000000000000000000000000000007610800
+c65d5v01e6
+  step 57
+  # Read(Get { path: [[116, 111, 112]], key: [99, 111, 117, 110, 116, 45, 115, 117, 109, 45, 105, 110, 100, 101, 120, 101, 100] })
+  cost seeks=2 loaded=302 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 210101610208030001090000000000000001610201118000000000000003cb71f51fc558000061030111800000000000000000000000000000076100
+c6ac5v7750q5da7p9324
+  step 58
+  # Read(PathQuery { query: PathQuery { path: [[116, 111, 112]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: None, offset: None } }, proven: true })
+  cost seeks=15 loaded=2460 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 7
+  row 746f70 636f756e742d73756d 1e010161020800
+  row 746f70 636f756e742d73756d2d696e6465786564 210101610208030001090000000000000001610201118000000000000003cb71f51fc558000061030111800000000000000000000000000000076100
+  row 746f70 70726f7661626c652d636f756e742d70726f7661626c652d73756d 1d010161020800
+  row 746f70 70726f7661626c652d636f756e742d73756d 1d010161020800
+  row 746f70 70726f7661626c652d73756d 1f0101610800
+  row 746f70 73756d 050101610800
+  row 746f70 73756d2d696e6465786564 20010161011180000000000000000000000000000007610800
+  skipped 0
+  prove-cost seeks=20 loaded=2489 added=0 replaced=0 removed=- hashes=40 sinsemilla=0
+  proof 870 0100370403746f70001002010c70726f7661626c652d73756d00ed7b71d7fbe895354ec9130c9d7d64fd80c7a100297fb3871e4d2b51a58b46040103746f7000fb027e1c09636f756e742d73756d00071e0101610208006e8382fe3b95616ae86be7a4c8083b1e99e58cb332638a25647cfbe32a66381100f5b328807d7caf27398ccf36b68a3145856e409b79e9a5c15a6fa331ec6f2ed30411636f756e742d73756d2d696e6465786564003c210101610208030001090000000000000001610201118000000000000003cb71f51fc558000061030111800000000000000000000000000000076100f2110415a976d61df9e95d06cda4f7a626985d2fabdda49822ccf6432c512275111c1b70726f7661626c652d636f756e742d70726f7661626c652d73756d00071d010161020800a193f440e68411ccb5d0a38ea952929a7110d4a9b1eae699dff7796179a9df790081f345deb5661c0f67823338ed5c3c8abb9515d29db0474c2da82fffe0da20f4101c1270726f7661626c652d636f756e742d73756d00071d010161020800a193f440e68411ccb5d0a38ea952929a7110d4a9b1eae699dff7796179a9df790081f345deb5661c0f67823338ed5c3c8abb9515d29db0474c2da82fffe0da20f4111c0c70726f7661626c652d73756d00061f010161080053416449b88971652169cb247e31529e29b6bb56da364f0cc0fe8a4b30051ad600c0757bc3beebc1152725ec481b14d61fa785a2bc843ddc2c1f6e96adb26ee7b7101c0373756d0006050101610800a6ad782c61f36184a848dfd9a8212d2766a98c519a02fe4a3e3b6c03c1927bca00f5b328807d7caf27398ccf36b68a3145856e409b79e9a5c15a6fa331ec6f2ed3040b73756d2d696e6465786564001920010161011180000000000000000000000000000007610800648de9d6878153967c036abdf51bea7e726f19db22dc0d16a9062fefc1c1ca3311110211636f756e742d73756d2d696e646578656406407dc55da7b16b9f3f8ee9c77d74b9b89900ea07e01cb78af35cc8e90d12bee3be81f345deb5661c0f67823338ed5c3c8abb9515d29db0474c2da82fffe0da20f4000b73756d2d696e64657865640640dea3b5391954972e00ef0883a9d2d3e50814d9e4cb6aac60af696f0978bbb10dc0757bc3beebc1152725ec481b14d61fa785a2bc843ddc2c1f6e96adb26ee7b700
+  verification verified
+stream 59 c6bc31dc1fe2c378b9ffcb05366a0f38105b88a2342db0a125e14b08740a6d89
+tally failed=18 unproved=0 unverified=0
+end 59 df6fb0f930e8fabcf1537d3096684b6df725954518de276ce2440adba0b7c3d9

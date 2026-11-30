@@ -1,0 +1,443 @@
+lignin-golden-trace 1
+name tree-deletes
+seed 0x1
+grove-version 6
+engine 56f30d8f7d96a30cb068e40b69c519179c5b905e
+workload tree-deletes
+c0bf0r70c2
+  step 0
+  # Write(Insert { path: [], key: [116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], element: tree: None })
+  cost seeks=3 loaded=0 added=131 replaced=0 removed=- hashes=3 sinsemilla=0
+  root b3846719995968ea2aad7ee02beeab238805badb742b1072252e193e500fcc3b
+c83f2
+  step 1
+  # Write(Insert { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [115, 116, 97, 121, 115], element: item: [hex: bf1e8cb2..b66eb187] })
+  cost seeks=1 loaded=0 added=180 replaced=0 removed=- hashes=5 sinsemilla=0
+finalize cd355r88d2
+cb7ddr88d2
+  step 2
+  # Commit
+  finalize cost seeks=3 loaded=82 added=0 replaced=86 removed=- hashes=3 sinsemilla=0
+  finalize root 3a4d561f688f0bc4d42f2d984703c48179a96353c6e7226acbc53171cddf9656
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 3a4d561f688f0bc4d42f2d984703c48179a96353c6e7226acbc53171cddf9656
+ceca1
+  step 3
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 48], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 48]], key: [0, 0, 0, 0], elemen… (1836 characters)
+  cost seeks=10 loaded=102 added=2039 replaced=142 removed=- hashes=48 sinsemilla=0
+c4ad2
+  step 4
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 48], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 48]], key: [0, 0, 0, 0], element:… (1828 characters)
+  cost seeks=10 loaded=156 added=2039 replaced=142 removed=- hashes=48 sinsemilla=0
+cbbd4
+  step 5
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 48], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 48]], key: [0, 0, 0, 0], element: item: [hex:… (1780 characters)
+  cost seeks=12 loaded=285 added=2037 replaced=234 removed=- hashes=50 sinsemilla=0
+cbbd4
+  step 6
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 48], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 48]], key: [0, 0, 0, 0], element: item: [hex: 3… (1772 characters)
+  cost seeks=12 loaded=285 added=2037 replaced=234 removed=- hashes=50 sinsemilla=0
+caaef
+  step 7
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 48], element: tree: None[hex: 023fb669..38f00000] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 1… (2153 characters)
+  cost seeks=12 loaded=338 added=2333 replaced=234 removed=- hashes=53 sinsemilla=0
+caaef
+  step 8
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 48], element: tree: None[hex: 023fb669..38f00000] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105… (2145 characters)
+  cost seeks=12 loaded=338 added=2333 replaced=234 removed=- hashes=53 sinsemilla=0
+ca62d
+  step 9
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 48], element: tree: None[hex: 023fb669..38f00000] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97,… (2209 characters)
+  cost seeks=14 loaded=506 added=2337 replaced=365 removed=- hashes=55 sinsemilla=0
+ca62d
+  step 10
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 48], element: tree: None[hex: 023fb669..38f00000] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 1… (2201 characters)
+  cost seeks=14 loaded=506 added=2337 replaced=365 removed=- hashes=55 sinsemilla=0
+finalize cac9brbafa
+cb7ddrbafa
+  step 11
+  # Commit
+  finalize cost seeks=3 loaded=88 added=0 replaced=86 removed=- hashes=3 sinsemilla=0
+  finalize root a957ab1797de4da476d266bf814f178bd358472a95b10587460cbc2a4c7fd05f
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root a957ab1797de4da476d266bf814f178bd358472a95b10587460cbc2a4c7fd05f
+ce54a
+  step 12
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 48], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 48]], key: [0, 0, 0, 0], element: item: [hex: c645ef55..1d298305] }, In… (1676 characters)
+  cost seeks=14 loaded=470 added=2031 replaced=325 removed=- hashes=52 sinsemilla=0
+c99e0
+  step 13
+  # Batch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 48]], key: [0, 0, 0, 0], element: item: [hex: c4f1d799..12a3352b] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 48… (467 characters)
+  cost seeks=6 loaded=773 added=100 replaced=713 removed=20 hashes=15 sinsemilla=0
+c25ce
+  step 14
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 48] })
+  cost seeks=51 loaded=7878 added=0 replaced=325 removed=401 hashes=15 sinsemilla=0
+cc096
+  step 15
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 48] })
+  cost seeks=53 loaded=9791 added=0 replaced=497 removed=2013 hashes=17 sinsemilla=0
+cb001
+  step 16
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 48] })
+  cost seeks=53 loaded=9636 added=0 replaced=497 removed=2013 hashes=17 sinsemilla=0
+cd1a8
+  step 17
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 48], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 48]], key: [0, 0, 0, 0], element: item: [hex: 4df00244..eb389ab3] }, InsertOnly { pat… (1620 characters)
+  cost seeks=14 loaded=516 added=2029 replaced=366 removed=- hashes=52 sinsemilla=0
+c99e0
+  step 18
+  # Batch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 48]], key: [0, 0, 0, 0], element: item: [hex: cc4d1d08..bfb6ac17] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 48]], key: [0, 0… (453 characters)
+  cost seeks=6 loaded=773 added=100 replaced=713 removed=20 hashes=15 sinsemilla=0
+ccf35
+  step 19
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 48], tree_type: NormalTree }])
+  cost seeks=41 loaded=4937 added=0 replaced=366 removed=399 hashes=13 sinsemilla=0
+cb580
+  step 20
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 48], tree_type: NormalTree }])
+  cost seeks=39 loaded=6490 added=0 replaced=275 removed=2011 hashes=11 sinsemilla=0
+c6b75
+  step 21
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 48], tree_type: NormalTree }])
+  cost seeks=39 loaded=6410 added=0 replaced=275 removed=2011 hashes=11 sinsemilla=0
+c8ecc
+  step 22
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 48], element: tree: None[hex: 023fb669..38f00001] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 48]], key: [0… (1993 characters)
+  cost seeks=12 loaded=388 added=2325 replaced=275 removed=- hashes=53 sinsemilla=0
+c98c7
+  step 23
+  # FlagsBatch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 48]], key: [0, 0, 0, 0], element: item: [hex: 74b257c4..bfbaaf51][hex: 023fb669..38f00001] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, … (550 characters)
+  cost seeks=6 loaded=881 added=103 replaced=821 removed={3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/0=20} hashes=16 sinsemilla=0
+cfd4c
+  step 24
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 48] })
+  cost seeks=49 loaded=8375 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=266,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/1=177} hashes=13 sinsemilla=0
+c2175
+  step 25
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 48] })
+  cost seeks=49 loaded=10337 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=2122,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/0=185} hashes=13 sinsemilla=0
+c3c9c
+  step 26
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 48] })
+  cost seeks=49 loaded=10171 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=2122,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/0=185} hashes=13 sinsemilla=0
+cfca2
+  step 27
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 48], element: tree: None[hex: 023fb669..38f00001] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45,… (2049 characters)
+  cost seeks=12 loaded=331 added=2329 replaced=275 removed=- hashes=53 sinsemilla=0
+c98c7
+  step 28
+  # FlagsBatch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 48]], key: [0, 0, 0, 0], element: item: [hex: dda67e88..e79fe0c2][hex: 023fb669..38f00001] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116… (564 characters)
+  cost seeks=6 loaded=881 added=103 replaced=821 removed={3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/0=20} hashes=16 sinsemilla=0
+cd144
+  step 29
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 48], tree_type: NormalTree }])
+  cost seeks=39 loaded=5046 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=266,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/1=181} hashes=11 sinsemilla=0
+ce467
+  step 30
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 48], tree_type: NormalTree }])
+  cost seeks=37 loaded=6812 added=0 replaced=142 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=2122,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/0=189} hashes=9 sinsemilla=0
+c00fc
+  step 31
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 48], tree_type: NormalTree }])
+  cost seeks=37 loaded=6670 added=0 replaced=142 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=2122,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/0=189} hashes=9 sinsemilla=0
+finalize cac9br88d2
+cb7ddr88d2
+  step 32
+  # Commit
+  finalize cost seeks=3 loaded=88 added=0 replaced=86 removed=- hashes=3 sinsemilla=0
+  finalize root 3a4d561f688f0bc4d42f2d984703c48179a96353c6e7226acbc53171cddf9656
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 3a4d561f688f0bc4d42f2d984703c48179a96353c6e7226acbc53171cddf9656
+c4584v18d9q9642p6709
+  step 33
+  # Read(PathQuery { query: PathQuery { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: None, of… (431 characters)
+  cost seeks=3 loaded=538 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 1
+  row 747265652d64656c65746573 7374617973 0020bf1e8cb2f4e563a2c8c11cedb91bfe189dece64860b124da429302aab66eb18700
+  skipped 0
+  prove-cost seeks=3 loaded=190 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  proof 121 010039040c747265652d64656c657465730009020105737461797300db6e6d433bc313cfd245b28a83766292043256a3c3033b9604f1b453d2212874010c747265652d64656c65746573002c0305737461797300230020bf1e8cb2f4e563a2c8c11cedb91bfe189dece64860b124da429302aab66eb1870000
+  verification verified
+cd635
+  step 34
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 49], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 49]], key: [0, 0, 0, 0], elemen… (1836 characters)
+  cost seeks=10 loaded=102 added=1915 replaced=142 removed=- hashes=45 sinsemilla=0
+cc824
+  step 35
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 49], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 49]], key: [0, 0, 0, 0], element:… (1828 characters)
+  cost seeks=10 loaded=156 added=1915 replaced=142 removed=- hashes=45 sinsemilla=0
+cb82e
+  step 36
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 49], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 49]], key: [0, 0, 0, 0], element: item: [hex:… (1780 characters)
+  cost seeks=12 loaded=285 added=1913 replaced=234 removed=- hashes=47 sinsemilla=0
+cb82e
+  step 37
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 49], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 49]], key: [0, 0, 0, 0], element: item: [hex: 4… (1772 characters)
+  cost seeks=12 loaded=285 added=1913 replaced=234 removed=- hashes=47 sinsemilla=0
+cd2ac
+  step 38
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 49], element: tree: None[hex: 023fb669..38f00002] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 1… (2153 characters)
+  cost seeks=12 loaded=338 added=2210 replaced=234 removed=- hashes=51 sinsemilla=0
+cd2ac
+  step 39
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 49], element: tree: None[hex: 023fb669..38f00002] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105… (2145 characters)
+  cost seeks=12 loaded=338 added=2210 replaced=234 removed=- hashes=51 sinsemilla=0
+c6af1
+  step 40
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 49], element: tree: None[hex: 023fb669..38f00002] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97,… (2209 characters)
+  cost seeks=14 loaded=506 added=2214 replaced=365 removed=- hashes=53 sinsemilla=0
+c6af1
+  step 41
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 49], element: tree: None[hex: 023fb669..38f00002] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 1… (2201 characters)
+  cost seeks=14 loaded=506 added=2214 replaced=365 removed=- hashes=53 sinsemilla=0
+finalize cac9br03b9
+cb7ddr03b9
+  step 42
+  # Commit
+  finalize cost seeks=3 loaded=88 added=0 replaced=86 removed=- hashes=3 sinsemilla=0
+  finalize root b8c01a93af728027cdcbfde0bb75c0e7cdbcd77805dd7f8761542e0f04b21992
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root b8c01a93af728027cdcbfde0bb75c0e7cdbcd77805dd7f8761542e0f04b21992
+cb750
+  step 43
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 49], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 49]], key: [0, 0, 0, 0], element: item: [hex: 1510bcac..876dd6a0] }, In… (1676 characters)
+  cost seeks=14 loaded=470 added=1907 replaced=325 removed=- hashes=49 sinsemilla=0
+c14b9
+  step 44
+  # Batch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 49]], key: [0, 0, 0, 0], element: item: [hex: ddb9d499..fd2d77ef] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 49… (887 characters)
+  cost seeks=13 loaded=1317 added=307 replaced=1108 removed=245 hashes=23 sinsemilla=0
+c0529
+  step 45
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 49] })
+  cost seeks=51 loaded=7590 added=0 replaced=325 removed=401 hashes=15 sinsemilla=0
+ccc39
+  step 46
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 49] })
+  cost seeks=53 loaded=9196 added=0 replaced=497 removed=1741 hashes=17 sinsemilla=0
+cbb8a
+  step 47
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 49] })
+  cost seeks=53 loaded=9225 added=0 replaced=497 removed=1890 hashes=17 sinsemilla=0
+c29bc
+  step 48
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 49], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 49]], key: [0, 0, 0, 0], element: item: [hex: b199adf7..da873732] }, InsertOnly { pat… (1620 characters)
+  cost seeks=14 loaded=516 added=1905 replaced=366 removed=- hashes=49 sinsemilla=0
+c14b9
+  step 49
+  # Batch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 49]], key: [0, 0, 0, 0], element: item: [hex: da9dc1e5..f99c7643] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 49]], key: [0, 0… (859 characters)
+  cost seeks=13 loaded=1317 added=307 replaced=1108 removed=245 hashes=23 sinsemilla=0
+c7088
+  step 50
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 49], tree_type: NormalTree }])
+  cost seeks=41 loaded=4814 added=0 replaced=366 removed=399 hashes=13 sinsemilla=0
+cf38b
+  step 51
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 49], tree_type: NormalTree }])
+  cost seeks=39 loaded=6078 added=0 replaced=275 removed=1739 hashes=11 sinsemilla=0
+c11ae
+  step 52
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 49], tree_type: NormalTree }])
+  cost seeks=39 loaded=6164 added=0 replaced=275 removed=1888 hashes=11 sinsemilla=0
+ceab4
+  step 53
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 49], element: tree: None[hex: 023fb669..38f00003] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 49]], key: [0… (1993 characters)
+  cost seeks=12 loaded=388 added=2202 replaced=275 removed=- hashes=51 sinsemilla=0
+c6ddd
+  step 54
+  # FlagsBatch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 49]], key: [0, 0, 0, 0], element: item: [hex: e8658c77..6cd8973b][hex: 023fb669..38f00003] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, … (1023 characters)
+  cost seeks=13 loaded=1533 added=346 replaced=1289 removed={3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/2=281} hashes=25 sinsemilla=0
+c7c46
+  step 55
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 49] })
+  cost seeks=49 loaded=8087 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=266,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/3=177} hashes=13 sinsemilla=0
+cb45a
+  step 56
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 49] })
+  cost seeks=49 loaded=9706 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=1814,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/2=185} hashes=13 sinsemilla=0
+cc91a
+  step 57
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 49] })
+  cost seeks=49 loaded=9760 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=1999,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/2=185} hashes=13 sinsemilla=0
+cdac6
+  step 58
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 49], element: tree: None[hex: 023fb669..38f00003] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45,… (2049 characters)
+  cost seeks=12 loaded=331 added=2206 replaced=275 removed=- hashes=51 sinsemilla=0
+c6ddd
+  step 59
+  # FlagsBatch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 49]], key: [0, 0, 0, 0], element: item: [hex: 8a1215e5..a9dcaec3][hex: 023fb669..38f00003] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116… (1051 characters)
+  cost seeks=13 loaded=1533 added=346 replaced=1289 removed={3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/2=281} hashes=25 sinsemilla=0
+c69de
+  step 60
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 49], tree_type: NormalTree }])
+  cost seeks=39 loaded=4923 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=266,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/3=181} hashes=11 sinsemilla=0
+ce6dd
+  step 61
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 49], tree_type: NormalTree }])
+  cost seeks=37 loaded=6364 added=0 replaced=142 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=1814,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/2=189} hashes=9 sinsemilla=0
+cb214
+  step 62
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 49], tree_type: NormalTree }])
+  cost seeks=37 loaded=6424 added=0 replaced=142 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=1999,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/2=189} hashes=9 sinsemilla=0
+finalize cac9br88d2
+cb7ddr88d2
+  step 63
+  # Commit
+  finalize cost seeks=3 loaded=88 added=0 replaced=86 removed=- hashes=3 sinsemilla=0
+  finalize root 3a4d561f688f0bc4d42f2d984703c48179a96353c6e7226acbc53171cddf9656
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 3a4d561f688f0bc4d42f2d984703c48179a96353c6e7226acbc53171cddf9656
+c4584v18d9q9642p6709
+  step 64
+  # Read(PathQuery { query: PathQuery { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: None, of… (431 characters)
+  cost seeks=3 loaded=538 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 1
+  row 747265652d64656c65746573 7374617973 0020bf1e8cb2f4e563a2c8c11cedb91bfe189dece64860b124da429302aab66eb18700
+  skipped 0
+  prove-cost seeks=3 loaded=190 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  proof 121 010039040c747265652d64656c657465730009020105737461797300db6e6d433bc313cfd245b28a83766292043256a3c3033b9604f1b453d2212874010c747265652d64656c65746573002c0305737461797300230020bf1e8cb2f4e563a2c8c11cedb91bfe189dece64860b124da429302aab66eb1870000
+  verification verified
+ca90d
+  step 65
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 50], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 50]], key: [0, 0, 0, 0], elemen… (2596 characters)
+  cost seeks=13 loaded=102 added=2260 replaced=142 removed=- hashes=58 sinsemilla=0
+c7238
+  step 66
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 50], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 50]], key: [0, 0, 0, 0], element:… (2585 characters)
+  cost seeks=13 loaded=156 added=2260 replaced=142 removed=- hashes=58 sinsemilla=0
+c0ae8
+  step 67
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 50], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 50]], key: [0, 0, 0, 0], element: item: [hex:… (2519 characters)
+  cost seeks=15 loaded=285 added=2258 replaced=234 removed=- hashes=60 sinsemilla=0
+c0ae8
+  step 68
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 50], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 50]], key: [0, 0, 0, 0], element: item: [hex: 9… (2508 characters)
+  cost seeks=15 loaded=285 added=2258 replaced=234 removed=- hashes=60 sinsemilla=0
+ca945
+  step 69
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 50], element: tree: None[hex: 023fb669..38f00004] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 1… (3030 characters)
+  cost seeks=15 loaded=338 added=2666 replaced=234 removed=- hashes=65 sinsemilla=0
+ca945
+  step 70
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 50], element: tree: None[hex: 023fb669..38f00004] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105… (3019 characters)
+  cost seeks=15 loaded=338 added=2666 replaced=234 removed=- hashes=65 sinsemilla=0
+c5af6
+  step 71
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 50], element: tree: None[hex: 023fb669..38f00004] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97,… (3107 characters)
+  cost seeks=17 loaded=506 added=2670 replaced=365 removed=- hashes=67 sinsemilla=0
+c5af6
+  step 72
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 50], element: tree: None[hex: 023fb669..38f00004] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 1… (3096 characters)
+  cost seeks=17 loaded=506 added=2670 replaced=365 removed=- hashes=67 sinsemilla=0
+finalize cac9br6163
+cb7ddr6163
+  step 73
+  # Commit
+  finalize cost seeks=3 loaded=88 added=0 replaced=86 removed=- hashes=3 sinsemilla=0
+  finalize root 61ba0adef386802ae97da02de7049c4138e6388aa12bd21cb27dccdfaeadb5ff
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 61ba0adef386802ae97da02de7049c4138e6388aa12bd21cb27dccdfaeadb5ff
+ca2bc
+  step 74
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 50], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 50]], key: [0, 0, 0, 0], element: item: [hex: 61e6725d..09b72726] }, In… (2376 characters)
+  cost seeks=17 loaded=470 added=2252 replaced=325 removed=- hashes=62 sinsemilla=0
+c0ed6
+  step 75
+  # Batch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 50]], key: [0, 0, 0, 0], element: item: [hex: 37334c01..9f25b6c7] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 50… (467 characters)
+  cost seeks=8 loaded=913 added=100 replaced=853 removed=20 hashes=16 sinsemilla=0
+c4c0f
+  step 76
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 100, 105, 114, 101, 99, 116, 45, 50] })
+  cost seeks=72 loaded=10681 added=0 replaced=325 removed=517 hashes=22 sinsemilla=0
+cd85f
+  step 77
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 100, 105, 114, 101, 99, 116, 45, 50] })
+  cost seeks=74 loaded=12703 added=0 replaced=497 removed=2237 hashes=24 sinsemilla=0
+ca76d
+  step 78
+  # Write(Delete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 100, 105, 114, 101, 99, 116, 45, 50] })
+  cost seeks=74 loaded=12548 added=0 replaced=497 removed=2237 hashes=24 sinsemilla=0
+cbc4a
+  step 79
+  # Batch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 50], element: tree: None }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 50]], key: [0, 0, 0, 0], element: item: [hex: d2ab260f..0897d9d9] }, InsertOnly { pat… (2299 characters)
+  cost seeks=17 loaded=516 added=2250 replaced=366 removed=- hashes=62 sinsemilla=0
+c0ed6
+  step 80
+  # Batch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 50]], key: [0, 0, 0, 0], element: item: [hex: fcec5609..d189c5e0] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 50]], key: [0, 0… (453 characters)
+  cost seeks=8 loaded=913 added=100 replaced=853 removed=20 hashes=16 sinsemilla=0
+cdc3c
+  step 81
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 98, 97, 116, 99, 104, 45, 50], tree_type: NormalTree }])
+  cost seeks=58 loaded=7036 added=0 replaced=366 removed=515 hashes=19 sinsemilla=0
+cf683
+  step 82
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 98, 97, 116, 99, 104, 45, 50], tree_type: NormalTree }])
+  cost seeks=56 loaded=8698 added=0 replaced=275 removed=2235 hashes=17 sinsemilla=0
+cafd2
+  step 83
+  # Batch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 98, 97, 116, 99, 104, 45, 50], tree_type: NormalTree }])
+  cost seeks=56 loaded=8618 added=0 replaced=275 removed=2235 hashes=17 sinsemilla=0
+ca97e
+  step 84
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 50], element: tree: None[hex: 023fb669..38f00005] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 50]], key: [0… (2810 characters)
+  cost seeks=15 loaded=388 added=2658 replaced=275 removed=- hashes=65 sinsemilla=0
+c47e1
+  step 85
+  # FlagsBatch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 50]], key: [0, 0, 0, 0], element: item: [hex: 67c9e4b4..fe1ce6e6][hex: 023fb669..38f00005] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, … (550 characters)
+  cost seeks=8 loaded=1057 added=103 replaced=997 removed={3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/4=20} hashes=17 sinsemilla=0
+cd6f6
+  step 86
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 50] })
+  cost seeks=70 loaded=11394 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=382,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/5=177} hashes=20 sinsemilla=0
+cdc6a
+  step 87
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 50] })
+  cost seeks=70 loaded=13573 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=2457,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/4=185} hashes=20 sinsemilla=0
+caf17
+  step 88
+  # Write(SectionalDelete { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 115, 101, 99, 116, 105, 111, 110, 97, 108, 45, 50] })
+  cost seeks=70 loaded=13407 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=2457,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/4=185} hashes=20 sinsemilla=0
+ca1be
+  step 89
+  # FlagsBatch([InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 50], element: tree: None[hex: 023fb669..38f00005] }, InsertOnly { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45,… (2887 characters)
+  cost seeks=15 loaded=331 added=2662 replaced=275 removed=- hashes=65 sinsemilla=0
+c47e1
+  step 90
+  # FlagsBatch([Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 50]], key: [0, 0, 0, 0], element: item: [hex: 78e29947..10475690][hex: 023fb669..38f00005] }, Replace { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115], [114, 101, 119, 114, 105, 116, 116… (564 characters)
+  cost seeks=8 loaded=1057 added=103 replaced=997 removed={3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/4=20} hashes=17 sinsemilla=0
+c26cf
+  step 91
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [102, 114, 101, 115, 104, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 50], tree_type: NormalTree }])
+  cost seeks=56 loaded=7253 added=0 replaced=275 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=382,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/5=181} hashes=17 sinsemilla=0
+cacf2
+  step 92
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [114, 101, 119, 114, 105, 116, 116, 101, 110, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 50], tree_type: NormalTree }])
+  cost seeks=54 loaded=9236 added=0 replaced=142 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=2457,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/4=189} hashes=15 sinsemilla=0
+c1eb8
+  step 93
+  # FlagsBatch([DeleteTree { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], key: [117, 110, 116, 111, 117, 99, 104, 101, 100, 45, 102, 108, 97, 103, 115, 45, 98, 97, 116, 99, 104, 45, 50], tree_type: NormalTree }])
+  cost seeks=54 loaded=9094 added=0 replaced=142 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=2457,3fb6694a29c32ffbe8a5457f0b7d8760807ff3b5a9c63bcfa3cb0775403238f0/4=189} hashes=15 sinsemilla=0
+finalize cac9br88d2
+cb7ddr88d2
+  step 94
+  # Commit
+  finalize cost seeks=3 loaded=88 added=0 replaced=86 removed=- hashes=3 sinsemilla=0
+  finalize root 3a4d561f688f0bc4d42f2d984703c48179a96353c6e7226acbc53171cddf9656
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 3a4d561f688f0bc4d42f2d984703c48179a96353c6e7226acbc53171cddf9656
+c4584v18d9q9642p6709
+  step 95
+  # Read(PathQuery { query: PathQuery { path: [[116, 114, 101, 101, 45, 100, 101, 108, 101, 116, 101, 115]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: None, of… (431 characters)
+  cost seeks=3 loaded=538 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 1
+  row 747265652d64656c65746573 7374617973 0020bf1e8cb2f4e563a2c8c11cedb91bfe189dece64860b124da429302aab66eb18700
+  skipped 0
+  prove-cost seeks=3 loaded=190 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  proof 121 010039040c747265652d64656c657465730009020105737461797300db6e6d433bc313cfd245b28a83766292043256a3c3033b9604f1b453d2212874010c747265652d64656c65746573002c0305737461797300230020bf1e8cb2f4e563a2c8c11cedb91bfe189dece64860b124da429302aab66eb1870000
+  verification verified
+stream 96 b85e2cebee162a67848b7f9e51001329a58a24612782efd7ecd94ef926ea2a07
+tally failed=0 unproved=0 unverified=0
+end 96 c2a5727b8e8571f0299f32c876c77e36d0722f0c6290ff240784b77e56a78abb

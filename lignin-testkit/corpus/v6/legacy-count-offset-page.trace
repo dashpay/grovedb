@@ -1,0 +1,72 @@
+lignin-golden-trace 1
+name legacy-count-offset-page
+seed 0x0
+grove-version 6
+engine 56f30d8f7d96a30cb068e40b69c519179c5b905e
+workload legacy-count-offset-page
+cff5creb64
+  step 0
+  # Write(Insert { path: [], key: [116, 111, 112], element: tree: None })
+  cost seeks=3 loaded=0 added=113 replaced=0 removed=- hashes=3 sinsemilla=0
+  root bc7e7e6ba01aa5da8673cb316923855d015ac4198ef19223380b58a72def3171
+c814f
+  step 1
+  # Write(Insert { path: [[116, 111, 112]], key: [104, 111, 115, 116], element: provable_count_tree: None 0 })
+  cost seeks=1 loaded=0 added=124 replaced=0 removed=- hashes=6 sinsemilla=0
+c1af1
+  step 2
+  # Write(Insert { path: [[116, 111, 112], [104, 111, 115, 116]], key: [114, 48], element: item: [hex: 7600, str: v\u{0}] })
+  cost seeks=1 loaded=0 added=160 replaced=0 removed=- hashes=5 sinsemilla=0
+ce6e4
+  step 3
+  # Write(Insert { path: [[116, 111, 112], [104, 111, 115, 116]], key: [114, 49], element: item: [hex: 7601, str: v\u{1}] })
+  cost seeks=3 loaded=73 added=160 replaced=125 removed=- hashes=7 sinsemilla=0
+cc744
+  step 4
+  # Write(Insert { path: [[116, 111, 112], [104, 111, 115, 116]], key: [114, 50], element: item: [hex: 7602, str: v\u{2}] })
+  cost seeks=5 loaded=185 added=160 replaced=250 removed=- hashes=9 sinsemilla=0
+c7a00
+  step 5
+  # Write(Insert { path: [[116, 111, 112], [104, 111, 115, 116]], key: [114, 51], element: item: [hex: 7603, str: v\u{3}] })
+  cost seeks=5 loaded=224 added=160 replaced=250 removed=- hashes=9 sinsemilla=0
+c702b
+  step 6
+  # Write(Insert { path: [[116, 111, 112], [104, 111, 115, 116]], key: [114, 52], element: item: [hex: 7604, str: v\u{4}] })
+  cost seeks=7 loaded=336 added=160 replaced=375 removed=- hashes=11 sinsemilla=0
+cb00e
+  step 7
+  # Write(Insert { path: [[116, 111, 112], [104, 111, 115, 116]], key: [114, 53], element: item: [hex: 7605, str: v\u{5}] })
+  cost seeks=9 loaded=448 added=160 replaced=500 removed=- hashes=13 sinsemilla=0
+finalize c653crae89
+cb7ddrae89
+  step 8
+  # Commit
+  finalize cost seeks=5 loaded=144 added=0 replaced=164 removed=- hashes=9 sinsemilla=0
+  finalize root 51d3470aee9b0a05d44246d20ec3bb837cfb4fbab0dfbe8341a17445d5484848
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 51d3470aee9b0a05d44246d20ec3bb837cfb4fbab0dfbe8341a17445d5484848
+c44c4vd0baqad92p2593
+  step 9
+  # Read(PathQuery { query: PathQuery { path: [[116, 111, 112], [104, 111, 115, 116]], query: SizedQuery { query: Query { items: [RangeFrom([114, 49]..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: Some(2), offset: Some… (424 characters)
+  cost seeks=11 loaded=1240 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 2
+  row 746f70/686f7374 7234 0002760400
+  row 746f70/686f7374 7235 0002760500
+  skipped 3
+  prove-cost seeks=10 loaded=936 added=0 replaced=0 removed=- hashes=3 sinsemilla=0
+  proof 456 01002f0403746f700008020104686f73740037c93d3c8816d1003c64f4b102120d98496e6b92f5505ae336cf3e2ffdf140770103746f70002f0404686f73740007080102723306000b40f1d8b5a15826049bbc35320ac64dd35ac276ec977ca043ebeb575d554d5a0104686f737400fb01551ef36240943d38ba6bad20435a7a7c88e61b4cb458b7d87264c27ada1d2f5c34690000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011a027231f73fcbd14741a13b57e365ad8396c4f75c18dd8dd03ae077b29aac7d52ce1fff0000000000000003101ef7479f5b965c080fc95bc8b2cfd73559b3b90c949c0ac8407a87137cd14fda35000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111a027233308129b9a40f7c910dc0e2a38f360eee7edb738b804ca30e491b8cb25fe945700000000000000006101402723400050002760400000000000000000214027235000500027605000000000000000001111100
+  verification verified
+cf1aev6dd1qad92pd379
+  step 10
+  # Read(PathQuery { query: PathQuery { path: [[116, 111, 112], [104, 111, 115, 116]], query: SizedQuery { query: Query { items: [RangeFrom([114, 49]..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: Some(2), offset: Some… (424 characters)
+  cost seeks=11 loaded=1528 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 0
+  skipped 5
+  prove-cost seeks=10 loaded=936 added=0 replaced=0 removed=- hashes=3 sinsemilla=0
+  proof 522 01002f0403746f700008020104686f73740037c93d3c8816d1003c64f4b102120d98496e6b92f5505ae336cf3e2ffdf140770103746f70002f0404686f73740007080102723306000b40f1d8b5a15826049bbc35320ac64dd35ac276ec977ca043ebeb575d554d5a0104686f737400fb01971ef36240943d38ba6bad20435a7a7c88e61b4cb458b7d87264c27ada1d2f5c34690000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011a027231f73fcbd14741a13b57e365ad8396c4f75c18dd8dd03ae077b29aac7d52ce1fff0000000000000003101ef7479f5b965c080fc95bc8b2cfd73559b3b90c949c0ac8407a87137cd14fda35000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111a027233308129b9a40f7c910dc0e2a38f360eee7edb738b804ca30e491b8cb25fe945700000000000000006101e62afa97654d98c76a1814e1ed7f4d7deebe28ef80f9a063fa8617483428d0a9d00000000000000000000000000000000000000000000000000000000000000004b0a5b8885d6936fca47d4d310700a464bd85827dec6019c78a65742f9627cb700000000000000021100
+  verification verified
+stream 11 3b41ebc6d8e225f4f88bb8cfc7d660e971250f00f113a14371cc8d43dfd185c8
+tally failed=0 unproved=0 unverified=0
+end 11 9db7171d6b954622be5f71978e9da0aac8b1ce1ab35735e8a230637fefba6df7
