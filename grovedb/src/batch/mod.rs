@@ -8617,9 +8617,17 @@ impl<E: Engine> GroveDb<E> {
             &initial_ops_by_qualified_paths,
             &merk_tree_cache.skipped_insert_paths,
         );
+        let carrier = cost_return_on_error_no_add!(
+            cost,
+            crate::propagation::rules(grove_version).map(|rules| rules.carrier())
+        );
         cost_return_on_error_no_add!(
             cost,
-            initial_segment_footprint.verify_add_on_ops(&new_operations, &merged_ancestor_paths)
+            initial_segment_footprint.verify_add_on_ops(
+                &new_operations,
+                &merged_ancestor_paths,
+                carrier
+            )
         );
         // A continuation write under an indexed primary the initial segment
         // safe-subset-OVERWROTE would land in the very storage prefixes the
