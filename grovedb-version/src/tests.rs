@@ -85,6 +85,7 @@ fn v6_matches_v5_apart_from_its_gates() {
     let mut v6_as_v5 = GROVE_V6.clone();
     v6_as_v5.protocol_version = GROVE_V5.protocol_version;
     v6_as_v5.merk_versions.cost_model.propagation = 0;
+    v6_as_v5.grovedb_versions.apply_batch.indexed_mirror_row_key = 0;
     let average = &mut v6_as_v5.merk_versions.average_case_costs;
     average.add_average_case_merk_propagate = GROVE_V5
         .merk_versions
@@ -116,6 +117,14 @@ fn v6_matches_v5_apart_from_its_gates() {
     operations
         .average_case
         .average_case_indexed_secondary_mirror = 0;
+    operations.average_case.average_case_layer_key_size = 0;
+    operations
+        .average_case
+        .average_case_backward_references_fan_out = GROVE_V5
+        .grovedb_versions
+        .operations
+        .average_case
+        .average_case_backward_references_fan_out;
     operations.worst_case.add_worst_case_get_merk_at_path = 0;
     operations.worst_case.worst_case_merk_insert_element = GROVE_V5
         .grovedb_versions
@@ -1267,9 +1276,19 @@ fn the_estimates_of_an_operation_are_gated_to_v6() {
                 .average_case_indexed_secondary_mirror,
             0
         );
+        assert_eq!(operations.average_case.average_case_layer_key_size, 0);
+        assert!(
+            operations
+                .average_case
+                .average_case_backward_references_fan_out
+                <= 1
+        );
+        assert_eq!(v.grovedb_versions.apply_batch.indexed_mirror_row_key, 0);
         assert!(operations.worst_case.worst_case_merk_insert_element <= 1);
         assert_eq!(operations.worst_case.worst_case_merk_replace_element, 0);
         assert_eq!(operations.worst_case.worst_case_merk_patch_element, 0);
+        // A new function, with one version on every grove version.
+        assert_eq!(operations.worst_case.worst_case_indexed_secondary_mirror, 0);
     }
     let (v5, v6) = (
         &GROVE_V5.grovedb_versions.operations,
@@ -1282,12 +1301,24 @@ fn the_estimates_of_an_operation_are_gated_to_v6() {
     assert_eq!(average.average_case_merk_patch_element, 1);
     assert_eq!(average.average_case_merk_delete_tree, 1);
     assert_eq!(average.average_case_indexed_secondary_mirror, 1);
+    assert_eq!(average.average_case_layer_key_size, 1);
+    assert_eq!(average.average_case_backward_references_fan_out, 2);
+    assert_eq!(
+        GROVE_V6.grovedb_versions.apply_batch.indexed_mirror_row_key,
+        1
+    );
+    assert_eq!(
+        GROVE_V5.grovedb_versions.apply_batch.indexed_mirror_row_key,
+        0
+    );
     average.add_average_case_get_merk_at_path = 0;
     average.average_case_merk_insert_element = 1;
     average.average_case_merk_replace_element = 0;
     average.average_case_merk_patch_element = 0;
     average.average_case_merk_delete_tree = 0;
     average.average_case_indexed_secondary_mirror = 0;
+    average.average_case_layer_key_size = 0;
+    average.average_case_backward_references_fan_out = 1;
     assert_eq!(format!("{average:?}"), format!("{:?}", v5.average_case));
     let mut worst = v6.worst_case.clone();
     assert_eq!(worst.add_worst_case_get_merk_at_path, 1);

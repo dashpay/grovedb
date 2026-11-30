@@ -9,13 +9,18 @@ use grovedb_costs::{
     OperationCost,
 };
 #[cfg(feature = "engine_generic")]
-use grovedb_merk::estimated_costs::{
-    average_case_costs::EstimatedLayerInformation, worst_case_costs::WorstCaseLayerInformation,
+use grovedb_merk::{
+    estimated_costs::{
+        average_case_costs::EstimatedLayerInformation, worst_case_costs::WorstCaseLayerInformation,
+    },
+    tree_type::TreeType,
 };
 
 #[cfg(feature = "engine_generic")]
 use crate::batch::KeyInfoPath;
 
+#[cfg(feature = "engine_generic")]
+mod append_that_stops;
 #[cfg(feature = "engine_generic")]
 pub mod average_case_costs;
 #[cfg(feature = "engine_generic")]
@@ -630,5 +635,48 @@ pub enum EstimatedCostsType {
     /// Average cast estimated costs type
     AverageCaseCostsType(HashMap<KeyInfoPath, EstimatedLayerInformation>),
     /// Worst case estimated costs type
+    ///
+    /// It is told the tree type of no Merk, so it cannot tell where a
+    /// batch stops: a write under an indexed tree carries up to its
+    /// primary. It estimates a batch that carries every Merk it changes
+    /// to the root of the grove, on every grove version, and it has
+    /// nothing for the rows of an indexed tree.
+    ///
+    /// It carries with the models of a level of the grove version it is
+    /// asked for. So on a grove version whose writes stop it does not give
+    /// the numbers of the grove version before for the same batch and the
+    /// same layers: the open of a Merk, and the put, the replacement and
+    /// the patch of an element are that version's; the nodes of a level
+    /// are five for each level and one; and a Merk that is given more than
+    /// 91 levels is refused, where the grove version before returns a
+    /// number.
+    ///
+    /// On a grove version whose writes stop it is held to be no less than
+    /// the write and the finalize after it together for a put into a
+    /// plain tree, and for an append of a few bytes to a tree that keeps
+    /// its data flat. It is no bound of an append in general, on the
+    /// grove versions that estimate an append in a batch, which are 4, 5
+    /// and 6: its model of an append to an MMR has no read of a leaf back
+    /// for the root, so an append of a long value loads more than it has.
+    /// `docs/lignindb/cost-model.md`, section 16.5, has the shapes and the
+    /// numbers.
     WorstCaseCostsType(HashMap<KeyInfoPath, WorstCaseLayerInformation>),
+    /// Worst case estimated costs type, with the tree type of each Merk,
+    /// for a grove version whose writes stop at stop points.
+    ///
+    /// The estimate stops where the batch stops, so it is given the layer
+    /// of every subtree on the path of a Merk the batch writes, and has no
+    /// level above a stop point: `GroveDb::worst_case_finalize` has those.
+    /// A level is sized by its own tree type, and the primary of an
+    /// indexed tree with the rows of each entry the batch touches
+    /// (`GroveDb::worst_case_indexed_secondary_mirror`). A grove version
+    /// whose writes carry to the root is refused, and so is an estimate
+    /// that does not fit a cost.
+    ///
+    /// Like every worst case of a batch it is told the length of no value
+    /// that is stored, and takes each at `MERK_BIGGEST_VALUE_SIZE`, 65,535
+    /// bytes: a node of a Merk, and a leaf of an MMR that an append reads
+    /// beside its own. A grove that holds a longer one loads more bytes
+    /// than this for it.
+    WorstCaseCostsTypeWithTreeTypes(HashMap<KeyInfoPath, (TreeType, WorstCaseLayerInformation)>),
 }

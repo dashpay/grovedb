@@ -29,11 +29,13 @@
 //! Estimated costs
 
 mod average_case_costs;
+pub(crate) use average_case_costs::{layer_key_size, layer_key_size_of_a_batch};
 #[cfg(all(test, feature = "full", grovedb_test_engine))]
 mod stop_point_tests;
 #[cfg(all(test, feature = "rocksdb_storage"))]
 mod storage_parameter_tests;
 mod worst_case_costs;
+pub(crate) use worst_case_costs::indexed_secondary_mirror::axes_of_an_indexed_tree;
 
 use std::collections::{HashMap, HashSet};
 

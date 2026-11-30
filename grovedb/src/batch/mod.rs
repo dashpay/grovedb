@@ -2536,11 +2536,13 @@ trait TreeCache<G, SR> {
     /// or at one above it. Takes out every carry of a tree that keeps its
     /// data flat whose tree stops at itself, and leaves that tree with what
     /// the carry has: the element that hosts it is for a finalize to
-    /// rewrite.
+    /// rewrite. An estimate has the appends themselves at `path`, and
+    /// takes each out with its own work.
     fn leave_appended_trees(
         &mut self,
         _path: &KeyInfoPath,
         _ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        _grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         Ok(()).wrap_with_cost(OperationCost::default())
     }
@@ -3555,6 +3557,7 @@ where
         &mut self,
         path: &KeyInfoPath,
         ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        _grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
         let appended_trees: Vec<KeyInfo> = ops_at_path_by_key
@@ -6073,6 +6076,18 @@ impl GroveDb {
             just_in_time_value_update::flags_update_answers(update_element_flags_function);
         let mut cost = OperationCost::default();
 
+        // The worst case that is told the tree types is of a grove version
+        // whose writes stop, also for a batch of no operation.
+        if matches!(
+            estimated_costs_type,
+            EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes(_)
+        ) {
+            cost_return_on_error_no_add!(
+                cost,
+                WorstCaseTreeCacheKnownPaths::new_with_tree_types(HashMap::new(), grove_version)
+                    .map(drop)
+            );
+        }
         if ops.is_empty() {
             return Ok(()).wrap_with_cost(cost);
         }
@@ -6088,8 +6103,12 @@ impl GroveDb {
                         ops,
                         update_element_flags_function,
                         split_removal_bytes_function,
-                        AverageCaseTreeCacheKnownPaths::new_with_estimated_layer_information(
-                            estimated_layer_information
+                        cost_return_on_error_no_add!(
+                            cost,
+                            AverageCaseTreeCacheKnownPaths::new_with_estimated_layer_information(
+                                estimated_layer_information,
+                                grove_version
+                            )
                         ),
                         grove_version
                     )
@@ -6111,8 +6130,39 @@ impl GroveDb {
                         ops,
                         update_element_flags_function,
                         split_removal_bytes_function,
-                        WorstCaseTreeCacheKnownPaths::new_with_worst_case_layer_information(
-                            worst_case_layer_information
+                        cost_return_on_error_no_add!(
+                            cost,
+                            WorstCaseTreeCacheKnownPaths::new_with_worst_case_layer_information(
+                                worst_case_layer_information,
+                                grove_version
+                            )
+                        ),
+                        grove_version
+                    )
+                );
+                cost_return_on_error!(
+                    &mut cost,
+                    GroveDb::apply_batch_structure(
+                        batch_structure,
+                        batch_apply_options,
+                        grove_version
+                    )
+                );
+            }
+
+            EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes(layers) => {
+                let batch_structure = cost_return_on_error!(
+                    &mut cost,
+                    BatchStructure::from_ops(
+                        ops,
+                        update_element_flags_function,
+                        split_removal_bytes_function,
+                        cost_return_on_error_no_add!(
+                            cost,
+                            WorstCaseTreeCacheKnownPaths::new_with_tree_types(
+                                layers,
+                                grove_version
+                            )
                         ),
                         grove_version
                     )

@@ -71,6 +71,26 @@
 //!   estimated shorter than they are written. Gated because the estimate is
 //!   the admission bound.
 //!
+//! - `operations.average_case.average_case_layer_key_size: 1`: a batch's
+//!   estimate takes the keys of a layer the same way where it sizes a node
+//!   by them: for the probe of a tree that is removed, for the upkeep of
+//!   backward references, and for the reads of a touched entry of an indexed
+//!   tree. Gated because the estimate is the admission bound.
+//!
+//! - `operations.average_case.average_case_backward_references_fan_out: 2`:
+//!   the average case of the upkeep of backward references has no level
+//!   above the Merk a derived write is in, since that write stops there.
+//!   V4 and V5 have two such levels for each subtree the upkeep writes.
+//!   The worst case keeps the levels it has: a referrer under an indexed
+//!   tree is carried up to its primary on every grove version. Gated
+//!   because the estimate is the admission bound.
+//!
+//! - `apply_batch.indexed_mirror_row_key: 1`: the average case of a batch
+//!   sizes the rows of a touched entry of an indexed tree by the longer of
+//!   the keys of the layer and the key of the entry. V1..V5 size them by the
+//!   layer alone, short for an entry under a longer key. Gated because the
+//!   estimate is the admission bound.
+//!
 //! `GroveDb::average_case_finalize`, `GroveDb::worst_case_finalize` and
 //! Merk's `add_average_case_merk_finalize` and `add_worst_case_merk_finalize`
 //! are served from this version on: they refuse a version whose
@@ -78,14 +98,15 @@
 //!
 //! **This version is not in [`GROVE_VERSIONS`](super::GROVE_VERSIONS) yet**,
 //! so `GroveVersion::latest()` is still version 5. The slots above decide
-//! what is charged and estimated. What a write does is decided by the code
-//! that applies it, and that code still carries every write to the root:
-//! stop points and finalize are built by a later change, which lists this
-//! version when a write stops where this version charges it.
+//! what is charged and estimated, and what a write does follows
+//! `cost_model.propagation`: on this version a write stops at its stop
+//! points, a finalize carries from there, and a batch is estimated as one
+//! that stops (`docs/lignindb/stop-points.md`). It is listed by the change
+//! that moves the tests which name no version and records its corpus.
 
 use super::{
     grovedb_versions::{
-        GroveDBOperationsAverageCaseVersions, GroveDBOperationsVersions,
+        GroveDBApplyBatchVersions, GroveDBOperationsAverageCaseVersions, GroveDBOperationsVersions,
         GroveDBOperationsWorstCaseVersions, GroveDBVersions,
     },
     merk_versions::{
@@ -99,6 +120,11 @@ use super::{
 pub const GROVE_V6: GroveVersion = GroveVersion {
     protocol_version: 6,
     grovedb_versions: GroveDBVersions {
+        apply_batch: GroveDBApplyBatchVersions {
+            // changed: the rows of an entry, by the key of the entry too
+            indexed_mirror_row_key: 1,
+            ..GROVE_V5.grovedb_versions.apply_batch
+        },
         operations: GroveDBOperationsVersions {
             average_case: GroveDBOperationsAverageCaseVersions {
                 add_average_case_get_merk_at_path: 1, // changed: the host is not read
@@ -110,6 +136,10 @@ pub const GROVE_V6: GroveVersion = GroveVersion {
                 average_case_merk_delete_tree: 1,
                 // changed: the keys of a primary, by any kind its layer names
                 average_case_indexed_secondary_mirror: 1,
+                // changed: the keys of a layer, by any kind it names
+                average_case_layer_key_size: 1,
+                // changed: a derived write stops at its own subtree
+                average_case_backward_references_fan_out: 2,
                 ..GROVE_V5.grovedb_versions.operations.average_case
             },
             worst_case: GroveDBOperationsWorstCaseVersions {

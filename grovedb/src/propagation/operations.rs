@@ -240,7 +240,21 @@ pub(crate) fn refuse_while_marked<E: Engine>(
     transaction: &Transaction<'_, E>,
     grove_version: &GroveVersion,
 ) -> Result<(), Error> {
-    if !writes_stop(grove_version)? || marked_under(db, path, transaction)?.is_empty() {
+    if !writes_stop(grove_version)? {
+        return Ok(());
+    }
+    refuse_where_marked(db, path, asked, transaction)
+}
+
+/// [`refuse_while_marked`], for a caller that has asked whether the writes
+/// of its grove version stop and was told that they do.
+pub(crate) fn refuse_where_marked<E: Engine>(
+    db: &E,
+    path: &[Vec<u8>],
+    asked: &str,
+    transaction: &Transaction<'_, E>,
+) -> Result<(), Error> {
+    if marked_under(db, path, transaction)?.is_empty() {
         return Ok(());
     }
     Err(Error::NotSupported(format!(

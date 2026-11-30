@@ -11,9 +11,12 @@ use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
 };
 #[cfg(feature = "engine_generic")]
+use grovedb_merk::cost_model::{Carrier, PropagationCostModel};
+#[cfg(feature = "engine_generic")]
 use grovedb_merk::estimated_costs::worst_case_costs::{
-    add_worst_case_get_merk_node, add_worst_case_merk_has_value, worst_case_merk_propagate,
-    WorstCaseLayerInformation, MERK_BIGGEST_KEY_SIZE, MERK_BIGGEST_VALUE_SIZE,
+    add_worst_case_get_merk_node, add_worst_case_merk_has_value,
+    add_worst_case_merk_propagate_versioned, WorstCaseLayerInformation, MERK_BIGGEST_KEY_SIZE,
+    MERK_BIGGEST_VALUE_SIZE,
 };
 #[cfg(feature = "engine_generic")]
 use grovedb_merk::estimated_costs::{
@@ -30,6 +33,8 @@ use grovedb_version::{error::GroveVersionError, version::GroveVersion};
 use itertools::Itertools;
 
 #[cfg(feature = "engine_generic")]
+use crate::estimated_costs::axes_of_an_indexed_tree;
+#[cfg(feature = "engine_generic")]
 use crate::{
     batch::{
         key_info::KeyInfo, mode::BatchRunMode, BatchApplyOptions, GroveOp, KeyInfoPath,
@@ -41,6 +46,27 @@ use crate::{BackwardsReferences, Element};
 
 #[cfg(feature = "engine_generic")]
 impl GroveOp {
+    /// Refuses an operation that writes an element which declares more
+    /// referrers than an element may, or carries more than it declares:
+    /// what the element is refused with where it is written. The worst
+    /// case of the upkeep of backward references is a sum over what the
+    /// element declares, and is not worked out for such a one.
+    fn referrers_it_declares_can_be_counted(&self) -> Result<(), Error> {
+        match self {
+            GroveOp::InsertOrReplace { element }
+            | GroveOp::InsertOrReplaceDontCheckForBackwardsReferences { element }
+            | GroveOp::InsertWithKnownToNotAlreadyExist { element }
+            | GroveOp::InsertIfNotExists { element, .. }
+            | GroveOp::Replace { element }
+            | GroveOp::ReplaceDontCheckForBackwardsReferences { element }
+            | GroveOp::Patch { element, .. }
+            | GroveOp::PatchDontCheckForBackwardsReferences { element, .. } => element
+                .validate_backward_references_limits()
+                .map_err(Error::ElementError),
+            _ => Ok(()),
+        }
+    }
+
     fn worst_case_cost(
         &self,
         // The op's own path: sizes the inverted-registration growth bound
@@ -129,6 +155,7 @@ impl GroveOp {
                 fan_out,
                 in_parent_tree_type,
                 worst_case_layer_element_estimates,
+                grove_version,
             ) {
                 Ok(()) => base.add_cost(extra),
                 Err(e) => Err(e).wrap_with_cost(extra),
@@ -701,6 +728,119 @@ impl GroveOp {
 }
 
 #[cfg(feature = "engine_generic")]
+/// The worst case of the nodes a write rewrites on the way to a key of one
+/// Merk, as `grove_version` estimates it. Grove versions 1 to 5 estimate it
+/// by `worst_case_merk_propagate`, which takes no version and is what
+/// `add_worst_case_merk_propagate_versioned` gives for them.
+fn worst_case_propagate_of_a_level(
+    layer: &WorstCaseLayerInformation,
+    grove_version: &GroveVersion,
+) -> CostResult<(), grovedb_merk::Error> {
+    let mut cost = OperationCost::default();
+    add_worst_case_merk_propagate_versioned(&mut cost, layer, grove_version).wrap_with_cost(cost)
+}
+
+#[cfg(feature = "engine_generic")]
+/// The most levels a Merk of `layer` can have, or a refusal for a height no
+/// Merk can have.
+fn most_levels_of(layer: &WorstCaseLayerInformation) -> Result<u32, Error> {
+    match layer {
+        WorstCaseLayerInformation::MaxElementsNumber(elements) => {
+            Ok(grovedb_merk::estimated_costs::most_levels(*elements))
+        }
+        WorstCaseLayerInformation::NumberOfLevels(levels) => {
+            grovedb_merk::estimated_costs::checked_levels(*levels).map_err(Error::MerkError)
+        }
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+/// The nodes that the estimate of a level has for one way to the root of a
+/// Merk of `levels` levels: five for each level and one, and none for a
+/// Merk with no node. That is what version 1 of
+/// `add_worst_case_merk_propagate_versioned` counts, which
+/// [`worst_case_propagate_of_a_level`] asks. A version of it that counts
+/// otherwise is refused here, so that the two stay together.
+fn nodes_of_one_way(levels: u32, grove_version: &GroveVersion) -> Result<u64, Error> {
+    match grove_version
+        .merk_versions
+        .worst_case_costs
+        .add_worst_case_merk_propagate
+    {
+        1 => Ok(u64::from(levels) * 5 + u64::from(levels > 0)),
+        version => Err(Error::VersionError(
+            GroveVersionError::UnknownVersionMismatch {
+                method: "worst_case_propagate_of_operations".to_string(),
+                known_versions: vec![1],
+                received: version,
+            },
+        )),
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+/// The worst case of the nodes that `operations` operations of one Merk
+/// rewrite between them, on a grove version whose writes stop.
+///
+/// One operation rewrites the nodes of one way to the root of the Merk,
+/// which the estimate of a level has: five for each level and one
+/// ([`worst_case_propagate_of_a_level`]). Operations at keys far apart
+/// share only the top of their ways, so several rewrite at the most that
+/// many nodes each, and never more nodes than the Merk has when they are
+/// applied: its elements and one for each operation, or for a Merk given
+/// by its levels a full tree of them and one for each operation. A node is
+/// fetched and put once however many operations pass it.
+fn worst_case_propagate_of_operations(
+    layer: &WorstCaseLayerInformation,
+    operations: usize,
+    grove_version: &GroveVersion,
+) -> Result<OperationCost, Error> {
+    let of_one = worst_case_propagate_of_a_level(layer, grove_version)
+        .cost_as_result()
+        .map_err(Error::MerkError)?;
+    let levels = most_levels_of(layer)?;
+    let nodes_of_one = nodes_of_one_way(levels, grove_version)?;
+    if nodes_of_one == 0 || operations <= 1 {
+        return Ok(of_one);
+    }
+    let operations = operations as u64;
+    let nodes_of_the_merk = match layer {
+        WorstCaseLayerInformation::MaxElementsNumber(elements) => {
+            u64::from(*elements).saturating_add(operations)
+        }
+        WorstCaseLayerInformation::NumberOfLevels(levels) if *levels < 63 => {
+            ((1u64 << levels) - 1).saturating_add(operations)
+        }
+        WorstCaseLayerInformation::NumberOfLevels(_) => u64::MAX,
+    };
+    let nodes = nodes_of_one
+        .saturating_mul(operations)
+        .min(nodes_of_the_merk)
+        .max(nodes_of_one);
+    // Every field of the estimate of one way is so much for a node.
+    let overflow = || Error::Overflow("overflow for the nodes the operations of a level rewrite");
+    let scaled_u32 = |of_one: u32| -> Result<u32, Error> {
+        let scaled = u128::from(of_one) * u128::from(nodes) / u128::from(nodes_of_one);
+        u32::try_from(scaled).map_err(|_| overflow())
+    };
+    let scaled_u64 = |of_one: u64| -> Result<u64, Error> {
+        let scaled = u128::from(of_one) * u128::from(nodes) / u128::from(nodes_of_one);
+        u64::try_from(scaled).map_err(|_| overflow())
+    };
+    Ok(OperationCost {
+        seek_count: scaled_u32(of_one.seek_count)?,
+        storage_cost: grovedb_costs::storage_cost::StorageCost {
+            added_bytes: scaled_u32(of_one.storage_cost.added_bytes)?,
+            replaced_bytes: scaled_u32(of_one.storage_cost.replaced_bytes)?,
+            removed_bytes: of_one.storage_cost.removed_bytes,
+        },
+        storage_loaded_bytes: scaled_u64(of_one.storage_loaded_bytes)?,
+        hash_node_calls: scaled_u32(of_one.hash_node_calls)?,
+        sinsemilla_hash_calls: scaled_u32(of_one.sinsemilla_hash_calls)?,
+    })
+}
+
+#[cfg(feature = "engine_generic")]
 /// Charge the derived backward-references fan-out at its worst (see the
 /// model in `super`): each rewrite is a biggest-node load plus a same-size
 /// biggest-node rewrite with the family's hash calls, each resolution a
@@ -711,6 +851,7 @@ fn add_worst_case_backward_references_fan_out(
     fan_out: super::BackwardReferencesFanOut,
     in_parent_tree_type: TreeType,
     worst_case_layer_element_estimates: &WorstCaseLayerInformation,
+    grove_version: &GroveVersion,
 ) -> Result<(), Error> {
     let node_type = in_parent_tree_type.inner_node_type();
     for _ in 0..fan_out.rewrites {
@@ -745,7 +886,7 @@ fn add_worst_case_backward_references_fan_out(
         .added_bytes
         .saturating_add(fan_out.registration_added_bytes);
     for _ in 0..fan_out.propagations {
-        worst_case_merk_propagate(worst_case_layer_element_estimates)
+        worst_case_propagate_of_a_level(worst_case_layer_element_estimates, grove_version)
             .unwrap_add_cost(cost)
             .map_err(Error::MerkError)?;
     }
@@ -785,7 +926,7 @@ fn add_worst_case_backward_references_fan_out(
         in_parent_tree_type,
     );
     // …and the in-Merk propagation to that Merk's root.
-    worst_case_merk_propagate(worst_case_layer_element_estimates)
+    worst_case_propagate_of_a_level(worst_case_layer_element_estimates, grove_version)
         .unwrap_add_cost(&mut level_cost)
         .map_err(Error::MerkError)?;
     super::add_saturating_scaled(
@@ -799,10 +940,27 @@ fn add_worst_case_backward_references_fan_out(
 
 #[cfg(feature = "engine_generic")]
 /// Cache for subtree paths for worst case scenario costs.
-#[derive(Default)]
 pub(in crate::batch) struct WorstCaseTreeCacheKnownPaths {
     paths: HashMap<KeyInfoPath, WorstCaseLayerInformation>,
     cached_merks: HashSet<KeyInfoPath>,
+    /// The rules by which a batch of the grove version that is estimated
+    /// carries what it changes.
+    rules: PropagationCostModel,
+    /// The tree type of each Merk, where the estimate is told them. With
+    /// them it stops where a batch of a grove version whose writes stop
+    /// does (`docs/lignindb/cost-model.md`, ES2). Without them it cannot
+    /// tell where that is, since a write under an indexed tree is carried
+    /// up to its primary, and it estimates a batch that carries every
+    /// Merk it changes to the root of the grove, on every grove version.
+    tree_types: Option<HashMap<KeyInfoPath, TreeType>>,
+    /// The primaries of indexed trees whose level was estimated and that
+    /// are still to be carried, each by the bytes of its path with its
+    /// tree type: a carry of one is sized as an indexed tree.
+    indexed_primaries: HashMap<Vec<Vec<u8>>, TreeType>,
+    /// What the estimate that is told the tree types has added up so far,
+    /// over every level: a sum that does not fit a cost is refused, where
+    /// the walk of a batch adds up to the most a field holds and stops.
+    estimated: OperationCost,
 }
 
 #[cfg(feature = "engine_generic")]
@@ -810,11 +968,130 @@ impl WorstCaseTreeCacheKnownPaths {
     /// Updates the cache with the default settings and the given paths
     pub(in crate::batch) fn new_with_worst_case_layer_information(
         paths: HashMap<KeyInfoPath, WorstCaseLayerInformation>,
-    ) -> Self {
-        WorstCaseTreeCacheKnownPaths {
+        grove_version: &GroveVersion,
+    ) -> Result<Self, Error> {
+        Ok(WorstCaseTreeCacheKnownPaths {
             paths,
             cached_merks: HashSet::default(),
+            rules: crate::propagation::rules(grove_version)?,
+            tree_types: None,
+            indexed_primaries: HashMap::default(),
+            estimated: OperationCost::default(),
+        })
+    }
+
+    /// The cache of an estimate that is told the tree type of each Merk,
+    /// and stops where the batch stops. It is of a grove version whose
+    /// writes stop.
+    pub(in crate::batch) fn new_with_tree_types(
+        layers: HashMap<KeyInfoPath, (TreeType, WorstCaseLayerInformation)>,
+        grove_version: &GroveVersion,
+    ) -> Result<Self, Error> {
+        let rules = crate::propagation::rules(grove_version)?;
+        if rules.carrier() != Carrier::Finalize {
+            return Err(Error::NotSupported(
+                "the worst case of a batch with the tree types of its layers is of a grove \
+                 version whose writes stop at stop points"
+                    .to_owned(),
+            ));
         }
+        let mut paths = HashMap::with_capacity(layers.len());
+        let mut tree_types = HashMap::with_capacity(layers.len());
+        for (path, (tree_type, layer)) in layers {
+            tree_types.insert(path.clone(), tree_type);
+            paths.insert(path, layer);
+        }
+        Ok(WorstCaseTreeCacheKnownPaths {
+            paths,
+            cached_merks: HashSet::default(),
+            rules,
+            tree_types: Some(tree_types),
+            indexed_primaries: HashMap::default(),
+            estimated: OperationCost::default(),
+        })
+    }
+
+    /// Counts `part`, which the estimate that is told the tree types hands
+    /// to the walk of its batch, into what it has added up, or refuses.
+    /// The costs of the operations of a level, of their rows and of the
+    /// upkeep of backward references are added up to the most a field
+    /// holds, so a field of `part` that is at its most is a sum that did
+    /// not fit; and the walk adds the parts the same way, so the total is
+    /// kept here, added in full. The estimate that is told no tree type
+    /// returns what it adds up, at the most a field holds, as on the grove
+    /// versions before.
+    fn counted(&mut self, part: &OperationCost) -> Result<(), Error> {
+        if self.tree_types.is_none() {
+            return Ok(());
+        }
+        let overflow = || Error::Overflow("overflow for the worst case of a batch");
+        let at_its_most = part.seek_count == u32::MAX
+            || part.hash_node_calls == u32::MAX
+            || part.sinsemilla_hash_calls == u32::MAX
+            || part.storage_cost.added_bytes == u32::MAX
+            || part.storage_cost.replaced_bytes == u32::MAX
+            || part.storage_loaded_bytes == u64::MAX;
+        if at_its_most {
+            return Err(overflow());
+        }
+        let total = &mut self.estimated;
+        total.seek_count = total
+            .seek_count
+            .checked_add(part.seek_count)
+            .ok_or_else(overflow)?;
+        total.hash_node_calls = total
+            .hash_node_calls
+            .checked_add(part.hash_node_calls)
+            .ok_or_else(overflow)?;
+        total.sinsemilla_hash_calls = total
+            .sinsemilla_hash_calls
+            .checked_add(part.sinsemilla_hash_calls)
+            .ok_or_else(overflow)?;
+        total.storage_loaded_bytes = total
+            .storage_loaded_bytes
+            .checked_add(part.storage_loaded_bytes)
+            .ok_or_else(overflow)?;
+        total.storage_cost.added_bytes = total
+            .storage_cost
+            .added_bytes
+            .checked_add(part.storage_cost.added_bytes)
+            .ok_or_else(overflow)?;
+        total.storage_cost.replaced_bytes = total
+            .storage_cost
+            .replaced_bytes
+            .checked_add(part.storage_cost.replaced_bytes)
+            .ok_or_else(overflow)?;
+        Ok(())
+    }
+
+    /// The tree type of the Merk at `path`, where the estimate is told the
+    /// tree types. The root Merk has no host, and is a tree of the plain
+    /// kind.
+    fn tree_type_at(
+        tree_types: &HashMap<KeyInfoPath, TreeType>,
+        path: &KeyInfoPath,
+    ) -> Result<TreeType, Error> {
+        if path.0.is_empty() {
+            return Ok(TreeType::NormalTree);
+        }
+        tree_types.get(path).copied().ok_or_else(|| {
+            Error::PathNotFoundInCacheForEstimatedCosts(format!(
+                "the layer of a subtree on the path of a write that stops, which says whether \
+                 it is the primary of an indexed tree: {}",
+                path.0.iter().map(|k| hex::encode(k.as_slice())).join("/")
+            ))
+        })
+    }
+
+    /// The tree type of every subtree on the way to the one at `path`, the
+    /// root Merk first and that subtree last (SP5).
+    fn merks_on_the_path(
+        tree_types: &HashMap<KeyInfoPath, TreeType>,
+        path: &KeyInfoPath,
+    ) -> Result<Vec<TreeType>, Error> {
+        (0..=path.0.len())
+            .map(|depth| Self::tree_type_at(tree_types, &KeyInfoPath(path.0[..depth].to_vec())))
+            .collect()
     }
 }
 
@@ -827,6 +1104,156 @@ impl fmt::Debug for WorstCaseTreeCacheKnownPaths {
 
 #[cfg(feature = "engine_generic")]
 impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
+    /// An estimate that is told the tree types stops where the batch
+    /// stops. One that is not carries to the root of the grove.
+    fn stops_at_stop_points(&self) -> bool {
+        self.tree_types.is_some()
+    }
+
+    /// ES2, for a tree that keeps its data flat: an append that stops at
+    /// its tree is taken out of the level with its own work, and the
+    /// element of its tree is the finalize's. Under an indexed tree the
+    /// append stays in its level, and is estimated with the carry into its
+    /// element, as the batch makes it (SP5).
+    fn leave_appended_trees(
+        &mut self,
+        path: &KeyInfoPath,
+        ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        let Some(tree_types) = &self.tree_types else {
+            return Ok(()).wrap_with_cost(cost);
+        };
+        let appended: Vec<(KeyInfo, TreeType)> = ops_at_path_by_key
+            .iter()
+            .filter_map(|(key, op)| match op {
+                GroveOp::ReplaceNonMerkTreeRoot { meta, .. } => {
+                    Some((key.clone(), meta.to_tree_type()))
+                }
+                op => op.appended_tree_type().map(|tree| (key.clone(), tree)),
+            })
+            .collect();
+        if appended.is_empty() {
+            return Ok(()).wrap_with_cost(cost);
+        }
+        let on_the_path =
+            cost_return_on_error_no_add!(cost, Self::merks_on_the_path(tree_types, path));
+        let mut appended_trees: HashSet<Vec<u8>> = HashSet::new();
+        // The carries of the trees that do not stop at themselves. They go
+        // into the level when every append is out of it: the key of a
+        // tree is told apart from the keys the appends are filed under.
+        let mut carries: Vec<(KeyInfo, GroveOp)> = Vec::new();
+        for (key, tree_type) in appended {
+            // SP5: the stop point of the tree, with every subtree above it.
+            let mut to_the_tree = on_the_path.clone();
+            to_the_tree.push(tree_type);
+            let stops_at_the_tree = self.rules.stop_point(&to_the_tree) == path.0.len() + 1;
+            // A carry by itself: the finalize's, in full, where the tree
+            // stops at itself, and the batch's where it does not.
+            if matches!(
+                ops_at_path_by_key.get(&key),
+                Some(GroveOp::ReplaceNonMerkTreeRoot { .. })
+            ) {
+                if stops_at_the_tree {
+                    ops_at_path_by_key.remove(&key);
+                }
+                continue;
+            }
+            let Some(op) = ops_at_path_by_key.remove(&key) else {
+                continue;
+            };
+            // The key an append is filed under for an estimate is as long
+            // as the key of its tree.
+            let mut tree_path = path.clone();
+            tree_path.push(key.clone());
+            // What a batch does once for a tree is in the estimate of
+            // its first append.
+            let tree_key = crate::batch::batch_structure::keyless_op_tree_key(&key)
+                .map_or_else(|| key.as_slice().to_vec(), <[u8]>::to_vec);
+            let first_of_its_tree = appended_trees.insert(tree_key);
+            let own_work = if stops_at_the_tree {
+                op.worst_case_append_that_stops(&tree_path, first_of_its_tree, grove_version)
+            } else {
+                // Under an indexed tree the batch carries the tree into
+                // its element, which is an entry whose rows follow it: the
+                // carry takes the place of the append in its level, once
+                // for a tree however many appends it has. The element is
+                // read before the append, in the Merk of this level,
+                // which is opened for that read as for any other. That
+                // open is the append's, made before the walk of the
+                // batch, and the walk opens the Merk again for the carry:
+                // the apply opens it twice, and so does the estimate, here
+                // and where the level is run.
+                if first_of_its_tree {
+                    if let Some(carry) = op.carry_of_an_append(None) {
+                        carries.push((
+                            super::append_that_stops::key_of_the_appended_tree(&key),
+                            carry,
+                        ));
+                    }
+                    let host_tree_type =
+                        cost_return_on_error_no_add!(cost, Self::tree_type_at(tree_types, path));
+                    cost_return_on_error_no_add!(
+                        cost,
+                        GroveDb::add_worst_case_get_merk_at_path_engine_free(
+                            &mut cost,
+                            path,
+                            host_tree_type,
+                            grove_version,
+                        )
+                    );
+                }
+                op.worst_case_append_that_is_carried(&tree_path, first_of_its_tree, grove_version)
+            };
+            let own_work = cost_return_on_error_no_add!(cost, own_work);
+            cost_return_on_error_no_add!(
+                cost,
+                crate::estimated_costs::add_in_full(&mut cost, own_work)
+            );
+        }
+        for (tree_key, carry) in carries {
+            ops_at_path_by_key.entry(tree_key).or_insert(carry);
+        }
+        cost_return_on_error_no_add!(cost, self.counted(&cost));
+        Ok(()).wrap_with_cost(cost)
+    }
+
+    /// ES2: nothing is added for the stop itself. SP5: a Merk under an
+    /// indexed tree is not left, and is carried up to the primary of the
+    /// outermost one.
+    fn leave_at_stop_point(
+        &mut self,
+        path: &KeyInfoPath,
+        _root: &RootHashKeyAndAggregateData,
+        _axes: &Option<Vec<crate::propagation::LeftAxis>>,
+    ) -> CostResult<bool, Error> {
+        let cost = OperationCost::default();
+        let Some(tree_types) = &self.tree_types else {
+            return Ok(false).wrap_with_cost(cost);
+        };
+        let on_the_path =
+            cost_return_on_error_no_add!(cost, Self::merks_on_the_path(tree_types, path));
+        Ok(self.rules.stop_point(&on_the_path) == path.0.len()).wrap_with_cost(cost)
+    }
+
+    /// The primary of an indexed tree is carried as one: with a root for
+    /// each of its axes, so that the carry is sized as an indexed tree.
+    fn take_cidx_secondary_after_apply(
+        &mut self,
+        path: &[Vec<u8>],
+    ) -> Option<Vec<(u8, grovedb_merk::CryptoHash, Option<Vec<u8>>)>> {
+        // By the bytes of the path, as the walk names it: a layer that was
+        // declared under a key of the longest length is found so too.
+        let tree_type = self.indexed_primaries.remove(path)?;
+        Some(
+            axes_of_an_indexed_tree(tree_type)
+                .iter()
+                .map(|axis| (axis.tag(), [0u8; 32], None))
+                .collect(),
+        )
+    }
+
     fn insert(
         &mut self,
         path: &KeyInfoPath,
@@ -841,6 +1268,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         // There is however a hash call that creates the prefix
         worst_case_cost.hash_node_calls += 1;
         self.cached_merks.insert(inserted_path);
+        cost_return_on_error_no_add!(worst_case_cost, self.counted(&worst_case_cost));
         Ok(None).wrap_with_cost(worst_case_cost)
     }
 
@@ -870,6 +1298,15 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                 )))
         );
 
+        // The tree type of the Merk: its own where the estimate is told
+        // it, and the plain kind otherwise.
+        let in_tree_type = match &self.tree_types {
+            Some(tree_types) => {
+                cost_return_on_error_no_add!(cost, Self::tree_type_at(tree_types, path))
+            }
+            None => TreeType::NormalTree,
+        };
+
         // Then we have to get the tree
         if !self.cached_merks.contains(path) {
             cost_return_on_error_no_add!(
@@ -877,12 +1314,21 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                 GroveDb::add_worst_case_get_merk_at_path_engine_free(
                     &mut cost,
                     path,
-                    TreeType::NormalTree,
+                    in_tree_type,
                     grove_version,
                 )
             );
             self.cached_merks.insert(path.clone());
         }
+
+        let operations = ops_at_path_by_key.len();
+        // The entries of the primary of an indexed tree that the batch
+        // touches: each has rows in every axis, which follow it.
+        let touched_entries = if in_tree_type.is_indexed_primary() {
+            super::append_that_stops::entries_whose_rows_are_written(&ops_at_path_by_key).len()
+        } else {
+            0
+        };
 
         for (key, op) in ops_at_path_by_key.into_iter() {
             // A flat drop additionally stages a redo record (issue #848);
@@ -897,16 +1343,43 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                 crate::batch::SubelementsDeletionBehavior::DropFlat,
             ) = &op
             {
-                crate::operations::delete::flat_drop::add_flat_drop_record_put_estimate(
-                    &mut cost, path, &key, tree_type,
-                );
+                if self.tree_types.is_some() {
+                    // By itself, and then added in full: the cost of the
+                    // operations before it may be at the most a field
+                    // holds, and the estimate that is told the tree types
+                    // refuses a sum that does not fit.
+                    let mut record = OperationCost::default();
+                    crate::operations::delete::flat_drop::add_flat_drop_record_put_estimate(
+                        &mut record,
+                        path,
+                        &key,
+                        tree_type,
+                    );
+                    cost_return_on_error_no_add!(
+                        cost,
+                        crate::estimated_costs::add_in_full(&mut cost, record)
+                    );
+                } else {
+                    // Into the cost of the level itself, as on every grove
+                    // version in force: the record counts on from what the
+                    // operations before it came to, whatever that is.
+                    crate::operations::delete::flat_drop::add_flat_drop_record_put_estimate(
+                        &mut cost, path, &key, tree_type,
+                    );
+                }
+            }
+            if self.tree_types.is_some() {
+                // An element that declares more referrers than an element
+                // may is refused before its upkeep is worked out: the
+                // upkeep is a sum over what the element declares.
+                cost_return_on_error_no_add!(cost, op.referrers_it_declares_can_be_counted());
             }
             cost_return_on_error!(
                 &mut cost,
                 op.worst_case_cost(
                     path,
                     &key,
-                    TreeType::NormalTree,
+                    in_tree_type,
                     worst_case_layer_element_estimates,
                     op.backwards_references(),
                     false,
@@ -915,11 +1388,73 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
             );
         }
 
-        cost_return_on_error!(
-            &mut cost,
-            worst_case_merk_propagate(worst_case_layer_element_estimates).map_err(Error::MerkError)
+        if self.tree_types.is_none() {
+            // Told no tree type: the nodes of one way to the root of the
+            // Merk, however many operations the batch has in it, as on the
+            // grove versions before.
+            cost_return_on_error!(
+                &mut cost,
+                worst_case_propagate_of_a_level(worst_case_layer_element_estimates, grove_version)
+                    .map_err(Error::MerkError)
+            );
+            return Ok(([0u8; 32], None, AggregateData::NoAggregateData)).wrap_with_cost(cost);
+        }
+        // The nodes that the operations of the level rewrite between them.
+        let nodes = cost_return_on_error_no_add!(
+            cost,
+            worst_case_propagate_of_operations(
+                worst_case_layer_element_estimates,
+                operations,
+                grove_version
+            )
         );
-        Ok(([0u8; 32], None, AggregateData::NoAggregateData)).wrap_with_cost(cost)
+        cost_return_on_error_no_add!(cost, crate::estimated_costs::add_in_full(&mut cost, nodes));
+        if in_tree_type.is_indexed_primary() {
+            // The reads of a touched entry before and after, each a walk
+            // from the root of the primary to its last level, and its
+            // rows in every axis the tree can have.
+            let levels = cost_return_on_error_no_add!(
+                cost,
+                most_levels_of(worst_case_layer_element_estimates)
+            );
+            // The reads of one entry, by themselves: they are added to a
+            // cost that may be at the most a field holds, and a sum that
+            // does not fit is refused.
+            let mut reads_of_an_entry = OperationCost::default();
+            for _ in 0..levels.saturating_mul(2) {
+                cost_return_on_error_no_add!(
+                    cost,
+                    add_worst_case_get_merk_node(
+                        &mut reads_of_an_entry,
+                        MERK_BIGGEST_KEY_SIZE,
+                        MERK_BIGGEST_VALUE_SIZE,
+                        in_tree_type.inner_node_type(),
+                    )
+                    .map_err(Error::MerkError)
+                );
+            }
+            for _ in 0..touched_entries {
+                cost_return_on_error_no_add!(
+                    cost,
+                    crate::estimated_costs::add_in_full(&mut cost, reads_of_an_entry.clone())
+                );
+                cost_return_on_error!(
+                    &mut cost,
+                    GroveDb::worst_case_indexed_secondary_mirror(
+                        path,
+                        in_tree_type,
+                        worst_case_layer_element_estimates,
+                        grove_version,
+                    )
+                );
+            }
+            self.indexed_primaries.insert(path.to_path(), in_tree_type);
+        }
+        cost_return_on_error_no_add!(cost, self.counted(&cost));
+        // An aggregate of the kind of the Merk, so that a carry of it is
+        // sized as the tree it is.
+        let aggregate = AggregateData::from(in_tree_type.empty_tree_feature_type());
+        Ok(([0u8; 32], None, aggregate)).wrap_with_cost(cost)
     }
 
     fn update_base_merk_root_key(
@@ -945,6 +1480,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
             );
             self.cached_merks.insert(base_path);
         }
+        cost_return_on_error_no_add!(cost, self.counted(&cost));
         Ok(()).wrap_with_cost(cost)
     }
 }

@@ -45,11 +45,10 @@ impl GroveDb {
     /// the groves whose elements are within what its caller gives, and one
     /// too long for a node to be sized by it is refused.
     ///
-    /// Visible in the crate and no further until the grove version is
-    /// listed: the change that builds finalize calls it, and makes it
-    /// public for a caller that estimates one.
-    #[allow(dead_code)]
-    pub(crate) fn worst_case_finalize(
+    /// It is the estimate of the finalize by itself. A write is estimated
+    /// by itself too, with no level above its stop point: a caller that
+    /// estimates writes and the finalize after them adds the two.
+    pub fn worst_case_finalize(
         stop_points: &[KeyInfoPath],
         paths: &HashMap<KeyInfoPath, WorstCaseLayerInformation>,
         biggest_element: u32,

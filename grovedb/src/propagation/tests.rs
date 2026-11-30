@@ -218,6 +218,35 @@ fn the_commit_of_a_snapshot_by_the_engine_says_read_only_and_looks_for_no_mark()
     assert_eq!(looks, 0, "the engine looked for marks first");
 }
 
+/// Through `GroveDb` the commit of a snapshot is looked at once, by
+/// `GroveDb`, in a process that put a mark: the engine's own commit, which
+/// looks again for a write transaction, says that a snapshot is read-only
+/// before it looks.
+#[test]
+fn the_commit_of_a_snapshot_through_grovedb_looks_for_marks_once() {
+    use super::seam::looks_for_marks;
+
+    let db = grove();
+    let tx = db.start_transaction();
+    let item = Element::new_item(vec![9]);
+    (db.insert(&[b"a"], b"k", item, None, Some(&tx), &GROVE_V6))
+        .unwrap()
+        .expect("a write that stops, which puts a mark in this process");
+    drop(tx);
+    let snapshot = db.start_snapshot_read_transaction();
+    let (refused, looks) = looks_for_marks(|| db.commit_transaction(snapshot).unwrap());
+    assert!(
+        matches!(
+            refused,
+            Err(Error::StorageError(
+                grovedb_storage::Error::SnapshotReadOnlyTransaction(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(looks, 1);
+}
+
 /// A commit is given no grove version, and a write of grove version 5 is
 /// of one that has no stop points. Each asks the flag of the process
 /// whether a mark was ever put in it, and looks for the marks of its
@@ -336,6 +365,75 @@ fn a_mark_that_was_committed_past_grovedb_is_carried_by_a_finalize_in_a_later_pr
         .verify_grovedb(None, true, false, &GROVE_V6)
         .expect("the grove is verified");
     assert!(issues.is_empty(), "{issues:?}");
+}
+
+/// A boundary that a commit below GroveDB left in a committed state, under
+/// a host that a later write changed. The record still names the host it
+/// was made under, so a write of grove version 6 to that tree, in a later
+/// process, begins from the stale record, and its finalize finds a host
+/// that is not the one the record names: a conflict, with the mark still
+/// standing. No call of `GroveDb` takes the record away: the finalize is a
+/// conflict as often as it is asked, and the commit is refused.
+///
+/// The tree keeps its data flat. LigninDB refuses the commit of a
+/// transaction in which the element of a Merk is marked pending by itself
+/// (`transactions.md`, CM1), below the engine's look for marks, and a stop
+/// at a tree that keeps its data flat does not make it: so this is the stop
+/// that reaches a committed state on both engines.
+#[test]
+fn a_boundary_that_was_committed_past_grovedb_under_a_host_that_changed_is_a_conflict_at_the_finalize(
+) {
+    use super::seam::as_before_any_mark;
+    use crate::engine::Engine;
+
+    let db = grove();
+    (db.insert(
+        EMPTY,
+        b"m",
+        Element::empty_mmr_tree(),
+        None,
+        None,
+        &GROVE_V5,
+    )
+    .unwrap())
+    .expect("a flat tree");
+
+    // An append that stops at the tree, committed below GroveDB: its
+    // boundary and its mark are in the committed state, and the element of
+    // the tree is behind.
+    let tx = db.start_transaction();
+    (db.mmr_tree_append(EMPTY, b"m", vec![1; 8], Some(&tx), &GROVE_V6)
+        .unwrap())
+    .expect("an append that stops");
+    as_before_any_mark(|| db.engine().commit_transaction(tx).unwrap())
+        .expect("a commit that looks for no mark, as one below the engine");
+
+    // A later process, which put no mark, changes the host: an append of
+    // grove version 5 begins from the element and carries into it.
+    as_before_any_mark(|| {
+        let tx = db.start_transaction();
+        (db.mmr_tree_append(EMPTY, b"m", vec![2; 8], Some(&tx), &GROVE_V5)
+            .unwrap())
+        .expect("an append of grove version 5 over the mark");
+        (db.commit_transaction(tx).unwrap()).expect("a commit over the mark");
+    });
+
+    // An append of grove version 6 under the boundary, and its finalize.
+    let tx = db.start_transaction();
+    assert!(!db.is_finalized(Some(&tx)).expect("the marks are read"));
+    (db.mmr_tree_append(EMPTY, b"m", vec![3; 8], Some(&tx), &GROVE_V6)
+        .unwrap())
+    .expect("an append of grove version 6 under the boundary");
+    for asked in ["first", "again"] {
+        let refused = (db.finalize(&tx, &GROVE_V6).unwrap()).expect_err("the finalize is refused");
+        assert!(refused.is_commit_conflict(), "{asked}: {refused:?}");
+        assert_eq!(marked(&db, &tx), vec![path(&[b"m"])], "{asked}");
+        assert!(!db.is_finalized(Some(&tx)).expect("the marks are read"));
+    }
+    assert!(matches!(
+        db.commit_transaction(tx).unwrap(),
+        Err(Error::NotFinalized(_))
+    ));
 }
 
 #[test]

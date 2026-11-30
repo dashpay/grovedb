@@ -358,12 +358,11 @@ impl<E: Engine> GroveDb<E> {
             tree.push(key.to_vec());
             cost_return_on_error_no_add!(
                 cost,
-                crate::propagation::operations::refuse_while_marked(
+                crate::propagation::operations::refuse_where_marked(
                     &self.db,
                     &tree,
                     "an insert of a tree if its element changed",
                     transaction,
-                    grove_version,
                 )
             );
         }

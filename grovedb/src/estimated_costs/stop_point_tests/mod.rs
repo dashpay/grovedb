@@ -5,6 +5,7 @@
 //! [`grove::Grove`]: GroveDB's own write and its own finalize, with what
 //! each was charged.
 
+mod batch_estimates;
 mod estimates;
 mod grove;
 
