@@ -531,12 +531,24 @@ impl<'db> Walk<'_, 'db> {
     fn referrer_lists(&mut self) {
         let grove = &*self.grove;
         self.with_referrer_list.retain(|id| grove.node(*id).live);
+        // No node is deeper than there are nodes. A way up that is longer
+        // is one that comes back to itself: the mirror was made from
+        // elements that do not name the Merks they host, as the elements
+        // of a transaction that is not finalized, and the walk would never
+        // end.
+        let most = grove.nodes().count() + 1;
         let mut unreported: Vec<(usize, NodeId)> = self
             .with_referrer_list
             .iter()
             .filter(|id| grove.node(**id).event == 0)
             .map(|id| {
-                let depth = std::iter::successors(Some(*id), |id| grove.grove_parent(*id)).count();
+                let up = std::iter::successors(Some(*id), |id| grove.grove_parent(*id));
+                let depth = up.take(most + 1).count();
+                assert!(
+                    depth <= most,
+                    "the way up from a node of the mirror comes back to itself: was the \
+                     transaction finalized before it was observed?"
+                );
                 (depth, *id)
             })
             .collect();

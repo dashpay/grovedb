@@ -1336,6 +1336,17 @@ fn replay(planned: &Planned, kinds: Kinds) -> Tally {
             // A hand-written case may hold an operation that GroveDB
             // refuses. What it left behind is observed all the same.
             let _ = transactions.apply(&op, spec.grove_version).unwrap();
+            // The observer finds what an operation wrote by a walk from
+            // the root of the grove, through the element that hosts each
+            // Merk. On a grove version whose writes stop at a stop point
+            // those elements are behind until a finalize, so the replay
+            // finalizes after each operation, and the nodes of the
+            // operation and of its finalize are handed over as one write.
+            // On a grove version whose writes carry to the root this does
+            // nothing.
+            (transactions.finalize(spec.grove_version).unwrap()).unwrap_or_else(|error| {
+                panic!("{}: the finalize after {op:?}: {error}", spec.name)
+            });
             let changes = observer.observe(&db, transactions.block());
             let (block, grove) = (transactions.block(), observer.grove());
             // An operation can write or remove a record that no node
