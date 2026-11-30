@@ -151,8 +151,14 @@ impl<'db, 'a, 'l, E: Engine> Calls<'db, 'a, 'l, E> {
         }
     }
 
-    /// The root hash as the history's transaction reads it.
+    /// The root hash as the history's transaction reads it. A transaction
+    /// is finalized before its root hash is read, which a grove version
+    /// whose writes stop asks for and which does nothing on one whose
+    /// writes carry to the root of the grove.
     pub(super) fn root(&mut self) {
+        if let Some(transaction) = self.through {
+            (self.db.finalize(transaction, self.version).unwrap()).expect("the finalize");
+        }
         let root = self.db.root_hash(self.through, self.version);
         self.log.answer("root".to_owned(), root);
     }
@@ -2017,6 +2023,7 @@ fn taken_between<E: Engine>(
         read.unwrap().expect("a read through the transaction");
         (db.apply_batch(vec![numbered(8)], None, Some(&transaction), version)).unwrap()
     });
+    (db.finalize(&transaction, version).unwrap()).expect("the finalize");
     let committed = db.commit_transaction(transaction).unwrap();
     let read = [7, 8].map(|n: u8| db.get(held, &[n], None, version).unwrap().is_ok());
     db.flush().expect("a flush");

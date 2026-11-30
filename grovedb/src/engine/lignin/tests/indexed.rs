@@ -3566,7 +3566,7 @@ fn written_over<Old: Indexed, New: Indexed, E: Engine>(
 /// the next write into the tree, are RocksDB's. The new tree is of the
 /// kind of the old one, of a kind with fewer axes, whose secondaries
 /// change places, and of another kind with another axis. This is on the
-/// grove versions that remove the records of the old tree, 4 and 5.
+/// grove versions that remove the records of the old tree, 4 to 6.
 #[test]
 fn an_empty_indexed_tree_is_written_over_a_filled_one_in_one_batch_and_in_parts() {
     #[cfg_attr(not(feature = "rocksdb_storage"), allow(unused_variables))]
@@ -3648,7 +3648,7 @@ fn an_empty_indexed_tree_is_written_over_a_filled_one_in_one_batch_and_in_parts(
         batch.overwrite_indexed_cleanup_inspection > 0
     };
     let versions: Vec<usize> = (1..=GROVE_VERSIONS.len()).filter(swept).collect();
-    assert_eq!(versions, [4, 5]);
+    assert_eq!(versions, [4, 5, 6]);
     for number in versions {
         for in_parts in [false, true] {
             case::<Count, Count>(number, in_parts);
