@@ -407,15 +407,13 @@ fn es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itse
                     }
                     // The average case of an MMR is of a push that merges
                     // once into an MMR of two peaks: it holds for one that
-                    // does no more, and where it is short the push did
-                    // more of one or of the other.
+                    // does no more. That it is short of some push that
+                    // does more is held where the kinds are told apart,
+                    // after the appends of each.
                     _ => {
                         let (merges, peaks) = merges_and_peaks(position);
                         if merges <= 1 && peaks <= 2 {
                             assert!(average.worse_or_eq_than(&charged), "{case}");
-                        }
-                        if !average.worse_or_eq_than(&charged) {
-                            assert!(merges > 1 || peaks > 2, "{case}");
                         }
                     }
                 }
@@ -779,6 +777,19 @@ fn es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimate
                 average,
                 "{case}"
             );
+            // So it is in the worst case that is told the tree types: the
+            // Merks above the primary are given 30 levels, and it is what
+            // it was.
+            let mut far_above = typed(&layers, 7);
+            for at in [known(&[]), known(&path(&[b"x"]))] {
+                let layer = far_above.get_mut(&at).expect("a layer above the primary");
+                layer.1 = WorstCaseLayerInformation::NumberOfLevels(30);
+            }
+            assert_eq!(
+                worst_of_typed(ops.clone(), far_above, &GROVE_V6).expect("the batch is estimated"),
+                worst,
+                "{case}"
+            );
             if name.starts_with("an entry under a longer key") {
                 // By the keys of the layer alone, as on the grove versions
                 // before, the rows are estimated shorter than they are
@@ -822,6 +833,28 @@ fn es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimate
             );
             assert!(average.hash_node_calls >= carried.hash_node_calls, "{case}");
             assert_eq!(carried.storage_cost.added_bytes, 0, "{case}");
+            // The worst case of the finalize, told the count of each Merk
+            // above the primary and the longest element a node has.
+            let counts: HashMap<KeyInfoPath, WorstCaseLayerInformation> = layers
+                .keys()
+                .map(|at| (at.clone(), WorstCaseLayerInformation::MaxElementsNumber(7)))
+                .collect();
+            let worst = GroveDb::worst_case_finalize(
+                &[known(&primary)],
+                &counts,
+                grovedb_merk::estimated_costs::worst_case_costs::MERK_BIGGEST_VALUE_SIZE,
+                &GROVE_V6,
+            )
+            .cost_as_result()
+            .expect("the finalize is estimated");
+            let case = format!("{case}, worst {worst:?}");
+            assert!(worst.worse_or_eq_than(&carried), "{case}");
+            // A finalize adds no byte and removes none.
+            assert_eq!(
+                carried.storage_cost.removed_bytes.total_removed_bytes(),
+                0,
+                "{case}"
+            );
             compared += 1;
         }
     }
@@ -1803,43 +1836,57 @@ fn es2_the_worst_case_of_an_append_holds_at_the_smallest_epoch_and_for_a_long_va
     written.value.expect("the append beside it");
     let charged = written.cost;
     assert!(charged.storage_loaded_bytes > worst.storage_loaded_bytes);
-    assert!(worst.seek_count >= charged.seek_count);
-    assert!(worst.hash_node_calls >= charged.hash_node_calls);
-    assert!(worst.storage_cost.added_bytes >= charged.storage_cost.added_bytes);
+    // In loaded bytes alone: with those of the append in their place, the
+    // estimate is no less in any field.
+    let mut but_for_the_loaded_bytes = worst.clone();
+    but_for_the_loaded_bytes.storage_loaded_bytes = charged.storage_loaded_bytes;
+    assert!(
+        but_for_the_loaded_bytes.worse_or_eq_than(&charged),
+        "charged {charged:?}, worst {worst:?}"
+    );
 
     // The worst case that is told no tree type has, for an append, the
-    // model of the grove versions before, which has no read of a leaf back
+    // model of grove versions 4 and 5, which has no read of a leaf back
     // for the root: a value of 1 MiB appended to an empty MMR, the one
     // element of the root Merk, loads more than it has. So that estimate
-    // is no bound of an append in general, on any grove version.
-    let db = crate::tests::make_empty_grovedb();
-    (db.insert(
-        &[] as &[&[u8]],
-        b"mmr",
-        Element::empty_mmr_tree(),
-        None,
-        None,
-        &GROVE_V5,
-    )
-    .unwrap())
-    .expect("the tree");
-    let ops = || {
-        vec![QualifiedGroveDbOp::mmr_tree_append_op(
-            path(&[b"mmr"]),
-            vec![7; 1 << 20],
-        )]
-    };
-    let told_no_tree_type = worst_of(
-        ops(),
-        HashMap::from([(known(&[]), WorstCaseLayerInformation::MaxElementsNumber(1))]),
-        &GROVE_V6,
-    )
-    .expect("the append is estimated");
-    let tx = db.start_transaction();
-    let written = db.apply_batch(ops(), None, Some(&tx), &GROVE_V6);
-    written.value.expect("the append");
-    assert_eq!(written.cost.storage_loaded_bytes, (1 << 20) + 37);
-    assert_eq!(told_no_tree_type.storage_loaded_bytes, 397_114);
+    // is no bound of an append in general, on grove versions 4, 5 and 6.
+    // On grove versions 4 and 5 the batch carries the tree to the root
+    // and the estimate has the levels of that, and still the append loads
+    // more than fifteen times what the estimate has.
+    for (version, loaded, estimated) in [
+        (&GROVE_V4, 1_048_759, 67_903),
+        (&GROVE_V5, 1_048_759, 67_903),
+        (&GROVE_V6, (1 << 20) + 37, 397_114),
+    ] {
+        let db = crate::tests::make_empty_grovedb();
+        (db.insert(
+            &[] as &[&[u8]],
+            b"mmr",
+            Element::empty_mmr_tree(),
+            None,
+            None,
+            &GROVE_V5,
+        )
+        .unwrap())
+        .expect("the tree");
+        let ops = || {
+            vec![QualifiedGroveDbOp::mmr_tree_append_op(
+                path(&[b"mmr"]),
+                vec![7; 1 << 20],
+            )]
+        };
+        let told_no_tree_type = worst_of(
+            ops(),
+            HashMap::from([(known(&[]), WorstCaseLayerInformation::MaxElementsNumber(1))]),
+            version,
+        )
+        .expect("the append is estimated");
+        let tx = db.start_transaction();
+        let written = db.apply_batch(ops(), None, Some(&tx), version);
+        written.value.expect("the append");
+        assert_eq!(written.cost.storage_loaded_bytes, loaded);
+        assert_eq!(told_no_tree_type.storage_loaded_bytes, estimated);
+    }
 }
 
 #[test]

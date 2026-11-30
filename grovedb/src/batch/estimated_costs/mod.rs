@@ -645,11 +645,12 @@ pub enum EstimatedCostsType {
     /// On a grove version whose writes stop it is held to be no less than
     /// the write and the finalize after it together for a put into a
     /// plain tree, and for an append of a few bytes to a tree that keeps
-    /// its data flat. It is no bound of an append in general, on any
-    /// grove version: its model of an append to an MMR has no read of a
-    /// leaf back for the root, so an append of a long value loads more
-    /// than it has. `docs/lignindb/cost-model.md`, section 16.5, has the
-    /// shapes and the numbers.
+    /// its data flat. It is no bound of an append in general, on the
+    /// grove versions that estimate an append in a batch, which are 4, 5
+    /// and 6: its model of an append to an MMR has no read of a leaf back
+    /// for the root, so an append of a long value loads more than it has.
+    /// `docs/lignindb/cost-model.md`, section 16.5, has the shapes and the
+    /// numbers.
     WorstCaseCostsType(HashMap<KeyInfoPath, WorstCaseLayerInformation>),
     /// Worst case estimated costs type, with the tree type of each Merk,
     /// for a grove version whose writes stop at stop points.

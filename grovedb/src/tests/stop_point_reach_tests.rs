@@ -343,6 +343,13 @@ fn a_page_after_a_local_offset_returns_a_tree_that_a_write_left_with_no_node() {
         (db.delete(&[b"p", b"b"], b"i", None, Some(&tx), grove_version)
             .unwrap())
         .expect("the element is removed");
+        // The write stopped at the tree, on a grove version whose writes
+        // stop: its element is as it was, and behind.
+        let stopped = match std::ptr::eq(grove_version, &GROVE_V6) {
+            true => vec![path(&[b"p", b"b"])],
+            false => Vec::new(),
+        };
+        assert_eq!(marks(&db, &tx), stopped);
         let mut page = Query::new_range_full();
         page.offset = Some(1);
         page.limit = Some(5);
@@ -482,13 +489,19 @@ fn a_tree_that_holds_an_item_that_may_have_referrers_is_not_removed_as_an_empty_
 }
 
 #[test]
-fn a_second_segment_that_writes_into_a_tree_the_first_put_and_filled_answers_as_before() {
+fn a_second_segment_that_writes_into_a_tree_the_first_put_and_filled_answers_as_on_grove_version_5()
+{
     // A batch in two segments whose first puts a tree and fills it, and
     // whose second writes into that tree again: the first segment carried
     // the tree into the insert of its element, and the walk of the second
-    // meets that insert. Grove version 5 refuses the batch, and so does
-    // grove version 6, in the walk that stops: nothing is staged.
-    for grove_version in [&GROVE_V5, &GROVE_V6] {
+    // meets that insert. Grove version 5 refuses the batch, with "we can
+    // not do this operation twice", and nothing is staged. Grove version 6
+    // answers as grove version 5 does, in the walk that stops. That is
+    // held here to be the same on both, and is not held to be right: the
+    // same second segment is taken after a first that only puts the tree,
+    // and after one into a tree that was there, which the two cases below
+    // hold on both grove versions.
+    let answer = |grove_version: &GroveVersion| {
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
         let answered = db
@@ -502,17 +515,64 @@ fn a_second_segment_that_writes_into_a_tree_the_first_put_and_filled_answers_as_
                 Some(&tx),
                 grove_version,
             )
-            .unwrap();
-        assert!(
-            matches!(answered, Err(Error::CorruptedCodeExecution(_))),
-            "{answered:?}"
-        );
-        assert!(marks(&db, &tx).is_empty());
-        assert!(db
+            .unwrap()
+            .map_err(|refused| refused.to_string());
+        let staged = db
             .get(ROOT, b"t", Some(&tx), grove_version)
             .unwrap()
-            .is_err());
-    }
+            .is_ok();
+        (answered, marks(&db, &tx), staged)
+    };
+    let (on_5, on_6) = (answer(&GROVE_V5), answer(&GROVE_V6));
+    assert_eq!(on_6, on_5);
+    let (answered, marked, staged) = on_5;
+    let refusal = answered.expect_err("the batch is refused");
+    assert!(
+        refusal.contains("we can not do this operation twice"),
+        "{refusal}"
+    );
+    assert!(marked.is_empty() && !staged);
+
+    // The first segment only puts the tree, and the second fills it.
+    let groves = Groves::built_by(|_, _| {});
+    let carried_tx = groves.carried.start_transaction();
+    let stopped_tx = groves.stopped.start_transaction();
+    groves.write(&carried_tx, &stopped_tx, |db, tx, grove_version| {
+        db.apply_partial_batch(
+            vec![insert(ROOT, b"t", Element::empty_tree())],
+            None,
+            |_cost, _left_over| Ok(vec![insert(&[b"t"], b"k2", item(2))]),
+            Some(tx),
+            grove_version,
+        )
+        .unwrap()
+        .expect("the batch in two segments");
+    });
+    // The batch carries the tree it puts into its element, which is in
+    // the root Merk: no mark, and no finalize to make.
+    assert!(groves.marks(&stopped_tx).is_empty());
+    groves.commit_alike(carried_tx, stopped_tx, &[(ROOT, b"t"), (&[b"t"], b"k2")]);
+
+    // The tree was there, and each segment writes into it.
+    let groves = Groves::built_by(small);
+    let carried_tx = groves.carried.start_transaction();
+    let stopped_tx = groves.stopped.start_transaction();
+    groves.write(&carried_tx, &stopped_tx, |db, tx, grove_version| {
+        db.apply_partial_batch(
+            vec![insert(&[b"t"], b"k1", item(1))],
+            None,
+            |_cost, _left_over| Ok(vec![insert(&[b"t"], b"k2", item(2))]),
+            Some(tx),
+            grove_version,
+        )
+        .unwrap()
+        .expect("the batch in two segments");
+    });
+    groves.end_alike(
+        carried_tx,
+        stopped_tx,
+        &[(ROOT, b"t"), (&[b"t"], b"k1"), (&[b"t"], b"k2")],
+    );
 }
 
 /// A tree indexed by count with a private document store as an entry,

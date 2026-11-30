@@ -1287,6 +1287,8 @@ fn the_estimates_of_an_operation_are_gated_to_v6() {
         assert!(operations.worst_case.worst_case_merk_insert_element <= 1);
         assert_eq!(operations.worst_case.worst_case_merk_replace_element, 0);
         assert_eq!(operations.worst_case.worst_case_merk_patch_element, 0);
+        // A new function, with one version on every grove version.
+        assert_eq!(operations.worst_case.worst_case_indexed_secondary_mirror, 0);
     }
     let (v5, v6) = (
         &GROVE_V5.grovedb_versions.operations,
