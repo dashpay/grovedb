@@ -77,6 +77,14 @@
 //!   backward references, and for the reads of a touched entry of an indexed
 //!   tree. Gated because the estimate is the admission bound.
 //!
+//! - `operations.average_case.average_case_backward_references_fan_out: 2`:
+//!   the average case of the upkeep of backward references has no level
+//!   above the Merk a derived write is in, since that write stops there.
+//!   V4 and V5 have two such levels for each subtree the upkeep writes.
+//!   The worst case keeps the levels it has: a referrer under an indexed
+//!   tree is carried up to its primary on every grove version. Gated
+//!   because the estimate is the admission bound.
+//!
 //! - `apply_batch.indexed_mirror_row_key: 1`: the average case of a batch
 //!   sizes the rows of a touched entry of an indexed tree by the longer of
 //!   the keys of the layer and the key of the entry. V1..V5 size them by the
@@ -129,6 +137,8 @@ pub const GROVE_V6: GroveVersion = GroveVersion {
                 average_case_indexed_secondary_mirror: 1,
                 // changed: the keys of a layer, by any kind it names
                 average_case_layer_key_size: 1,
+                // changed: a derived write stops at its own subtree
+                average_case_backward_references_fan_out: 2,
                 ..GROVE_V5.grovedb_versions.operations.average_case
             },
             worst_case: GroveDBOperationsWorstCaseVersions {

@@ -855,6 +855,27 @@ fn add_average_case_backward_references_fan_out(
         .storage_cost
         .added_bytes
         .saturating_add(fan_out.registration_added_bytes);
+    // The levels above the Merk a derived write is in, by the version of
+    // the model. Where a write stops at its own subtree there is none: the
+    // levels above are a finalize's.
+    let ancestor_levels = match grove_version
+        .grovedb_versions
+        .operations
+        .average_case
+        .average_case_backward_references_fan_out
+    {
+        1 => super::BACKWARD_REFERENCES_AVERAGE_ANCESTOR_LEVELS,
+        2 => 0,
+        version => {
+            return Err(Error::VersionError(
+                GroveVersionError::UnknownVersionMismatch {
+                    method: "average_case_backward_references_fan_out".to_string(),
+                    known_versions: vec![1, 2],
+                    received: version,
+                },
+            ))
+        }
+    };
     for _ in 0..fan_out.propagations {
         average_case_merk_propagate(layer_element_estimates, grove_version)
             .unwrap_add_cost(cost)
@@ -864,7 +885,7 @@ fn add_average_case_backward_references_fan_out(
         // model charges the full registration depth bound). Each level is
         // a parent-Merk open, the changed tree element's rewrite, and the
         // in-Merk propagation to that Merk's root.
-        for _ in 0..super::BACKWARD_REFERENCES_AVERAGE_ANCESTOR_LEVELS {
+        for _ in 0..ancestor_levels {
             add_average_case_get_merk_node(cost, key_width, node_value_size, node_type)
                 .map_err(Error::MerkError)?;
             add_average_case_get_merk_node(cost, key_width, node_value_size, node_type)

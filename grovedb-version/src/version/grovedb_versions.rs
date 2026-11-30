@@ -874,6 +874,11 @@ pub struct GroveDBOperationsAverageCaseVersions {
     ///   by the apply path's budgets (≤32 referrers per item, ≤10-hop
     ///   chains, 1 referrer per reference), and the derived op itself gets
     ///   a real model.
+    /// - `2` (V6): as `1`, with no level above the Merk a derived write is
+    ///   in. A write that the upkeep of backward references makes in
+    ///   another subtree stops at that subtree as any write does
+    ///   (`MerkCostModelVersions::propagation` 1), and the levels above it
+    ///   are a finalize's. `1` has two such levels for each subtree.
     pub average_case_backward_references_fan_out: FeatureVersion,
     /// The aggregate a level's average-case estimate hands up to the op that
     /// writes its tree element in the parent, which sizes that element by

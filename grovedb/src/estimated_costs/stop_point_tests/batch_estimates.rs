@@ -740,3 +740,60 @@ fn es2_the_worst_case_of_a_batch_is_that_of_the_write_of_its_own_level() {
     }
     assert_eq!(compared, 12);
 }
+
+#[test]
+fn es2_the_upkeep_of_backward_references_has_no_level_above_the_merks_it_writes() {
+    let tree = Element::empty_tree();
+    // A put that says the element it displaces may keep referrers: its
+    // estimate has the upkeep of their references, in the average shape.
+    let estimate_at = |depth: usize, version: &GroveVersion| {
+        let (shape, leaf) = chain(&tree, depth, 0, 9);
+        let op = QualifiedGroveDbOp::insert_or_replace_op(
+            leaf,
+            key(200),
+            element(TreeType::NormalTree, 3),
+        );
+        average_of(vec![op], layers(&shape), version).expect("the batch is estimated")
+    };
+    let plain_at = |depth: usize, version: &GroveVersion| {
+        let (shape, leaf) = chain(&tree, depth, 0, 9);
+        let write = put(&leaf, key(200), element(TreeType::NormalTree, 3));
+        average_of(batch_of(&[write]), layers(&shape), version).expect("the batch is estimated")
+    };
+    // The upkeep is estimated, and no deeper for a path that is: a write
+    // it makes in another subtree stops at that subtree.
+    let with_upkeep = estimate_at(1, &GROVE_V6);
+    assert!(with_upkeep.seek_count > plain_at(1, &GROVE_V6).seek_count);
+    assert_eq!(estimate_at(8, &GROVE_V6), with_upkeep);
+    // By the model of grove versions 4 and 5 it has two levels above each
+    // subtree the upkeep writes: for each a load of two nodes, the put of
+    // a tree and the nodes of a level.
+    let mut carrying = GROVE_V6.clone();
+    carrying
+        .grovedb_versions
+        .operations
+        .average_case
+        .average_case_backward_references_fan_out = 1;
+    let carried = estimate_at(1, &carrying);
+    assert!(carried.seek_count > with_upkeep.seek_count);
+    assert!(carried.storage_cost.replaced_bytes > with_upkeep.storage_cost.replaced_bytes);
+    assert!(carried.hash_node_calls > with_upkeep.hash_node_calls);
+    assert_eq!(
+        carried.storage_cost.added_bytes,
+        with_upkeep.storage_cost.added_bytes
+    );
+    // A version of the model that is not known is refused.
+    let mut unknown = GROVE_V6.clone();
+    unknown
+        .grovedb_versions
+        .operations
+        .average_case
+        .average_case_backward_references_fan_out = 3;
+    let (shape, leaf) = chain(&tree, 1, 0, 9);
+    let op =
+        QualifiedGroveDbOp::insert_or_replace_op(leaf, key(200), element(TreeType::NormalTree, 3));
+    assert!(matches!(
+        average_of(vec![op], layers(&shape), &unknown),
+        Err(Error::VersionError(_))
+    ));
+}
