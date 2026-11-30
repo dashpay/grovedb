@@ -47,8 +47,12 @@
 #                                         (`--engine lignindb` as above)
 #   lignin-ci.sh corpus-at-pin [ARGS]     the corpus recorded again from the
 #                                         engine it is pinned to, compared
-#                                         with the committed one; ARGS follow
-#                                         `lignin-golden record`
+#                                         with the committed one: once from
+#                                         each pin, the one of grove versions
+#                                         1 to 5 and the one of grove version
+#                                         6; ARGS follow `lignin-golden
+#                                         record` (`--grove-version N` records
+#                                         that grove version, from its pin)
 #   lignin-ci.sh fuzz-decoders SECONDS    each fuzz target of lignin-format
 #   lignin-ci.sh miri-schedules SEEDS     the pool's races under SEEDS of
 #                                         Miri's schedules
@@ -536,6 +540,8 @@ corpus-at-pin)
     [ -e Cargo.lock ] || cargo generate-lockfile
     into=$(mktemp -d)
     trap 'rm -rf "$into"' EXIT
+    # The script records each grove version from the commit its traces name:
+    # one worktree and one build for each pin.
     say "record-at-pin.sh into $into $*"
     lignin-testkit/corpus/record-at-pin.sh "$into" "$@"
     say "the recording against lignin-testkit/corpus"
@@ -565,7 +571,19 @@ corpus-at-pin)
         differ=1
     fi
     [ "$differ" = 0 ] || fail "the corpus does not come out of its pinned engine as committed"
-    echo "$(wc -l <<<"$recorded") traces recorded, all as committed"
+    # What came from which pin: the engine commit is the fifth line of a
+    # trace and its grove version the fourth.
+    (cd "$into" && find . -name '*.trace' -exec \
+        awk 'FNR == 4 { version = $2 } FNR == 5 { print $2, version; nextfile }' {} +) |
+        sort -k 1,1 -k 2,2n | awk '
+            { traces[$1]++ }
+            !(($1, $2) in seen) { seen[$1, $2] = 1; versions[$1] = versions[$1] " " $2 }
+            !($1 in listed) { listed[$1] = 1; pins[++count] = $1 }
+            END {
+                for (pin = 1; pin <= count; pin++)
+                    printf "%d traces of grove version%s from the engine at %s, all as committed\n",
+                        traces[pins[pin]], versions[pins[pin]], pins[pin]
+            }'
     ;;
 
 fuzz-decoders)
