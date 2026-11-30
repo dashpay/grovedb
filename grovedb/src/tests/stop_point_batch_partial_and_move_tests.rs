@@ -613,6 +613,29 @@ fn the_second_segment_of_a_partial_batch_is_refused_every_operation_at_a_tree_it
             ),
             "{what}: {stopped:?}"
         );
+        // The gate is not one of the checks of a segment that a caller can
+        // turn off: with them off the refusal is the same.
+        let unchecked = BatchApplyOptions {
+            disable_operation_consistency_check: true,
+            ..Default::default()
+        };
+        let stopped = (groves.stopped)
+            .apply_partial_batch(
+                first(),
+                Some(unchecked),
+                |_, _| Ok(second()),
+                Some(&stopped_tx),
+                &GROVE_V6,
+            )
+            .unwrap()
+            .expect_err("grove version 6 refuses it with the checks of a segment off");
+        assert!(
+            matches!(
+                &stopped,
+                Error::InvalidBatchOperation(why) if why.contains("the initial segment wrote into")
+            ),
+            "{what}: {stopped:?}"
+        );
         // Nothing of the refused batch was staged: the transaction has no
         // mark and the root hash of what is committed, which is the same
         // grove on both.
