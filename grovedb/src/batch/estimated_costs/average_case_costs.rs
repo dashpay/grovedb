@@ -864,13 +864,15 @@ fn add_average_case_backward_references_fan_out(
         .average_case
         .average_case_backward_references_fan_out
     {
-        1 => super::BACKWARD_REFERENCES_AVERAGE_ANCESTOR_LEVELS,
+        // The model is asked for from version 1 on; version 0 has no
+        // upkeep to estimate and does not come here.
+        0 | 1 => super::BACKWARD_REFERENCES_AVERAGE_ANCESTOR_LEVELS,
         2 => 0,
         version => {
             return Err(Error::VersionError(
                 GroveVersionError::UnknownVersionMismatch {
                     method: "average_case_backward_references_fan_out".to_string(),
-                    known_versions: vec![1, 2],
+                    known_versions: vec![0, 1, 2],
                     received: version,
                 },
             ))
