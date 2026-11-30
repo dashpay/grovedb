@@ -777,6 +777,7 @@ pub const PUBLIC_OPERATIONS: &[(&str, Status)] = &[
     ("worst_case_for_get", ESTIMATE),
     ("worst_case_for_get_raw", ESTIMATE),
     ("worst_case_for_has_raw", ESTIMATE),
+    ("worst_case_indexed_secondary_mirror", ESTIMATE),
     ("worst_case_merk_delete_element", ESTIMATE),
     ("worst_case_merk_delete_tree", ESTIMATE),
     ("worst_case_merk_insert_element", ESTIMATE),

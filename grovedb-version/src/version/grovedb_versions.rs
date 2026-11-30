@@ -988,6 +988,12 @@ pub struct GroveDBOperationsWorstCaseVersions {
     /// `GroveDb::worst_case_finalize`, the worst-case twin of
     /// `GroveDBOperationsAverageCaseVersions::average_case_finalize`.
     pub worst_case_finalize: FeatureVersion,
+    /// `GroveDb::worst_case_indexed_secondary_mirror`, the worst case of the
+    /// rows an indexed tree keeps in its secondaries for one entry. It has
+    /// one version, which every grove version selects: the worst case of a
+    /// batch asks it where it is told the tree types of its layers, which
+    /// is on a grove version whose writes stop.
+    pub worst_case_indexed_secondary_mirror: FeatureVersion,
 }
 
 #[derive(Clone, Debug, Default)]

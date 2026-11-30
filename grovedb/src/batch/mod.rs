@@ -6137,6 +6137,33 @@ impl GroveDb {
                     )
                 );
             }
+
+            EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes(layers) => {
+                let batch_structure = cost_return_on_error!(
+                    &mut cost,
+                    BatchStructure::from_ops(
+                        ops,
+                        update_element_flags_function,
+                        split_removal_bytes_function,
+                        cost_return_on_error_no_add!(
+                            cost,
+                            WorstCaseTreeCacheKnownPaths::new_with_tree_types(
+                                layers,
+                                grove_version
+                            )
+                        ),
+                        grove_version
+                    )
+                );
+                cost_return_on_error!(
+                    &mut cost,
+                    GroveDb::apply_batch_structure(
+                        batch_structure,
+                        batch_apply_options,
+                        grove_version
+                    )
+                );
+            }
         }
 
         Ok(()).wrap_with_cost(cost)

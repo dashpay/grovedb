@@ -695,6 +695,7 @@ pub const GROVE_V4: GroveVersion = GroveVersion {
                 worst_case_backward_references_fan_out: 1,
                 worst_case_sum_item_cost_size: 1,
                 worst_case_finalize: 0,
+                worst_case_indexed_secondary_mirror: 0,
             },
             // PrivateDocumentStore activates in GROVE_V4.
             private_document_store: GroveDBOperationsPrivateDocumentStoreVersions {

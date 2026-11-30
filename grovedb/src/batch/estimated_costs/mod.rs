@@ -9,8 +9,11 @@ use grovedb_costs::{
     OperationCost,
 };
 #[cfg(feature = "engine_generic")]
-use grovedb_merk::estimated_costs::{
-    average_case_costs::EstimatedLayerInformation, worst_case_costs::WorstCaseLayerInformation,
+use grovedb_merk::{
+    estimated_costs::{
+        average_case_costs::EstimatedLayerInformation, worst_case_costs::WorstCaseLayerInformation,
+    },
+    tree_type::TreeType,
 };
 
 #[cfg(feature = "engine_generic")]
@@ -632,5 +635,23 @@ pub enum EstimatedCostsType {
     /// Average cast estimated costs type
     AverageCaseCostsType(HashMap<KeyInfoPath, EstimatedLayerInformation>),
     /// Worst case estimated costs type
+    ///
+    /// It is told the tree type of no Merk, so it cannot tell where a
+    /// batch stops: a write under an indexed tree carries up to its
+    /// primary. It estimates a batch that carries every Merk it changes
+    /// to the root of the grove, on every grove version, which is a bound
+    /// for one that stops, and it has nothing for the rows of an indexed
+    /// tree.
     WorstCaseCostsType(HashMap<KeyInfoPath, WorstCaseLayerInformation>),
+    /// Worst case estimated costs type, with the tree type of each Merk,
+    /// for a grove version whose writes stop at stop points.
+    ///
+    /// The estimate stops where the batch stops, so it is given the layer
+    /// of every subtree on the path of a Merk the batch writes, and has no
+    /// level above a stop point: `GroveDb::worst_case_finalize` has those.
+    /// A level is sized by its own tree type, and the primary of an
+    /// indexed tree with the rows of each entry the batch touches
+    /// (`GroveDb::worst_case_indexed_secondary_mirror`). A grove version
+    /// whose writes carry to the root is refused.
+    WorstCaseCostsTypeWithTreeTypes(HashMap<KeyInfoPath, (TreeType, WorstCaseLayerInformation)>),
 }

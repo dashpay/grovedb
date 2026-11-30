@@ -30,6 +30,7 @@ use crate::{
 
 mod finalize;
 mod get_merk_at_path;
+pub(crate) mod indexed_secondary_mirror;
 mod merk_insert_element;
 mod merk_patch_element;
 mod merk_replace_element;

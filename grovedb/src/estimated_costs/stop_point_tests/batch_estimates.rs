@@ -21,7 +21,9 @@ use super::{
 };
 use crate::{
     batch::{
-        estimated_costs::EstimatedCostsType::{AverageCaseCostsType, WorstCaseCostsType},
+        estimated_costs::EstimatedCostsType::{
+            AverageCaseCostsType, WorstCaseCostsType, WorstCaseCostsTypeWithTreeTypes,
+        },
         KeyInfoPath, QualifiedGroveDbOp,
     },
     tests::{
@@ -78,6 +80,32 @@ fn worst_of(
 ) -> Result<OperationCost, Error> {
     GroveDb::estimated_case_operations_for_batch(
         WorstCaseCostsType(layers),
+        ops,
+        None,
+        |_cost, _old_flags, _new_flags| Ok(false),
+        |_flags, _removed_key_bytes, _removed_value_bytes| Ok((NoStorageRemoval, NoStorageRemoval)),
+        version,
+    )
+    .cost_as_result()
+}
+
+/// The worst case of the batch of `ops`, told the tree type of each Merk:
+/// those of `layers`, each with `elements` elements at the most.
+fn worst_with_tree_types_of(
+    ops: Vec<QualifiedGroveDbOp>,
+    layers: &HashMap<KeyInfoPath, EstimatedLayerInformation>,
+    elements: u32,
+    version: &GroveVersion,
+) -> Result<OperationCost, Error> {
+    let typed = layers
+        .iter()
+        .map(|(at, layer)| {
+            let count = WorstCaseLayerInformation::MaxElementsNumber(elements);
+            (at.clone(), (layer.tree_type, count))
+        })
+        .collect();
+    GroveDb::estimated_case_operations_for_batch(
+        WorstCaseCostsTypeWithTreeTypes(typed),
         ops,
         None,
         |_cost, _old_flags, _new_flags| Ok(false),
@@ -341,7 +369,12 @@ fn es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itse
                 let ops = || vec![append(at, key, position as u8 + 1)];
                 let average =
                     average_of(ops(), layers.clone(), &GROVE_V6).expect("the append is estimated");
-                let worst = worst_of(ops(), worst_layers.clone(), &GROVE_V6)
+                let worst = worst_with_tree_types_of(ops(), &layers, 7, &GROVE_V6)
+                    .expect("the append is estimated");
+                // Told no tree type, the worst case carries to the root of
+                // the grove, with the element of the tree: a bound for the
+                // append all the same.
+                let carried_to_the_root = worst_of(ops(), worst_layers.clone(), &GROVE_V6)
                     .expect("the append is estimated");
                 let written = db.apply_batch(ops(), None, Some(&tx), &GROVE_V6);
                 written.value.expect("the append");
@@ -354,6 +387,10 @@ fn es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itse
                 // The write by itself: the append's own work, and nothing
                 // of the element of its tree.
                 assert!(worst.worse_or_eq_than(&charged), "{case}");
+                assert!(
+                    carried_to_the_root.worse_or_eq_than(&charged),
+                    "{case}: told no tree type {carried_to_the_root:?}"
+                );
                 if !average.worse_or_eq_than(&charged) {
                     short_of_an_append.push(position);
                 }
@@ -629,6 +666,26 @@ fn es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimate
             // The write by itself: every level up to the primary, with the
             // rows, and nothing above the primary.
             assert!(average.worse_or_eq_than(&charged), "{case}");
+            // The worst case that is told the tree types has the rows too:
+            // for each touched entry two walks of the primary, and in
+            // every axis the tree can have the open of the secondary, the
+            // row that goes and the row that comes.
+            let worst = worst_with_tree_types_of(ops.clone(), &layers, 7, &GROVE_V6)
+                .expect("the batch is estimated");
+            assert!(worst.worse_or_eq_than(&charged), "{case}: worst {worst:?}");
+            assert!(worst.worse_or_eq_than(&average), "{case}: worst {worst:?}");
+            // Told no tree type it has no row: it is short of the bytes
+            // the rows add, where the batch adds an entry.
+            let no_rows: HashMap<KeyInfoPath, WorstCaseLayerInformation> = layers
+                .keys()
+                .map(|at| (at.clone(), WorstCaseLayerInformation::MaxElementsNumber(7)))
+                .collect();
+            let no_rows =
+                worst_of(ops.clone(), no_rows, &GROVE_V6).expect("the batch is estimated");
+            assert!(
+                worst.storage_cost.added_bytes > no_rows.storage_cost.added_bytes,
+                "{case}"
+            );
             let mut far_above = layers.clone();
             for at in [known(&[]), known(&path(&[b"x"]))] {
                 let layer = far_above.get_mut(&at).expect("a layer above the primary");
@@ -689,7 +746,8 @@ fn es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimate
 }
 
 #[test]
-fn es2_the_worst_case_of_a_batch_is_that_of_the_write_of_its_own_level() {
+fn es2_the_worst_case_of_a_batch_that_is_told_the_tree_types_is_that_of_the_write_of_its_own_level()
+{
     let tree = Element::empty_tree();
     let added = element(TreeType::NormalTree, 3);
     let mut compared = 0;
@@ -697,6 +755,7 @@ fn es2_the_worst_case_of_a_batch_is_that_of_the_write_of_its_own_level() {
         for elements in [0u8, 1, 7, 30] {
             let (shape, leaf) = chain(&tree, depth, 1, elements);
             let write = put(&leaf, key(200), added.clone());
+            let ops = || batch_of(std::slice::from_ref(&write));
             let (_, worst_of_the_write) = write_estimates(
                 &leaf,
                 TreeType::NormalTree,
@@ -705,35 +764,50 @@ fn es2_the_worst_case_of_a_batch_is_that_of_the_write_of_its_own_level() {
                 &added,
                 &GROVE_V6,
             );
-            // The layer of the Merk the batch writes, and of no other: a
-            // worst case takes every Merk to be of the plain kind, so it
-            // asks for no layer above to learn where the write stops.
-            let own = HashMap::from([(
-                known(&leaf),
-                WorstCaseLayerInformation::MaxElementsNumber(u32::from(elements)),
-            )]);
-            let worst = worst_of(
-                batch_of(std::slice::from_ref(&write)),
-                own.clone(),
-                &GROVE_V6,
-            )
-            .expect("the batch is estimated");
+            let layers = layers(&shape);
+            let worst = worst_with_tree_types_of(ops(), &layers, u32::from(elements), &GROVE_V6)
+                .expect("the batch is estimated");
             let case = format!("{depth} deep, {elements} elements");
             // The open of the Merk, the insert and the worst of its level,
             // as the grove version estimates a level: nothing of a level
             // above it.
             assert_eq!(worst, worst_of_the_write, "{case}");
             let db = shape.build();
-            let charged = applied(&db, batch_of(std::slice::from_ref(&write)), &GROVE_V6);
+            let charged = applied(&db, ops(), &GROVE_V6);
             assert!(
                 worst.worse_or_eq_than(&charged),
                 "{case}: applied {charged:?}, worst {worst:?}"
             );
-            // Grove version 5 carries to the root, and is given no layer
-            // above the write here.
+
+            // Told no tree type, the worst case cannot tell where a batch
+            // stops, and carries to the root of the grove on every grove
+            // version: no less in any field, and more by the levels above.
+            let legacy: HashMap<KeyInfoPath, WorstCaseLayerInformation> = layers
+                .keys()
+                .map(|at| {
+                    let count = WorstCaseLayerInformation::MaxElementsNumber(u32::from(elements));
+                    (at.clone(), count)
+                })
+                .collect();
+            let carried = worst_of(ops(), legacy, &GROVE_V6).expect("the batch is estimated");
+            assert!(carried.worse_or_eq_than(&worst), "{case}");
+            assert!(carried.seek_count > worst.seek_count, "{case}");
+
+            // A layer above the write says whether it is the primary of an
+            // indexed tree: without one the estimate is refused.
+            let mut with_a_gap = layers.clone();
+            with_a_gap.remove(&known(&leaf[..leaf.len() - 1]));
+            if leaf.len() > 1 {
+                assert!(matches!(
+                    worst_with_tree_types_of(ops(), &with_a_gap, 7, &GROVE_V6),
+                    Err(Error::PathNotFoundInCacheForEstimatedCosts(_))
+                ));
+            }
+            // A grove version whose writes carry to the root has no
+            // estimate that stops.
             assert!(matches!(
-                worst_of(batch_of(&[write]), own, &GROVE_V5),
-                Err(Error::PathNotFoundInCacheForEstimatedCosts(_))
+                worst_with_tree_types_of(ops(), &layers, 7, &GROVE_V5),
+                Err(Error::NotSupported(_))
             ));
             compared += 1;
         }

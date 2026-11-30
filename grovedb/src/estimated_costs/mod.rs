@@ -35,6 +35,7 @@ mod stop_point_tests;
 #[cfg(all(test, feature = "rocksdb_storage"))]
 mod storage_parameter_tests;
 mod worst_case_costs;
+pub(crate) use worst_case_costs::indexed_secondary_mirror::axes_of_an_indexed_tree;
 
 use std::collections::{HashMap, HashSet};
 

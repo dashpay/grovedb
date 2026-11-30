@@ -248,6 +248,7 @@ pub const GROVE_V2: GroveVersion = GroveVersion {
                 worst_case_backward_references_fan_out: 0,
                 worst_case_sum_item_cost_size: 0,
                 worst_case_finalize: 0,
+                worst_case_indexed_secondary_mirror: 0,
             },
             // PrivateDocumentStore is unavailable before GROVE_V4: every
             // slot is 0 and the operations fail closed.
