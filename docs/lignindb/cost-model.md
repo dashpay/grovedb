@@ -1339,6 +1339,49 @@ The tests run on the engine the suite is built for, on RocksDB and on LigninDB a
 | ES3: the longest record is that of a node with no aggregates | `es3_a_worst_case_finalize_in_one_merk_bounds_every_changed_node`, `es3_the_estimate_of_a_finalize_is_its_seeks_its_bytes_and_its_hashes_in_full_merks`, and 2 more `es3_` tests |
 | ES3: the worst-case finalize looks at what it is told before it finds no mark | `es3_a_finalize_that_finds_no_mark_is_estimated_at_no_cost_whatever_it_is_told` |
 
+**The faults of the estimate of a batch.** With the second part of GROVE-11, 38 faults more were planted, one at a time, in the estimates of a batch on grove version 6 and in what that part changed beside them, each run with the tests of `grovedb/src/estimated_costs/stop_point_tests/batch_estimates.rs` and of stop points that are to notice it (`cargo test -p grovedb --lib`, on RocksDB). A fault counts as caught only when a test fails by name. All 38 are caught. One of them is a fault of grove versions 4 and 5: the record of a flat drop made by itself and added up to the most a field holds, where those versions count on in the cost of the level. The second column has the tests that fail, or the first two of them.
+
+| Fault | Tests that fail |
+| --- | --- |
+| The average case of a batch carries to the root on a grove version whose writes stop | `es2_the_estimate_of_a_batch_has_no_level_above_its_stop_points`; `es2_the_estimate_of_a_batch_is_that_of_the_write_of_its_own_level` |
+| The average case of a batch stops at a Merk under an indexed tree | `es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimated_by_itself` |
+| An estimate that stops takes a subtree it is given no layer of for a plain tree | `es2_an_estimate_that_stops_is_given_the_layer_of_every_subtree_above_its_writes` |
+| The sizes of a layer are not checked before the operations of a level of grove version 6 are sized | `es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in` |
+| An append that stops is taken out of its level with no cost | `es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself` |
+| The estimate of an append has no prefix of the handle of its tree | `es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself` |
+| A bulk append tree is estimated without the state root a batch works out when it has appended | `es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself`; `es2_several_appends_to_one_tree_are_estimated_with_what_the_batch_does_once` |
+| The estimate of an append that stops keeps the read of the element of its tree | `es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself` |
+| What a batch does once for a tree is estimated for each of its appends | `es2_several_appends_to_one_tree_are_estimated_with_what_the_batch_does_once` |
+| A push into an MMR is estimated without the reads of the nodes beside its merges | `es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself`; `es2_several_appends_to_one_tree_are_estimated_with_what_the_batch_does_once` |
+| The worst case of an append has the share of a compaction of the longest epoch | `es2_the_worst_case_of_an_append_holds_at_the_smallest_epoch_and_for_a_long_value` |
+| The leaf a push into an MMR reads is taken no longer than the longest value of a worst case | `es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself`; `es2_the_worst_case_of_an_append_holds_at_the_smallest_epoch_and_for_a_long_value` |
+| An append that stops asks for the layer of the Merk that holds its tree | `es2_several_appends_to_one_tree_are_estimated_with_what_the_batch_does_once` |
+| The sizes of the layer of a host are not checked before the flags of a carried tree are sized | `es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in` |
+| A carried append is estimated without the open of the Merk its element is read in | `es2_a_carried_append_has_the_open_of_the_merk_its_element_is_read_in` |
+| An append under an indexed tree is estimated without the carry of its tree | `es2_an_append_under_an_indexed_tree_is_estimated_with_the_carry_into_its_entry`; `es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree` |
+| The carry of an appended tree is filed under the bytes that name its key | `es2_the_carry_of_an_appended_tree_is_filed_under_the_key_of_the_tree` |
+| The worst case of a carried append is estimated without the carry of its tree | `es2_an_append_under_an_indexed_tree_is_estimated_with_the_carry_into_its_entry` |
+| The average case of a finalize has no put of the root key record of the root Merk | `es2_an_append_that_stops_and_the_finalize_after_it_are_each_estimated_by_itself`; `es3_a_finalize_in_the_root_merk_puts_its_root_key_record_below_the_root` |
+| The worst case of a finalize has no put of the root key record of the root Merk | `es3_a_finalize_in_the_root_merk_puts_its_root_key_record_below_the_root` |
+| The rows of an entry are sized by the keys of the layer alone on grove version 6 | `es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimated_by_itself` |
+| The worst case of the rows has one axis for a tree that names its axes | `es2_the_worst_case_of_the_rows_of_an_indexed_tree_has_every_axis_the_tree_can_have` |
+| The worst case of the rows multiplies by a height no Merk can have | `es2_the_worst_case_of_the_rows_of_an_indexed_tree_has_every_axis_the_tree_can_have` |
+| The keys of a layer are those of three kinds on grove version 6 | `es2_the_reads_of_a_touched_entry_are_sized_by_the_keys_of_any_kind_its_layer_names` |
+| The average case of the upkeep of backward references keeps its levels above on grove version 6 | `es2_the_upkeep_of_backward_references_has_no_level_above_the_merks_it_writes` |
+| A model of the upkeep that is not known is taken where no operation asks it | `es2_the_upkeep_of_backward_references_has_no_level_above_the_merks_it_writes` |
+| The worst case that is told the tree types carries to the root | `es2_the_worst_case_of_a_batch_that_is_told_the_tree_types_is_that_of_the_write_of_its_own_level` |
+| The worst case that is told the tree types stops at a Merk under an indexed tree | `es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimated_by_itself` |
+| The worst case that is told the tree types has no row of an indexed tree | `es2_a_write_under_an_indexed_tree_and_the_finalize_after_it_are_each_estimated_by_itself` |
+| The worst case that is told the tree types is given on a grove version whose writes carry to the root | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow`; `es2_the_worst_case_of_a_batch_that_is_told_the_tree_types_is_that_of_the_write_of_its_own_level` |
+| The worst case has the nodes of one way for a Merk however many operations | `es2_the_worst_case_of_a_batch_has_the_nodes_that_all_its_operations_rewrite` |
+| A part of the worst case that is at the most a field holds is returned | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
+| The record of a flat drop is added unchecked to a worst case that is told the tree types | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
+| The upkeep of an element that declares more referrers than an element may is worked out before it is refused | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
+| The carry of an indexed primary is looked up by a key that is known | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
+| A batch of no operation is estimated with tree types on a grove version that carries | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
+| The look for marks of a conditional insert of a tree finds none | `an_insert_of_a_tree_if_its_element_changed_is_refused_while_a_mark_stands_at_or_under_the_tree` |
+| The worst case that is told no tree type adds the record of a flat drop as a cost by itself, up to the most a field holds | `es2_a_worst_case_too_long_to_count_is_refused_and_does_not_overflow` |
+
 **What the tests do not show.**
 
 - **Threads.** The orders of OI1 are orders of writes on one thread. That scopes on two threads give the costs of one of those orders is SC7 of the transaction rules, which the engine's own tests hold (TXN-09), and GROVE-12's acceptance.
