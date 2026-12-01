@@ -376,6 +376,103 @@ The traced runs (H3, 30,000 blocks each): of LigninDB's nine, one had a wait of 
 
 **What moved in the tail.** From the first run to the run of record LigninDB's 99.9th percentile went from 2,450 to 2,200 µs under `quiet` and from 3,157 to 2,401 µs under `heavy`, and its median from 1,678 to 1,451 and from 1,796 to 1,363 µs: the 99.9th percentile lower by more than either run's control is apart (129 and 138 µs under `quiet`, 107 and 268 under `heavy`), and the median by more than its own spread over the control's runs (42 and 45 µs, 11 and 150 µs). That is not the cleaner's change alone. The engine between the two runs changed by more (Merk's handle of PERF-05-F2, the checkpoints' staging), and the two runs are on machines of two regions, on which RocksDB, whose path through a commit is the same code in both runs, moved as well: its 99.9th percentile from 4,193 to 4,082 µs under `quiet` and from 25,042 to 17,649 µs under `heavy`, its median from 3,088 to 2,600 and from 2,600 to 1,989 µs. Within each run, LigninDB's 99.9th percentile was 0.58 and then 0.54 of RocksDB's under `quiet`, and 0.13 and 0.14 under `heavy`. LigninDB's syncs a block stayed where they were (5.45 and 5.47 under `quiet`, 11.58 and 11.43 under `heavy`, in the traced runs). What the tables show of the cleaner's change is that with it the tail is not longer: on these machines it is shorter, and it stays below RocksDB's in about the same proportion as before.
 
+### 3.6 The value cleaner's retried page step and the pool
+
+PERF-08-F4. A page step of the value cleaner that a commit or a write transaction refuses (`Refusal::Busy`) is tried again up to `BUSY_RETRIES` = 3 times, each after 200 µs and a fresh look (`ValueStore::install`), and a try that succeeds is a new version of a whole page in the buffer pool. PERF-08-F3 found that back to back the build with the retry left the pool's fixed frames in 5 of 22 loads on Linux, and the builds without it in none of 22. Two gates on the retry were built and measured, and neither is in the engine. Each is asked after the wait and before the fresh look of every try again, reads the pool's frame headers and lanes with no lock, and reserves nothing; the look itself can load the page into a frame, and a try that succeeds takes another for its page version.
+
+- **The pool has room**: a try is made only while that look at the pool finds a free frame, a page version `BufferPool::blank` may evict, or a dead frame whose last pin went.
+- **The pool has a free frame**: a try is made only while it finds a free frame, or, where no page version could be evicted, a dead frame whose last pin went (`blank` evicts before it takes a dead frame).
+
+**Neither removes the misses, and the harness's counters do not show why.** Counted as runs off the fixed frames over runs, back to back at the disk's own sync time: in the first sitting the room gate 2 of 6 and the retry without a gate 1 of 12; in the second the free-frame gate 2 of 6, the retry without a gate 3 of 12 and the build with no retry 0 of 6. With an 8 ms flush delay, in one sitting: the free-frame gate 4 of 6, the retry without a gate 10 of 12, no retry 0 of 6. Paced, below. The run that left the fixed frames furthest under the free-frame gate (paced, 12,009 overflows and 11,469 misses) shows that a gate asked before the try does not keep the writing thread's asks in memory. The page versions waiting for write-back peaked at 4,083 to 4,096 in every run at 8 ms, about half of the pool's about 8,100 frames, and at 1,127 to 1,143 in every paced run, in the builds with and without a retry alike. Within one sitting and one build some counters do differ between the runs that left the fixed frames and those that did not, and not in one direction: in the first sitting the room gate's runs off the fixed frames moved 2.55 to 2.91 values a transition against 1.93 to 2.29, with more versions held for readers (1.66 against 1.14 to 1.23 a transition) and fewer frames given back; at 8 ms the free-frame gate's moved 0.34 to 0.58 against 0.62 to 0.70. No counter of these runs records a gate's answers, what each try took from the pool, or which asks of the writing thread missed. The reading that led to the second gate, that a try made while the pool has room turns that room into a new page version and the writing thread then evicts the pages it asks for again, is a reading of these tables and not a measured sequence.
+
+**The retry and a held snapshot.** Under VER-09's soak with a snapshot held for 30 minutes (one run of each build), the store peaked at 8.8 GB with the retry, 15.1 GB with the free-frame gate and 23.4 GB with no retry. Paced at steady state the value log's dead share at the end of every phase was 17.3 to 18.0% in the builds measured there (not `old` and not the room gate), near its target of 18%; back to back a phase's dead share moved by up to 8.4 points from its start to its end. Every build measured was under 1.00 GB after a million transitions.
+
+**Wall time.** Back to back with no flush delay, in the second sitting, the builds with the retry took 957 to 1,038 µs a transition and the build with no retry 948 to 1,036: no difference these runs can tell. Paced with no flush delay the two runs with no retry (939 and 941 µs) were faster than every run with a retry (952 to 1,007); two runs each. Their largest run off the fixed frames there had 11,950 overflows (16,414 paced), where PERF-08-F3's larger ones had 24,945 to 40,113. On the Mac, whose file layer makes its syncs full flushes, the misses are larger (below).
+
+**The builds.** Each from a clean checkout of its commit in a target directory of its own, with the paths remapped (`lignin-testkit/src/bench/latency/build.sh`), Rust 1.99.1. The two gates and the build with no retry each differ from `base` in six workspace libraries, `lignin_store` and the five built over it (`lignin_tree`, `lignindb`, `grovedb_merk`, `grovedb`, `lignin_testkit`), and in no other; `old`, an older commit, differs in 14. Where a build was made on both Linux machines, it came out byte for byte the same.
+
+| Name | What it is | sha256 of `lignin-bench`, Linux | the same, macOS |
+| --- | --- | --- | --- |
+| `old` | `b2c804c59` (the commit before PERF-08's retry) with the harness row of PERF-08-F3 ported (`cpu-row-on-b2c804c5.patch`, sha256 `94c936b2…`) | `9d2fc04b…` | `fd6442fe…` |
+| `base`, `again` | `2fafb84bf`, one binary under two names: the control | `279470af…` | `f83dc81a…` |
+| room | `2fafb84bf` with the first gate | `72c28e11…` | `44316960…` |
+| free frame | `2fafb84bf` with the second gate | `b8a92b86…` | `b02a8acb…` |
+| no retry | `2fafb84bf` with `BUSY_RETRIES` 0 (`busy-retries-0.patch`, sha256 `12429b06…`) | `f17a6c27…` | `a6b3974c…` |
+
+For the held snapshot each of the builds in that table has VER-09's soak harness (`lignin-soak`) on top, as a patch: `base` `ef438d5a…` (which `again` ran too), free frame `422131b2…`, no retry `ab40a9e8…`.
+
+**The hosts.** Linux: two DigitalOcean droplets with dedicated vCPUs, made for these runs and running nothing else, both Intel Xeon Platinum 8358, Ubuntu 24.04, Linux 6.8.0-149, ext4, no volume attached. The load of 200,000 documents ran on a `c-8-intel` (8 vCPUs, 16 GB) on PERF-08-F3's stack: a fully written 24 GiB file on the local disk under a loop device with direct I/O, under `dm-delay` with a delay on flushes only and none on reads or writes, under ext4. The `fdatasync` probe (200 syncs of a 4 KiB append) gave a median of 0.22 to 0.39 ms with no delay, 3.99 ms with a 4 ms delay and 7.98 to 7.99 ms with an 8 ms delay. PERF-08's rows ran on a `so-16vcpu-128gb-intel` (16 vCPUs, 128 GB; probe 0.82 ms), four runs at a time as `scoring-run.md` section 3 runs them. macOS: an Apple M4 Max shared with other work, not the reference machine; LigninDB's file layer there makes each sync an `F_FULLFSYNC`, and a sync of several files on one APFS volume an `fsync` of each and one `F_FULLFSYNC` (the probe's `F_FULLFSYNC` gave 4.35 and 4.82 ms median).
+
+**The load** (as in PERF-08-F3): `lignin-bench run --engine lignindb --documents 200000 --owners 2000 --creates 0 --updates 0 --deletes 0 --point-reads 0 --reference-reads 0 --warmup-reads 0 --cold-reads 0 --checkpoints 0 --reopens 0`, the default pool of 256 MiB, a fresh database each run (on Linux with the page cache dropped first), paced with `--set pace=block`; the builds in turn, the order turned by one each round. A run "off the fixed frames" has a miss, an eviction or an overflow of the pool in its load. Every run of this load, of every build on both systems, ended on one root hash.
+
+Back to back with no flush delay. The first sitting had `old`, `base`, `again` and the room gate, six rounds; the second `old`, `base`, `again`, the free-frame gate and no retry, six rounds. The largest of each count in a run:
+
+| Build | Sitting | Runs | Off the fixed frames | Overflows / misses / evictions, at most | Wall a transition, µs | Other threads' CPU, µs |
+| --- | --- | --- | --- | --- | --- | --- |
+| `old` | both | 12 | 0 | 0 | 1,035 to 1,094 | 415 to 462 |
+| `base`, `again` | first | 12 | 1 | 3,208 / 2,074 / 582 | 959 to 1,048 | 362 to 397 |
+| `base`, `again` | second | 12 | 3 | 11,950 / 7,108 / 1,466 | 957 to 1,038 | 362 to 380 |
+| room | first | 6 | 2 | 3,822 / 3,655 / 1,754 | 973 to 1,037 | 371 to 388 |
+| free frame | second | 6 | 2 | 708 / 145 / 475 | 975 to 1,027 | 366 to 379 |
+| no retry | second | 6 | 0 | 0 | 948 to 1,036 | 367 to 409 |
+
+Back to back with an 8 ms flush delay, six rounds:
+
+| Build | Runs | Off the fixed frames | Overflows / misses / evictions, at most | Wall a transition, µs |
+| --- | --- | --- | --- | --- |
+| `old` | 6 | 0 | 0 | 1,041 to 1,084 |
+| `base`, `again` | 12 | 10 | 0 / 2,148 / 6,953 | 963 to 1,012 |
+| free frame | 6 | 4 | 0 / 1,100 / 3,306 | 967 to 1,005 |
+| no retry | 6 | 0 | 0 | 956 to 1,026 |
+
+Paced (one turn of write-back a block, which the harness waits for outside the timed applies and commits), two rounds at each delay:
+
+| Flush delay | Build | Runs | Off the fixed frames | Overflows / misses / evictions, at most | Wall a transition, µs |
+| --- | --- | --- | --- | --- | --- |
+| none | `old` | 2 | 0 | 0 | 1,006 to 1,011 |
+| none | `base`, `again` | 4 | 3 | 16,414 / 11,213 / 1,831 | 952 to 1,007 |
+| none | free frame | 2 | 2 | 12,009 / 11,469 / 1,636 | 964 to 972 |
+| none | no retry | 2 | 0 | 0 | 939 to 941 |
+| 4 ms | `old` | 2 | 0 | 0 | 1,018 to 1,028 |
+| 4 ms | `base`, `again` | 4 | 0 | 0 | 958 to 992 |
+| 4 ms | free frame | 2 | 1 | 0 / 8 / 76 | 958 to 971 |
+| 4 ms | no retry | 2 | 0 | 0 | 950 to 1,023 |
+
+**So the misses are seen in both regimes.** Paced, a node's regime, the retry without a gate left the fixed frames in 3 of 4 runs with no flush delay and in 0 of 4 with 4 ms, and the free-frame gate in 2 of 2 and 1 of 2; PERF-08-F3, with one paced round at each, had seen none. Over every run of this load on Linux, the builds with a retry in any form left the fixed frames in 28 of 66 runs, and the builds without one (`old`, no retry) in none of 38.
+
+On macOS, back to back, three rounds in each of two sittings (the first with `old`, `base`, `again` and the room gate, the second with `old`, `base`, `again`, the free-frame gate and no retry):
+
+| Build | Runs | Off the fixed frames | Overflows | Misses | Wall a transition, µs | Value log dead at the load's end |
+| --- | --- | --- | --- | --- | --- | --- |
+| `old` | 6 | 5 | 0 | 0 to 900 | 554 to 675 | not counted by that build |
+| `base`, `again` | 12 | 12 | 63,161 to 396,595 | 71,257 to 368,616 | 560 to 1,097 | 3.6 to 17.6% |
+| room | 3 | 3 | 178,078 to 197,013 | 168,011 to 201,926 | 589 to 661 | 11.9 to 13.4% |
+| free frame | 3 | 3 | 20,718 to 139,996 | 22,692 to 138,801 | 613 to 951 | 12.8 to 16.4% |
+| no retry | 3 | 2 | 0 | 0 to 572 | 611 to 834 | 5.9 to 18.1% |
+
+The Mac's wall times are of a shared machine and are given, not compared. Only the two builds without a retry had no overflow there; both had a few hundred misses in most runs.
+
+PERF-08's rows, LigninDB alone, `base` and `again` the control:
+
+| Row | `base` | `again` | free frame | no retry |
+| --- | --- | --- | --- | --- |
+| size after 1M transitions, paced | 975.7 MB | 973.2 MB | 974.6 MB | 976.5 MB |
+| the same, back to back | 920.2 MB | 906.5 MB | 922.8 MB | 889.8 MB |
+| steady state, paced, 162 MiB: value log dead at each phase's end, create / update / delete | 17.9 / 17.9 / 17.8%; 17.3 / 17.9 / 18.0% | 18.0 / 17.8 / 17.8% | 17.9 / 17.9 / 17.8%; 17.7 / 18.0 / 17.9% | 17.8 / 17.8 / 17.7% |
+| the same, page loads a transition | 2.87 / 3.11 / 2.80; 2.89 / 3.07 / 2.83 | 2.88 / 3.09 / 2.81 | 2.89 / 3.10 / 2.83; 2.87 / 3.10 / 2.82 | 2.96 / 3.14 / 2.82 |
+| steady state, back to back, 162 MiB: value log dead at each phase's end | 17.9 / 17.8 / 17.8%; 17.9 / 16.8 / 18.7% | 16.1 / 12.7 / 17.6% | 8.3 / 12.9 / 19.4%; 17.1 / 17.2 / 19.7% | 17.9 / 18.7 / 17.2% |
+| the same, page loads a transition | 3.86 / 4.41 / 2.79; 2.96 / 4.32 / 2.98 | 4.07 / 4.37 / 2.69 | 4.06 / 4.59 / 2.73; 3.78 / 4.34 / 3.63 | 4.09 / 4.50 / 4.95 |
+| a snapshot held 30 minutes: the store's largest sample while it was held | 8,823 MB | 8,841 MB | 15,077 MB | 23,380 MB |
+| the same: growth while it was held | 262 MB a minute | 264 MB a minute | 470 MB a minute | 751 MB a minute |
+| the same: the first sample under 1.3 GB after the close | 18 s | 10 s | 167 s | 300 s |
+| the same: the store and the value log's dead share at the run's last sample, about 15 minutes after the close | 970 MB, 17.9% | 971 MB, 17.7% | 970 MB, 17.6% | 1,331 MB, 50.2% |
+
+The build with no retry read more pages a transition than the control's range in five of the six phases, in one run each: paced 2.96 and 3.14 against 2.87 to 2.89 and 3.07 to 3.11 (create, update), back to back 4.09, 4.50 and 4.95 against 2.96 to 4.07, 4.32 to 4.41 and 2.69 to 2.98 (create, update, delete).
+
+The size rows are `lignin-bench run --engine lignindb --keep --creates 0 --updates 0 --deletes 0` with the reads and reopens off, flushed, four at a time over two rounds and a third; they all ended on one root hash. The steady-state rows are `lignin-bench writes --engine lignindb --churn 100000 --creates 200000 --updates 200000 --deletes 200000 --set cache_mb=162` over copies of `base`'s kept paced state, four at a time; `base` and the free frame ran twice, `again` and no retry once; they all ended on one root hash, another than the size rows'. The held snapshot is VER-09's soak at its rate (`lignin-soak run --hours 1.25 --window-secs 600 --sample-secs 10 --long-every-secs 3600 --long-hold-secs 1800`: 1M documents, 12 blocks a second, the snapshot opened at the 30th minute of churn and closed when the soak recorded it, 0 to 13 s after the 60th), the four at once; "the store" is the database's files without the checkpoints, sampled every ten seconds. Each soak ended with the store opened again at the root hash it recorded and verified sound.
+
+**What these tables cannot tell.** They are counts of repeated runs under these settings and give no rate: at the disk's own sync time the second sitting has 3 of 12 runs of the retry without a gate against 0 of 6 without a retry, and with an 8 ms flush delay 10 of 12 against 0 of 6, each within one sitting. The cleaner's own page loads, which PERF-08 read from a probe build that stayed local, are no row of the harness; the page loads above are every page read a transition. The steady-state rows of no retry are one run each, and the held snapshot one run of each build. Each workload ran at one pool size: the 200,000-document load at the default 256 MiB, the steady state at 162 MiB, the soak at the default. No row was measured on a network volume.
+
 ## 4. What is open
 
 1. **A slow append to the log** (3.2, 3.5). It waits inside the file layer's call where ext4 stamps the file's time, while the journal writes a commit or has no room (3.5.2), and nothing in the engine is built against it. In the run of record on the reference class (3.5.2, 3.5.3) no traced run of LigninDB had an append wait a millisecond (in the first run one did, on XFS: 2.0 ms at the inode's lock), and RocksDB's commit under `heavy` did; none of the three experiments of 3.5.3 is kept. Whether an append waits for a flush on a device whose flush takes milliseconds is to be measured on such a device: the file layer of the harness makes a sync longer, and not the file system's own part of it.
@@ -385,6 +482,7 @@ The traced runs (H3, 30,000 blocks each): of LigninDB's nine, one had a wait of 
 5. **A read that changes its file's time of access** (3.5.2). A file layer that opens its files with `O_NOATIME`, or a file system mounted with `noatime`, has no such change; neither was measured.
 6. **The writer beside readers that evict at every read** (3.4). The writer takes the frames of its copies from the pool the readers take theirs from, and since the clock has no lock of its own it makes 34 to 57% of its commits beside 16 such readers on 16 processors. It was measured with a pool of 128 frames, on a store far smaller than the machine's memory, where the system's cache is taken to answer the reads of a file; that was not measured. With a pool that holds the pages the readers read, the writer makes its commits.
 7. **The cells that threads begin at when they look for a pin's cell are 32** (3.4).
+8. **The value cleaner's retried page step and the pool** (3.6). On Linux, with the retry the pool's fixed frames were left in some runs, paced and back to back, and without it in none; while a snapshot was held, in one run of each build, the store's peak was the smallest with it. Two gates on it that look at the pool before a try were measured, and neither removed the misses; no counter of the harness shows why.
 
 ## 5. Choices made here that the plan left open
 
