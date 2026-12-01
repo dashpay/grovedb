@@ -71,6 +71,7 @@ mod enter;
 mod error;
 mod gone;
 mod hosted;
+mod inside;
 mod moved;
 mod over;
 mod restore;
@@ -370,6 +371,40 @@ thread_local! {
     /// The steps that the looks of a group made on this thread, for a
     /// test that bounds them ([`look_step`]).
     static LOOK_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many hosts that were behind inside a subtree which a group
+    /// drops were named first on this thread ([`inside`]).
+    static NAMED_FIRST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often the marks under a subtree that a group drops were read on
+    /// this thread ([`inside`]).
+    static LOOKS_INSIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a read of the marks under a subtree that a group drops, for a
+/// test.
+#[cfg(test)]
+fn looked_for_marks_inside() {
+    LOOKS_INSIDE.set(LOOKS_INSIDE.get() + 1);
+}
+
+/// How often the marks under a dropped subtree were read on this thread
+/// since that was last asked.
+#[cfg(all(test, feature = "full", grovedb_test_engine))]
+pub(crate) fn looks_for_marks_inside() -> usize {
+    LOOKS_INSIDE.replace(0)
+}
+
+/// Counts a host that was named before the group that drops the subtree
+/// it is inside, for a test.
+#[cfg(test)]
+fn named_a_host_first() {
+    NAMED_FIRST.set(NAMED_FIRST.get() + 1);
+}
+
+/// How many hosts were named so on this thread since they were last asked
+/// for.
+#[cfg(test)]
+pub(crate) fn hosts_named_first() -> usize {
+    NAMED_FIRST.replace(0)
 }
 
 /// Counts a step of a look, for a test: a pair, a node or a named element
@@ -1651,6 +1686,21 @@ impl Engine for LigninEngine {
             let owed_enters = (owed.enters.iter())
                 .filter(|(subtree, _)| !again(&subtree.prefix) && !since(subtree));
             let enters: Vec<_> = entered_again.chain(owed_enters).cloned().collect();
+            // A host that is behind inside a subtree which leaves with
+            // the group is written first, with its roots: the cells of
+            // what is dropped stay for the reclaimer, which follows every
+            // pointer it finds ([`inside`]).
+            let found = (gone.drops.iter()).filter(|under| gone.found.contains(&under.prefix));
+            let written_over = left
+                .drops
+                .iter()
+                .filter_map(|dropped| left.under.get(dropped));
+            let leaving = (found.map(|under| (&under.above, under.key.as_slice())))
+                .chain(written_over.map(|(above, key)| (above, key.as_slice())))
+                .collect();
+            if let Err(error) = inside::name_first(view, &parts, &leaving) {
+                return Err(error).wrap_with_cost(OperationCost::default());
+            }
             if let Err(error) = stops.fall_behind(view) {
                 return Err(error).wrap_with_cost(OperationCost::default());
             }

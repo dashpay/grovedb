@@ -49,7 +49,7 @@ use super::{
 /// write that names a Merk in such a node holds the element above it
 /// (`LigninNodeStore::name_hosted`). The way up ends at the root Merk,
 /// and at an element that is not read as a tree.
-fn elements_above<'b, B: AsRef<[u8]> + 'b>(
+pub(super) fn elements_above<'b, B: AsRef<[u8]> + 'b>(
     view: LigninView<'_>,
     mut merk: SubtreePath<'b, B>,
     key: &[u8],
