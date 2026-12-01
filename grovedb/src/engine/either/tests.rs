@@ -1764,7 +1764,14 @@ fn rocksdb_opens_for_the_caller_and_checkpoint_creation_refuse_reserved_names() 
 
 /// The names of the entries of `dir` with each run of digits as one `#`:
 /// the numbers RocksDB gives its files, and the time in the name of a log
-/// it has put aside.
+/// it has put aside. Its table files are one entry however many there
+/// are: RocksDB merges them in the background once a directory holds a
+/// few, and how many it holds when it is listed is how far that had come.
+/// Two directories that were given the same writes hold the same number
+/// only where each was listed before or after its merge, which is so
+/// while the writes stay under the count that starts one. The writes of
+/// grove version 6 with no transaction, each with its marks put and taken
+/// away, pass that count.
 fn shapes(dir: &Path) -> Vec<String> {
     let shape = |name: String| {
         let mut shape = String::new();
@@ -1779,6 +1786,7 @@ fn shapes(dir: &Path) -> Vec<String> {
     };
     let mut shapes: Vec<_> = names(dir).into_iter().map(shape).collect();
     shapes.sort();
+    shapes.dedup_by(|later, earlier| later == earlier && later.ends_with(".sst"));
     shapes
 }
 
