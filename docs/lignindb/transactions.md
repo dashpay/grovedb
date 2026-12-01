@@ -346,7 +346,9 @@ the host, and the directory entry of the dropped Merk. One exception, from
 iteration two: a host inside the dropped Merk whose pointer is behind (SC9)
 is written first, so that the walk of CL6 can follow every pointer. That is
 bounded by what the transaction wrote. On existing GroveVersions no host is
-behind. The cells of the
+behind. The write is its caller's: GroveDB's engine makes it before it
+hands over the batch that drops the Merk (`stop-points.md`, section 8).
+The cells of the
 dropped Merk, and the cells and directory entries of every Merk nested in
 it, stay in their pages until they are reclaimed (`tree-layout.md` D2). They
 are storage, not state. Let *w* be the version of the drop's commit.
