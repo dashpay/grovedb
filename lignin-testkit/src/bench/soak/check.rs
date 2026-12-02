@@ -943,13 +943,18 @@ pub fn report(records: &Records) -> (String, Verdict) {
     );
     let _ = writeln!(
         out,
-        "started {} (unix), load {}, duration {:.1} h, settings {:?}",
+        "started {} (unix), load {}, duration {:.1} h, settings {:?}{}",
         header.started_at_unix,
         header
             .load_s
             .map_or_else(|| "under way".to_string(), |s| format!("{s:.0} s")),
         header.duration_s / 3600.0,
-        header.engine
+        header.engine,
+        header
+            .continued_after
+            .map_or_else(String::new, |blocks| format!(
+                "; no load: the churn of an earlier soak continued after {blocks} blocks"
+            ))
     );
     match end {
         Some(end) => {
@@ -1053,6 +1058,7 @@ mod tests {
             max_disk_bytes: 1 << 40,
             engine: Vec::new(),
             max_log_held: 256 << 20,
+            continued_after: None,
         }
     }
 

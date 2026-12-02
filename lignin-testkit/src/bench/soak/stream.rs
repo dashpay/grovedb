@@ -107,6 +107,34 @@ impl Churn {
     /// The next block of the churn: its creates, deletes and replacements
     /// in a shuffled order.
     pub fn churn_block(&mut self) -> Vec<Op> {
+        (self.next_block().into_iter())
+            .map(|(kind, index, replaced)| match kind {
+                Kind::Create => self.writes.create(index),
+                Kind::Delete => self.writes.remove(index),
+                Kind::Update => self.writes.replace(index, replaced),
+            })
+            .collect()
+    }
+
+    /// Moves a stream that has made nothing to where it is once the load
+    /// and `blocks` blocks of the churn are made, without making their
+    /// writes: what it makes next is what it would make then.
+    pub fn skip(&mut self, blocks: u64) {
+        assert_eq!(
+            (self.next, self.oldest),
+            (0, 0),
+            "a stream skips from its start"
+        );
+        self.next = self.config.documents;
+        for _ in 0..blocks {
+            self.next_block();
+        }
+        self.writes.set_live(self.live());
+    }
+
+    /// What the next block of the churn does, in order: each kind with its
+    /// document, and for a replacement the replacements made with it.
+    fn next_block(&mut self) -> Vec<(Kind, u64, u64)> {
         let mut kinds = Vec::with_capacity(self.transitions_per_block() as usize);
         for _ in 0..self.creates {
             kinds.push(Kind::Create);
@@ -118,20 +146,18 @@ impl Churn {
             .into_iter()
             .map(|kind| match kind {
                 Kind::Create => {
-                    let index = self.next;
                     self.next += 1;
-                    self.writes.create(index)
+                    (kind, self.next - 1, 0)
                 }
                 Kind::Delete => {
-                    let index = self.oldest;
                     self.oldest += 1;
-                    self.writes.remove(index)
+                    (kind, self.oldest - 1, 0)
                 }
                 Kind::Update => {
                     let live = self.live();
                     let index = live.start + self.rng.below(live.end - live.start);
                     self.replaced += 1;
-                    self.writes.replace(index, self.replaced)
+                    (kind, index, self.replaced)
                 }
             })
             .collect()
@@ -183,6 +209,35 @@ mod tests {
             }
         }
         (inserted, replaced, deleted)
+    }
+
+    /// A stream moved on by blocks it does not make goes on as the stream
+    /// that made them, the owners' index trees included: with 80 owners
+    /// over 100 documents, blocks delete an owner's last document.
+    #[test]
+    fn a_stream_moved_on_makes_what_the_stream_that_made_the_blocks_makes() {
+        let mut made = Churn::new(7, 100, 80, 3, 4);
+        while made.load_block().is_some() {}
+        for _ in 0..37 {
+            made.churn_block();
+        }
+        let mut moved = Churn::new(7, 100, 80, 3, 4);
+        moved.skip(37);
+        assert_eq!(moved.live(), made.live());
+        assert_eq!(moved.live(), 111..211);
+        let mut trees_deleted = 0;
+        for _ in 0..40 {
+            let block = made.churn_block();
+            assert_eq!(moved.churn_block(), block);
+            trees_deleted += (block.iter())
+                .flat_map(|op| match op {
+                    Op::Batch(ops) => ops.as_slice(),
+                    _ => &[],
+                })
+                .filter(|op| matches!(op, BatchOp::DeleteTree { .. }))
+                .count();
+        }
+        assert!(trees_deleted > 0);
     }
 
     /// The load creates every document once, 20 a block; then each block

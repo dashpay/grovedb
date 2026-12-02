@@ -11,7 +11,9 @@
 //! `bench/lignindb.rs`, `pace` excepted):
 //!
 //! 1. **The load**: the contract's set-up, then `documents` documents of
-//!    the reference shape, 20 a block, back to back ([`stream`]).
+//!    the reference shape, 20 a block, back to back ([`stream`]); none
+//!    where the run continues the churn of an earlier soak on the database
+//!    it left ([`SoakSettings::continue_after`]).
 //! 2. **The churn**, for `duration`: blocks of `creates` creates, as many
 //!    deletes of the oldest documents and `updates` replacements, so what
 //!    the database holds stays the same size. Blocks are started on a
@@ -123,6 +125,13 @@ pub struct SoakSettings {
     pub label: Option<String>,
     /// The commit to record; found with `git` when not given.
     pub commit: Option<String>,
+    /// Where set, `<dir>/db` holds the database an earlier soak of the same
+    /// seed, documents, owners, creates and updates left after this many
+    /// blocks of its churn: the load is not made, the churn goes on from
+    /// the next block, and before it the documents at the edges of what is
+    /// live are read (the oldest and the newest are there, the one before
+    /// the oldest and the next to create are not).
+    pub continue_after: Option<u64>,
 }
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -159,6 +168,7 @@ impl SoakSettings {
             engine: EngineSettings::default(),
             label: None,
             commit: None,
+            continue_after: None,
         }
     }
 
@@ -264,6 +274,9 @@ pub struct Header {
     /// The most log that no table checkpoint covers before a committer
     /// waits, as the database was opened.
     pub max_log_held: u64,
+    /// See [`SoakSettings::continue_after`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_after: Option<u64>,
 }
 
 impl Header {
@@ -303,6 +316,7 @@ impl Header {
             max_disk_bytes: settings.max_disk_bytes,
             engine: settings.engine.list(),
             max_log_held: flush.max_log_held,
+            continued_after: settings.continue_after,
         }
     }
 }
@@ -328,28 +342,38 @@ pub fn run(
 ) -> Result<End, BenchError> {
     settings.check()?;
     let layout = Layout::new(&settings.dir);
+    let continuing = settings.continue_after.is_some();
+    if continuing && !layout.db().is_dir() {
+        return Err(BenchError::Check(format!(
+            "soak: a run that continues an earlier soak's churn needs its database in {}",
+            layout.db().display()
+        )));
+    }
     let earlier = [
-        layout.db(),
-        layout.checkpoints(),
-        layout.header(),
-        layout.windows(),
-        layout.samples(),
-        layout.latest(),
-        layout.end(),
+        (!continuing).then(|| layout.db()),
+        Some(layout.checkpoints()),
+        Some(layout.header()),
+        Some(layout.windows()),
+        Some(layout.samples()),
+        Some(layout.latest()),
+        Some(layout.end()),
     ];
-    if let Some(found) = earlier.iter().find(|path| path.exists()) {
+    if let Some(found) = earlier.iter().flatten().find(|path| path.exists()) {
         return Err(BenchError::Check(format!(
             "soak: {} holds a database already or the records of an earlier run ({}); a soak \
-             starts on an empty directory",
+             starts on an empty directory, or on one that holds only the database it continues",
             settings.dir.display(),
             found.display()
         )));
     }
     let creating = |dir: &Path, error| BenchError::io(format!("creating {}", dir.display()), error);
     std::fs::create_dir_all(&settings.dir).map_err(|error| creating(&settings.dir, error))?;
-    // The run that makes the database's directory owns the soak's: a second
-    // run started on the same directory stops here and writes nothing.
-    std::fs::create_dir(layout.db()).map_err(|error| creating(&layout.db(), error))?;
+    // The run that makes the database's directory, or the checkpoints' where
+    // it continues a database, owns the soak's: a second run started on the
+    // same directory stops here and writes nothing.
+    if !continuing {
+        std::fs::create_dir(layout.db()).map_err(|error| creating(&layout.db(), error))?;
+    }
     std::fs::create_dir(layout.checkpoints())
         .map_err(|error| creating(&layout.checkpoints(), error))?;
     let settings = settings.clone();
@@ -553,6 +577,44 @@ fn sample(grove: &GroveDb<LigninEngine>, layout: &Layout, at_s: f64) -> Result<S
     })
 }
 
+/// The database a soak continues after `blocks` blocks holds what `churn`,
+/// moved on by them, leaves live: its oldest and newest documents are
+/// there, and the one before the oldest and the next to create are not.
+fn continued(
+    grove: &GroveDb<LigninEngine>,
+    churn: &Churn,
+    primary: &GrovePath,
+    blocks: u64,
+    grove_version: &GroveVersion,
+) -> Result<(), BenchError> {
+    let live = churn.live();
+    let what = format!("the database continued after {blocks} blocks");
+    for index in [Some(live.start), live.end.checked_sub(1)]
+        .into_iter()
+        .flatten()
+    {
+        document(grove, churn, primary, index, None, &what, grove_version)?;
+    }
+    for index in [live.start.checked_sub(1), Some(live.end)]
+        .into_iter()
+        .flatten()
+    {
+        let id = churn.documents().document_id(churn.seed(), index);
+        match grove
+            .get(primary.as_slice(), &id, None, grove_version)
+            .value
+        {
+            Err(grovedb::Error::PathKeyNotFound(_)) => {}
+            other => {
+                return Err(BenchError::Check(format!(
+                    "{what} holds document {index}, which is not live then ({live:?}): {other:?}"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The body of the document `index` of `churn` as `grove` holds it,
 /// through `transaction` (the latest state where it is `None`): it must be
 /// there, an item of the documents' size.
@@ -748,9 +810,17 @@ fn soak(
     let primary = churn.documents().primary_path(settings.seed);
 
     let loading = Instant::now();
-    apply_block(&grove, &churn.setup(), grove_version)?;
-    while let Some(block) = churn.load_block() {
-        apply_block(&grove, &block, grove_version)?;
+    match settings.continue_after {
+        None => {
+            apply_block(&grove, &churn.setup(), grove_version)?;
+            while let Some(block) = churn.load_block() {
+                apply_block(&grove, &block, grove_version)?;
+            }
+        }
+        Some(blocks) => {
+            churn.skip(blocks);
+            continued(&grove, &churn, &primary, blocks, grove_version)?;
+        }
     }
     header.load_s = Some(loading.elapsed().as_secs_f64());
     header.churn_started_at_unix = Some(super::run::unix_now());
@@ -1263,6 +1333,64 @@ mod tests {
             "{stale}"
         );
         assert!(!Layout::new(other.path()).db().exists());
+    }
+
+    /// A soak continues the churn an earlier one left on its database from
+    /// the block after that run's last; a count of blocks that is not the
+    /// database's ends the run before a block is made, and a directory
+    /// without the database is refused.
+    #[test]
+    fn a_soak_continues_the_churn_an_earlier_soak_left() {
+        let first = tempfile::tempdir().unwrap();
+        let settings = SoakSettings {
+            duration: Duration::from_secs(3),
+            ..short(first.path())
+        };
+        let end = run(&settings, |_| {}).unwrap();
+        assert_eq!(end.result, "done", "{end:?}");
+        let blocks: u64 = (check::read(first.path()).unwrap().windows.iter())
+            .map(|w| w.blocks)
+            .sum();
+        assert!(blocks > 1);
+        let continued = |after: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (Layout::new(first.path()).db(), Layout::new(dir.path()).db());
+            crate::bench::machine::copy_tree(&from, &to).unwrap();
+            let settings = SoakSettings {
+                dir: dir.path().to_path_buf(),
+                continue_after: Some(after),
+                ..settings.clone()
+            };
+            let end = run(&settings, |_| {}).unwrap();
+            (dir, end)
+        };
+        let (dir, end) = continued(blocks);
+        assert_eq!(end.result, "done", "{end:?}");
+        let records = check::read(dir.path()).unwrap();
+        assert_eq!(records.header.continued_after, Some(blocks));
+        assert!(records.windows.iter().all(|w| w.blocks > 0));
+        let (report, _) = check::report(&records);
+        assert!(
+            report.contains(&format!("continued after {blocks} blocks")),
+            "{report}"
+        );
+        for wrong in [blocks - 1, blocks + 1] {
+            let (_, end) = continued(wrong);
+            assert_eq!(end.result, "failed", "{end:?}");
+            assert!(
+                end.reason
+                    .contains(&format!("continued after {wrong} blocks")),
+                "{end:?}"
+            );
+        }
+        let empty = tempfile::tempdir().unwrap();
+        let settings = SoakSettings {
+            continue_after: Some(blocks),
+            ..short(empty.path())
+        };
+        let refused = run(&settings, |_| {}).unwrap_err().to_string();
+        assert!(refused.contains("needs its database"), "{refused}");
+        assert!(!Layout::new(empty.path()).checkpoints().exists());
     }
 
     /// More bytes on disk than the bound ends the run as failed, and the

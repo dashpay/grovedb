@@ -14,7 +14,10 @@
 //! `--short-every-secs`, `--short-hold-secs`, `--long-every-secs`,
 //! `--long-hold-secs`, `--max-disk-gib`, `--set KEY=VALUE` (repeatable; a
 //! setting of LigninDB as `bench/lignindb.rs` lists them, `pace`
-//! excepted), `--label TEXT`, `--commit SHA`. `run` prints a line for
+//! excepted), `--label TEXT`, `--commit SHA`, `--continue-after-blocks N`
+//! (DIR holds only `db`, the database an earlier soak with the same
+//! workload left after N blocks of its churn; see
+//! [`SoakSettings::continue_after`]). `run` prints a line for
 //! every window and exits 0 when the run ends as done, 1 when it fails.
 
 use std::{
@@ -119,6 +122,7 @@ pub fn parse_run(args: &[String]) -> Result<SoakSettings, BenchError> {
             "--set" => settings.engine.set(value)?,
             "--label" => settings.label = Some(value.clone()),
             "--commit" => settings.commit = Some(value.clone()),
+            "--continue-after-blocks" => settings.continue_after = Some(number(flag, value)?),
             _ => return Err(BenchError::Check(format!("unknown option {flag}"))),
         }
     }
@@ -142,7 +146,7 @@ mod tests {
              --updates 3 --reads 1 --blocks-per-second 12.5 --window-secs 60 --sample-secs 5 \
              --checkpoint-secs 120 --checkpoints-kept 4 --short-every-secs 8 --short-hold-secs 1 \
              --long-every-secs 1200 --long-hold-secs 600 --max-disk-gib 50 --set cache_mb=64 \
-             --label droplet --commit abc",
+             --label droplet --commit abc --continue-after-blocks 77",
         ))
         .unwrap();
         let secs = Duration::from_secs;
@@ -174,6 +178,7 @@ mod tests {
         assert_eq!(settings.engine.list(), ["cache_mb=64"]);
         assert_eq!(settings.label.as_deref(), Some("droplet"));
         assert_eq!(settings.commit.as_deref(), Some("abc"));
+        assert_eq!(settings.continue_after, Some(77));
         let defaults = parse_run(&args("--dir d")).unwrap();
         assert_eq!(defaults, SoakSettings::seven_days(PathBuf::from("d")));
     }

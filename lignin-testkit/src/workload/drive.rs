@@ -396,6 +396,18 @@ impl DocumentWrites {
     pub(crate) fn remove(&mut self, index: u64) -> Op {
         self.0.remove(index)
     }
+    /// Takes the documents of `live` as the live ones, as if each had been
+    /// created and every other one deleted: for a stream moved on without
+    /// making its writes.
+    pub(crate) fn set_live(&mut self, live: std::ops::Range<u64>) {
+        let (config, seed) = (self.0.config, self.0.seed);
+        self.0.live_per_owner.clear();
+        for index in live {
+            *(self.0.live_per_owner)
+                .entry(config.owner_of(seed, index))
+                .or_insert(0) += 1;
+        }
+    }
 }
 
 struct DocumentsSource {
