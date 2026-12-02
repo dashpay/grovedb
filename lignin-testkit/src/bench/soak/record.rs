@@ -176,6 +176,13 @@ pub struct Sample {
     pub flush_bytes: u64,
     /// See [`Self::log_bytes`].
     pub cleaner_bytes: u64,
+    /// Every count of the engine at the reading: `Db::stats` in its `Debug`
+    /// form, each part and each field by name, so a reader takes from it
+    /// what the totals above leave out (write-back by kind of block, the
+    /// reads, the cleaner's moves and how dead what it took was). `None`
+    /// where a record does not carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<String>,
 }
 
 impl Sample {
@@ -631,6 +638,18 @@ mod tests {
         assert_eq!(sample.db_bytes(), 75);
         assert_eq!(sample.fd_headroom(), Some(3 + 1 + 64 - 20));
         assert_eq!(Sample::default().fd_headroom(), None);
+    }
+
+    /// A sample that does not carry the engine's counts is written and read
+    /// without them.
+    #[test]
+    fn a_sample_without_the_engines_counts_is_read() {
+        let line = serde_json::to_string(&Sample::default()).unwrap();
+        assert!(!line.contains("\"stats\""), "{line}");
+        assert_eq!(
+            serde_json::from_str::<Sample>(&line).unwrap(),
+            Sample::default()
+        );
     }
 
     /// A file with two links is allocated once.

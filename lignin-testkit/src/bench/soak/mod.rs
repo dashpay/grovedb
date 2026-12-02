@@ -34,7 +34,7 @@
 //!    log (`Db::space`), the files and bytes of each directory, the bytes
 //!    allocated for the database and its checkpoints, the process's
 //!    resident memory, descriptors and threads, the log held, the pool, the
-//!    pins; and per window the percentiles of the blocks' and the commits'
+//!    pins, and every count of the engine (`Db::stats`); and per window the percentiles of the blocks' and the commits'
 //!    times and of the checkpoints' times.
 //!
 //! **What ends the run.** Its duration, or a file `<dir>/STOP`: both end it
@@ -515,6 +515,7 @@ fn sample(grove: &GroveDb<LigninEngine>, layout: &Layout, at_s: f64) -> Result<S
     let disk_bytes =
         record::allocated_once(&[layout.db(), layout.checkpoints()]).map_err(io("the disk"))?;
     let (rss_bytes, fds, threads) = record::process();
+    let every = format!("{stats:?}");
     let watch = &stats.store.watch;
     Ok(Sample {
         at_s,
@@ -548,6 +549,7 @@ fn sample(grove: &GroveDb<LigninEngine>, layout: &Layout, at_s: f64) -> Result<S
         log_bytes: stats.store.log_bytes,
         flush_bytes: stats.store.flush_bytes,
         cleaner_bytes: stats.store.cleaner_bytes,
+        stats: Some(every),
     })
 }
 
@@ -1206,6 +1208,16 @@ mod tests {
         assert_eq!(total(|w| w.probes_missing), missing);
         let samples = std::fs::read_to_string(Layout::new(dir.path()).samples()).unwrap();
         assert_eq!(samples.lines().count() as u64, total(|w| w.samples));
+        for line in samples.lines() {
+            let sample: Sample = serde_json::from_str(line).unwrap();
+            let stats = sample
+                .stats
+                .expect("a sample keeps every count of the engine");
+            assert!(
+                stats.contains("flush: FlushStats {") && stats.contains("base_blocks: "),
+                "{stats}"
+            );
+        }
         let left = std::fs::read_dir(Layout::new(dir.path()).checkpoints()).unwrap();
         assert_eq!(
             left.count() as u64,
