@@ -16,6 +16,7 @@ pub use versioned_feature_core::*;
 use crate::version::v3::GROVE_V3;
 use crate::version::v4::GROVE_V4;
 use crate::version::v5::GROVE_V5;
+use crate::version::v6::GROVE_V6;
 use crate::version::{
     bulk_append_tree_versions::BulkAppendTreeVersions,
     commitment_tree_versions::CommitmentTreeVersions, dense_tree_versions::DenseTreeVersions,
@@ -48,11 +49,11 @@ impl GroveVersion {
     }
 }
 
-/// The grove versions that are in force somewhere, oldest first.
+/// The grove versions that are in force somewhere or may be activated,
+/// oldest first. The last of them is [`GroveVersion::latest`].
 ///
-/// [`GROVE_V6`](v6::GROVE_V6) is defined and is not listed. A write of
-/// it stops at a stop point and a finalize carries it. What it is listed
-/// with is not there yet: the estimates of a batch that stops, the
-/// recorded corpus of the version, and the look at a database that is
-/// opened (`docs/lignindb/cost-model.md`, section 16.9).
-pub const GROVE_VERSIONS: &[GroveVersion] = &[GROVE_V1, GROVE_V2, GROVE_V3, GROVE_V4, GROVE_V5];
+/// [`GROVE_V6`](v6::GROVE_V6) is the latest. A write of it stops at a
+/// stop point and a finalize carries it: a root hash, a proof and a commit
+/// are of a finalized transaction (`docs/lignindb/stop-points.md`).
+pub const GROVE_VERSIONS: &[GroveVersion] =
+    &[GROVE_V1, GROVE_V2, GROVE_V3, GROVE_V4, GROVE_V5, GROVE_V6];

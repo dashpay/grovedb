@@ -1245,6 +1245,9 @@ fn a_grovedb_is_opened_on_an_engine_and_sets_savepoints_through_it() {
         ));
     }
     db.engine().merge_write_scope(scope).expect("merge");
+    db.finalize(&transaction, grove_version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(transaction).unwrap().expect("commit");
     drop(db);
 

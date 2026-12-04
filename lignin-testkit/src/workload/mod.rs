@@ -74,13 +74,13 @@ use grovedb::TreeType;
 use grovedb_version::version::GroveVersion;
 
 pub use self::{
-    apply::{apply, Outcome, Transactions},
+    apply::{apply, apply_finalized, Outcome, Transactions},
     coverage::{Coverage, Operation},
     op::{
         AppendEntry, BatchOp, ChunkIds, Fetch, HandoverBatch, IndexedTree, Op, PartialBatch, Path,
         Prove, Query, QueryItem, Read, StreamDigest, TransactionOp, TreeRead, Write,
     },
-    pinned::{Db, DefaultEngine, StreamEngine, Tx, TxArg},
+    pinned::{stop_points, Db, DefaultEngine, StreamEngine, Tx, TxArg},
     rng::Rng,
 };
 

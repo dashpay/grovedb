@@ -1,0 +1,246 @@
+lignin-golden-trace 1
+name flag-epochs
+seed 0x1
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload flag-epochs
+c3268r66eb
+  step 0
+  # Write(Insert { path: [], key: [101, 112, 111, 99, 104, 115], element: tree: None })
+  cost seeks=3 loaded=0 added=119 replaced=0 removed=- hashes=3 sinsemilla=0
+  root 147d20e8045a75760638b8848fac748926838ff8a03e72430827d579810403f7
+finalize cb7ddr66eb
+cb7ddr66eb
+  step 1
+  # Commit
+  finalize cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  finalize root 147d20e8045a75760638b8848fac748926838ff8a03e72430827d579810403f7
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 147d20e8045a75760638b8848fac748926838ff8a03e72430827d579810403f7
+c28bb
+  step 2
+  # FlagsBatch([InsertOnly { path: [[101, 112, 111, 99, 104, 115]], key: [108, 97, 100, 100, 101, 114], element: item: [hex: e7dc3a94..b3d1b1e1][hex: 024a769b..dba10000] }])
+  cost seeks=1 loaded=0 added=248 replaced=0 removed=- hashes=6 sinsemilla=0
+cf20d
+c1763
+c148f
+ca194
+cec23
+c4eb1
+c68e0
+cc2b2
+cba79
+c25b0
+c7157
+c6c85
+finalize c2fc0rc08a
+cb7ddrc08a
+cb00evdef1
+  step 16
+  # Read(Rows { query: PathQuery { path: [[101, 112, 111, 99, 104, 115]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: None, offset: None } }, raw: true })
+  cost seeks=3 loaded=2199 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 1
+  row 65706f636873 6c6164646572 00fb0652f7ebf7c59a0bead8458508837a492a6bc91d4621c938e9143a6d272cebd795e1f152201b46675ddce9c82b315b9afc51ce7ca13d442b4e97409d9421f11d5dd946a436420ad80948d2d651b1cf68ce8392a3ffd5adebf9854242ae154966fad27d9f660e39a6f7a91f7939c016ed63e1e01fe2ca0e50d48e84ef3aeadb459ea47ce80bf1ba9debc7c6dafaf520fcdbd173ba4de6f69776519d8279b0995cea2685fbdd7a8c3673cb013c1faa61d6593a567f098e56b0a92b6ebecd38336e5f7049b372af060be35eb6a4a167e701028c083786a390ab5ba37f512bbaab6a95c4cdf69f162995c6ac4f0225b325d3d75fa2cc3f94b1582290e1d06f73a36b355a24eee8f8724288718cd0063febf972b6eb896f227ff742db0a41b10294b6b95545c69f9fe475493f478fcb7c48da386199c67bd1df4ad700c1831e4f2862932e17664a9e1e1aa9601c9ff83eef2985603af2f3b691390e4456724bf4ea77003f910a02368fac57f9703a2cc4c20933738d50267a7f3ccc64aba9a3cb8cae267fb084ae8f2c08bc0206442fd38ed1c298a24c52dc82c546628f09181c98205c255097c246cb165b3d2c9d35ff01c808ccb3c41b6a900bbdb404707526f3d4ede8b5da4f0db0507b27c21a7b7a3b178c21c8ebfe5a1547497c8d8fb4c918c12899eacd815c1c235a586c22bc46cf00e8e21616e4b873a877f53e04b31fae8310295699d2b6063d54604cf7f6ca49680a69d5e48c3f8b7c6d02da1f262dd726f8bd0eba4d3bf6b28714ad879486d7417efaebae38c8b1115af825c87faa9718b50c68f815ca5776118f548f9c82ed0f0a0fb7fa112a8fb422704c8da3f6104f3bde413e094cdaa11eb4ff40879307d7a7ba67a42871767cc2c4fd119faa6fb8686d79a38fac95dc2412217ac63b8d62f11143c24547b4270f5451d7668f19566343eb035cfd29cce8dc2553691ecc55959cd6da78c99a4d410214b29608308dd825135193058a24bd2fe70cbffd76bb4cc76c557a1f58a7c80c7ead976b36ee70f55b4a812e6104cd497e36da826a6a7d7d1d6f5bf987b6ad51e00076560e99bccf6b447535e7bbe2123007bcf0d206a975cdfb882bc691366784af508571681a2a1af25f49343164ada93c46164196a538ef92f914ae481806d2e0d827db19c1354f8894cf5fc0aaa6e6f607e1deba91f629b9d6a44012bba72528ccdefcbaa16fdcb06d42f195b6b69b23cfab0c6053744434ff8dfcb61cee17f91be42f2f915886b8245640ab2140b5b41a7d0474b428fbafac87fe7b5f5bef0513e892f5f132ddcfdd147408c1c88b5e3eb74d2645f2528081f3eec103c12a372303647512d87cd9055e4b095e1753be66a9aeca34dd5c1348fc0fd902fa10611501bde94cd5f326422dcdb66d0c13b5d9593cdda5cba54bde833b4410c71ff4fcd3284493560582ed7f89b838c1b0704ae1f9b88650d245ca872116a1311e7209c9b3107eb87baee76c32bdcf283dfe9f461af23d3dc2c3a843a395eac0f2cd447072ec2c7137fdbd1ae40e43ddb21ff08e7270576ed42771746bec0d24a7a7140268163b376e8646e9da6166dff657e9449c7dfa96dff1971059d5022bbcaf5f39f6e0479b4fcd4d86f0e5282b53c70fe7bbc382b0d2c90ff218923e2e92ea51747a9282f2e35067c248890650f08892cb26fb635de82a5b6c6f7bfbb66136d570b9befcb813f9f7868a4e73db0b386c126ad01b51be253606eafa572a29cd5c3845bfd86ae7756771026d527989d74d148968b212ecf1cf60a87b9bcfcebc618285b92ada07e7918d36f7f16116f9374c0b05f25907e24ac3022fe922017c3b23389b70385566635eed06bbd8cf3a43353b372415617060066ef5fd9f4e4bd9add86753e83c3b7b6758112ab78feddeba5ca5227cc6069c65498d96dd6e0eb2e784b7fce186d2f6f63cf55169f8b0e9383ead6fd9f74b6a4bc9c05fbbfe7a512e7c37151f065b5da539c7db0a5af1d28c97199f2ec20f1de10692a478dc54d186e1e018a55c08cc358a52839ce642c658b01fa5bdf083581e5fc9a085dab536c3772edab9d19f721215ab78516484315a115d4548af87ce3e331951288af80b457b8e2dfb96d88f4535aff69908bcd7f3e7dbd5d5cfd1fe5839ce756cba3aaa2da719cdbc9683127c8b810748025851d080e329a5d30f1e09770b9882d811158fdc31fea76d1dab1de53ae33dba894a42b7df779716579e0483702980ca9d7b14cab25672421b42dfcab3730a79547412f48215e77d400144034a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba100000001850100027a00038c0200047c0005670006850200079c0100088f0100099a02
+  skipped 0
+cb00evdef1qb4a8p3288
+cf4d2
+  step 18
+  # FlagsBatch([Replace { path: [[101, 112, 111, 99, 104, 115]], key: [108, 97, 100, 100, 101, 114], element: item: [hex: cf4ea3a2..cbf4278f][hex: 024a769b..dba1000a] }])
+  cost seeks=2 loaded=1759 added=0 replaced=1633 removed={4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/9=168} hashes=28 sinsemilla=0
+c90bf
+  step 19
+  # FlagsBatch([Replace { path: [[101, 112, 111, 99, 104, 115]], key: [108, 97, 100, 100, 101, 114], element: item: [hex: 3743bdb4..2c7a9ee7][hex: 024a769b..dba1000b] }])
+  cost seeks=2 loaded=1591 added=0 replaced=1502 removed={4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/8=20,4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/9=111} hashes=26 sinsemilla=0
+cfbbc
+c9351
+c5604
+cc7d2
+cf58e
+c5f7f
+c13e7
+ccba6
+c1bdc
+cd381
+finalize c4887ra176
+cb7ddra176
+c5dc4v156a
+c5dc4v156aq45eep6562
+  step 32
+  # Read(PathQuery { query: PathQuery { path: [[101, 112, 111, 99, 104, 115]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: None, offset: None } }, proven: true }… (401 characters)
+  cost seeks=3 loaded=733 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 1
+  row 65706f636873 6c6164646572 00b7b25043867384cfdb39092662706016440d50a6c52c03ac7a40ddff0ecb913e4645c9900aac65a18d1eb9f003981b7db6ce0694cfa693f1f0d2fddf3842516c49908d13ed6f47cd3ac281af2460a8c9fb4a8f1df730528fc4aae1c412b3cd8cf7ac1aa68ba4477d782ae4da27ac93930a938abc87b4827e5aa07b8e397ae961b2586d4a2484e14595c1053546d630e7b02da0f24e77cc31e68cff3128cab8826eedffd48f16bc1ab2a5b3c4501fa69f1de48c5d19bae8560127034a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1000000158c01
+  skipped 0
+  prove-cost seeks=3 loaded=376 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  proof 302 010034040665706f636873000a0201066c6164646572005723787349560c60036af30d7ec8ad0e74b36407016177f71bb1f6a478e26a43010665706f63687300ec03066c616464657200e200b7b25043867384cfdb39092662706016440d50a6c52c03ac7a40ddff0ecb913e4645c9900aac65a18d1eb9f003981b7db6ce0694cfa693f1f0d2fddf3842516c49908d13ed6f47cd3ac281af2460a8c9fb4a8f1df730528fc4aae1c412b3cd8cf7ac1aa68ba4477d782ae4da27ac93930a938abc87b4827e5aa07b8e397ae961b2586d4a2484e14595c1053546d630e7b02da0f24e77cc31e68cff3128cab8826eedffd48f16bc1ab2a5b3c4501fa69f1de48c5d19bae8560127034a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1000000158c0100
+  verification verified
+cb17b
+cfa71
+c3645
+cc3fd
+cb96b
+cc4d6
+c9d8c
+finalize c4887r66eb
+cb7ddr66eb
+c95dbvbb7c
+c95dbvbb7cqb30dp9a75
+c6929
+c19b6
+cc47f
+c4f11
+c3e95
+c2066
+finalize c2fc0r83d5
+cb7ddr83d5
+ca488va92b
+ca488va92bq11ddp8d04
+cb179
+c0831
+c1023
+c5a0a
+finalize c7654r8b22
+cb7ddr8b22
+ce9e9v8448
+ce9e9v8448q4b64pe296
+c7f77
+c60fc
+  step 60
+  # FlagsHandoverBatch(HandoverBatch { ops: [Replace { path: [[101, 112, 111, 99, 104, 115]], key: [104, 45, 109, 111, 118, 101, 100], element: item: [hex: 12901c87..c211565c][hex: 02b4c76f..3f280025] }], full_handover_owners: {} })
+  cost seeks=2 loaded=248 added=0 replaced=210 removed=- hashes=6 sinsemilla=0
+cc03c
+  step 61
+  # FlagsHandoverBatch(HandoverBatch { ops: [Replace { path: [[101, 112, 111, 99, 104, 115]], key: [104, 45, 109, 111, 118, 101, 100], element: item: [hex: 94af098f..faa58163][hex: 024a769b..dba10026] }], full_handover_owners: {} })
+  cost seeks=2 loaded=248 added=0 replaced=194 removed={b4c76fa8bb5e4a9fa8246d9c42e3375dadbf65c4cc86f03ed449488dbf4a3f28/36=16} hashes=6 sinsemilla=0
+cf6eb
+cd611
+cf0b2
+finalize c7654r4e50
+cb7ddr4e50
+c832bvf298
+c832bvf298q462dp5666
+c2324
+cd962
+c38b7
+c113d
+  step 71
+  # FlagsHandoverBatch(HandoverBatch { ops: [Replace { path: [[101, 112, 111, 99, 104, 115]], key: [104, 45, 112, 97, 105, 100], element: item: [hex: 7ee60985..ba9bf6a4][hex: 024a769b..dba1002d] }], full_handover_owners: {[180, 199, 111, 168, 187, 94, 74, 159, 168, 36, 109, 156, 66, 227, 55, 93, 173, 191, 101, 196, 204, 134, 240, 62, 212, 73, 72, 141, 191, 74, 63, 40]} })
+  cost seeks=6 loaded=1138 added=660 replaced=668 removed={b4c76fa8bb5e4a9fa8246d9c42e3375dadbf65c4cc86f03ed449488dbf4a3f28/42=254,b4c76fa8bb5e4a9fa8246d9c42e3375dadbf65c4cc86f03ed449488dbf4a3f28/43=109,b4c76fa8bb5e4a9fa8246d9c42e3375dadbf65c4cc86f03ed449488dbf4a3f28/44=149} hashes=17 sinsemilla=0
+c91da
+c3f21
+finalize c9dc3re443
+cb7ddre443
+c6f8eve144
+c6f8eve144q47b5p12dd
+cd949
+c66fb
+ca4ba
+ca1b3
+c5088
+cae23
+cee50
+finalize c9dc3rcd3a
+cb7ddrcd3a
+cf011v5237
+cf011v5237q8317pdd05
+cffee
+finalize c9dc3re443
+cb7ddre443
+c6f8eve144
+c6f8eve144q47b5p12dd
+c254d
+cab62
+finalize c9dc3r1eb0
+cb7ddr1eb0
+cccefvb38b
+cccefvb38bq1f68p04f4
+cd08f
+finalize c9dc3raf9a
+cb7ddraf9a
+cbf9evc64f
+cbf9evc64fq142fp949a
+ca46c
+c6e0c
+c4299
+c2ed6
+c8cda
+finalize c9dc3r0138
+cb7ddr0138
+c4d33v2f1e
+c4d33v2f1eq9ac4p03bb
+cd4a7v4dae
+  step 108
+  # FlagsPartialBatch(PartialBatch { ops: [InsertOnly { path: [[101, 112, 111, 99, 104, 115]], key: [112, 45, 103, 114, 111, 119, 110], element: item: [hex: bcf8325b..69b55d85][hex: 024a769b..dba1003c] }], add_on: [], pause_height: None })
+  cost seeks=7 loaded=1393 added=250 replaced=1396 removed=- hashes=12 sinsemilla=0
+  result written-in-segments
+  first-segment seeks=7 loaded=1393 added=250 replaced=1396 removed=- hashes=12 sinsemilla=0
+cc3dfv3ab6
+cb987veb71
+c3092ve2a2
+c74eav9f32
+  step 112
+  # FlagsPartialBatch(PartialBatch { ops: [Replace { path: [[101, 112, 111, 99, 104, 115]], key: [112, 45, 103, 114, 111, 119, 110], element: item: [hex: ad3259ec..2503f7e2][hex: 024a769b..dba10040] }], add_on: [], pause_height: None })
+  cost seeks=4 loaded=1056 added=0 replaced=693 removed={4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/61=25,4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/62=142,4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/63=116} hashes=10 sinsemilla=0
+  result written-in-segments
+  first-segment seeks=4 loaded=1056 added=0 replaced=693 removed={4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/61=25,4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/62=142,4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/63=116} hashes=10 sinsemilla=0
+finalize c9dc3rfe92
+cb7ddrfe92
+c6621v6f5c
+c6621v6f5cq1aafpa8e5
+c976bv245e
+c976bv245e
+c53f3v5dec
+c1a72v93f7
+  step 119
+  # FlagsPartialBatch(PartialBatch { ops: [Replace { path: [[101, 112, 111, 99, 104, 115]], key: [112, 45, 107, 101, 112, 116], element: item: [hex: 0428aca2..d78e3e5e][hex: 02b4c76f..3f280043] }], add_on: [], pause_height: None })
+  cost seeks=8 loaded=1377 added=0 replaced=1322 removed={4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/66=16} hashes=14 sinsemilla=0
+  result written-in-segments
+  first-segment seeks=8 loaded=1377 added=0 replaced=1322 removed={4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/66=16} hashes=14 sinsemilla=0
+cc8cav790e
+c7750v2c88
+cd75f
+c30e6v6bfa
+ca442v7a10
+c2532v869a
+ce282v44d7
+finalize c9dc3rb0f4
+cb7ddrb0f4
+c4e8dvce0a
+c4e8dvce0aqeb87p1ab5
+cbcc2
+c732f
+c3cd4
+c7158
+c1058
+c7625
+c7462
+cffd6
+c0492
+c57b0
+finalize c96bcrf0ac
+cb7ddrf0ac
+c3d00ve635
+c3d00ve635q1b80p3758
+cb08c
+  step 143
+  # Write(SectionalDelete { path: [[101, 112, 111, 99, 104, 115]], key: [100, 45, 108, 111, 110, 101] })
+  cost seeks=10 loaded=2056 added=0 replaced=1179 removed={4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/73=257,4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/74=105,4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/75=150,4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/76=283} hashes=9 sinsemilla=0
+c6e0c
+  step 144
+  # Write(SectionalDelete { path: [[101, 112, 111, 99, 104, 115]], key: [100, 45, 104, 101, 108, 100] })
+  cost seeks=26 loaded=5668 added=0 replaced=872 removed={0000000000000000000000000000000000000000000000000000000000000000/65535=750,b4c76fa8bb5e4a9fa8246d9c42e3375dadbf65c4cc86f03ed449488dbf4a3f28/77=155} hashes=15 sinsemilla=0
+cef9bv0325
+  step 145
+  # Write(SectionalDeleteUpTree { path: [[101, 112, 111, 99, 104, 115], [100, 45, 116, 111, 112], [117, 112, 112, 101, 114], [108, 111, 119, 101, 114]], key: [108, 101, 97, 102], stop_path_height: Some(1) })
+  cost seeks=8 loaded=828 added=0 replaced=208 removed={4a769b1b152c594f10044b9b9a9dbd7aa1be6ecbcfc490edc0b7e33d5425dba1/77=153,b4c76fa8bb5e4a9fa8246d9c42e3375dadbf65c4cc86f03ed449488dbf4a3f28/77=403,b4c76fa8bb5e4a9fa8246d9c42e3375dadbf65c4cc86f03ed449488dbf4a3f28/80=121,b4c76fa8bb5e4a9fa8246d9c42e3375dadbf65c4cc86f03ed449488dbf4a3f28/81=103} hashes=5 sinsemilla=0
+  result deleted
+  deleted 3
+finalize c9d18r4ac9
+cb7ddr4ac9
+c3732vf3ef
+c3732vf3efq7e9epf3da
+stream 149 43baa2387a1cb98d8d65af296cbace04954f3b58c38aad5f7d74597481813dbc
+tally failed=0 unproved=0 unverified=0
+end 149 fd1075d8650bdd7efeda041d07d3f781dd43fecbe310462f52092bc83e46615c

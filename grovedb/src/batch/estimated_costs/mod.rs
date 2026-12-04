@@ -24,6 +24,8 @@ mod append_that_stops;
 #[cfg(feature = "engine_generic")]
 pub mod average_case_costs;
 #[cfg(feature = "engine_generic")]
+mod look_before_a_put;
+#[cfg(feature = "engine_generic")]
 pub mod worst_case_costs;
 
 /// Cost-overhead in serialized bytes when a tree element will be

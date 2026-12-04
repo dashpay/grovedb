@@ -486,7 +486,9 @@ mod tests {
         // indexed primary", so the element above it must be an indexed
         // element. Hand the loop a deferred secondary above a plain `Tree`
         // and the mismatch must be reported, not silently folded in.
-        let grove_version = GroveVersion::latest();
+        use grovedb_version::version::v5::GROVE_V5;
+
+        let grove_version = &GROVE_V5;
         let db = make_test_grovedb(grove_version);
         db.insert(
             [TEST_LEAF].as_ref(),
@@ -519,6 +521,51 @@ mod tests {
             root_before,
             "a rejected propagation must not commit"
         );
+    }
+
+    /// The same on grove version 6, whose walk stops at the tree it is
+    /// started at: the roots of secondaries that are staged for a subtree
+    /// that is no indexed tree are refused where the walk leaves the
+    /// subtree, in its own words, and nothing is committed.
+    #[cfg(grovedb_test_engine = "rocksdb")]
+    #[test]
+    fn propagate_with_deferred_secondary_over_plain_tree_is_rejected_on_grove_version_6() {
+        use grovedb_version::version::v6::GROVE_V6;
+
+        let grove_version = &GROVE_V6;
+        let db = make_test_grovedb(grove_version);
+        db.insert(
+            [TEST_LEAF].as_ref(),
+            b"plain",
+            Element::empty_tree(),
+            None,
+            None,
+            grove_version,
+        )
+        .unwrap()
+        .expect("create plain tree");
+        let root_before = db.root_hash(None, grove_version).unwrap().unwrap();
+
+        let err = propagate_from(
+            &db,
+            &[TEST_LEAF, b"plain"],
+            Some((ZERO_HASH, None)),
+            grove_version,
+        )
+        .expect_err("deferred secondary above a plain tree must be rejected");
+        match err {
+            Error::CorruptedCodeExecution(message) => assert_eq!(
+                message,
+                "the roots of secondaries were staged for a subtree that is no indexed tree"
+            ),
+            other => panic!("expected CorruptedCodeExecution, got {other:?}"),
+        }
+        assert_eq!(
+            db.root_hash(None, grove_version).unwrap().unwrap(),
+            root_before,
+            "a rejected propagation must not commit"
+        );
+        assert!(db.is_finalized(Some(&db.start_transaction())).unwrap());
     }
 
     #[test]
@@ -646,7 +693,9 @@ mod tests {
         // whose committed H1-A hash is stale with respect to its primary,
         // then show that this branch heals exactly that binding while
         // leaving the (genuine) content drift reported.
-        let grove_version = GroveVersion::latest();
+        use grovedb_version::version::v5::GROVE_V5;
+
+        let grove_version = &GROVE_V5;
         let db = make_test_grovedb(grove_version);
         db.insert(
             [TEST_LEAF].as_ref(),
@@ -733,7 +782,9 @@ mod tests {
         // The axes list is read back from the element, so a tag outside
         // 0..=2 (only plantable by bypassing the constructors) must be
         // rejected rather than silently skipped.
-        let grove_version = GroveVersion::latest();
+        use grovedb_version::version::v5::GROVE_V5;
+
+        let grove_version = &GROVE_V5;
         let db = make_test_grovedb(grove_version);
         db.insert(
             [TEST_LEAF].as_ref(),
@@ -753,6 +804,41 @@ mod tests {
         match err {
             Error::CorruptedData(message) => assert!(
                 message.contains("invalid axis tag on a PCPSIT element during propagation")
+                    && message.contains("unknown axis tag 9"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected CorruptedData, got {other:?}"),
+        }
+    }
+
+    /// The same on grove version 6, whose walk reads the axes of the
+    /// indexed tree where it leaves the primary at its stop point: the
+    /// unknown tag is refused there, in the walk's own words.
+    #[cfg(grovedb_test_engine = "rocksdb")]
+    #[test]
+    fn propagate_from_pcpsit_primary_with_unknown_axis_tag_is_rejected_on_grove_version_6() {
+        use grovedb_version::version::v6::GROVE_V6;
+
+        let grove_version = &GROVE_V6;
+        let db = make_test_grovedb(grove_version);
+        db.insert(
+            [TEST_LEAF].as_ref(),
+            b"bad",
+            Element::empty_provable_count_provable_sum_indexed_tree(all_axes())
+                .expect("canonical axes"),
+            None,
+            None,
+            grove_version,
+        )
+        .unwrap()
+        .expect("create PCPSIT");
+        corrupt_pcpsit_axes(&db, &[TEST_LEAF], b"bad", vec![(9u8, None)], grove_version);
+
+        let err = propagate_from(&db, &[TEST_LEAF, b"bad"], None, grove_version)
+            .expect_err("unknown axis tag must be rejected");
+        match err {
+            Error::CorruptedData(message) => assert!(
+                message.contains("the axis of an indexed tree at a stop point")
                     && message.contains("unknown axis tag 9"),
                 "unexpected message: {message}"
             ),

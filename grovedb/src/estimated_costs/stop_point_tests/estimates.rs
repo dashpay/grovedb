@@ -20,11 +20,11 @@ use grovedb_merk::{
     tree::TreeNode,
     tree_type::{TreeType, SUM_ITEM_COST_SIZE},
 };
-use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion, GROVE_VERSIONS};
+use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
 
 use super::{
-    chain, child, element, every_kind, grove::Grove, key, path, put, tree_type_of, trees, Path,
-    Shape, Write,
+    chain, child, element, every_kind, grove::Grove, key, path, put, tree_type_of, trees,
+    versions_that_carry, Path, Shape, Write,
 };
 use crate::{
     batch::{key_info::KeyInfo::KnownKey, KeyInfoPath},
@@ -87,8 +87,8 @@ fn es1_the_estimate_of_an_open_has_no_read_of_the_host() {
         TreeType::NormalTree.inner_node_type(),
     ));
 
-    // Every grove version in force keeps the read of the host.
-    for version in GROVE_VERSIONS {
+    // Grove versions 1 to 5 keep the read of the host.
+    for version in versions_that_carry() {
         for (empty, seeks) in [(false, 2), (true, 1)] {
             assert_eq!(
                 open_estimate(&below_root, empty, version),
@@ -967,7 +967,7 @@ fn es3_the_marks_of_a_finalize_are_the_hosts_above_its_stop_points_deepest_first
 fn es3_a_grove_version_with_no_finalize_has_no_estimate_of_one() {
     let (shape, leaf) = chain(&Element::empty_tree(), 2, 0, 1);
     let stop_points = [known(&leaf)];
-    for version in GROVE_VERSIONS {
+    for version in versions_that_carry() {
         assert!(matches!(
             GroveDb::average_case_finalize(
                 &stop_points,
@@ -2983,7 +2983,7 @@ fn es2_a_tree_put_where_an_item_was_adds_bytes_that_the_worst_case_has() {
         .expect("the replacement is estimated");
         (average, worst)
     };
-    for version in GROVE_VERSIONS {
+    for version in versions_that_carry() {
         let (average, worst) = estimates(version);
         assert_eq!(
             (
@@ -3306,7 +3306,7 @@ fn es2_a_sum_item_whose_flags_grow_adds_bytes_that_the_worst_case_has() {
         .expect("the replacement is estimated");
         (average, worst)
     };
-    for version in GROVE_VERSIONS {
+    for version in versions_that_carry() {
         let (average, worst) = estimates(version);
         assert_eq!(average.storage_cost.added_bytes, 0);
         assert_eq!(worst.storage_cost.added_bytes, 0);
@@ -3897,7 +3897,7 @@ fn es2_a_patch_is_sized_from_the_bytes_of_the_item() {
         .expect("the patch is estimated");
         (average.storage_cost, worst.storage_cost)
     };
-    for version in GROVE_VERSIONS {
+    for version in versions_that_carry() {
         let (average, worst) = estimates(version);
         assert_eq!((average.added_bytes, worst.added_bytes), (1, 1));
     }

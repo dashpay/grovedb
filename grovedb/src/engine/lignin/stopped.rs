@@ -39,6 +39,10 @@
 //! key that holds no node as for any other: nothing takes it off but the
 //! group that says so.
 //!
+//! A host that is behind inside a subtree which a group drops is named
+//! with its roots before that group is applied
+//! ([`inside`](super::inside)): no finalize comes to it.
+//!
 //! On grove versions 1 to 5 no boundary is ever written, and a group is
 //! applied as it was before this look.
 
@@ -90,7 +94,7 @@ fn boundary(bytes: &[u8]) -> Result<Boundary, Error> {
 /// says a write stopped at it and that no finalize carried: its host is
 /// marked. One that says it was carried is of a host whose mark was taken
 /// off with the group that put it so.
-fn stopped_before(view: LigninView<'_>, prefix: [u8; 32]) -> Result<bool, Error> {
+pub(super) fn stopped_before(view: LigninView<'_>, prefix: [u8; 32]) -> Result<bool, Error> {
     let handle = LigninNodeStore::read_only(view, LigninSubtree::alone(prefix));
     match handle.meta().get(BOUNDARY_KEY).value? {
         Some(held) => {

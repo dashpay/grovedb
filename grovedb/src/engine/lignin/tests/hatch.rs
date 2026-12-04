@@ -310,6 +310,7 @@ fn bake_and_apply<S: Hatched, T: Hatched>() -> Flow {
         .replace_subtree_root(&POOL, NOTES, loaded.element, loaded.root, Some(&tx), v)
         .unwrap()
         .expect("the element of the notes");
+    target.db.finalize(&tx, v).unwrap().expect("the finalize");
     target.db.commit_transaction(tx).unwrap().expect("a commit");
 
     // The target is the source.
@@ -914,6 +915,7 @@ fn a_load_beside_a_writer_of_its_subtree<E: Hatched>() -> (Result<(), crate::Err
     let loaded = (target.db)
         .load_subtree(ROOT, COUNTED, &dump[..], None, v)
         .expect("a load beside the transaction");
+    target.db.finalize(&tx, v).unwrap().expect("the finalize");
     let committed = target.db.commit_transaction(tx).unwrap();
     let nodes = records_of(&target.db, None);
     if committed.is_err() {

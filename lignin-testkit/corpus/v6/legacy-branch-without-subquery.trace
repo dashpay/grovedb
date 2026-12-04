@@ -1,0 +1,119 @@
+lignin-golden-trace 1
+name legacy-branch-without-subquery
+seed 0x0
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload legacy-branch-without-subquery
+cff5creb64
+  step 0
+  # Write(Insert { path: [], key: [116, 111, 112], element: tree: None })
+  cost seeks=3 loaded=0 added=113 replaced=0 removed=- hashes=3 sinsemilla=0
+  root bc7e7e6ba01aa5da8673cb316923855d015ac4198ef19223380b58a72def3171
+ca859
+  step 1
+  # Write(Insert { path: [[116, 111, 112]], key: [105, 110, 100, 101, 120], element: tree: None })
+  cost seeks=1 loaded=0 added=117 replaced=0 removed=- hashes=6 sinsemilla=0
+c7124
+  step 2
+  # Write(Insert { path: [[116, 111, 112]], key: [111, 116, 104, 101, 114], element: tree: None })
+  cost seeks=3 loaded=70 added=117 replaced=79 removed=- hashes=8 sinsemilla=0
+c14e5
+  step 3
+  # Write(Insert { path: [[116, 111, 112], [111, 116, 104, 101, 114]], key: [97], element: item: [hex: 6120726f..74726565, str: a row of another tree] })
+  cost seeks=1 loaded=0 added=161 replaced=0 removed=- hashes=5 sinsemilla=0
+cfc0a
+  step 4
+  # Write(Insert { path: [[116, 111, 112], [111, 116, 104, 101, 114]], key: [98], element: item: [hex: 6f6e6520..6d6f7265, str: one more] })
+  cost seeks=3 loaded=91 added=148 replaced=127 removed=- hashes=7 sinsemilla=0
+c9f51
+  step 5
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120]], key: [107, 48], element: tree: None })
+  cost seeks=1 loaded=0 added=111 replaced=0 removed=- hashes=6 sinsemilla=0
+c1641
+  step 6
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120]], key: [107, 49], element: tree: None })
+  cost seeks=3 loaded=70 added=111 replaced=76 removed=- hashes=8 sinsemilla=0
+c20fc
+  step 7
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 49]], key: [100, 48], element: item: [hex: 760100, str: v\u{1}\u{0}] })
+  cost seeks=1 loaded=0 added=145 replaced=0 removed=- hashes=5 sinsemilla=0
+c8dbc
+  step 8
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 49]], key: [100, 49], element: item: [hex: 760101, str: v\u{1}\u{1}] })
+  cost seeks=3 loaded=73 added=145 replaced=110 removed=- hashes=7 sinsemilla=0
+c24af
+  step 9
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120]], key: [107, 50], element: tree: None })
+  cost seeks=5 loaded=178 added=111 replaced=152 removed=- hashes=10 sinsemilla=0
+c20fc
+  step 10
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 50]], key: [100, 48], element: item: [hex: 760200, str: v\u{2}\u{0}] })
+  cost seeks=1 loaded=0 added=145 replaced=0 removed=- hashes=5 sinsemilla=0
+c8dbc
+  step 11
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 50]], key: [100, 49], element: item: [hex: 760201, str: v\u{2}\u{1}] })
+  cost seeks=3 loaded=73 added=145 replaced=110 removed=- hashes=7 sinsemilla=0
+cddaf
+  step 12
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120]], key: [107, 51], element: tree: None })
+  cost seeks=5 loaded=216 added=111 replaced=152 removed=- hashes=10 sinsemilla=0
+c20fc
+  step 13
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 51]], key: [100, 48], element: item: [hex: 760300, str: v\u{3}\u{0}] })
+  cost seeks=1 loaded=0 added=145 replaced=0 removed=- hashes=5 sinsemilla=0
+c8dbc
+  step 14
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 51]], key: [100, 49], element: item: [hex: 760301, str: v\u{3}\u{1}] })
+  cost seeks=3 loaded=73 added=145 replaced=110 removed=- hashes=7 sinsemilla=0
+cda3a
+  step 15
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120]], key: [107, 52], element: tree: None })
+  cost seeks=7 loaded=324 added=111 replaced=228 removed=- hashes=12 sinsemilla=0
+c20fc
+  step 16
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 52]], key: [100, 48], element: item: [hex: 760400, str: v\u{4}\u{0}] })
+  cost seeks=1 loaded=0 added=145 replaced=0 removed=- hashes=5 sinsemilla=0
+c8dbc
+  step 17
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 52]], key: [100, 49], element: item: [hex: 760401, str: v\u{4}\u{1}] })
+  cost seeks=3 loaded=73 added=145 replaced=110 removed=- hashes=7 sinsemilla=0
+c03df
+  step 18
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120]], key: [107, 53], element: tree: None })
+  cost seeks=9 loaded=432 added=111 replaced=304 removed=- hashes=14 sinsemilla=0
+c20fc
+  step 19
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 53]], key: [100, 48], element: item: [hex: 760500, str: v\u{5}\u{0}] })
+  cost seeks=1 loaded=0 added=145 replaced=0 removed=- hashes=5 sinsemilla=0
+c8dbc
+  step 20
+  # Write(Insert { path: [[116, 111, 112], [105, 110, 100, 101, 120], [107, 53]], key: [100, 49], element: item: [hex: 760501, str: v\u{5}\u{1}] })
+  cost seeks=3 loaded=73 added=145 replaced=110 removed=- hashes=7 sinsemilla=0
+finalize c4589r9067
+cb7ddr9067
+  step 21
+  # Commit
+  finalize cost seeks=22 loaded=1258 added=0 replaced=615 removed=- hashes=40 sinsemilla=0
+  finalize root 8bf11da6508ae7cee64a69b927127571b4db0a42b81d714fc3e4ec22f36b686c
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 8bf11da6508ae7cee64a69b927127571b4db0a42b81d714fc3e4ec22f36b686c
+c4d22v2696q90d8pda5d
+  step 22
+  # Read(PathQuery { query: PathQuery { path: [[116, 111, 112], [105, 110, 100, 101, 120]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: Some(Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_… (749 characters)
+  cost seeks=24 loaded=3505 added=0 replaced=0 removed=- hashes=4 sinsemilla=0
+  result elements
+  rows 7
+  row 746f70/696e646578/6b31 6430 000376010000
+  row 746f70/696e646578/6b31 6431 000376010100
+  row 746f70/696e646578/6b32 6430 000376020000
+  row 746f70/696e646578/6b32 6431 000376020100
+  row 746f70/696e646578 6b33 020102643000
+  row 746f70/696e646578 6b34 020102643000
+  row 746f70/696e646578 6b35 020102643000
+  skipped 0
+  prove-cost seeks=16 loaded=1519 added=0 replaced=0 removed=- hashes=13 sinsemilla=0
+  proof 578 0100300403746f700009020105696e64657800a82da448e70ac6f044c9880e3b6111df8dbd73c05c2bb62295b3ae78cee3a6b50103746f7000510405696e64657800060201026b3300e126f66d78ea6c161da8a9531e7594ee5395bcacfd128754439164a27a008043018294b8fb5b1ad0da0ce57da203e0dd0e6f55d76a3cf5eb174f2aba8f509edcac110105696e64657800fb016d04026b300003020000651929e1747381a16157515e5447625502f3a79843859a0a929d24c605c0b23a04026b310006020102643000e57d40d9e098d58c1b024c31267e10c6e71c614103c1b4da27de34c541223cb31004026b320006020102643000f9866ec03ff22cd3ffc97bbb560af35310bda02ad76479dceec055baa41a9323111c026b3300060201026430005c2e42e1a96a4a4ac7492dd5ce42b167a3c561609f72094e4e615f07724e6b68005d55dc073df1ae4bab729b2b8d23f2a649b46389dd6ab062a3e61ce4edd8e69c101c026b3400060201026430007292d7ce75932f19ade7cc27a2f8b54f51786245bc5ecacc774a177de34c360b002da2ec07fcedbe6e486a2491eacb0a79df416f49150cbae03008531a3bce605e1c026b350006020102643000f47740999af109ba7fc9e3a35afb4036514cf8cf895fc5c2b0641df6890dcc06009a45c2dd60ef351c5763b75e1affc4889aba13ceb036165b69e2c953ec3369ef111102026b3100190302643000060003760100000302643100060003760101001100026b3200190302643000060003760200000302643100060003760201001100
+  verification verified
+stream 23 4ba891c35e8c1a6253d29411f4cafd353ac4ca90ddbcc43c29fc2768ff26668f
+tally failed=0 unproved=0 unverified=0
+end 23 72ae783131d01b2a7067da595840df2bf0589cea143b374e04d31a50367d706f

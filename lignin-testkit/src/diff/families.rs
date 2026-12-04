@@ -326,7 +326,8 @@ use super::state::{
 };
 use crate::golden::step::{Outcome, Proof, Proved, Step, Value, Verification};
 use crate::workload::{
-    BatchOp, Db, Op, Path, Prove, Read, StreamEngine, TransactionOp, TreeRead, Tx, Write,
+    stop_points, BatchOp, Db, Op, Path, Prove, Read, StreamEngine, TransactionOp, TreeRead, Tx,
+    Write,
 };
 
 /// A named open difference.
@@ -1031,7 +1032,14 @@ fn written_subtrees(op: &Op, taken: bool) -> Vec<Path> {
 
 /// Whether `transaction` reads in `db` a tree at `place` that keeps a
 /// Merk and whose element names a root: the tree a batch of grove
-/// version 4 or 5 looks through before it removes it.
+/// version 4 or later looks through before it removes it.
+///
+/// On a grove version whose writes stop at a stop point the element of a
+/// tree is behind from a write that stopped at the tree until the
+/// finalize, and GroveDB asks the tree itself whether it holds a node
+/// (`stop-points.md`, "What a host names is asked of the boundary"). So
+/// it is asked here: whether the tree is empty, as the transaction reads
+/// it.
 fn names_a_root_in_a_merk<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
@@ -1050,10 +1058,19 @@ fn names_a_root_in_a_merk<'db, E: StreamEngine>(
             grove_version,
         )
         .value;
-    element.is_ok_and(|tree| {
-        let root = tree.root_key_and_tree_type();
-        !tree.uses_non_merk_data_storage() && root.is_some_and(|(root, _)| root.is_some())
-    })
+    let Ok(tree) = element else {
+        return false;
+    };
+    let root = tree.root_key_and_tree_type();
+    if tree.uses_non_merk_data_storage() || root.is_none() {
+        return false;
+    }
+    if !stop_points::writes_stop(grove_version).unwrap_or(false) {
+        return root.is_some_and(|(root, _)| root.is_some());
+    }
+    let place: Vec<Vec<u8>> = place.to_vec();
+    let empty = db.is_empty_tree(place.as_slice(), Some(transaction), grove_version);
+    empty.value.is_ok_and(|empty| !empty)
 }
 
 fn read_places(read: &Read, places: &mut Vec<Path>) {
@@ -4238,6 +4255,7 @@ mod tests {
     fn a_cost_is_of_the_family_by_the_seeks_the_bytes_loaded_and_the_subtrees_opened() {
         let step = |seeks: u32, loaded: u64, hashes: u32, removed: u32| {
             Step {
+            before: Vec::new(),
             cost: OperationCost {
                 seek_count: seeks,
                 storage_loaded_bytes: loaded,
@@ -5349,8 +5367,9 @@ mod tests {
             // What the reference kept there are items: the look opens no
             // subtree more for them.
             assert_eq!(asked_of(&delete(b"other")).path_hashes, 0, "{number}");
+            // From grove version 4 on: the later ones look as it does.
             let expected = |tree: &[u8]| match number {
-                4 | 5 => vec![path(&[b"p", tree])],
+                4.. => vec![path(&[b"p", tree])],
                 _ => Vec::new(),
             };
             assert_eq!(asked(&delete(b"other")), expected(b"other"), "{number}");
@@ -5392,7 +5411,7 @@ mod tests {
                 key: b"p".to_vec(),
             }]);
             let the_tree_above = match number {
-                4 | 5 => vec![path(&[b"p"])],
+                4.. => vec![path(&[b"p"])],
                 _ => Vec::new(),
             };
             assert_eq!(asked(&above), the_tree_above, "{number}");

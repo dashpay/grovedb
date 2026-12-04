@@ -13,6 +13,13 @@
 //! A replay runs the same operations again and compares. It is green when
 //! every one of those values is the same, on any engine and at any commit.
 //!
+//! On a grove version whose writes stop at a stop point, which grove
+//! version 6 is, a root hash is to be had only of a transaction that is
+//! finalized. There the [`Runner`](run::Runner) finalizes as an application
+//! does, by one rule for every engine, and a trace also records each
+//! finalize it made, with its cost and the root hash after it
+//! ([`step::Before`]; the rules are in [`run`]).
+//!
 //! # What is recorded
 //!
 //! [`plan`] lists the traces. A trace is one database: the operation streams

@@ -44,6 +44,7 @@ use grovedb_merk::element::{
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::{
+    carrying,
     moves::filled,
     nested::{assert_same, check, made_by, number, on_both_engines, open, segments, Log, KINDS},
     LigninEngine,
@@ -151,8 +152,14 @@ impl<'db, 'a, 'l, E: Engine> Calls<'db, 'a, 'l, E> {
         }
     }
 
-    /// The root hash as the history's transaction reads it.
+    /// The root hash as the history's transaction reads it. A transaction
+    /// is finalized before its root hash is read, which a grove version
+    /// whose writes stop asks for and which does nothing on one whose
+    /// writes carry to the root of the grove.
     pub(super) fn root(&mut self) {
+        if let Some(transaction) = self.through {
+            (self.db.finalize(transaction, self.version).unwrap()).expect("the finalize");
+        }
         let root = self.db.root_hash(self.through, self.version);
         self.log.answer("root".to_owned(), root);
     }
@@ -1969,14 +1976,15 @@ fn lignindb_does_not_yet_read_what_rocksdb_reads_where_a_tree_was_written_over()
 ///
 /// Gives the answer of the batch, that of the batch made again through
 /// the same transaction where the first was refused as a conflict, that
-/// of the commit, and whether the deleted element and the batch's own are
-/// read afterwards.
+/// of the finalize, that of the commit, and whether the deleted element
+/// and the batch's own are read afterwards.
 fn taken_between<E: Engine>(
     dir: &Path,
     version: &'static GroveVersion,
 ) -> (
     Result<(), Error>,
     Option<Result<(), Error>>,
+    Result<(), Error>,
     Result<(), Error>,
     [bool; 2],
 ) {
@@ -2017,17 +2025,19 @@ fn taken_between<E: Engine>(
         read.unwrap().expect("a read through the transaction");
         (db.apply_batch(vec![numbered(8)], None, Some(&transaction), version)).unwrap()
     });
+    let finalized = db.finalize(&transaction, version).unwrap();
     let committed = db.commit_transaction(transaction).unwrap();
     let read = [7, 8].map(|n: u8| db.get(held, &[n], None, version).unwrap().is_ok());
     db.flush().expect("a flush");
-    (applied, again, committed, read)
+    (applied, again, finalized, committed, read)
 }
 
 #[test]
 fn a_commit_that_takes_a_value_a_batch_keeps_is_a_conflict_at_the_batch() {
     for version in GROVE_VERSIONS.iter() {
         let dir = tempfile::tempdir().expect("a directory");
-        let (applied, again, committed, read) = taken_between::<LigninEngine>(dir.path(), version);
+        let (applied, again, finalized, committed, read) =
+            taken_between::<LigninEngine>(dir.path(), version);
         // The batch is refused as a commit that lost is, and the same
         // batch made again is taken: the delete stands, and the write.
         let refused = applied.expect_err("the batch is refused");
@@ -2035,20 +2045,41 @@ fn a_commit_that_takes_a_value_a_batch_keeps_is_a_conflict_at_the_batch() {
         let conflict = grovedb_storage::error::CommitError::Conflict;
         assert_eq!(refused.commit_error(), Some(conflict));
         assert!(matches!(again, Some(Ok(()))), "{again:?}");
+        assert!(finalized.is_ok(), "{finalized:?}");
         assert!(committed.is_ok(), "{committed:?}");
         assert_eq!(read, [false, true]);
         check(dir.path(), version);
-        // RocksDB takes the batch and the commit: the transaction wrote
-        // its records after the commit outside, which is not a conflict
-        // there, and the deleted element is back.
         #[cfg(feature = "rocksdb_storage")]
         {
             let dir = tempfile::tempdir().expect("a directory");
-            let (applied, again, committed, read) =
+            let (applied, again, finalized, committed, read) =
                 taken_between::<crate::RocksDbEngine>(dir.path(), version);
+            // RocksDB takes the batch: the transaction wrote its records
+            // after the commit outside, which is not a conflict there.
             assert!(applied.is_ok() && again.is_none(), "{applied:?}");
-            assert!(committed.is_ok(), "{committed:?}");
-            assert_eq!(read, [true, true]);
+            if carrying().any(|carries| carries.protocol_version == version.protocol_version) {
+                // A batch that carries wrote every Merk up to the root of
+                // the grove over what the commit outside left, so its
+                // commit is taken too, and the deleted element is back.
+                assert!(finalized.is_ok(), "{finalized:?}");
+                assert!(committed.is_ok(), "{committed:?}");
+                assert_eq!(read, [true, true]);
+            } else {
+                // A batch that stops left the tree at its stop point when
+                // its first segment paused, before its caller made the
+                // commit outside. That commit wrote the element of the
+                // tree, so the finalize finds the host written beside the
+                // transaction and is the conflict (`stop-points.md`,
+                // section 6). The transaction does not commit: the delete
+                // stands, and the batch's own element is not written.
+                let refused = finalized.expect_err("the finalize is the conflict");
+                assert!(refused.is_commit_conflict(), "{refused:?}");
+                assert!(
+                    matches!(committed, Err(Error::NotFinalized(_))),
+                    "{committed:?}"
+                );
+                assert_eq!(read, [false, false]);
+            }
         }
     }
 }

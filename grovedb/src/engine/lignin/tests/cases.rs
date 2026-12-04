@@ -16,7 +16,7 @@
 
 use grovedb_path::SubtreePath;
 use grovedb_storage::{FlatStore, RawIterator};
-use grovedb_version::version::GroveVersion;
+use grovedb_version::version::{v5::GROVE_V5, GroveVersion};
 
 use crate::{
     engine::{Engine, SubtreeHandle},
@@ -381,10 +381,17 @@ pub(super) const B: &[u8] = b"B";
 pub(super) struct Grove<E: Engine> {
     pub(super) db: GroveDb<E>,
     pub(super) dir: tempfile::TempDir,
+    /// The grove version of its writes and its reads.
+    pub(super) version: &'static GroveVersion,
 }
 
 impl<E: Engine> Grove<E> {
     pub(super) fn new() -> Self {
+        Self::on(version())
+    }
+
+    /// The grove whose writes and reads are of the grove version given.
+    pub(super) fn on(version: &'static GroveVersion) -> Self {
         let dir = tempfile::tempdir().expect("a directory");
         let db = GroveDb::<E>::open_with_engine(dir.path()).expect("a database");
         for tree in [A, B] {
@@ -394,12 +401,12 @@ impl<E: Engine> Grove<E> {
                 Element::empty_tree(),
                 None,
                 None,
-                version(),
+                version,
             )
             .unwrap()
             .expect("a tree under the root");
         }
-        Self { dir, db }
+        Self { dir, db, version }
     }
 
     /// Inserts the item `key` into the tree `tree`, with its key as its
@@ -412,7 +419,7 @@ impl<E: Engine> Grove<E> {
     ) -> Result<(), Error> {
         let item = Element::new_item(key.to_vec());
         self.db
-            .insert([tree].as_ref(), key, item, None, transaction, version())
+            .insert([tree].as_ref(), key, item, None, transaction, self.version)
             .unwrap()
     }
 
@@ -433,7 +440,7 @@ impl<E: Engine> Grove<E> {
         transaction: TransactionArg<'db, '_, E>,
     ) -> bool {
         match (self.db)
-            .get([tree].as_ref(), key, transaction, version())
+            .get([tree].as_ref(), key, transaction, self.version)
             .unwrap()
         {
             Ok(found) => {
@@ -452,8 +459,17 @@ impl<E: Engine> Grove<E> {
         }
     }
 
+    /// Commits `transaction`, finalized first. A finalize does nothing on a
+    /// grove version whose writes carry to the root of the grove, and on
+    /// one whose writes stop a commit is refused without it. Where the
+    /// finalize meets a commit beside the transaction, it is the conflict
+    /// and the transaction is not committed.
     pub(super) fn commit<'db>(&'db self, transaction: E::Transaction<'db>) -> &'static str {
-        outcome(self.db.commit_transaction(transaction).unwrap())
+        match self.db.finalize(&transaction, self.version).unwrap() {
+            Ok(()) => outcome(self.db.commit_transaction(transaction).unwrap()),
+            Err(error) if error.is_commit_conflict() => "Conflict at the finalize",
+            Err(error) => panic!("a finalize failed with no conflict: {error}"),
+        }
     }
 
     fn put_aux<'db>(&'db self, key: &[u8], transaction: TransactionArg<'db, '_, E>) {
@@ -465,10 +481,27 @@ impl<E: Engine> Grove<E> {
 
 /// The cases of section 16.4 but for `B8`, the trace of section 14.3,
 /// each with what GroveDB on the engine `E` gave.
+///
+/// The table was recorded of writes that carry every Merk they change
+/// to the root of the grove, and a case such as `B1` is a conflict
+/// because both writers rewrote the root Merk. So the cases are made on
+/// `GROVE_V5`, by name. What a transaction meets where its writes stop
+/// is in `docs/lignindb/stop-points.md`, section 6, and
+/// [`grove_cases_on`] with [`GROVE_THAT_STOPS`] holds the same cases
+/// there.
 pub(super) fn grove_cases<E: Engine>() -> Vec<(&'static str, String)> {
+    grove_cases_on::<E>(&GROVE_V5)
+}
+
+/// The cases of [`grove_cases`], with every write and read of the grove
+/// version given. A transaction is finalized before its commit
+/// ([`Grove::commit`]).
+pub(super) fn grove_cases_on<E: Engine>(
+    version: &'static GroveVersion,
+) -> Vec<(&'static str, String)> {
     let mut seen = Vec::new();
     let mut case = |name: &'static str, run: &dyn Fn(&Grove<E>) -> String| {
-        seen.push((name, run(&Grove::new())));
+        seen.push((name, run(&Grove::on(version))));
     };
 
     case("B1", &|grove| {
@@ -595,7 +628,7 @@ pub(super) fn grove_cases<E: Engine>() -> Vec<(&'static str, String)> {
         let t = grove.db.start_transaction();
         let item = Element::new_item(b"a1".to_vec());
         let inserted = (grove.db)
-            .insert_if_not_exists([A].as_ref(), b"a1", item, Some(&t), version())
+            .insert_if_not_exists([A].as_ref(), b"a1", item, Some(&t), grove.version)
             .unwrap()
             .expect("a conditional insert");
         grove.insert(B, b"b1", None);
@@ -613,7 +646,7 @@ pub(super) fn grove_cases<E: Engine>() -> Vec<(&'static str, String)> {
         let t = grove.db.start_transaction();
         let item = Element::new_item(b"a1".to_vec());
         let (changed, _) = (grove.db)
-            .insert_if_changed_value([A].as_ref(), b"a1", item, Some(&t), version())
+            .insert_if_changed_value([A].as_ref(), b"a1", item, Some(&t), grove.version)
             .unwrap()
             .expect("a conditional insert");
         grove.insert(B, b"b1", None);
@@ -623,7 +656,7 @@ pub(super) fn grove_cases<E: Engine>() -> Vec<(&'static str, String)> {
         grove.insert(A, b"a1", None);
         let t = grove.db.start_transaction();
         (grove.db)
-            .delete([A].as_ref(), b"a1", None, Some(&t), version())
+            .delete([A].as_ref(), b"a1", None, Some(&t), grove.version)
             .unwrap()
             .expect("a delete");
         grove.insert(B, b"b1", None);
@@ -632,7 +665,7 @@ pub(super) fn grove_cases<E: Engine>() -> Vec<(&'static str, String)> {
     case("B22", &|grove| {
         let t = grove.db.start_transaction();
         let deleted = (grove.db)
-            .delete([A].as_ref(), b"nope", None, Some(&t), version())
+            .delete([A].as_ref(), b"nope", None, Some(&t), grove.version)
             .unwrap();
         assert!(deleted.is_err(), "the delete of a key that is not there");
         grove.insert(B, b"b1", None);
@@ -663,5 +696,41 @@ pub(super) const GROVE: &[(&str, &str)] = &[
     ("B19", "Conflict"),
     ("B20", "changed: false, OK"),
     ("B21", "Conflict"),
+    ("B22", "delete failed, OK"),
+];
+
+/// What GroveDB gives on every engine for the same cases on a grove
+/// version whose writes stop (`docs/lignindb/stop-points.md`, section 6),
+/// with each transaction finalized before its commit.
+///
+/// Seven differ from [`GROVE`]. The conflict rule reaches less far: a
+/// write that stops rewrites nothing above its stop point, so a commit
+/// beside the transaction that changes another Merk writes no key the
+/// transaction wrote, and `B1`, `B7`, `B19` and `B21` commit, as does the
+/// second transaction of `B9`. And where a commit beside the transaction
+/// wrote the host of a subtree the transaction stopped at, the finalize
+/// finds the host written and is the conflict, before the commit: `B14`
+/// and `B17`.
+pub(super) const GROVE_THAT_STOPS: &[(&str, &str)] = &[
+    ("B1", "OK"),
+    ("B2", "OK, both present: true"),
+    ("B3", "OK"),
+    ("B4", "OK"),
+    ("B5", "found, OK"),
+    ("B6", "OK"),
+    ("B7", "OK"),
+    ("B9", "OK, OK"),
+    ("B10", "OK, OK"),
+    ("B11", "snapshot: not found, none: found"),
+    ("B12", "none: not found, T: found"),
+    ("B13", "refused"),
+    ("B14", "Conflict at the finalize"),
+    ("B15", "Conflict"),
+    ("B16", "found, OK"),
+    ("B17", "Conflict at the finalize"),
+    ("B18", "inserted: false, OK"),
+    ("B19", "OK"),
+    ("B20", "changed: false, OK"),
+    ("B21", "OK"),
     ("B22", "delete failed, OK"),
 ];

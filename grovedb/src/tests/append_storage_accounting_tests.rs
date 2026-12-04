@@ -43,7 +43,7 @@ use grovedb_merk::{
     tree_type::TreeType,
 };
 use grovedb_version::version::{
-    v1::GROVE_V1, v2::GROVE_V2, v3::GROVE_V3, v4::GROVE_V4, GroveVersion,
+    v1::GROVE_V1, v2::GROVE_V2, v3::GROVE_V3, v4::GROVE_V4, v5::GROVE_V5, GroveVersion,
 };
 
 use crate::{
@@ -51,7 +51,10 @@ use crate::{
         estimated_costs::EstimatedCostsType::{AverageCaseCostsType, WorstCaseCostsType},
         KeyInfoPath, QualifiedGroveDbOp,
     },
-    tests::{common::EMPTY_PATH, make_empty_grovedb, TempGroveDb},
+    tests::{
+        common::{average_case_of_the_finalize_after, EMPTY_PATH},
+        make_empty_grovedb, TempGroveDb,
+    },
     Element, GroveDb,
 };
 
@@ -592,7 +595,20 @@ fn bulk_op(value: Vec<u8>) -> QualifiedGroveDbOp {
 }
 
 /// Average-case estimate with the bulk tree's own layer declared as
-/// `TreeType::BulkAppendTree(chunk_power)` (or not, when `None`).
+/// `TreeType::BulkAppendTree(chunk_power)` (or not, when `None`), of a batch
+/// that is given no transaction.
+///
+/// Such a batch finalizes itself before it commits. On a grove version whose
+/// writes stop it is charged its write and the finalize after it, where the
+/// estimate of a batch is of the write alone, so the estimate of the
+/// finalize is added: the append stopped at the tree, and the finalize
+/// carries the tree into the root Merk. On grove versions 1 to 5 the batch
+/// carries to the root of the grove itself and its estimate has every
+/// level, so nothing is added.
+///
+/// The worst case of the test is told no tree type, and has every level
+/// up to the root of the grove on every grove version: it is held over the
+/// write and its finalize as it is.
 fn bulk_average_case_estimate(
     ops: Vec<QualifiedGroveDbOp>,
     declared_chunk_power: Option<u8>,
@@ -618,8 +634,8 @@ fn bulk_average_case_estimate(
             },
         );
     }
-    GroveDb::estimated_case_operations_for_batch(
-        AverageCaseCostsType(paths),
+    let mut average = GroveDb::estimated_case_operations_for_batch(
+        AverageCaseCostsType(paths.clone()),
         ops,
         None,
         |_cost, _old_flags, _new_flags| Ok(false),
@@ -627,7 +643,9 @@ fn bulk_average_case_estimate(
         grove_version,
     )
     .cost_as_result()
-    .expect("average case estimate for BulkAppend")
+    .expect("average case estimate for BulkAppend");
+    average += average_case_of_the_finalize_after(&[b"bulk"], &paths, grove_version);
+    average
 }
 
 fn bulk_worst_case_estimate(
@@ -650,8 +668,11 @@ fn bulk_worst_case_estimate(
 
 /// Seed `seed` values into a fresh chunk_power-4 bulk tree, then apply
 /// `last` as its own batch and return that batch's actual cost.
-fn bulk_compaction_actual(seed: Vec<Vec<u8>>, last: Vec<u8>) -> OperationCost {
-    let grove_version = GroveVersion::latest();
+fn bulk_compaction_actual(
+    seed: Vec<Vec<u8>>,
+    last: Vec<u8>,
+    grove_version: &GroveVersion,
+) -> OperationCost {
     let db = make_empty_grovedb();
     db.insert(
         EMPTY_PATH,
@@ -682,14 +703,25 @@ fn bulk_compaction_actual(seed: Vec<Vec<u8>>, last: Vec<u8>) -> OperationCost {
 /// dominate it without any epoch-sized term.
 #[test]
 fn bulk_append_estimates_dominate_actual_compaction_with_variable_sizes() {
-    let grove_version = GroveVersion::latest();
+    // Grove version 5 by name, whose writes carry to the root of the grove,
+    // and the latest.
+    for grove_version in [&GROVE_V5, GroveVersion::latest()] {
+        the_estimates_dominate_the_compaction(grove_version);
+    }
+}
+
+/// The two compactions on one grove version.
+fn the_estimates_dominate_the_compaction(grove_version: &GroveVersion) {
     const BIG: usize = 10 * 1024;
 
     // Fifteen 10 KiB values, then a 16-byte overflow value that compacts
     // them: the 16-byte op is charged its own bytes, not the 150 KiB blob.
     let small = vec![9u8; 16];
-    let actual_mixed =
-        bulk_compaction_actual((0..15u8).map(|i| vec![i; BIG]).collect(), small.clone());
+    let actual_mixed = bulk_compaction_actual(
+        (0..15u8).map(|i| vec![i; BIG]).collect(),
+        small.clone(),
+        grove_version,
+    );
     assert!(
         (actual_mixed.storage_cost.replaced_bytes as usize) < BIG,
         "the blob is prepaid; the compacting op is charged its own churn only: {actual_mixed:?}"
@@ -711,8 +743,11 @@ fn bulk_append_estimates_dominate_actual_compaction_with_variable_sizes() {
     // Sixteen same-size values: the declared average-case estimate is an
     // upper bound of the compaction, and the worst case still dominates.
     let big = vec![15u8; BIG];
-    let actual_same =
-        bulk_compaction_actual((0..15u8).map(|i| vec![i; BIG]).collect(), big.clone());
+    let actual_same = bulk_compaction_actual(
+        (0..15u8).map(|i| vec![i; BIG]).collect(),
+        big.clone(),
+        grove_version,
+    );
     let average_declared = bulk_average_case_estimate(
         vec![bulk_op(big.clone())],
         Some(4),

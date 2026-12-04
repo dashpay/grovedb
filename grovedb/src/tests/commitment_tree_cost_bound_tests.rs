@@ -37,14 +37,17 @@ use grovedb_merk::{
     },
     tree_type::TreeType,
 };
-use grovedb_version::version::GroveVersion;
+use grovedb_version::version::{v5::GROVE_V5, GroveVersion};
 
 use crate::{
     batch::{
         estimated_costs::EstimatedCostsType::{AverageCaseCostsType, WorstCaseCostsType},
         KeyInfoPath, QualifiedGroveDbOp,
     },
-    tests::{common::EMPTY_PATH, make_empty_grovedb},
+    tests::{
+        common::{average_case_of_the_finalize_after, EMPTY_PATH},
+        make_empty_grovedb,
+    },
     Element, GroveDb,
 };
 
@@ -96,6 +99,21 @@ fn try_average_case_estimate(
     declared_chunk_power: Option<u8>,
     grove_version: &GroveVersion,
 ) -> Result<OperationCost, crate::Error> {
+    GroveDb::estimated_case_operations_for_batch(
+        AverageCaseCostsType(average_case_layers(declared_chunk_power)),
+        ops,
+        None,
+        |_cost, _old_flags, _new_flags| Ok(false),
+        |_flags, _removed_key_bytes, _removed_value_bytes| Ok((NoStorageRemoval, NoStorageRemoval)),
+        grove_version,
+    )
+    .cost_as_result()
+}
+
+/// The layers [`try_average_case_estimate`] is made with.
+fn average_case_layers(
+    declared_chunk_power: Option<u8>,
+) -> HashMap<KeyInfoPath, EstimatedLayerInformation> {
     let mut paths = HashMap::new();
     paths.insert(
         KeyInfoPath(vec![]),
@@ -115,15 +133,41 @@ fn try_average_case_estimate(
             },
         );
     }
-    GroveDb::estimated_case_operations_for_batch(
-        AverageCaseCostsType(paths),
-        ops,
-        None,
-        |_cost, _old_flags, _new_flags| Ok(false),
-        |_flags, _removed_key_bytes, _removed_value_bytes| Ok((NoStorageRemoval, NoStorageRemoval)),
+    paths
+}
+
+/// [`average_case_estimate_with_layers`] for a batch of appends to the tree
+/// at `pool` that is given no transaction, with the tree's layer declared.
+///
+/// Such a batch finalizes itself before it commits. On a grove version whose
+/// writes stop it is charged its write and the finalize after it, where the
+/// estimate of a batch is of the write alone, so the estimate of the
+/// finalize is added: the append stopped at the tree, and the finalize
+/// carries the tree into the root Merk. On grove versions 1 to 5 the batch
+/// carries to the root of the grove itself and its estimate has every
+/// level, so nothing is added.
+///
+/// The worst case of these tests is told no tree type, and has every level
+/// up to the root of the grove on every grove version: it is held over the
+/// write and its finalize as it is.
+fn average_case_estimate_with_its_finalize(
+    ops: Vec<QualifiedGroveDbOp>,
+    chunk_power: u8,
+    grove_version: &GroveVersion,
+) -> OperationCost {
+    let mut average = average_case_estimate_with_layers(ops, Some(chunk_power), grove_version);
+    average += average_case_of_the_finalize_after(
+        &[b"pool"],
+        &average_case_layers(Some(chunk_power)),
         grove_version,
-    )
-    .cost_as_result()
+    );
+    average
+}
+
+/// The grove versions an estimate is held over an append on: grove version
+/// 5 by name, whose writes carry to the root of the grove, and the latest.
+fn versions_of_a_sweep() -> [&'static GroveVersion; 2] {
+    [&GROVE_V5, GroveVersion::latest()]
 }
 
 /// Average-case estimate with the commitment tree's layer declared.
@@ -198,7 +242,13 @@ fn assert_estimates_dominate(
 /// boundaries (15, 31, 63, ...) that coincide with maximal ommer cascades.
 #[test]
 fn test_commitment_tree_insert_estimated_covers_actual_positions_chunk_power_4() {
-    let grove_version = GroveVersion::latest();
+    for grove_version in versions_of_a_sweep() {
+        every_position_is_covered(grove_version);
+    }
+}
+
+/// The sweep of chunk_power 4 on one grove version.
+fn every_position_is_covered(grove_version: &GroveVersion) {
     let db = make_empty_grovedb();
     const CHUNK_POWER: u8 = 4;
 
@@ -234,7 +284,7 @@ fn test_commitment_tree_insert_estimated_covers_actual_positions_chunk_power_4()
 
         let op = ct_op(next_index);
         let average =
-            average_case_estimate_with_layers(vec![op.clone()], Some(CHUNK_POWER), grove_version);
+            average_case_estimate_with_its_finalize(vec![op.clone()], CHUNK_POWER, grove_version);
         let worst = worst_case_estimate(vec![op.clone()], grove_version);
         let CostContext {
             value,
@@ -254,7 +304,13 @@ fn test_commitment_tree_insert_estimated_covers_actual_positions_chunk_power_4()
 /// can produce.
 #[test]
 fn test_commitment_tree_insert_estimated_covers_actual_epoch_boundary_chunk_power_11() {
-    let grove_version = GroveVersion::latest();
+    for grove_version in versions_of_a_sweep() {
+        the_epoch_boundary_is_covered(grove_version);
+    }
+}
+
+/// The epoch boundary of chunk_power 11 on one grove version.
+fn the_epoch_boundary_is_covered(grove_version: &GroveVersion) {
     let db = make_empty_grovedb();
     const CHUNK_POWER: u8 = 11;
     const EPOCH: u32 = 1 << CHUNK_POWER as u32;
@@ -279,7 +335,7 @@ fn test_commitment_tree_insert_estimated_covers_actual_epoch_boundary_chunk_powe
     for index in [EPOCH - 2, EPOCH - 1, EPOCH] {
         let op = ct_op(index);
         let average =
-            average_case_estimate_with_layers(vec![op.clone()], Some(CHUNK_POWER), grove_version);
+            average_case_estimate_with_its_finalize(vec![op.clone()], CHUNK_POWER, grove_version);
         let worst = worst_case_estimate(vec![op.clone()], grove_version);
         let CostContext {
             value,
@@ -298,7 +354,13 @@ fn test_commitment_tree_insert_estimated_covers_actual_epoch_boundary_chunk_powe
 /// position — the most expensive append such a tree can produce.
 #[test]
 fn test_commitment_tree_insert_declared_chunk_power_tightens_estimate() {
-    let grove_version = GroveVersion::latest();
+    for grove_version in versions_of_a_sweep() {
+        the_declared_chunk_power_tightens_the_estimate(grove_version);
+    }
+}
+
+/// The compaction append of chunk_power 4 on one grove version.
+fn the_declared_chunk_power_tightens_the_estimate(grove_version: &GroveVersion) {
     let db = make_empty_grovedb();
     const CHUNK_POWER: u8 = 4;
 
@@ -321,7 +383,7 @@ fn test_commitment_tree_insert_declared_chunk_power_tightens_estimate() {
 
     let op = ct_op(15);
     let declared =
-        average_case_estimate_with_layers(vec![op.clone()], Some(CHUNK_POWER), grove_version);
+        average_case_estimate_with_its_finalize(vec![op.clone()], CHUNK_POWER, grove_version);
     let worst = worst_case_estimate(vec![op.clone()], grove_version);
     let CostContext {
         value,
@@ -526,7 +588,13 @@ fn test_keyless_append_ops_still_estimate_as_free_before_v4() {
 /// allowance broke `estimated >= actual` on `storage_loaded_bytes`.
 #[test]
 fn test_commitment_tree_insert_estimated_covers_actual_with_large_flags() {
-    let grove_version = GroveVersion::latest();
+    for grove_version in versions_of_a_sweep() {
+        an_append_to_a_tree_with_large_flags_is_covered(grove_version);
+    }
+}
+
+/// The append to a tree with large flags on one grove version.
+fn an_append_to_a_tree_with_large_flags_is_covered(grove_version: &GroveVersion) {
     let db = make_empty_grovedb();
     const CHUNK_POWER: u8 = 4;
     const FLAGS_LEN: usize = 2000;
@@ -564,8 +632,8 @@ fn test_commitment_tree_insert_estimated_covers_actual_with_large_flags() {
             estimated_layer_sizes: AllItems(8, 312, None),
         },
     );
-    let average = GroveDb::estimated_case_operations_for_batch(
-        AverageCaseCostsType(paths),
+    let mut average = GroveDb::estimated_case_operations_for_batch(
+        AverageCaseCostsType(paths.clone()),
         vec![op.clone()],
         None,
         |_cost, _old_flags, _new_flags| Ok(false),
@@ -574,6 +642,10 @@ fn test_commitment_tree_insert_estimated_covers_actual_with_large_flags() {
     )
     .cost_as_result()
     .expect("expected average case costs with declared flags size");
+    // The append is given no transaction: where its write stops, it is
+    // charged the finalize that carries the tree and its flags into the
+    // root Merk as well, which the layer of the root Merk sizes.
+    average += average_case_of_the_finalize_after(&[b"pool"], &paths, grove_version);
 
     let worst = worst_case_estimate(vec![op.clone()], grove_version);
     let CostContext {

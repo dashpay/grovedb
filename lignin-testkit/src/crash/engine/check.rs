@@ -590,6 +590,7 @@ mod tests {
             let inserted = db.insert([tree].as_ref(), b"row", row, None, Some(&made), version);
             inserted.unwrap().expect("a row");
         }
+        db.finalize(&made, version).unwrap().expect("finalized");
         let first = grove::version_of(db) + 1;
         db.commit_transaction(made).unwrap().expect("committed");
         history.push(block(db, first, Made::Commit, places));
@@ -600,6 +601,7 @@ mod tests {
             let drop = db.drop_flat_subtree(root, tree, unchecked, Some(&dropped), version);
             drop.unwrap().expect("a drop");
         }
+        db.finalize(&dropped, version).unwrap().expect("finalized");
         let first = grove::version_of(db) + 1;
         db.commit_transaction(dropped).unwrap().expect("committed");
         history.push(block(db, first, Made::Commit, places));

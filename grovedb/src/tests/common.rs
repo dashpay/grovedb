@@ -1,13 +1,43 @@
 //! Common tests
 
+use std::collections::{HashMap, HashSet};
+
+use grovedb_costs::OperationCost;
+use grovedb_merk::estimated_costs::average_case_costs::EstimatedLayerInformation;
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 
 use super::{make_deep_tree, TempGroveDb, ANOTHER_TEST_LEAF, TEST_LEAF};
 use crate::{
-    bidirectional_references::BidirectionalReference, operations::proof::util::ProvedPathKeyValues,
-    reference_path::ReferencePathType, Element, Error,
+    batch::KeyInfoPath, bidirectional_references::BidirectionalReference,
+    operations::proof::util::ProvedPathKeyValues, reference_path::ReferencePathType, Element,
+    Error, GroveDb,
 };
+
+/// The average case of the finalize after a write that stopped at
+/// `stop_point`, as [`GroveDb::average_case_finalize`] gives it for the
+/// layers of `paths`, and no cost on a grove version whose writes carry to
+/// the root of the grove themselves.
+///
+/// A write that is given no transaction finalizes itself before it commits.
+/// On a grove version whose writes stop, what such a write is charged is
+/// the write and the finalize after it, and the estimate of a batch is of
+/// the write alone: a test that holds an estimate over that charge adds
+/// this to it. On grove versions 1 to 5 the estimate of a batch has every
+/// level up to the root of the grove, and there is no finalize to estimate.
+pub(crate) fn average_case_of_the_finalize_after(
+    stop_point: &[&[u8]],
+    paths: &HashMap<KeyInfoPath, EstimatedLayerInformation>,
+    grove_version: &GroveVersion,
+) -> OperationCost {
+    if !crate::propagation::writes_stop(grove_version).expect("the grove version has a model") {
+        return OperationCost::default();
+    }
+    let stop_point = KeyInfoPath::from_known_owned_path(stop_point.iter().map(|key| key.to_vec()));
+    GroveDb::average_case_finalize(&[stop_point], &HashSet::new(), paths, grove_version)
+        .cost_as_result()
+        .expect("the finalize is estimated")
+}
 
 /// Compare result tuples
 pub fn compare_result_tuples(
@@ -164,6 +194,9 @@ pub(crate) fn make_tree_with_bidi_references(version: &GroveVersion) -> TempGrov
     .unwrap()
     .unwrap();
 
+    db.finalize(&transaction, version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(transaction).unwrap().unwrap();
 
     db

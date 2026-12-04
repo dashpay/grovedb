@@ -18,7 +18,7 @@ use grovedb_version::version::GroveVersion;
 
 use super::{
     run::{Observed, Runner},
-    step::{Outcome, Step, TraceDigest, Value},
+    step::{BeforeKind, Outcome, Step, TraceDigest, Value},
     trace::{one_line, shortened, Detail, Entry, Segment, Tally, Trace},
     Error,
 };
@@ -259,11 +259,15 @@ fn traced<#[cfg(grovedb_engine_seam)] E: StreamEngine>(
             let observed = runner.step(&op)?;
             stream.update(&op);
             digest.update(&observed.step);
-            tally.failed += u64::from(observed.step.failed());
+            tally.failed += observed.step.failures();
             tally.unproved += u64::from(observed.step.unproved());
             tally.unverified += u64::from(observed.step.unverified());
             match stride {
-                None => entries.push(Entry::Step(observed.step.line())),
+                None => {
+                    let before = observed.step.before.iter();
+                    entries.extend(before.map(|before| Entry::Before(before.line())));
+                    entries.push(Entry::Step(observed.step.line()));
+                }
                 Some(stride) if digest.steps().is_multiple_of(stride.max(1)) => {
                     entries.push(checkpoint(&digest));
                     checkpointed = digest.steps();
@@ -341,6 +345,11 @@ fn quoted(op: &Op) -> String {
 /// a kind of its own too, and another when it names more than one epoch of
 /// one owner: a trace shows a refund, and one split across epochs, for each
 /// operation that makes one.
+///
+/// So is an operation before which the runner did something, by what it
+/// did: on a grove version whose writes stop, a trace shows a finalize
+/// before a commit, a first application that was refused and a commit
+/// before a move, for each operation that has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Kind {
     op: Discriminant<Op>,
@@ -349,6 +358,7 @@ struct Kind {
     step: Option<Discriminant<TransactionOp>>,
     record: Option<&'static str>,
     refund: Refund,
+    before: [bool; 3],
 }
 
 /// How a cost names the bytes an operation freed.
@@ -400,6 +410,12 @@ impl Kind {
                 _ => None,
             },
             refund: Refund::of(&step.cost),
+            before: [
+                BeforeKind::Refused,
+                BeforeKind::Finalize,
+                BeforeKind::Commit,
+            ]
+            .map(|kind| step.before.iter().any(|before| before.kind == kind)),
         }
     }
 }
@@ -588,27 +604,191 @@ mod tests {
         assert_eq!(on(Engine::LigninDb), rocksdb);
     }
 
+    /// A stream in which LigninDB refuses a move that RocksDB takes, on a
+    /// grove version whose writes stop: a block writes into a tree inside
+    /// a subtree and then moves that subtree. A write stopped under the
+    /// moved subtree, so one of its elements was behind in the
+    /// transaction.
+    #[cfg(grovedb_engine_seam)]
+    fn a_move_after_a_write_under_it() -> Vec<Op> {
+        let insert = |path: &[&[u8]], key: &[u8], element: Element| {
+            Op::Write(Write::Insert {
+                path: path.iter().map(|segment| segment.to_vec()).collect(),
+                key: key.to_vec(),
+                element,
+            })
+        };
+        vec![
+            insert(&[], b"t", Element::empty_tree()),
+            insert(&[b"t"], b"a", Element::empty_tree()),
+            insert(&[b"t", b"a"], b"inner", Element::empty_tree()),
+            Op::Commit,
+            insert(
+                &[b"t", b"a", b"inner"],
+                b"k",
+                Element::new_item(b"one".to_vec()),
+            ),
+            Op::Batch(vec![BatchOp::Move {
+                path: vec![b"t".to_vec()],
+                key: b"a".to_vec(),
+                new_key: b"b".to_vec(),
+            }]),
+            insert(
+                &[b"t", b"b", b"inner"],
+                b"l",
+                Element::new_item(b"two".to_vec()),
+            ),
+            Op::Commit,
+            Op::Read(Read::Get {
+                path: vec![b"t".to_vec(), b"b".to_vec(), b"inner".to_vec()],
+                key: b"k".to_vec(),
+            }),
+        ]
+    }
+
+    /// The rule of the runner for a move is what makes a trace of such a
+    /// stream the same on both engines: the runner commits before the
+    /// move, on RocksDB too, which would take it without.
+    #[cfg(grovedb_engine_seam)]
+    #[test]
+    fn a_move_after_a_write_under_it_is_recorded_alike_on_both_engines() {
+        use crate::workload::stop_points;
+
+        let grove_version = GroveVersion::latest();
+        assert!(stop_points::writes_stop(grove_version).expect("the rules"));
+        let spec = TraceSpec {
+            name: "move".to_string(),
+            seed: 0,
+            grove_version,
+            segments: vec![SegmentSpec {
+                workload: "by-hand".to_string(),
+                source: Source::Ops(a_move_after_a_write_under_it()),
+                checkpoint_every: None,
+                sample: Sample::Everything,
+            }],
+        };
+        let scratch = tempfile::tempdir().expect("temp dir");
+        let on = |engine| {
+            record(&spec, engine, "engine", Detailing::Sampled, scratch.path()).expect("record")
+        };
+        let rocksdb = on(Engine::RocksDb);
+        assert_eq!(on(Engine::LigninDb), rocksdb);
+        assert!(rocksdb.tally.is_clean(), "{}", rocksdb.render());
+        let before: Vec<&str> = (rocksdb.segments[0].entries.iter())
+            .filter_map(|entry| match entry {
+                Entry::Before(line) => line.split(' ').next(),
+                _ => None,
+            })
+            .collect();
+        // The first commit of the stream, the move, the second commit.
+        assert_eq!(
+            before,
+            ["finalize", "finalize", "commit", "finalize"],
+            "{}",
+            rocksdb.render()
+        );
+        let moved = rocksdb.detail(5).expect("every step is in full");
+        assert!(moved.remarks[0].starts_with("Batch([Move"), "{moved:?}");
+        assert!(moved.lines[0].starts_with("finalize cost "), "{moved:?}");
+        assert!(moved.lines[2].starts_with("commit cost "), "{moved:?}");
+    }
+
+    /// Without that commit the engines differ, which is why the runner
+    /// has the rule: the same operations with a finalize and no commit
+    /// before the move are taken by RocksDB and refused by LigninDB.
+    #[cfg(grovedb_engine_seam)]
+    #[test]
+    fn without_a_commit_before_it_such_a_move_is_taken_by_rocksdb_and_refused_by_lignindb() {
+        use crate::workload::Transactions;
+
+        fn moved<E: StreamEngine>() -> Result<(), String> {
+            let grove_version = GroveVersion::latest();
+            let dir = tempfile::tempdir().expect("temp dir");
+            let db = GroveDb::<E>::open_with_engine(dir.path()).expect("open");
+            let mut transactions = Transactions::new(&db);
+            let ops = a_move_after_a_write_under_it();
+            for op in &ops[..5] {
+                (transactions.apply(op, grove_version).unwrap()).expect("the stream applies");
+            }
+            // The move is refused while the mark stands, by GroveDB on
+            // either engine, and asks for a finalize.
+            let refused = (transactions.apply_alone(&ops[5], grove_version).unwrap())
+                .expect_err("a write stopped under the moved subtree");
+            assert!(crate::workload::stop_points::asks_for_a_finalize(&refused));
+            (transactions.finalize(grove_version).unwrap()).expect("the finalize");
+            (transactions.apply_alone(&ops[5], grove_version).unwrap())
+                .map(|_| ())
+                .map_err(|refused| format!("{refused:?}"))
+        }
+        assert_eq!(moved::<grovedb::RocksDbEngine>(), Ok(()));
+        let refused = moved::<grovedb::LigninEngine>().expect_err("LigninDB refuses the move");
+        assert!(
+            refused.contains("is moved where the move cannot be laid out"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn each_step_is_handed_over_as_values() {
+        use grovedb_version::version::v5::GROVE_V5;
+
+        use crate::{golden::step::BeforeKind, workload::stop_points};
+
+        // On the latest grove version, and on the last one whose writes
+        // carry to the root of the grove.
+        for grove_version in [GroveVersion::latest(), &GROVE_V5] {
+            let spec = TraceSpec {
+                grove_version,
+                ..spec(None, Sample::Nothing)
+            };
+            let stops = stop_points::writes_stop(grove_version).expect("the rules");
+            let scratch = tempfile::tempdir().expect("temp dir");
+            let mut digest = TraceDigest::new();
+            let mut segments = Vec::new();
+            let (mut seeks, mut roots, mut finalizes) = (0u64, 0u64, 0u64);
+            each_step(&spec, scratch.path(), |segment, op, observed| {
+                segments.push(segment);
+                digest.update(&observed.step);
+                seeks += u64::from(observed.step.cost.seek_count);
+                let step = &observed.step;
+                roots += u64::from(step.root_hash.is_some());
+                finalizes += step.before.len() as u64;
+                if !stops {
+                    assert_eq!(step.root_hash.is_none(), matches!(op, Op::Read(_)));
+                    assert!(step.before.is_empty());
+                    return;
+                }
+                // Where writes stop, a read has no root hash either, and
+                // a commit has one, after the finalize the runner made
+                // before it and equal to the one that left.
+                match op {
+                    Op::Read(_) => assert_eq!(step.root_hash, None),
+                    Op::Commit => {
+                        let [finalize] = step.before.as_slice() else {
+                            panic!("{step:?}");
+                        };
+                        assert_eq!(finalize.kind, BeforeKind::Finalize);
+                        assert!(step.root_hash.is_some());
+                        assert_eq!(step.root_hash, finalize.root_hash);
+                    }
+                    _ => assert!(step.before.is_empty(), "{op:?}"),
+                }
+            })
+            .expect("each step");
+            let trace = run(&spec, Detailing::Sampled);
+            assert_eq!((digest.steps(), digest.hex()), (trace.steps, trace.digest));
+            assert!(seeks > 0 && roots > 0);
+            let commits = (spec.segments.iter())
+                .flat_map(|segment| segment.source.ops(spec.seed))
+                .filter(|op| matches!(op, Op::Commit))
+                .count() as u64;
+            assert_eq!(finalizes, if stops { commits } else { 0 });
+            let in_first = segments.iter().filter(|segment| **segment == 0).count() as u64;
+            assert_eq!(in_first, trace.segments[0].ops);
+            assert_eq!(segments.last(), Some(&1));
+            assert!(segments.is_sorted());
+        }
         let spec = spec(None, Sample::Nothing);
-        let scratch = tempfile::tempdir().expect("temp dir");
-        let mut digest = TraceDigest::new();
-        let mut segments = Vec::new();
-        let mut seeks = 0u64;
-        each_step(&spec, scratch.path(), |segment, op, observed| {
-            segments.push(segment);
-            digest.update(&observed.step);
-            seeks += u64::from(observed.step.cost.seek_count);
-            assert_eq!(observed.step.root_hash.is_none(), matches!(op, Op::Read(_)));
-        })
-        .expect("each step");
-        let trace = run(&spec, Detailing::Sampled);
-        assert_eq!((digest.steps(), digest.hex()), (trace.steps, trace.digest));
-        assert!(seeks > 0);
-        let in_first = segments.iter().filter(|segment| **segment == 0).count() as u64;
-        assert_eq!(in_first, trace.segments[0].ops);
-        assert_eq!(segments.last(), Some(&1));
-        assert!(segments.is_sorted());
 
         let missing = Path::new("/nonexistent/lignin-golden");
         let error = each_step(&spec, missing, |_, _, _| {}).expect_err("no scratch");
@@ -638,7 +818,9 @@ mod tests {
                         assert_eq!(digest.len(), 8);
                         Some(*steps)
                     }
-                    Entry::Step(_) => panic!("a checkpointed segment has no step lines"),
+                    Entry::Step(_) | Entry::Before(_) => {
+                        panic!("a checkpointed segment has no step lines")
+                    }
                     Entry::Detail(_) => None,
                 })
                 .collect()
