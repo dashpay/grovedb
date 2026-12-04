@@ -36,8 +36,9 @@
 //!    log (`Db::space`), the files and bytes of each directory, the bytes
 //!    allocated for the database and its checkpoints, the process's
 //!    resident memory, descriptors and threads, the log held, the pool, the
-//!    pins, and every count of the engine (`Db::stats`); and per window the percentiles of the blocks' and the commits'
-//!    times and of the checkpoints' times.
+//!    pins, and every count of the engine (`Db::stats`); and per window
+//!    the percentiles of the blocks' and the commits' times and of the
+//!    checkpoints' times.
 //!
 //! **What ends the run.** Its duration, or a file `<dir>/STOP`: both end it
 //! as done. An error of GroveDB or of the engine, a turn of the background
@@ -130,7 +131,12 @@ pub struct SoakSettings {
     /// blocks of its churn: the load is not made, the churn goes on from
     /// the next block, and before it the documents at the edges of what is
     /// live are read (the oldest and the newest are there, the one before
-    /// the oldest and the next to create are not).
+    /// the oldest and the next to create are not). It needs a create in a
+    /// block: with none, what is live does not move. The reads do not see
+    /// another number of owners, another number of creates a block with the
+    /// same product of blocks and creates, another number of replacements,
+    /// the bodies or the documents between the edges; and the run's own
+    /// reads are not those the earlier soak would have made next.
     pub continue_after: Option<u64>,
 }
 
@@ -184,6 +190,11 @@ impl SoakSettings {
         if u64::from(self.creates) >= self.documents {
             // A block's deletes can all come before its creates.
             return refuse("--creates must be below --documents");
+        }
+        if self.continue_after.is_some() && self.creates == 0 {
+            // With no creates the live documents never move, and the edges
+            // read before the first block cannot tell one count from another.
+            return refuse("--continue-after-blocks needs a create in a block");
         }
         if !(self.blocks_per_second >= 0.0 && self.blocks_per_second.is_finite()) {
             return refuse("--blocks-per-second must be 0 or above");
@@ -1375,8 +1386,9 @@ mod tests {
             "{report}"
         );
         for wrong in [blocks - 1, blocks + 1] {
-            let (_, end) = continued(wrong);
+            let (dir, end) = continued(wrong);
             assert_eq!(end.result, "failed", "{end:?}");
+            assert!(check::read(dir.path()).unwrap().windows.is_empty());
             assert!(
                 end.reason
                     .contains(&format!("continued after {wrong} blocks")),
@@ -1445,6 +1457,14 @@ mod tests {
                     ..base.clone()
                 },
                 "--creates must be below",
+            ),
+            (
+                SoakSettings {
+                    creates: 0,
+                    continue_after: Some(1),
+                    ..base.clone()
+                },
+                "--continue-after-blocks needs a create",
             ),
             (
                 SoakSettings {

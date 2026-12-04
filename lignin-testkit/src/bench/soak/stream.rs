@@ -218,26 +218,39 @@ mod tests {
     fn a_stream_moved_on_makes_what_the_stream_that_made_the_blocks_makes() {
         let mut made = Churn::new(7, 100, 80, 3, 4);
         while made.load_block().is_some() {}
-        for _ in 0..37 {
-            made.churn_block();
-        }
-        let mut moved = Churn::new(7, 100, 80, 3, 4);
-        moved.skip(37);
-        assert_eq!(moved.live(), made.live());
-        assert_eq!(moved.live(), 111..211);
-        let mut trees_deleted = 0;
-        for _ in 0..40 {
-            let block = made.churn_block();
-            assert_eq!(moved.churn_block(), block);
-            trees_deleted += (block.iter())
+        let trees_deleted = |block: &[Op]| {
+            (block.iter())
                 .flat_map(|op| match op {
                     Op::Batch(ops) => ops.as_slice(),
                     _ => &[],
                 })
                 .filter(|op| matches!(op, BatchOp::DeleteTree { .. }))
-                .count();
+                .count()
+        };
+        let mut fresh = Churn::new(7, 100, 80, 3, 4);
+        while fresh.load_block().is_some() {}
+        let mut skipped = 0;
+        for _ in 0..37 {
+            skipped += trees_deleted(&made.churn_block());
         }
-        assert!(trees_deleted > 0);
+        assert!(skipped > 0, "the skipped blocks delete an owner's trees");
+        let mut moved = Churn::new(7, 100, 80, 3, 4);
+        moved.skip(37);
+        assert_eq!(moved.live(), made.live());
+        assert_eq!(moved.live(), 111..211);
+        let mut after = 0;
+        for _ in 0..40 {
+            let block = made.churn_block();
+            assert_eq!(moved.churn_block(), block);
+            after += trees_deleted(&block);
+        }
+        assert!(after > 0);
+        let mut not_moved = Churn::new(7, 100, 80, 3, 4);
+        not_moved.skip(0);
+        assert_eq!(not_moved.live(), 0..100);
+        for _ in 0..10 {
+            assert_eq!(not_moved.churn_block(), fresh.churn_block());
+        }
     }
 
     /// The load creates every document once, 20 a block; then each block
