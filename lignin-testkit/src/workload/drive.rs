@@ -341,6 +341,75 @@ enum Phase {
     Done,
 }
 
+/// The writes of [`Documents`] one document at a time, for a stream that
+/// orders them its own way (`bench::soak`): the contract's set-up, the
+/// create, the replacement and the delete of the document of a given
+/// index, each as [`Documents::stream`] writes it.
+pub(crate) struct DocumentWrites(DocumentsSource);
+
+impl DocumentWrites {
+    /// The writes of `config`'s documents for `seed`. Only the size of a
+    /// document, the owners and the transitions of a block are read: the
+    /// caller says which documents exist.
+    pub(crate) fn new(config: Documents, seed: u64) -> Self {
+        DocumentWrites(DocumentsSource {
+            config,
+            seed,
+            rng: Rng::derive(seed, DOMAIN_DOCUMENTS, 0),
+            read_rng: Rng::derive(seed, DOMAIN_DOCUMENT_READS, 0),
+            phase: Phase::Setup,
+            block: 0,
+            created: 0,
+            updated: 0,
+            deleted: 0,
+            reads: 0,
+            stride: 1,
+            start: 0,
+            live_per_owner: BTreeMap::new(),
+        })
+    }
+
+    /// The contract's set-up, as the first block of [`Documents::stream`].
+    pub(crate) fn setup(&self) -> Vec<Op> {
+        let mut out = Vec::new();
+        self.0.setup(&mut out);
+        out
+    }
+
+    /// Creates the document `index`, with its owner's index trees if it is
+    /// the owner's only live document. `index` must not be live. Its storage
+    /// flags carry the epoch of the block [`Documents::stream`] creates it
+    /// in, which is the epoch its replacements and its reference carry.
+    pub(crate) fn create(&mut self, index: u64) -> Op {
+        self.0.block = 1 + index / u64::from(self.0.config.transitions_per_block);
+        self.0.create(index)
+    }
+
+    /// Replaces the live document `index` with the body of the `update`-th
+    /// replacement.
+    pub(crate) fn replace(&self, index: u64, update: u64) -> Op {
+        self.0.replace(index, update)
+    }
+
+    /// Deletes the live document `index`, with its owner's index trees if it
+    /// was the owner's last live document.
+    pub(crate) fn remove(&mut self, index: u64) -> Op {
+        self.0.remove(index)
+    }
+    /// Takes the documents of `live` as the live ones, as if each had been
+    /// created and every other one deleted: for a stream moved on without
+    /// making its writes.
+    pub(crate) fn set_live(&mut self, live: std::ops::Range<u64>) {
+        let (config, seed) = (self.0.config, self.0.seed);
+        self.0.live_per_owner.clear();
+        for index in live {
+            *(self.0.live_per_owner)
+                .entry(config.owner_of(seed, index))
+                .or_insert(0) += 1;
+        }
+    }
+}
+
 struct DocumentsSource {
     config: Documents,
     seed: u64,
@@ -447,9 +516,13 @@ impl DocumentsSource {
     }
 
     fn update(&mut self, update: u64) -> Op {
+        let index = self.rng.below(self.config.documents);
+        self.replace(index, update)
+    }
+
+    fn replace(&self, index: u64, update: u64) -> Op {
         let config = self.config;
         let seed = self.seed;
-        let index = self.rng.below(config.documents);
         let id = config.document_id(seed, index);
         let owner_index = config.owner_of(seed, index);
         let owner = identity_id(seed, owner_index);
@@ -477,9 +550,13 @@ impl DocumentsSource {
     }
 
     fn delete(&mut self, position: u64) -> Op {
+        let index = self.deletion_order(position);
+        self.remove(index)
+    }
+
+    fn remove(&mut self, index: u64) -> Op {
         let config = self.config;
         let seed = self.seed;
-        let index = self.deletion_order(position);
         let id = config.document_id(seed, index);
         let owner_index = config.owner_of(seed, index);
         let owner = identity_id(seed, owner_index);
