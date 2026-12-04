@@ -131,12 +131,13 @@ pub struct SoakSettings {
     /// blocks of its churn: the load is not made, the churn goes on from
     /// the next block, and before it the documents at the edges of what is
     /// live are read (the oldest and the newest are there, the one before
-    /// the oldest and the next to create are not). It needs a create in a
-    /// block: with none, what is live does not move. The reads do not see
-    /// another number of owners, another number of creates a block with the
-    /// same product of blocks and creates, another number of replacements,
-    /// the bodies or the documents between the edges; and the run's own
-    /// reads are not those the earlier soak would have made next.
+    /// the oldest, where there is one, and the next to create are not). It
+    /// needs a create in a block: with none, what is live does not move.
+    /// The reads do not see another number of owners, another number of
+    /// creates a block with the same product of blocks and creates, another
+    /// number of replacements, what the bodies hold (only their length) or
+    /// the documents between the edges; and the run's reads begin where a
+    /// new soak's begin, not where the earlier soak's left off.
     pub continue_after: Option<u64>,
 }
 
@@ -372,7 +373,8 @@ pub fn run(
     if let Some(found) = earlier.iter().flatten().find(|path| path.exists()) {
         return Err(BenchError::Check(format!(
             "soak: {} holds a database already or the records of an earlier run ({}); a soak \
-             starts on an empty directory, or on one that holds only the database it continues",
+             starts on an empty directory, or on one that holds the database it continues and \
+             no record of a run",
             settings.dir.display(),
             found.display()
         )));
