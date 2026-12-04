@@ -25,56 +25,85 @@
 mod average_case;
 /// Versioned dispatch for `clear_subtree`. Consensus-critical — see the
 /// module docs (issue #893).
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 mod clear_subtree;
 /// Versioned dispatch for `delete_internal_on_transaction` (the shared
 /// delete path). Consensus-critical — see the module docs.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 mod delete_internal_on_transaction;
 /// Versioned dispatch for `delete_operation_for_delete_internal` (building
 /// a delete into a batch). Consensus-critical — see the module docs.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 mod delete_operation_for_delete_internal;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 mod delete_up_tree;
 /// Flat-subtree drop (issue #848): O(1) removal of a populated subtree
 /// declared to contain no child subtrees, with storage reclaimed outside
 /// consensus via range tombstones driven from durable redo records.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub mod flat_drop;
 /// The operations pending in a batch that delete operations are built into.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 mod pending_operations;
 #[cfg(feature = "estimated_costs")]
 mod worst_case;
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use crate::BackwardsReferences;
+#[cfg(feature = "engine_generic")]
+use crate::Engine;
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use delete_up_tree::DeleteUpTreeOptions;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use flat_drop::PendingPrefixDropsReport;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use grovedb_costs::{
     cost_return_on_error,
     storage_cost::removal::{StorageRemovedBytes, StorageRemovedBytes::BasicStorageRemoval},
-    CostResult, CostsExt,
+    CostResult,
 };
-#[cfg(feature = "minimal")]
-use grovedb_merk::{Error as MerkError, MerkOptions};
+#[cfg(feature = "engine_generic")]
+use grovedb_costs::{CostsExt, OperationCost};
+#[cfg(feature = "engine_generic")]
+use grovedb_merk::{
+    element::tree_type::ElementTreeTypeExtensions, Error as MerkError, MerkOptions,
+};
 use grovedb_path::SubtreePath;
-#[cfg(feature = "minimal")]
-use grovedb_storage::{Storage, StorageBatch};
 use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use pending_operations::PendingOperations;
 
+#[cfg(feature = "engine_generic")]
+use crate::propagation;
 use crate::util::TxRef;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use crate::{Element, ElementFlags, Error, GroveDb, Transaction, TransactionArg};
 
-#[cfg(feature = "minimal")]
+/// What a delete took out of the Merk it was asked to delete from.
+#[cfg(feature = "engine_generic")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Deleted {
+    /// Nothing: a tree that is not empty, which the options keep.
+    Nothing,
+    /// An element that hosts no subtree.
+    Element,
+    /// A tree element, with the subtree it hosted.
+    Host,
+}
+
+#[cfg(feature = "engine_generic")]
+impl Deleted {
+    /// What a delete that took `element` took.
+    pub(crate) fn of(element: &Element) -> Self {
+        match element.tree_type() {
+            Some(_) => Deleted::Host,
+            None => Deleted::Element,
+        }
+    }
+}
+
+#[cfg(feature = "engine_generic")]
 #[derive(Clone)]
 /// Clear options
 pub struct ClearOptions {
@@ -92,7 +121,7 @@ pub struct ClearOptions {
     pub backwards_references: BackwardsReferences,
 }
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 impl Default for ClearOptions {
     fn default() -> Self {
         ClearOptions {
@@ -104,7 +133,7 @@ impl Default for ClearOptions {
     }
 }
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 #[derive(Clone)]
 /// Delete options
 pub struct DeleteOptions {
@@ -127,7 +156,7 @@ pub struct DeleteOptions {
     pub backwards_references: BackwardsReferences,
 }
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 impl DeleteOptions {
     /// Replace the declaration about the displaced value.
     pub fn with_backwards_references(mut self, backwards_references: BackwardsReferences) -> Self {
@@ -136,7 +165,7 @@ impl DeleteOptions {
     }
 }
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 impl Default for DeleteOptions {
     fn default() -> Self {
         DeleteOptions {
@@ -149,7 +178,7 @@ impl Default for DeleteOptions {
     }
 }
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 impl DeleteOptions {
     fn as_merk_options(&self) -> MerkOptions {
         MerkOptions {
@@ -158,8 +187,8 @@ impl DeleteOptions {
     }
 }
 
-#[cfg(feature = "minimal")]
-impl GroveDb {
+#[cfg(feature = "engine_generic")]
+impl<E: Engine> GroveDb<E> {
     /// Delete an element at a specified subtree path and key.
     ///
     /// # Dangling references
@@ -176,12 +205,12 @@ impl GroveDb {
     /// With the default maintenance policy (`GROVE_V4`+), bidirectional references pointing at
     /// the deleted element are cascade-deleted instead — see the
     /// [module-level documentation](self).
-    pub fn delete<'b, B, P>(
-        &self,
+    pub fn delete<'db, 'b, B, P>(
+        &'db self,
         path: P,
         key: &[u8],
         options: Option<DeleteOptions>,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error>
     where
@@ -193,17 +222,21 @@ impl GroveDb {
             grove_version.grovedb_versions.operations.delete.delete
         );
 
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(Default::default());
+        }
         let tx = TxRef::new(&self.db, transaction);
 
         let options = options.unwrap_or_default();
-        let batch = StorageBatch::new();
+        let batch = E::Batch::default();
+        let path: SubtreePath<B> = path.into();
 
         let mut cost = Default::default();
 
-        cost_return_on_error!(
+        let deleted = cost_return_on_error!(
             &mut cost,
             self.delete_internal_on_transaction(
-                path.into(),
+                path.clone(),
                 key,
                 &options,
                 tx.as_ref(),
@@ -216,17 +249,41 @@ impl GroveDb {
                 &batch,
                 grove_version,
             )
-            .map_ok(|_| ())
         );
 
         cost_return_on_error!(
             &mut cost,
-            self.db
-                .commit_multi_context_batch(batch, Some(tx.as_ref()))
-                .map_err(Into::into)
+            self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
+        );
+        cost_return_on_error!(
+            &mut cost,
+            self.take_marks_of_deleted(deleted, &path, key, tx.as_ref(), grove_version)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
+    }
+
+    /// A delete that took a tree element took the host of a subtree, and
+    /// the marks at and under that subtree go with it, once the delete is
+    /// applied (`docs/lignindb/cost-model.md`, SP6).
+    fn take_marks_of_deleted<B: AsRef<[u8]>>(
+        &self,
+        deleted: Deleted,
+        path: &SubtreePath<B>,
+        key: &[u8],
+        transaction: &Transaction<'_, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        match deleted {
+            Deleted::Host => propagation::operations::take_marks_of_host(
+                &self.db,
+                path,
+                key,
+                transaction,
+                grove_version,
+            ),
+            Deleted::Nothing | Deleted::Element => Ok(()).wrap_with_cost(OperationCost::default()),
+        }
     }
 
     /// Delete element with sectional storage function.
@@ -242,12 +299,12 @@ impl GroveDb {
     /// [`Self::delete`]; a `DontCheck` delete of a participant is refused
     /// outright. See the
     /// [module-level documentation](self) for details.
-    pub fn delete_with_sectional_storage_function<B: AsRef<[u8]>>(
-        &self,
+    pub fn delete_with_sectional_storage_function<'db, B: AsRef<[u8]>>(
+        &'db self,
         path: SubtreePath<B>,
         key: &[u8],
         options: Option<DeleteOptions>,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         split_removal_bytes_function: &mut impl FnMut(
             &mut ElementFlags,
             u32, // key removed bytes
@@ -274,17 +331,23 @@ impl GroveDb {
                     .add_basic_storage_removal_to_sectioned_storage_removal,
             );
 
+        let mut cost = Default::default();
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
+        let calling_back_for_a_removal = match self.calling_back(transaction, grove_version) {
+            Ok(calling_back) => calling_back,
+            Err(error) => return Err(error).wrap_with_cost(cost),
+        };
         let tx = TxRef::new(&self.db, transaction);
 
         let options = options.unwrap_or_default();
-        let batch = StorageBatch::new();
+        let batch = E::Batch::default();
 
-        let mut cost = Default::default();
-
-        cost_return_on_error!(
+        let deleted = cost_return_on_error!(
             &mut cost,
             self.delete_internal_on_transaction(
-                path,
+                path.clone(),
                 key,
                 &options,
                 tx.as_ref(),
@@ -297,11 +360,13 @@ impl GroveDb {
                             BasicStorageRemoval(removed_key_bytes),
                             BasicStorageRemoval(removed_value_bytes),
                         )),
-                        Some(flags) => split_removal_bytes_function(
-                            flags,
-                            removed_key_bytes,
-                            removed_value_bytes,
-                        )
+                        Some(flags) => propagation::inside(calling_back_for_a_removal, || {
+                            split_removal_bytes_function(
+                                flags,
+                                removed_key_bytes,
+                                removed_value_bytes,
+                            )
+                        })
                         .map_err(|e| MerkError::ClientCorruptionError(e.to_string())),
                     }
                 },
@@ -310,14 +375,20 @@ impl GroveDb {
             )
         );
 
+        // The callback has run: it may have stopped a write.
+        if let Err(refused) = self.refuse_over_a_stop(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         cost_return_on_error!(
             &mut cost,
-            self.db
-                .commit_multi_context_batch(batch, Some(tx.as_ref()))
-                .map_err(Into::into)
+            self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
+        );
+        cost_return_on_error!(
+            &mut cost,
+            self.take_marks_of_deleted(deleted, &path, key, tx.as_ref(), grove_version)
         );
 
-        tx.commit_local().wrap_with_cost(cost)
+        tx.commit_finalized(grove_version).add_cost(cost)
     }
 
     /// Delete if an empty tree.
@@ -333,11 +404,11 @@ impl GroveDb {
     /// [`Self::delete`]; a `DontCheck` delete of a participant is refused
     /// outright. See the
     /// [module-level documentation](self) for details.
-    pub fn delete_if_empty_tree<'b, B, P>(
-        &self,
+    pub fn delete_if_empty_tree<'db, 'b, B, P>(
+        &'db self,
         path: P,
         key: &[u8],
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<bool, Error>
     where
@@ -355,13 +426,17 @@ impl GroveDb {
 
         let mut cost = Default::default();
 
-        let batch = StorageBatch::new();
+        let batch = E::Batch::default();
+        if let Err(refused) = self.refuse_a_write(transaction, grove_version) {
+            return Err(refused).wrap_with_cost(cost);
+        }
         let tx = TxRef::new(&self.db, transaction);
+        let path: SubtreePath<B> = path.into();
 
-        let result = cost_return_on_error!(
+        let deleted = cost_return_on_error!(
             &mut cost,
             self.delete_if_empty_tree_with_sectional_storage_function(
-                path.into(),
+                path.clone(),
                 key,
                 tx.as_ref(),
                 &mut |_, removed_key_bytes, removed_value_bytes| {
@@ -377,20 +452,24 @@ impl GroveDb {
 
         cost_return_on_error!(
             &mut cost,
-            self.db
-                .commit_multi_context_batch(batch, Some(tx.as_ref()))
-                .map_err(Into::into)
+            self.db.apply_batch(batch, tx.as_ref()).map_err(Into::into)
+        );
+        cost_return_on_error!(
+            &mut cost,
+            self.take_marks_of_deleted(deleted, &path, key, tx.as_ref(), grove_version)
         );
 
-        tx.commit_local().map(|_| result).wrap_with_cost(cost)
+        tx.commit_finalized(grove_version)
+            .map_ok(|_| deleted != Deleted::Nothing)
+            .add_cost(cost)
     }
 
     /// Delete if an empty tree with section storage function
-    fn delete_if_empty_tree_with_sectional_storage_function<B: AsRef<[u8]>>(
-        &self,
+    fn delete_if_empty_tree_with_sectional_storage_function<'db, B: AsRef<[u8]>>(
+        &'db self,
         path: SubtreePath<B>,
         key: &[u8],
-        transaction: &Transaction,
+        transaction: &Transaction<'db, E>,
         split_removal_bytes_function: &mut impl FnMut(
             &mut ElementFlags,
             u32, // key removed bytes
@@ -399,9 +478,9 @@ impl GroveDb {
             (StorageRemovedBytes, StorageRemovedBytes),
             Error,
         >,
-        batch: &StorageBatch,
+        batch: &E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         check_grovedb_v0_with_cost!(
             "delete_if_empty_tree_with_sectional_storage_function",
             grove_version
@@ -450,8 +529,8 @@ impl GroveDb {
     }
 }
 
-#[cfg(feature = "minimal")]
-#[cfg(test)]
+#[cfg(feature = "engine_generic")]
+#[cfg(all(test, grovedb_test_engine))]
 mod tests {
     use crate::BackwardsReferences;
     use grovedb_costs::{
@@ -1055,7 +1134,9 @@ mod tests {
             .unwrap(),
             Err(Error::PathParentLayerNotFound(_))
         ));
-        transaction.commit().expect("cannot commit transaction");
+        db.commit_transaction(transaction)
+            .unwrap()
+            .expect("cannot commit transaction");
         assert!(matches!(
             db.get([TEST_LEAF].as_ref(), b"key1", None, grove_version)
                 .unwrap(),
@@ -1392,7 +1473,9 @@ mod tests {
             .unwrap(),
             Err(Error::PathParentLayerNotFound(_))
         ));
-        transaction.commit().expect("cannot commit transaction");
+        db.commit_transaction(transaction)
+            .unwrap()
+            .expect("cannot commit transaction");
         assert!(matches!(
             db.get([TEST_LEAF].as_ref(), b"key1", None, grove_version)
                 .unwrap(),

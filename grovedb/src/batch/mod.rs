@@ -1,5 +1,6 @@
 //! Apply multiple GroveDB operations atomically.
 
+mod apply_batch_structure;
 mod backward_references;
 mod batch_structure;
 
@@ -24,39 +25,41 @@ mod conditional_insert_target;
 mod filled_tree_insert_checks;
 mod mode;
 mod move_element;
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod multi_insert_cost_tests;
 
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod just_in_time_cost_tests;
 /// Just-in-time reference update handling for batch operations.
 pub mod just_in_time_reference_update;
 mod just_in_time_value_update;
 mod options;
 mod refresh_reference_mode;
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod replacement_accounting_cost_tests;
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 pub(crate) mod replacement_test_support;
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod same_batch_reference_prediction_tests;
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod single_deletion_cost_tests;
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod single_insert_cost_tests;
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod single_sum_item_deletion_cost_tests;
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod single_sum_item_insert_cost_tests;
+/// Where a batch stops from grove version 6, and what it leaves there.
+mod stop_points;
 
 use crate::{bidirectional_references::batch_maintains_backward_references, BackwardsReferences};
 use core::fmt;
 use std::{
     cell::Cell,
     cmp::Ordering,
-    collections::{btree_map::Entry, hash_map::Entry as HashMapEntry, BTreeMap, HashMap, HashSet},
+    collections::{hash_map::Entry as HashMapEntry, BTreeMap, HashMap, HashSet},
     hash::{Hash, Hasher},
-    ops::{Add, AddAssign},
+    ops::Add,
     slice::Iter,
     vec::IntoIter,
 };
@@ -78,11 +81,13 @@ use grovedb_costs::{
 };
 use grovedb_element::ElementType;
 use grovedb_merk::{
+    cost_model::Carrier,
     element::{
         costs::ElementCostExtensions, delete::ElementDeleteFromStorageExtensions,
         exists::ElementExistsInStorageExtensions, get::ElementFetchFromStorageExtensions,
         insert::ElementInsertToStorageExtensions, tree_type::ElementTreeTypeExtensions,
     },
+    store::NodeStore,
     tree::{value_hash, AggregateData, NULL_HASH},
     tree_type::TreeType,
     CryptoHash, Error as MerkError, Merk, MerkType, OldValueDisposition, Op,
@@ -90,10 +95,8 @@ use grovedb_merk::{
 };
 use grovedb_path::SubtreePath;
 use grovedb_storage::{
-    rocksdb_storage::{
-        pending_prefix_drops_namespace, PendingPrefixDropRecord, PrefixedRocksDbTransactionContext,
-    },
-    Storage, StorageBatch, StorageContext,
+    flat::{pending_prefix_drops_namespace, stage_pending_prefix_drop, PendingPrefixDropRecord},
+    FlatStore,
 };
 use grovedb_version::{
     check_grovedb_v0_with_cost, error::GroveVersionError, version::GroveVersion,
@@ -105,6 +108,7 @@ use key_info::{KeyInfo, KeyInfo::KnownKey};
 pub use options::BatchApplyOptions;
 pub use refresh_reference_mode::RefreshReferenceMode;
 
+use self::stop_points::{StopPoints, TransactionStopPoints};
 pub use crate::batch::batch_structure::{OpsByLevelPath, OpsByPath};
 #[cfg(feature = "estimated_costs")]
 use crate::batch::estimated_costs::EstimatedCostsType;
@@ -112,15 +116,17 @@ use crate::{
     batch::{batch_structure::BatchStructure, mode::BatchRunMode},
     bidirectional_references::BidirectionalReference,
     element::{MaxReferenceHop, SumValue},
+    engine::{EngineBatch, SubtreeHandle, WriteGroup},
     operations::{
         delete::DeleteOptions, get::MAX_REFERENCE_HOPS, insert::check_wide_sum_tree_creation,
         proof::util::hex_to_ascii,
     },
+    propagation::{self, Left, LeftAxis},
     reference_path::{
         path_from_reference_path_type, path_from_reference_qualified_path_type, ReferencePathType,
     },
     util::{validate_path_segment_lengths, TxRef},
-    Element, ElementFlags, Error, GroveDb, Transaction, TransactionArg,
+    Element, ElementFlags, Engine, Error, GroveDb, Transaction, TransactionArg,
 };
 
 /// Controls how a `DeleteTree` operation handles non-empty subtrees.
@@ -829,6 +835,7 @@ impl GroveOp {
     /// non-exhaustive check, so the newly added
     /// `ReplaceAggregateIndexedTreeRootKeys` variant silently fell through
     /// to "doesn't mutate" and the outer's secondary stayed stale.
+    #[cfg_attr(not(feature = "estimated_costs"), allow(dead_code))]
     pub(crate) fn can_mutate_child_count(&self) -> bool {
         match self {
             // User-facing leaf-level mutations: insert/replace/patch
@@ -2062,7 +2069,14 @@ impl GroveDbOpConsistencyResults {
 }
 
 /// Cache for Merk trees by their paths.
-struct TreeCacheMerkByPath<S, F, F2> {
+struct TreeCacheMerkByPath<S, F, F2, P> {
+    /// Where the Merks the batch changes stop, and what leaves them there.
+    stop_points: P,
+    /// The subtrees whose host the levels executed so far removed, or put
+    /// another element over. Their marks are taken once the batch is
+    /// applied (`cost-model.md`, SP6). Empty on a grove version whose
+    /// writes carry to the root.
+    removed_hosts: Vec<Vec<Vec<u8>>>,
     backward_references_prepared: bool,
     /// The bytes each backward-references item the batch writes over a
     /// stored value finally stores, as the preprocessor predicted them
@@ -2187,7 +2201,7 @@ fn writes_a_predicted_reference_target(op: &GroveOp) -> bool {
     }
 }
 
-impl<S, F, F2> fmt::Debug for TreeCacheMerkByPath<S, F, F2> {
+impl<S, F, F2, P> fmt::Debug for TreeCacheMerkByPath<S, F, F2, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TreeCacheMerkByPath").finish()
     }
@@ -2216,6 +2230,53 @@ struct BatchApplyCaptures {
     /// Trees the batch moved; their storage is copied to the new prefixes
     /// after the apply.
     moved_subtrees: Vec<move_element::MovedSubtree>,
+    /// The subtrees whose host the batch removed or put another element
+    /// over; the marks at and under each are taken once the batch is
+    /// applied (`cost-model.md`, SP6). Empty on grove versions 1 to 5.
+    removed_hosts: Vec<Vec<Vec<u8>>>,
+}
+
+/// What the caches hand back for the caller's passes after the apply.
+fn captures_of<C: TreeCache<G, SR>, G, SR>(merk_tree_cache: &mut C) -> BatchApplyCaptures {
+    BatchApplyCaptures {
+        unprepared_subtree_removals: merk_tree_cache.take_unprepared_subtree_removals(),
+        cidx_overwrite_cleanup_paths: merk_tree_cache.take_cidx_overwrite_cleanup_paths(),
+        deleted_tree_actual_types: merk_tree_cache.take_deleted_tree_actual_types(),
+        indexed_mirror_rekey_churn_bytes: merk_tree_cache.take_indexed_mirror_rekey_churn_bytes(),
+        moved_subtrees: merk_tree_cache.take_moved_subtrees(),
+        removed_hosts: merk_tree_cache.take_removed_hosts(),
+    }
+}
+
+/// Whether the batch has an operation at the element that hosts the Merk at
+/// `path`, or at one that hosts a Merk above it: a tree the batch puts,
+/// which takes the root of what the batch put in it, or one it removes,
+/// which is held to be empty. The batch carries the Merk towards that
+/// element itself, level by level, and the walk meets the operation there
+/// as on the grove versions before.
+///
+/// `ops_by_qualified_paths` has the operations of the batch, each by the
+/// path of the element it is at, which is the path of the subtree that
+/// element hosts. Those of the first segment of a partial batch are among
+/// them in its second: a tree the first segment put is in no state but the
+/// batch's own until the batch is applied.
+fn has_an_op_at_a_host_above(
+    ops_by_qualified_paths: &BTreeMap<Vec<Vec<u8>>, GroveOp>,
+    path: &KeyInfoPath,
+) -> bool {
+    let path = path.to_path();
+    (1..=path.len()).any(|len| ops_by_qualified_paths.contains_key(&path[..len]))
+}
+
+/// Whether `op` carries a subtree into the element that hosts it and leaves
+/// that element in its place: the tree it names is the one that was there.
+fn carries_into_its_host(op: &GroveOp) -> bool {
+    matches!(
+        op,
+        GroveOp::ReplaceTreeRootKey { .. }
+            | GroveOp::ReplaceNonMerkTreeRoot { .. }
+            | GroveOp::ReplaceAggregateIndexedTreeRootKeys { .. }
+    )
 }
 
 /// Rebill secondary-mirror re-key churn as the update it logically is.
@@ -2460,16 +2521,63 @@ trait TreeCache<G, SR> {
     fn take_moved_subtrees(&mut self) -> Vec<move_element::MovedSubtree> {
         Vec::new()
     }
+
+    /// Whether the walk leaves the Merks the batch changed at their stop
+    /// points, as an apply does from grove version 6. Where it does not,
+    /// every changed Merk is carried into the element that hosts it, up to
+    /// the root of the grove, so the batch has operations at every level
+    /// above one it ran, and the two methods below are not called.
+    fn stops_at_stop_points(&self) -> bool {
+        false
+    }
+
+    /// Called with the operations of `path` before they run, where the
+    /// batch has no operation at the element that hosts the Merk at `path`
+    /// or at one above it. Takes out every carry of a tree that keeps its
+    /// data flat whose tree stops at itself, and leaves that tree with what
+    /// the carry has: the element that hosts it is for a finalize to
+    /// rewrite. An estimate has the appends themselves at `path`, and
+    /// takes each out with its own work.
+    fn leave_appended_trees(
+        &mut self,
+        _path: &KeyInfoPath,
+        _ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        _grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        Ok(()).wrap_with_cost(OperationCost::default())
+    }
+
+    /// Called for the Merk at `path` once its operations ran, where the
+    /// batch has no operation at the element that hosts it or at one above
+    /// it. `root` is what the Merk was left as, and `axes` the roots of its
+    /// secondaries where it is the primary of an indexed tree. Leaves the
+    /// Merk at its stop point if that is the Merk itself, and says whether
+    /// it did. A Merk that is not left is carried into its host.
+    fn leave_at_stop_point(
+        &mut self,
+        _path: &KeyInfoPath,
+        _root: &RootHashKeyAndAggregateData,
+        _axes: &Option<Vec<LeftAxis>>,
+    ) -> CostResult<bool, Error> {
+        Ok(false).wrap_with_cost(OperationCost::default())
+    }
+
+    /// After all level processing completes, `apply_batch` calls this to
+    /// retrieve the subtrees whose host the batch removed or put another
+    /// element over. Default impl returns an empty Vec.
+    fn take_removed_hosts(&mut self) -> Vec<Vec<Vec<u8>>> {
+        Vec::new()
+    }
 }
 
-impl<'db, S, F, F2> TreeCacheMerkByPath<S, F, F2>
+impl<'db, S, F, F2, P> TreeCacheMerkByPath<S, F, F2, P>
 where
     F: FnMut(&[Vec<u8>], bool) -> CostResult<Merk<S>, Error>,
     F2: FnMut(
         &[Vec<u8>],
         Option<&Element>,
     ) -> CostResult<Vec<(grovedb_element::indexed::IndexAxis, Merk<S>)>, Error>,
-    S: StorageContext<'db>,
+    S: NodeStore<'db>,
 {
     /// Processes a reference, determining whether it can be retrieved from a
     /// batch operation.
@@ -3421,7 +3529,7 @@ where
     }
 }
 
-impl<'db, S, F, F2, G, SR> TreeCache<G, SR> for TreeCacheMerkByPath<S, F, F2>
+impl<'db, S, F, F2, P, G, SR> TreeCache<G, SR> for TreeCacheMerkByPath<S, F, F2, P>
 where
     G: FnMut(
         &StorageCost,
@@ -3438,8 +3546,90 @@ where
         &[Vec<u8>],
         Option<&Element>,
     ) -> CostResult<Vec<(grovedb_element::indexed::IndexAxis, Merk<S>)>, Error>,
-    S: StorageContext<'db>,
+    P: StopPoints<S>,
+    S: NodeStore<'db>,
 {
+    fn stops_at_stop_points(&self) -> bool {
+        self.stop_points.stops()
+    }
+
+    fn leave_appended_trees(
+        &mut self,
+        path: &KeyInfoPath,
+        ops_at_path_by_key: &mut BTreeMap<KeyInfo, GroveOp>,
+        _grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        let appended_trees: Vec<KeyInfo> = ops_at_path_by_key
+            .iter()
+            .filter(|(_, op)| matches!(op, GroveOp::ReplaceNonMerkTreeRoot { .. }))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in appended_trees {
+            let mut tree_path = path.to_path();
+            tree_path.push(key.get_key_clone());
+            // Under an indexed tree the carry stays, and runs with the
+            // other operations of its Merk.
+            if !cost_return_on_error_no_add!(cost, self.stop_points.stops_at(&tree_path)) {
+                continue;
+            }
+            if let Some(GroveOp::ReplaceNonMerkTreeRoot { hash, meta }) =
+                ops_at_path_by_key.remove(&key)
+            {
+                cost_return_on_error!(
+                    &mut cost,
+                    self.stop_points.leave_flat_tree(&tree_path, hash, meta)
+                );
+            }
+        }
+        Ok(()).wrap_with_cost(cost)
+    }
+
+    fn leave_at_stop_point(
+        &mut self,
+        path: &KeyInfoPath,
+        root: &RootHashKeyAndAggregateData,
+        axes: &Option<Vec<LeftAxis>>,
+    ) -> CostResult<bool, Error> {
+        let cost = OperationCost::default();
+        let path = path.to_path();
+        if !cost_return_on_error_no_add!(cost, self.stop_points.stops_at(&path)) {
+            return Ok(false).wrap_with_cost(cost);
+        }
+        let Some(merk) = self.merks.get(&path) else {
+            return Err(Error::CorruptedCodeExecution(
+                "a Merk whose operations ran is not in the cache of its batch",
+            ))
+            .wrap_with_cost(cost);
+        };
+        if merk.tree_type.is_indexed_primary() != axes.is_some() {
+            return Err(Error::CorruptedCodeExecution(
+                "the roots of secondaries are those of the primary of an indexed tree, and of \
+                 no other Merk",
+            ))
+            .wrap_with_cost(cost);
+        }
+        // The Merk was asked for its root when its operations ran, and the
+        // batch was charged for it then (SP3).
+        let (root_hash, root_key, aggregate) = root.clone();
+        let left = Left {
+            root_key,
+            root_hash,
+            aggregate,
+            tree_type: merk.tree_type,
+            axes: axes.clone().unwrap_or_default(),
+            counts: None,
+        };
+        self.stop_points
+            .leave(&merk.storage, &path, left)
+            .map_ok(|()| true)
+            .add_cost(cost)
+    }
+
+    fn take_removed_hosts(&mut self) -> Vec<Vec<Vec<u8>>> {
+        std::mem::take(&mut self.removed_hosts)
+    }
+
     fn insert(
         &mut self,
         path: &KeyInfoPath,
@@ -3663,6 +3853,17 @@ where
         let dont_check_for_backwards_references_keys: HashSet<Vec<u8>> = ops_at_path_by_key
             .iter()
             .filter(|(_, op)| op.is_dont_check_for_backwards_references())
+            .map(|(key, _)| key.get_key_clone())
+            .collect();
+        // From grove version 6 a tree that an op removes or writes over
+        // loses the marks at and under it (`cost-model.md`, SP6). An op that
+        // only carries a subtree into the tree that hosts it leaves that
+        // tree where it is: its keys are set apart for the old-value
+        // observer below.
+        let takes_marks = self.stop_points.stops();
+        let carried_into_keys: HashSet<Vec<u8>> = ops_at_path_by_key
+            .iter()
+            .filter(|(_, op)| takes_marks && carries_into_its_host(op))
             .map(|(key, _)| key.get_key_clone())
             .collect();
         // Backward-references items at this path whose final bytes the
@@ -4748,7 +4949,7 @@ where
                     let merk = self.merks.get(path).expect("the Merk is cached");
                     cost_return_on_error!(
                         &mut cost,
-                        GroveDb::update_tree_item_preserve_flag_into_batch_operations(
+                        crate::update_tree_item_preserve_flag_into_batch_operations(
                             merk,
                             key_info.get_key(),
                             root_key,
@@ -4766,7 +4967,7 @@ where
                     let merk = self.merks.get(path).expect("the Merk is cached");
                     let existing = cost_return_on_error!(
                         &mut cost,
-                        GroveDb::get_element_from_subtree(merk, key_info.as_slice(), grove_version)
+                        crate::get_element_from_subtree(merk, key_info.as_slice(), grove_version)
                     );
                     let existing_non_counted = existing.is_non_counted();
                     let existing_flags = existing.get_flags_owned();
@@ -4986,7 +5187,7 @@ where
                     let merk = self.merks.get(path).expect("the Merk is cached");
                     cost_return_on_error!(
                         &mut cost,
-                        GroveDb::update_indexed_tree_item_preserve_flag_into_batch_operations(
+                        crate::update_indexed_tree_item_preserve_flag_into_batch_operations(
                             merk,
                             key_info.get_key(),
                             primary_root_key,
@@ -5011,7 +5212,7 @@ where
                     // H1-A value hash composition the replace arm uses.
                     cost_return_on_error!(
                         &mut cost,
-                        GroveDb::insert_indexed_tree_item_into_batch_operations(
+                        crate::insert_indexed_tree_item_into_batch_operations(
                             element,
                             in_tree_type,
                             key_info.get_key(),
@@ -5117,10 +5318,18 @@ where
         let mut cidx_overwrite_cleanups: Vec<Vec<Vec<u8>>> = vec![];
         let mut deleted_tree_captures: Vec<(Vec<u8>, TreeType, SubelementsDeletionBehavior)> =
             vec![];
+        let mut removed_host_keys: Vec<Vec<u8>> = vec![];
         let mut old_value_observer =
             |key: &[u8], old_value: &[u8], disposition: OldValueDisposition| {
                 if old_value_gate_error.is_some() {
                     return;
+                }
+                if takes_marks
+                    && !carried_into_keys.contains(key)
+                    && ElementType::from_serialized_value(old_value)
+                        .is_ok_and(|element_type| element_type.is_tree())
+                {
+                    removed_host_keys.push(key.to_vec());
                 }
                 if !self.backward_references_prepared
                     && batch_maintains_backward_references(grove_version)
@@ -5147,26 +5356,38 @@ where
                                     && pending_delete_tree_checks.contains_key(key);
                             if element.is_any_tree()
                                 && !element.uses_non_merk_data_storage()
-                                && element
-                                    .root_key_and_tree_type()
-                                    .is_some_and(|(root, _)| root.is_some())
                                 && (matches!(disposition, OldValueDisposition::Deleted)
                                     || pending_overwrite_inspections.contains_key(key))
                                 && !removed_by_delete_tree
                             {
                                 let mut qualified = path.clone();
                                 qualified.push(key.to_vec());
-                                // The declaration of the op displacing this
-                                // tree, read off the op this level applies so
-                                // a later op at the same path (another
-                                // segment) cannot speak for it.
-                                let declared =
-                                    if dont_check_for_backwards_references_keys.contains(key) {
-                                        BackwardsReferences::DontCheck
-                                    } else {
-                                        BackwardsReferences::Check
-                                    };
-                                self.unprepared_subtree_removals.push((qualified, declared));
+                                // While the element is behind a write that
+                                // stopped at its Merk, the root key it names
+                                // is the one the Merk had.
+                                let hosts_a_node = match self
+                                    .stop_points
+                                    .hosts_a_merk_with_a_node(&element, &qualified)
+                                {
+                                    Ok(hosts_a_node) => hosts_a_node,
+                                    Err(error) => {
+                                        old_value_gate_error = Some(error);
+                                        return;
+                                    }
+                                };
+                                if hosts_a_node {
+                                    // The declaration of the op displacing
+                                    // this tree, read off the op this level
+                                    // applies so a later op at the same path
+                                    // (another segment) cannot speak for it.
+                                    let declared =
+                                        if dont_check_for_backwards_references_keys.contains(key) {
+                                            BackwardsReferences::DontCheck
+                                        } else {
+                                            BackwardsReferences::Check
+                                        };
+                                    self.unprepared_subtree_removals.push((qualified, declared));
+                                }
                             }
                         }
                         Err(error) => {
@@ -5304,6 +5525,12 @@ where
         }
         self.cidx_overwrite_cleanup_paths
             .extend(cidx_overwrite_cleanups);
+        self.removed_hosts
+            .extend(removed_host_keys.into_iter().map(|key| {
+                let mut qualified_path = path.to_vec();
+                qualified_path.push(key);
+                qualified_path
+            }));
         for (key, actual_tree_type, deletion_behavior) in deleted_tree_captures {
             let mut qualified_path = path.to_vec();
             qualified_path.push(key);
@@ -5418,9 +5645,16 @@ where
             self.written_qualified_paths.insert(qualified_path);
         }
         let merk = self.merks.get_mut(path).expect("the Merk is cached");
-        merk.root_hash_key_and_aggregate_data()
-            .add_cost(cost)
-            .map_err(Error::MerkError)
+        let root = merk
+            .root_hash_key_and_aggregate_data()
+            .map_err(Error::MerkError);
+        // The root Merk has no host, so no element is to name its root: a
+        // write that stops is not charged for it (`cost-model.md`, SP3).
+        // The walk takes the key of the root from here all the same.
+        if path.is_empty() && self.stop_points.stops() {
+            return root.unwrap().wrap_with_cost(cost);
+        }
+        root.add_cost(cost)
     }
 
     fn get_batch_run_mode(&self) -> BatchRunMode {
@@ -5431,7 +5665,7 @@ where
 /// The Merk tree element an [`GroveOp::InsertTreeWithRootHash`] writes: its
 /// type is the one `aggregate_data` names, since the op carries no element.
 /// The wrappers the op records are applied by the caller.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub(in crate::batch) fn merk_tree_from_aggregate(
     root_key: Option<Vec<u8>>,
     flags: Option<ElementFlags>,
@@ -5519,7 +5753,7 @@ pub(in crate::batch) fn merk_tree_from_aggregate(
 /// propagation resolves a level that reports none through
 /// [`aggregate_above_level`], and the continuation refuses an add-on whose
 /// type the pending aggregate does not name.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub(in crate::batch) fn insert_op_with_propagated_root(
     element: &Element,
     root_hash: CryptoHash,
@@ -5662,7 +5896,7 @@ pub(in crate::batch) fn insert_op_with_propagated_root(
 ///
 /// Not called for `GroveOp::InsertIfNotExists`, whose level's aggregate is
 /// used as reported on every version (see the propagation's own arm for it).
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 fn aggregate_above_level(
     element: &Element,
     aggregate_data: AggregateData,
@@ -5686,7 +5920,7 @@ fn aggregate_above_level(
 
 /// The reported aggregate, as it is (V1..V4): a batch that inserts a sum tree
 /// and leaves it empty stores a plain `Tree`. Frozen.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 fn aggregate_above_level_v0(aggregate_data: AggregateData) -> AggregateData {
     aggregate_data
 }
@@ -5694,7 +5928,7 @@ fn aggregate_above_level_v0(aggregate_data: AggregateData) -> AggregateData {
 /// For a sum or count tree (wrapped or not) above a level that reports no
 /// aggregate, the zero aggregate of that tree's own type, so the tree the
 /// caller sent is stored (V5). Anything else as reported.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 fn aggregate_above_level_v1(element: &Element, aggregate_data: AggregateData) -> AggregateData {
     match (aggregate_data, element.underlying()) {
         (
@@ -5719,416 +5953,242 @@ fn aggregate_above_level_v1(element: &Element, aggregate_data: AggregateData) ->
 }
 
 impl GroveDb {
-    /// Method to propagate updated subtree root hashes up to GroveDB root
-    /// If the stop level is set in the apply options the remaining operations
-    /// are returned
-    /// Runs the level-by-level batch propagation.
-    ///
-    /// Returns `(leftover_ops, captures, merk_tree_cache,
-    /// ops_by_qualified_paths)`:
-    ///   - `leftover_ops` is `Some(...)` only if a `batch_pause_height`
-    ///     was set and pruning paused before reaching the root.
-    ///   - `merk_tree_cache` is the cache the body ran against, handed back
-    ///     so a paused apply can be continued on the same live Merks (see
-    ///     `continue_partial_apply_body`).
-    ///   - `ops_by_qualified_paths` is the reference-resolution map the body
-    ///     ran against, handed back so a continuation's reference ops can
-    ///     resolve this body's in-batch targets like one combined batch.
-    ///   - `captures` is the [`BatchApplyCaptures`] collected while the
-    ///     body applied, for the caller's post-apply cleanup passes:
-    ///     `cidx_overwrite_cleanup_paths` lists the cidx primary paths
-    ///     whose old storage (primary subtree + secondary namespaces)
-    ///     must be cleared because of a safe-subset cidx-overwrite (see
-    ///     `execute_ops_on_path`), and `deleted_tree_actual_types` maps
-    ///     each really-deleted `DeleteTree` target to its ACTUAL stored
-    ///     tree type so cleanup namespaces follow the truth rather than
-    ///     the op's declaration. Both are empty on V1..V3.
-    fn apply_batch_structure<C: TreeCache<F, SR>, F, SR>(
-        batch_structure: BatchStructure<C, F, SR>,
-        batch_apply_options: Option<BatchApplyOptions>,
+    /// Flat drop never reads the subtree it drops, so it cannot check a
+    /// participant claim: on versions that maintain backward references the
+    /// op must be the `DeleteTreeDontCheckForBackwardsReferences` twin.
+    fn reject_flat_drop_declaring_participants(
+        ops: &[QualifiedGroveDbOp],
         grove_version: &GroveVersion,
-    ) -> CostResult<
-        (
-            Option<OpsByLevelPath>,
-            BatchApplyCaptures,
-            C,
-            BTreeMap<Vec<Vec<u8>>, GroveOp>,
-        ),
-        Error,
-    >
-    where
-        F: FnMut(
+    ) -> Result<(), Error> {
+        if batch_maintains_backward_references(grove_version)
+            && ops.iter().any(|op| {
+                matches!(
+                    op.op,
+                    GroveOp::DeleteTree(_, SubelementsDeletionBehavior::DropFlat)
+                )
+            })
+        {
+            return Err(Error::NotSupported(
+                "flat drop requires DeleteTreeDontCheckForBackwardsReferences; use recursive delete for maintenance"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Family payloads require full-batch planning on V4. Earlier versions
+    /// and partial batches reject them because those paths cannot register
+    /// their edges or plan cross-subtree reference mutations.
+    ///
+    /// Also refuses a nested element wrapper at every version, since every
+    /// batch entry point (full, partial, partial add-ons) runs this pass
+    /// before execution.
+    fn reject_backward_references_elements_in_batch(
+        ops: &[QualifiedGroveDbOp],
+        allow_family: bool,
+    ) -> Result<(), Error> {
+        for op in ops {
+            // The derived write op is internal to the preprocessor; a
+            // caller supplying one could install arbitrary value hashes.
+            if matches!(op.op, GroveOp::ReplaceBackwardReferenceFamilyMember { .. }) {
+                return Err(Error::NotSupported(
+                    "ReplaceBackwardReferenceFamilyMember is derived internally and cannot be \
+                     supplied in a batch"
+                        .to_owned(),
+                ));
+            }
+            let element = match &op.op {
+                GroveOp::InsertWithKnownToNotAlreadyExist { element }
+                | GroveOp::InsertIfNotExists { element, .. }
+                | GroveOp::InsertOrReplace { element }
+                | GroveOp::InsertOrReplaceDontCheckForBackwardsReferences { element }
+                | GroveOp::Replace { element }
+                | GroveOp::ReplaceDontCheckForBackwardsReferences { element }
+                | GroveOp::Patch { element, .. }
+                | GroveOp::PatchDontCheckForBackwardsReferences { element, .. } => element,
+                _ => continue,
+            };
+            // The checked constructors and both decoders refuse a wrapper
+            // inside a wrapper, but `Element` is a public enum, so a caller
+            // can build one by hand. Execution and reference following
+            // dispatch on `underlying()`, which unwraps one level, and treat
+            // a wrapper there as unreachable: a nested one panicked.
+            if element.is_wrapped() && element.underlying().is_wrapped() {
+                return Err(Error::InvalidBatchOperation(
+                    "nested element wrappers (NonCounted / NotSummed / NotCountedOrSummed) are \
+                     not allowed",
+                ));
+            }
+            if element.underlying().supports_backward_references() {
+                // Never wrapped: the wrappers' constructors refuse the family
+                // and deserialization rejects the shape, so a hand-built
+                // `NonCounted(family)` must not be written.
+                if element.is_wrapped() {
+                    return Err(Error::InvalidBatchOperation(
+                        "backward-references family elements cannot be wrapped in NonCounted / \
+                         NotSummed / NotCountedOrSummed",
+                    ));
+                }
+                if !allow_family {
+                    return Err(Error::NotSupported(
+                        "backward-references family elements require a full batch on \
+                         GROVE_V4+"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "estimated_costs")]
+    /// Returns the estimated average or worst case cost for an entire batch of
+    /// ops
+    pub fn estimated_case_operations_for_batch<U: Into<ElementFlagsUpdate>>(
+        estimated_costs_type: EstimatedCostsType,
+        ops: Vec<QualifiedGroveDbOp>,
+        batch_apply_options: Option<BatchApplyOptions>,
+        update_element_flags_function: impl FnMut(
             &StorageCost,
             Option<ElementFlags>,
             &mut ElementFlags,
-        ) -> Result<ElementFlagsUpdate, Error>,
-        SR: FnMut(
+        ) -> Result<U, Error>,
+        split_removal_bytes_function: impl FnMut(
             &mut ElementFlags,
-            u32,
-            u32,
-        ) -> Result<(StorageRemovedBytes, StorageRemovedBytes), Error>,
-    {
+            u32, // key removed bytes
+            u32, // value removed bytes
+        ) -> Result<
+            (StorageRemovedBytes, StorageRemovedBytes),
+            Error,
+        >,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
         check_grovedb_v0_with_cost!(
-            "apply_batch_structure",
+            "estimated_case_operations_for_batch",
             grove_version
                 .grovedb_versions
                 .apply_batch
-                .apply_batch_structure
+                .estimated_case_operations_for_batch
         );
+        // The estimators never call the flags update, so it only needs its
+        // answer type.
+        let update_element_flags_function =
+            just_in_time_value_update::flags_update_answers(update_element_flags_function);
         let mut cost = OperationCost::default();
-        let BatchStructure {
-            mut ops_by_level_paths,
-            ops_by_qualified_paths,
-            mut merk_tree_cache,
-            mut flags_update,
-            mut split_removal_bytes,
-            last_level,
-        } = batch_structure;
-        let mut current_level = last_level;
 
-        let batch_apply_options = batch_apply_options.unwrap_or_default();
-        let stop_level = batch_apply_options.batch_pause_height.unwrap_or_default() as u32;
-
-        // We will update up the tree
-        while let Some(ops_at_level) = ops_by_level_paths.remove(current_level) {
-            for (path, ops_at_path) in ops_at_level.into_iter() {
-                if current_level == 0 {
-                    // execute the ops at this path
-                    // ignoring sum as root tree cannot be summed
-                    let (_root_hash, calculated_root_key, _sum) = cost_return_on_error!(
-                        &mut cost,
-                        merk_tree_cache.execute_ops_on_path(
-                            &path,
-                            ops_at_path,
-                            &ops_by_qualified_paths,
-                            &batch_apply_options,
-                            &mut flags_update,
-                            &mut split_removal_bytes,
-                            grove_version,
-                        )
-                    );
-                    if batch_apply_options.base_root_storage_is_free {
-                        // the base root is free
-                        let mut update_root_cost = cost_return_on_error_no_add!(
-                            cost,
-                            merk_tree_cache
-                                .update_base_merk_root_key(calculated_root_key, grove_version)
-                                .cost_as_result()
-                        );
-                        update_root_cost.storage_cost = StorageCost::default();
-                        cost.add_assign(update_root_cost);
-                    } else {
-                        cost_return_on_error!(
-                            &mut cost,
-                            merk_tree_cache
-                                .update_base_merk_root_key(calculated_root_key, grove_version)
-                        );
-                    }
-                } else {
-                    let (root_hash, calculated_root_key, aggregate_data) = cost_return_on_error!(
-                        &mut cost,
-                        merk_tree_cache.execute_ops_on_path(
-                            &path,
-                            ops_at_path,
-                            &ops_by_qualified_paths,
-                            &batch_apply_options,
-                            &mut flags_update,
-                            &mut split_removal_bytes,
-                            grove_version,
-                        )
-                    );
-
-                    // If the just-finished level was a cidx primary,
-                    // pull the post-mirror secondary state from the
-                    // side-channel set by execute_ops_on_path so the
-                    // bubble-up can carry it.
-                    let cidx_secondary_state =
-                        merk_tree_cache.take_cidx_secondary_after_apply(&path.to_path());
-                    if current_level > 0 {
-                        // We need to propagate up this root hash, this means adding grove_db
-                        // operations up for the level above
-                        if let Some((key, parent_path)) = path.split_last() {
-                            if let Some(ops_at_level_above) =
-                                ops_by_level_paths.get_mut(current_level - 1)
-                            {
-                                // todo: fix this hack
-                                let parent_path = KeyInfoPath(parent_path.to_vec());
-                                if let Some(ops_on_path) = ops_at_level_above.get_mut(&parent_path)
-                                {
-                                    match ops_on_path.entry(key.clone()) {
-                                        Entry::Vacant(vacant_entry) => {
-                                            if let Some(axes) = cidx_secondary_state {
-                                                vacant_entry.insert(
-                                                    GroveOp::ReplaceAggregateIndexedTreeRootKeys {
-                                                        primary_hash: root_hash,
-                                                        primary_root_key: calculated_root_key,
-                                                        primary_aggregate_data: aggregate_data,
-                                                        axes,
-                                                    },
-                                                );
-                                            } else {
-                                                vacant_entry.insert(GroveOp::ReplaceTreeRootKey {
-                                                    hash: root_hash,
-                                                    root_key: calculated_root_key,
-                                                    aggregate_data,
-                                                });
-                                            }
-                                        }
-                                        Entry::Occupied(occupied_entry) => {
-                                            let mutable_occupied_entry = occupied_entry.into_mut();
-                                            match mutable_occupied_entry {
-                                                GroveOp::ReplaceTreeRootKey {
-                                                    hash,
-                                                    root_key,
-                                                    aggregate_data: aggregate_data_entry,
-                                                } => {
-                                                    if let Some(axes) = cidx_secondary_state {
-                                                        // Upgrade to the indexed variant so
-                                                        // the parent merk's value_hash
-                                                        // is recomputed via H1-A.
-                                                        *mutable_occupied_entry =
-                                                            GroveOp::ReplaceAggregateIndexedTreeRootKeys {
-                                                                primary_hash: root_hash,
-                                                                primary_root_key:
-                                                                    calculated_root_key,
-                                                                primary_aggregate_data:
-                                                                    aggregate_data,
-                                                                axes,
-                                                            };
-                                                    } else {
-                                                        *hash = root_hash;
-                                                        *root_key = calculated_root_key;
-                                                        *aggregate_data_entry = aggregate_data;
-                                                    }
-                                                }
-                                                GroveOp::ReplaceNonMerkTreeRoot {
-                                                    hash, ..
-                                                } => {
-                                                    // Non-Merk tree root update: just
-                                                    // update the hash, meta is preserved
-                                                    // from preprocessing.
-                                                    *hash = root_hash;
-                                                }
-                                                GroveOp::InsertTreeWithRootHash { .. }
-                                                | GroveOp::InsertNonMerkTree { .. }
-                                                | GroveOp::ReplaceAggregateIndexedTreeRootKeys {
-                                                    ..
-                                                }
-                                                | GroveOp::InsertAggregateIndexedTreeRootKeys {
-                                                    ..
-                                                } => {
-                                                    return Err(Error::CorruptedCodeExecution(
-                                                        "we can not do this operation twice",
-                                                    ))
-                                                    .wrap_with_cost(cost);
-                                                }
-                                                GroveOp::InsertOrReplace { element }
-                                                | GroveOp::InsertOrReplaceDontCheckForBackwardsReferences { element }
-                                                | GroveOp::InsertWithKnownToNotAlreadyExist {
-                                                    element,
-                                                }
-                                                | GroveOp::Replace { element }
-                                                | GroveOp::ReplaceDontCheckForBackwardsReferences { element }
-                                                | GroveOp::Patch { element, .. }
-                                                | GroveOp::PatchDontCheckForBackwardsReferences { element, .. } => {
-                                                    let aggregate_data = cost_return_on_error_no_add!(
-                                                        cost,
-                                                        aggregate_above_level(
-                                                            element,
-                                                            aggregate_data,
-                                                            grove_version,
-                                                        )
-                                                    );
-                                                    *mutable_occupied_entry = cost_return_on_error_no_add!(
-                                                        cost,
-                                                        insert_op_with_propagated_root(
-                                                            element,
-                                                            root_hash,
-                                                            calculated_root_key,
-                                                            aggregate_data,
-                                                            cidx_secondary_state,
-                                                        )
-                                                    );
-                                                }
-                                                // A conditional insert with operations under
-                                                // its tree is not resolved against the stored
-                                                // element: the tree is written whether or not
-                                                // the key holds one. Its level's aggregate is
-                                                // used as reported on every version, so
-                                                // `aggregate_above_level` does not let the
-                                                // op's type replace an existing empty tree's.
-                                                GroveOp::InsertIfNotExists { element, .. } => {
-                                                    *mutable_occupied_entry = cost_return_on_error_no_add!(
-                                                        cost,
-                                                        insert_op_with_propagated_root(
-                                                            element,
-                                                            root_hash,
-                                                            calculated_root_key,
-                                                            aggregate_data,
-                                                            cidx_secondary_state,
-                                                        )
-                                                    );
-                                                }
-                                                GroveOp::ReplaceBackwardReferenceFamilyMember {
-                                                    ..
-                                                } => {
-                                                    return Err(Error::InvalidBatchOperation(
-                                                        "backward-references family members are \
-                                                         not trees and cannot receive child \
-                                                         propagation",
-                                                    ))
-                                                    .wrap_with_cost(cost);
-                                                }
-                                                GroveOp::RefreshReference { .. } => {
-                                                    return Err(Error::InvalidBatchOperation(
-                                                        "insertion of element under a refreshed \
-                                                         reference",
-                                                    ))
-                                                    .wrap_with_cost(cost);
-                                                }
-                                                GroveOp::Delete
-                                                | GroveOp::DeleteDontCheckForBackwardsReferences
-                                                | GroveOp::DeleteTree(..)
-                                                | GroveOp::DeleteTreeDontCheckForBackwardsReferences(..) => {
-                                                    if calculated_root_key.is_some() {
-                                                        return Err(Error::InvalidBatchOperation(
-                                                            "modification of tree when it will be \
-                                                             deleted",
-                                                        ))
-                                                        .wrap_with_cost(cost);
-                                                    }
-                                                }
-                                                GroveOp::CommitmentTreeInsert { .. } => {
-                                                    return Err(Error::InvalidBatchOperation(
-                                                        "CommitmentTree ops should have been \
-                                                         preprocessed",
-                                                    ))
-                                                    .wrap_with_cost(cost);
-                                                }
-                                                GroveOp::MmrTreeAppend { .. } => {
-                                                    return Err(Error::InvalidBatchOperation(
-                                                        "MmrTree ops should have been preprocessed",
-                                                    ))
-                                                    .wrap_with_cost(cost);
-                                                }
-                                                GroveOp::BulkAppend { .. } => {
-                                                    return Err(Error::InvalidBatchOperation(
-                                                        "BulkAppend ops should have been \
-                                                         preprocessed",
-                                                    ))
-                                                    .wrap_with_cost(cost);
-                                                }
-                                                GroveOp::DenseTreeInsert { .. } => {
-                                                    return Err(Error::InvalidBatchOperation(
-                                                        "DenseTreeInsert ops should have been \
-                                                         preprocessed",
-                                                    ))
-                                                    .wrap_with_cost(cost);
-                                                }
-                                                GroveOp::PrivateDocumentStoreInsert { .. } => {
-                                                    return Err(Error::InvalidBatchOperation(
-                                                        "PrivateDocumentStoreInsert ops should \
-                                                         have been preprocessed",
-                                                    ))
-                                                    .wrap_with_cost(cost);
-                                                }
-                                                // `validate_move_ops` keeps every op
-                                                // out from under a moved key.
-                                                GroveOp::Move { .. } => {
-                                                    return Err(
-                                                        move_element::unrefused_move_error(),
-                                                    )
-                                                    .wrap_with_cost(cost);
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    let mut ops_on_path: BTreeMap<KeyInfo, GroveOp> =
-                                        BTreeMap::new();
-                                    let new_op = if let Some(axes) = cidx_secondary_state {
-                                        GroveOp::ReplaceAggregateIndexedTreeRootKeys {
-                                            primary_hash: root_hash,
-                                            primary_root_key: calculated_root_key,
-                                            primary_aggregate_data: aggregate_data,
-                                            axes,
-                                        }
-                                    } else {
-                                        GroveOp::ReplaceTreeRootKey {
-                                            hash: root_hash,
-                                            root_key: calculated_root_key,
-                                            aggregate_data,
-                                        }
-                                    };
-                                    ops_on_path.insert(key.clone(), new_op);
-                                    ops_at_level_above.insert(parent_path, ops_on_path);
-                                }
-                            } else {
-                                let mut ops_on_path: BTreeMap<KeyInfo, GroveOp> = BTreeMap::new();
-                                let new_op = if let Some(axes) = cidx_secondary_state {
-                                    GroveOp::ReplaceAggregateIndexedTreeRootKeys {
-                                        primary_hash: root_hash,
-                                        primary_root_key: calculated_root_key,
-                                        primary_aggregate_data: aggregate_data,
-                                        axes,
-                                    }
-                                } else {
-                                    GroveOp::ReplaceTreeRootKey {
-                                        hash: root_hash,
-                                        root_key: calculated_root_key,
-                                        aggregate_data,
-                                    }
-                                };
-                                ops_on_path.insert(key.clone(), new_op);
-                                let mut ops_on_level: BTreeMap<
-                                    KeyInfoPath,
-                                    BTreeMap<KeyInfo, GroveOp>,
-                                > = BTreeMap::new();
-                                ops_on_level.insert(KeyInfoPath(parent_path.to_vec()), ops_on_path);
-                                ops_by_level_paths.insert(current_level - 1, ops_on_level);
-                            }
-                        }
-                    }
-                }
-            }
-            if current_level == stop_level {
-                // we need to pause the batch execution
-                let captures = BatchApplyCaptures {
-                    unprepared_subtree_removals: merk_tree_cache.take_unprepared_subtree_removals(),
-                    cidx_overwrite_cleanup_paths: merk_tree_cache
-                        .take_cidx_overwrite_cleanup_paths(),
-                    deleted_tree_actual_types: merk_tree_cache.take_deleted_tree_actual_types(),
-                    indexed_mirror_rekey_churn_bytes: merk_tree_cache
-                        .take_indexed_mirror_rekey_churn_bytes(),
-                    moved_subtrees: merk_tree_cache.take_moved_subtrees(),
-                };
-                return Ok((
-                    Some(ops_by_level_paths),
-                    captures,
-                    merk_tree_cache,
-                    ops_by_qualified_paths,
-                ))
-                .wrap_with_cost(cost);
-            }
-            current_level = current_level.saturating_sub(1);
+        // The worst case that is told the tree types is of a grove version
+        // whose writes stop, also for a batch of no operation.
+        if matches!(
+            estimated_costs_type,
+            EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes(_)
+        ) {
+            cost_return_on_error_no_add!(
+                cost,
+                WorstCaseTreeCacheKnownPaths::new_with_tree_types(HashMap::new(), grove_version)
+                    .map(drop)
+            );
         }
-        let captures = BatchApplyCaptures {
-            unprepared_subtree_removals: merk_tree_cache.take_unprepared_subtree_removals(),
-            cidx_overwrite_cleanup_paths: merk_tree_cache.take_cidx_overwrite_cleanup_paths(),
-            deleted_tree_actual_types: merk_tree_cache.take_deleted_tree_actual_types(),
-            indexed_mirror_rekey_churn_bytes: merk_tree_cache
-                .take_indexed_mirror_rekey_churn_bytes(),
-            moved_subtrees: merk_tree_cache.take_moved_subtrees(),
-        };
-        Ok((None, captures, merk_tree_cache, ops_by_qualified_paths)).wrap_with_cost(cost)
-    }
+        if ops.is_empty() {
+            return Ok(()).wrap_with_cost(cost);
+        }
+        cost_return_on_error_no_add!(
+            cost,
+            move_element::refuse_moves(&ops, move_element::ESTIMATED_COSTS_MOVE_REFUSAL)
+        );
+        match estimated_costs_type {
+            EstimatedCostsType::AverageCaseCostsType(estimated_layer_information) => {
+                let batch_structure = cost_return_on_error!(
+                    &mut cost,
+                    BatchStructure::from_ops(
+                        ops,
+                        update_element_flags_function,
+                        split_removal_bytes_function,
+                        cost_return_on_error_no_add!(
+                            cost,
+                            AverageCaseTreeCacheKnownPaths::new_with_estimated_layer_information(
+                                estimated_layer_information,
+                                grove_version
+                            )
+                        ),
+                        grove_version
+                    )
+                );
+                cost_return_on_error!(
+                    &mut cost,
+                    GroveDb::apply_batch_structure(
+                        batch_structure,
+                        batch_apply_options,
+                        grove_version
+                    )
+                );
+            }
 
+            EstimatedCostsType::WorstCaseCostsType(worst_case_layer_information) => {
+                let batch_structure = cost_return_on_error!(
+                    &mut cost,
+                    BatchStructure::from_ops(
+                        ops,
+                        update_element_flags_function,
+                        split_removal_bytes_function,
+                        cost_return_on_error_no_add!(
+                            cost,
+                            WorstCaseTreeCacheKnownPaths::new_with_worst_case_layer_information(
+                                worst_case_layer_information,
+                                grove_version
+                            )
+                        ),
+                        grove_version
+                    )
+                );
+                cost_return_on_error!(
+                    &mut cost,
+                    GroveDb::apply_batch_structure(
+                        batch_structure,
+                        batch_apply_options,
+                        grove_version
+                    )
+                );
+            }
+
+            EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes(layers) => {
+                let batch_structure = cost_return_on_error!(
+                    &mut cost,
+                    BatchStructure::from_ops(
+                        ops,
+                        update_element_flags_function,
+                        split_removal_bytes_function,
+                        cost_return_on_error_no_add!(
+                            cost,
+                            WorstCaseTreeCacheKnownPaths::new_with_tree_types(
+                                layers,
+                                grove_version
+                            )
+                        ),
+                        grove_version
+                    )
+                );
+                cost_return_on_error!(
+                    &mut cost,
+                    GroveDb::apply_batch_structure(
+                        batch_structure,
+                        batch_apply_options,
+                        grove_version
+                    )
+                );
+            }
+        }
+
+        Ok(()).wrap_with_cost(cost)
+    }
+}
+
+impl<E: Engine> GroveDb<E> {
     /// Method to propagate updated subtree root hashes up to GroveDB root
     /// If the pause height is set in the batch apply options
     /// Then return the list of leftover operations, together with the live
     /// Merk cache the body ran against so the apply can be continued on it.
     #[allow(clippy::too_many_arguments)]
-    fn apply_body<'db, S, F, F2>(
+    fn apply_body<'db, S, F, F2, P>(
         &self,
         backward_references_prepared: bool,
         landed_backward_references_items: backward_references::LandedItems,
@@ -6149,24 +6209,26 @@ impl GroveDb {
         >,
         get_merk_fn: F,
         get_secondary_merks_fn: F2,
+        stop_points: P,
         grove_version: &GroveVersion,
     ) -> CostResult<
         (
             Option<OpsByLevelPath>,
             BatchApplyCaptures,
-            TreeCacheMerkByPath<S, F, F2>,
+            TreeCacheMerkByPath<S, F, F2, P>,
             BTreeMap<Vec<Vec<u8>>, GroveOp>,
         ),
         Error,
     >
     where
-        S: StorageContext<'db>,
+        S: NodeStore<'db>,
         F: FnMut(&[Vec<u8>], bool) -> CostResult<Merk<S>, Error>,
         F2: FnMut(
             &[Vec<u8>],
             Option<&Element>,
         )
             -> CostResult<Vec<(grovedb_element::indexed::IndexAxis, Merk<S>)>, Error>,
+        P: StopPoints<S>,
     {
         check_grovedb_v0_with_cost!(
             "apply_body",
@@ -6180,6 +6242,8 @@ impl GroveDb {
                 update_element_flags_function,
                 split_removed_bytes_function,
                 TreeCacheMerkByPath {
+                    stop_points,
+                    removed_hosts: Vec::new(),
                     backward_references_prepared,
                     landed_backward_references_items,
                     unprepared_subtree_removals: Vec::new(),
@@ -6204,7 +6268,7 @@ impl GroveDb {
                 grove_version
             )
         );
-        Self::apply_batch_structure(batch_structure, batch_apply_options, grove_version)
+        GroveDb::apply_batch_structure(batch_structure, batch_apply_options, grove_version)
             .add_cost(cost)
     }
 
@@ -6221,7 +6285,7 @@ impl GroveDb {
     /// op carrying them is still a leftover — so the continuation applies
     /// on top of that state instead of reopening stale copies from
     /// committed storage and rewriting nodes the initial segment deleted.
-    fn continue_partial_apply_body<'db, S, F, F2>(
+    fn continue_partial_apply_body<'db, S, F, F2, P>(
         &self,
         previous_leftover_operations: Option<OpsByLevelPath>,
         mut previous_ops_by_qualified_paths: BTreeMap<Vec<Vec<u8>>, GroveOp>,
@@ -6240,17 +6304,18 @@ impl GroveDb {
             (StorageRemovedBytes, StorageRemovedBytes),
             Error,
         >,
-        mut merk_tree_cache: TreeCacheMerkByPath<S, F, F2>,
+        mut merk_tree_cache: TreeCacheMerkByPath<S, F, F2, P>,
         grove_version: &GroveVersion,
     ) -> CostResult<(Option<OpsByLevelPath>, BatchApplyCaptures), Error>
     where
-        S: StorageContext<'db>,
+        S: NodeStore<'db>,
         F: FnMut(&[Vec<u8>], bool) -> CostResult<Merk<S>, Error>,
         F2: FnMut(
             &[Vec<u8>],
             Option<&Element>,
         )
             -> CostResult<Vec<(grovedb_element::indexed::IndexAxis, Merk<S>)>, Error>,
+        P: StopPoints<S>,
     {
         check_grovedb_v0_with_cost!(
             "continue_partial_apply_body",
@@ -6304,7 +6369,7 @@ impl GroveDb {
         // which the caller drains and consumes next.
         let (leftover, captures, _merk_tree_cache, _ops_by_qualified_paths) = cost_return_on_error!(
             &mut cost,
-            Self::apply_batch_structure(batch_structure, batch_apply_options, grove_version)
+            GroveDb::apply_batch_structure(batch_structure, batch_apply_options, grove_version)
         );
         Ok((leftover, captures)).wrap_with_cost(cost)
     }
@@ -6333,11 +6398,11 @@ impl GroveDb {
     /// Use this method **only** for testing, debugging, or situations where
     /// partial application is explicitly acceptable. For production workloads
     /// that require atomicity, use [`apply_batch`](Self::apply_batch) instead.
-    pub fn apply_operations_without_batching(
-        &self,
+    pub fn apply_operations_without_batching<'db>(
+        &'db self,
         ops: Vec<QualifiedGroveDbOp>,
         options: Option<BatchApplyOptions>,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         check_grovedb_v0_with_cost!(
@@ -6709,11 +6774,11 @@ impl GroveDb {
     }
 
     /// Applies batch on GroveDB
-    pub fn apply_batch(
-        &self,
+    pub fn apply_batch<'db>(
+        &'db self,
         ops: Vec<QualifiedGroveDbOp>,
         batch_apply_options: Option<BatchApplyOptions>,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         check_grovedb_v0_with_cost!(
@@ -6736,15 +6801,15 @@ impl GroveDb {
     }
 
     /// Applies batch on GroveDB
-    pub fn apply_partial_batch(
-        &self,
+    pub fn apply_partial_batch<'db>(
+        &'db self,
         ops: Vec<QualifiedGroveDbOp>,
         batch_apply_options: Option<BatchApplyOptions>,
         cost_based_add_on_operations: impl FnMut(
             &OperationCost,
             &Option<OpsByLevelPath>,
         ) -> Result<Vec<QualifiedGroveDbOp>, Error>,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         check_grovedb_v0_with_cost!(
@@ -6772,14 +6837,43 @@ impl GroveDb {
 
     /// Opens transactional merk at path with given storage batch context.
     /// Returns CostResult.
-    pub fn open_batch_transactional_merk_at_path<'db, B: AsRef<[u8]>>(
+    pub fn open_batch_transactional_merk_at_path<'a, 'db: 'a, B: AsRef<[u8]>>(
         &'db self,
-        storage_batch: &'db StorageBatch,
+        storage_batch: &'a E::Batch,
         path: SubtreePath<B>,
-        tx: &'db Transaction,
+        tx: &'a Transaction<'db, E>,
         new_merk: bool,
         grove_version: &GroveVersion,
-    ) -> CostResult<Merk<PrefixedRocksDbTransactionContext<'db>>, Error> {
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
+        match propagation::rules(grove_version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.open_batch_transactional_merk_at_path_v0(
+                storage_batch,
+                path,
+                tx,
+                new_merk,
+                grove_version,
+            ),
+            Ok(Carrier::Finalize) => self.open_batch_transactional_merk_at_path_v1(
+                storage_batch,
+                path,
+                tx,
+                new_merk,
+                grove_version,
+            ),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    /// The open on a grove version whose writes carry to the root of the
+    /// grove: by what the element that hosts the Merk names.
+    fn open_batch_transactional_merk_at_path_v0<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        path: SubtreePath<B>,
+        tx: &'a Transaction<'db, E>,
+        new_merk: bool,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
         check_grovedb_v0_with_cost!(
             "open_batch_transactional_merk_at_path",
             grove_version
@@ -6791,7 +6885,7 @@ impl GroveDb {
         cost_return_on_error_no_add!(cost, validate_path_segment_lengths(&path));
         let storage = self
             .db
-            .get_transactional_storage_context(path.clone(), Some(storage_batch), tx)
+            .subtree(path.clone(), Some(storage_batch), tx)
             .unwrap_add_cost(&mut cost);
 
         if let Some((parent_path, parent_key)) = path.derive_parent() {
@@ -6806,7 +6900,7 @@ impl GroveDb {
             } else {
                 let parent_storage = self
                     .db
-                    .get_transactional_storage_context(parent_path.clone(), Some(storage_batch), tx)
+                    .subtree(parent_path.clone(), Some(storage_batch), tx)
                     .unwrap_add_cost(&mut cost);
                 let element = cost_return_on_error!(
                     &mut cost,
@@ -6865,19 +6959,193 @@ impl GroveDb {
         }
     }
 
+    /// The open where writes stop at stop points: by the boundary of the
+    /// Merk where it has one, and by the element that hosts it otherwise.
+    fn open_batch_transactional_merk_at_path_v1<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        path: SubtreePath<B>,
+        tx: &'a Transaction<'db, E>,
+        new_merk: bool,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
+        check_grovedb_v0_with_cost!(
+            "open_batch_transactional_merk_at_path",
+            grove_version
+                .grovedb_versions
+                .apply_batch
+                .open_batch_transactional_merk_at_path
+        );
+        let mut cost = OperationCost::default();
+        cost_return_on_error_no_add!(cost, validate_path_segment_lengths(&path));
+        let storage = self
+            .db
+            .subtree(path.clone(), Some(storage_batch), tx)
+            .unwrap_add_cost(&mut cost);
+
+        if let Some((parent_path, parent_key)) = path.derive_parent() {
+            if new_merk {
+                // TODO: can this be a sum tree
+                Ok(Merk::open_empty(
+                    storage,
+                    MerkType::LayeredMerk,
+                    TreeType::NormalTree,
+                ))
+                .wrap_with_cost(cost)
+            } else {
+                let model = cost_return_on_error_no_add!(cost, propagation::rules(grove_version));
+                let left = cost_return_on_error_no_add!(cost, self.left_at_a_stop(&path, tx));
+                let named = match left {
+                    // While the host of a Merk is behind, the Merk is opened
+                    // by what its own boundary names, and its host is not
+                    // read (`cost-model.md`, SP2).
+                    Some(left) => Some((left.root_key, left.tree_type)),
+                    None => {
+                        // No write stopped at the Merk since the last
+                        // finalize, so its host is exact. The read of it
+                        // is charged what the rules say (SP2).
+                        let mut host_read = OperationCost::default();
+                        let parent_storage = self
+                            .db
+                            .subtree(parent_path.clone(), Some(storage_batch), tx)
+                            .unwrap_add_cost(&mut host_read);
+                        let element =
+                            Element::get_from_storage(&parent_storage, parent_key, grove_version)
+                                .map_err(|_| {
+                                    Error::InvalidPath(format!(
+                                        "could not get key for parent of subtree for batch at \
+                                         path [{}] for key {}",
+                                        parent_path
+                                            .to_vec()
+                                            .into_iter()
+                                            .map(|v| hex_to_ascii(&v))
+                                            .join("/"),
+                                        hex_to_ascii(parent_key)
+                                    ))
+                                })
+                                .unwrap_add_cost(&mut host_read);
+                        cost += model.host_read_at_open(host_read);
+                        cost_return_on_error_no_add!(cost, element).root_key_and_tree_type_owned()
+                    }
+                };
+                if let Some((root_key, tree_type)) = named {
+                    Merk::open_layered_with_root_key(
+                        storage,
+                        root_key,
+                        tree_type,
+                        Some(&Element::value_defined_cost_for_serialized_value),
+                        grove_version,
+                    )
+                    .map_err(|e| {
+                        Error::CorruptedData(format!(
+                            "cannot open a subtree with given root key: {e}"
+                        ))
+                    })
+                    .add_cost(cost)
+                } else {
+                    Err(Error::CorruptedPath(
+                        "cannot open a subtree as parent exists but is not a tree".to_string(),
+                    ))
+                    .wrap_with_cost(OperationCost::default())
+                }
+            }
+        } else if new_merk {
+            Ok(Merk::open_empty(
+                storage,
+                MerkType::BaseMerk,
+                TreeType::NormalTree,
+            ))
+            .wrap_with_cost(cost)
+        } else {
+            Merk::open_base(
+                storage,
+                TreeType::NormalTree,
+                Some(&Element::value_defined_cost_for_serialized_value),
+                grove_version,
+            )
+            .map_err(|e| Error::CorruptedData(format!("cannot open the root subtree: {e}")))
+            .add_cost(cost)
+        }
+    }
+
+    /// SP6: takes the marks at and under each of `removed_hosts`, the
+    /// subtrees whose host a batch removed or put another element over.
+    /// Called once the batch is applied: the marks the batch left are in
+    /// the transaction then, with those of the writes before it.
+    fn take_marks_under_removed_hosts(
+        &self,
+        removed_hosts: &[Vec<Vec<u8>>],
+        tx: &Transaction<'_, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        for removed_host in removed_hosts {
+            cost_return_on_error!(
+                &mut cost,
+                propagation::take_marks_under(&self.db, removed_host, tx, grove_version)
+            );
+        }
+        Ok(()).wrap_with_cost(cost)
+    }
+
+    /// What the subtree at `path` was left with by a write that stopped at
+    /// it, or was given before one: its own boundary names its root then,
+    /// and its host may be behind. `None` for a subtree with no boundary.
+    /// Asked where writes stop at stop points alone.
+    fn left_at_a_stop<B: AsRef<[u8]>>(
+        &self,
+        path: &SubtreePath<B>,
+        tx: &Transaction<'_, E>,
+    ) -> Result<Option<Left>, Error> {
+        Ok(propagation::boundary_at(&self.db, &path.to_vec(), tx)?
+            .and_then(|boundary| boundary.left))
+    }
+
     /// Like [`open_batch_transactional_merk_at_path`]
     /// (Self::open_batch_transactional_merk_at_path) with `new_merk: false`,
     /// for a caller that has ALREADY read (and paid for) the parent element
     /// at `path`: the open's own parent fetch is skipped so the read is
     /// charged exactly once. Only valid for non-root paths.
-    fn open_batch_transactional_merk_with_parent_element<'db, B: AsRef<[u8]>>(
+    ///
+    /// The element says where the root of the Merk is unless the Merk has
+    /// a boundary that does: the element is behind then.
+    fn open_batch_transactional_merk_with_parent_element<'a, 'db: 'a, B: AsRef<[u8]>>(
         &'db self,
-        storage_batch: &'db StorageBatch,
+        storage_batch: &'a E::Batch,
         path: SubtreePath<B>,
-        tx: &'db Transaction,
+        tx: &'a Transaction<'db, E>,
         parent_element: Element,
         grove_version: &GroveVersion,
-    ) -> CostResult<Merk<PrefixedRocksDbTransactionContext<'db>>, Error> {
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
+        match propagation::rules(grove_version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.open_batch_transactional_merk_with_parent_element_v0(
+                storage_batch,
+                path,
+                tx,
+                parent_element,
+                grove_version,
+            ),
+            Ok(Carrier::Finalize) => self.open_batch_transactional_merk_with_parent_element_v1(
+                storage_batch,
+                path,
+                tx,
+                parent_element,
+                grove_version,
+            ),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    /// The open on a grove version whose writes carry to the root of the
+    /// grove: the element says where the root of the Merk is.
+    fn open_batch_transactional_merk_with_parent_element_v0<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        path: SubtreePath<B>,
+        tx: &'a Transaction<'db, E>,
+        parent_element: Element,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
         let mut cost = OperationCost::default();
         if path.derive_parent().is_none() {
             return Err(Error::CorruptedCodeExecution(
@@ -6887,9 +7155,56 @@ impl GroveDb {
         }
         let storage = self
             .db
-            .get_transactional_storage_context(path, Some(storage_batch), tx)
+            .subtree(path, Some(storage_batch), tx)
             .unwrap_add_cost(&mut cost);
         if let Some((root_key, tree_type)) = parent_element.root_key_and_tree_type_owned() {
+            Merk::open_layered_with_root_key(
+                storage,
+                root_key,
+                tree_type,
+                Some(&Element::value_defined_cost_for_serialized_value),
+                grove_version,
+            )
+            .map_err(|e| {
+                Error::CorruptedData(format!("cannot open a subtree with given root key: {e}"))
+            })
+            .add_cost(cost)
+        } else {
+            Err(Error::CorruptedPath(
+                "cannot open a subtree as parent exists but is not a tree".to_string(),
+            ))
+            .wrap_with_cost(cost)
+        }
+    }
+
+    /// The open where writes stop at stop points: the element says where
+    /// the root of the Merk is unless the Merk has a boundary that does.
+    /// The element is behind then.
+    fn open_batch_transactional_merk_with_parent_element_v1<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        path: SubtreePath<B>,
+        tx: &'a Transaction<'db, E>,
+        parent_element: Element,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
+        let mut cost = OperationCost::default();
+        if path.derive_parent().is_none() {
+            return Err(Error::CorruptedCodeExecution(
+                "open_batch_transactional_merk_with_parent_element requires a non-root path",
+            ))
+            .wrap_with_cost(cost);
+        }
+        let left = cost_return_on_error_no_add!(cost, self.left_at_a_stop(&path, tx));
+        let storage = self
+            .db
+            .subtree(path, Some(storage_batch), tx)
+            .unwrap_add_cost(&mut cost);
+        let named = match left {
+            Some(left) => Some((left.root_key, left.tree_type)),
+            None => parent_element.root_key_and_tree_type_owned(),
+        };
+        if let Some((root_key, tree_type)) = named {
             Merk::open_layered_with_root_key(
                 storage,
                 root_key,
@@ -6915,11 +7230,11 @@ impl GroveDb {
     /// stored tree type decides whether the record also dooms the per-axis
     /// secondary prefixes. Reclamation happens after the commit, outside
     /// consensus — see `operations::delete::flat_drop`.
-    fn stage_flat_drop_records<'db>(
+    fn stage_flat_drop_records<'a, 'db: 'a>(
         &'db self,
         flat_drop_records: &[(Vec<Vec<u8>>, TreeType)],
-        storage_batch: &'db StorageBatch,
-        tx: &'db Transaction,
+        storage_batch: &'a E::Batch,
+        tx: &'a Transaction<'db, E>,
         cost: &mut OperationCost,
     ) -> Result<(), Error> {
         for (qualified_path, actual_tree_type) in flat_drop_records {
@@ -6934,17 +7249,11 @@ impl GroveDb {
                 path: qualified_path.clone(),
                 doomed_prefixes,
             };
-            let record_value = record.encode().map_err(Error::StorageError)?;
             let namespace_ctx = self
                 .db
-                .get_transactional_storage_context_by_subtree_prefix(
-                    *pending_prefix_drops_namespace(),
-                    Some(storage_batch),
-                    tx,
-                )
+                .subtree_by_prefix(*pending_prefix_drops_namespace(), Some(storage_batch), tx)
                 .unwrap_add_cost(cost);
-            namespace_ctx
-                .put_meta(record.primary_prefix, &record_value, None)
+            stage_pending_prefix_drop(&namespace_ctx.meta(), &record)
                 .unwrap_add_cost(cost)
                 .map_err(Error::StorageError)?;
         }
@@ -6972,11 +7281,11 @@ impl GroveDb {
     /// for merk types — so V4 does that single read up front, derives the
     /// ACTUAL type from it, and hands the element to the open. Same read
     /// count, same bytes: V4 charges exactly the released cost.
-    fn scan_delete_tree_ops<'db>(
+    fn scan_delete_tree_ops<'a, 'db: 'a>(
         &'db self,
         ops: &[QualifiedGroveDbOp],
-        storage_batch: &'db StorageBatch,
-        tx: &'db Transaction,
+        storage_batch: &'a E::Batch,
+        tx: &'a Transaction<'db, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<DeleteTreePreScan, Error> {
         let mut cost = OperationCost::default();
@@ -7031,11 +7340,7 @@ impl GroveDb {
                                 parent_path_vec.as_slice().into();
                             let parent_storage = self
                                 .db
-                                .get_transactional_storage_context(
-                                    parent_path,
-                                    Some(storage_batch),
-                                    tx,
-                                )
+                                .subtree(parent_path, Some(storage_batch), tx)
                                 .unwrap_add_cost(&mut cost);
                             let stored_element = cost_return_on_error!(
                                 &mut cost,
@@ -7060,8 +7365,23 @@ impl GroveDb {
                             );
                             let is_empty = if actual_tree_type.uses_non_merk_data_storage() {
                                 // Non-Merk trees: element-level entry count,
-                                // read off the element loaded above.
-                                stored_element.non_merk_entry_count().unwrap_or(0) == 0
+                                // read off the element loaded above. While
+                                // that element is behind an append that
+                                // stopped at the tree, the tree's boundary
+                                // has its counts.
+                                let counts_left = cost_return_on_error_no_add!(
+                                    cost,
+                                    propagation::counts_left(
+                                        &self.db,
+                                        &child_path,
+                                        tx,
+                                        grove_version
+                                    )
+                                );
+                                match counts_left {
+                                    Some(counts) => counts.count() == 0,
+                                    None => stored_element.non_merk_entry_count().unwrap_or(0) == 0,
+                                }
                             } else {
                                 // Standard Merk trees: use is_empty_tree_except
                                 // to account for other delete ops in the same
@@ -7172,11 +7492,7 @@ impl GroveDb {
                                 parent_path_vec.as_slice().into();
                             let parent_storage = self
                                 .db
-                                .get_transactional_storage_context(
-                                    parent_path,
-                                    Some(storage_batch),
-                                    tx,
-                                )
+                                .subtree(parent_path, Some(storage_batch), tx)
                                 .unwrap_add_cost(&mut cost);
                             let element = cost_return_on_error!(
                                 &mut cost,
@@ -7271,94 +7587,6 @@ impl GroveDb {
         Ok(scan).wrap_with_cost(cost)
     }
 
-    /// Flat drop never reads the subtree it drops, so it cannot check a
-    /// participant claim: on versions that maintain backward references the
-    /// op must be the `DeleteTreeDontCheckForBackwardsReferences` twin.
-    fn reject_flat_drop_declaring_participants(
-        ops: &[QualifiedGroveDbOp],
-        grove_version: &GroveVersion,
-    ) -> Result<(), Error> {
-        if batch_maintains_backward_references(grove_version)
-            && ops.iter().any(|op| {
-                matches!(
-                    op.op,
-                    GroveOp::DeleteTree(_, SubelementsDeletionBehavior::DropFlat)
-                )
-            })
-        {
-            return Err(Error::NotSupported(
-                "flat drop requires DeleteTreeDontCheckForBackwardsReferences; use recursive delete for maintenance"
-                    .to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Family payloads require full-batch planning on V4. Earlier versions
-    /// and partial batches reject them because those paths cannot register
-    /// their edges or plan cross-subtree reference mutations.
-    ///
-    /// Also refuses a nested element wrapper at every version, since every
-    /// batch entry point (full, partial, partial add-ons) runs this pass
-    /// before execution.
-    fn reject_backward_references_elements_in_batch(
-        ops: &[QualifiedGroveDbOp],
-        allow_family: bool,
-    ) -> Result<(), Error> {
-        for op in ops {
-            // The derived write op is internal to the preprocessor; a
-            // caller supplying one could install arbitrary value hashes.
-            if matches!(op.op, GroveOp::ReplaceBackwardReferenceFamilyMember { .. }) {
-                return Err(Error::NotSupported(
-                    "ReplaceBackwardReferenceFamilyMember is derived internally and cannot be \
-                     supplied in a batch"
-                        .to_owned(),
-                ));
-            }
-            let element = match &op.op {
-                GroveOp::InsertWithKnownToNotAlreadyExist { element }
-                | GroveOp::InsertIfNotExists { element, .. }
-                | GroveOp::InsertOrReplace { element }
-                | GroveOp::InsertOrReplaceDontCheckForBackwardsReferences { element }
-                | GroveOp::Replace { element }
-                | GroveOp::ReplaceDontCheckForBackwardsReferences { element }
-                | GroveOp::Patch { element, .. }
-                | GroveOp::PatchDontCheckForBackwardsReferences { element, .. } => element,
-                _ => continue,
-            };
-            // The checked constructors and both decoders refuse a wrapper
-            // inside a wrapper, but `Element` is a public enum, so a caller
-            // can build one by hand. Execution and reference following
-            // dispatch on `underlying()`, which unwraps one level, and treat
-            // a wrapper there as unreachable: a nested one panicked.
-            if element.is_wrapped() && element.underlying().is_wrapped() {
-                return Err(Error::InvalidBatchOperation(
-                    "nested element wrappers (NonCounted / NotSummed / NotCountedOrSummed) are \
-                     not allowed",
-                ));
-            }
-            if element.underlying().supports_backward_references() {
-                // Never wrapped: the wrappers' constructors refuse the family
-                // and deserialization rejects the shape, so a hand-built
-                // `NonCounted(family)` must not be written.
-                if element.is_wrapped() {
-                    return Err(Error::InvalidBatchOperation(
-                        "backward-references family elements cannot be wrapped in NonCounted / \
-                         NotSummed / NotCountedOrSummed",
-                    ));
-                }
-                if !allow_family {
-                    return Err(Error::NotSupported(
-                        "backward-references family elements require a full batch on \
-                         GROVE_V4+"
-                            .to_owned(),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Applies batch of operations on GroveDB
     ///
     /// `update_element_flags_function` and `split_removal_bytes_function`
@@ -7379,8 +7607,8 @@ impl GroveDb {
     /// The flags callback answers a `bool` (whether it rewrote the flags) or
     /// an [`ElementFlagsUpdate`]; `AccountAsReplacement` is accepted from grove
     /// version 5, and refused before.
-    pub fn apply_batch_with_element_flags_update<U: Into<ElementFlagsUpdate>>(
-        &self,
+    pub fn apply_batch_with_element_flags_update<'db, U: Into<ElementFlagsUpdate>>(
+        &'db self,
         ops: Vec<QualifiedGroveDbOp>,
         batch_apply_options: Option<BatchApplyOptions>,
         update_element_flags_function: impl FnMut(
@@ -7396,7 +7624,7 @@ impl GroveDb {
             (StorageRemovedBytes, StorageRemovedBytes),
             Error,
         >,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         let replacement_refused = Cell::new(None);
@@ -7417,8 +7645,8 @@ impl GroveDb {
 
     /// [`Self::apply_batch_with_element_flags_update`] with the flags
     /// callback as [`just_in_time_value_update::batch_flags_update`] runs it.
-    fn apply_batch_with_batch_flags_update(
-        &self,
+    fn apply_batch_with_batch_flags_update<'db>(
+        &'db self,
         ops: Vec<QualifiedGroveDbOp>,
         batch_apply_options: Option<BatchApplyOptions>,
         mut update_element_flags_function: impl FnMut(
@@ -7434,7 +7662,7 @@ impl GroveDb {
             (StorageRemovedBytes, StorageRemovedBytes),
             Error,
         >,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         check_grovedb_v0_with_cost!(
@@ -7452,7 +7680,22 @@ impl GroveDb {
                     .add_basic_storage_removal_to_sectioned_storage_removal,
             );
         let mut cost = OperationCost::default();
+        cost_return_on_error_no_add!(cost, self.refuse_a_write(transaction, grove_version));
+        let calling_back =
+            cost_return_on_error_no_add!(cost, self.calling_back(transaction, grove_version));
         let tx = TxRef::new(&self.db, transaction);
+        let mut update_element_flags_function =
+            |cost: &StorageCost, old: Option<ElementFlags>, new: &mut ElementFlags| {
+                propagation::inside(calling_back, || {
+                    update_element_flags_function(cost, old, new)
+                })
+            };
+        let mut split_removal_bytes_function =
+            |flags: &mut ElementFlags, key_bytes: u32, value_bytes: u32| {
+                propagation::inside(calling_back, || {
+                    split_removal_bytes_function(flags, key_bytes, value_bytes)
+                })
+            };
 
         if ops.is_empty() {
             return Ok(()).wrap_with_cost(cost);
@@ -7481,6 +7724,10 @@ impl GroveDb {
         // Moves are checked whatever the consistency option says: their
         // storage copy relies on these rules.
         cost_return_on_error_no_add!(cost, move_element::validate_move_ops(&ops, grove_version));
+        cost_return_on_error_no_add!(
+            cost,
+            move_element::refuse_moves_beside_marks(&self.db, &ops, tx.as_ref(), grove_version)
+        );
 
         // Check batch operation consistency BEFORE preprocessing so that
         // conflicting ops (e.g., CommitmentTreeInsert + Delete on the same
@@ -7508,13 +7755,16 @@ impl GroveDb {
         let backward_references_enabled = batch_maintains_backward_references(grove_version);
         cost_return_on_error_no_add!(
             cost,
-            Self::reject_backward_references_elements_in_batch(&ops, backward_references_enabled)
+            GroveDb::reject_backward_references_elements_in_batch(
+                &ops,
+                backward_references_enabled
+            )
         );
         cost_return_on_error_no_add!(
             cost,
-            Self::reject_flat_drop_declaring_participants(&ops, grove_version)
+            GroveDb::reject_flat_drop_declaring_participants(&ops, grove_version)
         );
-        let storage_batch = StorageBatch::new();
+        let storage_batch = E::Batch::default();
         let (ops, prepared_merks, landed_items) = if backward_references_enabled {
             let (ops, prepared_merks, landed_items) = cost_return_on_error!(
                 &mut cost,
@@ -7660,6 +7910,10 @@ impl GroveDb {
         // The final ops, derived cascades included, account for the
         // participants a recursive removal's cleanup walk may reach.
         let deleted_positions = explicitly_deleted_positions(&ops);
+        let stop_points = cost_return_on_error_no_add!(
+            cost,
+            TransactionStopPoints::new(&self.db, &storage_batch, tx.as_ref(), grove_version)
+        );
         let (_leftover, batch_apply_captures, _, _) = cost_return_on_error!(
             &mut cost,
             self.apply_body(
@@ -7695,6 +7949,7 @@ impl GroveDb {
                         grove_version,
                     )
                 },
+                stop_points,
                 grove_version
             )
         );
@@ -7707,6 +7962,7 @@ impl GroveDb {
             deleted_tree_actual_types,
             indexed_mirror_rekey_churn_bytes,
             moved_subtrees,
+            removed_hosts,
         } = batch_apply_captures;
 
         // Copy each moved tree's storage to the prefixes of its new path.
@@ -7748,13 +8004,9 @@ impl GroveDb {
         for child_path in &non_merk_delete_paths {
             let child_subtree_path: SubtreePath<Vec<u8>> = child_path.as_slice().into();
             // Clear data namespace for all non-Merk tree types
-            let mut storage = self
+            let storage = self
                 .db
-                .get_transactional_storage_context(
-                    child_subtree_path,
-                    Some(&storage_batch),
-                    tx.as_ref(),
-                )
+                .subtree(child_subtree_path, Some(&storage_batch), tx.as_ref())
                 .unwrap_add_cost(&mut cost);
             cost_return_on_error!(
                 &mut cost,
@@ -7816,26 +8068,18 @@ impl GroveDb {
         for primary_path in &cidx_primary_delete_paths {
             let cidx_subtree_path: SubtreePath<Vec<u8>> = primary_path.as_slice().into();
             let primary_prefix =
-                grovedb_storage::rocksdb_storage::RocksDbStorage::build_prefix(cidx_subtree_path)
-                    .unwrap_add_cost(&mut cost);
+                grovedb_storage::prefix::build_prefix(cidx_subtree_path).unwrap_add_cost(&mut cost);
             for axis in [
                 grovedb_element::indexed::IndexAxis::Count,
                 grovedb_element::indexed::IndexAxis::Sum,
                 grovedb_element::indexed::IndexAxis::Avg,
             ] {
                 let secondary_prefix =
-                    grovedb_storage::rocksdb_storage::RocksDbStorage::secondary_prefix_for(
-                        &primary_prefix,
-                        axis.tag(),
-                    )
-                    .unwrap_add_cost(&mut cost);
-                let mut secondary_storage = self
+                    grovedb_storage::prefix::secondary_prefix_for(&primary_prefix, axis.tag())
+                        .unwrap_add_cost(&mut cost);
+                let secondary_storage = self
                     .db
-                    .get_transactional_storage_context_by_subtree_prefix(
-                        secondary_prefix,
-                        Some(&storage_batch),
-                        tx.as_ref(),
-                    )
+                    .subtree_by_prefix(secondary_prefix, Some(&storage_batch), tx.as_ref())
                     .unwrap_add_cost(&mut cost);
                 cost_return_on_error!(
                     &mut cost,
@@ -7881,11 +8125,14 @@ impl GroveDb {
             );
         }
 
+        // The callbacks have run: one of them may have stopped a write.
+        cost_return_on_error_no_add!(cost, self.refuse_over_a_stop(transaction, grove_version));
+
         // TODO: compute batch costs
         cost_return_on_error!(
             &mut cost,
             self.db
-                .commit_multi_context_batch(storage_batch, Some(tx.as_ref()))
+                .apply_batch(storage_batch, tx.as_ref())
                 .map_err(|e| e.into())
         );
 
@@ -7894,6 +8141,11 @@ impl GroveDb {
         reclassify_indexed_mirror_rekey_churn(
             &mut cost.storage_cost,
             indexed_mirror_rekey_churn_bytes,
+        );
+
+        cost_return_on_error!(
+            &mut cost,
+            self.take_marks_under_removed_hosts(&removed_hosts, tx.as_ref(), grove_version)
         );
 
         // Keep this commented for easy debugging in the future.
@@ -7912,7 +8164,7 @@ impl GroveDb {
         // }
 
         let owns_tx = tx.is_owned();
-        cost_return_on_error_no_add!(cost, tx.commit_local());
+        cost_return_on_error!(&mut cost, tx.commit_finalized(grove_version));
 
         // Reclaim flat-drop storage right away when this call owns the
         // just-committed transaction. Best-effort: on failure the redo
@@ -7935,8 +8187,8 @@ impl GroveDb {
     ///
     /// The flags callback is answered as in
     /// [`Self::apply_batch_with_element_flags_update`].
-    pub fn apply_partial_batch_with_element_flags_update<U: Into<ElementFlagsUpdate>>(
-        &self,
+    pub fn apply_partial_batch_with_element_flags_update<'db, U: Into<ElementFlagsUpdate>>(
+        &'db self,
         ops: Vec<QualifiedGroveDbOp>,
         batch_apply_options: Option<BatchApplyOptions>,
         update_element_flags_function: impl FnMut(
@@ -7956,7 +8208,7 @@ impl GroveDb {
             &OperationCost,
             &Option<OpsByLevelPath>,
         ) -> Result<Vec<QualifiedGroveDbOp>, Error>,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         let replacement_refused = Cell::new(None);
@@ -7979,8 +8231,8 @@ impl GroveDb {
     /// [`Self::apply_partial_batch_with_element_flags_update`] with the
     /// flags callback as [`just_in_time_value_update::batch_flags_update`]
     /// runs it.
-    fn apply_partial_batch_with_batch_flags_update(
-        &self,
+    fn apply_partial_batch_with_batch_flags_update<'db>(
+        &'db self,
         ops: Vec<QualifiedGroveDbOp>,
         batch_apply_options: Option<BatchApplyOptions>,
         mut update_element_flags_function: impl FnMut(
@@ -8000,7 +8252,7 @@ impl GroveDb {
             &OperationCost,
             &Option<OpsByLevelPath>,
         ) -> Result<Vec<QualifiedGroveDbOp>, Error>,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         check_grovedb_v0_with_cost!(
@@ -8018,7 +8270,27 @@ impl GroveDb {
                     .add_basic_storage_removal_to_sectioned_storage_removal,
             );
         let mut cost = OperationCost::default();
+        cost_return_on_error_no_add!(cost, self.refuse_a_write(transaction, grove_version));
+        let calling_back_in_two_segments =
+            cost_return_on_error_no_add!(cost, self.calling_back(transaction, grove_version));
         let tx = TxRef::new(&self.db, transaction);
+        let mut update_element_flags_function =
+            |cost: &StorageCost, old: Option<ElementFlags>, new: &mut ElementFlags| {
+                propagation::inside(calling_back_in_two_segments, || {
+                    update_element_flags_function(cost, old, new)
+                })
+            };
+        let mut split_removal_bytes_function =
+            |flags: &mut ElementFlags, key_bytes: u32, value_bytes: u32| {
+                propagation::inside(calling_back_in_two_segments, || {
+                    split_removal_bytes_function(flags, key_bytes, value_bytes)
+                })
+            };
+        let mut add_on_operations = |cost: &OperationCost, left_over: &Option<OpsByLevelPath>| {
+            propagation::inside(calling_back_in_two_segments, || {
+                add_on_operations(cost, left_over)
+            })
+        };
 
         if ops.is_empty() {
             return Ok(()).wrap_with_cost(cost);
@@ -8051,11 +8323,11 @@ impl GroveDb {
         );
         cost_return_on_error_no_add!(
             cost,
-            Self::reject_backward_references_elements_in_batch(&ops, false)
+            GroveDb::reject_backward_references_elements_in_batch(&ops, false)
         );
         cost_return_on_error_no_add!(
             cost,
-            Self::reject_flat_drop_declaring_participants(&ops, grove_version)
+            GroveDb::reject_flat_drop_declaring_participants(&ops, grove_version)
         );
 
         cost_return_on_error!(
@@ -8068,9 +8340,9 @@ impl GroveDb {
             )
         );
 
-        // `StorageBatch` collects all operations (preprocessing + apply_body)
+        // `E::Batch` collects all operations (preprocessing + apply_body)
         // for a single atomic commit at the end.
-        let storage_batch = StorageBatch::new();
+        let storage_batch = E::Batch::default();
 
         // Preprocess CommitmentTreeInsert ops
         let ops = cost_return_on_error!(
@@ -8173,6 +8445,10 @@ impl GroveDb {
         // 5. Remove operation from the tree, repeat until there are operations to do;
         // 6. Add root leaves save operation to the batch
         // 7. Apply storage_cost batch
+        let stop_points = cost_return_on_error_no_add!(
+            cost,
+            TransactionStopPoints::new(&self.db, &storage_batch, tx.as_ref(), grove_version)
+        );
         let (
             left_over_operations,
             partial_captures,
@@ -8208,6 +8484,7 @@ impl GroveDb {
                         grove_version,
                     )
                 },
+                stop_points,
                 grove_version,
             )
         );
@@ -8217,14 +8494,15 @@ impl GroveDb {
         // Drain the initial segment's pending writes into the write batch
         // so their cost can be reported to the caller. The batch object
         // stays alive (and empty): the cached Merks keep writing into it.
-        let (mut write_batch, mut pending_costs) = cost_return_on_error!(
+        let mut write_group = E::WriteGroup::default();
+        cost_return_on_error!(
             &mut cost,
             self.db
-                .build_write_batch(storage_batch.take_pending())
+                .settle_batch(&mut write_group, storage_batch.take_pending())
                 .map_err(|e| e.into())
         );
 
-        let total_current_costs = cost.clone().add(pending_costs.clone());
+        let total_current_costs = cost.clone().add(write_group.pending_cost().clone());
 
         // todo: estimate root costs
 
@@ -8385,11 +8663,11 @@ impl GroveDb {
         // carrying the family would only fail deep inside execution.
         cost_return_on_error_no_add!(
             cost,
-            Self::reject_backward_references_elements_in_batch(&new_operations, false)
+            GroveDb::reject_backward_references_elements_in_batch(&new_operations, false)
         );
         cost_return_on_error_no_add!(
             cost,
-            Self::reject_flat_drop_declaring_participants(&new_operations, grove_version)
+            GroveDb::reject_flat_drop_declaring_participants(&new_operations, grove_version)
         );
 
         // Add-on typed appends (CommitmentTreeInsert, MmrTreeAppend,
@@ -8543,6 +8821,7 @@ impl GroveDb {
             indexed_mirror_rekey_churn_bytes: partial_rekey_churn_bytes,
             // Partial batches refuse moves up front.
             moved_subtrees: _,
+            mut removed_hosts,
         } = partial_captures;
         let BatchApplyCaptures {
             unprepared_subtree_removals: continue_subtree_removals,
@@ -8550,7 +8829,9 @@ impl GroveDb {
             deleted_tree_actual_types: continue_deleted_tree_actual_types,
             indexed_mirror_rekey_churn_bytes: continue_rekey_churn_bytes,
             moved_subtrees: _,
+            removed_hosts: continue_removed_hosts,
         } = continue_captures;
+        removed_hosts.extend(continue_removed_hosts);
 
         // A removed subtree whose contents nothing in this batch reads is
         // scanned for participants before commit when its op declares there
@@ -8606,13 +8887,9 @@ impl GroveDb {
         // Clean up data storage for deleted non-Merk trees.
         for child_path in &non_merk_delete_paths {
             let child_subtree_path: SubtreePath<Vec<u8>> = child_path.as_slice().into();
-            let mut storage = self
+            let storage = self
                 .db
-                .get_transactional_storage_context(
-                    child_subtree_path,
-                    Some(&storage_batch),
-                    tx.as_ref(),
-                )
+                .subtree(child_subtree_path, Some(&storage_batch), tx.as_ref())
                 .unwrap_add_cost(&mut cost);
             cost_return_on_error!(
                 &mut cost,
@@ -8661,26 +8938,18 @@ impl GroveDb {
         for primary_path in &cidx_primary_delete_paths {
             let cidx_subtree_path: SubtreePath<Vec<u8>> = primary_path.as_slice().into();
             let primary_prefix =
-                grovedb_storage::rocksdb_storage::RocksDbStorage::build_prefix(cidx_subtree_path)
-                    .unwrap_add_cost(&mut cost);
+                grovedb_storage::prefix::build_prefix(cidx_subtree_path).unwrap_add_cost(&mut cost);
             for axis in [
                 grovedb_element::indexed::IndexAxis::Count,
                 grovedb_element::indexed::IndexAxis::Sum,
                 grovedb_element::indexed::IndexAxis::Avg,
             ] {
                 let secondary_prefix =
-                    grovedb_storage::rocksdb_storage::RocksDbStorage::secondary_prefix_for(
-                        &primary_prefix,
-                        axis.tag(),
-                    )
-                    .unwrap_add_cost(&mut cost);
-                let mut secondary_storage = self
+                    grovedb_storage::prefix::secondary_prefix_for(&primary_prefix, axis.tag())
+                        .unwrap_add_cost(&mut cost);
+                let secondary_storage = self
                     .db
-                    .get_transactional_storage_context_by_subtree_prefix(
-                        secondary_prefix,
-                        Some(&storage_batch),
-                        tx.as_ref(),
-                    )
+                    .subtree_by_prefix(secondary_prefix, Some(&storage_batch), tx.as_ref())
                     .unwrap_add_cost(&mut cost);
                 cost_return_on_error!(
                     &mut cost,
@@ -8724,20 +8993,21 @@ impl GroveDb {
         }
 
         // let's build the write batch
-        let continued_pending_costs = cost_return_on_error!(
+        cost_return_on_error!(
             &mut cost,
             self.db
-                .continue_write_batch(&mut write_batch, storage_batch)
+                .settle_batch(&mut write_group, storage_batch)
                 .map_err(|e| e.into())
         );
 
-        pending_costs.add_assign(continued_pending_costs);
+        // The callbacks have run: one of them may have stopped a write.
+        cost_return_on_error_no_add!(cost, self.refuse_over_a_stop(transaction, grove_version));
 
         // TODO: compute batch costs
         cost_return_on_error!(
             &mut cost,
             self.db
-                .commit_db_write_batch(write_batch, pending_costs, Some(tx.as_ref()))
+                .apply_write_group(write_group, tx.as_ref())
                 .map_err(|e| e.into())
         );
 
@@ -8748,8 +9018,13 @@ impl GroveDb {
             partial_rekey_churn_bytes.saturating_add(continue_rekey_churn_bytes),
         );
 
+        cost_return_on_error!(
+            &mut cost,
+            self.take_marks_under_removed_hosts(&removed_hosts, tx.as_ref(), grove_version)
+        );
+
         let owns_tx = tx.is_owned();
-        cost_return_on_error_no_add!(cost, tx.commit_local());
+        cost_return_on_error!(&mut cost, tx.commit_finalized(grove_version));
 
         // Reclaim flat-drop storage right away when this call owns the
         // just-committed transaction (see apply_batch_with_element_flags
@@ -8760,102 +9035,9 @@ impl GroveDb {
 
         Ok(()).wrap_with_cost(cost)
     }
-
-    #[cfg(feature = "estimated_costs")]
-    /// Returns the estimated average or worst case cost for an entire batch of
-    /// ops
-    pub fn estimated_case_operations_for_batch<U: Into<ElementFlagsUpdate>>(
-        estimated_costs_type: EstimatedCostsType,
-        ops: Vec<QualifiedGroveDbOp>,
-        batch_apply_options: Option<BatchApplyOptions>,
-        update_element_flags_function: impl FnMut(
-            &StorageCost,
-            Option<ElementFlags>,
-            &mut ElementFlags,
-        ) -> Result<U, Error>,
-        split_removal_bytes_function: impl FnMut(
-            &mut ElementFlags,
-            u32, // key removed bytes
-            u32, // value removed bytes
-        ) -> Result<
-            (StorageRemovedBytes, StorageRemovedBytes),
-            Error,
-        >,
-        grove_version: &GroveVersion,
-    ) -> CostResult<(), Error> {
-        check_grovedb_v0_with_cost!(
-            "estimated_case_operations_for_batch",
-            grove_version
-                .grovedb_versions
-                .apply_batch
-                .estimated_case_operations_for_batch
-        );
-        // The estimators never call the flags update, so it only needs its
-        // answer type.
-        let update_element_flags_function =
-            just_in_time_value_update::flags_update_answers(update_element_flags_function);
-        let mut cost = OperationCost::default();
-
-        if ops.is_empty() {
-            return Ok(()).wrap_with_cost(cost);
-        }
-        cost_return_on_error_no_add!(
-            cost,
-            move_element::refuse_moves(&ops, move_element::ESTIMATED_COSTS_MOVE_REFUSAL)
-        );
-        match estimated_costs_type {
-            EstimatedCostsType::AverageCaseCostsType(estimated_layer_information) => {
-                let batch_structure = cost_return_on_error!(
-                    &mut cost,
-                    BatchStructure::from_ops(
-                        ops,
-                        update_element_flags_function,
-                        split_removal_bytes_function,
-                        AverageCaseTreeCacheKnownPaths::new_with_estimated_layer_information(
-                            estimated_layer_information
-                        ),
-                        grove_version
-                    )
-                );
-                cost_return_on_error!(
-                    &mut cost,
-                    Self::apply_batch_structure(
-                        batch_structure,
-                        batch_apply_options,
-                        grove_version
-                    )
-                );
-            }
-
-            EstimatedCostsType::WorstCaseCostsType(worst_case_layer_information) => {
-                let batch_structure = cost_return_on_error!(
-                    &mut cost,
-                    BatchStructure::from_ops(
-                        ops,
-                        update_element_flags_function,
-                        split_removal_bytes_function,
-                        WorstCaseTreeCacheKnownPaths::new_with_worst_case_layer_information(
-                            worst_case_layer_information
-                        ),
-                        grove_version
-                    )
-                );
-                cost_return_on_error!(
-                    &mut cost,
-                    Self::apply_batch_structure(
-                        batch_structure,
-                        batch_apply_options,
-                        grove_version
-                    )
-                );
-            }
-        }
-
-        Ok(()).wrap_with_cost(cost)
-    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, grovedb_test_engine))]
 mod tests {
 
     use grovedb_costs::storage_cost::removal::StorageRemovedBytes::NoStorageRemoval;
