@@ -43,6 +43,11 @@ pub(super) const ARENA_OVER_OLDER: u64 = 2;
 /// arena has no room for, whichever comes first.
 pub(super) const STEP_LINKS: usize = CHUNK_LEN;
 
+/// A step that scans a chunk of the direct array ends after the chain
+/// that brings the number of links appended by that step to at least this
+/// many, or at the end of the chunk, whichever comes first.
+pub(super) const SCAN_LINKS: usize = CHUNK_LEN;
+
 #[cfg(test)]
 thread_local! {
     /// How many nodes this thread has read from the direct array and the
@@ -700,11 +705,13 @@ impl Chains {
         before - self.links
     }
 
-    /// Adds to `out` every link of the next pages that have one, from the
-    /// page `from` on: those of one chunk of the array. They are in
-    /// ascending order of page id, and each chain is from its oldest link.
-    /// Returns the page to go on from, or `None` if no page from `from` on
-    /// has a link.
+    /// From `from` on, scans the first allocated chunk and appends whole
+    /// chains in ascending page id order, each oldest first. A step
+    /// through a chunk ends after the chain that brings the number of
+    /// links appended by that step to at least [`SCAN_LINKS`], or at the
+    /// end of the chunk, whichever comes first. Returns the next page id,
+    /// or `None` if there is no allocated chunk to scan or the step
+    /// reaches the end of the page id range.
     pub(super) fn scan(&self, from: PageId, out: &mut Vec<(PageId, Link)>) -> Option<PageId> {
         let from = (from.get() - 1) as usize;
         let first = from >> CHUNK_BITS;
@@ -715,6 +722,7 @@ impl Chains {
             .skip(first)
             .find_map(|(chunk, heads)| Some((chunk, heads.as_ref()?)))?;
         let skip = if chunk == first { from & CHUNK_MASK } else { 0 };
+        let before = out.len();
         for (slot, head) in heads.iter().enumerate().skip(skip) {
             if head.is_empty() {
                 continue;
@@ -728,6 +736,9 @@ impl Chains {
                     .filter_map(|(_, node)| Some((page, node.link()?))),
             );
             out[start..].reverse();
+            if out.len() - before >= SCAN_LINKS {
+                return page_at(chunk, slot + 1);
+            }
         }
         page_at(chunk + 1, 0)
     }

@@ -338,15 +338,20 @@ impl PageTable {
         }
     }
 
-    /// Adds to `out` every link of the next pages that have one, from the
-    /// page `from` on, and returns the page to go on from, or `None` once no
-    /// page from `from` on has a link. The links are in ascending order of
-    /// page id, and each chain is from its oldest link.
+    /// From `from` on, scans the first allocated chunk and appends whole
+    /// chains in ascending page id order, each oldest first. A step
+    /// through a chunk ends after the chain that brings the number of
+    /// links appended by that step to at least 4096, or at the end of the
+    /// chunk, whichever comes first. Returns the next page id, or `None`
+    /// if there is no allocated chunk to scan or the step reaches the end
+    /// of the page id range. A step can append no links.
     ///
-    /// One call is one step: it takes a run of at most 4096 page ids, so a
-    /// walk over the whole table, from [`PageId::MIN`] until `None`, lets
-    /// changes in between its calls. Each chain is given as it is at one
-    /// moment. A page id that is not given had no link.
+    /// The read lock covers the step, which appends at most 4095 links
+    /// and one whole chain. The table can change between steps. A walk
+    /// from [`PageId::MIN`] that follows the returned cursors gives every
+    /// page that has a link throughout the walk exactly once, with each
+    /// chain as it was at one moment. It may give or omit a page that
+    /// gains its first link or loses its last during the walk.
     pub fn scan(&self, from: PageId, out: &mut Vec<(PageId, Link)>) -> Option<PageId> {
         self.read_lock().scan(from, out)
     }
