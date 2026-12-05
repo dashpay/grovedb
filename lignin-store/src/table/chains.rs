@@ -1,5 +1,14 @@
 //! The chains of every page, in memory: a directly indexed array with the
 //! newest link of each page, and an arena with the older ones.
+//!
+//! The arena hands out its places one at a time and takes them back. A
+//! long-lived reader makes the chains long, and when its links are trimmed
+//! away the places they leave are spread over the whole arena. So the
+//! chains are put in order again once the arena holds more than
+//! [`ARENA_OVER_OLDER`] times the older links and one chunk
+//! ([`Chains::compact`]): every chain is copied to a second arena, in the
+//! order of the page ids, a step at a time, and the first arena is given
+//! back whole.
 
 use std::mem::size_of;
 
@@ -24,11 +33,43 @@ const BASE: u32 = 1;
 const DELTA: u32 = 2;
 const FREE: u32 = 3;
 
+/// The arena is put in order once it holds more places than this many
+/// times the older links, and one chunk.
+pub(super) const ARENA_OVER_OLDER: u64 = 2;
+
+/// A step of a compaction that processes a chunk of the direct array
+/// ends after the chain that brings the number of links moved to at least
+/// this many, at the end of the chunk, or at a chain that the second
+/// arena has no room for, whichever comes first.
+pub(super) const STEP_LINKS: usize = CHUNK_LEN;
+
 #[cfg(test)]
 thread_local! {
     /// How many nodes this thread has read from the direct array and the
     /// arena.
     pub(super) static NODES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The links that end a step of a compaction on this thread, in place
+    /// of [`STEP_LINKS`].
+    pub(super) static STEP_LINKS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(STEP_LINKS) };
+    /// The most places an arena has on this thread.
+    pub(super) static MOST_PLACES: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// Whether a compaction is due on this thread whatever the arena
+    /// holds.
+    pub(super) static ALWAYS_DUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn step_links() -> usize {
+    #[cfg(test)]
+    return STEP_LINKS_HERE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    STEP_LINKS
+}
+
+fn most_places() -> u32 {
+    #[cfg(test)]
+    return MOST_PLACES.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    u32::MAX
 }
 
 const _: () = assert!(table::MAX_BLOCK_LEN <= LEN_MASK);
@@ -149,17 +190,137 @@ pub(super) struct Trimmed {
     pub(super) vacant: bool,
 }
 
+/// Older links of chains: places that are handed out and taken back one at
+/// a time.
+pub(super) struct Arena {
+    /// Place `n` is slot `n - 1`.
+    chunks: Vec<Box<[Node]>>,
+    /// How many places have held a link.
+    used: u32,
+    /// The first unused place that held a link before, or zero. Each such
+    /// place names the next one in `older`.
+    spare: u32,
+}
+
+impl Arena {
+    const fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            used: 0,
+            spare: 0,
+        }
+    }
+
+    /// The places of the chunks it holds.
+    fn places(&self) -> u64 {
+        (self.chunks.len() as u64) << CHUNK_BITS
+    }
+
+    fn bytes(&self) -> usize {
+        self.chunks.capacity() * size_of::<Box<[Node]>>()
+            + self.chunks.len() * CHUNK_LEN * size_of::<Node>()
+    }
+
+    fn get(&self, place: u32) -> Option<Node> {
+        let index = place.checked_sub(1)? as usize;
+        #[cfg(test)]
+        NODES_READ.with(|nodes| nodes.set(nodes.get() + 1));
+        Some(self.chunks[index >> CHUNK_BITS][index & CHUNK_MASK])
+    }
+
+    fn get_mut(&mut self, place: u32) -> &mut Node {
+        let index = (place - 1) as usize;
+        &mut self.chunks[index >> CHUNK_BITS][index & CHUNK_MASK]
+    }
+
+    /// Puts `node` into a place and returns it.
+    fn keep(&mut self, node: Node) -> Result<u32, LinkError> {
+        let place = if self.spare != 0 {
+            let place = self.spare;
+            self.spare = self.get_mut(place).older;
+            place
+        } else {
+            if self.used >= most_places() {
+                return Err(LinkError::TableFull);
+            }
+            let place = self.used + 1;
+            if (place - 1) as usize >> CHUNK_BITS == self.chunks.len() {
+                self.chunks.push(new_chunk());
+            }
+            self.used = place;
+            place
+        };
+        *self.get_mut(place) = node;
+        Ok(place)
+    }
+
+    /// Empties `place` and makes it the first spare one.
+    fn free(&mut self, place: u32) {
+        *self.get_mut(place) = Node {
+            older: self.spare,
+            ..Node::EMPTY
+        };
+        self.spare = place;
+    }
+
+    /// Copies the links from place `from` of `old` on, to the oldest, in
+    /// their order, and returns the place of the first copy and how many
+    /// there are. With no room for them all, it is left holding none.
+    fn take_chain(&mut self, old: &Self, mut from: u32) -> Result<(u32, usize), LinkError> {
+        let (mut first, mut last, mut links) = (0, 0, 0);
+        while let Some(node) = old.get(from) {
+            let copy = Node { older: 0, ..node };
+            let place = match self.keep(copy) {
+                Ok(place) => place,
+                Err(error) => {
+                    while let Some(copy) = self.get(first) {
+                        self.free(first);
+                        first = copy.older;
+                    }
+                    return Err(error);
+                }
+            };
+            match last {
+                0 => first = place,
+                _ => self.get_mut(last).older = place,
+            }
+            last = place;
+            links += 1;
+            from = node.older;
+        }
+        Ok((first, links))
+    }
+}
+
+/// A compaction that is under way: the arena that the chains are moved
+/// to, in the order of the page ids.
+struct Moving {
+    /// The older links of the pages that the compaction has passed.
+    to: Arena,
+    /// How many page ids it has passed, from the first: the older links of
+    /// page `id` are in `to` if `id` is not above this.
+    passed: u64,
+}
+
+/// What one call of [`Chains::compact`] did.
+pub(super) enum Compacted {
+    /// Nothing: the arena is within its bound.
+    Nothing,
+    /// One step of a compaction that is not at its end.
+    Step,
+    /// The last step of a compaction. This is the arena the chains were in
+    /// before it, for the caller to drop: no chain uses a place of it.
+    Ended(Arena),
+}
+
 /// The chains of every page.
 pub(super) struct Chains {
     /// The newest link of page `id` is slot `id - 1`.
     heads: Vec<Option<Box<[Node]>>>,
     head_chunks: usize,
-    /// The older links. Place `n` of the arena is slot `n - 1`.
-    arena: Vec<Box<[Node]>>,
-    arena_used: u32,
-    /// The first unused place of the arena that held a link before, or zero.
-    /// Each such place names the next one in `older`.
-    spare: u32,
+    /// The older links, of every page that `moving` has not passed.
+    arena: Arena,
+    moving: Option<Moving>,
     pages: u64,
     links: u64,
     high_water: u32,
@@ -175,9 +336,8 @@ impl Chains {
         Self {
             heads: Vec::new(),
             head_chunks: 0,
-            arena: Vec::new(),
-            arena_used: 0,
-            spare: 0,
+            arena: Arena::new(),
+            moving: None,
             pages: 0,
             links: 0,
             high_water: 0,
@@ -202,11 +362,57 @@ impl Chains {
     }
 
     pub(super) fn memory_usage(&self) -> usize {
-        let chunk_bytes = CHUNK_LEN * size_of::<Node>();
+        let moving = self.moving.as_ref();
         size_of::<Self>()
             + self.heads.capacity() * size_of::<Option<Box<[Node]>>>()
-            + self.arena.capacity() * size_of::<Box<[Node]>>()
-            + (self.head_chunks + self.arena.len()) * chunk_bytes
+            + self.head_chunks * CHUNK_LEN * size_of::<Node>()
+            + self.arena.bytes()
+            + moving.map_or(0, |moving| moving.to.bytes())
+    }
+
+    /// The links that are not the newest of their page: those in the
+    /// arena, and in the second arena while a compaction is under way.
+    pub(super) fn older_links(&self) -> u64 {
+        self.links - self.pages
+    }
+
+    /// The places for older links that the table holds memory for.
+    #[cfg(test)]
+    pub(super) fn arena_places(&self) -> u64 {
+        let moving = self.moving.as_ref();
+        self.arena.places() + moving.map_or(0, |moving| moving.to.places())
+    }
+
+    /// The places of the older links of `page`, from the newest.
+    #[cfg(test)]
+    pub(super) fn older_places(&self, page: PageId) -> Vec<u32> {
+        let places = self.walk(page).filter_map(|(place, _)| match place {
+            Place::Head => None,
+            Place::Arena(place) => Some(place),
+        });
+        places.collect()
+    }
+
+    /// Whether a compaction is under way, and has passed `page` if it is.
+    #[cfg(test)]
+    pub(super) fn compaction_passed(&self, page: PageId) -> Option<bool> {
+        let moving = self.moving.as_ref()?;
+        Some(std::ptr::eq(&moving.to, self.arena_of(page)))
+    }
+
+    /// The arena that holds the older links of `page`.
+    fn arena_of(&self, page: PageId) -> &Arena {
+        match &self.moving {
+            Some(moving) if u64::from(page.get()) <= moving.passed => &moving.to,
+            _ => &self.arena,
+        }
+    }
+
+    fn arena_of_mut(&mut self, page: PageId) -> &mut Arena {
+        match &mut self.moving {
+            Some(moving) if u64::from(page.get()) <= moving.passed => &mut moving.to,
+            _ => &mut self.arena,
+        }
     }
 
     fn head(&self, page: PageId) -> Node {
@@ -233,50 +439,11 @@ impl Chains {
         &mut chunk[index & CHUNK_MASK]
     }
 
-    fn older(&self, place: u32) -> Option<Node> {
-        let index = place.checked_sub(1)? as usize;
-        #[cfg(test)]
-        NODES_READ.with(|nodes| nodes.set(nodes.get() + 1));
-        Some(self.arena[index >> CHUNK_BITS][index & CHUNK_MASK])
-    }
-
-    fn older_mut(&mut self, place: u32) -> &mut Node {
-        let index = (place - 1) as usize;
-        &mut self.arena[index >> CHUNK_BITS][index & CHUNK_MASK]
-    }
-
     fn node_mut(&mut self, page: PageId, place: Place) -> &mut Node {
         match place {
             Place::Head => self.head_mut(page),
-            Place::Arena(place) => self.older_mut(place),
+            Place::Arena(place) => self.arena_of_mut(page).get_mut(place),
         }
-    }
-
-    /// Puts `node` into the arena and returns its place.
-    fn keep(&mut self, node: Node) -> Result<u32, LinkError> {
-        let place = if self.spare != 0 {
-            let place = self.spare;
-            self.spare = self.older_mut(place).older;
-            place
-        } else {
-            let place = self.arena_used.checked_add(1).ok_or(LinkError::TableFull)?;
-            if (place - 1) as usize >> CHUNK_BITS == self.arena.len() {
-                self.arena.push(new_chunk());
-            }
-            self.arena_used = place;
-            place
-        };
-        *self.older_mut(place) = node;
-        Ok(place)
-    }
-
-    /// Empties `place` of the arena and makes it the first spare one.
-    fn free(&mut self, place: u32) {
-        *self.older_mut(place) = Node {
-            older: self.spare,
-            ..Node::EMPTY
-        };
-        self.spare = place;
     }
 
     /// Takes note of `node`, which a trim is removing, and tells `removed` of
@@ -289,12 +456,12 @@ impl Chains {
         self.links -= 1;
     }
 
-    /// Takes the links from `place` on to the oldest out of the arena, for
-    /// a trim.
-    fn release(&mut self, mut place: u32, removed: &mut Vec<Link>) {
-        while let Some(node) = self.older(place) {
+    /// Takes the links of `page` from `place` on to the oldest out of the
+    /// arena, for a trim.
+    fn release(&mut self, page: PageId, mut place: u32, removed: &mut Vec<Link>) {
+        while let Some(node) = self.arena_of(page).get(place) {
             self.trimmed(node, removed);
-            self.free(place);
+            self.arena_of_mut(page).free(place);
             place = node.older;
         }
     }
@@ -302,11 +469,12 @@ impl Chains {
     /// The links of `page` from the newest to the oldest, each with its
     /// place.
     fn walk(&self, page: PageId) -> impl Iterator<Item = (Place, Node)> + '_ {
+        let arena = self.arena_of(page);
         let head = self.head(page);
         let first = (!head.is_empty()).then_some((Place::Head, head));
-        std::iter::successors(first, |(_, node)| {
+        std::iter::successors(first, move |(_, node)| {
             let place = node.older;
-            self.older(place).map(|older| (Place::Arena(place), older))
+            arena.get(place).map(|older| (Place::Arena(place), older))
         })
     }
 
@@ -406,7 +574,7 @@ impl Chains {
                 (FREE, LinkKind::Free) => return Err(LinkError::AlreadyFree),
                 _ => {}
             }
-            self.keep(head)?
+            self.arena_of_mut(page).keep(head)?
         };
         *self.head_mut(page) = Node::of(link, block, older);
         self.links += 1;
@@ -433,11 +601,12 @@ impl Chains {
         };
         match (place, newer) {
             (Place::Arena(place), Some(newer)) => {
-                let base = self.keep(Node::of(link, Some(block), place))?;
+                let base = Node::of(link, Some(block), place);
+                let base = self.arena_of_mut(page).keep(base)?;
                 self.node_mut(page, newer).older = base;
             }
             _ => {
-                let older = self.keep(node)?;
+                let older = self.arena_of_mut(page).keep(node)?;
                 *self.head_mut(page) = Node::of(link, Some(block), older);
             }
         }
@@ -474,20 +643,20 @@ impl Chains {
         };
         if node.code() == BASE {
             self.node_mut(page, place).older = 0;
-            self.release(node.older, removed);
+            self.release(page, node.older, removed);
             return Trimmed { vacant: false };
         }
         match (place, newer) {
             (Place::Arena(place), Some(newer)) => {
                 self.node_mut(page, newer).older = 0;
-                self.release(place, removed);
+                self.release(page, place, removed);
                 Trimmed { vacant: false }
             }
             _ => {
                 *self.head_mut(page) = Node::EMPTY;
                 self.pages -= 1;
                 self.trimmed(node, removed);
-                self.release(node.older, removed);
+                self.release(page, node.older, removed);
                 Trimmed { vacant: true }
             }
         }
@@ -501,9 +670,9 @@ impl Chains {
             if head.is_empty() || head.version() <= version {
                 return;
             }
-            let newest = match self.older(head.older) {
+            let newest = match self.arena_of(page).get(head.older) {
                 Some(older) => {
-                    self.free(head.older);
+                    self.arena_of_mut(page).free(head.older);
                     older
                 }
                 None => {
@@ -561,5 +730,86 @@ impl Chains {
             out[start..].reverse();
         }
         page_at(chunk + 1, 0)
+    }
+
+    /// Whether a compaction is under way, or the arena holds more places
+    /// than [`ARENA_OVER_OLDER`] times the older links and one chunk.
+    pub(super) fn compaction_waits(&self) -> bool {
+        #[cfg(test)]
+        if ALWAYS_DUE.with(std::cell::Cell::get) {
+            return true;
+        }
+        self.moving.is_some()
+            || self.arena.places() > ARENA_OVER_OLDER * self.older_links() + CHUNK_LEN as u64
+    }
+
+    /// One step of a compaction, if one is under way or the arena is over
+    /// its bound ([`Self::compaction_waits`]).
+    ///
+    /// A compaction copies the older links of every page to a second
+    /// arena, page by page in the order of the page ids and each chain
+    /// from its newest link. A step goes on from where the step before
+    /// came to, in the first chunk of the direct array from there on. It
+    /// ends after the chain that brings the number of links copied to at
+    /// least [`STEP_LINKS`], at the end of the chunk, or at a chain that
+    /// the second arena has no room for, which it leaves where it is. The
+    /// step that finds no chunk left ends the compaction: the second
+    /// arena is the arena from then on.
+    ///
+    /// In between, the older links of a page are in one arena, whole: in
+    /// the second if the compaction has passed the page, and else in the
+    /// first. So every other operation reads and changes a chain as
+    /// before, in the arena of its page.
+    pub(super) fn compact(&mut self) -> Compacted {
+        if !self.compaction_waits() {
+            return Compacted::Nothing;
+        }
+        let Self {
+            heads,
+            arena,
+            moving,
+            ..
+        } = self;
+        let Moving { to, passed } = moving.get_or_insert(Moving {
+            to: Arena::new(),
+            passed: 0,
+        });
+        let first = (*passed >> CHUNK_BITS) as usize;
+        let next = heads
+            .iter_mut()
+            .enumerate()
+            .skip(first)
+            .find_map(|(chunk, heads)| Some((chunk, heads.as_mut()?)));
+        let Some((chunk, heads)) = next else {
+            let moved = moving.take().map_or_else(Arena::new, |moving| moving.to);
+            return Compacted::Ended(std::mem::replace(arena, moved));
+        };
+        let skip = if chunk == first {
+            *passed as usize & CHUNK_MASK
+        } else {
+            0
+        };
+        let before = (chunk as u64) << CHUNK_BITS;
+        let step = step_links();
+        let mut links = 0;
+        for (slot, head) in heads.iter_mut().enumerate().skip(skip) {
+            if head.older == 0 {
+                continue;
+            }
+            // An arena that is full takes no chain. The page keeps its
+            // links where they are, and the next step begins with it.
+            let Ok((older, moved)) = to.take_chain(arena, head.older) else {
+                *passed = before + slot as u64;
+                return Compacted::Step;
+            };
+            head.older = older;
+            links += moved;
+            if links >= step {
+                *passed = before + slot as u64 + 1;
+                return Compacted::Step;
+            }
+        }
+        *passed = before + CHUNK_LEN as u64;
+        Compacted::Step
     }
 }

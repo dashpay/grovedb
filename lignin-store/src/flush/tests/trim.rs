@@ -283,3 +283,55 @@ fn a_page_that_waits_is_trimmed_each_time_the_version_advances() {
     assert_eq!(waiting(&db), (0, 0));
     db.check_cold();
 }
+
+/// A pass makes one step of the compaction of the page table's older
+/// links while one is due or under way, and counts it: the chain that a
+/// reader's long stay left, once it is trimmed back, is in an arena of its
+/// own size a few passes later, and reads as before.
+#[test]
+fn a_pass_makes_one_step_of_the_page_tables_compaction_while_one_is_due() {
+    let (db, first) = written();
+    db.wb().pass().expect("a pass");
+    assert_eq!(db.stats().table_compaction_steps, 0);
+
+    // The chain of a page in another chunk of the table's array, as a
+    // reader that stayed leaves it: 9,000 links, of which a trim keeps an
+    // image and three deltas.
+    let far = page(10_000);
+    let block = |born: u64| crate::segment::BlockLocation {
+        file: lignin_format::FileId::new(77).expect("a file id"),
+        offset: 20 + born * 64,
+        len: 64,
+    };
+    db.table
+        .push(far, Link::base(version(1), block(1)))
+        .expect("an image");
+    for born in 2..=9_000 {
+        let link = match born {
+            8_997 => Link::base(version(born), block(born)),
+            _ => Link::delta(version(born), block(born)),
+        };
+        db.table.push(far, link).expect("a link");
+    }
+    let held = db.table.memory_usage();
+    db.wb().pass().expect("a pass");
+    assert_eq!(db.stats().table_compaction_steps, 0);
+    db.table.trim(far, version(8_997), &mut Vec::new());
+    assert_eq!(db.shape(far), "Bddd");
+    let chain = db.chain(far);
+
+    // The chunk of page 1, the chunk of the far page, and the end.
+    for steps in 1..=3 {
+        assert!(db.table.memory_usage() >= held);
+        db.wb().pass().expect("a pass");
+        assert_eq!(db.stats().table_compaction_steps, steps);
+        assert_eq!(db.chain(far), chain);
+    }
+    assert_eq!(
+        db.table.memory_usage(),
+        held - 2 * 4096 * PageTable::LINK_BYTES
+    );
+    db.wb().pass().expect("a pass");
+    assert_eq!(db.stats().table_compaction_steps, 3);
+    reads(&db, first);
+}

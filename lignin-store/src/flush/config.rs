@@ -237,6 +237,10 @@ pub struct FlushStats {
     /// Blocks that were written and whose link the page table refused,
     /// because a commit had freed the page meanwhile. They are dead space.
     pub links_refused: u64,
+    /// Steps of putting the older links of the page table in order
+    /// ([`PageTable::compact`](crate::table::PageTable::compact)): a pass
+    /// makes one while that is under way or due.
+    pub table_compaction_steps: u64,
     /// Table checkpoints installed.
     pub checkpoints: u64,
     /// Attempts at a table checkpoint that were given up because a page
@@ -330,6 +334,7 @@ pub(super) struct Counters {
     pub(super) steps_put_off: AtomicU64,
     pub(super) held_for_readers: AtomicU64,
     pub(super) links_refused: AtomicU64,
+    pub(super) table_compaction_steps: AtomicU64,
     pub(super) checkpoints: AtomicU64,
     pub(super) checkpoints_put_off: AtomicU64,
     pub(super) checkpoints_failed: AtomicU64,
@@ -386,6 +391,7 @@ impl Counters {
             steps_put_off: read(&self.steps_put_off),
             held_for_readers: read(&self.held_for_readers),
             links_refused: read(&self.links_refused),
+            table_compaction_steps: read(&self.table_compaction_steps),
             checkpoints: read(&self.checkpoints),
             checkpoints_put_off: read(&self.checkpoints_put_off),
             checkpoints_failed: read(&self.checkpoints_failed),

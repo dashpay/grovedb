@@ -551,9 +551,9 @@ fn a_scan_gives_every_chain_in_runs_of_page_ids() {
 
 /// The steps of the drawn workload use these pages: a few in one chunk of
 /// the array, and some far apart.
-const PAGES: [u32; 9] = [1, 2, 3, 4, 4096, 4097, 9000, 123_456, 50_000_000];
+pub(super) const PAGES: [u32; 9] = [1, 2, 3, 4, 4096, 4097, 9000, 123_456, 50_000_000];
 
-fn check_against(table: &PageTable, model: &ModelTable, newest: u64) {
+pub(super) fn check_against(table: &PageTable, model: &ModelTable, newest: u64) {
     assert_eq!(all_links(table), model.links());
     assert_eq!(table.links(), model.links().len() as u64);
     assert_eq!(table.pages(), model.chains.len() as u64);
@@ -573,6 +573,14 @@ fn check_against(table: &PageTable, model: &ModelTable, newest: u64) {
 
 #[test]
 fn a_drawn_workload_leaves_what_the_model_has() {
+    drawn_workload(|_, _, _, _, _| {});
+}
+
+/// Six drawn workloads of 6,000 steps, each step made on the table and on
+/// the model. `before` is called ahead of every step, with the table, the
+/// newest version, the page the step is for, which of the seven kinds it
+/// is, and the generator.
+pub(super) fn drawn_workload(mut before: impl FnMut(&PageTable, u64, u32, usize, &mut Rng)) {
     for seed in 1..=6 {
         let mut rng = Rng::new(seed);
         let table = PageTable::new();
@@ -601,6 +609,16 @@ fn a_drawn_workload_leaves_what_the_model_has() {
                 newest
             };
             let kind = rng.below(100);
+            let which = match kind {
+                0..22 => 0,
+                22..50 => 1,
+                50..58 => 2,
+                58..70 => 3,
+                70..80 => 4,
+                80..98 => 5,
+                _ => 6,
+            };
+            before(&table, newest, raw, which, &mut rng);
             let ok = match kind {
                 0..22 => {
                     taken[0] += 1;

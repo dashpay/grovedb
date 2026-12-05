@@ -204,11 +204,59 @@ moving a link.
 **T15. Older links are in an arena.** Each link names the next older link
 of its chain. Reading a page version follows that list from the newest link
 to the base, one read for each link. The arena reuses the places of removed
-links.
+links, the last one freed first.
 
 **T16. Every operation is one step under the table's own lock** (LT7, level
 5). A read never sees half of a change. The lock is held for no file
 operation and no call into other code.
+
+**T19. The older links are put in order again once the arena is mostly
+unused** (`PageTable::compact`). A reader that stays long makes every chain
+long. When it has gone and its links are trimmed away (T11), the arena is
+as large as it was under the reader, and what is left of each chain lies
+wherever a place came free: a walk of a chain can then wait for memory at
+every link. So the arena has a bound, and is compacted when it is over it:
+
+- **The bound.** A compaction is due once the arena holds more places than
+  twice the older links (those that are not the newest of their page) and
+  one chunk of 4096 places.
+- **What it does.** The older links of every page are copied to a second
+  arena, page by page in ascending order of page id and each chain from
+  its newest link. With no other change of the table in between, they are
+  then at the places 1, 2, 3 and on in the order in which a walk of the
+  table reads them. The step that finds no chunk of the array left gives
+  the first arena back whole, and the second is the arena.
+- **In steps.** While a compaction is due or under way, one call is one
+  step under the table's lock (T16). A step that processes a chunk of the
+  array goes on from where the step before came to. It ends after the
+  chain that brings the number of links copied to at least 4096, at the
+  end of the chunk, or at a chain that the second arena has no place for.
+  So a step copies at most 4095 links and one chain, of at most 4096 page
+  ids, and every other operation can go on between two steps.
+- **A chain is in one arena, whole.** Between two steps the older links of a
+  page are in the second arena if the compaction has passed the page, and
+  in the first if it has not. Every operation works on the chain of one
+  page, in the arena of that page, as it does when no compaction is under
+  way. The places of the first arena that copied links leave are not used
+  again.
+- **No chain is changed.** `read`, `read_version`, `chain`, `newest` and
+  `scan` give what they gave before, link for link, and a checkpoint that
+  is written across a compaction holds what it would have held (K5).
+  Nothing of the arena is in a file.
+- **A full arena.** A chain that the second arena has no place for (it can
+  hold 2^32 − 1 links, as the first) stays where it is, and the compaction
+  waits at its page until there is room.
+
+Whoever writes back asks for one step at the end of each pass, after its
+trims (STORE-06, `FlushStats::table_compaction_steps`). With no caller the
+arena is never compacted: the table then answers every read as it does
+with one; what differs is its memory, the cost of a walk, and, only with an
+arena at its limit of 2^32 − 1 places, which push or consolidation is
+refused as full (a compaction under way has two arenas, each with that
+limit, and does not use again the places of the first that copied links
+leave). While no compaction is due
+or under way, the arena holds at most twice the older links and one chunk;
+while one is under way the table holds both arenas.
 
 ## 3. The checkpoint file
 
@@ -873,7 +921,7 @@ named.
 | A count in a checkpoint | 24 bytes |
 | A checkpoint | 73 bytes, plus 28 for each link and 9 for each links record, plus 24 for each count and 9 for each counts record |
 | Longest record of a checkpoint | 114,697 bytes |
-| Table of one million pages, one link each, in memory | 28,102,776 bytes |
+| Table of one million pages, one link each, in memory | 28,102,816 bytes |
 | Its checkpoint, with no count | 28,002,278 bytes |
 | Most links in the arena | 2^32 − 1 |
 
@@ -881,9 +929,12 @@ The plan's acceptance test is that the table for one million pages fits in
 32 MB. Both the table in memory and its checkpoint file do, with one link
 for each page, which is a page that has been consolidated. Every further
 link, a delta run or an older link kept for a reader, is 28 bytes more in
-each. One million pages with 1.1 million links are 30,970,488 bytes in
-memory, and 32,000,000 bytes hold one million pages with 139,186 further
+each. One million pages with 1.1 million links are 30,970,528 bytes in
+memory, and 32,000,000 bytes hold one million pages with 139,185 further
 links.
+
+The arena has a bound over the older links it holds, and is compacted when
+it is over it (T19).
 
 ## 6. Choices made here that the plan left open
 
@@ -1110,6 +1161,7 @@ Run the tests with `cargo test -p lignin-format table` and
 | T18 | none: a rule for STORE-06 | The model of 4.4 has commits whose changes stay in the buffer pool, is told that a checkpoint covers them once their page is freed, and never writes them back: every landing version still has every page. |
 | T14, T15 | `table::chains` | **Acceptance test:** the newest link is one node read, and a page version one read for each of its links, in tables of 1 to 1,000,000 pages and for any page id. |
 | T16 | `PageTable` | Readers on three threads see whole chains while a writer pushes, relocates and trims. |
+| T19 | `PageTable::compact`, `table::chains` (`Chains::compact`) | **Acceptance test of VER-09-F1** (`table::tests::compaction`): a model of write-back's links on a tree of 20,000 pages, 10,000 blocks under a reader that stays and 2,000 after it, with a step after each pass, and the steps left of a compaction under way made at the end: the arena holds no more places than twice the older links and one chunk, and the table's memory is under a quarter of what it was under the reader. After a compaction with no other change in between, the older links are at the places 1, 2, 3 and on in the order of a walk. The bound to the link: 4096 older links in 12,288 places are left alone, 4095 are compacted to one chunk. In the step-bound test, one copying step ends after the chain that takes its total to at least 4096 links, and another ends at the end of its chunk. The drawn workload of T1 to T12 with compactions begun at drawn steps and made three links a step: 36,000 steps, each kind of step more than a hundred times on a page the compaction had passed and on one it had not. Each step answers as the model does; the table has what the model has (the scan, each chain, each newest link, each read at every version) at every 97th step and at the end; every call of the compaction leaves the scan of the table as it was; and the compaction under way at every 150th step is made to its end with every answer of the table as it was. An arena of eight places: a push and a consolidation are refused when it is full, and a chain that the second arena has no room for stays whole where it is until there is room. Three readers, a scan of the whole table and a writer on threads: between any two steps of each of three compactions, each reader makes three read requests for every page, the scan reads every chain, and the writer adds a link to every chain. In `flush::tests::trim`: a pass of write-back makes one step and counts it. |
 | Section 5 | `PageTable::memory_usage`, `TableCheckpoints::write` | **Acceptance test** (`tests/page_table.rs`): one million pages are at most 32,000,000 bytes in memory and exactly 28,002,278 in the checkpoint file, which loads back; so are one million pages with 1.1 million links, in memory. |
 | P1 to P6 | `lignin_format::table::{Encoder, Decoder, encode, decode}` | Golden bytes; round trip in both directions; records of 4095, 4096, 4097 and 8192 links; misplaced, empty and oversized records; every shorter and longer input; every single-bit flip; zero-filled bytes. |
 | P7 to P11 | `lignin_format::table::{Link, LinkKind, BlockPointer}` | A forged link for each rule, with a valid checksum; each order and chain that is refused, also across records; every chain that is allowed. |

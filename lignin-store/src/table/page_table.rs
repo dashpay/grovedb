@@ -7,7 +7,10 @@ use std::{
 
 use lignin_format::{CommitVersion, PageId};
 
-use super::{chains::Chains, error::LinkError};
+use super::{
+    chains::{Chains, Compacted},
+    error::LinkError,
+};
 use crate::segment::BlockLocation;
 
 /// What one link of a chain is.
@@ -132,6 +135,12 @@ impl PageTable {
 
     fn write_lock(&self) -> RwLockWriteGuard<'_, Chains> {
         self.chains.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The chains, for a test that looks at where their links are.
+    #[cfg(test)]
+    pub(super) fn chains(&self) -> RwLockReadGuard<'_, Chains> {
+        self.read_lock()
     }
 
     /// The newest link of `page`, or `None` if the page has no link.
@@ -291,6 +300,42 @@ impl PageTable {
     pub fn memory_usage(&self) -> usize {
         std::mem::size_of::<Self>() - std::mem::size_of::<Chains>()
             + self.read_lock().memory_usage()
+    }
+
+    /// Makes one step of putting the older links in order, if that is
+    /// under way or due, and returns whether it made one.
+    ///
+    /// The places that removed links leave are used again one by one, so
+    /// after many links were added and removed, as under a reader that
+    /// stayed long, the older links of a chain can lie far from each other
+    /// in an arena that is mostly unused. It is due once the arena holds
+    /// more places than twice the older links and one chunk of 4096. The
+    /// older links are then copied to a second arena, page by page in the
+    /// order of the page ids and each chain from its newest link, and the
+    /// arena they were in is given back by the step that finds no chunk
+    /// of the table's array left.
+    ///
+    /// A step that processes a chunk copies whole chains within a run of
+    /// at most 4096 page ids. It ends after the chain that brings the
+    /// number of links copied to at least 4096, at the end of the run, or
+    /// at a chain that the second arena has no room for, whichever comes
+    /// first. The other operations can go on between calls. No chain is
+    /// changed by it: every read gives what it gave before
+    /// (`page-table.md` T19).
+    pub fn compact(&self) -> bool {
+        if !self.read_lock().compaction_waits() {
+            return false;
+        }
+        let compacted = self.write_lock().compact();
+        match compacted {
+            Compacted::Nothing => false,
+            Compacted::Step => true,
+            // The arena is given back with the lock released.
+            Compacted::Ended(emptied) => {
+                drop(emptied);
+                true
+            }
+        }
     }
 
     /// Adds to `out` every link of the next pages that have one, from the
