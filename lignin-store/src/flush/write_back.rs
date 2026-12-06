@@ -740,6 +740,11 @@ impl<'s> WriteBack<'s> {
             }
         }
         self.trim(files);
+        // What the trims took away can leave the page table's arena mostly
+        // unused. A pass makes one step of putting it in order.
+        if self.stores.table.compact() {
+            count(&self.state.counters.table_compaction_steps, 1);
+        }
         ended
     }
 

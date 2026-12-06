@@ -239,6 +239,9 @@
 //! before it, the pass trims the older links from its chain (T11) and
 //! counts their blocks as dead space of their segments
 //! ([`FlushState::dead_space`]), for whoever cleans segments (STORE-08).
+//! After its trims a pass makes one step of the compaction of the page
+//! table's older links, while one is due or under way (T19,
+//! [`FlushStats::table_compaction_steps`]).
 //!
 //! **No reader means no version pin and no running operation.** The table
 //! asks for the oldest version a reader can ask for, and the oldest pin

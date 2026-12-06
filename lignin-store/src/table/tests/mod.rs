@@ -1,6 +1,7 @@
 mod acceptance;
 mod chains;
 mod checkpoint;
+mod compaction;
 mod crash;
 mod disk_faults;
 mod errors;

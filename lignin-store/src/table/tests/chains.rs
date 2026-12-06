@@ -2,6 +2,7 @@
 //! version is given, and a drawn workload against the model.
 
 use std::{
+    collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
@@ -549,11 +550,108 @@ fn a_scan_gives_every_chain_in_runs_of_page_ids() {
     assert_eq!(out.len(), 2);
 }
 
+/// A scan appends whole chains. A step through a chunk ends after the
+/// chain that brings its link count to at least 4096, or at the end of
+/// the chunk. If the step returns a page, the next step starts there and
+/// gives each chain it visits as it is by then.
+#[test]
+fn a_step_of_a_scan_ends_after_the_chain_that_brings_its_links_to_4096() {
+    let table = PageTable::new();
+    let mut model: BTreeMap<u32, Vec<Link>> = BTreeMap::new();
+    let mut born = 0;
+    let mut grow = |model: &mut BTreeMap<u32, Vec<Link>>, raw: u32, links: usize| {
+        let chain = model.entry(raw).or_default();
+        for _ in 0..links {
+            born += 1;
+            let location = at(1, 20 + born * 64);
+            let link = if chain.is_empty() {
+                base(born, location)
+            } else {
+                delta(born, location)
+            };
+            table.push(page(raw), link).unwrap();
+            chain.push(link);
+        }
+    };
+    let chains = |model: &BTreeMap<u32, Vec<Link>>, raws: &[u32]| -> Vec<(PageId, Link)> {
+        raws.iter()
+            .flat_map(|raw| model[raw].iter().map(|link| (page(*raw), *link)))
+            .collect()
+    };
+    let step = |from: u32| {
+        let mut out = Vec::new();
+        let next = table.scan(page(from), &mut out);
+        (next, out)
+    };
+    for (raw, links) in [
+        (1, 3000),
+        (2, 1095),
+        (3, 1),
+        (4, 4095),
+        (5, 1),
+        (6, 5000),
+        (4096, 4096),
+        (4097, 2),
+        (u32::MAX, 4096),
+    ] {
+        grow(&mut model, raw, links);
+    }
+
+    // Pages 1 and 2 have 4,095 links, and page 3 the next one.
+    assert_eq!(step(1), (Some(page(4)), chains(&model, &[1, 2, 3])));
+    // Between two steps: a link more of a page that was given, one of a
+    // page that was not, and a new page.
+    grow(&mut model, 1, 1);
+    grow(&mut model, 4, 1);
+    grow(&mut model, 7, 2);
+    // Page 4 has 4,096 links by itself.
+    assert_eq!(step(4), (Some(page(5)), chains(&model, &[4])));
+    // Page 5 has one link, and the chain of page 6 is given whole.
+    assert_eq!(step(5), (Some(page(7)), chains(&model, &[5, 6])));
+    // Page 4,096 is the last of its chunk.
+    assert_eq!(step(7), (Some(page(4097)), chains(&model, &[7, 4096])));
+    // The end of a chunk, with two links.
+    assert_eq!(step(4097), (Some(page(8193)), chains(&model, &[4097])));
+    // No page id follows the last.
+    assert_eq!(step(8193), (None, chains(&model, &[u32::MAX])));
+    // A step from a page in the middle of a chunk.
+    assert_eq!(step(2), (Some(page(5)), chains(&model, &[2, 3, 4])));
+
+    let pages: Vec<u32> = model.keys().copied().collect();
+    assert_eq!(all_links(&table), chains(&model, &pages));
+}
+
+/// A step counts the links it appends, not those `out` held before it.
+#[test]
+fn a_step_of_a_scan_counts_only_the_links_it_appends() {
+    let table = PageTable::new();
+    let mut expected = vec![(page(9), free(1)); 4096];
+    let mut born = 0;
+    for (raw, links) in [(1, 1), (2, 4095), (3, 1)] {
+        for link in 0..links {
+            born += 1;
+            let location = at(1, 20 + born * 64);
+            let link = if link == 0 {
+                base(born, location)
+            } else {
+                delta(born, location)
+            };
+            table.push(page(raw), link).unwrap();
+            if raw < 3 {
+                expected.push((page(raw), link));
+            }
+        }
+    }
+    let mut out = vec![(page(9), free(1)); 4096];
+    assert_eq!(table.scan(page(1), &mut out), Some(page(3)));
+    assert_eq!(out, expected);
+}
+
 /// The steps of the drawn workload use these pages: a few in one chunk of
 /// the array, and some far apart.
-const PAGES: [u32; 9] = [1, 2, 3, 4, 4096, 4097, 9000, 123_456, 50_000_000];
+pub(super) const PAGES: [u32; 9] = [1, 2, 3, 4, 4096, 4097, 9000, 123_456, 50_000_000];
 
-fn check_against(table: &PageTable, model: &ModelTable, newest: u64) {
+pub(super) fn check_against(table: &PageTable, model: &ModelTable, newest: u64) {
     assert_eq!(all_links(table), model.links());
     assert_eq!(table.links(), model.links().len() as u64);
     assert_eq!(table.pages(), model.chains.len() as u64);
@@ -573,6 +671,14 @@ fn check_against(table: &PageTable, model: &ModelTable, newest: u64) {
 
 #[test]
 fn a_drawn_workload_leaves_what_the_model_has() {
+    drawn_workload(|_, _, _, _, _| {});
+}
+
+/// Six drawn workloads of 6,000 steps, each step made on the table and on
+/// the model. `before` is called ahead of every step, with the table, the
+/// newest version, the page the step is for, which of the seven kinds it
+/// is, and the generator.
+pub(super) fn drawn_workload(mut before: impl FnMut(&PageTable, u64, u32, usize, &mut Rng)) {
     for seed in 1..=6 {
         let mut rng = Rng::new(seed);
         let table = PageTable::new();
@@ -601,6 +707,16 @@ fn a_drawn_workload_leaves_what_the_model_has() {
                 newest
             };
             let kind = rng.below(100);
+            let which = match kind {
+                0..22 => 0,
+                22..50 => 1,
+                50..58 => 2,
+                58..70 => 3,
+                70..80 => 4,
+                80..98 => 5,
+                _ => 6,
+            };
+            before(&table, newest, raw, which, &mut rng);
             let ok = match kind {
                 0..22 => {
                     taken[0] += 1;

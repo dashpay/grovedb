@@ -740,6 +740,54 @@ fn a_checkpoint_of_many_pages_takes_several_records() {
     }
 }
 
+/// A checkpoint loads every chain whole, even across records. Its links
+/// fill every record except possibly the last, regardless of where the
+/// scan steps ended.
+#[test]
+fn a_checkpoint_of_long_chains_loads_each_chain_whole() {
+    let fs = sim_fs(SimConfig::new(4));
+    let db = Db::create(&fs);
+    let table = PageTable::new();
+    let mut born = 0;
+    // A walk of this table takes three steps with links, of 6,000, 3,001
+    // and 5,000, and two with none: the rest of the last chunk, and no
+    // chunk.
+    for (raw, links) in [(1, 3000), (2, 3000), (3, 3000), (4, 1), (9000, 5000)] {
+        for link in 0..links {
+            born += 1;
+            let location = at(1, 20 + born * 64);
+            let link = if link == 0 {
+                base(born, location)
+            } else {
+                delta(born, location)
+            };
+            table.push(page(raw), link).unwrap();
+        }
+    }
+    let mut steps = Vec::new();
+    let mut next = Some(PageId::MIN);
+    while let Some(from) = next {
+        let mut links = Vec::new();
+        next = table.scan(from, &mut links);
+        steps.push(links.len());
+    }
+    assert_eq!(steps, [6000, 3001, 5000, 0, 0]);
+
+    let written = db
+        .checkpoints
+        .write(&table, version(born), &CountSample::default(), no_log)
+        .unwrap();
+    assert_eq!(written.links(), 14_001);
+    // Three full records of 4,096 links and one of the rest.
+    assert_eq!(format::LINKS_PER_RECORD, 4096);
+    assert_eq!(written.named().valid_len(), 73 + 28 * 14_001 + 9 * 4);
+    let extents = [(1, 20 + born * 64 + 64)];
+    let manifest = manifest_naming(written.named(), &extents);
+    let (loaded, info) = PageTable::load(&fs, db_dir(), &manifest).unwrap();
+    assert_eq!(info, Some(written));
+    assert_eq!(all_links(&loaded), all_links(&table));
+}
+
 #[test]
 fn a_checkpoint_written_while_the_table_changes_holds_each_chain_as_it_once_was() {
     let fs = sim_fs(SimConfig::new(3));

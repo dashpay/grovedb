@@ -117,6 +117,7 @@
 //! | [`PageTable::relocate`] | the cleaner | Points one link at a copy of its block. Fails if the link is gone, so a superseded block is never brought back. |
 //! | [`PageTable::trim`] | whoever knows the oldest version a reader can ask for | Removes the links no reader at that version or later needs, and reports them. The table remembers the newest free link it removed. |
 //! | [`PageTable::discard_after`] | recovery | Removes the links above a version. There are none if the log was kept ahead of the checkpoint. |
+//! | [`PageTable::compact`] | write-back, after the trims of a pass | Changes no chain: one step of the compaction, if one is due or under way, which copies older links to a second arena or gives back the first. |
 //!
 //! The table trusts its callers on what a block holds: that a base image
 //! holds the page as its version left it, that a delta run holds every
@@ -131,6 +132,14 @@
 //! in them first gets a link, so growing the table moves nothing. The older
 //! links of a chain are in an arena, each naming the next older one, and
 //! following a chain reads one of them for each link.
+//!
+//! The arena uses the places of removed links again. Once a reader that
+//! stayed long has gone, most of it can be unused, with what is left of
+//! each chain scattered in it. [`PageTable::compact`] copies the older
+//! links to a second arena in the order of the page ids, a step at a
+//! time, once the arena holds more places than twice the older links and
+//! one chunk, and gives the first arena back: it changes no chain, and no
+//! read gives anything else for it (`page-table.md` T19).
 //!
 //! A link takes [`PageTable::LINK_BYTES`], 28 bytes, in memory, and 28 bytes
 //! in a checkpoint. A table of one million pages with one link each is
