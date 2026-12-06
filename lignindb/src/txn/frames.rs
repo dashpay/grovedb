@@ -1,10 +1,7 @@
 //! The private frames of a write transaction, and how a batch is applied
 //! to them by key.
 
-use std::{
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-};
+use std::cmp::Ordering;
 
 use lignin_format::{
     tree_page::{HashField, Side},
@@ -25,6 +22,7 @@ use lignin_tree::{
     },
     hash::{Hashes, Stale},
     node::{Lease, NodeError, NodeHandle},
+    seeded::{HashMap, HashSet},
     value::{read_placed, TreeValues, ValueBuf, ValueSource},
 };
 
@@ -784,7 +782,7 @@ pub(crate) fn root_changes<'a>(
     hosted: impl Iterator<Item = RootChange<'a>>,
 ) -> Vec<RootChange<'a>> {
     let mut changes = Vec::new();
-    let mut told = HashSet::new();
+    let mut told = HashSet::default();
     for (write, was, now) in named {
         match write.root {
             RootPut::Keep => {
@@ -1107,17 +1105,17 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             seen: Places::default(),
         };
         let kept = Kept {
-            noded: HashSet::new(),
-            recorded: HashSet::new(),
+            noded: HashSet::default(),
+            recorded: HashSet::default(),
             fragments: Fragments::new(path.layout),
             key: Vec::new(),
             empty: Vec::new(),
-            unlinked: HashMap::new(),
-            own: HashSet::new(),
-            if_absent: HashSet::new(),
-            cleared: HashSet::new(),
+            unlinked: HashMap::default(),
+            own: HashSet::default(),
+            if_absent: HashSet::default(),
+            cleared: HashSet::default(),
             left: Vec::new(),
-            renewed: HashMap::new(),
+            renewed: HashMap::default(),
             stored: Vec::new(),
             took: Vec::new(),
         };
@@ -1373,7 +1371,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                 subtrees: &subtrees,
                 ..Batch::default()
             })?;
-            let mut absent = HashSet::new();
+            let mut absent = HashSet::default();
             for subtree in batch.removing_if_entered() {
                 if self.entered(&view, &subtree)?.is_none() {
                     absent.insert(subtree);
@@ -2080,7 +2078,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
         let view = self.subtrees(batch).map_err(Refused::clean)?;
         self.hosts_moved(batch).map_err(Refused::clean)?;
         self.both = false;
-        let mut entered = HashMap::new();
+        let mut entered = HashMap::default();
         for record in batch.records {
             // A record is of a subtree that is entered, in every column,
             // and the nodes of a Merk are not written through a flat tree.
@@ -2954,7 +2952,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
     ) -> Result<LoadPlan, TxnError> {
         let merks = batch.merks;
         let order = load_order(batch)?;
-        let mut outside = HashMap::new();
+        let mut outside = HashMap::default();
         for &merk in &order {
             let write = &merks[merk];
             let not_its_host = || BatchError::NotWhole {

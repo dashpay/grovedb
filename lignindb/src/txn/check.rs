@@ -1,10 +1,11 @@
 //! What is checked of a batch before anything is changed.
 
-use std::collections::{HashMap, HashSet};
-
 use lignin_format::value_log::MAX_VALUE_LEN;
 
-use lignin_tree::hash::Stale;
+use lignin_tree::{
+    hash::Stale,
+    seeded::{self, HashMap, HashSet},
+};
 
 use super::{
     error::{BatchError, WholeFault},
@@ -57,12 +58,12 @@ const MAX_TREE_TYPE: usize = u8::MAX as usize;
 /// refused here then: the pages say it. Every other batch is refused it
 /// here, where this rule stands among the others.
 pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError> {
-    let mut keys: HashSet<(Unit, &[u8])> = HashSet::new();
-    let mut merks = HashSet::new();
-    let (mut entered, mut left) = (HashSet::new(), HashSet::new());
-    let (mut stated, mut removing) = (HashSet::new(), HashSet::new());
-    let mut guarded = HashSet::new();
-    let (mut sources, mut targets) = (HashSet::new(), HashSet::new());
+    let mut keys: HashSet<(Unit, &[u8])> = HashSet::default();
+    let mut merks = HashSet::default();
+    let (mut entered, mut left) = (HashSet::default(), HashSet::default());
+    let (mut stated, mut removing) = (HashSet::default(), HashSet::default());
+    let mut guarded = HashSet::default();
+    let (mut sources, mut targets) = (HashSet::default(), HashSet::default());
     for moving in batch.moves() {
         let twice = |subtree| Err(BatchError::SubtreeTwice { subtree });
         if let Some(subtree) = moving.sources().find(|from| !sources.insert(*from)) {
@@ -79,7 +80,7 @@ pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError>
     // through them in their order finds it. Both are made where the
     // batch has a move.
     let mut merk_of: Option<HashMap<Subtree, &MerkWrite<'_>>> = None;
-    let mut nodes_of: HashMap<Subtree, HashMap<&[u8], &NodePut<'_>>> = HashMap::new();
+    let mut nodes_of: HashMap<Subtree, HashMap<&[u8], &NodePut<'_>>> = HashMap::default();
     for moving in batch.moves() {
         let host = moving.host;
         if host.key.len() > MAX_NODE_KEY {
@@ -89,7 +90,7 @@ pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError>
             });
         }
         let merk_of = merk_of.get_or_insert_with(|| {
-            let mut first = HashMap::with_capacity(batch.merks.len());
+            let mut first = seeded::map(batch.merks.len());
             for merk in batch.merks {
                 first.entry(merk.subtree).or_insert(merk);
             }
@@ -97,7 +98,7 @@ pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError>
         });
         let node = merk_of.get(&host.subtree).and_then(|merk| {
             let nodes = nodes_of.entry(host.subtree).or_insert_with(|| {
-                let mut first = HashMap::with_capacity(merk.nodes.len());
+                let mut first = seeded::map(merk.nodes.len());
                 for node in merk.nodes {
                     first.entry(node.key).or_insert(node);
                 }
@@ -329,7 +330,7 @@ fn whole(merk: &MerkWrite<'_>) -> Result<(), BatchError> {
     };
     // The nodes that no node names as its child yet: a link takes its
     // child out, so a child stands before its parent and has one parent.
-    let mut free: HashSet<&[u8]> = HashSet::with_capacity(merk.nodes.len());
+    let mut free: HashSet<&[u8]> = seeded::set(merk.nodes.len());
     for node in merk.nodes {
         if node.value == ValuePut::Keep {
             return refused(WholeFault::KeepsValue);
