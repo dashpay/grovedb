@@ -1106,6 +1106,9 @@ fn block<E: Engine>(
     for op in ops {
         transaction.apply(op, grove_version)?;
     }
+    // The finalize of the block is work of the block: the commit that is
+    // timed is the commit and nothing else.
+    transaction.finalize(grove_version)?;
     let applied = applying.elapsed();
     if let Some(watch) = watch {
         watch.reset_appends();

@@ -2772,9 +2772,9 @@ fn a_conversion_to_a_big_sum_tree_costs_what_it_costs_on_rocksdb() {
             }
         }
     }
-    // The grove version that has the conversion converts each of the seven
-    // tree types that keep a 64-bit sum, in both ways of writing. Every
-    // other conversion is refused, on both engines alike.
+    // The grove versions that have the conversion, 5 and 6, convert each of
+    // the seven tree types that keep a 64-bit sum, in both ways of writing.
+    // Every other conversion is refused, on both engines alike.
     let narrow = [
         TreeType::SumTree,
         TreeType::CountSumTree,
@@ -2784,8 +2784,13 @@ fn a_conversion_to_a_big_sum_tree_costs_what_it_costs_on_rocksdb() {
         TreeType::ProvableSumIndexedTree,
         TreeType::ProvableCountProvableSumIndexedTree,
     ];
-    let expected: Vec<_> = (narrow.into_iter())
-        .flat_map(|tree_type| [(5, tree_type, false), (5, tree_type, true)])
+    let expected: Vec<_> = [5, 6]
+        .into_iter()
+        .flat_map(|version| {
+            (narrow.into_iter()).flat_map(move |tree_type| {
+                [(version, tree_type, false), (version, tree_type, true)]
+            })
+        })
         .collect();
     assert_eq!(converted, expected);
 }

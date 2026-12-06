@@ -1,0 +1,546 @@
+lignin-golden-trace 1
+name storage-fees
+seed 0x1
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload storage-fees
+ccd39r9184
+  step 0
+  # Write(Insert { path: [], key: [82], element: tree: None })
+  cost seeks=3 loaded=0 added=109 replaced=0 removed=- hashes=3 sinsemilla=0
+  root 29112f60908f4a23d9241d034bc0111d129bb37ef642b1a7b9f2ade90f72bcca
+c868d
+c7e27
+cec7e
+c7e27
+ce47a
+finalize c56a4r3b4d
+cb7ddr3b4d
+  step 6
+  # Commit
+  finalize cost seeks=9 loaded=293 added=0 replaced=346 removed=- hashes=22 sinsemilla=0
+  finalize root 95ebc4953bf1a1a09ea87542389f68a511ca466af0904f278807adf1daf6bf62
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 95ebc4953bf1a1a09ea87542389f68a511ca466af0904f278807adf1daf6bf62
+c090b
+  step 7
+  # FlagsBatch([InsertOnly { path: [[82], [102, 59, 142, 185, 209, 217, 237, 43, 40, 41, 221, 177, 20, 57, 123, 44, 15, 254, 157, 11, 96, 236, 123, 181, 122, 220, 20, 175, 190, 98, 158, 29], [1], [110, 111, 116, 101], [0]], key: [2, 218, 240, 165, 148, 200, 40, 168, 21, 57, 245, 221, 19, 103, 157, 75, 8, 121, 92, 133, 249, 109, 206, 117, 77, 112, 129, 77, 125, 71, 24, 104], element: item: [hex: 3f879c… (1492 characters)
+  cost seeks=4 loaded=0 added=892 replaced=0 removed=- hashes=30 sinsemilla=0
+c7363
+c8d6f
+c0459
+c274c
+finalize c0023re0c2
+cb7ddre0c2
+cb3d9va8aa
+  step 13
+  # Read(Rows { query: PathQuery { path: [[82], [102, 59, 142, 185, 209, 217, 237, 43, 40, 41, 221, 177, 20, 57, 123, 44, 15, 254, 157, 11, 96, 236, 123, 181, 122, 220, 20, 175, 190, 98, 158, 29], [1], [110, 111, 116, 101], [0]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: Non… (553 characters)
+  cost seeks=11 loaded=2980 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 5
+  row 52/663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d/01/6e6f7465/00 02daf0a594c828a81539f5dd13679d4b08795c85f96dce754d70814d7d471868 004c3f879c68c2ad9844c70c1984f7726e0a71c1bf93df04fe07974e5df0686b9fa5f208ae822a3553dc983b3caafcb955d2c32af056eaacb02df11676a9085d363a3e92091f1af294d690b7f140012302e9e027dd5bad67eb0a0321077368bfb6d34610437f1fd76857a3488fba4295fc0000
+  row 52/663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d/01/6e6f7465/00 06245f24e4887014101bfe796249c8ef5647c86fffd33f426d62ee3ca8b5d1fd 00968b1af2e19c6c72844823e7b8ea316af75c0ce9a988ec77831d7fbe759af90ff29ab7923408c800a30cbefcc2029932deb63b5bb9ff05e04d9541850f920fe33b9759a1b0be1d8b74afd51c839aca6ed4bd7fe4c9dff3265a5eb9da72bfaef15414e0eae231d35897aef8da7198c1770ddb3daac9ff565f2969c760e3d88d18e32c16a01f62b35363ef015cd665aaecd64a15ac8e0caf012302008910e1172db2c926d0683b417748e2fdf94de8d7ca5f2e275f633ac2456d820000
+  row 52/663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d/01/6e6f7465/00 51bd6151caa5b1465f97ca00a1aea79c1bebe91f187a27f7b5ca7315e6511208 006381047d45f0ffa8a87a24507c612cfdd914123fcdcc2cba2143c90dc4c4dfbec5ceab7d0f1c18cc8e7f06b133b895dd31d9aebca827173da17f5faaf6670f4511050fe057c23137ac2fe7765802dbf45545e42815db0844d2bb3a614c731043d16ba00a012302e9e027dd5bad67eb0a0321077368bfb6d34610437f1fd76857a3488fba4295fc0000
+  row 52/663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d/01/6e6f7465/00 91e7c753c4d03c9f4231a66f72a8997ff4d38aabb70888abce76493f6346dd90 00ae35a0747e8c08279f307342cdb22410b83f9305d56127983b1003ff3a77eddf084b309a9c8b361c5424733e42f95bf298c7574f39021de79d609459968285cb7a931b9e30af48c2d7096acece63600df1ad53faadd8089345d9bfeb2088b3b2a77a7191dd7be7d6e2aa0c067d4ba7a94e518baa07ea521783f1014dc8bf468a8cfcdd3ade8161ec27b8f8e8428a2882b9114e2292f33bb230ac13f04750e8e7be66292ea57dfe481bbc50af51d0db012302e9e027dd5bad67eb0a0321077368bfb6d34610437f1fd76857a3488fba4295fc0000
+  row 52/663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d/01/6e6f7465/00 d56a9579b59d64bccff4d21800387fc2afe079bf6ca6cbcec6d26d4f307ac03c 006fcafe15de4f2b6f2d5dc2e9581e724205181d2a02f635840aedeb38bfff6597588958f6ea3170302049e5c4de7e17907ba7ae7fbbd7c275fbd2961dded4ffee81035742c66e168353128646c1b9744853221b89b2b7a33a4da557472694d3fb618dde0da630d2e55e5e7d66b5a1afc70123024a2818225e98151d30f080f1b736123d7c901ab594ee70bc320cfaa67e06704b0000
+  skipped 0
+cd375v813bq806ep0490
+c7c68v6fcbqaa80pb999
+  step 15
+  # Read(PathQuery { query: PathQuery { path: [[82], [102, 59, 142, 185, 209, 217, 237, 43, 40, 41, 221, 177, 20, 57, 123, 44, 15, 254, 157, 11, 96, 236, 123, 181, 122, 220, 20, 175, 190, 98, 158, 29], [1], [110, 111, 116, 101], [107, 105, 110, 100], [107, 105, 110, 100, 45, 49, 48], [0]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_pat… (613 characters)
+  cost seeks=3 loaded=688 added=0 replaced=0 removed=- hashes=2 sinsemilla=0
+  result elements
+  rows 1
+  row 52/663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d/01/6e6f7465/6b696e64/6b696e642d3130/00 51bd6151caa5b1465f97ca00a1aea79c1bebe91f187a27f7b5ca7315e6511208 010006015220663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d0101046e6f746501002051bd6151caa5b1465f97ca00a1aea79c1bebe91f187a27f7b5ca7315e651120800012302e9e027dd5bad67eb0a0321077368bfb6d34610437f1fd76857a3488fba4295fc0000
+  skipped 0
+  prove-cost seeks=14 loaded=1918 added=0 replaced=0 removed=- hashes=11 sinsemilla=0
+  proof 919 0100490401520024020120663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d00586f3bc3f0c50be1eb48ed43f17b4be6f467b269998b8eee9dcf21dc521317f6010152004d0420663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d00090201010101030000001a772f7b6a52c6407a459573c0f36d453041bb30920a5b470723bbe2a87053b90120663b8eb9d1d9ed2b2829ddb114397b2c0ffe9d0b60ec7bb57adc14afbe629e1d0031040101000c0201046e6f7465010300000078be50f2f0f716897050d66da55725d0b7a72d36429c84423fe688da73ec3364010101003104046e6f74650009020101000103000000d4613af16f4f4279365e141956159ea8ee2da4321d5f4c33e0bae4325152a9de01046e6f746500580276fe54d7b866b5e2d77c9364d55a5c33b702bdf5a14aedf2f285142d5b528f6b04046b696e64000e0201066b696e642d3401030000004695441b9e62bd4cc29f3910836e8f8d034cbfdf33d483c2e9a764769ef1e0ac1101046b696e6400ba04076b696e642d3130002902010100012302e9e027dd5bad67eb0a0321077368bfb6d34610437f1fd76857a3488fba4295fc00004939014fb1c3edd243e1ed205b7fad8eec731c7f0d64245acde6c577814b572c02ade7d8f6271022b3fa59454e1c68b4599427c133487da6f8c37fe3ec593817c21002fb85b2098a51a12e6adb14ed6e33e5fc6e8fbb2cb8a1624ce4e6c773a46aaa201001890fd9bbfc1edc605d1acf6acc9f9a55a3d48c024cf53fda40a1eb82f2955c4f1101076b696e642d3130006d040100004802012051bd6151caa5b1465f97ca00a1aea79c1bebe91f187a27f7b5ca7315e6511208012302e9e027dd5bad67eb0a0321077368bfb6d34610437f1fd76857a3488fba4295fc0000e27f635f39f014bc29f07a6101201f4cb270a9f66967bd9f07c5c84dc7a7672401010000ce062051bd6151caa5b1465f97ca00a1aea79c1bebe91f187a27f7b5ca7315e6511208008a006381047d45f0ffa8a87a24507c612cfdd914123fcdcc2cba2143c90dc4c4dfbec5ceab7d0f1c18cc8e7f06b133b895dd31d9aebca827173da17f5faaf6670f4511050fe057c23137ac2fe7765802dbf45545e42815db0844d2bb3a614c731043d16ba00a012302e9e027dd5bad67eb0a0321077368bfb6d34610437f1fd76857a3488fba4295fc0000d9288048ce50f896b4203f41084ef8415792ca289c300d3875b2a605fee32f6100
+  verification verified
+c9797
+c3d12
+cce1c
+c8187
+c74b5
+finalize c1196r95a3
+cb7ddr95a3
+caa3dvd7bd
+c0b17vcad3q0a27p3157
+cc76ev44c6q9a9dp511f
+c211f
+cb04c
+c5d0e
+  step 27
+  # FlagsBatch([Replace { path: [[82], [102, 59, 142, 185, 209, 217, 237, 43, 40, 41, 221, 177, 20, 57, 123, 44, 15, 254, 157, 11, 96, 236, 123, 181, 122, 220, 20, 175, 190, 98, 158, 29], [1], [110, 111, 116, 101], [0]], key: [235, 241, 216, 226, 71, 42, 162, 102, 58, 156, 5, 65, 117, 34, 7, 176, 149, 125, 163, 189, 185, 21, 173, 183, 11, 58, 248, 138, 7, 44, 233, 177], element: item: [hex: 2c9b0215..… (1198 characters)
+  cost seeks=12 loaded=1857 added=0 replaced=1589 removed={4a2818225e98151d30f080f1b736123d7c901ab594ee70bc320cfaa67e06704b/0=132} hashes=25 sinsemilla=0
+c76f0
+  step 28
+  # FlagsBatch([Delete { path: [[82], [102, 59, 142, 185, 209, 217, 237, 43, 40, 41, 221, 177, 20, 57, 123, 44, 15, 254, 157, 11, 96, 236, 123, 181, 122, 220, 20, 175, 190, 98, 158, 29], [1], [110, 111, 116, 101], [0]], key: [211, 103, 202, 157, 137, 32, 250, 58, 244, 46, 206, 128, 118, 75, 215, 172, 36, 154, 75, 60, 167, 51, 133, 62, 10, 76, 62, 26, 41, 209, 233, 113] }, Delete { path: [[82], [102, 5… (782 characters)
+  cost seeks=12 loaded=1888 added=0 replaced=1118 removed={008910e1172db2c926d0683b417748e2fdf94de8d7ca5f2e275f633ac2456d82/0=720,008910e1172db2c926d0683b417748e2fdf94de8d7ca5f2e275f633ac2456d82/1=112} hashes=10 sinsemilla=0
+c86c5
+finalize c335er3473
+cb7ddr3473
+c7fd9v0806
+caa2cv7012q8c81pb0c1
+cc76ev44c6q9a9dp8d0b
+ccb6f
+c01bf
+c153a
+c329a
+c3ac4
+finalize c40d4r78d1
+cb7ddr78d1
+cfb14vb94c
+caa2cv97c9q8c81p4d87
+cb184vb46dq72bcpee38
+ca4d5
+cd135
+cfda4
+c630c
+c2860
+finalize c8ecerd4b6
+cb7ddrd4b6
+c733bv34dd
+cfc6dv5ae1qa450p89c1
+cc76ev8bc3q591epb8f2
+c97f6
+cf1cd
+cd322
+c91ed
+c0c51
+finalize c2191r75b4
+cb7ddr75b4
+c7470ve19d
+c69d6v94abqe4d4p2b33
+cc76ev8bc3qf885p1317
+c6933
+cc9f4
+cef59
+c5a0d
+ce04d
+finalize c83b0re9c9
+cb7ddre9c9
+c664cvabcf
+c2bf3v423fq3979pab86
+cc76ev8bc3qb36fp4620
+c09a3
+c976b
+cc29f
+c23bf
+ca454
+finalize c4851rc0a7
+cb7ddrc0a7
+c806ev6cc3
+cc2a5v6b87qeac4p698c
+cb184vd0a6q6d66pa2f1
+cfa24
+c68c8
+c363d
+c84f1
+cba4c
+finalize c5ad4rb02d
+cb7ddrb02d
+c13f7v2dcf
+cc2a5v6b87q96abp70ca
+cb184vd0a6q6b1epb0d9
+c2307
+cae0d
+ce7c4
+c2e58
+cfd58
+finalize c259er5b85
+cb7ddr5b85
+c1004vcdfe
+c5cdcv17abq36bbp422b
+cb184vd0a6qbd5cp200e
+c5d90
+c7f2b
+c70b0
+ce7f8
+c3492
+finalize c259erae64
+cb7ddrae64
+cad27v6a98
+cabedv8142qa3bcp3efa
+cc76ev8bc3q657dp619a
+c439c
+caff5
+c5327
+c80bb
+c1438
+finalize c1a22r38a8
+cb7ddr38a8
+c07ffv1340
+cade6v7632q5102p2e51
+cc76ev8bc3q657dp8b18
+c01f2
+c5feb
+ca384
+c9331
+c2a3c
+finalize c061cre8ec
+cb7ddre8ec
+ce7a6va96a
+cd41ev7d66q5169pb02c
+cc76ev8bc3q716bpf5b5
+c1459
+c2742
+c8830
+c40de
+c0b5d
+finalize c23b0r30c1
+cb7ddr30c1
+c28e9vd19a
+c497fv7bc7qf656p003f
+cc76ev8bc3q1bb9pdac4
+c8d21
+cc1b2
+c166e
+c2c70
+ca686
+finalize c34d1r0c32
+cb7ddr0c32
+c7c96v5cf8
+c737bv8b3eq280ap134b
+cc76ev8bc3q232dp94f0
+c864c
+c22ee
+ce00a
+c021e
+c232e
+finalize c47cdrfbbd
+cb7ddrfbbd
+c1154v5867
+c457fv25caq81ddp7297
+cc76ev8bc3q836fp8b4a
+c3c1a
+c59d6
+c5086
+c667e
+c7ad1
+finalize cce1ar48fa
+cb7ddr48fa
+cc1c5v5e01
+c457fv25caq81ddpd42c
+cc76ev8bc3q836fp343d
+c7990
+cfba3
+c05a7
+ccddd
+c0a30
+finalize ce4d0r1e5a
+cb7ddr1e5a
+c900bv2831
+cd80dvaeb4q8bccp1225
+cc76ev8bc3qe6dfp6eb7
+cd498
+c7679
+c754b
+cce81
+c5fc8
+finalize ce5cbr9b6a
+cb7ddr9b6a
+ccbacv2fef
+cb5c7v2642q5ae0paa84
+cc76ev8bc3q0dffp0a4d
+c8cb7
+cefe8
+ce0e7
+ca28b
+cd103
+finalize c131ar3b49
+cb7ddr3b49
+c93dbv2cfd
+c2325v0344q5525p55c4
+cc76ev8bc3qa10cpd8c9
+c9131
+c0e06
+c04ef
+cb016
+cbb15
+finalize cd4afrdda2
+cb7ddrdda2
+cbfe5v3064
+c2325v0344q5525pfb47
+cb184v8a46qf05fp3804
+c0bb3
+cebd2
+cdbfd
+cb6d2
+c5b41
+finalize cb704r897f
+cb7ddr897f
+c69f1vf745
+cc2a3v197dq8ecbp8901
+cb184v8a46q4b5cpe2e7
+cdf4c
+cc93b
+c1a10
+cfff7
+cb0a9
+finalize ce847r1a6f
+cb7ddr1a6f
+c912bvd046
+cc2a3v197dqa313pa41e
+cb184v8a46q36e9p82e1
+c9de6
+ce258
+cc282
+cb6d6
+c7c7f
+finalize cf24ar8153
+cb7ddr8153
+ca640v18f2
+c4d58v0bdaq007apaea1
+cb184v8a46q36e9p7902
+c06a8
+c6b0a
+cc44b
+  step 225
+  # FlagsHandoverBatch(HandoverBatch { ops: [Replace { path: [[82], [102, 59, 142, 185, 209, 217, 237, 43, 40, 41, 221, 177, 20, 57, 123, 44, 15, 254, 157, 11, 96, 236, 123, 181, 122, 220, 20, 175, 190, 98, 158, 29], [1], [110, 111, 116, 101], [0]], key: [31, 8, 84, 110, 162, 120, 234, 63, 112, 206, 240, 235, 58, 249, 19, 130, 178, 226, 136, 232, 101, 59, 17, 72, 221, 152, 44, 116, 41, 186, 220, 21], … (1402 characters)
+  cost seeks=10 loaded=1415 added=112 replaced=1279 removed=- hashes=29 sinsemilla=0
+c8720
+c1cef
+finalize c79efr67a8
+cb7ddr67a8
+cab17v91b7
+c4d58v0bdaq007ap6f9b
+cb184v8a46q36e9p96ce
+c1967
+c49e7
+c99c6
+  step 234
+  # FlagsHandoverBatch(HandoverBatch { ops: [Replace { path: [[82], [102, 59, 142, 185, 209, 217, 237, 43, 40, 41, 221, 177, 20, 57, 123, 44, 15, 254, 157, 11, 96, 236, 123, 181, 122, 220, 20, 175, 190, 98, 158, 29], [1], [110, 111, 116, 101], [0]], key: [250, 59, 147, 190, 254, 33, 215, 116, 145, 117, 60, 30, 80, 125, 251, 153, 206, 178, 88, 159, 201, 142, 135, 149, 57, 2, 186, 94, 36, 209, 177, 28],… (1404 characters)
+  cost seeks=14 loaded=2509 added=0 replaced=2241 removed={e9e027dd5bad67eb0a0321077368bfb6d34610437f1fd76857a3488fba4295fc/12=64} hashes=29 sinsemilla=0
+cd5ca
+c0d27
+finalize c8eaar3718
+cb7ddr3718
+c0452v0b0d
+c04d3vb9e8q43c5pbffe
+cb184v8a46q36e9pc794
+c0607
+  step 241
+  # FlagsHandoverBatch(HandoverBatch { ops: [Replace { path: [[82], [102, 59, 142, 185, 209, 217, 237, 43, 40, 41, 221, 177, 20, 57, 123, 44, 15, 254, 157, 11, 96, 236, 123, 181, 122, 220, 20, 175, 190, 98, 158, 29], [1], [110, 111, 116, 101], [0]], key: [234, 52, 30, 104, 31, 29, 32, 107, 58, 251, 35, 128, 37, 75, 223, 56, 6, 124, 110, 109, 235, 20, 87, 127, 71, 198, 39, 21, 13, 187, 31, 235], elemen… (1401 characters)
+  cost seeks=14 loaded=2509 added=0 replaced=2217 removed={1da9ca9023bcd059b61406a4bd7e95f27e33c04265881e7d13c442df68d8b2f5/10=25,1da9ca9023bcd059b61406a4bd7e95f27e33c04265881e7d13c442df68d8b2f5/11=131} hashes=28 sinsemilla=0
+c0b7c
+c2bb2
+c6c79
+cdcf0
+finalize c529cr949c
+cb7ddr949c
+c0981v756a
+c04d3vb9e8q11b8p3c54
+cb184v8a46qc887p4652
+cb77c
+c3484
+cb090
+c9bbd
+c771e
+finalize c9be4r4703
+cb7ddr4703
+c5925vdc35
+c04d3v6ed6q11b8p4123
+cb184v8a46q0a92p60f3
+cbb6f
+cc903
+cd771
+cfd6a
+cd74c
+finalize c3cbfr734e
+cb7ddr734e
+c1da0v1e27
+c04d3v6ed6qe40bp4330
+cb184v8a46q8b9cp0d4e
+c4c90
+c3d6a
+cf46c
+c8b1f
+ce521
+finalize ce6b4r3b93
+cb7ddr3b93
+cef00v48bc
+c04d3v6ed6qe40bpefba
+cb184v8a46q7fe0p23a5
+ca91a
+c1ca4
+c5b5b
+c9526
+c6f65
+finalize cd80crebd0
+cb7ddrebd0
+cd103v60af
+cf92dvf72aq6aedpa2fb
+cb184v8a46q9ad0p7c54
+cc9fe
+c51fa
+cd91f
+c7fb8
+c21c6
+finalize c48b6rac50
+cb7ddrac50
+c7cb9v394a
+cf92dv4427q6aedp79b4
+c1235vb980q093dp2e3a
+c7daf
+c6513
+cc7cf
+c1c31
+c75dd
+finalize cd80cra267
+cb7ddra267
+c02f9v4dc0
+ca111v3177q540bpf109
+c1235vb980q6e40p93ba
+c0700
+cba3e
+c1e2c
+c725d
+c4be0
+finalize c8b52r8dc3
+cb7ddr8dc3
+c1154ve0cf
+ca111v3177qdbb1p3bba
+c1235vb980q6e40p92d9
+c88cb
+c4ce2
+c9b47
+ca491
+c50e7
+finalize c943fr76ac
+cb7ddr76ac
+cdd1avc02d
+c5423vc409q5525p872d
+c1235vb980qeaf1p4cd7
+cce4f
+cb87c
+ca208
+cd00a
+c5e59
+finalize cefa9r38fe
+cb7ddr38fe
+c699bv9ae2
+c5423vc409qb135pb7ff
+c1235vb980q5cd0pfe1f
+cc65f
+c903c
+c7b4d
+c0b18
+c4675
+finalize c231cra5d1
+cb7ddra5d1
+c368fv9ae2
+c5423vc409qb135pe03b
+c1235vb980q5cd0p71ab
+c6280
+c0019
+cd962
+c8fde
+c0c00
+finalize c8143rd102
+cb7ddrd102
+c0cb3v6ae2
+ce797v4341q05c6p8470
+c1235vb980q5cd0p49c6
+c228a
+c6a1f
+cb85a
+ccc94
+c1ae4
+finalize ce64er44a2
+cb7ddr44a2
+cb564vfad3
+cb1d6v57cdq1955p7043
+c1235vb980qffeap6d6d
+c6bd1
+c0e81
+c419b
+cefeb
+c41f4
+finalize ce4d0r1689
+cb7ddr1689
+cb564vfad3
+cb1d6v57cdq1955p0a33
+c1235vb980qffeap1cb5
+c40ee
+ca532
+c7294
+c77a0
+cdd18
+finalize c2a63rcb58
+cb7ddrcb58
+c7e73vb70b
+cb1d6v57cdq1955p79de
+c1235vb980qcb88p30e8
+c9a32
+c4976
+c5f07
+c321e
+c7276
+finalize c41b4rdd5b
+cb7ddrdd5b
+c8eeave769
+c20b0v8381q6fbbp020c
+c1235vb980qbc68p5230
+c3bae
+c79cc
+c3443
+cc880
+c8f0d
+finalize c23b0r8bd2
+cb7ddr8bd2
+c8eeave769
+c20b0v8381q6fbbpc333
+c1235vb980qbc68p3de2
+c36fd
+cdc18
+c5fc2
+cfd9e
+c4717
+finalize c97a1r2776
+cb7ddr2776
+c1977v7cf1
+cde2fv8381q764cp4e9a
+c1235vb980qbc68p2929
+c610a
+c2006
+c61be
+ce301
+c6cff
+finalize c8eaar352e
+cb7ddr352e
+caa9dv64b4
+cde2fv8381q764cpc6ac
+c1235vb980qbc68p121b
+c33d8
+c576b
+ce0fa
+c1b2a
+c665d
+finalize c1361rd9f5
+cb7ddrd9f5
+c8a32v7c73
+cde2fv8381q764cpdfd8
+c1235vb980qbc68p6144
+c5e58
+cee00
+cd00c
+cca7b
+c913a
+finalize c4d86r6204
+cb7ddr6204
+ce7ccv2c40
+c23c5ve41eqd20cp93b0
+c1235vb980qbc68p670d
+ccb8b
+ce2cf
+c2c5a
+c7bbb
+c249b
+finalize c01c7r686c
+cb7ddr686c
+c9d9fv232f
+c23c5v8abfqd20cp593e
+c1235vb980qbc68p13f3
+stream 439 b18147d05baa8b710ebf2545dc381dfa8bf20c2e20381f5c52761b5b2250f266
+tally failed=0 unproved=0 unverified=0
+end 439 47b21d92b79a2a01dbdea0c1289e100ae6c523558b20357aee029b8701478260

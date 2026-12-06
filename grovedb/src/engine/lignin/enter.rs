@@ -68,6 +68,28 @@
 //!   has no more, leaves with the group** ([`Owed::strays`]): it is
 //!   dropped with the first batch that puts the node of the element, and
 //!   what the group removes from it is not handed over.
+//! - **Where no batch of the group puts the node of the element, a Merk
+//!   with no node is stated anew, and a secondary with no node leaves,
+//!   with the first batch of the group.** Both go with a put of the
+//!   element's node because the cell of that node names the Merks by
+//!   their places: it points at the root of each. Of a Merk with no node
+//!   it points at none, so a statement of another place for such a Merk,
+//!   and its leaving, change nothing that the cell says, and need no put
+//!   of the node. A write that carries into the element puts the node in
+//!   its group. A write that stops below the element
+//!   (`docs/lignindb/stop-points.md`) puts it in none of its batches,
+//!   and the finalize that puts it is a later group, which holds no
+//!   named write for the Merks and works nothing out for them. Two
+//!   operations of GroveDB are known to leave Merks entered otherwise
+//!   than the element names them, and both leave them without a node:
+//!   the conversion of a tree that was emptied, and a batch that puts an
+//!   empty indexed tree of other axes over one that was emptied. That
+//!   there is no other is not shown. Which grove version wrote the
+//!   group is not asked: what decides is whether a batch of the group
+//!   puts the node. A Merk that has a node is as it was for such a
+//!   group: one at its place keeps the tree type of its entry, one at
+//!   another place refuses the group (below), and a secondary that the
+//!   element has no more stays entered.
 //! - **An axis that the element names twice has one secondary**, which
 //!   is hosted once, at the place of its first naming ([`hosting`]).
 //! - **The element's node names all of them** in every batch that puts
@@ -138,8 +160,9 @@
 //!   of an indexed tree is refused with `Error::NotSupported` where a
 //!   subtree the element hosts, and that no batch of the group enters
 //!   itself, is entered under another element, or under none; and where
-//!   one is entered under the element at another place than the element
-//!   names while no batch of the group puts the node of the element.
+//!   one that has a node is entered under the element at another place
+//!   than the element names while no batch of the group puts the node of
+//!   the element: nothing would name its root at its place.
 //! - **A subtree that is entered under no element takes no named
 //!   write under a key that holds an element once the group is
 //!   applied** (D-277): a write through a handle by prefix entered it,
@@ -479,15 +502,18 @@ pub(super) struct Owed {
     /// each, found entered: no enter is stated for them.
     pub(super) found: BTreeSet<[u8; 32]>,
     /// The Merks of indexed trees that are stated anew with the group,
-    /// each with the batch that states it, which is the first to put the
-    /// node of its element, and the bytes of its tree type: those that
-    /// are entered under their element at another place than the element
-    /// names them at once the group is applied, or as a tree of another
-    /// type.
+    /// each with the batch that states it and the bytes of its tree
+    /// type: those that are entered under their element at another place
+    /// than the element names them at once the group is applied, or as a
+    /// tree of another type. The batch is the first to put the node of
+    /// the element, and for a Merk with no node, where no batch puts
+    /// that node, the first of the group.
     pub(super) restated: Vec<(usize, LigninSubtree, Vec<u8>)>,
     /// The secondaries that are entered under an indexed tree which the
     /// group writes, and that its element hosts no more, each with the
-    /// batch that drops it: the first to put the node of the element.
+    /// batch that drops it: the first to put the node of the element,
+    /// and for one with no node, where no batch puts that node, the
+    /// first of the group.
     pub(super) strays: Vec<(usize, [u8; 32])>,
 }
 
@@ -760,7 +786,12 @@ pub(super) fn owed(
     for (named, kinds) in owed.hosts.iter().zip(&kinds) {
         // A statement anew goes with the first batch that puts the node
         // of the element: the cell of that node names the Merks of the
-        // element by their places from then on.
+        // element by their places from then on. Where no batch of the
+        // group puts it, as in the group of a write that stops below the
+        // element, a Merk with no node is stated anew, and a stray with
+        // no node leaves, with the first batch of the group: the cell
+        // names the root of a Merk at its place, and of a Merk with no
+        // node it names none.
         let puts = |part: &LigninSettled| {
             let node = part.node(&named.subtree, &named.key);
             matches!(node, Some(LigninOutcome::Put(_)))
@@ -823,9 +854,12 @@ pub(super) fn owed(
             }
             match put_by {
                 Some(part) => owed.restated.push((part, subtree, bytes)),
-                // No batch writes the element: its cell names its Merks
-                // as it did, and the tree type of a Merk alone is left
-                // as it is entered.
+                // No batch puts the node of the element, and the Merk has
+                // no node: nothing of the cell is of this Merk.
+                None if entry.root_key.is_none() => owed.restated.push((0, subtree, bytes)),
+                // A Merk that has a node. The cell names its Merks as it
+                // did, and the tree type of a Merk alone is left as it
+                // is entered.
                 None if placed => {}
                 None => return Err(entered_elsewhere(named)),
             }
@@ -834,10 +868,12 @@ pub(super) fn owed(
         // element has no more, as after an indexed tree of other axes
         // was written over it, leaves with the batch that writes the
         // element: its place is one that a Merk of the element can take,
-        // and the cell of the element names it no more. A secondary is
-        // stored under the tag of its axis, and the big sum axis under
-        // that of the sum axis: these are all.
-        let (Some(part), Some(own)) = (put_by, named.hosted.first()) else {
+        // and the cell of the element names it no more. Where no batch
+        // writes the element, one with no node leaves with the first
+        // batch, and one with a node, whose root the cell names, stays.
+        // A secondary is stored under the tag of its axis, and the big
+        // sum axis under that of the sum axis: these are all.
+        let Some(own) = named.hosted.first() else {
             continue;
         };
         for axis in [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg] {
@@ -845,12 +881,18 @@ pub(super) fn owed(
             if named.hosted.contains(&stray) || enters_itself(&stray) {
                 continue;
             }
-            let hangs = self::entered(view, stray)?
-                .and_then(|entry| entry.host)
-                .is_some_and(|at| (at.subtree, &at.key) == (named.subtree, &named.key));
-            if !hangs {
+            let hangs = |entry: &LigninEntry| {
+                let at = entry.host.as_ref();
+                at.is_some_and(|at| (at.subtree, &at.key) == (named.subtree, &named.key))
+            };
+            let Some(entry) = self::entered(view, stray)?.filter(hangs) else {
                 continue;
-            }
+            };
+            let part = match put_by {
+                Some(part) => part,
+                None if entry.root_key.is_none() => 0,
+                None => continue,
+            };
             // What the group removes from it leaves with it. A put into
             // it has nowhere to go.
             if parts

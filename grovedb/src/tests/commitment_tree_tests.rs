@@ -407,6 +407,9 @@ fn test_commitment_tree_insert_with_transaction() {
         .expect("count inside tx");
     assert_eq!(count_inside, 1);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit and verify visible
     db.commit_transaction(tx).unwrap().expect("commit");
 
@@ -963,6 +966,9 @@ fn test_commitment_tree_batch_with_transaction() {
         .expect("count outside tx");
     assert_eq!(count_outside, 0);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit and verify
     db.commit_transaction(tx).unwrap().expect("commit");
 
@@ -2498,6 +2504,9 @@ fn test_commitment_successful_batch_after_failed_batch() {
         .unwrap()
         .expect("second batch should succeed");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit the transaction
     db.commit_transaction(tx)
         .unwrap()

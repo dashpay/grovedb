@@ -5,8 +5,13 @@
 //!   test a pull request has to pass. `the_reference_scale_replays_green`
 //!   does the same for the million-document traces and is run on request:
 //!   `cargo test --release -p lignin-testkit --test golden -- --ignored`.
-//! - Every record names its workload, seed and grove version:
+//! - Every record names its workload, seed and grove version, and the
+//!   traces of the grove versions that share a pin name one engine commit:
 //!   `every_trace_names_its_workload_seed_and_grove_version`.
+//! - The traces of the grove version whose writes stop at a stop point
+//!   record, after each finalize, the root hash the grove version before
+//!   records at the same step:
+//!   `every_root_hash_of_grove_version_6_is_the_one_of_grove_version_5`.
 //! - The corpus holds the two named proofs of the reference workload:
 //!   `the_named_proofs_are_in_the_corpus`.
 //! - The corpus holds the hand-written cases for older grove versions, as
@@ -27,7 +32,7 @@ use std::{
 };
 
 use grovedb::{Element, GroveDb};
-use grovedb_version::version::GROVE_VERSIONS;
+use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GROVE_VERSIONS};
 use lignin_testkit::{
     golden::{
         corpus::{corpus_dir, replay, Selection, Settings},
@@ -37,9 +42,12 @@ use lignin_testkit::{
             REFERENCE_OWNER_LIMIT, SEED, SUITE_SEED,
         },
         run::provable,
+        step::{before_line_root, step_line_root, BeforeKind},
         trace::{Detail, Entry, Tally, Trace},
     },
-    workload::{adversarial::TreeDeletes, drive::Documents, BatchOp, Features, Op, Write},
+    workload::{
+        adversarial::TreeDeletes, drive::Documents, stop_points, BatchOp, Features, Op, Write,
+    },
 };
 
 fn recorded(file: &str) -> Trace {
@@ -83,9 +91,18 @@ fn the_reference_scale_replays_green() {
     print!("{report}");
 }
 
+/// The grove versions whose traces are recorded from one engine commit, a
+/// list for each pin (`corpus/README.md`, "Pinned engine"). Grove versions
+/// 1 to 5 are pinned to a commit of `develop`. `develop` has no grove
+/// version 6, so its traces are pinned to a commit of their own.
+const PINS: &[(&str, &[u32])] = &[
+    ("grove versions 1 to 5", &[1, 2, 3, 4, 5]),
+    ("grove version 6", &[6]),
+];
+
 #[test]
 fn every_trace_names_its_workload_seed_and_grove_version() {
-    let mut engines = BTreeSet::new();
+    let mut engines: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     let mut steps = 0;
     for scale in [Scale::Standard, Scale::Reference] {
         for planned in plan::plan(scale) {
@@ -135,16 +152,293 @@ fn every_trace_names_its_workload_seed_and_grove_version() {
                 planned.file
             );
             steps += trace.steps;
-            engines.insert(trace.engine);
+            engines
+                .entry(trace.grove_version)
+                .or_default()
+                .insert(trace.engine);
         }
     }
-    assert_eq!(engines.len(), 1, "one engine commit: {engines:?}");
-    let engine = engines.first().expect("the corpus has traces");
-    assert!(
-        engine.len() == 40 && engine.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "{engine} is not a commit"
+    // One engine commit for the grove versions of each pin, and every
+    // grove version of the corpus has a pin: a grove version that is
+    // listed anew fails here until it is said which pin its traces have.
+    let pinned: Vec<u32> = (PINS.iter())
+        .flat_map(|(_, versions)| versions.iter().copied())
+        .collect();
+    let recorded: Vec<u32> = engines.keys().copied().collect();
+    let listed: Vec<u32> = (GROVE_VERSIONS.iter())
+        .map(|grove_version| grove_version.protocol_version)
+        .collect();
+    assert_eq!(recorded, listed, "a trace for every grove version");
+    assert_eq!(pinned, listed, "a pin for every grove version, once");
+    print!("{steps} steps recorded");
+    for (of, versions) in PINS {
+        let commits: BTreeSet<&String> = (versions.iter())
+            .flat_map(|version| &engines[version])
+            .collect();
+        assert_eq!(commits.len(), 1, "one engine commit for {of}: {commits:?}");
+        let engine = commits.first().expect("the pin has traces");
+        assert!(
+            engine.len() == 40 && engine.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{engine} is not a commit"
+        );
+        print!(", {of} from engine commit {engine}");
+    }
+    println!();
+}
+
+/// Whether a write of the grove version with protocol version `version`
+/// stops at a stop point, by the rules of that grove version.
+fn writes_stop(version: u32) -> bool {
+    let grove_version = (GROVE_VERSIONS.iter())
+        .find(|grove_version| grove_version.protocol_version == version)
+        .expect("a listed grove version");
+    stop_points::writes_stop(grove_version).expect("the rules of the grove version")
+}
+
+/// The digests of the root hashes a trace records, by step: for each step
+/// the one of its line, and each one of a finalize or of a commit that the
+/// runner made before it, in order. Sixteen bits each, as a line holds
+/// them.
+struct Roots {
+    /// The digest of the root hash of each step, where it records one.
+    steps: Vec<Option<String>>,
+    /// The digests of the root hashes after what the runner made before
+    /// each step: a finalize, and a commit before a move.
+    before: Vec<Vec<(BeforeKind, String)>>,
+}
+
+impl Roots {
+    fn of(trace: &Trace) -> Self {
+        let mut roots = Roots {
+            steps: Vec::new(),
+            before: vec![Vec::new()],
+        };
+        for entry in trace.segments.iter().flat_map(|segment| &segment.entries) {
+            match entry {
+                Entry::Before(line) => {
+                    let (kind, root) = before_line_root(line).expect("a line of its kind");
+                    if let Some(root) = root {
+                        let made = roots.before.last_mut().expect("one list a step");
+                        made.push((kind, root));
+                    }
+                }
+                Entry::Step(line) => {
+                    roots.steps.push(step_line_root(line));
+                    roots.before.push(Vec::new());
+                }
+                Entry::Checkpoint(..) | Entry::Detail(_) => {}
+            }
+        }
+        roots
+    }
+}
+
+/// The root hashes a trace writes out in full, by step: the one of the
+/// step, and those after what the runner made before it, in order.
+fn roots_in_full(trace: &Trace) -> BTreeMap<u64, (Option<String>, Vec<String>)> {
+    // A root hash is 64 hex digits. The field `root` of a record, as the
+    // root of the tree an append returns, is bytes: `0x` and hex.
+    let is_a_root_hash =
+        |value: &&str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let lines_of = |detail: &Detail, key: &str| -> Vec<String> {
+        (detail.lines.iter())
+            .filter_map(|line| line.strip_prefix(key))
+            .filter(is_a_root_hash)
+            .map(str::to_string)
+            .collect()
+    };
+    trace
+        .details()
+        .map(|detail| {
+            let mut before = lines_of(detail, "finalize root ");
+            before.extend(lines_of(detail, "commit root "));
+            let own = lines_of(detail, "root ").pop();
+            (detail.step, (own, before))
+        })
+        .collect()
+}
+
+/// "Done when" 2 of GROVE-11, on the committed corpus: grove version 6
+/// ends every finalize in the grove that grove version 5 has at the same
+/// step.
+///
+/// The two grove versions have the same streams, operation for operation
+/// (the test holds that for each pair of traces it compares, by the number
+/// of operations and the digest of each stream), so step N is the same
+/// operation in both traces. A trace of grove version 5 records a root
+/// hash after every step that is not a read. A trace of grove version 6
+/// records one where its transaction is finalized, and after each finalize
+/// and each commit the runner made. Each of those is held to the trace of
+/// grove version 5:
+///
+/// - the root hash of a step, to the one grove version 5 records at that
+///   step;
+/// - the root hash after a finalize before the commit of a block, to the
+///   one grove version 5 records at that step, which is the commit's;
+/// - the root hash after any other finalize, and after a commit before a
+///   move, to the one grove version 5 records at the last step before it
+///   that records one: they are made before the operation of their step is
+///   applied, and are of the grove that the operations before it left.
+///
+/// It compares 4,778 root hashes, of 87 pairs of traces (the 86 of the
+/// standard scale and the one of the reference scale): 2,796 of steps,
+/// 1,972 after a finalize and 10 after a commit before a move. The numbers
+/// are asserted at its end. A line of a trace holds 16 bits of the digest
+/// of a root hash, so 4,776 of the comparisons are of those 16 bits. The
+/// 545 root hashes that both traces write out in full are compared in all
+/// their 256 bits: 543 of them a second time, in the hand-written cases,
+/// in `tree-deletes` and in the sampled steps the two traces share, and
+/// the two of the commit of the reference scale after its million
+/// documents, which has no line. `tests/stop_points.rs` runs the streams
+/// on both grove versions and compares the whole root hash after every
+/// commit.
+#[test]
+fn every_root_hash_of_grove_version_6_is_the_one_of_grove_version_5() {
+    assert!(!writes_stop(GROVE_V5.protocol_version));
+    assert!(writes_stop(GROVE_V6.protocol_version));
+    let same_streams = |stopped: &Trace, carried: &Trace, file: &str| {
+        let streams = |trace: &Trace| -> Vec<(String, u64, String)> {
+            (trace.segments.iter())
+                .map(|segment| {
+                    (
+                        segment.workload.clone(),
+                        segment.ops,
+                        segment.stream.clone(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(streams(stopped), streams(carried), "{file}");
+    };
+    let carried: BTreeMap<String, plan::Planned> = (plan::standard(&GROVE_V5).into_iter())
+        .map(|planned| (planned.spec.name.clone(), planned))
+        .collect();
+
+    // What was compared: traces, then root hashes by where they stand,
+    // then how many of them in full as well.
+    let (mut traces, mut in_full) = (0u64, 0u64);
+    let (mut of_steps, mut after_finalizes, mut after_commits) = (0u64, 0u64, 0u64);
+    for planned in plan::standard(&GROVE_V6) {
+        let Some(twin) = carried.get(&planned.spec.name) else {
+            panic!("grove version 5 has no {}", planned.spec.name);
+        };
+        let (stopped, carried) = (recorded(&planned.file), recorded(&twin.file));
+        // A workload that both grove versions have: the same operations.
+        same_streams(&stopped, &carried, &planned.file);
+        let ops: Vec<Op> = (planned.spec.segments.iter())
+            .flat_map(|segment| segment.source.ops(planned.spec.seed))
+            .collect();
+        traces += 1;
+
+        // In the short lines: every step has one.
+        let (stopped_roots, carried_roots) = (Roots::of(&stopped), Roots::of(&carried));
+        assert_eq!(stopped_roots.steps.len(), ops.len(), "{}", planned.file);
+        assert_eq!(carried_roots.steps.len(), ops.len(), "{}", planned.file);
+        // The root hash grove version 5 has of the grove that the
+        // operations before step `at` left.
+        let left_before = |at: usize| {
+            (carried_roots.steps[..at].iter().rev())
+                .find_map(Option::as_ref)
+                .unwrap_or_else(|| panic!("{}: no root hash before step {at}", planned.file))
+        };
+        for (at, own) in stopped_roots.steps.iter().enumerate() {
+            let context = || format!("{}, step {at}: {:?}", planned.file, ops[at]);
+            let at_the_step = carried_roots.steps[at].as_ref();
+            assert_eq!(
+                at_the_step.is_some(),
+                !matches!(ops[at], Op::Read(_)),
+                "{}",
+                context()
+            );
+            if let Some(own) = own {
+                assert_eq!(Some(own), at_the_step, "{}", context());
+                of_steps += 1;
+            }
+            for (kind, root) in &stopped_roots.before[at] {
+                let expected = match (kind, &ops[at]) {
+                    (BeforeKind::Finalize, Op::Commit) => {
+                        after_finalizes += 1;
+                        at_the_step.expect("a commit records a root hash")
+                    }
+                    (BeforeKind::Finalize, _) => {
+                        after_finalizes += 1;
+                        left_before(at)
+                    }
+                    (BeforeKind::Commit, _) => {
+                        after_commits += 1;
+                        left_before(at)
+                    }
+                    (BeforeKind::Refused, _) => panic!("{}: a root hash", context()),
+                };
+                assert_eq!(root, expected, "{}: after a {}", context(), kind.word());
+            }
+        }
+
+        // In full, where both traces write the step out.
+        let (stopped_full, carried_full) = (roots_in_full(&stopped), roots_in_full(&carried));
+        // Where every step is written out, the step before is too.
+        let whole = carried_full.len() as u64 == carried.steps;
+        let carried_before = |at: u64| {
+            let mut before = carried_full.range(..at).rev();
+            before.find_map(|(_, (own, _))| own.as_ref())
+        };
+        for (at, (own, before)) in &stopped_full {
+            let Some((at_the_step, _)) = carried_full.get(at) else {
+                continue;
+            };
+            let context = || format!("{}, step {at} in full", planned.file);
+            if let (Some(own), Some(at_the_step)) = (own, at_the_step) {
+                assert_eq!(own, at_the_step, "{}", context());
+                in_full += 1;
+            }
+            for root in before {
+                let expected = match &ops[*at as usize] {
+                    Op::Commit => at_the_step.as_ref(),
+                    _ if whole => carried_before(*at),
+                    _ => None,
+                };
+                if let Some(expected) = expected {
+                    assert_eq!(root, expected, "{}", context());
+                    in_full += 1;
+                }
+            }
+        }
+    }
+
+    // The reference scale has a digest for every thousand steps and no
+    // line for a step, and then, in full, the commit after its million
+    // documents: the root hash after the finalize before it, and its own.
+    let file = |grove_version: &'static grovedb_version::version::GroveVersion| {
+        plan::reference(grove_version).file
+    };
+    let (stopped, carried) = (recorded(&file(&GROVE_V6)), recorded(&file(&GROVE_V5)));
+    same_streams(&stopped, &carried, "the reference scale");
+    let commit = |trace: &Trace| -> (Option<String>, Vec<String>) {
+        let mut in_full = roots_in_full(trace).into_iter();
+        let (_, roots) = in_full.next().expect("the commit is written out in full");
+        roots
+    };
+    let ((own, before), (at_the_step, none_before)) = (commit(&stopped), commit(&carried));
+    assert!(at_the_step.is_some() && none_before.is_empty());
+    assert_eq!(own, at_the_step, "the commit of the reference scale");
+    assert_eq!(before.len(), 1, "one finalize before it");
+    assert_eq!(before.first(), at_the_step.as_ref());
+    traces += 1;
+    of_steps += 1;
+    after_finalizes += 1;
+    in_full += 2;
+
+    println!(
+        "{traces} traces of grove version 6 against those of grove version 5: {of_steps} root \
+         hashes of steps, {after_finalizes} after a finalize, {after_commits} after a commit \
+         before a move; {in_full} of them in full as well"
     );
-    println!("{steps} steps recorded from engine commit {engine}");
+    assert_eq!(traces, 87);
+    assert_eq!(
+        (of_steps, after_finalizes, after_commits, in_full),
+        (2_796, 1_972, 10, 545),
+        "the root hashes this test is to compare"
+    );
 }
 
 /// A trace quotes operations and error messages, which hold keys and values
@@ -230,6 +524,9 @@ fn only_the_hand_written_cases_record_a_failure() {
             .map(|version| (format!("legacy-{name}"), *version))
             .collect()
     };
+    // Grove version 6 records a failure where grove version 5 does, case
+    // for case: what it changes is how a write is carried, which the
+    // runner sees to.
     let expected: BTreeSet<(String, u32)> = [
         case("delete-tree-under-provable-count-tree", &[1, 2, 3]),
         case("delete-sum-tree-under-provable-count-sum-tree", &[1, 2, 3]),
@@ -262,26 +559,26 @@ fn only_the_hand_written_cases_record_a_failure() {
         case("sum-budget-window", &[1, 2, 3]),
         case("subquery-limit", &[1, 2, 3]),
         case("subquery-offset", &[1, 2, 3, 4]),
-        case("offset-without-count", &[1, 2, 3, 4, 5]),
-        case("aggregate-per-key-over-every-key", &[1, 2, 3, 4, 5]),
+        case("offset-without-count", &[1, 2, 3, 4, 5, 6]),
+        case("aggregate-per-key-over-every-key", &[1, 2, 3, 4, 5, 6]),
         case("limit-over-subqueries", &[1, 2, 3]),
         case("capped-tree-rows", &[1, 2, 3, 4]),
         case("limit-over-empty-subtrees", &[1, 2]),
         case("branch-without-subquery", &[1, 2, 3, 4]),
-        case("filled-tree-claims-a-sum", &[1, 2, 3, 4, 5]),
-        case("filled-tree-axes-out-of-order", &[1, 2, 3, 4, 5]),
-        case("filled-tree-wrapped", &[1, 2, 3, 4, 5]),
-        case("filled-tree-entry-of-indexed-tree", &[1, 2, 3, 4, 5]),
+        case("filled-tree-claims-a-sum", &[1, 2, 3, 4, 5, 6]),
+        case("filled-tree-axes-out-of-order", &[1, 2, 3, 4, 5, 6]),
+        case("filled-tree-wrapped", &[1, 2, 3, 4, 5, 6]),
+        case("filled-tree-entry-of-indexed-tree", &[1, 2, 3, 4, 5, 6]),
         case("flags-of-another-length", &[1, 2, 3]),
         case("full-handover", &[1, 2, 3, 4]),
         case("ranking-drift", &[1, 2, 3, 4]),
-        case("convert-twice", &[1, 2, 3, 4, 5]),
-        case("convert-without-a-counterpart", &[1, 2, 3, 4, 5]),
-        case("convert-what-is-not-there", &[1, 2, 3, 4, 5]),
-        case("convert-before-its-parent", &[1, 2, 3, 4, 5]),
-        case("convert-with-a-wide-child", &[1, 2, 3, 4, 5]),
-        case("convert-claimed-sum", &[1, 2, 3, 4, 5]),
-        case("convert-key-too-long-to-rank", &[1, 2, 3, 4, 5]),
+        case("convert-twice", &[1, 2, 3, 4, 5, 6]),
+        case("convert-without-a-counterpart", &[1, 2, 3, 4, 5, 6]),
+        case("convert-what-is-not-there", &[1, 2, 3, 4, 5, 6]),
+        case("convert-before-its-parent", &[1, 2, 3, 4, 5, 6]),
+        case("convert-with-a-wide-child", &[1, 2, 3, 4, 5, 6]),
+        case("convert-claimed-sum", &[1, 2, 3, 4, 5, 6]),
+        case("convert-key-too-long-to-rank", &[1, 2, 3, 4, 5, 6]),
         case("convert-rows-of-both-signs", &[1, 2, 3, 4]),
         case("empty-indexed-tree-row", &[1, 2]),
     ]
@@ -295,27 +592,60 @@ fn only_the_hand_written_cases_record_a_failure() {
 /// proves, and a root hash exactly when it is not a read. The letters of a
 /// step line that stand for a proof and for a root hash are no hex digits,
 /// so they are found by looking for them.
+///
+/// On a grove version whose writes stop at a stop point a root hash is to
+/// be had only of a transaction that is finalized. There a read has none
+/// either, an operation that ends the transaction or that GroveDB commits
+/// by itself has one, and a commit comes after the line of the finalize
+/// that the runner made before it, which holds the same root hash. A
+/// trace of a grove version whose writes carry to the root has no line of
+/// anything made before a step.
 #[test]
 fn every_proven_read_is_recorded_with_its_proof() {
     let (mut proofs, mut lines) = (0u64, 0u64);
+    let (mut without_a_root, mut finalized) = (0u64, 0u64);
     for planned in plan::plan(Scale::Standard) {
         let trace = recorded(&planned.file);
+        let stops = writes_stop(trace.grove_version);
         assert_eq!(trace.segments.len(), planned.spec.segments.len());
         for (segment, spec) in trace.segments.iter().zip(&planned.spec.segments) {
             let mut ops = spec.source.ops(planned.spec.seed);
+            let mut before: Vec<&str> = Vec::new();
             for entry in &segment.entries {
-                let Entry::Step(line) = entry else { continue };
+                let line = match entry {
+                    Entry::Step(line) => line,
+                    Entry::Before(made) => {
+                        assert!(stops, "{}: `{made}`", planned.file);
+                        before.push(made);
+                        continue;
+                    }
+                    Entry::Checkpoint(..) | Entry::Detail(_) => continue,
+                };
                 let op = ops.next().expect("a step for every operation");
                 let proven = matches!(&op, Op::Read(read) if provable(read).is_some());
                 let context = || format!("{}: `{line}` for {op:?}", planned.file);
                 assert_eq!(line.contains('p'), proven, "{}", context());
                 assert_eq!(line.contains('q'), proven, "{}", context());
-                assert_eq!(
-                    line.contains('r'),
-                    !matches!(op, Op::Read(_)),
-                    "{}",
-                    context()
-                );
+                let is_read = matches!(op, Op::Read(_));
+                if !stops {
+                    assert_eq!(line.contains('r'), !is_read, "{}", context());
+                } else {
+                    assert!(!(is_read && line.contains('r')), "{}", context());
+                    if op.ends_transaction() || op.commits_by_itself() {
+                        assert!(line.contains('r'), "{}", context());
+                    }
+                    if matches!(op, Op::Commit) {
+                        let [finalize] = before.as_slice() else {
+                            panic!("{}: {before:?} before a commit", context());
+                        };
+                        let root = before_line_root(finalize).expect("such a line");
+                        assert_eq!(root.0, BeforeKind::Finalize, "{}", context());
+                        assert_eq!(root.1, step_line_root(line), "{}", context());
+                        finalized += 1;
+                    }
+                    without_a_root += u64::from(!is_read && !line.contains('r'));
+                }
+                before.clear();
                 proofs += u64::from(proven);
                 lines += 1;
             }
@@ -327,7 +657,11 @@ fn every_proven_read_is_recorded_with_its_proof() {
         }
     }
     assert!(proofs > 0 && lines > proofs);
-    println!("{proofs} of {lines} steps hold a proof");
+    assert!(without_a_root > 0 && finalized > 0);
+    println!(
+        "{proofs} of {lines} steps hold a proof; where writes stop, {without_a_root} steps that \
+         are no read hold no root hash and {finalized} commits follow their finalize"
+    );
 }
 
 /// The value of the line of `detail` that starts with `key`.
@@ -597,6 +931,9 @@ fn the_conversions_are_in_the_corpus() {
     }
     expected.extend(std::iter::repeat_n(refused, 14));
     assert_eq!(conversions(5), expected);
+    // Grove version 6 converts and refuses the same, each step by what it
+    // returned once its transaction was finalized.
+    assert_eq!(conversions(6), expected);
     for version in 1..=4 {
         let refused = conversions(version);
         assert_eq!(refused.len(), 25);
@@ -623,6 +960,7 @@ const NAMED_PROOF_SIZES: &[(u32, usize, usize)] = &[
     (3, 2227, 52552),
     (4, 2227, 52552),
     (5, 2227, 52552),
+    (6, 2227, 52552),
 ];
 
 #[test]

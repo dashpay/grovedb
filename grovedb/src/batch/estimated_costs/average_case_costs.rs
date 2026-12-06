@@ -1483,7 +1483,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         path: &KeyInfoPath,
         ops_at_path_by_key: BTreeMap<KeyInfo, GroveOp>,
         _ops_by_qualified_paths: &BTreeMap<Vec<Vec<u8>>, GroveOp>,
-        _batch_apply_options: &BatchApplyOptions,
+        batch_apply_options: &BatchApplyOptions,
         _flags_update: &mut G,
         _split_removal_bytes: &mut SR,
         grove_version: &GroveVersion,
@@ -1585,6 +1585,18 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                     op.backwards_references(),
                     false,
                     grove_version
+                )
+            );
+            // The look that an option of the batch gives a put, on a grove
+            // version whose writes stop.
+            cost += cost_return_on_error_no_add!(
+                cost,
+                super::look_before_a_put::average_case_look_by_the_option(
+                    &op,
+                    &key,
+                    batch_apply_options,
+                    self.rules.carrier(),
+                    grove_version,
                 )
             );
         }
@@ -1781,9 +1793,11 @@ mod tests {
         },
         tree_type::TreeType,
     };
+    #[cfg(grovedb_test_engine)]
+    use grovedb_version::version::v6::GROVE_V6;
     use grovedb_version::{
         error::GroveVersionError,
-        version::{v4::GROVE_V4, GroveVersion},
+        version::{v4::GROVE_V4, v5::GROVE_V5, GroveVersion},
     };
 
     use grovedb_merk::tree::AggregateData;
@@ -1803,7 +1817,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_tree_insert_op_average_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -1874,7 +1888,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_tree_with_flags_insert_op_average_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -1943,7 +1957,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_item_insert_op_average_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -2007,7 +2021,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_tree_insert_op_under_element_average_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -2095,7 +2109,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_tree_insert_op_in_sub_tree_average_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -2200,7 +2214,7 @@ mod tests {
             5594
         );
         assert_eq!(
-            sum_item_replace_op_average_case_cost(GroveVersion::latest()),
+            sum_item_replace_op_average_case_cost(&GROVE_V5),
             OperationCost {
                 seek_count: 41,
                 storage_cost: StorageCost {
@@ -2340,7 +2354,7 @@ mod tests {
     #[cfg(grovedb_test_engine)]
     #[test]
     fn test_batch_root_one_dense_tree_insert_op_average_case_costs() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -4747,7 +4761,7 @@ mod tests {
     #[test]
     fn test_batch_indexed_delete_average_case_cost_is_not_under_actual_in_a_deep_primary() {
         let (est, costliest) =
-            indexed_single_delete_estimate_and_costliest_actual(9, 2000, GroveVersion::latest());
+            indexed_single_delete_estimate_and_costliest_actual(9, 2000, &GROVE_V5);
 
         assert!(
             est.seek_count >= costliest.seek_count,
@@ -4772,6 +4786,42 @@ mod tests {
         assert_eq!(
             (costliest.seek_count, costliest.storage_loaded_bytes),
             (54, 38523)
+        );
+    }
+
+    #[cfg(grovedb_test_engine)]
+    /// The same removals on grove version 6, where a write under an indexed
+    /// tree stops at the primary of the tree: the estimate has no level
+    /// above the primary and holds over the costliest removal all the same.
+    /// That removal is charged seven seeks and 284 loaded bytes less than
+    /// on grove version 5, which are the carry into the root Merk.
+    #[test]
+    fn test_batch_indexed_delete_average_case_cost_is_not_under_actual_in_a_deep_primary_on_grove_v6(
+    ) {
+        let (est, costliest) =
+            indexed_single_delete_estimate_and_costliest_actual(9, 2000, &GROVE_V6);
+
+        assert!(
+            est.seek_count >= costliest.seek_count,
+            "estimated seeks {} must not be under actual {}",
+            est.seek_count,
+            costliest.seek_count
+        );
+        assert!(
+            est.storage_loaded_bytes >= costliest.storage_loaded_bytes,
+            "estimated storage_loaded_bytes {} must not be under actual {}",
+            est.storage_loaded_bytes,
+            costliest.storage_loaded_bytes
+        );
+        assert!(
+            est.hash_node_calls >= costliest.hash_node_calls,
+            "estimated hash_node_calls {} must not be under actual {}",
+            est.hash_node_calls,
+            costliest.hash_node_calls
+        );
+        assert_eq!(
+            (costliest.seek_count, costliest.storage_loaded_bytes),
+            (47, 38239)
         );
     }
 

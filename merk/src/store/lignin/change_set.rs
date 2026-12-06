@@ -2007,10 +2007,12 @@ impl LigninSettled {
     /// drops nor clears it, by its own writes or by what it was told
     /// ([`Self::drop_subtree`], the enters of [`Self::apply`]): the
     /// transaction refuses a batch that does. Subtrees of one element
-    /// that change places are stated with one batch, the one that puts
-    /// the node of the element. Of two statements of one subtree the
-    /// later stands, and one that is made here stands over one that a
-    /// handle staged ([`Self::states_anew`]).
+    /// that change places are stated with one batch: the one that puts
+    /// the node of the element, whose cell names the root of each at
+    /// its place, or, for subtrees whose Merks have no node, any one
+    /// batch, since the cell names no root of them. Of two statements of
+    /// one subtree the later stands, and one that is made here stands
+    /// over one that a handle staged ([`Self::states_anew`]).
     pub fn state_anew(&mut self, subtree: &LigninSubtree, tree_type: &[u8]) -> Result<(), Error> {
         let stated = converting(subtree, tree_type)?;
         self.restated

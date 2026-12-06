@@ -8617,9 +8617,17 @@ impl<E: Engine> GroveDb<E> {
             &initial_ops_by_qualified_paths,
             &merk_tree_cache.skipped_insert_paths,
         );
+        let carrier = cost_return_on_error_no_add!(
+            cost,
+            crate::propagation::rules(grove_version).map(|rules| rules.carrier())
+        );
         cost_return_on_error_no_add!(
             cost,
-            initial_segment_footprint.verify_add_on_ops(&new_operations, &merged_ancestor_paths)
+            initial_segment_footprint.verify_add_on_ops(
+                &new_operations,
+                &merged_ancestor_paths,
+                carrier
+            )
         );
         // A continuation write under an indexed primary the initial segment
         // safe-subset-OVERWROTE would land in the very storage prefixes the
@@ -10422,6 +10430,9 @@ mod tests {
         .expect("insert into recreated commitment tree");
 
         // Verify the recreated tree has exactly 1 note (fresh start).
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         let elem = db
             .get(EMPTY_PATH, b"ct", Some(&tx), grove_version)
             .unwrap()
@@ -10585,6 +10596,9 @@ mod tests {
         .unwrap()
         .expect("insert into recreated dense tree");
 
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         let elem = db
             .get(EMPTY_PATH, b"dense", Some(&tx), grove_version)
             .unwrap()

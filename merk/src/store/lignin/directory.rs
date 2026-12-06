@@ -226,6 +226,10 @@ impl LigninNodeStore<'_> {
     /// It is for a Merk that an immediate handle committed by itself, as a
     /// restore hands one over: the subtree directory names its root, and
     /// its host does not point at it until a write names the Merk there.
+    /// It is also the write that a host which is behind is owed before
+    /// a drop of a subtree it is inside (`transactions.md` CV9): the cell
+    /// then points at the roots its Merks have, and at none for a Merk
+    /// that holds no node.
     /// The node keeps its value, and its feature, its hashes and its links
     /// are stated as they were read, so nothing that a Merk reads of the
     /// node changes and no hash is made. Like an enter it is no write of a

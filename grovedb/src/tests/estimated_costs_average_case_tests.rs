@@ -13,7 +13,7 @@ use grovedb_merk::{
     },
     tree_type::{TreeType, COUNT_BIG_SUM_TREE_COST_SIZE},
 };
-use grovedb_version::version::{v4::GROVE_V4, GroveVersion};
+use grovedb_version::version::{v4::GROVE_V4, v5::GROVE_V5, GroveVersion};
 
 use crate::{
     batch::{key_info::KeyInfo::KnownKey, KeyInfoPath},
@@ -426,7 +426,7 @@ fn test_average_case_merk_delete_element_no_propagate() {
 
 #[test]
 fn test_add_average_case_get_merk_at_path_non_empty() {
-    let grove_version = GroveVersion::latest();
+    let grove_version = &GROVE_V5;
     let path = KeyInfoPath::from_vec(vec![
         KnownKey(b"root".to_vec()),
         KnownKey(b"subtree".to_vec()),
@@ -454,7 +454,7 @@ fn test_add_average_case_get_merk_at_path_non_empty() {
 
 #[test]
 fn test_add_average_case_get_merk_at_path_empty() {
-    let grove_version = GroveVersion::latest();
+    let grove_version = &GROVE_V5;
     let path = KeyInfoPath::from_vec(vec![KnownKey(b"root".to_vec())]);
     let mut cost = OperationCost::default();
 
@@ -802,7 +802,7 @@ fn test_estimates_size_a_provable_count_provable_big_sum_tree() {
 /// the element estimators as well as the tree ones.
 #[test]
 fn test_element_estimates_treat_a_provable_count_provable_big_sum_tree_as_layered() {
-    let grove_version = GroveVersion::latest();
+    let grove_version = &GROVE_V5;
     let key = KnownKey(b"tree".to_vec());
     let key_len = 4;
     let element = Element::empty_provable_count_provable_big_sum_tree();
@@ -1032,7 +1032,7 @@ fn test_average_case_merk_insert_element_wrapped_tree_is_unchanged_on_grove_v4()
 /// One flag byte fewer leaves room for the wrapper's byte in the first block.
 #[test]
 fn test_average_case_merk_insert_element_wrapper_byte_can_add_a_value_hash_block() {
-    let grove_version = GroveVersion::latest();
+    let grove_version = &GROVE_V5;
     let wrapped_and_bare = |flags_len: usize| {
         let bare = Element::empty_tree_with_flags(Some(vec![7; flags_len]));
         let wrapped = Element::new_non_counted(bare.clone()).expect("a tree wraps as non-counted");

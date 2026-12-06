@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn es2_a_worst_case_level_is_what_it_was_on_every_grove_version_in_force() {
-        for version in grovedb_version::version::GROVE_VERSIONS {
+        for version in crate::cost_model::versions_that_carry() {
             for input in [
                 WorstCaseLayerInformation::MaxElementsNumber(0),
                 WorstCaseLayerInformation::MaxElementsNumber(30),
@@ -388,14 +388,24 @@ mod tests {
             .merk_versions
             .worst_case_costs
             .add_worst_case_merk_propagate = 2;
-        assert!(matches!(
-            add_worst_case_merk_propagate_versioned(
-                &mut OperationCost::default(),
-                &WorstCaseLayerInformation::NumberOfLevels(1),
-                &unknown,
+        let refused = add_worst_case_merk_propagate_versioned(
+            &mut OperationCost::default(),
+            &WorstCaseLayerInformation::NumberOfLevels(1),
+            &unknown,
+        )
+        .expect_err("a version that is not known");
+        assert!(
+            matches!(
+                &refused,
+                Error::VersionError(
+                    grovedb_version::error::GroveVersionError::UnknownVersionMismatch {
+                        method,
+                        ..
+                    }
+                ) if method == "add_worst_case_merk_propagate"
             ),
-            Err(Error::VersionError(_))
-        ));
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -447,7 +457,7 @@ mod tests {
             assert!(longer.storage_cost.replaced_bytes > at.storage_cost.replaced_bytes);
             assert_eq!(longer.storage_loaded_bytes, at.storage_loaded_bytes + 2);
         }
-        for version in grovedb_version::version::GROVE_VERSIONS {
+        for version in crate::cost_model::versions_that_carry() {
             assert!(matches!(
                 add_worst_case_merk_finalize(
                     &mut OperationCost::default(),

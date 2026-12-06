@@ -15,6 +15,42 @@
 //!
 //! Nothing here requires an operation to succeed or a proof to verify: what
 //! the engine returns is what is recorded.
+//!
+//! # A grove version whose writes stop
+//!
+//! From grove version 6 a write stops at a stop point and leaves the
+//! elements above it behind, until `GroveDb::finalize` carries what stopped
+//! to the root of the grove (`docs/lignindb/stop-points.md`). A root hash
+//! and a commit are refused of a transaction that is not finalized, and so
+//! are some operations of a subtree that a write stopped at or under. So on
+//! such a grove version the runner does what an application does there, by
+//! one rule for every engine, and records each thing it did as a
+//! [`Before`] of the step:
+//!
+//! - **Before the commit of a block** it finalizes the block's
+//!   transaction.
+//! - **A batch that moves a subtree is the first write of its
+//!   transaction.** Where the block's transaction has written anything
+//!   before such a batch, the runner finalizes and commits the block, and
+//!   the batch is applied in the next transaction. LigninDB refuses a move
+//!   that names a subtree in which a host was behind earlier in the
+//!   transaction, after a finalize too, and RocksDB takes it. In a
+//!   transaction that has written nothing no host was ever behind, so there
+//!   both engines take the move, and a trace recorded on one replays on the
+//!   other. What the runner knows of the transaction is whether it has
+//!   written, and not where its writes stopped: GroveDB tells a caller
+//!   whether a transaction is finalized, and not which subtrees are marked.
+//! - **Where any other operation is refused because it needs a finalized
+//!   tree**, it finalizes and applies the operation again. The step is what
+//!   the second application returned.
+//! - **After everything but a read** it asks `GroveDb::is_finalized`, and
+//!   reads the root hash inside the open transaction only where the answer
+//!   is yes.
+//!
+//! Whether a grove version stops is the engine's to say
+//! ([`stop_points::writes_stop`]). On one whose writes carry to the root of
+//! the grove the runner does none of this and asks nothing more than it
+//! did.
 
 use std::fmt::Debug;
 
@@ -28,7 +64,7 @@ use grovedb_costs::CostContext;
 use grovedb_version::version::GroveVersion;
 
 use super::{
-    step::{Field, Outcome, Proof, Proved, Row, Step, Value, Verification},
+    step::{Before, BeforeKind, Field, Outcome, Proof, Proved, Row, Step, Value, Verification},
     Error,
 };
 // The one engine there is where `GroveDb` is not generic over its engine
@@ -36,7 +72,8 @@ use super::{
 #[cfg(not(grovedb_engine_seam))]
 use crate::workload::DefaultEngine as E;
 use crate::workload::{
-    Db, DefaultEngine, Op, Outcome as Applied, Query, Read, StreamEngine, Transactions, TxArg,
+    stop_points, BatchOp, Db, DefaultEngine, Op, Outcome as Applied, Query, Read, StreamEngine,
+    TransactionOp, Transactions, TxArg,
 };
 
 /// The stack a thread needs to run a trace. GroveDB recurses once per level
@@ -61,18 +98,36 @@ pub struct Runner<'db, E: StreamEngine = DefaultEngine> {
     grove_version: &'db GroveVersion,
     transactions: Transactions<'db, E>,
     committed_root: [u8; 32],
+    /// Whether a write of the grove version stops at a stop point, so that
+    /// the runner finalizes as an application does.
+    stops: bool,
+    /// Whether the block's transaction has been asked to write anything
+    /// since it began: an operation that is not a read and does not leave
+    /// the writes of the transaction as they are, whether or not it was
+    /// taken, and whether or not a rollback took it back since.
+    wrote: bool,
 }
 
 impl<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine> Runner<'db, E> {
     /// A runner on `db`, which stays open for further traces afterwards.
     pub fn new(db: &'db Db<E>, grove_version: &'db GroveVersion) -> Result<Self, Error> {
         let committed_root = root_hash(db, None, grove_version)?;
+        let stops = stop_points::writes_stop(grove_version)
+            .map_err(|error| Error::engine("asking whether a write stops", &error))?;
         Ok(Self {
             db,
             grove_version,
             transactions: Transactions::new(db),
             committed_root,
+            stops,
+            wrote: false,
         })
+    }
+
+    /// Whether the runner finalizes: a write of its grove version stops at
+    /// a stop point.
+    pub fn finalizes(&self) -> bool {
+        self.stops
     }
 
     /// The transactions the trace runs in: what a caller reads through to
@@ -84,12 +139,47 @@ impl<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine> Runner<'db, E> {
     /// Applies one operation and reads back everything the corpus compares.
     pub fn step(&mut self, op: &Op) -> Result<Observed, Error> {
         let mut remarks = Vec::new();
+        let mut before = Vec::new();
+        if self.stops {
+            if matches!(op, Op::Commit) {
+                before.push(self.finalize(&mut remarks)?);
+            } else if self.wrote && self.moves_a_subtree(op) {
+                before.push(self.finalize(&mut remarks)?);
+                before.push(self.commit_before_a_move(&mut remarks)?);
+            }
+        }
         // The transactions are kept by `Transactions`, which commits at the
         // end of a block and adds the cost of the commit, drops an
-        // abandoned transaction, and holds the snapshot a stream opens.
-        let CostContext { value, cost } = self.transactions.apply(op, self.grove_version);
+        // abandoned transaction, and holds the snapshot a stream opens. It
+        // is asked for the operation alone: the finalizes are made here,
+        // each to be recorded.
+        let mut applied = self.transactions.apply_alone(op, self.grove_version);
+        // A transaction that the runner has just finalized has no mark, so
+        // nothing is refused twice for the want of a finalize.
+        let asks = |refused: &grovedb::Error| stop_points::asks_for_a_finalize(refused);
+        if self.stops && before.is_empty() && applied.value.as_ref().is_err_and(asks) {
+            let CostContext { value, cost } = applied;
+            let refused = value.expect_err("the operation was refused");
+            remarks.push(format!("refused first: {refused}"));
+            before.push(Before {
+                kind: BeforeKind::Refused,
+                cost,
+                failed: Some(error_name(&refused)),
+                root_hash: None,
+            });
+            before.push(self.finalize(&mut remarks)?);
+            applied = self.transactions.apply_alone(op, self.grove_version);
+        }
+        let CostContext { value, cost } = applied;
         if op.ends_transaction() || op.commits_by_itself() {
             self.committed_root = root_hash(self.db, None, self.grove_version)?;
+        }
+        match op {
+            // The next block's transaction has begun, also after a commit
+            // that failed.
+            Op::Commit | Op::Transaction(TransactionOp::Abandon) => self.wrote = false,
+            op if op.keeps_transaction() => {}
+            _ => self.wrote = true,
         }
         let outcome = match value {
             Ok(applied) => Outcome::Returned(self.value(applied, &mut remarks)?),
@@ -98,23 +188,94 @@ impl<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine> Runner<'db, E> {
         };
         let (root_hash, proof) = match op {
             Op::Read(read) => (None, self.prove(read, &mut remarks)?),
-            _ => (
-                Some(root_hash(
-                    self.db,
-                    Some(self.transactions.block()),
-                    self.grove_version,
-                )?),
-                None,
-            ),
+            _ => (self.root_in_block()?, None),
         };
         Ok(Observed {
             step: Step {
+                before,
                 cost,
                 outcome,
                 root_hash,
                 proof,
             },
             remarks,
+        })
+    }
+
+    /// The root hash inside the block's transaction, where one is to be
+    /// had: on a grove version whose writes stop it is refused while a
+    /// write of the transaction has stopped and no finalize has carried
+    /// it, which GroveDB is asked and nothing here works out.
+    fn root_in_block(&self) -> Result<Option<[u8; 32]>, Error> {
+        if self.stops {
+            let finalized = self.transactions.is_finalized().map_err(|error| {
+                Error::engine("asking whether the transaction is finalized", &error)
+            })?;
+            if !finalized {
+                return Ok(None);
+            }
+        }
+        root_hash(self.db, Some(self.transactions.block()), self.grove_version).map(Some)
+    }
+
+    /// Finalizes the block's transaction and reads the root hash after it.
+    /// A finalize that fails is recorded with its error, and leaves the
+    /// marks standing.
+    fn finalize(&self, remarks: &mut Vec<String>) -> Result<Before, Error> {
+        let CostContext { value, cost } = self.transactions.finalize(self.grove_version);
+        let (failed, root_hash) = match value {
+            Ok(()) => (None, self.root_in_block()?),
+            Err(error) => {
+                remarks.push(format!("the finalize failed: {error}"));
+                (Some(error_name(&error)), None)
+            }
+        };
+        Ok(Before {
+            kind: BeforeKind::Finalize,
+            cost,
+            failed,
+            root_hash,
+        })
+    }
+
+    /// Commits the block's transaction where the stream has no commit, so
+    /// that a batch which moves a subtree is the first write of its
+    /// transaction. The root hash is that of the committed state.
+    fn commit_before_a_move(&mut self, remarks: &mut Vec<String>) -> Result<Before, Error> {
+        let CostContext { value, cost } = self
+            .transactions
+            .apply_alone(&Op::Commit, self.grove_version);
+        self.committed_root = root_hash(self.db, None, self.grove_version)?;
+        self.wrote = false;
+        let failed = value.err().map(|error| {
+            remarks.push(format!("the commit before the move failed: {error}"));
+            error_name(&error)
+        });
+        Ok(Before {
+            kind: BeforeKind::Commit,
+            cost,
+            failed,
+            root_hash: Some(self.committed_root),
+        })
+    }
+
+    /// Whether `op` is a batch that moves a subtree: one of its moves is
+    /// from or to a key that holds a tree, as the block's transaction
+    /// reads it. An application knows what it moves. The runner asks, and
+    /// what the question costs is in no step.
+    fn moves_a_subtree(&self, op: &Op) -> bool {
+        let block = self.transactions.block();
+        let holds_a_tree = |path: &[Vec<u8>], key: &[u8]| {
+            self.db
+                .get_raw(path.into(), key, Some(block), self.grove_version)
+                .value
+                .is_ok_and(|element| element.is_any_tree())
+        };
+        op.batch_ops().any(|batch_op| match batch_op {
+            BatchOp::Move { path, key, new_key } => {
+                holds_a_tree(path, key) || holds_a_tree(path, new_key)
+            }
+            _ => false,
         })
     }
 
@@ -976,9 +1137,13 @@ mod tests {
         );
     }
 
+    /// On a grove version whose writes carry to the root of the grove:
+    /// there every write and every batch has a root hash inside the open
+    /// transaction. `where_writes_stop_a_block_is_finalized_before_its_commit`
+    /// is the same on a grove version whose writes stop.
     #[test]
     fn every_kind_of_step_is_observed() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &grovedb_version::version::v5::GROVE_V5;
         let dir = tempfile::tempdir().expect("temp dir");
         let db = GroveDb::open(dir.path()).expect("open");
         let mut runner = Runner::new(&db, grove_version).expect("runner");
@@ -1056,6 +1221,280 @@ mod tests {
             assert_eq!(rows.step.root_hash, None);
             assert!(rows.remarks.is_empty());
         }
+    }
+
+    fn moved(path: &[&[u8]], key: &[u8], new_key: &[u8]) -> Op {
+        Op::Batch(vec![BatchOp::Move {
+            path: path.iter().map(|segment| segment.to_vec()).collect(),
+            key: key.to_vec(),
+            new_key: new_key.to_vec(),
+        }])
+    }
+
+    /// What a runner on a fresh database of RocksDB observes of `ops`, on
+    /// `grove_version`, and the root hash of the committed state at the end.
+    #[cfg(grovedb_engine_seam)]
+    fn observed(ops: &[Op], grove_version: &GroveVersion) -> (Vec<Observed>, [u8; 32]) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = GroveDb::open(dir.path()).expect("open");
+        let mut runner = Runner::new(&db, grove_version).expect("runner");
+        let steps = (ops.iter())
+            .map(|op| runner.step(op).expect("step"))
+            .collect();
+        (steps, runner.committed_root)
+    }
+
+    /// A grove version whose writes stop, and the last one whose writes
+    /// carry to the root of the grove, by what the rules of each say.
+    #[cfg(grovedb_engine_seam)]
+    fn stopping_and_carrying() -> (&'static GroveVersion, &'static GroveVersion) {
+        use grovedb_version::version::v5::GROVE_V5;
+
+        let stopping = GroveVersion::latest();
+        assert!(matches!(stop_points::writes_stop(stopping), Ok(true)));
+        assert!(matches!(stop_points::writes_stop(&GROVE_V5), Ok(false)));
+        (stopping, &GROVE_V5)
+    }
+
+    #[cfg(grovedb_engine_seam)]
+    fn kinds(observed: &Observed) -> Vec<BeforeKind> {
+        (observed.step.before.iter())
+            .map(|before| before.kind)
+            .collect()
+    }
+
+    #[cfg(grovedb_engine_seam)]
+    fn returned(observed: &Observed) -> bool {
+        matches!(observed.step.outcome, Outcome::Returned(_))
+    }
+
+    /// On a grove version whose writes stop, a write below the root Merk
+    /// leaves a mark: no root hash is to be had in the transaction, and
+    /// none is recorded. The runner finalizes before the commit of the
+    /// block, and the root hash after that finalize, and of the commit, is
+    /// the one the grove version before has for the same operations.
+    #[cfg(grovedb_engine_seam)]
+    #[test]
+    fn where_writes_stop_a_block_is_finalized_before_its_commit() {
+        let (stopping, carrying) = stopping_and_carrying();
+        let ops = [
+            insert(&[], b"tree", Element::empty_tree()),
+            insert(&[b"tree"], b"a", Element::new_item(b"one".to_vec())),
+            get(&[b"tree"], b"a"),
+            Op::Commit,
+            insert(&[b"tree"], b"b", Element::new_item(b"two".to_vec())),
+            Op::Transaction(TransactionOp::Rollback),
+            Op::Commit,
+        ];
+        let (stopped, stopped_root) = observed(&ops, stopping);
+        let (carried, carried_root) = observed(&ops, carrying);
+        assert_eq!(stopped_root, carried_root);
+        for (op, observed) in ops.iter().zip(&carried) {
+            assert!(observed.step.before.is_empty(), "{op:?}");
+            assert_eq!(
+                observed.step.root_hash.is_some(),
+                !matches!(op, Op::Read(_)),
+                "{op:?}"
+            );
+        }
+        let root = |observed: &Observed| observed.step.root_hash;
+
+        // The root Merk has no host, so a write of it leaves no mark.
+        assert!(stopped[0].step.before.is_empty());
+        assert!(root(&stopped[0]).is_some());
+        assert_eq!(root(&stopped[0]), root(&carried[0]));
+
+        // A write below it stops at its own Merk, and carries nothing.
+        assert!(stopped[1].step.before.is_empty());
+        assert_eq!(root(&stopped[1]), None);
+        assert!(stopped[1].step.cost.seek_count < carried[1].step.cost.seek_count);
+        assert!(returned(&stopped[1]));
+        assert_eq!(root(&stopped[2]), None, "a read");
+        assert_eq!(stopped[2].step.outcome, carried[2].step.outcome);
+
+        // The commit: one finalize before it, which is charged what the
+        // write was not, adds and removes no byte, and leaves the root
+        // hash the grove version before had after the write.
+        let [finalize] = stopped[3].step.before.as_slice() else {
+            panic!("{:?}", stopped[3]);
+        };
+        assert_eq!(finalize.kind, BeforeKind::Finalize);
+        assert_eq!(finalize.failed, None);
+        assert!(finalize.cost.seek_count > 0);
+        assert_eq!(finalize.cost.storage_cost.added_bytes, 0);
+        assert!(finalize.cost.storage_cost.replaced_bytes > 0);
+        assert!(finalize.root_hash.is_some());
+        assert_eq!(finalize.root_hash, root(&carried[1]));
+        assert_eq!(root(&stopped[3]), finalize.root_hash);
+        assert_eq!(root(&stopped[3]), root(&carried[3]));
+        assert!(stopped[3].remarks.is_empty());
+
+        // A rollback of the whole transaction takes the mark back with
+        // the write, and the root hash is to be had again.
+        assert_eq!(root(&stopped[4]), None);
+        assert!(root(&stopped[5]).is_some());
+        assert_eq!(root(&stopped[5]), root(&carried[5]));
+        // A finalize of a transaction with no mark is charged nothing.
+        let [finalize] = stopped[6].step.before.as_slice() else {
+            panic!("{:?}", stopped[6]);
+        };
+        assert_eq!(finalize.cost, grovedb_costs::OperationCost::default());
+        assert_eq!(finalize.root_hash, root(&stopped[5]));
+        assert_eq!(root(&stopped[6]), root(&carried[6]));
+    }
+
+    /// An operation that is refused because it needs a finalized tree is
+    /// recorded as refused, with what the refusal cost, and applied again
+    /// after a finalize. The step is what the second application returned.
+    #[cfg(grovedb_engine_seam)]
+    #[test]
+    fn where_writes_stop_an_operation_that_needs_a_finalized_tree_is_applied_again() {
+        let (stopping, carrying) = stopping_and_carrying();
+        let convert = Op::Write(Write::ConvertToBigSumTree {
+            path: vec![b"tree".to_vec()],
+            key: b"sums".to_vec(),
+            own_transaction: false,
+        });
+        let ops = [
+            insert(&[], b"tree", Element::empty_tree()),
+            insert(&[b"tree"], b"sums", Element::empty_sum_tree()),
+            Op::Commit,
+            insert(&[b"tree", b"sums"], b"a", Element::new_sum_item(5)),
+            convert.clone(),
+            Op::Commit,
+            // In a transaction with no mark it is applied as it comes: the
+            // tree has no counterpart any more, on both grove versions.
+            convert,
+        ];
+        let (stopped, stopped_root) = observed(&ops, stopping);
+        let (carried, carried_root) = observed(&ops, carrying);
+        assert_eq!(stopped_root, carried_root);
+        assert!(carried.iter().all(|step| step.step.before.is_empty()));
+
+        let converted = &stopped[4];
+        let [refused, finalize] = converted.step.before.as_slice() else {
+            panic!("{converted:?}");
+        };
+        assert_eq!(refused.kind, BeforeKind::Refused);
+        assert_eq!(refused.failed.as_deref(), Some("NotSupported"));
+        assert_eq!(refused.root_hash, None);
+        assert!(!refused.failed());
+        assert_eq!(finalize.kind, BeforeKind::Finalize);
+        assert_eq!(finalize.failed, None);
+        // The finalize is of the state the operations before left.
+        assert_eq!(finalize.root_hash, carried[3].step.root_hash);
+        assert!(finalize.root_hash.is_some());
+        assert!(returned(converted), "{converted:?}");
+        assert_eq!(converted.step.failures(), 0);
+        assert!(
+            converted.remarks[0].starts_with("refused first: ")
+                && converted.remarks[0].contains("finalize"),
+            "{:?}",
+            converted.remarks
+        );
+        // The conversion wrote the Merk that holds the tree, and stopped.
+        assert_eq!(converted.step.root_hash, None);
+        assert_eq!(kinds(&stopped[5]), [BeforeKind::Finalize]);
+        assert_eq!(stopped[5].step.root_hash, carried[5].step.root_hash);
+        assert_eq!(stopped[5].step.root_hash, carried[4].step.root_hash);
+
+        // What both grove versions refuse for another reason is refused
+        // once, and nothing is made before it.
+        assert!(stopped[6].step.before.is_empty());
+        assert_eq!(stopped[6].step.outcome, carried[6].step.outcome);
+        assert_eq!(
+            stopped[6].step.outcome,
+            Outcome::Failed("InvalidInput".to_string())
+        );
+        assert_eq!(stopped[6].step.root_hash, carried[6].step.root_hash);
+    }
+
+    /// A batch that moves a subtree is the first write of its transaction:
+    /// where the block's transaction has been asked to write before it,
+    /// the runner finalizes and commits first. A move of an item is
+    /// applied as it comes.
+    #[cfg(grovedb_engine_seam)]
+    #[test]
+    fn where_writes_stop_a_move_of_a_subtree_is_the_first_write_of_its_transaction() {
+        let (stopping, carrying) = stopping_and_carrying();
+        let in_t: &[&[u8]] = &[b"t"];
+        let ops = [
+            insert(&[], b"t", Element::empty_tree()),
+            insert(in_t, b"a", Element::empty_tree()),
+            insert(&[b"t", b"a"], b"x", Element::new_item(b"kept".to_vec())),
+            insert(in_t, b"c", Element::empty_tree()),
+            insert(in_t, b"i", Element::new_item(b"an item".to_vec())),
+            Op::Commit,
+            // 6: an item, as the first write of the block.
+            moved(in_t, b"i", b"j"),
+            // 7, 8: subtrees, after the block has written.
+            moved(in_t, b"a", b"b"),
+            moved(in_t, b"c", b"d"),
+            Op::Commit,
+            // 10, 11: a subtree after a read alone.
+            get(in_t, b"j"),
+            moved(in_t, b"b", b"a"),
+            Op::Commit,
+            // 13 to 15: a write that is refused counts as one, and an item
+            // is no subtree.
+            insert(&[b"nowhere"], b"key", Element::empty_tree()),
+            moved(in_t, b"a", b"b"),
+            moved(in_t, b"j", b"i"),
+            Op::Commit,
+            get(&[b"t", b"b"], b"x"),
+        ];
+        let (stopped, stopped_root) = observed(&ops, stopping);
+        let (carried, carried_root) = observed(&ops, carrying);
+        assert_eq!(stopped_root, carried_root);
+        assert!(carried.iter().all(|step| step.step.before.is_empty()));
+        for (at, (stopped, carried)) in stopped.iter().zip(&carried).enumerate() {
+            assert_eq!(returned(stopped), at != 13, "step {at}: {stopped:?}");
+            assert_eq!(returned(stopped), returned(carried), "step {at}");
+        }
+        let made: Vec<Vec<BeforeKind>> = stopped.iter().map(kinds).collect();
+        let (finalize, commit) = (BeforeKind::Finalize, BeforeKind::Commit);
+        let none: Vec<BeforeKind> = Vec::new();
+        assert_eq!(
+            made[6..],
+            [
+                none.clone(),
+                vec![finalize, commit],
+                vec![finalize, commit],
+                vec![finalize],
+                none.clone(),
+                none.clone(),
+                vec![finalize],
+                none.clone(),
+                vec![finalize, commit],
+                none.clone(),
+                vec![finalize],
+                none,
+            ]
+        );
+        // The commit the runner made is of the state its finalize left,
+        // which is the one the grove version before has before the move.
+        for (at, before_it) in [(7, 6), (8, 7), (14, 13)] {
+            let [finalize, commit] = stopped[at].step.before.as_slice() else {
+                panic!("{:?}", stopped[at]);
+            };
+            assert_eq!((&finalize.failed, &commit.failed), (&None, &None));
+            assert!(finalize.root_hash.is_some());
+            assert_eq!(commit.root_hash, finalize.root_hash);
+            assert_eq!(
+                finalize.root_hash, carried[before_it].step.root_hash,
+                "{at}"
+            );
+        }
+        // The first of them finalized what the move of the item left.
+        assert!(stopped[7].step.before[0].cost.seek_count > 0);
+        // What every commit of the stream leaves is the same grove.
+        for commit in [5, 9, 12, 16] {
+            assert_eq!(
+                stopped[commit].step.root_hash, carried[commit].step.root_hash,
+                "{commit}"
+            );
+        }
+        assert_eq!(stopped[17].step.outcome, carried[17].step.outcome);
     }
 
     fn whole_tree(path: &[&[u8]]) -> Box<PathQuery> {
@@ -1469,6 +1908,13 @@ mod tests {
             }))
             .expect("step");
         assert_ne!(partial.step.root_hash, Some(before));
+        // Where the batch stopped, no root hash is to be had before the
+        // finalize: the commit below has the one the batch left.
+        let finalized = runner.transactions().is_finalized();
+        assert_eq!(
+            partial.step.root_hash.is_some(),
+            finalized.expect("the marks are read"),
+        );
         let whole = partial.step.cost.clone();
         let Value::Record("written-in-segments", fields) = returned(partial) else {
             panic!("a partial batch returns the cost of its first segment");
@@ -1478,7 +1924,9 @@ mod tests {
         };
         assert!(first_segment.seek_count > 0);
         assert!(first_segment.seek_count < whole.seek_count);
-        runner.step(&Op::Commit).expect("step");
+        let commit = runner.step(&Op::Commit).expect("step");
+        assert!(commit.step.root_hash.is_some());
+        assert_ne!(commit.step.root_hash, Some(before));
 
         let in_sums: &[&[u8]] = &[b"tree", b"sums"];
         let walk = runner

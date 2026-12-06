@@ -1,0 +1,430 @@
+lignin-golden-trace 1
+name deep-nesting
+seed 0x1
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload deep-nesting
+ceda8r7606
+  step 0
+  # Write(Insert { path: [], key: [100, 101, 101, 112], element: tree: None })
+  cost seeks=3 loaded=0 added=115 replaced=0 removed=- hashes=3 sinsemilla=0
+  root ac8d6b0de99cdc296b2daa8a4aa2c0670e465228f2615e6fcd09ba91bc0ffa2f
+finalize cb7ddr7606
+cb7ddr7606
+  step 1
+  # Commit
+  finalize cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  finalize root ac8d6b0de99cdc296b2daa8a4aa2c0670e465228f2615e6fcd09ba91bc0ffa2f
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root ac8d6b0de99cdc296b2daa8a4aa2c0670e465228f2615e6fcd09ba91bc0ffa2f
+ce74a
+c7e27
+c7889
+c0071
+c0f5a
+cf33a
+cc450
+cb2f3
+cf2c5
+cc811
+c4973
+c91e0
+c4f33
+c6b6d
+c1350
+cd2bd
+c654d
+c9706
+c73a8
+cb014
+c7fef
+c5fcd
+c3411
+c3f8b
+c0413
+c8871
+c7542
+c23fb
+ca32a
+cd9b3
+cc250
+c23fb
+c1e4c
+ce4ff
+c5373
+c7853
+cce1a
+cec0c
+c0cbe
+c7853
+c850e
+c626b
+c1ed1
+cb6e1
+c9cc9
+c6d12
+c116b
+c3f6c
+c729f
+c9412
+cbf31
+c1b52
+ca9be
+c6d12
+c1803
+c5ff6
+c39c9
+c63d2
+c2130
+ce16c
+ced3b
+c0fac
+c9277
+cad4a
+c5a35
+cd929
+c163b
+c9a22
+c8139
+caba1
+c3df2
+c039e
+c8dab
+c7768
+ca1ec
+cfa3c
+ce5f4
+cad09
+c5543
+c4c21
+c9072
+c512b
+c57af
+c6bd0
+c6c61
+c3b6d
+c6a11
+c6065
+c3ac8
+c080f
+c579c
+c06bd
+cf574
+c18a5
+c408f
+ca6d1
+c0baa
+c289d
+cdde0
+ca811
+c3f10
+cca61
+ce119
+c7498
+ce337
+cc1ed
+cd478
+c75f9
+ce56c
+c83d8
+c44a0
+cca61
+c611f
+c281e
+c7938
+c8ec5
+c4241
+c1d24
+c00e8
+cf01b
+c5948
+cfc8b
+ca898
+c6381
+cb283
+c8ec5
+ca285
+c215d
+c6275
+cea28
+cf6d0
+finalize cbc33r68ae
+cb7ddr68ae
+c4d5evbd8b
+  step 134
+  # Read(Get { path: [[100, 101, 101, 112], [99, 104, 97, 105, 110, 45, 48], [14, 148, 235], [211, 140, 125, 224], [82, 227, 207, 189, 236, 176], [86, 155, 140], [216, 175, 5], [61, 229], [223, 215, 143, 110, 14, 71, 144, 108, 116], [114, 12, 162, 89, 69, 48, 221, 250, 61, 247, 92, 89, 100], [48, 93, 90, 237], [157, 208, 198, 140, 106, 68, 115, 11, 251, 233, 123, 149], [125, 5, 50, 158, 131, 165, 120,… (2481 characters)
+  cost seeks=2 loaded=308 added=0 replaced=0 removed=- hashes=9 sinsemilla=0
+  element 0016336cd4babaee4c3f156a52fdb4cdbdc1048e4b571b7b00
+c71d1v5168qa22fp0d8d
+cd1eb
+cd73d
+  step 137
+  # Batch([Replace { path: [[100, 101, 101, 112], [99, 104, 97, 105, 110, 45, 48], [14, 148, 235], [211, 140, 125, 224], [82, 227, 207, 189, 236, 176], [86, 155, 140], [216, 175, 5], [61, 229], [223, 215, 143, 110, 14, 71, 144, 108, 116], [114, 12, 162, 89, 69, 48, 221, 250, 61, 247, 92, 89, 100], [48, 93, 90, 237], [157, 208, 198, 140, 106, 68, 115, 11, 251, 233, 123, 149], [125, 5, 50, 158, 131, 165… (2514 characters)
+  cost seeks=6 loaded=482 added=0 replaced=429 removed=50 hashes=17 sinsemilla=0
+c4bda
+finalize c4bafrc90d
+cb7ddrc90d
+cec4bvf610qb458p4637
+c016b
+  step 141
+  # Write(Delete { path: [[100, 101, 101, 112], [99, 104, 97, 105, 110, 45, 48], [14, 148, 235], [211, 140, 125, 224], [82, 227, 207, 189, 236, 176], [86, 155, 140], [216, 175, 5], [61, 229], [223, 215, 143, 110, 14, 71, 144, 108, 116], [114, 12, 162, 89, 69, 48, 221, 250, 61, 247, 92, 89, 100], [48, 93, 90, 237], [157, 208, 198, 140, 106, 68, 115, 11, 251, 233, 123, 149], [125, 5, 50, 158, 131, 165, … (2485 characters)
+  cost seeks=6 loaded=453 added=0 replaced=317 removed=172 hashes=13 sinsemilla=0
+cfff9
+ca42d
+cf106
+cd71f
+c9b65
+c8e72
+cbdbf
+cbd14
+cf21d
+c5ad3
+cd04b
+c3635
+c02d6
+c45bb
+c14b8
+cc4e6
+c87a6
+c799a
+cc871
+cfb02
+c3b66
+cf7ef
+c0061
+c3400
+ce7ab
+c9501
+ceda1
+c9c08
+c0a3c
+cda76
+cf424
+c200c
+c0db7
+c378c
+ca290
+cd7c1
+cbf98
+c77ed
+ca290
+c1e8d
+ce6df
+c8285
+ce6df
+c1398
+c5847
+ce296
+c2b8e
+cb0e2
+c275b
+cc38f
+ca2d2
+cf0fd
+cd413
+cf248
+cfa0d
+c9423
+ce8d9
+c1c44
+c5a37
+c6232
+ce7ec
+c4fdf
+cd8b4
+c4363
+finalize cb55ar6ab2
+cb7ddr6ab2
+c484evb01fq42bdp5092
+c2be7
+finalize cb4cbr7606
+cb7ddr7606
+c95dbvb18bq96fap9aac
+  step 210
+  # Read(Query(Query { path: [[100, 101, 101, 112]], items: [RangeFull], subquery_path: None, subquery_all: false, limit: None, left_to_right: true, raw: true }))
+  cost seeks=1 loaded=288 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  rows 0
+  prove-cost seeks=2 loaded=74 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  proof 47 01002b0404646565700003020000651929e1747381a16157515e5447625502f3a79843859a0a929d24c605c0b23a00
+  verification verified
+c2381
+finalize c7c99re6c1
+cb7ddre6c1
+c6ac7v1e3d
+c13b7v246cq24afp0a83
+c0a70
+c227f
+c0e11
+finalize ca253r6b88
+cb7ddr6b88
+c3267vb5e5q869dp813b
+ca3fa
+finalize cb4cbr7606
+cb7ddr7606
+c95dbvb18bq96fap9aac
+ce74a
+cec7e
+ccaff
+ce74a
+c469f
+cf33a
+cb7ea
+c99a7
+cbda1
+c814f
+c0af8
+c5e30
+c7fd2
+c6019
+c7325
+cf508
+c792a
+c69bf
+c9242
+ca58f
+c4eda
+ce2fc
+c525a
+c9fb7
+cf330
+cec7a
+c6feb
+c0fab
+c80a5
+cb662
+c480c
+cc151
+cdd97
+cfdc8
+c57c9
+c72c8
+c3513
+c9702
+cf155
+c00c8
+c1051
+c6d12
+c8aed
+c9588
+c4cde
+ca78f
+c1ffa
+c8df6
+ccfc3
+ca78f
+c2525
+cef25
+c188b
+c8cf2
+c4fa6
+c8cf2
+c6165
+c7d49
+ccc51
+c7d49
+c3ea9
+c03fc
+cfc58
+c1b6c
+c28dc
+ca3d8
+c1466
+c593d
+ce41f
+c289d
+ce086
+c5a20
+cad04
+c2d51
+c3270
+c080f
+cfafa
+cca61
+cc167
+c75f9
+cc3d9
+ca94d
+c8d17
+cdfbd
+c8f2a
+c83d8
+c9ff7
+ca94d
+c46f7
+cca56
+ca3bb
+c3fab
+cddd2
+c43a9
+ccf13
+c1ad9
+cbd7b
+c1fdf
+c81d2
+c9ebe
+c5e53
+c281e
+ceb5b
+cbd01
+c1cc9
+cff22
+c04e0
+c7f69
+cf6e1
+cff22
+cfa54
+cd36a
+c3573
+cd4ab
+c343d
+c1351
+c36d2
+cb5c5
+cd420
+c1351
+cb554
+c093f
+c9beb
+ccb41
+c1a9c
+c9e40
+c6d9e
+ccd3b
+cd515
+c6d07
+c9c39
+finalize cd0b4readf
+cb7ddreadf
+c05f8vab4b
+c4fdevcbd7q3b83pd319
+c7dbd
+c2266
+c7cbf
+finalize c78f9r9ef8
+cb7ddr9ef8
+c8751vb403q569cp7794
+cb7dd
+  step 362
+  # Write(ClearSubtree { path: [[100, 101, 101, 112], [99, 104, 97, 105, 110, 45, 50], [177, 238, 79, 234, 247, 68], [11, 194, 211, 250, 134, 10, 77], [86, 79, 216, 123, 156, 250], [213, 209, 149, 74, 2, 157, 208, 125, 103, 113, 172], [124, 181, 41, 209], [249, 71, 49, 229, 178, 161, 0], [5, 28, 152, 218, 159, 16, 220, 50, 232, 238, 135, 253], [241, 50, 206, 50, 216, 232, 145, 194, 128, 138, 14, 129, … (1729 characters)
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+ce9e0
+finalize c4b1ar1454
+cb7ddr1454
+c84adv2581q9713p1551
+cfe30
+finalize cb4cbr2b40
+cb7ddr2b40
+c2873vc33c
+ccc20v8eb4q5d32p990a
+c3cb9
+cb4f0
+c96c8
+finalize c67aer424e
+cb7ddr424e
+c286av0577q17bap0983
+finalize cb7ddr424e
+cb7ddr424e
+c3efavc10aq51eep237c
+stream 377 6461d8f8cf75990e32746b1e6f2bcbb5838bf1226e33ba916c9c53372146ea8a
+tally failed=0 unproved=0 unverified=0
+end 377 e84be01af4683e4c2138401c4d118d8f1e0d39cb90f44051f0b5bc91148ea78b

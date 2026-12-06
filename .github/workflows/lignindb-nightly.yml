@@ -181,9 +181,12 @@ jobs:
           .github/scripts/lignin-ci.sh corpus-reference --engine ${{ matrix.engine }}
           ${{ github.event_name == 'pull_request' && '--grove-version 5' || '' }}
 
-  # The corpus recorded again from the commit of develop it is pinned to,
-  # through record-at-pin.sh, and compared with the committed corpus: the
-  # recipe still works, and the corpus is what its engine gives.
+  # The corpus recorded again from the commits it is pinned to, through
+  # record-at-pin.sh, and compared with the committed corpus: the recipe
+  # still works, and the corpus is what its engine gives. Grove versions 1 to
+  # 5 are pinned to a commit of develop, and grove version 6, which develop
+  # does not have, to a commit of its own: a night records every grove
+  # version, each pin once, and a pull request one grove version of each pin.
   corpus-at-pin:
     name: Corpus from its pinned engine
     runs-on: >-
@@ -216,6 +219,9 @@ jobs:
         run: rmdir target/record-at-pin/lock 2>/dev/null || true
       - name: Record and compare
         run: .github/scripts/lignin-ci.sh corpus-at-pin ${{ github.event_name == 'pull_request' && '--grove-version 5' || '' }}
+      - name: Record and compare grove version 6, from its pin
+        if: github.event_name == 'pull_request'
+        run: .github/scripts/lignin-ci.sh corpus-at-pin --grove-version 6
 
   # libFuzzer on every decoder of lignin-format (FMT-08). It installs a
   # nightly toolchain and cargo-fuzz, so it stays hosted.

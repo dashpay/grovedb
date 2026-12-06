@@ -8,10 +8,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Grove version 6 (`GROVE_V6`, `grovedb-version`) is listed in
+  `GROVE_VERSIONS`, so it is `GroveVersion::latest()`. It is in force
+  nowhere until it is activated: grove version 5 is what a node runs until
+  then, and nothing that grove versions 1 to 5 write, charge, estimate or
+  prove has changed. On grove version 6 a write with a transaction stops at
+  a stop point, which is the Merk it changed and under an indexed tree the
+  primary of the outermost one, and leaves the levels above to a finalize
+  (`docs/lignindb/stop-points.md`, with what changes for a caller in its
+  section 10). **BREAKING** for a caller that names no grove version and
+  takes `GroveVersion::latest()`: with a transaction it calls
+  `GroveDb::finalize` before the root hash, the proof, the verification of
+  the grove or the commit, and what a write is charged and estimated is of
+  its own level, with the levels above in the finalize.
+- `GroveDb::finalize` (`grovedb`): carries every subtree that a write of the
+  transaction stopped at into the element that hosts it, up to the root of
+  the grove, each host once. It adds and removes no bytes and calls no
+  callback of a client. On grove versions 1 to 5, whose writes carry to the
+  root themselves, it does nothing and costs nothing. A write that is given
+  no transaction finalizes itself before it commits.
+- `GroveDb::is_finalized` (`grovedb`): whether a transaction has no write
+  that stopped and was not carried since. The committed state always is.
+- `Error::NotFinalized` (`grovedb`): the answer of `root_hash`,
+  `get_proved_path_query` and `verify_grovedb` on a grove version whose
+  writes stop, and of `commit_transaction` on every grove version, for a
+  transaction that is not finalized; and of a write of grove versions 1 to
+  5 into a transaction in which a write of grove version 6 stopped. It
+  names what was asked. **BREAKING** for exhaustive matches on `Error`.
 - `EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes` (`grovedb`): the
   worst case of a batch that is told the tree type of each Merk beside its
   count or its height. It is of a grove version whose writes stop at stop
-  points, which is grove version 6, defined and not yet listed; a grove
+  points, which is grove version 6; a grove
   version whose writes carry to the root is refused. It stops where the
   batch stops and has the rows of an indexed tree, which
   `EstimatedCostsType::WorstCaseCostsType` has not. **BREAKING** for

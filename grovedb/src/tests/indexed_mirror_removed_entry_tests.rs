@@ -23,7 +23,7 @@ use grovedb_costs::{
     OperationCost,
 };
 use grovedb_path::SubtreePath;
-use grovedb_version::version::{v4::GROVE_V4, GroveVersion};
+use grovedb_version::version::{v4::GROVE_V4, v5::GROVE_V5, GroveVersion};
 
 use crate::{
     batch::QualifiedGroveDbOp,
@@ -280,6 +280,9 @@ fn indexed_tree_of_groups(grove_version: &GroveVersion) -> TempGroveDb {
         )
         .unwrap()
         .expect("insert a group");
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(transaction)
             .unwrap()
             .expect("commit the group");
@@ -310,6 +313,9 @@ fn remove_the_last_member_of_g2(db: &GroveDb, grove_version: &GroveVersion) {
     db.apply_batch(ops, None, Some(&transaction), grove_version)
         .unwrap()
         .expect("apply the removal");
+    db.finalize(&transaction, grove_version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(transaction)
         .unwrap()
         .expect("commit the removal");
@@ -386,7 +392,7 @@ fn among_removals_only_one_that_kept_its_row_costs_differently_from_grove_v5() {
     };
     for key in smallest_case_keys() {
         let v4 = removal_cost(&key, &GROVE_V4);
-        let v5 = removal_cost(&key, GroveVersion::latest());
+        let v5 = removal_cost(&key, &GROVE_V5);
         if key == b"k2" {
             assert_eq!(
                 v4,
@@ -453,7 +459,7 @@ fn a_write_inside_an_entry_loads_less_from_grove_v5() {
         result.cost
     };
     let v4 = cost_of_a_second_member(&GROVE_V4);
-    let v5 = cost_of_a_second_member(GroveVersion::latest());
+    let v5 = cost_of_a_second_member(&GROVE_V5);
     assert_eq!(
         v4,
         OperationCost {

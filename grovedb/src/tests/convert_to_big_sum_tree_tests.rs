@@ -327,6 +327,7 @@ mod tests {
         ));
         assert_eq!(root(&db, v), before);
 
+        db.finalize(&tx, v).unwrap().expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("commit");
         assert!(matches!(
             stored(&db, &[TEST_LEAF], TREE, v),

@@ -2462,9 +2462,10 @@ fn a_write_after_a_finalize_that_did_not_take_its_record_away_is_carried() {
         let db = grove();
         let tx = db.start_transaction();
         let at = path(&[b"a", b"b"]);
-        let give = || match given {
-            true => db.give_boundary(&at, &tx, &GROVE_V6).expect("a boundary"),
-            false => (),
+        let give = || {
+            if given {
+                db.give_boundary(&at, &tx, &GROVE_V6).expect("a boundary")
+            }
         };
         let insert = |key: &[u8]| {
             let item = Element::new_item(vec![9]);

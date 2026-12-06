@@ -106,7 +106,9 @@ impl<'db, E: Engine> History<'db, E> {
     }
 
     /// Takes in a call that writes, and the root hash that `through` reads
-    /// after it.
+    /// after it. A transaction is finalized before its root hash is read,
+    /// which a grove version whose writes stop asks for and which does
+    /// nothing on one whose writes carry to the root of the grove.
     pub(super) fn write_in<T: Whole>(
         &mut self,
         name: impl Into<String>,
@@ -114,6 +116,9 @@ impl<'db, E: Engine> History<'db, E> {
         through: TransactionArg<'db, '_, E>,
     ) -> Option<T> {
         let written = self.read(name, answer);
+        if let Some(transaction) = through {
+            (self.db.finalize(transaction, self.v).unwrap()).expect("the finalize");
+        }
         let root = self.db.root_hash(through, self.v);
         self.read("root", root);
         written
@@ -165,11 +170,16 @@ pub(super) fn check(dir: &std::path::Path, v: &GroveVersion) {
 /// Runs `$history` on LigninDB and on RocksDB on every grove version, and
 /// compares what the two engines answered, call for call. `$told` is
 /// handed the answers of LigninDB with the number of the grove version,
-/// and asserts what the history must have done there.
+/// and asserts what the history must have done there. With `$versions`,
+/// the grove versions it runs on are those, the first of which is grove
+/// version 1.
 macro_rules! on_both_engines {
-    ($history:path, $told:expr) => {{
+    ($history:path, $told:expr) => {
+        on_both_engines!($history, $told, GROVE_VERSIONS.iter())
+    };
+    ($history:path, $told:expr, $versions:expr) => {{
         let told = $told;
-        for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        for (number, v) in $versions.enumerate() {
             let number = number + 1;
             let dir = tempfile::tempdir().expect("a directory");
             let on_lignin = {
