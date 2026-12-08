@@ -1,0 +1,388 @@
+    Updating crates.io index
+    Updating git repository `https://github.com/dashpay/orchard.git`
+    Updating git repository `https://github.com/dashpay/zcash_note_encryption`
+     Locking 468 packages to highest compatible versions
+      Adding bincode v1.3.3 (available: v3.0.0)
+      Adding bincode v2.0.1 (available: v3.0.0)
+      Adding criterion v0.5.1 (available: v0.8.2)
+      Adding ed v0.2.2 (available: v0.3.0)
+      Adding faster-hex v0.10.1 (available: v2.1.0)
+      Adding generic-array v0.14.7 (available: v0.14.9)
+      Adding glam v0.25.0 (available: v0.34.3)
+      Adding incrementalmerkletree v0.8.2 (available: v0.9.1)
+      Adding itertools v0.14.0 (available: v0.15.0)
+      Adding matchit v0.8.4 (available: v0.8.6)
+      Adding rand v0.8.8 (available: v0.10.4)
+      Adding rand_core v0.6.4 (available: v0.10.1)
+      Adding rusqlite v0.41.1 (available: v0.43.0)
+      Adding sha2 v0.10.9 (available: v0.11.3)
+      Adding shardtree v0.6.2 (available: v0.8.1)
+      Adding syn v2.0.119 (available: v3.0.10)
+      Adding tower-http v0.6.11 (available: v0.7.1)
+      Adding unty v0.0.4 (available: v0.0.5)
+      Adding virtue v0.0.18 (available: v0.0.19)
+ Downloading crates ...
+  Downloaded cfg-if v1.0.5
+  Downloaded bitflags v2.13.2
+  Downloaded constant_time_eq v0.6.2
+  Downloaded cfg_aliases v0.2.2
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded chacha20poly1305 v0.10.1
+  Downloaded bindgen v0.72.1
+  Downloaded cbc v0.1.2
+  Downloaded autocfg v1.5.1
+  Downloaded bech32 v0.11.1
+  Downloaded bitvec v1.1.1
+  Downloaded blake2b_simd v1.0.5
+  Downloaded byteorder v1.5.1
+  Downloaded chacha20 v0.10.2
+  Downloaded ed-derive v0.2.3
+  Downloaded colored v3.1.1
+  Downloaded chacha20 v0.9.1
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded bzip2-sys v0.1.13+1.0.8
+  Downloaded cc v1.13.0
+  Downloaded cpufeatures v0.2.17
+  Downloaded cexpr v0.6.0
+  Downloaded zeroize_derive v1.5.0
+  Downloaded aho-corasick v1.1.5
+  Downloaded arrayvec v0.7.9
+  Downloaded blake3 v1.8.9
+  Downloaded num_cpus v1.17.0
+  Downloaded radium v0.7.0
+  Downloaded indexmap v1.9.3
+  Downloaded constant_time_eq v0.4.2
+  Downloaded cpufeatures v0.3.1
+  Downloaded either v1.19.0
+  Downloaded embedded-io v0.4.0
+  Downloaded equivalent v1.0.3
+  Downloaded fastrand v2.5.0
+  Downloaded frost-rerandomized v3.0.0
+  Downloaded glob v0.3.4
+  Downloaded intmap v3.1.3
+  Downloaded litrs v1.1.0
+  Downloaded bls12_381 v0.8.0
+  Downloaded memchr v2.8.3
+  Downloaded num-bigint v0.4.8
+  Downloaded heapless v0.7.17
+  Downloaded syn v3.0.10
+  Downloaded clang-sys v1.9.1
+  Downloaded itertools v0.14.0
+  Downloaded pasta_curves v0.5.2
+  Downloaded cobs v0.3.0
+  Downloaded base16ct v0.2.0
+  Downloaded cipher v0.4.4
+  Downloaded hex v0.4.3
+  Downloaded lz4-sys v1.11.1+lz4-1.10.0
+  Downloaded getset v0.1.7
+  Downloaded itertools v0.13.0
+  Downloaded regex-automata v0.4.19
+  Downloaded errno v0.3.15
+  Downloaded reddsa v0.5.2
+  Downloaded fpe v0.6.1
+  Downloaded halo2_proofs v0.3.5
+  Downloaded frost-core v3.0.0
+  Downloaded derive-getters v0.5.0
+  Downloaded getrandom v0.2.17
+  Downloaded embedded-io v0.6.1
+  Downloaded indexmap v2.14.2
+  Downloaded crc32c v0.6.9
+  Downloaded halo2_gadgets v0.5.0
+  Downloaded thiserror-impl v2.0.21
+  Downloaded halo2_legacy_pdqsort v0.1.0
+  Downloaded find-msvc-tools v0.1.17
+  Downloaded hashbrown v0.12.3
+  Downloaded funty v2.0.0
+  Downloaded grovedb-bincode v2.1.0
+  Downloaded crypto-common v0.1.7
+  Downloaded grovedb-bincode-derive v2.1.0
+  Downloaded rayon-core v1.13.0
+  Downloaded itoa v1.0.19
+  Downloaded integer-encoding v4.1.0
+  Downloaded hashbrown v0.17.2
+  Downloaded corez v0.1.1
+  Downloaded hash32 v0.2.1
+  Downloaded getrandom v0.4.3
+  Downloaded const-crc32-nostd v1.3.1
+  Downloaded generic-array v0.14.7
+  Downloaded ff v0.13.1
+  Downloaded crunchy v0.2.4
+  Downloaded halo2_poseidon v0.1.0
+  Downloaded rustflags v0.1.7
+  Downloaded ed v0.2.2
+  Downloaded heck v0.5.0
+  Downloaded document-features v0.2.12
+  Downloaded rustversion v1.0.23
+  Downloaded group v0.13.0
+  Downloaded inout v0.1.4
+  Downloaded thiserror-impl v1.0.69
+  Downloaded incrementalmerkletree v0.8.2
+  Downloaded rustc_version v0.4.1
+  Downloaded lazy_static v1.5.1
+  Downloaded zeroize v1.9.2
+  Downloaded shlex v1.3.0
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded thiserror v1.0.69
+  Downloaded uint v0.9.5
+  Downloaded serdect v0.2.0
+  Downloaded strum_macros v0.28.0
+  Downloaded subtle v2.6.1
+  Downloaded serde_core v1.0.229
+  Downloaded shlex v2.0.1
+  Downloaded rustc-hash v2.1.4
+  Downloaded serde v1.0.229
+  Downloaded unty v0.0.4
+  Downloaded serde_json v1.0.154
+  Downloaded tempfile v3.27.0
+  Downloaded spin v0.9.9
+  Downloaded rayon v1.12.0
+  Downloaded regex v1.13.2
+  Downloaded rocksdb v0.25.0
+  Downloaded static_assertions v1.1.0
+  Downloaded universal-hash v0.5.1
+  Downloaded memuse v0.2.2
+  Downloaded unicode-ident v1.0.27
+  Downloaded versioned-feature-core v1.0.0
+  Downloaded thiserror v2.0.21
+  Downloaded tracing-core v0.1.36
+  Downloaded zcash_spec v0.2.1
+  Downloaded pin-project-lite v0.2.19
+  Downloaded scopeguard v1.2.0
+  Downloaded version_check v0.9.5
+  Downloaded sinsemilla v0.1.0
+  Downloaded zstd-sys v2.2.0+zstd.1.6.0
+  Downloaded typenum v1.20.1
+  Downloaded lz4_flex v0.14.2
+  Downloaded nonempty v0.11.0
+  Downloaded jubjub v0.10.0
+  Downloaded serde_derive v1.0.229
+  Downloaded pkg-config v0.3.34
+  Downloaded aes v0.8.4
+  Downloaded opaque-debug v0.3.1
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded rand_core v0.10.1
+  Downloaded zmij v1.0.23
+  Downloaded proc-macro2 v1.0.107
+  Downloaded rand v0.8.8
+  Downloaded once_cell v1.21.4
+  Downloaded rand_core v0.6.4
+  Downloaded jobserver v0.1.35
+  Downloaded rand v0.10.4
+  Downloaded strum v0.28.0
+  Downloaded maybe-rayon v0.1.1
+  Downloaded libloading v0.8.9
+  Downloaded lock_api v0.4.14
+  Downloaded tap v1.0.1
+  Downloaded aead v0.5.2
+  Downloaded num-traits v0.2.19
+  Downloaded poly1305 v0.8.0
+  Downloaded zip32 v0.2.1
+  Downloaded num-integer v0.1.47
+  Downloaded quote v1.0.47
+  Downloaded virtue v0.0.18
+  Downloaded wyz v0.5.1
+  Downloaded tracing-attributes v0.1.31
+  Downloaded visibility v0.1.1
+  Downloaded rand_chacha v0.3.1
+  Downloaded semver v1.0.28
+  Downloaded nom v7.1.3
+  Downloaded postcard v1.2.0
+  Downloaded minimal-lexical v0.2.1
+  Downloaded libm v0.2.16
+  Downloaded vcpkg v0.2.15
+  Downloaded syn v2.0.119
+  Downloaded nix v0.32.0
+  Downloaded syn v1.0.109
+  Downloaded rustix v1.1.6
+  Downloaded zerocopy v0.8.66
+  Downloaded tracing v0.1.44
+  Downloaded regex-syntax v0.8.12
+  Downloaded libc v0.2.191
+  Downloaded libz-sys v1.1.33
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded librocksdb-sys v0.19.0+11.8.1
+   Compiling libc v0.2.191
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling cfg-if v1.0.5
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.17
+   Compiling pkg-config v0.3.34
+   Compiling arrayvec v0.7.9
+   Compiling glob v0.3.4
+   Compiling syn v2.0.119
+   Compiling syn v3.0.10
+   Compiling jobserver v0.1.35
+   Compiling serde_core v1.0.229
+   Compiling cc v1.13.0
+   Compiling clang-sys v1.9.1
+   Compiling either v1.19.0
+   Compiling spin v0.9.9
+   Compiling lazy_static v1.5.1
+   Compiling memchr v2.8.3
+   Compiling serde v1.0.229
+   Compiling rustix v1.1.6
+   Compiling minimal-lexical v0.2.1
+   Compiling thiserror v2.0.21
+   Compiling regex-syntax v0.8.12
+   Compiling hex v0.4.3
+   Compiling nom v7.1.3
+   Compiling libloading v0.8.9
+   Compiling serde_derive v1.0.229
+   Compiling regex-automata v0.4.19
+   Compiling thiserror-impl v2.0.21
+   Compiling vcpkg v0.2.15
+   Compiling rustversion v1.0.23
+   Compiling subtle v2.6.1
+   Compiling bitflags v2.13.2
+   Compiling version_check v0.9.5
+   Compiling once_cell v1.21.4
+   Compiling linux-raw-sys v0.12.1
+   Compiling bindgen v0.72.1
+   Compiling itertools v0.13.0
+   Compiling generic-array v0.14.7
+   Compiling regex v1.13.2
+   Compiling libz-sys v1.1.33
+   Compiling cexpr v0.6.0
+   Compiling bzip2-sys v0.1.13+1.0.8
+   Compiling lz4-sys v1.11.1+lz4-1.10.0
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling getrandom v0.2.17
+   Compiling rustc-hash v2.1.4
+   Compiling shlex v1.3.0
+   Compiling rand_core v0.6.4
+   Compiling radium v0.7.0
+   Compiling typenum v1.20.1
+   Compiling rustflags v0.1.7
+   Compiling rand_core v0.10.1
+   Compiling getrandom v0.4.3
+   Compiling librocksdb-sys v0.19.0+11.8.1
+   Compiling constant_time_eq v0.6.2
+   Compiling tap v1.0.1
+   Compiling cpufeatures v0.3.1
+   Compiling wyz v0.5.1
+   Compiling intmap v3.1.3
+   Compiling blake3 v1.8.9
+   Compiling syn v1.0.109
+   Compiling zerocopy v0.8.66
+   Compiling autocfg v1.5.1
+   Compiling byteorder v1.5.1
+   Compiling heck v0.5.0
+   Compiling integer-encoding v4.1.0
+   Compiling funty v2.0.0
+   Compiling strum_macros v0.28.0
+   Compiling grovedb-costs v7.0.0 (/root/w/d7d5be624/costs)
+   Compiling bitvec v1.1.1
+   Compiling crypto-common v0.1.7
+   Compiling itertools v0.14.0
+   Compiling thiserror v1.0.69
+   Compiling virtue v0.0.18
+   Compiling fastrand v2.5.0
+   Compiling tempfile v3.27.0
+   Compiling grovedb-visualize v7.0.0 (/root/w/d7d5be624/visualize)
+   Compiling grovedb-bincode-derive v2.1.0
+   Compiling strum v0.28.0
+   Compiling ff v0.13.1
+   Compiling thiserror-impl v1.0.69
+   Compiling zeroize_derive v1.5.0
+   Compiling grovedb-path v7.0.0 (/root/w/d7d5be624/path)
+   Compiling num_cpus v1.17.0
+   Compiling constant_time_eq v0.4.2
+   Compiling crossbeam-utils v0.8.23
+   Compiling semver v1.0.28
+   Compiling memuse v0.2.2
+   Compiling unty v0.0.4
+   Compiling grovedb-bincode v2.1.0
+   Compiling rustc_version v0.4.1
+   Compiling blake2b_simd v1.0.5
+   Compiling ed-derive v0.2.3
+   Compiling ppv-lite86 v0.2.21
+   Compiling zeroize v1.9.2
+   Compiling equivalent v1.0.3
+   Compiling crossbeam-epoch v0.9.21
+   Compiling versioned-feature-core v1.0.0
+   Compiling hashbrown v0.17.2
+   Compiling grovedb-version v7.0.0 (/root/w/d7d5be624/grovedb-version)
+   Compiling ed v0.2.2
+   Compiling rand_chacha v0.3.1
+   Compiling indexmap v2.14.2
+   Compiling crc32c v0.6.9
+   Compiling group v0.13.0
+   Compiling inout v0.1.4
+   Compiling crossbeam-deque v0.8.8
+   Compiling static_assertions v1.1.0
+   Compiling cipher v0.4.4
+   Compiling rand v0.8.8
+   Compiling rayon-core v1.13.0
+   Compiling num-traits v0.2.19
+   Compiling cpufeatures v0.2.17
+   Compiling lz4_flex v0.14.2
+   Compiling pasta_curves v0.5.2
+   Compiling lignin-format v7.0.0 (/root/w/d7d5be624/lignin-format)
+   Compiling indexmap v1.9.3
+   Compiling lignin-io v7.0.0 (/root/w/d7d5be624/lignin-io)
+   Compiling crunchy v0.2.4
+   Compiling lignin-store v7.0.0 (/root/w/d7d5be624/lignin-store)
+   Compiling rayon v1.12.0
+   Compiling universal-hash v0.5.1
+   Compiling tracing-core v0.1.36
+   Compiling tracing-attributes v0.1.31
+   Compiling libm v0.2.16
+   Compiling pin-project-lite v0.2.19
+   Compiling hashbrown v0.12.3
+   Compiling opaque-debug v0.3.1
+   Compiling poly1305 v0.8.0
+   Compiling tracing v0.1.44
+   Compiling num-integer v0.1.47
+   Compiling maybe-rayon v0.1.1
+   Compiling lignin-tree v7.0.0 (/root/w/d7d5be624/lignin-tree)
+   Compiling chacha20 v0.9.1
+   Compiling bls12_381 v0.8.0
+   Compiling aead v0.5.2
+   Compiling chacha20 v0.10.2
+   Compiling halo2_legacy_pdqsort v0.1.0
+   Compiling grovedb-merk v7.0.0 (/root/w/d7d5be624/merk)
+   Compiling halo2_proofs v0.3.5
+   Compiling lignindb v7.0.0 (/root/w/d7d5be624/lignindb)
+   Compiling rand v0.10.4
+   Compiling chacha20poly1305 v0.10.1
+   Compiling jubjub v0.10.0
+   Compiling uint v0.9.5
+   Compiling num-bigint v0.4.8
+   Compiling halo2_poseidon v0.1.0
+   Compiling sinsemilla v0.1.0
+   Compiling cbc v0.1.2
+   Compiling zcash_spec v0.2.1
+   Compiling bech32 v0.11.1
+   Compiling colored v3.1.1
+   Compiling halo2_gadgets v0.5.0
+   Compiling zip32 v0.2.1
+   Compiling fpe v0.6.1
+   Compiling reddsa v0.5.2
+   Compiling zcash_note_encryption v0.4.1 (https://github.com/dashpay/zcash_note_encryption?rev=9f7e93d#9f7e93d4)
+   Compiling aes v0.8.4
+   Compiling visibility v0.1.1
+   Compiling getset v0.1.7
+   Compiling incrementalmerkletree v0.8.2
+   Compiling nonempty v0.11.0
+   Compiling zmij v1.0.23
+   Compiling corez v0.1.1
+   Compiling serde_json v1.0.154
+   Compiling grovedb v7.0.0 (/root/w/d7d5be624/grovedb)
+   Compiling lignin-testkit v7.0.0 (/root/w/d7d5be624/lignin-testkit)
+   Compiling orchard v0.14.0 (https://github.com/dashpay/orchard.git?tag=dashified-0.14.1#38ac9c19)
+   Compiling itoa v1.0.19
+   Compiling grovedb-epoch-based-storage-flags v7.0.0 (/root/w/d7d5be624/grovedb-epoch-based-storage-flags)
+   Compiling rocksdb v0.25.0
+   Compiling grovedb-storage v7.0.0 (/root/w/d7d5be624/storage)
+   Compiling grovedb-query v7.0.0 (/root/w/d7d5be624/grovedb-query)
+   Compiling grovedb-merkle-mountain-range v7.0.0 (/root/w/d7d5be624/grovedb-merkle-mountain-range)
+   Compiling grovedb-dense-fixed-sized-merkle-tree v7.0.0 (/root/w/d7d5be624/grovedb-dense-fixed-sized-merkle-tree)
+   Compiling grovedb-element v7.0.0 (/root/w/d7d5be624/grovedb-element)
+   Compiling grovedb-bulk-append-tree v7.0.0 (/root/w/d7d5be624/grovedb-bulk-append-tree)
+   Compiling grovedb-private-document-store v7.0.0 (/root/w/d7d5be624/grovedb-private-document-store)
+   Compiling grovedb-commitment-tree v7.0.0 (/root/w/d7d5be624/grovedb-commitment-tree)
+   Compiling lignin-tools v7.0.0 (/root/w/d7d5be624/lignin-tools)
+    Finished `release` profile [optimized] target(s) in 13m 11s

@@ -1,0 +1,7 @@
+2026-12-05T22:07:42.351812+00:00 lignin-VER-09-week2 systemd[1]: Started ver09-week2.service - /root/soak.sh d7d5be624 week2 --commit d7d5be624 --continue-after-blocks 7257600.
+2026-12-08T04:02:37.666219+00:00 lignin-VER-09-week2 systemd[1]: ver09-week2.service: Deactivated successfully.
+2026-12-08T04:02:37.666476+00:00 lignin-VER-09-week2 systemd[1]: ver09-week2.service: Consumed 1d 7h 12min 34.736s CPU time, 11.2G memory peak, 0B memory swap peak.
+2026-12-08T04:02:43.312862+00:00 lignin-VER-09-week2 systemd[1]: ver09-week2.service: Failed to open /run/systemd/transient/ver09-week2.service: No such file or directory
+2026-12-08T04:02:43.312987+00:00 lignin-VER-09-week2 systemd[1]: ver09-week2.service: Failed to open /run/systemd/transient/ver09-week2.service: No such file or directory
+2026-12-08T04:02:54.488090+00:00 lignin-VER-09-week2 systemd[1]: ver09-week2.service: Failed to open /run/systemd/transient/ver09-week2.service: No such file or directory
+2026-12-08T04:02:54.488293+00:00 lignin-VER-09-week2 systemd[1]: ver09-week2.service: Failed to open /run/systemd/transient/ver09-week2.service: No such file or directory

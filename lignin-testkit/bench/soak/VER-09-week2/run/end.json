@@ -1,0 +1,8 @@
+{
+  "result": "done",
+  "cause": "stop",
+  "verified": true,
+  "reason": "/root/soak/week2/STOP was found at 194080 s; the store was opened again at the same root hash, closed and verified sound in 7 s",
+  "at_unix": 1796702551,
+  "windows": 324
+}

@@ -1,0 +1,9 @@
+{"unix": 1796513864.1748762, "at_s": 5400.174876689911, "cycle": 1, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.763 ms, range 0.431 to 1.877 ms"], "rc": 0}
+{"unix": 1796535464.1686764, "at_s": 27000.16867685318, "cycle": 2, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.689 ms, range 0.394 to 3.430 ms"], "rc": 0}
+{"unix": 1796557064.1689656, "at_s": 48600.16896605492, "cycle": 3, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.546 ms, range 0.386 to 5.369 ms"], "rc": 0}
+{"unix": 1796578664.2053576, "at_s": 70200.20535802841, "cycle": 4, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.638 ms, range 0.484 to 6.160 ms"], "rc": 0}
+{"unix": 1796600264.124325, "at_s": 91800.12432599068, "cycle": 5, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.389 ms, range 0.297 to 2.002 ms"], "rc": 0}
+{"unix": 1796621864.1886797, "at_s": 113400.18867993355, "cycle": 6, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.691 ms, range 0.494 to 2.265 ms"], "rc": 0}
+{"unix": 1796643464.1881483, "at_s": 135000.18814849854, "cycle": 7, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.756 ms, range 0.401 to 5.535 ms"], "rc": 0}
+{"unix": 1796665064.2041783, "at_s": 156600.20417904854, "cycle": 8, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.654 ms, range 0.399 to 9.387 ms"], "rc": 0}
+{"unix": 1796686664.163776, "at_s": 178200.1637761593, "cycle": 9, "probe": ["fdatasync of a 4 KiB append, 200 runs: median 0.585 ms, range 0.456 to 5.432 ms"], "rc": 0}

@@ -1,0 +1,12 @@
+2026-12-05T22:10:29.411932+00:00 lignin-VER-09-week2 systemd[1]: Started ver09-probe-week2.service - /usr/bin/python3 /root/probeloop.py /root/soak/week2 /root/diag/week2/fsync-probes.jsonl.
+2026-12-06T06:24:52.816291+00:00 lignin-VER-09-week2 systemd[1]: Stopping ver09-probe-week2.service - /usr/bin/python3 /root/probeloop.py /root/soak/week2 /root/diag/week2/fsync-probes.jsonl...
+2026-12-06T06:24:52.817214+00:00 lignin-VER-09-week2 systemd[1]: ver09-probe-week2.service: Deactivated successfully.
+2026-12-06T06:24:52.817349+00:00 lignin-VER-09-week2 systemd[1]: Stopped ver09-probe-week2.service - /usr/bin/python3 /root/probeloop.py /root/soak/week2 /root/diag/week2/fsync-probes.jsonl.
+2026-12-06T06:24:52.826951+00:00 lignin-VER-09-week2 systemd[1]: Started ver09-probe-week2.service - /usr/bin/python3 /root/probeloop.py /root/soak/week2 /root/diag/week2/fsync-probes.jsonl.
+2026-12-08T04:02:54.479889+00:00 lignin-VER-09-week2 systemd[1]: Stopping ver09-probe-week2.service - /usr/bin/python3 /root/probeloop.py /root/soak/week2 /root/diag/week2/fsync-probes.jsonl...
+2026-12-08T04:02:54.480826+00:00 lignin-VER-09-week2 systemd[1]: ver09-probe-week2.service: Deactivated successfully.
+2026-12-08T04:02:54.481026+00:00 lignin-VER-09-week2 systemd[1]: Stopped ver09-probe-week2.service - /usr/bin/python3 /root/probeloop.py /root/soak/week2 /root/diag/week2/fsync-probes.jsonl.
+2026-12-08T04:02:54.483047+00:00 lignin-VER-09-week2 systemd[1]: ver09-probe-week2.service: Failed to open /run/systemd/transient/ver09-probe-week2.service: No such file or directory
+2026-12-08T04:02:54.483246+00:00 lignin-VER-09-week2 systemd[1]: ver09-probe-week2.service: Failed to open /run/systemd/transient/ver09-probe-week2.service: No such file or directory
+2026-12-08T04:02:54.487676+00:00 lignin-VER-09-week2 systemd[1]: ver09-probe-week2.service: Failed to open /run/systemd/transient/ver09-probe-week2.service: No such file or directory
+2026-12-08T04:02:54.487877+00:00 lignin-VER-09-week2 systemd[1]: ver09-probe-week2.service: Failed to open /run/systemd/transient/ver09-probe-week2.service: No such file or directory

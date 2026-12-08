@@ -1,0 +1,16 @@
+perf-h01-m25.data 38.4 37.2
+perf-h02-m25.data 36.75 34.46
+perf-h03-m25.data 37.33 36.34
+perf-h04-m25.data 36.54 35.26
+perf-h05-m25.data 31.91 30.67
+perf-h06-m25.data 40.52 33.31
+perf-h07-m25.data 36.58 34.53
+perf-h08-m25.data 36.51 35.5
+perf-h01-m05.data 38.1 35.29
+perf-h02-m05.data 36.69 34.54
+perf-h03-m05.data 36.01 34.2
+perf-h04-m05.data 37.31 34.4
+perf-h05-m05.data 37.93 33.57
+perf-h06-m05.data 35.37 33.85
+perf-h07-m05.data 35.94 33.18
+perf-h08-m05.data 36.44 33.33

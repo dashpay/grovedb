@@ -1,0 +1,54 @@
+2026-12-06T01:13:43Z perf hold 1 minute 5 pid 10620 -> /root/diag/week2/perf-h01-m05.data
+2026-12-06T01:14:15Z perf rc 0 [ perf record: Woken up 3 times to write data ]
+[ perf record: Captured and wrote 0.955 MB /root/diag/week2/perf-h01-m05.data (13867 samples) ]
+2026-12-06T01:32:44Z perf hold 1 minute 25 pid 10620 -> /root/diag/week2/perf-h01-m25.data
+2026-12-06T01:33:15Z perf rc 0 [ perf record: Woken up 7 times to write data ]
+[ perf record: Captured and wrote 1.790 MB /root/diag/week2/perf-h01-m25.data (27448 samples) ]
+2026-12-06T07:12:53Z perf hold 2 minute 5 pid 10620 -> /root/diag/week2/perf-h02-m05.data
+2026-12-06T07:13:24Z perf rc 0 [ perf record: Woken up 3 times to write data ]
+[ perf record: Captured and wrote 0.871 MB /root/diag/week2/perf-h02-m05.data (12805 samples) ]
+2026-12-06T07:32:53Z perf hold 2 minute 25 pid 10620 -> /root/diag/week2/perf-h02-m25.data
+2026-12-06T07:33:24Z perf rc 0 [ perf record: Woken up 7 times to write data ]
+[ perf record: Captured and wrote 1.790 MB /root/diag/week2/perf-h02-m25.data (27422 samples) ]
+2026-12-06T13:12:56Z perf hold 3 minute 5 pid 10620 -> /root/diag/week2/perf-h03-m05.data
+2026-12-06T13:13:27Z perf rc 0 [ perf record: Woken up 3 times to write data ]
+[ perf record: Captured and wrote 0.898 MB /root/diag/week2/perf-h03-m05.data (13231 samples) ]
+2026-12-06T13:32:56Z perf hold 3 minute 25 pid 10620 -> /root/diag/week2/perf-h03-m25.data
+2026-12-06T13:33:27Z perf rc 0 [ perf record: Woken up 6 times to write data ]
+[ perf record: Captured and wrote 1.803 MB /root/diag/week2/perf-h03-m25.data (27830 samples) ]
+2026-12-06T19:12:59Z perf hold 4 minute 5 pid 10620 -> /root/diag/week2/perf-h04-m05.data
+2026-12-06T19:13:30Z perf rc 0 [ perf record: Woken up 3 times to write data ]
+[ perf record: Captured and wrote 0.906 MB /root/diag/week2/perf-h04-m05.data (13342 samples) ]
+2026-12-06T19:32:59Z perf hold 4 minute 25 pid 10620 -> /root/diag/week2/perf-h04-m25.data
+2026-12-06T19:33:30Z perf rc 0 [ perf record: Woken up 7 times to write data ]
+[ perf record: Captured and wrote 1.796 MB /root/diag/week2/perf-h04-m25.data (27629 samples) ]
+2026-12-07T01:13:02Z perf hold 5 minute 5 pid 10620 -> /root/diag/week2/perf-h05-m05.data
+2026-12-07T01:13:33Z perf rc 0 [ perf record: Woken up 4 times to write data ]
+[ perf record: Captured and wrote 1.029 MB /root/diag/week2/perf-h05-m05.data (15165 samples) ]
+2026-12-07T01:33:02Z perf hold 5 minute 25 pid 10620 -> /root/diag/week2/perf-h05-m25.data
+2026-12-07T01:33:33Z perf rc 0 [ perf record: Woken up 6 times to write data ]
+[ perf record: Captured and wrote 1.769 MB /root/diag/week2/perf-h05-m25.data (26996 samples) ]
+2026-12-07T07:13:05Z perf hold 6 minute 5 pid 10620 -> /root/diag/week2/perf-h06-m05.data
+2026-12-07T07:13:36Z perf rc 0 [ perf record: Woken up 4 times to write data ]
+[ perf record: Captured and wrote 1.022 MB /root/diag/week2/perf-h06-m05.data (15205 samples) ]
+2026-12-07T07:33:05Z perf hold 6 minute 25 pid 10620 -> /root/diag/week2/perf-h06-m25.data
+2026-12-07T07:33:36Z perf rc 0 [ perf record: Woken up 6 times to write data ]
+[ perf record: Captured and wrote 1.861 MB /root/diag/week2/perf-h06-m25.data (28425 samples) ]
+2026-12-07T13:13:08Z perf hold 7 minute 5 pid 10620 -> /root/diag/week2/perf-h07-m05.data
+2026-12-07T13:13:39Z perf rc 0 [ perf record: Woken up 4 times to write data ]
+[ perf record: Captured and wrote 1.013 MB /root/diag/week2/perf-h07-m05.data (15013 samples) ]
+2026-12-07T13:33:08Z perf hold 7 minute 25 pid 10620 -> /root/diag/week2/perf-h07-m25.data
+2026-12-07T13:33:39Z perf rc 0 [ perf record: Woken up 7 times to write data ]
+[ perf record: Captured and wrote 1.846 MB /root/diag/week2/perf-h07-m25.data (28254 samples) ]
+2026-12-07T19:13:11Z perf hold 8 minute 5 pid 10620 -> /root/diag/week2/perf-h08-m05.data
+2026-12-07T19:13:42Z perf rc 0 [ perf record: Woken up 4 times to write data ]
+[ perf record: Captured and wrote 1.035 MB /root/diag/week2/perf-h08-m05.data (15258 samples) ]
+2026-12-07T19:33:11Z perf hold 8 minute 25 pid 10620 -> /root/diag/week2/perf-h08-m25.data
+2026-12-07T19:33:42Z perf rc 0 [ perf record: Woken up 6 times to write data ]
+[ perf record: Captured and wrote 1.851 MB /root/diag/week2/perf-h08-m25.data (28482 samples) ]
+2026-12-08T01:13:14Z perf hold 9 minute 5 pid 10620 -> /root/diag/week2/perf-h09-m05.data
+2026-12-08T01:13:45Z perf rc 0 [ perf record: Woken up 4 times to write data ]
+[ perf record: Captured and wrote 1.046 MB /root/diag/week2/perf-h09-m05.data (15473 samples) ]
+2026-12-08T01:33:14Z perf hold 9 minute 25 pid 10620 -> /root/diag/week2/perf-h09-m25.data
+2026-12-08T01:33:45Z perf rc 0 [ perf record: Woken up 6 times to write data ]
+[ perf record: Captured and wrote 1.833 MB /root/diag/week2/perf-h09-m25.data (28027 samples) ]

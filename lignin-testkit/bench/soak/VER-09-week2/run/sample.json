@@ -1,0 +1,56 @@
+{
+  "at_s": 194080.025507381,
+  "dead_percent": 17.154487402122758,
+  "segment_bytes": 409810788,
+  "segment_live_bytes": 339509848,
+  "pinned_bytes": 0,
+  "retired_bytes": 15390953,
+  "value_bytes": 558224560,
+  "value_live_bytes": 459000347,
+  "value_waiting_bytes": 0,
+  "value_dead_percent": 17.77496371711055,
+  "dirs": {
+    "checkpoints": {
+      "files": 480,
+      "bytes": 2949356214
+    },
+    "other": {
+      "files": 2,
+      "bytes": 2580
+    },
+    "seg": {
+      "files": 60,
+      "bytes": 410778148
+    },
+    "table": {
+      "files": 1,
+      "bytes": 2697882
+    },
+    "val": {
+      "files": 96,
+      "bytes": 558226480
+    },
+    "wal": {
+      "files": 1,
+      "bytes": 319230
+    }
+  },
+  "disk_bytes": 3443990528,
+  "rss_bytes": 416751616,
+  "fds": 168,
+  "threads": 5,
+  "log_held": 280960,
+  "unwritten": 386,
+  "pool_held": 268409960,
+  "pins": 1,
+  "guards": 0,
+  "directories": 1,
+  "room_waits": 0,
+  "checkpoints_put_off": 295,
+  "checkpoints_failed": 0,
+  "segment_syncs_failed": 0,
+  "log_bytes": 143014791860,
+  "flush_bytes": 962005471318,
+  "cleaner_bytes": 1354580351093,
+  "stats": "DbStats { version: v9636564, store: StoreStats { log_bytes: 143014791860, log_groups: 2328961, node_records: 2760911551, node_record_bytes: 114283702343, other_records: 466897, other_record_bytes: 60660319, flush_bytes: 962005471318, cleaner_bytes: 1354580351093, page_reads: 110840346, cache_hits: 22073630995, hashes: 0, keyed_lookups: 79135203, value_reads: 1244224834, value_read_bytes: 543486229538, block_reads: 938245040, block_read_bytes: 3411423899387, watch: Watch { log_held: 280960, unwritten: 386, pending_value_bytes: 0, open_writes: 0, oldest_write: None, blocked_pages: 0, failing_pages: 0, checkpoints_put_off: 295, checkpoints_failed: 0, room_waits: 0, room_stalls: 0, room_waited: 0ns, segment_syncs_failed: 0, segments_not_durable: false, turns_begun: 4458177, turns_ended: 4458177, turns_failed: 0 }, log: LogAppends { groups: 2328961, group_bytes: 118015322436, changes: 520777700, change_bytes: 24997329600, marks: 125872, mark_bytes: 2139824 }, flush: FlushStats { base_blocks: 23219405, base_bytes: 521922719382, delta_blocks: 176272105, delta_bytes: 64636406500, stored_bytes: 499461334709, appended_bytes: 499461334709, consolidations: 22321261, flat_blocks: 410562, flat_stored_bytes: 6511652054, runs_refused: 0, chains_read: 7144109, chain_blocks_read: 35025923, values_appended: 33342905, value_bytes: 14704221105, values_placed: 33342904, values_given_up: 1, value_files_given_up: 0, values_regrouped: 223539472, regroup_copies_left: 359084, regroup_left_bytes: 158341260, regroup_stored_bytes: 102769387588, steps_put_off: 1893, held_for_readers: 76698627, links_refused: 0, table_compaction_steps: 190, checkpoints: 125577, checkpoints_put_off: 295, checkpoints_failed: 0, log_files_dropped: 126050, errors: 0, turns_put_off: 0, groups: 2328961, node_records: 2760911551, node_record_bytes: 114283702343, insert_records: 29161321, insert_record_bytes: 4924995686, remove_records: 29102322, values_logged: 33342905, value_logged_bytes: 14704221105, other_records: 466897, other_record_bytes: 60660319, value_stored_bytes: 15304393395, checkpoint_bytes: 344470355626, room_waits: 0, room_stalls: 0, room_waited: 0ns, segment_syncs_failed: 0 }, pool: PoolStats { hits: 22073630995, misses: 110920014, loads: 110840346, evictions: 133281801, overflows: 0, releases: 168635801, overtaken: 259 } }, commits: CommitStats { published: 2328961, empty: 0, conflicts: 0, failed: 0, not_durable: 0, group_bytes: 118015322436, values_carried: 737632, value_bytes_carried: 325295712, rewritten: 0, rollbacks: 0, stalls: 0, write_back_errors: 0, lock_waited: 818.950318ms, counts_waited: 954.997434ms, appending: 196.273288153s, placing: 1.451138602s, reclaiming: 59.06044947s }, recovery: RecoveryReport { landed: v7307603, covers: v7307603, items: 1, log_bytes: 17, commits: 0, changes: 0, steps: 0, changes_dropped: 0, pages_freed: 0, pages_spilled: 0, pages_rebuilt: 0, pending_values: 0, miscounts: 0 }, opening: Opening { directory: 956.614µs, recovery: 14.722733ms, keyspaces: 166.718µs, write_back: 12.86µs, reserve: 257ns, threads: 166.772µs }, reclaimed: ReclaimStats { merks: 0, nested: 0, records: 0, flat_records: 0, cells: 0, pages_freed: 0, pages_never_linked: 0, range_deletes: 0, value_bytes: 0, waiting: 0, blocked_by_copies: 0, blocked_by_newborn: 0, blocked_by_contention: 0, given_up: 0 }, cleaner: CleanerStats { passes: 1465520, scans: 1671141, links_trimmed: 8021, bytes_trimmed: 11541173, blocks_moved: 357586032, bytes_moved: 1233379860046, blocks_lost: 4621, bytes_lost: 11247853, segments_retired: 269768, segments_dropped: 269766, bytes_dropped: 1732852176715, segments_unreadable: 0, segments_gone: 0, checkpoints: 125318, checkpoints_missed: 286, segments_sealed: 269677, value_files_closed: 36829, value_passes: 1465519, value_files_cleaned: 42296, values_moved: 263895324, values_left: 133570, value_bytes_copied: 121189243194, value_files_by_dead: [0, 4, 36826, 0, 5466], value_bytes_by_dead: [0, 51820641, 121123568659, 0, 13853894], value_passes_all_busy: 155, segments_by_dead: [1035, 278101, 29898, 31765, 29016], segment_bytes_by_dead: [3031436601, 1045521313933, 101306700824, 63526230863, 20005425678], value_files_dropped: 36830, value_files_given_up: 0, errors: 0, segments_not_durable: 0 }, ids_released: 1722, ids: Census { high_water: Some(page#20146), private: 0, live: 19641, retired: 0 }, memory: Memory { capacity: 268435456, fixed: 268409960, mapped: 266240000, held: 268409960 }, pins: 1, guards: 0, directories: 1, background: Background { write_back_errors: 0, reclaim_errors: 0, cleaner_errors: 0, last_error: None }, reserve: ReserveStats { len: 0, held: false, refusals: 0, releases: 0, bytes_released: 0, fills: 0, fills_failed: 0, last_error: None }, reopen: None }"
+}

@@ -1,0 +1,38 @@
+{
+  "commit": "d7d5be624",
+  "machine": {
+    "label": "so-4vcpu-32gb-intel",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Xeon(R) Platinum 8358 CPU @ 2.60GHz",
+    "logical_cpus": 4,
+    "memory_bytes": 33656328192
+  },
+  "started_at_unix": 1796508462,
+  "load_s": 1.958758571,
+  "churn_started_at_unix": 1796508464,
+  "duration_s": 604800.0,
+  "window_s": 600.0,
+  "sample_s": 10.0,
+  "seed": 1,
+  "documents": 1000000,
+  "owners": 10000,
+  "creates": 6,
+  "updates": 8,
+  "reads": 2,
+  "blocks_per_second": 12.0,
+  "checkpoint_every_s": 600.0,
+  "checkpoints_kept": 3,
+  "short_snapshot_s": [
+    10.0,
+    2.0
+  ],
+  "long_snapshot_s": [
+    21600.0,
+    1800.0
+  ],
+  "max_disk_bytes": 214748364800,
+  "engine": [],
+  "max_log_held": 268435456,
+  "continued_after": 7257600
+}

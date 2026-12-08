@@ -1,0 +1,19 @@
+soak of 1000000 documents (6 creates, 6 deletes, 8 replacements a block, 12 blocks/s), commit d7d5be624, on so-4vcpu-32gb-intel (Intel(R) Xeon(R) Platinum 8358 CPU @ 2.60GHz)
+started 1796508462 (unix), load 2 s, duration 168.0 h, settings []; no load: the churn of an earlier soak continued after 7257600 blocks
+ended done: /root/soak/week2/STOP was found at 194080 s; the store was opened again at the same root hash, closed and verified sound in 7 s (unix 1796702551)
+last window 323 at 53.91 h: 3360 blocks (12.0/s, 0.0 s behind), block p50/p99/max 25.28/35.71/47.89 ms, commit p99 1.88 ms, checkpoints 0 (max 0.0 ms), dead 16.7% (values 17.8%), db 926 MiB, values 533 MiB, disk 3145 MiB, rss 397 MiB, fds 166, threads 5, log held 1.4 MiB, long snapshot closed
+BROKEN   the run: ended as done at its duration: done (stop, verified): /root/soak/week2/STOP was found at 194080 s; the store was opened again at the same root hash, closed and verified sound in 7 s
+BROKEN   the run: the records are whole: 29.8 h of 144.0 h judged (179 windows); numbered in order true, from 0 true, each from the end of the one before true and onward true; 324 of 324 written read; 0 judged windows with fewer samples than 80% of their schedule; 0 samples without every probe
+holds    the run: the maintenance ran: over the judged span: 179 checkpoints made of 179 scheduled, 179 verified; 10740 short snapshots of 10740, 5 long of at least 3; 261280 and 108000 reads through them
+holds    dead space bounded: dead share of the segments: the most of the windows' means 16.72% outside the recovery after the long snapshot (at most 20%, 159 windows), 16.72% in all (at most 30%); the most of any sample 92.38%
+pending  dead space bounded: the database's files do not grow: rise -7.4 MiB with the cycle taken out, at most 92.5 MiB (median 925.0 MiB); the most of a window after the first day above the first day's most, in bin 11 of 36, 0.6 MiB, at most 92.5 MiB
+pending  dead space bounded: the value log does not grow: rise 1.2 MiB with the cycle taken out, at most 53.3 MiB (median 532.8 MiB); the most of a window after the first day above the first day's most, in bin 25 of 36, 0.3 MiB, at most 53.3 MiB
+pending  dead space bounded: the bytes allocated with the checkpoints do not grow: rise -44.4 MiB with the cycle taken out, at most 328.6 MiB (median 3285.9 MiB); the most of a window after the first day above the first day's most, in bin 16 of 36, 22.5 MiB, at most 329.3 MiB
+holds    dead space bounded: log held within max_log_held: the most 127.4 MiB, at most 272.0 MiB (max_log_held and one group's slack)
+pending  no latency drift: p99 of the blocks' times: a bin of the cycle has no window on the first or the last day so far
+pending  no latency drift: p99 of the commits' times: a bin of the cycle has no window on the first or the last day so far
+holds    no latency drift: the load was held: the fewest blocks of a window 99.8% of its schedule (at least 95%)
+pending  no leak: resident memory: rise 9.5 MiB with the cycle taken out, at most 64.0 MiB (median 391.0 MiB); the most of a window after the first day above the first day's most, in bin 10 of 36, 6.9 MiB, at most 64.0 MiB
+pending  no leak: descriptors: the least headroom under the bound of the files 51; rise -0.1 with the cycle taken out, at most 16.7 (median 167.0); the most of a window after the first day above the first day's most, in bin 32 of 36, 1.0, at most 16.7
+holds    no leak: threads: the most 5, the warm-up's most 5
+verdict: FAIL

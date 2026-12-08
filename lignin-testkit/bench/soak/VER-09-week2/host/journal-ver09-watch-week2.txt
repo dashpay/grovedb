@@ -1,0 +1,14 @@
+2026-12-05T22:07:42.343040+00:00 lignin-VER-09-week2 systemd[1]: Started ver09-watch-week2.service - /usr/bin/python3 /root/watch.py /root/soak/week2 /root/diag/week2 21600 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28 "".
+2026-12-06T06:24:52.827531+00:00 lignin-VER-09-week2 systemd[1]: Stopping ver09-watch-week2.service - /usr/bin/python3 /root/watch.py /root/soak/week2 /root/diag/week2 21600 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28 ""...
+2026-12-06T06:24:52.831393+00:00 lignin-VER-09-week2 systemd[1]: ver09-watch-week2.service: Deactivated successfully.
+2026-12-06T06:24:52.831669+00:00 lignin-VER-09-week2 systemd[1]: Stopped ver09-watch-week2.service - /usr/bin/python3 /root/watch.py /root/soak/week2 /root/diag/week2 21600 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28 "".
+2026-12-06T06:24:52.831718+00:00 lignin-VER-09-week2 systemd[1]: ver09-watch-week2.service: Consumed 8.363s CPU time, 23.6M memory peak, 0B memory swap peak.
+2026-12-06T06:24:52.834686+00:00 lignin-VER-09-week2 systemd[1]: Started ver09-watch-week2.service - /usr/bin/python3 /root/watch.py /root/soak/week2 /root/diag/week2 21600 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28 "".
+2026-12-08T04:02:54.477000+00:00 lignin-VER-09-week2 systemd[1]: Stopping ver09-watch-week2.service - /usr/bin/python3 /root/watch.py /root/soak/week2 /root/diag/week2 21600 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28 ""...
+2026-12-08T04:02:54.477949+00:00 lignin-VER-09-week2 systemd[1]: ver09-watch-week2.service: Deactivated successfully.
+2026-12-08T04:02:54.478202+00:00 lignin-VER-09-week2 systemd[1]: Stopped ver09-watch-week2.service - /usr/bin/python3 /root/watch.py /root/soak/week2 /root/diag/week2 21600 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28 "".
+2026-12-08T04:02:54.478424+00:00 lignin-VER-09-week2 systemd[1]: ver09-watch-week2.service: Consumed 51.569s CPU time, 6.4M memory peak, 0B memory swap peak.
+2026-12-08T04:02:54.482489+00:00 lignin-VER-09-week2 systemd[1]: ver09-watch-week2.service: Failed to open /run/systemd/transient/ver09-watch-week2.service: No such file or directory
+2026-12-08T04:02:54.482836+00:00 lignin-VER-09-week2 systemd[1]: ver09-watch-week2.service: Failed to open /run/systemd/transient/ver09-watch-week2.service: No such file or directory
+2026-12-08T04:02:54.487225+00:00 lignin-VER-09-week2 systemd[1]: ver09-watch-week2.service: Failed to open /run/systemd/transient/ver09-watch-week2.service: No such file or directory
+2026-12-08T04:02:54.487453+00:00 lignin-VER-09-week2 systemd[1]: ver09-watch-week2.service: Failed to open /run/systemd/transient/ver09-watch-week2.service: No such file or directory

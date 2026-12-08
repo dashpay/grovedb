@@ -1,0 +1,9 @@
+checked the still store, after the close, every hash made again by Merk's rules
+sound: every rule holds
+19367 tree pages with 2020007 cells: 2020007 of 20008 Merks in use, 0 left by 0 dropped Merks
+274 flat pages with 60031 records, 0 more pages left by range deletes; 0 entries below dropped Merks
+20006 hosted roots followed, the hashes of 2020007 cells recomputed
+1000001 values in 96 value-log files, 0 pending
+page ids: 19641 live, 0 retired, 0 private, 505 free below the highest used
+96292 links of the page table name 96292 blocks of 339470440 bytes in 58 segments
+checked in 6.25 s: pages 1.24, flat trees 0.10, Merks 4.46, census 0.00, segments 0.46

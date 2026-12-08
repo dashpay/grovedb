@@ -1,0 +1,3 @@
+fdatasync of a 4 KiB append, 200 runs: median 0.783 ms, range 0.458 to 4.327 ms
+fdatasync of a 4 KiB append, 200 runs: median 0.880 ms, range 0.372 to 4.011 ms
+fdatasync of a 4 KiB append, 200 runs: median 0.419 ms, range 0.368 to 9.049 ms
