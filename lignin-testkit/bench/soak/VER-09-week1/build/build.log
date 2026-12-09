@@ -1,0 +1,184 @@
+   Compiling libc v0.2.191
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling cfg-if v1.0.5
+   Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
+   Compiling pkg-config v0.3.34
+   Compiling arrayvec v0.7.8
+   Compiling syn v2.0.119
+   Compiling syn v3.0.10
+   Compiling jobserver v0.1.35
+   Compiling glob v0.3.4
+   Compiling cc v1.11.3
+   Compiling serde_core v1.0.229
+   Compiling clang-sys v1.9.1
+   Compiling spin v0.9.9
+   Compiling either v1.19.0
+   Compiling lazy_static v1.5.1
+   Compiling regex-syntax v0.8.12
+   Compiling hex v0.4.3
+   Compiling minimal-lexical v0.2.1
+   Compiling rustix v1.1.6
+   Compiling serde v1.0.229
+   Compiling thiserror v2.0.21
+   Compiling memchr v2.8.3
+   Compiling regex-automata v0.4.19
+   Compiling nom v7.1.3
+   Compiling libloading v0.8.9
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling once_cell v1.21.4
+   Compiling bindgen v0.72.1
+   Compiling version_check v0.9.5
+   Compiling bitflags v2.13.2
+   Compiling linux-raw-sys v0.12.1
+   Compiling subtle v2.6.1
+   Compiling vcpkg v0.2.15
+   Compiling rustversion v1.0.23
+   Compiling generic-array v0.14.7
+   Compiling itertools v0.13.0
+   Compiling libz-sys v1.1.33
+   Compiling cexpr v0.6.0
+   Compiling regex v1.13.2
+   Compiling bzip2-sys v0.1.13+1.0.8
+   Compiling lz4-sys v1.11.1+lz4-1.10.0
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling getrandom v0.2.17
+   Compiling shlex v1.3.0
+   Compiling rustc-hash v2.1.3
+   Compiling rand_core v0.6.4
+   Compiling getrandom v0.4.3
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling rustflags v0.1.7
+   Compiling radium v0.7.0
+   Compiling librocksdb-sys v0.19.0+11.8.1
+   Compiling constant_time_eq v0.6.2
+   Compiling cpufeatures v0.3.1
+   Compiling tap v1.0.1
+   Compiling wyz v0.5.1
+   Compiling intmap v3.1.3
+   Compiling blake3 v1.8.8
+   Compiling zerocopy v0.8.66
+   Compiling integer-encoding v4.1.0
+   Compiling syn v1.0.109
+   Compiling autocfg v1.5.1
+   Compiling byteorder v1.5.0
+   Compiling funty v2.0.0
+   Compiling heck v0.5.0
+   Compiling strum_macros v0.28.0
+   Compiling grovedb-costs v7.0.0 (/root/w/a8a6b8db8/costs)
+   Compiling bitvec v1.1.1
+   Compiling crypto-common v0.1.7
+   Compiling itertools v0.14.0
+   Compiling fastrand v2.5.0
+   Compiling virtue v0.0.18
+   Compiling thiserror v1.0.69
+   Compiling grovedb-bincode-derive v2.1.0
+   Compiling tempfile v3.27.0
+   Compiling grovedb-visualize v7.0.0 (/root/w/a8a6b8db8/visualize)
+   Compiling strum v0.28.0
+   Compiling ff v0.13.1
+   Compiling thiserror-impl v1.0.69
+   Compiling zeroize_derive v1.5.0
+   Compiling grovedb-path v7.0.0 (/root/w/a8a6b8db8/path)
+   Compiling num_cpus v1.17.0
+   Compiling crossbeam-utils v0.8.23
+   Compiling memuse v0.2.2
+   Compiling constant_time_eq v0.4.2
+   Compiling unty v0.0.4
+   Compiling semver v1.0.28
+   Compiling rustc_version v0.4.1
+   Compiling grovedb-bincode v2.1.0
+   Compiling blake2b_simd v1.0.5
+   Compiling ppv-lite86 v0.2.21
+   Compiling ed-derive v0.2.3
+   Compiling zeroize v1.9.2
+   Compiling versioned-feature-core v1.0.0
+   Compiling hashbrown v0.17.2
+   Compiling crossbeam-epoch v0.9.21
+   Compiling equivalent v1.0.3
+   Compiling ed v0.2.2
+   Compiling grovedb-version v7.0.0 (/root/w/a8a6b8db8/grovedb-version)
+   Compiling rand_chacha v0.3.1
+   Compiling indexmap v2.14.2
+   Compiling crc32c v0.6.9
+   Compiling group v0.13.0
+   Compiling inout v0.1.4
+   Compiling static_assertions v1.1.0
+   Compiling crossbeam-deque v0.8.8
+   Compiling cipher v0.4.4
+   Compiling rand v0.8.8
+   Compiling rayon-core v1.13.0
+   Compiling num-traits v0.2.19
+   Compiling lz4_flex v0.14.2
+   Compiling cpufeatures v0.2.17
+   Compiling pasta_curves v0.5.2
+   Compiling lignin-format v7.0.0 (/root/w/a8a6b8db8/lignin-format)
+   Compiling indexmap v1.9.3
+   Compiling lignin-io v7.0.0 (/root/w/a8a6b8db8/lignin-io)
+   Compiling crunchy v0.2.4
+   Compiling lignin-store v7.0.0 (/root/w/a8a6b8db8/lignin-store)
+   Compiling rayon v1.12.0
+   Compiling universal-hash v0.5.1
+   Compiling tracing-core v0.1.36
+   Compiling tracing-attributes v0.1.31
+   Compiling opaque-debug v0.3.1
+   Compiling pin-project-lite v0.2.18
+   Compiling hashbrown v0.12.3
+   Compiling libm v0.2.16
+   Compiling tracing v0.1.44
+   Compiling poly1305 v0.8.0
+   Compiling maybe-rayon v0.1.1
+   Compiling num-integer v0.1.47
+   Compiling lignin-tree v7.0.0 (/root/w/a8a6b8db8/lignin-tree)
+   Compiling chacha20 v0.9.1
+   Compiling bls12_381 v0.8.0
+   Compiling aead v0.5.2
+   Compiling chacha20 v0.10.2
+   Compiling halo2_legacy_pdqsort v0.1.0
+   Compiling grovedb-merk v7.0.0 (/root/w/a8a6b8db8/merk)
+   Compiling halo2_proofs v0.3.5
+   Compiling lignindb v7.0.0 (/root/w/a8a6b8db8/lignindb)
+   Compiling rand v0.10.4
+   Compiling chacha20poly1305 v0.10.1
+   Compiling jubjub v0.10.0
+   Compiling uint v0.9.5
+   Compiling num-bigint v0.4.8
+   Compiling sinsemilla v0.1.0
+   Compiling halo2_poseidon v0.1.0
+   Compiling cbc v0.1.2
+   Compiling zcash_spec v0.2.1
+   Compiling colored v3.1.1
+   Compiling bech32 v0.11.1
+   Compiling halo2_gadgets v0.5.0
+   Compiling zip32 v0.2.1
+   Compiling fpe v0.6.1
+   Compiling reddsa v0.5.2
+   Compiling zcash_note_encryption v0.4.1 (https://github.com/dashpay/zcash_note_encryption?rev=9f7e93d#9f7e93d4)
+   Compiling aes v0.8.4
+   Compiling getset v0.1.7
+   Compiling visibility v0.1.1
+   Compiling incrementalmerkletree v0.8.2
+   Compiling corez v0.1.1
+   Compiling zmij v1.0.23
+   Compiling nonempty v0.11.0
+   Compiling serde_json v1.0.154
+   Compiling grovedb v7.0.0 (/root/w/a8a6b8db8/grovedb)
+   Compiling lignin-testkit v7.0.0 (/root/w/a8a6b8db8/lignin-testkit)
+   Compiling orchard v0.14.0 (https://github.com/dashpay/orchard.git?tag=dashified-0.14.1#38ac9c19)
+   Compiling itoa v1.0.19
+   Compiling grovedb-epoch-based-storage-flags v7.0.0 (/root/w/a8a6b8db8/grovedb-epoch-based-storage-flags)
+   Compiling rocksdb v0.25.0
+   Compiling grovedb-storage v7.0.0 (/root/w/a8a6b8db8/storage)
+   Compiling grovedb-query v7.0.0 (/root/w/a8a6b8db8/grovedb-query)
+   Compiling grovedb-merkle-mountain-range v7.0.0 (/root/w/a8a6b8db8/grovedb-merkle-mountain-range)
+   Compiling grovedb-dense-fixed-sized-merkle-tree v7.0.0 (/root/w/a8a6b8db8/grovedb-dense-fixed-sized-merkle-tree)
+   Compiling grovedb-element v7.0.0 (/root/w/a8a6b8db8/grovedb-element)
+   Compiling grovedb-bulk-append-tree v7.0.0 (/root/w/a8a6b8db8/grovedb-bulk-append-tree)
+   Compiling grovedb-private-document-store v7.0.0 (/root/w/a8a6b8db8/grovedb-private-document-store)
+   Compiling grovedb-commitment-tree v7.0.0 (/root/w/a8a6b8db8/grovedb-commitment-tree)
+   Compiling lignin-tools v7.0.0 (/root/w/a8a6b8db8/lignin-tools)
+    Finished `release` profile [optimized] target(s) in 13m 53s

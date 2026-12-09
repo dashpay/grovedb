@@ -1,0 +1,8 @@
+{
+  "result": "done",
+  "cause": "duration",
+  "verified": true,
+  "reason": "the duration of 604800s is reached; the store was opened again at the same root hash, closed and verified sound in 7 s",
+  "at_unix": 1796402601,
+  "windows": 1008
+}

@@ -1,0 +1,7 @@
+Fri Nov 27 16:09:17 UTC 2026
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 404 filtered out; finished in 22.84s
+TESTKIT rc=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 990 filtered out; finished in 0.02s
+LIGNINDB rc=0
+Fri Nov 27 16:21:39 UTC 2026
+TESTS-DONE

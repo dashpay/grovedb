@@ -1,0 +1,55 @@
+{
+  "at_s": 604790.031160985,
+  "dead_percent": 15.525665109474737,
+  "segment_bytes": 401787766,
+  "segment_live_bytes": 339468351,
+  "pinned_bytes": 0,
+  "retired_bytes": 7630544,
+  "value_bytes": 559770472,
+  "value_live_bytes": 459000347,
+  "value_waiting_bytes": 0,
+  "value_dead_percent": 18.00204370194075,
+  "dirs": {
+    "checkpoints": {
+      "files": 476,
+      "bytes": 2922498361
+    },
+    "other": {
+      "files": 2,
+      "bytes": 2628
+    },
+    "seg": {
+      "files": 64,
+      "bytes": 402831389
+    },
+    "table": {
+      "files": 1,
+      "bytes": 2691950
+    },
+    "val": {
+      "files": 95,
+      "bytes": 559772372
+    },
+    "wal": {
+      "files": 1,
+      "bytes": 1200446
+    }
+  },
+  "disk_bytes": 3634663424,
+  "rss_bytes": 523931648,
+  "fds": 169,
+  "threads": 5,
+  "log_held": 1194528,
+  "unwritten": 1142,
+  "pool_held": 268409960,
+  "pins": 1,
+  "guards": 0,
+  "directories": 1,
+  "room_waits": 180,
+  "checkpoints_put_off": 1906,
+  "checkpoints_failed": 0,
+  "segment_syncs_failed": 0,
+  "log_bytes": 450126141897,
+  "flush_bytes": 2831386792353,
+  "cleaner_bytes": 3975108547112
+}
