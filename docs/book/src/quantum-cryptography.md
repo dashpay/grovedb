@@ -442,8 +442,15 @@ Published address, change, and dummy notes:
   tag   = 16 random bytes
 ```
 
-The sender uses each `n` once and moves on. The recipient keeps, for each
-counterparty key, the tags of a window of upcoming `n` in a lookup table:
+The sender uses each `n` once and moves on. Both sides work to one window
+size `W`, a constant of the protocol:
+
+- The sender never uses an `n` that is `W` or more past the highest `n` it has
+  seen stored.
+- The recipient keeps, for each counterparty key, the tags up to `W` past the
+  highest `n` that decrypted, in a lookup table.
+
+Every tag an honest sender can use is therefore in the recipient's table.
 
 ```text
 For each stored note:
@@ -460,13 +467,13 @@ Rules the design depends on:
 
 - **Every note carries a tag.** A note without one would stand out. A payment
   to a published address, change and dummy notes carry random bytes.
-- **A tag is used once.** Two notes with the same tag are visibly related.
+- **A tag is used once.** Two notes with the same tag look related.
 - **A hit that does not decrypt changes nothing.** Anyone can copy a tag it
   has seen onto a note of its own, so only a note that decrypts moves the
   window. The table keeps the tags already used, so a note that repeats one is
   still found.
-- **A note beyond the window is missed** until the wallet rescans with a wider
-  one. The window has to be larger than any gap a sender can leave.
+- **A note beyond the window is missed.** That is why the sender's bound and
+  the recipient's table use the same `W`.
 - **Wallets match tags locally.** A wallet that asks a server for the notes
   with given tags tells that server which notes are its own.
 - **A counterparty address goes to one counterparty.** Whoever holds it can
@@ -477,18 +484,22 @@ Rules the design depends on:
   ciphertexts are today, so neither can be changed in transit.
 
 A sender restored from its seed has no record of the `n` it used. It computes
-`tag_0, tag_1, ...` for the address, finds the highest `n` among the stored
-notes, and continues a fixed margin past it. The margin is needed because a
-transaction sent before the restore may still be pending, and its tag is not
-visible yet. The recipient's window has to cover that margin.
+`tag_0, tag_1, ...` for the address and looks for each among the stored notes.
+The search ends after `W` counters in a row with no stored tag: the sender's
+bound means no gap between two stored tags can be that long. The sender then
+continues a fixed margin past the highest `n` it found. The margin is needed
+because a transaction sent before the restore may still be pending, and its tag
+is not visible yet. The margin is at most `W - 2`, which keeps the sender inside
+its bound.
 
 This does not rule out every repeat. Two devices of one sender that pay the
 same counterparty at the same moment can choose the same `n`, and so can a
 restored sender with more transactions pending than the margin allows. A
-repeated tag does not lose a payment: the recipient finds both notes. It shows
-an observer that the two notes are related, same sender and same counterparty,
-without showing who they are. A tag bound to the note, described under the
-alternatives, cannot repeat.
+repeated tag does not lose a payment: the recipient finds both notes. To an
+observer it suggests that the two notes are related, same sender and same
+counterparty, without showing who they are. It is not proof, because anyone can
+copy a tag it has seen onto a note of its own. A tag bound to the note,
+described under the alternatives, cannot repeat.
 
 The tag is the 16-byte field of the stored record shown under Size Impact.
 
@@ -568,9 +579,8 @@ public profile is a published address.
 
 - The anonymity of ML-KEM ciphertexts under FIPS 203, as noted above.
 - Whether the tag follows a counter or is bound to the note. With a counter:
-  how a sender with several devices avoids using one `n` twice, and how large
-  the margin after a restore has to be.
-- The tag size and the window size.
+  how a sender with several devices avoids using one `n` twice.
+- The tag size, the window size `W` and the margin after a restore.
 - What a watch-only device is given: `kem_root` and the contexts, or only the
   seeds of some keys.
 - The domain separators.
