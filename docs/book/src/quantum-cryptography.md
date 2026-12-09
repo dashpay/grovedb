@@ -283,8 +283,15 @@ for KEM combiners using a PRF (BLAKE2b qualifies), and independently by the
 For the attack described earlier this means that recovering `ivk` from an
 address no longer opens anything: `K_enc` also needs `ss_pq`, and that needs the
 decapsulation key. Handing out or publishing an address stops being a
-retroactive risk for notes created under the hybrid scheme. Notes stored before
-it stay as exposed as they were.
+retroactive risk to the contents of notes created under the hybrid scheme.
+
+One exposure remains, and it concerns when notes were sent, not what they hold.
+An address made for a single counterparty lets whoever obtains it, at any later
+time, compute its tags and see which stored notes were sent to it (see
+[Addresses, Linkability and Note Detection](#addresses-linkability-and-note-detection)).
+A published address does not have this exposure.
+
+Notes stored before the hybrid scheme stay as exposed as they were.
 
 ### Size Impact
 
@@ -368,8 +375,12 @@ ML-KEM key because they all derive from the spending key deterministically.
 Wallet recovery works as before, provided each `context` can be recomputed.
 
 **Viewing keys.** A device that only watches for payments needs `kem_root`, 32
-bytes, next to the incoming viewing key. From it the device rebuilds every
-decapsulation key.
+bytes, next to the incoming viewing key. From it the device rebuilds the
+account's decapsulation key. For a counterparty key it also needs that
+counterparty's `context`: either it can read the data the wallet computes
+`context` from, or the wallet hands it the contexts. Without a `context` the
+device cannot derive that counterparty's key or tags, and does not see those
+payments.
 
 ### Addresses, Linkability and Note Detection
 
@@ -436,13 +447,12 @@ counterparty key, the tags of a window of upcoming `n` in a lookup table:
 
 ```text
 For each stored note:
+  ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
   1. Look the tag up. On a hit the table names the counterparty key:
-       ss_ecdh = [ivk] * epk
-       ss_pq   = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
+       ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
        decrypt; on success extend that counterparty's window.
   2. With no hit, or if that did not decrypt, try the account's key:
-       ss_ecdh = [ivk] * epk
-       ss_pq   = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
+       ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
        decrypt.
 ```
 
@@ -466,9 +476,19 @@ Rules the design depends on:
 - **The tag and `ct_pq` are covered by the bundle's signature hash**, as the
   ciphertexts are today, so neither can be changed in transit.
 
-A sender restored from its seed finds its next `n` without any stored state: it
-computes `tag_0, tag_1, ...` for the address and looks for them among the stored
-notes.
+A sender restored from its seed has no record of the `n` it used. It computes
+`tag_0, tag_1, ...` for the address, finds the highest `n` among the stored
+notes, and continues a fixed margin past it. The margin is needed because a
+transaction sent before the restore may still be pending, and its tag is not
+visible yet. The recipient's window has to cover that margin.
+
+This does not rule out every repeat. Two devices of one sender that pay the
+same counterparty at the same moment can choose the same `n`, and so can a
+restored sender with more transactions pending than the margin allows. A
+repeated tag does not lose a payment: the recipient finds both notes. It shows
+an observer that the two notes are related, same sender and same counterparty,
+without showing who they are. A tag bound to the note, described under the
+alternatives, cannot repeat.
 
 The tag is the 16-byte field of the stored record shown under Size Impact.
 
@@ -496,7 +516,10 @@ They are arithmetic on estimates, not measurements.
 | Key per counterparty without tags, 50 counterparties | 1 ECDH + 50 Decaps | ~3.5 min |
 | Account per counterparty without tags, 50 counterparties | 50 ECDH + 50 Decaps | ~12 min |
 
-With tags the number of counterparties does not enter the cost.
+With tags the number of counterparties does not enter the cost. The row counts
+one decapsulation per note. A note that copies a known tag without decrypting
+costs one more, about 40 us, because the wallet then tries the account's key as
+well; the ECDH is not repeated. Whoever does this pays for a note each time.
 
 #### Alternatives considered
 
@@ -508,6 +531,21 @@ With tags the number of counterparties does not enter the cost.
   key material, needs tags or one trial decryption per account, and a payment
   that draws on notes received from two counterparties needs two spending keys
   in one bundle.
+- **A tag bound to the note, not to a counter.**
+  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, with the `rho`
+  of the note itself, which is stored next to it. A `rho` is the nullifier
+  revealed by the note's action, so it does not repeat as long as the pool
+  records the nullifier of every action, including the dummy spends of
+  outputs-only bundles (Dash Platform does from protocol version 14). The
+  sender then keeps no counter, a tag cannot occur twice, and a tag copied onto
+  another note matches nothing. The price is that the recipient can no longer
+  look a tag up:
+  for every stored note it computes one hash per counterparty key. At the
+  ~0.5 us per BLAKE2b that the next section assumes, that is ~25 us per note
+  for 50 counterparties and ~500 us for 1,000, against ~141 us for the trial
+  decryption. The counter keeps scanning independent of the number of
+  counterparties; the note-bound tag keeps the sender stateless and rules out
+  repeats.
 - **Several encapsulation keys for one decapsulation key.** This would be true
   diversification. ML-KEM as standardized does not offer it, and we found no
   published construction, so the design does not rely on one.
@@ -529,9 +567,12 @@ public profile is a published address.
 #### Open questions
 
 - The anonymity of ML-KEM ciphertexts under FIPS 203, as noted above.
-- How a sender with several devices avoids using one `n` twice.
+- Whether the tag follows a counter or is bound to the note. With a counter:
+  how a sender with several devices avoids using one `n` twice, and how large
+  the margin after a restore has to be.
 - The tag size and the window size.
-- What a watch-only device is given: `kem_root`, or only some of the seeds.
+- What a watch-only device is given: `kem_root` and the contexts, or only the
+  seeds of some keys.
 - The domain separators.
 
 None of this has been reviewed by a cryptographer yet.
