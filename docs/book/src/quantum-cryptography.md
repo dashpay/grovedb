@@ -445,12 +445,15 @@ Published address, change, and dummy notes:
 The sender uses each `n` once and moves on. Both sides work to one window
 size `W`, a constant of the protocol:
 
-- The sender never uses an `n` that is `W` or more past the highest `n` it has
-  seen stored.
+- The sender never uses an `n` that is `W` or more past the highest `n` of its
+  own stored notes. A stored note is the sender's own when its `out_ciphertext`
+  opens under the sender's outgoing viewing key; a matching tag is not enough,
+  because anyone can copy a tag.
 - The recipient keeps, for each counterparty key, the tags up to `W` past the
   highest `n` that decrypted, in a lookup table.
 
-Every tag an honest sender can use is therefore in the recipient's table.
+Both sides count the same notes, so every tag an honest sender can use is in
+the recipient's table.
 
 ```text
 For each stored note:
@@ -467,7 +470,9 @@ Rules the design depends on:
 
 - **Every note carries a tag.** A note without one would stand out. A payment
   to a published address, change and dummy notes carry random bytes.
-- **A tag is used once.** Two notes with the same tag look related.
+- **A sender uses a tag once.** Two notes with the same tag look related. This
+  is an obligation on the sender that nothing enforces, and a counter cannot
+  always keep it; the cases are listed below.
 - **A hit that does not decrypt changes nothing.** Anyone can copy a tag it
   has seen onto a note of its own, so only a note that decrypts moves the
   window. The table keeps the tags already used, so a note that repeats one is
@@ -484,18 +489,25 @@ Rules the design depends on:
   ciphertexts are today, so neither can be changed in transit.
 
 A sender restored from its seed has no record of the `n` it used. It computes
-`tag_0, tag_1, ...` for the address and looks for each among the stored notes.
-The search ends after `W` counters in a row with no stored tag: the sender's
-bound means no gap between two stored tags can be that long. The sender then
-continues a fixed margin past the highest `n` it found. The margin is needed
-because a transaction sent before the restore may still be pending, and its tag
-is not visible yet. The margin is at most `W - 2`, which keeps the sender inside
-its bound.
+`tag_0, tag_1, ...` for the address and looks for each among the stored notes,
+counting a note only when it is its own. The search ends after `W` counters in
+a row without one: the sender's bound means no gap between two of its stored
+notes can be that long. The sender then continues a fixed margin past the
+highest `n` it found. The margin is needed because a transaction sent before
+the restore may still be pending, and its tag is not visible yet. The margin is
+at most `W - 2`, which keeps the sender inside its bound.
 
-This does not rule out every repeat. Two devices of one sender that pay the
-same counterparty at the same moment can choose the same `n`, and so can a
-restored sender with more transactions pending than the margin allows. A
-repeated tag does not lose a payment: the recipient finds both notes. To an
+A counter cannot rule out every repeat. The same `n` is chosen twice when:
+
+- two devices of one sender pay the same counterparty while the payment of one
+  is still pending, or not yet seen by the other;
+- a restored sender had more transactions pending than the margin allows;
+- a sender is restored a second time, or on a second device, while a payment
+  made since the first restore is still pending. The search finds the same
+  highest `n` and the fixed margin leads to the same choice, so one pending
+  payment is enough.
+
+A repeated tag does not lose a payment: the recipient finds both notes. To an
 observer it suggests that the two notes are related, same sender and same
 counterparty, without showing who they are. It is not proof, because anyone can
 copy a tag it has seen onto a note of its own. A tag bound to the note,
@@ -507,7 +519,7 @@ The tag is the 16-byte field of the stored record shown under Size Impact.
 
 | Who | What it learns |
 |-----|----------------|
-| Chain observer | Nothing. A tag looks random, and the ciphertext does not identify its key (subject to the anonymity proof above) |
+| Chain observer | Nothing from a single note: a tag looks random, and the ciphertext does not identify its key (subject to the anonymity proof above). Two notes with the same tag suggest that they are related |
 | A counterparty | Which notes were sent to the address it was given: its own payments |
 | Someone else who obtains a counterparty address | Which notes were sent to that address, and when. Not their contents |
 | Two counterparties comparing their addresses | Nothing, classically. A quantum adversary links them through `ivk`, as it does today |
