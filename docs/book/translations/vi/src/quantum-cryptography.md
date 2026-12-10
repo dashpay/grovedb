@@ -275,7 +275,7 @@ SpendingKey (sk) [32 bytes]
 
 **Không cần thay đổi sao lưu.** Cụm từ hạt giống 24 từ hiện tại bao gồm mọi khóa ML-KEM vì tất cả chúng đều được dẫn xuất tất định từ khóa chi tiêu. Khôi phục ví hoạt động như trước, miễn là mỗi `context` có thể được tính lại.
 
-**Khóa xem.** Một thiết bị chỉ theo dõi các khoản thanh toán cần `kem_root`, 32 byte, bên cạnh khóa xem đến. Từ đó thiết bị dựng lại khóa giải đóng gói của tài khoản. Với một khóa đối tác, nó còn cần `context` của đối tác đó: hoặc nó đọc được dữ liệu mà ví dùng để tính `context`, hoặc ví giao các context cho nó. Không có `context`, thiết bị không thể dẫn xuất khóa hay thẻ của đối tác đó, và không thấy các khoản thanh toán đó.
+**Khóa xem.** Một thiết bị chỉ theo dõi các khoản thanh toán cần `kem_root`, 32 byte, bên cạnh khóa xem đến. Từ `kem_root` thiết bị dựng lại khóa giải đóng gói của tài khoản. Với một khóa đối tác, nó còn cần `context` của đối tác đó: hoặc nó đọc được dữ liệu mà ví dùng để tính `context`, hoặc ví giao các context cho nó. Không có `context`, thiết bị không thể dẫn xuất khóa hay thẻ của đối tác đó, và không thấy các khoản thanh toán đó.
 
 ### Địa chỉ, khả năng liên kết và phát hiện ghi chú {#addresses-linkability-and-note-detection}
 
@@ -302,7 +302,7 @@ Một địa chỉ mang khóa ML-KEM riêng của nó, và khóa phụ thuộc v
 
 Tiền thối được gửi đến một địa chỉ của chính ví dưới khóa của tài khoản, và được tìm thấy bằng cùng phép giải mã thử.
 
-Hai địa chỉ đối tác của một tài khoản không chia sẻ gì có thể so sánh: các `pk_d` của chúng không thể liên kết như hiện nay, và các `ek_pq` của chúng là các khóa độc lập. Định dạng địa chỉ có cùng 1,227 byte cho mọi loại. Kiểu địa chỉ cho biết nó thuộc loại nào, vì người gửi xử lý thẻ khác nhau.
+Hai địa chỉ đối tác của một tài khoản, được tạo cho các context khác nhau, không chia sẻ gì có thể so sánh: các `pk_d` của chúng không thể liên kết như hiện nay, và các `ek_pq` của chúng là các khóa độc lập. Hai địa chỉ được tạo cho cùng một `context` mang cùng một `ek_pq`, đó là lý do một `context` đặt tên cho một mối quan hệ và không bao giờ được dùng lại cho mối quan hệ khác. Định dạng địa chỉ có cùng 1,227 byte cho mọi loại. Kiểu địa chỉ cho biết nó thuộc loại nào, vì người gửi xử lý thẻ khác nhau.
 
 Các khóa độc lập có một cái giá: không có khóa giải đóng gói đơn lẻ nào mở được mọi ghi chú, nên ví phải biết một ghi chú được tạo cho khóa nào trước khi thử. Đó là mục đích của thẻ.
 
@@ -322,7 +322,7 @@ Người gửi dùng mỗi `n` một lần rồi chuyển sang giá trị tiếp
 - Người gửi không bao giờ dùng một `n` vượt quá `n` cao nhất trong các ghi chú đã lưu của chính nó từ `W` trở lên. Một ghi chú đã lưu là của chính người gửi khi `out_ciphertext` của nó mở được dưới khóa xem đi của người gửi; một thẻ khớp là không đủ, vì bất kỳ ai cũng có thể sao chép một thẻ.
 - Người nhận giữ, cho mỗi khóa đối tác, các thẻ đến `W` vượt quá `n` cao nhất đã giải mã được, trong một bảng tra cứu.
 
-Cả hai bên đếm cùng những ghi chú, nên mọi thẻ mà một người gửi trung thực có thể dùng đều có trong bảng của người nhận.
+Người nhận giải mã mọi ghi chú mà người gửi đếm, và có thể nhiều hơn, vì bất kỳ ai khác nắm giữ địa chỉ cũng có thể thanh toán đến nó và người gửi không đếm những ghi chú đó. Do đó `n` cao nhất mà người nhận đã giải mã không bao giờ thấp hơn của người gửi, nên mọi thẻ mà một người gửi trung thực có thể dùng đều có trong bảng của người nhận, miễn là người nhận đọc các ghi chú đã lưu theo thứ tự (xem các quy tắc bên dưới).
 
 ```text
 For each stored note:
@@ -341,6 +341,7 @@ Các quy tắc mà thiết kế phụ thuộc vào:
 - **Người gửi dùng một thẻ một lần.** Hai ghi chú có cùng thẻ trông có liên quan. Đây là nghĩa vụ của người gửi mà không gì cưỡng chế, và một bộ đếm không phải lúc nào cũng giữ được nó; các trường hợp được liệt kê bên dưới.
 - **Một lần khớp mà không giải mã được không thay đổi gì.** Bất kỳ ai cũng có thể sao chép một thẻ đã thấy lên một ghi chú của chính mình, nên chỉ một ghi chú giải mã được mới dịch chuyển cửa sổ. Bảng giữ lại các thẻ đã dùng, nên một ghi chú lặp lại một thẻ vẫn được tìm thấy.
 - **Một ghi chú vượt ngoài cửa sổ sẽ bị bỏ sót.** Đó là lý do giới hạn của người gửi và bảng của người nhận dùng cùng `W`.
+- **Người nhận đọc các ghi chú đã lưu theo thứ tự chúng được lưu.** Giới hạn của người gửi chỉ đếm các ghi chú đã được lưu, nên ghi chú cho phép một `n` cao hơn luôn được lưu trước ghi chú dùng `n` đó. Một ví quét theo thứ tự khác, chẳng hạn mới nhất trước, phải thử lại các ghi chú nó chưa mở được mỗi khi một cửa sổ dịch chuyển.
 - **Ví so khớp thẻ cục bộ.** Một ví hỏi máy chủ về các ghi chú có những thẻ cho trước sẽ cho máy chủ đó biết những ghi chú nào là của nó.
 - **Một địa chỉ đối tác chỉ đưa cho một đối tác.** Bất kỳ ai nắm giữ nó đều có thể tính các thẻ của nó và do đó nhận ra mọi khoản thanh toán đến nó.
 - **Một địa chỉ đối tác được truyền qua một kênh hậu lượng tử.** Ai đọc được nó trên đường truyền cũng biết các thẻ của nó.

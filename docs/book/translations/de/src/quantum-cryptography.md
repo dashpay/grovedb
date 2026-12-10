@@ -395,8 +395,8 @@ Ausgabenschluessel abgeleitet werden. Die Wallet-Wiederherstellung funktioniert 
 zuvor, sofern jeder `context` erneut berechnet werden kann.
 
 **Betrachtungsschluessel.** Ein Geraet, das nur auf Zahlungen achtet, braucht
-`kem_root`, 32 Bytes, neben dem eingehenden Betrachtungsschluessel. Daraus baut das
-Geraet den Dekapselungsschluessel des Kontos neu auf. Fuer einen
+`kem_root`, 32 Bytes, neben dem eingehenden Betrachtungsschluessel. Aus `kem_root`
+baut das Geraet den Dekapselungsschluessel des Kontos neu auf. Fuer einen
 Gegenpartei-Schluessel braucht es ausserdem den `context` dieser Gegenpartei:
 Entweder kann es die Daten lesen, aus denen die Wallet `context` berechnet, oder die
 Wallet uebergibt ihm die Kontexte. Ohne einen `context` kann das Geraet den Schluessel
@@ -445,10 +445,13 @@ ab, fuer wen die Adresse bestimmt ist.
 Wechselgeld geht an eine eigene Adresse der Wallet unter dem Schluessel des Kontos
 und wird durch dieselbe Probeentschluesselung gefunden.
 
-Zwei Gegenpartei-Adressen eines Kontos teilen nichts, das sich vergleichen liesse:
-Ihre `pk_d` sind wie heute unverknuepfbar, und ihre `ek_pq` sind unabhaengige
-Schluessel. Das Adressformat hat fuer jede Art dieselben 1,227 Bytes. Der Adresstyp
-gibt an, welche Art es ist, weil ein Sender das Tag unterschiedlich behandelt.
+Zwei Gegenpartei-Adressen eines Kontos, die fuer verschiedene Kontexte erstellt
+wurden, teilen nichts, das sich vergleichen liesse: Ihre `pk_d` sind wie heute
+unverknuepfbar, und ihre `ek_pq` sind unabhaengige Schluessel. Zwei Adressen, die
+fuer denselben `context` erstellt wurden, tragen denselben `ek_pq`; deshalb benennt
+ein `context` genau eine Beziehung und wird nie fuer eine andere wiederverwendet. Das
+Adressformat hat fuer jede Art dieselben 1,227 Bytes. Der Adresstyp gibt an, welche
+Art es ist, weil ein Sender das Tag unterschiedlich behandelt.
 
 Unabhaengige Schluessel haben ihren Preis: Kein einzelner Dekapselungsschluessel
 oeffnet jede Note, also muss die Wallet wissen, fuer welchen Schluessel eine Note
@@ -476,8 +479,13 @@ derselben Fenstergroesse `W`, einer Konstante des Protokolls:
 - Der Empfaenger haelt fuer jeden Gegenpartei-Schluessel die Tags bis `W` ueber dem
   hoechsten `n`, das entschluesselt wurde, in einer Nachschlagetabelle.
 
-Beide Seiten zaehlen dieselben Notes, daher steht jedes Tag, das ein ehrlicher Sender
-verwenden kann, in der Tabelle des Empfaengers.
+Der Empfaenger entschluesselt jede Note, die der Sender zaehlt, und moeglicherweise
+mehr, denn jeder andere, der die Adresse besitzt, kann ebenfalls an sie zahlen, und
+diese Notes zaehlt der Sender nicht. Das hoechste `n`, das der Empfaenger
+entschluesselt hat, liegt daher nie unter dem des Senders, also steht jedes Tag, das
+ein ehrlicher Sender verwenden kann, in der Tabelle des Empfaengers, sofern der
+Empfaenger gespeicherte Notes in der Reihenfolge liest, in der sie gespeichert wurden
+(siehe die Regeln unten).
 
 ```text
 Fuer jede gespeicherte Note:
@@ -503,6 +511,12 @@ Regeln, auf denen das Design beruht:
   sodass eine Note, die eines wiederholt, trotzdem gefunden wird.
 - **Eine Note jenseits des Fensters wird verpasst.** Deshalb verwenden die Grenze des
   Senders und die Tabelle des Empfaengers dasselbe `W`.
+- **Der Empfaenger liest gespeicherte Notes in der Reihenfolge, in der sie
+  gespeichert wurden.** Die Grenze des Senders zaehlt nur bereits gespeicherte
+  Notes, daher wird die Note, die ein hoeheres `n` erlaubt, immer vor der Note
+  gespeichert, die es verwendet. Eine Wallet, die in anderer Reihenfolge scannt, zum
+  Beispiel die neuesten zuerst, muss die Notes, die sie nicht oeffnen konnte, jedes
+  Mal erneut versuchen, wenn sich ein Fenster verschiebt.
 - **Wallets gleichen Tags lokal ab.** Eine Wallet, die einen Server nach den Notes mit
   bestimmten Tags fragt, verraet diesem Server, welche Notes ihre eigenen sind.
 - **Eine Gegenpartei-Adresse geht an eine einzige Gegenpartei.** Wer sie besitzt, kann

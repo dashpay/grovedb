@@ -396,12 +396,12 @@ deterministicamente da chave de gasto. A recuperação de carteira funciona como
 antes, desde que cada `context` possa ser recalculado.
 
 **Chaves de visualização.** Um dispositivo que apenas observa pagamentos precisa
-de `kem_root`, 32 bytes, além da chave de visualização de entrada. A partir dela,
-o dispositivo reconstrói a chave de desencapsulação da conta. Para uma chave de
-contraparte precisa também do `context` dessa contraparte: ou consegue ler os
-dados a partir dos quais a carteira calcula `context`, ou a carteira entrega-lhe
-os contextos. Sem um `context`, o dispositivo não consegue derivar a chave nem
-as tags dessa contraparte, e não vê esses pagamentos.
+de `kem_root`, 32 bytes, além da chave de visualização de entrada. A partir de
+`kem_root`, o dispositivo reconstrói a chave de desencapsulação da conta. Para
+uma chave de contraparte precisa também do `context` dessa contraparte: ou
+consegue ler os dados a partir dos quais a carteira calcula `context`, ou a
+carteira entrega-lhe os contextos. Sem um `context`, o dispositivo não consegue
+derivar a chave nem as tags dessa contraparte, e não vê esses pagamentos.
 
 ### Endereços, Vinculabilidade e Deteção de Notas {#addresses-linkability-and-note-detection}
 
@@ -446,11 +446,14 @@ quem é o endereço.
 O troco vai para um endereço da própria carteira sob a chave da conta, e é
 encontrado pela mesma decriptação por tentativa.
 
-Dois endereços de contraparte de uma conta não compartilham nada que possa ser
-comparado: os seus `pk_d` são não vinculáveis tal como hoje, e os seus `ek_pq`
-são chaves independentes. O formato de endereço tem os mesmos 1.227 bytes para
-todos os tipos. O tipo de endereço indica de que tipo se trata, porque um
-remetente trata a tag de forma diferente.
+Dois endereços de contraparte de uma conta, feitos para contextos diferentes,
+não compartilham nada que possa ser comparado: os seus `pk_d` são não
+vinculáveis tal como hoje, e os seus `ek_pq` são chaves independentes. Dois
+endereços feitos para o mesmo `context` transportam o mesmo `ek_pq`, e é por
+isso que um `context` designa uma única relação e nunca é reutilizado para
+outra. O formato de endereço tem os mesmos 1.227 bytes para todos os tipos. O
+tipo de endereço indica de que tipo se trata, porque um remetente trata a tag
+de forma diferente.
 
 Chaves independentes têm um custo: nenhuma chave de desencapsulação única abre
 todas as notas, por isso a carteira tem de saber para que chave uma nota foi
@@ -478,8 +481,12 @@ mesmo tamanho de janela `W`, uma constante do protocolo:
 - O destinatário mantém, para cada chave de contraparte, as tags até `W` acima
   do `n` mais alto que foi decriptado, numa tabela de pesquisa.
 
-Ambos os lados contam as mesmas notas, portanto cada tag que um remetente
-honesto pode usar está na tabela do destinatário.
+O destinatário decripta todas as notas que o remetente conta, e possivelmente
+mais, já que qualquer outra pessoa que detenha o endereço também lhe pode pagar
+e o remetente não conta essas. O `n` mais alto que o destinatário decriptou
+nunca está, portanto, abaixo do do remetente, por isso cada tag que um
+remetente honesto pode usar está na tabela do destinatário, desde que o
+destinatário leia as notas armazenadas por ordem (ver as regras abaixo).
 
 ```text
 For each stored note:
@@ -506,6 +513,12 @@ Regras de que o design depende:
   que repita uma delas continua a ser encontrada.
 - **Uma nota para lá da janela é perdida.** É por isso que o limite do
   remetente e a tabela do destinatário usam o mesmo `W`.
+- **O destinatário lê as notas armazenadas pela ordem em que foram
+  armazenadas.** O limite do remetente conta apenas notas já armazenadas, por
+  isso a nota que permite um `n` mais alto é sempre armazenada antes da nota
+  que o usa. Uma carteira que percorra as notas noutra ordem, por exemplo das
+  mais recentes para as mais antigas, tem de voltar a tentar as notas que não
+  conseguiu abrir sempre que uma janela se move.
 - **As carteiras comparam as tags localmente.** Uma carteira que pede a um
   servidor as notas com determinadas tags diz a esse servidor quais notas são
   suas.

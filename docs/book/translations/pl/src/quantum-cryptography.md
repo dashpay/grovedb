@@ -386,11 +386,12 @@ spending key deterministycznie. Odzyskiwanie portfela działa jak dotychczas, o
 ile każdy `context` da się ponownie obliczyć.
 
 **Viewing keys.** Urządzenie, które tylko obserwuje płatności, potrzebuje
-`kem_root`, 32 bajty, obok incoming viewing key. Na jego podstawie urządzenie
-odtwarza klucz dekapsulacji konta. Dla klucza kontrahenta potrzebuje też
-`context` tego kontrahenta: albo może odczytać dane, z których portfel oblicza
-`context`, albo portfel przekazuje mu konteksty. Bez `context` urządzenie nie
-może wyprowadzić klucza ani tagów tego kontrahenta i nie widzi tych płatności.
+`kem_root`, 32 bajty, obok incoming viewing key. Na podstawie `kem_root`
+urządzenie odtwarza klucz dekapsulacji konta. Dla klucza kontrahenta
+potrzebuje też `context` tego kontrahenta: albo może odczytać dane, z których
+portfel oblicza `context`, albo portfel przekazuje mu konteksty. Bez `context`
+urządzenie nie może wyprowadzić klucza ani tagów tego kontrahenta i nie widzi
+tych płatności.
 
 ### Adresy, powiązywalność i wykrywanie notes {#addresses-linkability-and-note-detection}
 
@@ -434,9 +435,12 @@ Adres zawiera własny klucz ML-KEM, a klucz zależy od tego, dla kogo jest adres
 Reszta trafia na własny adres portfela pod kluczem konta i jest znajdowana tym
 samym trial decryption.
 
-Dwa adresy kontrahentów jednego konta nie współdzielą niczego, co dałoby się
-porównać: ich `pk_d` są niepowiązywalne tak jak dziś, a ich `ek_pq` to
-niezależne klucze. Format adresu ma te same 1 227 bajtów dla każdego rodzaju.
+Dwa adresy kontrahentów jednego konta, utworzone dla różnych kontekstów, nie
+współdzielą niczego, co dałoby się porównać: ich `pk_d` są niepowiązywalne tak
+jak dziś, a ich `ek_pq` to niezależne klucze. Dwa adresy utworzone dla tego
+samego `context` niosą ten sam `ek_pq`, i dlatego `context` oznacza jedną
+relację i nigdy nie jest ponownie używany dla innej. Format adresu ma te same
+1 227 bajtów dla każdego rodzaju.
 Typ adresu mówi, jakiego jest rodzaju, ponieważ nadawca traktuje tag inaczej.
 
 Niezależne klucze mają swój koszt: żaden pojedynczy klucz dekapsulacji nie
@@ -464,8 +468,12 @@ rozmiarem okna `W`, stałą protokołu:
 - Odbiorca przechowuje, dla każdego klucza kontrahenta, tagi do `W` powyżej
   najwyższego `n`, które zostało odszyfrowane, w tablicy wyszukiwania.
 
-Obie strony liczą te same notes, więc każdy tag, którego może użyć uczciwy
-nadawca, jest w tablicy odbiorcy.
+Odbiorca odszyfrowuje każdy note, który liczy nadawca, a być może więcej,
+ponieważ każdy inny, kto posiada adres, też może na niego zapłacić, a nadawca
+tych notes nie liczy. Najwyższe `n`, które odbiorca odszyfrował, nigdy więc nie
+jest niższe niż u nadawcy, zatem każdy tag, którego może użyć uczciwy nadawca,
+jest w tablicy odbiorcy, pod warunkiem że odbiorca czyta przechowywane notes
+po kolei (zob. reguły poniżej).
 
 ```text
 For each stored note:
@@ -491,6 +499,12 @@ Zasady, od których zależy projekt:
   który powtarza jeden z nich, nadal zostaje znaleziony.
 - **Note poza oknem zostaje pominięty.** Dlatego ograniczenie nadawcy i
   tablica odbiorcy używają tego samego `W`.
+- **Odbiorca czyta przechowywane notes w kolejności, w jakiej zostały
+  zapisane.** Ograniczenie nadawcy liczy tylko notes już przechowywane, więc
+  note, który pozwala na wyższe `n`, jest zawsze zapisany przed note, który go
+  używa. Portfel, który skanuje w innej kolejności, na przykład od
+  najnowszych, musi ponownie próbować notes, których nie mógł otworzyć, za
+  każdym razem, gdy okno się przesuwa.
 - **Portfele dopasowują tagi lokalnie.** Portfel, który prosi serwer o notes z
   danymi tagami, mówi temu serwerowi, które notes są jego.
 - **Adres kontrahenta trafia do jednego kontrahenta.** Kto go posiada, może

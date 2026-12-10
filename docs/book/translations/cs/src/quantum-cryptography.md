@@ -377,7 +377,7 @@ deterministicky. Obnoveni penezenky funguje jako drive, pokud lze kazdy
 `context` znovu spocitat.
 
 **Viewing keys.** Zarizeni, ktere jen sleduje platby, potrebuje vedle incoming
-viewing key `kem_root`, 32 bajtu. Z nej zarizeni znovu sestavi klic pro
+viewing key `kem_root`, 32 bajtu. Z `kem_root` zarizeni znovu sestavi klic pro
 dekapsulaci uctu. Pro klic protistrany potrebuje take `context` teto
 protistrany: bud umi precist data, ze kterych penezenka `context` pocita, nebo
 mu penezenka kontexty preda. Bez `context` zarizeni nedokaze odvodit klic ani
@@ -424,10 +424,13 @@ urcena.
 Vraceny zbytek jde na vlastni adresu penezenky pod klicem uctu a najde se
 stejnym zkusebnim desifrovanim.
 
-Dve adresy pro protistrany jednoho uctu nesdileji nic, co by se dalo porovnat:
-jejich `pk_d` jsou nepropojitelne jako dnes a jejich `ek_pq` jsou nezavisle
-klice. Format adresy ma pro kazdy druh stejnych 1 227 bajtu. Typ adresy rika,
-o ktery druh jde, protoze odesilatel zachazi s tagem odlisne.
+Dve adresy pro protistrany jednoho uctu, vytvorene pro ruzne kontexty,
+nesdileji nic, co by se dalo porovnat: jejich `pk_d` jsou nepropojitelne jako
+dnes a jejich `ek_pq` jsou nezavisle klice. Dve adresy vytvorene pro tentyz
+`context` nesou stejny `ek_pq`, a proto `context` oznacuje jeden vztah a nikdy
+se nepouzije znovu pro jiny. Format adresy ma pro kazdy druh stejnych 1 227
+bajtu. Typ adresy rika, o ktery druh jde, protoze odesilatel zachazi s tagem
+odlisne.
 
 Nezavisle klice maji svou cenu: zadny jednotlivy klic pro dekapsulaci neotevre
 kazdy note, takze penezenka musi vedet, pro ktery klic byl note vytvoren, nez
@@ -454,8 +457,12 @@ jednou velikosti okna `W`, ktera je konstantou protokolu:
 - Prijemce si pro kazdy klic protistrany udrzuje ve vyhledavaci tabulce tagy
   az do `W` za nejvyssim `n`, ktere se desifrovalo.
 
-Obe strany pocitaji tytez notes, takze kazdy tag, ktery muze poctivy
-odesilatel pouzit, je v tabulce prijemce.
+Prijemce desifruje kazdy note, ktery odesilatel pocita, a mozna i vic, protoze
+na adresu muze platit i kdokoli jiny, kdo ji drzi, a takove notes odesilatel
+nepocita. Nejvyssi `n`, ktere prijemce desifroval, proto nikdy neni pod
+odesilatelovym, takze kazdy tag, ktery muze poctivy odesilatel pouzit, je
+v tabulce prijemce, pokud prijemce cte ulozene notes poporade (viz pravidla
+nize).
 
 ```text
 For each stored note:
@@ -481,6 +488,11 @@ Pravidla, na kterych design zavisi:
   z nich opakuje, se stale najde.
 - **Note za oknem se prehledne.** Proto odesilatelova mez a prijemcova tabulka
   pouzivaji stejne `W`.
+- **Prijemce cte ulozene notes v poradi, v jakem byly ulozeny.**
+  Odesilatelova mez pocita jen notes, ktere uz jsou ulozene, takze note, ktery
+  dovoli vyssi `n`, je vzdy ulozen pred notem, ktery ho pouzije. Penezenka,
+  ktera prochazi v jinem poradi, napriklad od nejnovejsich, musi znovu zkusit
+  notes, ktere nedokazala otevrit, pokazde, kdyz se nejake okno posune.
 - **Penezenky porovnavaji tagy lokalne.** Penezenka, ktera se serveru zepta na
   notes s danymi tagy, tomuto serveru prozradi, ktere notes jsou jeji.
 - **Adresa pro protistranu jde jedne protistrane.** Kdo ji drzi, muze spocitat

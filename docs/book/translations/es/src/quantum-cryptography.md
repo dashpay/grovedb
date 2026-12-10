@@ -388,12 +388,12 @@ determinísticamente. La recuperación de billetera funciona como antes, siempre
 cada `context` pueda recalcularse.
 
 **Claves de visualización.** Un dispositivo que solo vigila pagos necesita
-`kem_root`, 32 bytes, junto a la clave de visualización entrante. A partir de ella el
-dispositivo reconstruye la clave de desencapsulación de la cuenta. Para una clave de
-contraparte también necesita el `context` de esa contraparte: o bien puede leer los
-datos a partir de los cuales la billetera calcula `context`, o bien la billetera le
-entrega los contextos. Sin un `context` el dispositivo no puede derivar la clave ni
-las etiquetas de esa contraparte, y no ve esos pagos.
+`kem_root`, 32 bytes, junto a la clave de visualización entrante. A partir de
+`kem_root` el dispositivo reconstruye la clave de desencapsulación de la cuenta. Para
+una clave de contraparte también necesita el `context` de esa contraparte: o bien
+puede leer los datos a partir de los cuales la billetera calcula `context`, o bien la
+billetera le entrega los contextos. Sin un `context` el dispositivo no puede derivar
+la clave ni las etiquetas de esa contraparte, y no ve esos pagos.
 
 ### Direcciones, Vinculabilidad y Detección de Notas {#addresses-linkability-and-note-detection}
 
@@ -437,11 +437,13 @@ dirección.
 El cambio va a una dirección propia de la billetera bajo la clave de la cuenta, y se
 encuentra con el mismo descifrado por prueba.
 
-Dos direcciones de contraparte de una misma cuenta no comparten nada que pueda
-compararse: sus `pk_d` no son vinculables, como ocurre hoy, y sus `ek_pq` son claves
-independientes. El formato de dirección es el mismo de 1,227 bytes para todos los
-tipos. El tipo de dirección indica de qué clase es, porque un remitente trata la
-etiqueta de forma distinta.
+Dos direcciones de contraparte de una misma cuenta, creadas para contextos distintos,
+no comparten nada que pueda compararse: sus `pk_d` no son vinculables, como ocurre
+hoy, y sus `ek_pq` son claves independientes. Dos direcciones creadas para el mismo
+`context` llevan el mismo `ek_pq`, por eso un `context` nombra una sola relación y
+nunca se reutiliza para otra. El formato de dirección es el mismo de 1,227 bytes para
+todos los tipos. El tipo de dirección indica de qué clase es, porque un remitente
+trata la etiqueta de forma distinta.
 
 Las claves independientes tienen un costo: ninguna clave de desencapsulación por sí
 sola abre todas las notas, así que la billetera tiene que saber para qué clave se
@@ -468,8 +470,13 @@ tamaño de ventana `W`, una constante del protocolo:
 - El destinatario guarda, para cada clave de contraparte, las etiquetas hasta `W`
   por encima del `n` más alto que se descifró, en una tabla de búsqueda.
 
-Ambos lados cuentan las mismas notas, así que cada etiqueta que un remitente honesto
-puede usar está en la tabla del destinatario.
+El destinatario descifra cada nota que el remitente cuenta, y posiblemente más, ya
+que cualquier otra persona que tenga la dirección también puede pagar a ella y el
+remitente no cuenta esas notas. Por tanto, el `n` más alto que el destinatario ha
+descifrado nunca está por debajo del del remitente, así que cada etiqueta que un
+remitente honesto puede usar está en la tabla del destinatario, siempre que el
+destinatario lea las notas almacenadas en el orden en que se almacenaron (véanse las
+reglas más abajo).
 
 ```text
 Para cada nota almacenada:
@@ -496,6 +503,12 @@ Reglas de las que depende el diseño:
   que repite una todavía se encuentra.
 - **Una nota más allá de la ventana se pierde.** Por eso el límite del remitente y
   la tabla del destinatario usan el mismo `W`.
+- **El destinatario lee las notas almacenadas en el orden en que se almacenaron.**
+  El límite del remitente solo cuenta notas ya almacenadas, así que la nota que
+  permite un `n` más alto siempre se almacena antes que la nota que lo usa. Una
+  billetera que recorre las notas en otro orden, por ejemplo las más nuevas primero,
+  debe volver a probar las notas que no pudo abrir cada vez que una ventana se
+  mueve.
 - **Las billeteras comparan etiquetas localmente.** Una billetera que pide a un
   servidor las notas con ciertas etiquetas le dice a ese servidor qué notas son
   suyas.

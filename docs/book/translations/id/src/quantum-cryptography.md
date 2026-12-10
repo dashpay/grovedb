@@ -391,12 +391,12 @@ deterministik. Pemulihan dompet bekerja seperti sebelumnya, asalkan setiap
 `context` dapat dihitung ulang.
 
 **Viewing keys.** Perangkat yang hanya memantau pembayaran memerlukan
-`kem_root`, 32 byte, di samping incoming viewing key. Dari situ perangkat
-membangun ulang kunci dekapsulasi akun. Untuk kunci pihak lawan transaksi, ia
-juga memerlukan `context` pihak tersebut: entah ia dapat membaca data yang
-digunakan dompet untuk menghitung `context`, atau dompet memberikan context
-tersebut kepadanya. Tanpa `context`, perangkat tidak dapat menurunkan kunci
-atau tag pihak tersebut, dan tidak melihat pembayaran tersebut.
+`kem_root`, 32 byte, di samping incoming viewing key. Dari `kem_root`
+perangkat membangun ulang kunci dekapsulasi akun. Untuk kunci pihak lawan
+transaksi, ia juga memerlukan `context` pihak tersebut: entah ia dapat membaca
+data yang digunakan dompet untuk menghitung `context`, atau dompet memberikan
+context tersebut kepadanya. Tanpa `context`, perangkat tidak dapat menurunkan
+kunci atau tag pihak tersebut, dan tidak melihat pembayaran tersebut.
 
 ### Alamat, Keterkaitan, dan Deteksi Note {#addresses-linkability-and-note-detection}
 
@@ -442,9 +442,12 @@ untuk siapa alamat tersebut.
 Kembalian dikirim ke alamat milik dompet sendiri di bawah kunci akun, dan
 ditemukan dengan trial decryption yang sama.
 
-Dua alamat pihak lawan transaksi dari satu akun tidak berbagi apa pun yang
-dapat dibandingkan: `pk_d` mereka tidak dapat dihubungkan seperti sekarang, dan
-`ek_pq` mereka adalah kunci yang independen. Format alamat sama, 1.227 byte,
+Dua alamat pihak lawan transaksi dari satu akun, yang dibuat untuk context
+yang berbeda, tidak berbagi apa pun yang dapat dibandingkan: `pk_d` mereka
+tidak dapat dihubungkan seperti sekarang, dan `ek_pq` mereka adalah kunci yang
+independen. Dua alamat yang dibuat untuk `context` yang sama membawa `ek_pq`
+yang sama, itulah sebabnya sebuah `context` menamai satu hubungan dan tidak
+pernah digunakan ulang untuk hubungan lain. Format alamat sama, 1.227 byte,
 untuk setiap jenis. Tipe alamat menyatakan jenisnya, karena pengirim
 memperlakukan tag secara berbeda.
 
@@ -474,8 +477,12 @@ bekerja dengan satu ukuran jendela `W`, sebuah konstanta protokol:
 - Penerima menyimpan, untuk setiap kunci pihak lawan transaksi, tag hingga `W`
   melewati `n` tertinggi yang berhasil didekripsi, dalam sebuah tabel lookup.
 
-Kedua pihak menghitung note yang sama, sehingga setiap tag yang dapat digunakan
-pengirim yang jujur ada di tabel penerima.
+Penerima mendekripsi setiap note yang dihitung pengirim, dan mungkin lebih,
+karena orang lain yang memegang alamat tersebut juga dapat membayar ke alamat
+itu dan pengirim tidak menghitung note tersebut. Karena itu `n` tertinggi yang
+telah didekripsi penerima tidak pernah di bawah milik pengirim, sehingga setiap
+tag yang dapat digunakan pengirim yang jujur ada di tabel penerima, asalkan
+penerima membaca note tersimpan secara berurutan (lihat aturan di bawah).
 
 ```text
 For each stored note:
@@ -503,6 +510,12 @@ Aturan yang menjadi sandaran desain ini:
   tetap ditemukan.
 - **Note di luar jendela terlewat.** Itulah mengapa batas pengirim dan tabel
   penerima menggunakan `W` yang sama.
+- **Penerima membaca note tersimpan sesuai urutan penyimpanannya.** Batas
+  pengirim hanya menghitung note yang sudah tersimpan, sehingga note yang
+  memungkinkan `n` yang lebih tinggi selalu tersimpan sebelum note yang
+  menggunakannya. Dompet yang memindai dengan urutan lain, misalnya yang
+  terbaru lebih dulu, harus mencoba lagi note yang belum dapat dibukanya setiap
+  kali sebuah jendela bergeser.
 - **Dompet mencocokkan tag secara lokal.** Dompet yang meminta server untuk
   note dengan tag tertentu memberi tahu server itu note mana yang miliknya.
 - **Alamat pihak lawan transaksi diberikan ke satu pihak.** Siapa pun yang

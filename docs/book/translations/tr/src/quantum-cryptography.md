@@ -280,7 +280,7 @@ SpendingKey (sk) [32 bytes]
 
 **Yedekleme değişikliği gerekmez.** Mevcut 24 kelimelik tohum cümlesi her ML-KEM anahtarını kapsar çünkü hepsi harcama anahtarından deterministik olarak türetilir. Her `context` yeniden hesaplanabildiği sürece cüzdan kurtarma eskisi gibi çalışır.
 
-**Görüntüleme anahtarları.** Yalnızca ödemeleri izleyen bir cihaz, gelen görüntüleme anahtarının yanında 32 baytlık `kem_root`'a ihtiyaç duyar. Cihaz hesabın kapsülden çıkarma anahtarını bundan yeniden oluşturur. Bir karşı taraf anahtarı için ayrıca o karşı tarafın `context`'ine ihtiyaç duyar: ya cüzdanın `context`'i hesapladığı verileri okuyabilir ya da cüzdan ona bağlamları verir. Bir `context` olmadan cihaz o karşı tarafın anahtarını veya etiketlerini türetemez ve o ödemeleri görmez.
+**Görüntüleme anahtarları.** Yalnızca ödemeleri izleyen bir cihaz, gelen görüntüleme anahtarının yanında 32 baytlık `kem_root`'a ihtiyaç duyar. Cihaz hesabın kapsülden çıkarma anahtarını `kem_root`'tan yeniden oluşturur. Bir karşı taraf anahtarı için ayrıca o karşı tarafın `context`'ine ihtiyaç duyar: ya cüzdanın `context`'i hesapladığı verileri okuyabilir ya da cüzdan ona bağlamları verir. Bir `context` olmadan cihaz o karşı tarafın anahtarını veya etiketlerini türetemez ve o ödemeleri görmez.
 
 ### Adresler, Bağlanabilirlik ve Not Tespiti {#addresses-linkability-and-note-detection}
 
@@ -307,7 +307,7 @@ Bir adres kendi ML-KEM anahtarını taşır ve anahtar adresin kimin için oldu�
 
 Para üstü, cüzdanın kendisine ait, hesabın anahtarı altındaki bir adrese gider ve aynı deneme şifre çözme ile bulunur.
 
-Bir hesabın iki karşı taraf adresi karşılaştırılabilecek hiçbir şey paylaşmaz: `pk_d` değerleri bugün olduğu gibi bağlanamazdır ve `ek_pq` değerleri bağımsız anahtarlardır. Adres formatı her tür için aynı 1,227 bayttır. Adres türü hangi tür olduğunu belirtir, çünkü gönderen etiketi farklı ele alır.
+Bir hesabın farklı bağlamlar için oluşturulmuş iki karşı taraf adresi karşılaştırılabilecek hiçbir şey paylaşmaz: `pk_d` değerleri bugün olduğu gibi bağlanamazdır ve `ek_pq` değerleri bağımsız anahtarlardır. Aynı `context` için oluşturulmuş iki adres aynı `ek_pq`'yu taşır; bu yüzden bir `context` tek bir ilişkiyi adlandırır ve asla başka bir ilişki için yeniden kullanılmaz. Adres formatı her tür için aynı 1,227 bayttır. Adres türü hangi tür olduğunu belirtir, çünkü gönderen etiketi farklı ele alır.
 
 Bağımsız anahtarların bir bedeli vardır: hiçbir tek kapsülden çıkarma anahtarı her notu açmaz, bu yüzden cüzdan denemeden önce bir notun hangi anahtar için oluşturulduğunu bilmek zorundadır. Etiket bunun içindir.
 
@@ -327,7 +327,7 @@ Gönderen her `n`'yi bir kez kullanır ve ilerler. Her iki taraf da protokolün 
 - Gönderen, depolanmış kendi notlarının en yüksek `n`'sinin `W` veya daha fazla ilerisindeki bir `n`'yi asla kullanmaz. Depolanmış bir not, `out_ciphertext`'i göndericinin giden görüntüleme anahtarı altında açıldığında göndericinindir; eşleşen bir etiket yeterli değildir, çünkü herkes bir etiketi kopyalayabilir.
 - Alıcı, her karşı taraf anahtarı için, şifresi çözülen en yüksek `n`'nin `W` ilerisine kadar olan etiketleri bir arama tablosunda tutar.
 
-Her iki taraf da aynı notları sayar, bu yüzden dürüst bir göndericinin kullanabileceği her etiket alıcının tablosundadır.
+Alıcı, göndericinin saydığı her notun şifresini çözer, belki daha fazlasını da, çünkü adrese sahip başka biri de ona ödeme yapabilir ve gönderen bunları saymaz. Bu yüzden alıcının şifresini çözdüğü en yüksek `n` asla göndericininkinin altında değildir; dolayısıyla dürüst bir göndericinin kullanabileceği her etiket alıcının tablosundadır, yeter ki alıcı depolanmış notları sırayla okusun (aşağıdaki kurallara bakın).
 
 ```text
 For each stored note:
@@ -346,6 +346,7 @@ Tasarımın dayandığı kurallar:
 - **Gönderen bir etiketi bir kez kullanır.** Aynı etikete sahip iki not ilişkili görünür. Bu, göndericiye düşen ve hiçbir şeyin zorlamadığı bir yükümlülüktür ve bir sayaç bunu her zaman sağlayamaz; durumlar aşağıda listelenmiştir.
 - **Şifresi çözülmeyen bir eşleşme hiçbir şeyi değiştirmez.** Herkes gördüğü bir etiketi kendi notuna kopyalayabilir, bu yüzden pencereyi yalnızca şifresi çözülen bir not ilerletir. Tablo kullanılmış etiketleri tutar, bu yüzden birini tekrarlayan bir not yine de bulunur.
 - **Pencerenin ötesindeki bir not kaçırılır.** Göndericinin sınırı ile alıcının tablosunun aynı `W`'yi kullanmasının nedeni budur.
+- **Alıcı depolanmış notları depolandıkları sırayla okur.** Göndericinin sınırı yalnızca zaten depolanmış notları sayar, bu yüzden daha yüksek bir `n`'ye izin veren not, onu kullanan nottan her zaman önce depolanır. Başka bir sırayla, örneğin en yeni nottan başlayarak tarayan bir cüzdan, açamadığı notları bir pencere her ilerlediğinde yeniden denemelidir.
 - **Cüzdanlar etiketleri yerel olarak eşleştirir.** Belirli etiketlere sahip notları bir sunucudan isteyen bir cüzdan, o sunucuya hangi notların kendisine ait olduğunu söyler.
 - **Bir karşı taraf adresi tek bir karşı tarafa gider.** Ona sahip olan herkes etiketlerini hesaplayabilir ve böylece ona yapılan her ödemeyi tanıyabilir.
 - **Bir karşı taraf adresi kuantum sonrası bir kanal üzerinden iletilir.** Onu iletim sırasında okuyan biri etiketlerini de öğrenir.

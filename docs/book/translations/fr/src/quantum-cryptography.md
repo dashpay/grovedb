@@ -391,7 +391,7 @@ condition que chaque `context` puisse être recalculé.
 
 **Clés de visualisation.** Un appareil qui ne fait que surveiller les paiements a
 besoin de `kem_root`, 32 bytes, en plus de la clé de visualisation entrante. À partir
-de celle-ci, l'appareil reconstruit la clé de désencapsulation du compte. Pour une
+de `kem_root`, l'appareil reconstruit la clé de désencapsulation du compte. Pour une
 clé de contrepartie, il lui faut aussi le `context` de cette contrepartie : soit il
 peut lire les données à partir desquelles le portefeuille calcule `context`, soit le
 portefeuille lui transmet les contextes. Sans un `context`, l'appareil ne peut dériver
@@ -439,11 +439,13 @@ l'adresse est destinée.
 La monnaie rendue va à une adresse propre au portefeuille sous la clé du compte, et
 elle est trouvée par le même déchiffrement par essai.
 
-Deux adresses de contrepartie d'un même compte ne partagent rien qui puisse être
-comparé : leurs `pk_d` sont non associables comme aujourd'hui, et leurs `ek_pq` sont
-des clés indépendantes. Le format d'adresse fait les mêmes 1,227 bytes pour chaque
-type. Le type d'adresse indique de quel type il s'agit, car un expéditeur traite le
-tag différemment.
+Deux adresses de contrepartie d'un même compte, créées pour des contextes
+différents, ne partagent rien qui puisse être comparé : leurs `pk_d` sont non
+associables comme aujourd'hui, et leurs `ek_pq` sont des clés indépendantes. Deux
+adresses créées pour le même `context` portent le même `ek_pq`, c'est pourquoi un
+`context` désigne une seule relation et n'est jamais réutilisé pour une autre. Le
+format d'adresse fait les mêmes 1,227 bytes pour chaque type. Le type d'adresse
+indique de quel type il s'agit, car un expéditeur traite le tag différemment.
 
 Des clés indépendantes ont un coût : aucune clé de désencapsulation unique n'ouvre
 toutes les notes, donc le portefeuille doit savoir pour quelle clé une note a été
@@ -470,8 +472,13 @@ travaillent avec une même taille de fenêtre `W`, une constante du protocole :
 - Le destinataire conserve, pour chaque clé de contrepartie, les tags jusqu'à `W`
   au-delà du plus grand `n` déchiffré, dans une table de correspondance.
 
-Les deux côtés comptent les mêmes notes, donc chaque tag qu'un expéditeur honnête peut
-utiliser se trouve dans la table du destinataire.
+Le destinataire déchiffre chaque note que l'expéditeur compte, et peut-être davantage,
+puisque toute autre personne détenant l'adresse peut aussi la payer et que
+l'expéditeur ne compte pas ces notes. Le plus grand `n` que le destinataire a
+déchiffré n'est donc jamais inférieur à celui de l'expéditeur, si bien que chaque tag
+qu'un expéditeur honnête peut utiliser se trouve dans la table du destinataire, à
+condition que le destinataire lise les notes stockées dans l'ordre où elles ont été
+stockées (voir les règles ci-dessous).
 
 ```text
 Pour chaque note stockée :
@@ -498,6 +505,12 @@ Règles dont dépend la conception :
   répète un est quand même trouvée.
 - **Une note au-delà de la fenêtre est manquée.** C'est pourquoi la borne de
   l'expéditeur et la table du destinataire utilisent le même `W`.
+- **Le destinataire lit les notes stockées dans l'ordre où elles ont été
+  stockées.** La borne de l'expéditeur ne compte que les notes déjà stockées, donc
+  la note qui permet un `n` plus grand est toujours stockée avant la note qui
+  l'utilise. Un portefeuille qui parcourt les notes dans un autre ordre, les plus
+  récentes d'abord par exemple, doit réessayer les notes qu'il n'a pas pu ouvrir
+  chaque fois qu'une fenêtre avance.
 - **Les portefeuilles comparent les tags localement.** Un portefeuille qui demande à
   un serveur les notes portant des tags donnés indique à ce serveur quelles notes
   sont les siennes.

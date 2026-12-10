@@ -389,11 +389,11 @@ spesa. Il recupero del portafoglio funziona come prima, a condizione che ogni
 
 **Chiavi di visualizzazione.** Un dispositivo che si limita a osservare i pagamenti
 ha bisogno di `kem_root`, 32 byte, accanto alla chiave di visualizzazione in entrata.
-Da essa il dispositivo ricostruisce la chiave di decapsulamento dell'account. Per una
-chiave di controparte ha bisogno anche del `context` di quella controparte: o può
-leggere i dati da cui il portafoglio calcola `context`, o il portafoglio gli consegna
-i context. Senza un `context` il dispositivo non può derivare la chiave né i tag di
-quella controparte, e non vede quei pagamenti.
+Da `kem_root` il dispositivo ricostruisce la chiave di decapsulamento dell'account.
+Per una chiave di controparte ha bisogno anche del `context` di quella controparte:
+o può leggere i dati da cui il portafoglio calcola `context`, o il portafoglio gli
+consegna i context. Senza un `context` il dispositivo non può derivare la chiave né
+i tag di quella controparte, e non vede quei pagamenti.
 
 ### Indirizzi, Collegabilità e Rilevamento delle Note {#addresses-linkability-and-note-detection}
 
@@ -436,11 +436,13 @@ destinatario dell'indirizzo.
 Il resto va a un indirizzo del portafoglio stesso sotto la chiave dell'account, e
 viene trovato con la stessa decifratura di prova.
 
-Due indirizzi di controparte di uno stesso account non condividono nulla che si
-possa confrontare: i loro `pk_d` non sono collegabili come oggi, e i loro `ek_pq`
-sono chiavi indipendenti. Il formato dell'indirizzo è lo stesso di 1,227 byte per
-ogni tipo. Il tipo di indirizzo dice di quale tipo si tratta, perché un mittente
-tratta il tag in modo diverso.
+Due indirizzi di controparte di uno stesso account, creati per context diversi, non
+condividono nulla che si possa confrontare: i loro `pk_d` non sono collegabili come
+oggi, e i loro `ek_pq` sono chiavi indipendenti. Due indirizzi creati per lo stesso
+`context` portano lo stesso `ek_pq`, ed è per questo che un `context` indica una sola
+relazione e non viene mai riutilizzato per un'altra. Il formato dell'indirizzo è lo
+stesso di 1,227 byte per ogni tipo. Il tipo di indirizzo dice di quale tipo si
+tratta, perché un mittente tratta il tag in modo diverso.
 
 Le chiavi indipendenti hanno un costo: nessuna singola chiave di decapsulamento apre
 tutte le note, quindi il portafoglio deve sapere per quale chiave è stata creata una
@@ -467,8 +469,12 @@ stessa dimensione di finestra `W`, una costante del protocollo:
 - Il destinatario conserva, per ogni chiave di controparte, i tag fino a `W` oltre
   l'`n` più alto che è stato decifrato, in una tabella di ricerca.
 
-Entrambe le parti contano le stesse note, quindi ogni tag che un mittente onesto può
-usare si trova nella tabella del destinatario.
+Il destinatario decifra ogni nota che il mittente conta, e forse di più, poiché
+chiunque altro possieda l'indirizzo può anch'egli pagare quell'indirizzo e il
+mittente non conta quelle note. L'`n` più alto che il destinatario ha decifrato non è
+quindi mai inferiore a quello del mittente, perciò ogni tag che un mittente onesto
+può usare si trova nella tabella del destinatario, purché il destinatario legga le
+note archiviate nell'ordine in cui sono state archiviate (vedi le regole più avanti).
 
 ```text
 Per ogni nota archiviata:
@@ -494,6 +500,12 @@ Regole da cui dipende il design:
   viene comunque trovata.
 - **Una nota oltre la finestra viene persa.** Per questo il limite del mittente e la
   tabella del destinatario usano lo stesso `W`.
+- **Il destinatario legge le note archiviate nell'ordine in cui sono state
+  archiviate.** Il limite del mittente conta solo le note già archiviate, quindi la
+  nota che consente un `n` più alto è sempre archiviata prima della nota che lo usa.
+  Un portafoglio che scorre le note in un altro ordine, per esempio dalle più recenti,
+  deve riprovare le note che non è riuscito ad aprire ogni volta che una finestra si
+  sposta.
 - **I portafogli confrontano i tag localmente.** Un portafoglio che chiede a un
   server le note con determinati tag rivela a quel server quali note sono sue.
 - **Un indirizzo di controparte va a una sola controparte.** Chi lo possiede può
