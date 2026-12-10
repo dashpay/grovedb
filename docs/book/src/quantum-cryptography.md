@@ -375,8 +375,8 @@ ML-KEM key because they all derive from the spending key deterministically.
 Wallet recovery works as before, provided each `context` can be recomputed.
 
 **Viewing keys.** A device that only watches for payments needs `kem_root`, 32
-bytes, next to the incoming viewing key. From it the device rebuilds the
-account's decapsulation key. For a counterparty key it also needs that
+bytes, next to the incoming viewing key. From `kem_root` the device rebuilds
+the account's decapsulation key. For a counterparty key it also needs that
 counterparty's `context`: either it can read the data the wallet computes
 `context` from, or the wallet hands it the contexts. Without a `context` the
 device cannot derive that counterparty's key or tags, and does not see those
@@ -422,10 +422,13 @@ for.
 Change goes to an address of the wallet's own under the account's key, and is
 found by the same trial decryption.
 
-Two counterparty addresses of one account share nothing that can be compared:
-their `pk_d` are unlinkable as they are today, and their `ek_pq` are independent
-keys. The address format is the same 1,227 bytes for every kind. The address
-type says which kind it is, because a sender treats the tag differently.
+Two counterparty addresses of one account, made for different contexts, share
+nothing that can be compared: their `pk_d` are unlinkable as they are today, and
+their `ek_pq` are independent keys. Two addresses made for the same `context`
+carry the same `ek_pq`, which is why a `context` names one relationship and is
+never reused for another. The address format is the same 1,227 bytes for every
+kind. The address type says which kind it is, because a sender treats the tag
+differently.
 
 Independent keys have a cost: no single decapsulation key opens every note, so
 the wallet has to know which key a note was made for before it tries. That is
@@ -452,8 +455,11 @@ size `W`, a constant of the protocol:
 - The recipient keeps, for each counterparty key, the tags up to `W` past the
   highest `n` that decrypted, in a lookup table.
 
-Both sides count the same notes, so every tag an honest sender can use is in
-the recipient's table.
+The recipient decrypts every note the sender counts, and possibly more, since
+anyone else holding the address can pay it too and the sender does not count
+those. The highest `n` the recipient has decrypted is therefore never below the
+sender's, so every tag an honest sender can use is in the recipient's table,
+provided the recipient reads stored notes in order (see the rules below).
 
 ```text
 For each stored note:
@@ -479,6 +485,11 @@ Rules the design depends on:
   still found.
 - **A note beyond the window is missed.** That is why the sender's bound and
   the recipient's table use the same `W`.
+- **The recipient reads stored notes in the order they were stored.** The
+  sender's bound counts only notes already stored, so the note that allows a
+  higher `n` is always stored before the note that uses it. A wallet that scans
+  in another order, newest first for example, must try again the notes it could
+  not open each time a window moves.
 - **Wallets match tags locally.** A wallet that asks a server for the notes
   with given tags tells that server which notes are its own.
 - **A counterparty address goes to one counterparty.** Whoever holds it can
