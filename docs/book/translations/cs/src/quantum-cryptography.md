@@ -41,10 +41,10 @@ klasifikuje kazdy primitiv podle jeho kvantove zranitelnosti:
 | Primitiv | Kde se pouziva | Co se prolomuje |
 |----------|---------------|-----------------|
 | **Pallas ECDLP** | Note commitments (cmx), ephemeral keys (epk/esk), viewing keys (ivk), payment keys (pk_d), nullifier derivation | Obnoveni libovolneho soukromeho klice z jeho verejneho protejsku |
-| **ECDH key agreement** (Pallas) | Odvozovani symetrickych sifrovacich klicu pro note ciphertexts | Obnoveni shared secret → desifrovani vsech notes |
+| **ECDH key agreement** (Pallas) | Odvozovani symetrickych sifrovacich klicu pro note ciphertexts | Obnoveni incoming viewing key ze zname adresy → desifrovani kazdeho note poslaneho na tento ucet |
 | **Sinsemilla hash** | Merkle cesty CommitmentTree, in-circuit hashing | Odolnost proti kolizim zavisi na ECDLP; degraduje, kdyz je Pallas prolomen |
 | **Halo 2 IPA** | ZK system dukazu (polynomial commitment over Pasta curves) | Paddelani dukazu pro nepravdive tvrzeni (padelky, neopravnene utraty) |
-| **Pedersen commitments** | Value commitments (cv_net) skryvajici castky transakci | Obnoveni skrytych castek; paddelani dukazu zustatku |
+| **Pedersen commitments** | Value commitments (cv_net) skryvajici castky transakci | Otevreni commitmentu na jinou hodnotu (padelani dukazu zustatku). Castky zustavaji skryte: commitment je dokonale skryvajici |
 
 ### Kvantove bezpecne (Groveruv algoritmus — 128+ bitu postkvantove)
 
@@ -88,9 +88,9 @@ pro nove transakce. Stare transakce jiz byly validovany a potvrzeny siti.
 
 | Hrozba | Typ | Co se odhalí | Naléhavost |
 |--------|-----|-------------|------------|
-| **Desifrovani note** (enc_ciphertext) | **Retroaktivni** | Obsah note: prijemce, castka, memo, rseed | **Vysoka** — ulozeno navzdy |
-| **Otevreni value commitment** (cv_net) | **Retroaktivni** | Castky transakci (ale ne odesilatel/prijemce) | **Stredni** — pouze castky |
-| **Data obnovy odesilatele** (out_ciphertext) | **Retroaktivni** | Klice obnovy odesilatele pro odeslane notes | **Vysoka** — ulozeno navzdy |
+| **Desifrovani note** (enc_ciphertext) | **Retroaktivni** | Kazdy note poslany na ucet, jehoz nekterou adresu protivnik zna: na kterou adresu, castka, memo, rseed | **Vysoka** — ulozeno navzdy |
+| Value commitments (cv_net) | Neni retroaktivni | Nic. Commitment je dokonale skryvajici, takze castky zustavaji skryte; prolomi se pouze jeho binding (viz paddelani binding podpisu) | Zadna |
+| Data obnovy odesilatele (out_ciphertext) | Neni retroaktivni | Nic, dokud outgoing viewing key zustava tajny: jeho klic je BLAKE2b PRF z `ovk`, ne dohoda klicu | Zadna |
 | Paddelani autorizace utraty | V realnem case | Mohl by padelat nove podpisy utraty | Nizka — aktualizace pred prichodem QC |
 | Paddelani dukazu Halo 2 | V realnem case | Mohl by padelat nove dukazy (padelky) | Nizka — aktualizace pred prichodem QC |
 | Kolize Sinsemilla | V realnem case | Mohl by padelat nove Merkle cesty | Nizka — zahrnuto v paddelani dukazu |
@@ -100,33 +100,59 @@ pro nove transakce. Stare transakce jiz byly validovany a potvrzeny siti.
 
 **Pokud je sifrovani note prolomeno** (hlavni hrozba HNDL):
 
-Kvantovy protivnik obnovi `esk` z ulozeneho `epk` pomoci Shorova algoritmu,
-vypocita shared secret ECDH, odvodi symetricky klic a desifruje `enc_ciphertext`.
-To odhali uplny plaintext note:
+Utok zacina od platebni adresy, ne od retezce. Adresa je `(d, pk_d)`, kde
+`pk_d = [ivk] * g_d` a `g_d = DiversifyHash(d)`. Kvantovy protivnik, ktery drzi
+jednu adresu uctu, vyresi tuto rovnici pro incoming viewing key `ivk` pomoci
+Shorova algoritmu. S `ivk` dela to, co penezenka vlastnika: pro kazdy ulozeny
+note spocita `[ivk] * epk`, odvodi symetricky klic a zkusi desifrovat
+`enc_ciphertext`. Otevre se kazdy note poslany na **libovolnou** adresu tohoto
+uctu, protoze vsechny diverzifikovane adresy uctu sdileji jeden `ivk`. To odhali
+uplny plaintext note:
 
 | Pole | Velikost | Co odhaluje |
 |------|----------|------------|
 | version | 1 byte | Verze protokolu (necitlive) |
-| diversifier | 11 bytes | Komponenta adresy prijemce |
+| diversifier | 11 bytes | Na kterou z adres uctu se platilo |
 | value | 8 bytes | Presna castka transakce |
-| rseed | 32 bytes | Umoznuje propojeni nullifier (deanonymizace grafu transakci) |
+| rseed | 32 bytes | Nahodnost note (`esk`, `rcm`, `psi`) |
 | memo | 36 bytes (DashMemo) | Aplikacni data, potencialne identifikujici |
 
-S `rseed` a `rho` (ulozenych vedle sifrovaneho textu) muze protivnik vypocitat
-`esk = PRF(rseed, rho)` a overit vazbu efemernich klicu. V kombinaci s
-diversifier to propojuje vstupy s vystupy napric celou historii transakci —
-**uplna deanonymizace chraneného poolu**.
+Bez adresy uctu prijemce neda ulozeny zaznam protivnikovi nic k reseni:
+`epk = [esk] * g_d` ma dve nezname, protoze ani `g_d`, ani `pk_d` nejsou
+ulozeny a note commitment skryva oba.
 
-**Pokud jsou prolomeny pouze value commitments** (sekundarni hrozba HNDL):
+Odhaleni je proto po uctech a zavisi na tom, kdo zna nekterou z adres uctu:
 
-Protivnik obnovi `v` z `cv_net = [v]*V + [rcv]*R` resenim ECDLP. To odhali
-**castky transakci, ale ne identitu odesilatele nebo prijemce**. Protivnik
-vidi "nekdo poslal 5.0 Dash nekome", ale nemuze propojit castku s zadnou
-adresou nebo identitou bez prolomeni sifrovani note.
+- **Zverejnena adresa**, napriklad chranena adresa verejneho profilu. Utok
+  proti tomuto uctu muze provest kdokoli.
+- **Adresa predana protistrane**: burze, obchodnikovi, kontaktu. Muze ho
+  provest tato protistrana a kdokoli, komu adresu predala.
+- **Adresa, ktera putovala pod klasickou dohodou klicu**, napriklad adresa ve
+  zprave sifrovane vymenou klicu na eliptickych krivkach. Tentyz protivnik
+  nejprve prolomi tuto dohodu klicu a adresu precte.
 
-Castky bez propojeni maji samy o sobe omezenou uzitecnost. Ale v kombinaci s
-externimi daty (casovani, zname faktury, castky odpovidajici verejnym
-pozadavkum) se korelacni utoky stavaji moznymi.
+U takoveho uctu se protivnik dozvi kazdou prichozi platbu: jeji castku, jeji
+memo a adresu, na kterou byla poslana. Z toho samotneho se nedozvi, kdy je note
+utracen. Nullifier note totiz zavisi take na nullifier deriving key `nk`, ktery
+nelze obnovit z adresy ani z `ivk`. (Vraceny zbytek (change), ktery penezenka
+posila na adresu pod stejnym `ivk`, je odhalen jako kazdy jiny prichozi note a
+oznaci transakci, ktera ho vytvorila, jako vlastni transakci uctu.)
+
+**Value commitments nejsou retroaktivni hrozbou.**
+
+`cv_net = [v]*V + [rcv]*R` je Pedersen commitment s cerstvym nahodnym `rcv`.
+Je dokonale skryvajici: pro kazdou kandidatni castku existuje `rcv`, ktere dava
+stejny bod, takze reseni diskretnich logaritmu da jednu rovnici o dvou
+neznamych a protivnikovi o `v` nic nerekne. Shoruv algoritmus prolomi
+**binding** commitmentu: protivnik muze otevrit commitment na jinou castku, coz
+je padelani zustatku v realnem case uvedene vyse.
+
+**Ani data obnovy odesilatele nejsou retroaktivni hrozbou.**
+
+`out_ciphertext` je zasifrovan klicem odvozenym pomoci BLAKE2b z outgoing
+viewing key odesilatele `ovk`, value commitment, note commitment a `epk`. Neni
+v tom zadna dohoda klicu a `ovk` nema verejny protejsek, takze Shoruv algoritmus
+nema na co utocit. Otevre se jen tomu, kdo drzi `ovk`.
 
 ## Utok "Harvest Now, Decrypt Later"
 
@@ -134,37 +160,43 @@ Toto je nejnalehavejsi a nejpraktictejsi kvantova hrozba.
 
 **Model utoku:** Statni protivnik (nebo jakekoliv strana s dostatecnym
 ulozistem) zaznamenava vsechna data chranenych transakci na retezci dnes. Tato
-data jsou verejne dostupna na blockchainu a nemenitelna. Protivnik ceka na
-kryptograficky relevantni kvantovy pocitac (CRQC) a pote:
+data jsou verejne dostupna na blockchainu a nemenitelna. Protivnik take sbira
+platebni adresy, kdekoli se objevi. Ceka na kryptograficky relevantni kvantovy
+pocitac (CRQC) a pote pro kazdy ucet, jehoz adresu drzi:
 
 ```text
-Step 1: Read stored record from CommitmentTree BulkAppendTree:
-        cmx (32) || rho (32) || cv_net (32) || epk (32) || enc_ciphertext (104) || out_ciphertext (80)
+Step 1: Take one payment address of the account, (d, pk_d): published, received
+        as a counterparty, or read from a classically encrypted message.
 
 Step 2: Solve ECDLP on Pallas via Shor's algorithm:
-        epk = [esk] * g_d  →  recover esk
+        pk_d = [ivk] * g_d,  g_d = DiversifyHash(d)  →  recover ivk
 
-Step 3: Compute shared secret:
-        shared_secret = [esk] * pk_d
+Step 3: Read every stored record from the CommitmentTree BulkAppendTree:
+        cmx (32) || rho (32) || cv_net (32) || epk (32) || enc_ciphertext (104) || out_ciphertext (80)
 
-Step 4: Derive symmetric key (BLAKE2b is quantum-safe, but input is compromised):
+Step 4: Compute the shared secret as the recipient's wallet would:
+        shared_secret = [ivk] * epk
+
+Step 5: Derive symmetric key (BLAKE2b is quantum-safe, but input is compromised):
         K_enc = BLAKE2b-256("Zcash_OrchardKDF", shared_secret || epk)
 
-Step 5: Decrypt enc_ciphertext using ChaCha20-Poly1305:
+Step 6: Try to decrypt enc_ciphertext using ChaCha20-Poly1305. It opens for
+        every note sent to any address of the account:
         → version || diversifier || value || rseed || memo
-
-Step 6: With rseed + rho, link nullifiers to note commitments:
-        esk = PRF(rseed, rho)
-        → full transaction graph reconstruction
 ```
+
+Na jeden ucet staci jeden beh Shorova algoritmu. Kroky 3 az 6 jsou bezne
+zkusebni desifrovani, ktere provadi penezenka, a nepotrebuji zadny kvantovy
+pocitac.
 
 **Klicovy poznatek:** Symetricke sifrovani (ChaCha20-Poly1305) je dokonale
 kvantove bezpecne. Zranitelnost je zcela v **ceste odvozovani klice** —
 symetricky klic je odvozen ze shared secret ECDH a ECDH je prolomen Shorovym
 algoritmem. Utocnik neprolomuje sifrovani; obnovuje klic.
 
-**Retroaktivita:** Tento utok je **plne retroaktivni**. Kazdy zasifrovany note
-kdykoli ulozeny na retezci muze byt desifrovana, jakmile CRQC existuje. Data
+**Retroaktivita:** Tento utok je **plne retroaktivni**. Kazdy note jiz ulozeny
+pro ucet se stane citelnym, jakmile CRQC existuje a jeho provozovatel zna
+nekterou z adres uctu, vcetne adresy, ktera se stane znamou az pozdeji. Data
 nelze znovu zasifrovat ani chranit dodatecne. Proto se to musi resit pred
 ulozenim dat, ne az po.
 
@@ -248,37 +280,53 @@ pro kombinatory KEM pouzivajici PRF (BLAKE2b splnuje podminky) a nezavisle
 | Pokroky mrizek prolomuji ML-KEM | Bezpecny | **Prolomeny** | **Bezpecny** | ECDH chrani (stejne jako dnes) |
 | Oba prolomeny | Prolomeny | Prolomeny | **Prolomeny** | Vyzaduje dva soucasne prurivy |
 
+Pro drive popsany utok to znamena, ze obnoveni `ivk` z adresy uz nic neotevre:
+`K_enc` potrebuje take `ss_pq` a to vyzaduje klic pro dekapsulaci. Predani nebo
+zverejneni adresy prestava byt retroaktivnim rizikem pro obsah notes
+vytvorenych v hybridnim schematu.
+
+Zbyva jedno odhaleni a tyka se toho, kdy byly notes poslany, ne co obsahuji.
+Adresa vytvorena pro jedinou protistranu umoznuje komukoli, kdo ji ziska,
+kdykoli pozdeji spocitat jeji tagy a videt, ktere ulozene notes na ni byly
+poslany (viz
+[Adresy, propojitelnost a detekce notes](#addresses-linkability-and-note-detection)).
+Zverejnena adresa toto odhaleni nema.
+
+Notes ulozene pred hybridnim schematem zustavaji odhalene stejne jako predtim.
+
 ### Dopad na velikost
 
 Hybridni KEM pridava sifrovy text ML-KEM-768 (1 088 bajtu) ke kazdemu
 ulozenemu note a rozsiruje odchozi sifrovy text o shared secret ML-KEM pro
-obnoveni odesilatele:
+obnoveni odesilatele. Zaznam doplnuje 16bajtovy detekcni tag, vysvetleny v
+casti [Adresy, propojitelnost a detekce notes](#addresses-linkability-and-note-detection):
 
 **Ulozeny zaznam na note:**
 
 ```text
 ┌──────────────────────────────────────────────────────────────────┐
-│  Current (312 bytes)         Hybrid (1,432 bytes)               │
+│  Current (312 bytes)         Hybrid (1,448 bytes)                │
 │                                                                  │
-│  cmx:             32         cmx:              32               │
-│  rho:             32         rho:              32               │
-│  cv_net:          32         cv_net:           32               │
-│  epk:             32         epk:              32               │
-│  enc_ciphertext: 104         ct_pq:         1,088  ← NEW       │
-│  out_ciphertext:  80         enc_ciphertext:  104               │
-│                              out_ciphertext:  112  ← +32        │
-│  ─────────────────           ──────────────────────             │
-│  Total:          312         Total:          1,432  (4.6x)      │
+│  cmx:             32         cmx:              32                │
+│  rho:             32         rho:              32                │
+│  cv_net:          32         cv_net:           32                │
+│  epk:             32         epk:              32                │
+│  enc_ciphertext: 104         ct_pq:         1,088  ← NEW         │
+│  out_ciphertext:  80         tag:              16  ← NEW         │
+│                              enc_ciphertext:  104                │
+│                              out_ciphertext:  112  ← +32         │
+│  ─────────────────           ──────────────────────              │
+│  Total:          312         Total:          1,448  (4.6x)       │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
 **Uloziste ve velkém meritku:**
 
-| Notes | Soucasne (312 B) | Hybridni (1 432 B) | Delta |
+| Notes | Soucasne (312 B) | Hybridni (1 448 B) | Delta |
 |-------|-----------------|---------------------|-------|
-| 100 000 | 29,8 MB | 137 MB | +107 MB |
-| 1 000 000 | 298 MB | 1,33 GB | +1,04 GB |
-| 10 000 000 | 2,91 GB | 13,3 GB | +10,4 GB |
+| 100 000 | 29,8 MB | 138 MB | +108 MB |
+| 1 000 000 | 298 MB | 1,35 GB | +1,06 GB |
+| 10 000 000 | 2,91 GB | 13,5 GB | +10,6 GB |
 
 **Velikost adresy:**
 
@@ -289,32 +337,269 @@ Hybrid:   diversifier (11) + pk_d (32) + ek_pq (1,184) = 1,227 bytes
 
 1 184-bajtovy verejny klic ML-KEM musi byt obsazen v adrese, aby odesilatel
 mohl provest zapouzdreni. Pri ~1 960 znacich Bech32m je to velke, ale stale se
-vejde do QR kodu (max. ~2 953 alfanumerickych znaku).
+vejde do QR kodu (max. ~2 953 alfanumerickych znaku). Adresa take uvadi, zda
+je zverejnena, nebo urcena pro protistranu, coz rozhoduje o tom, jak jeji
+odesilatel vyplni tag.
 
 ### Sprava klicu
 
-Par klicu ML-KEM je deterministicky odvozen ze spending key:
+Kazdy par klicu ML-KEM je deterministicky odvozen ze spending key, a to pres
+jeden koren. Ucet ma vice nez jeden par klicu; proc, vysvetluje nasledujici
+cast.
 
 ```text
 SpendingKey (sk) [32 bytes]
   |
   +-> ... (all existing Orchard key derivation unchanged)
   |
-  +-> ml_kem_d = PRF^expand(sk, [0x09])[0..32]
-  +-> ml_kem_z = PRF^expand(sk, [0x0A])[0..32]
+  +-> kem_root = PRF^expand(sk, [T_KEM])[0..32]
         |
-        +-> (ek_pq, dk_pq) = ML-KEM-768.KeyGen(d=ml_kem_d, z=ml_kem_z)
-              ek_pq: 1,184 bytes (public, included in address)
-              dk_pq: 2,400 bytes (private, part of viewing key)
+        +-> account key:       d || z = PRF^expand(kem_root, [0x00])
+        +-> counterparty key:  d || z = PRF^expand(kem_root, [0x01] || context)
+              |
+              +-> (ek_pq, dk_pq) = ML-KEM-768.KeyGen(d, z)
+                    ek_pq: 1,184 bytes (public, included in the address)
+                    dk_pq: 2,400 bytes (private, rebuilt from d || z when needed)
 ```
 
-**Nejsou potreba zmeny v zalohach.** Stavajici 24-slovni seed fraz pokryva
-klic ML-KEM, protoze je odvozen ze spending key deterministicky. Obnoveni
-penezenky funguje jako drive.
+`PRF^expand` vraci 64 bajtu, coz je presne seed `d || z`, ktery prijima
+generovani klicu podle FIPS 203. `context` je 32 bajtu, ktere oznacuji jeden
+vztah s protistranou. Vybira ho aplikace a musi to byt neco, co obnovena
+penezenka dokaze znovu spocitat z dat, ktera stale muze precist.
 
-**Diverzifikovane adresy** vsechny sdileji stejny `ek_pq`, protoze ML-KEM nema
-prirozeny mechanismus diverzifikace jako nasobeni skalarem Pallas. To znamena,
-ze pozorovatel se dvema adresami uzivatele je muze propojit porovnanim `ek_pq`.
+`T_KEM` je domenovy bajt, ktery zatim neni prirazen. Musi to byt takovy, ktery
+`PRF^expand` jeste nepouziva. Drivejsi verze teto kapitoly uvadela `0x09` a
+`0x0A`; `0x09` je obsazeny, odvozuje `psi` z `rseed`.
+
+**Nejsou potreba zmeny v zalohach.** Stavajici 24-slovni seed fraze pokryva
+kazdy klic ML-KEM, protoze vsechny jsou odvozeny ze spending key
+deterministicky. Obnoveni penezenky funguje jako drive, pokud lze kazdy
+`context` znovu spocitat.
+
+**Viewing keys.** Zarizeni, ktere jen sleduje platby, potrebuje vedle incoming
+viewing key `kem_root`, 32 bajtu. Z nej zarizeni znovu sestavi klic pro
+dekapsulaci uctu. Pro klic protistrany potrebuje take `context` teto
+protistrany: bud umi precist data, ze kterych penezenka `context` pocita, nebo
+mu penezenka kontexty preda. Bez `context` zarizeni nedokaze odvodit klic ani
+tagy teto protistrany a jeji platby nevidi.
+
+### Adresy, propojitelnost a detekce notes {#addresses-linkability-and-note-detection}
+
+#### Problem
+
+Orchard dava jednomu uctu libovolny pocet adres, ktere nelze od sebe rozlisit.
+Adresa je `(d, pk_d)` s `pk_d = [ivk] * g_d`: stejne tajemstvi aplikovane na
+jiny zakladni bod pro kazdy diversifier `d`. Nikdo bez `ivk` nedokaze poznat,
+ze dve takove adresy patri k sobe, a penezenka najde platby na vsechny z nich
+jednim zkusebnim desifrovanim na note.
+
+ML-KEM zadnou takovou operaci nema. Klic pro dekapsulaci ma jeden klic pro
+zapouzdreni. Pokud by kazda adresa uctu nesla stejny `ek_pq`, kdokoli, kdo
+drzi dve adresy uctu, by je mohl propojit porovnanim techto 1 184 bajtu.
+
+Rozsah tohoto problemu:
+
+- **Na retezci se nic neobjevi.** Zaznamy poolu neobsahuji zadne adresy a od
+  sifroveho textu ML-KEM se neocekava, ze identifikuje klic, pro ktery byl
+  vytvoren. Tato vlastnost (anonymita, neboli key privacy) je pro Kyber ze
+  3. kola dokazana v praci
+  [Maram a Xagawa](https://eprint.iacr.org/2022/1696). O publikovanem dukazu
+  pro finalni schema FIPS 203 zatim nevime.
+- **Propojit je mohou jen ti, kdo drzi dve adresy.** Typickym pripadem je
+  obchodnik a burza, kteri porovnaji adresy, ktere jim dal jeden zakaznik.
+- **Jde o ztratu pouze vuci klasickym protivnikum.** Kvantovy protivnik, ktery
+  drzi dve adresy, je propoji uz dnes: z jedne obnovi `ivk` a na druhe overi
+  `pk_d' = [ivk] * g_d'`.
+
+#### Navrhovany design: klic pro kazdou protistranu, nalezeny podle tagu
+
+Adresa nese vlastni klic ML-KEM a ten zavisi na tom, pro koho je adresa
+urcena.
+
+| Druh adresy | Klic ML-KEM | Kdo ji smi drzet | Jak penezenka najde jeji notes |
+|-------------|-------------|------------------|--------------------------------|
+| **Zverejnena** | Klic uctu | Kdokoli | Zkusebnim desifrovanim |
+| **Pro protistranu** | Cerstvy par klicu pro tuto protistranu, z `context` | Jedna protistrana | Podle tagu note |
+
+Vraceny zbytek jde na vlastni adresu penezenky pod klicem uctu a najde se
+stejnym zkusebnim desifrovanim.
+
+Dve adresy pro protistrany jednoho uctu nesdileji nic, co by se dalo porovnat:
+jejich `pk_d` jsou nepropojitelne jako dnes a jejich `ek_pq` jsou nezavisle
+klice. Format adresy ma pro kazdy druh stejnych 1 227 bajtu. Typ adresy rika,
+o ktery druh jde, protoze odesilatel zachazi s tagem odlisne.
+
+Nezavisle klice maji svou cenu: zadny jednotlivy klic pro dekapsulaci neotevre
+kazdy note, takze penezenka musi vedet, pro ktery klic byl note vytvoren, nez
+ho zkusi. K tomu slouzi tag.
+
+**Tag.** Kazdy ulozeny note nese 16bajtovy tag v otevrene podobe.
+
+```text
+Counterparty address (sender and recipient both hold ek_pq):
+  k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
+  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+
+Published address, change, and dummy notes:
+  tag   = 16 random bytes
+```
+
+Odesilatel pouzije kazde `n` jednou a pokracuje dal. Obe strany pracuji s
+jednou velikosti okna `W`, ktera je konstantou protokolu:
+
+- Odesilatel nikdy nepouzije `n`, ktere je o `W` nebo vice za nejvyssim `n`
+  jeho vlastnich ulozenych notes. Ulozeny note je odesilateluv vlastni, kdyz
+  se jeho `out_ciphertext` otevre pod outgoing viewing key odesilatele; shodny
+  tag nestaci, protoze tag muze zkopirovat kdokoli.
+- Prijemce si pro kazdy klic protistrany udrzuje ve vyhledavaci tabulce tagy
+  az do `W` za nejvyssim `n`, ktere se desifrovalo.
+
+Obe strany pocitaji tytez notes, takze kazdy tag, ktery muze poctivy
+odesilatel pouzit, je v tabulce prijemce.
+
+```text
+For each stored note:
+  ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
+  1. Look the tag up. On a hit the table names the counterparty key:
+       ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
+       decrypt; on success extend that counterparty's window.
+  2. With no hit, or if that did not decrypt, try the account's key:
+       ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
+       decrypt.
+```
+
+Pravidla, na kterych design zavisi:
+
+- **Kazdy note nese tag.** Note bez tagu by vycnival. Platba na zverejnenou
+  adresu, vraceny zbytek a dummy notes nesou nahodne bajty.
+- **Odesilatel pouzije tag jednou.** Dva notes se stejnym tagem vypadaji
+  souvisejici. Je to povinnost odesilatele, kterou nic nevynucuje, a citac ji
+  nemuze vzdy dodrzet; pripady jsou uvedeny nize.
+- **Shoda, ktera se nedesifruje, nic nemeni.** Kdokoli muze zkopirovat tag,
+  ktery videl, na vlastni note, takze okno posouva jen note, ktery se
+  desifruje. Tabulka si ponechava jiz pouzite tagy, takze note, ktery nektery
+  z nich opakuje, se stale najde.
+- **Note za oknem se prehledne.** Proto odesilatelova mez a prijemcova tabulka
+  pouzivaji stejne `W`.
+- **Penezenky porovnavaji tagy lokalne.** Penezenka, ktera se serveru zepta na
+  notes s danymi tagy, tomuto serveru prozradi, ktere notes jsou jeji.
+- **Adresa pro protistranu jde jedne protistrane.** Kdo ji drzi, muze spocitat
+  jeji tagy a tak rozpoznat kazdou platbu na ni.
+- **Adresa pro protistranu se prenasi postkvantovym kanalem.** Kdo ji precte
+  pri prenosu, zna take jeji tagy.
+- **Tag a `ct_pq` jsou pokryty signature hash bundlu**, stejne jako dnes
+  sifrove texty, takze ani jeden nelze pri prenosu zmenit.
+
+Odesilatel obnoveny ze seedu nema zaznam o `n`, ktera pouzil. Spocita
+`tag_0, tag_1, ...` pro adresu a hleda kazdy z nich mezi ulozenymi notes,
+pricemz note zapocita jen tehdy, kdyz je jeho vlastni. Hledani konci po `W`
+citacich za sebou bez vlastniho note: odesilatelova mez znamena, ze zadna
+mezera mezi dvema jeho ulozenymi notes nemuze byt tak dlouha. Odesilatel pak
+pokracuje o pevnou rezervu za nejvyssim nalezenym `n`. Rezerva je potreba,
+protoze transakce odeslana pred obnovenim muze byt stale nevyrizena a jeji tag
+jeste neni videt. Rezerva je nejvyse `W - 2`, coz odesilatele drzi uvnitr jeho
+meze.
+
+Citac nemuze vyloucit kazde opakovani. Stejne `n` se zvoli dvakrat, kdyz:
+
+- dve zarizeni jednoho odesilatele plati stejne protistrane, zatimco platba
+  jednoho je stale nevyrizena nebo ji druhe jeste nevidelo;
+- obnoveny odesilatel mel vice nevyrizenych transakci, nez rezerva dovoluje;
+- odesilatel je obnoven podruhe nebo na druhem zarizeni, zatimco platba
+  provedena od prvniho obnoveni je stale nevyrizena. Hledani najde stejne
+  nejvyssi `n` a pevna rezerva vede ke stejne volbe, takze staci jedna
+  nevyrizena platba.
+
+Opakovany tag nezpusobi ztratu platby: prijemce najde oba notes. Pozorovateli
+naznacuje, ze dva notes spolu souviseji, stejny odesilatel a stejna
+protistrana, aniz by ukazal, kdo to je. Neni to dukaz, protoze kdokoli muze
+zkopirovat tag, ktery videl, na vlastni note. Tag vazany na note, popsany mezi
+alternativami, se opakovat nemuze.
+
+Tag je 16bajtove pole ulozeneho zaznamu zobrazeneho v casti Dopad na velikost.
+
+#### Co se ktera strana muze dozvedet
+
+| Kdo | Co se dozvi |
+|-----|-------------|
+| Pozorovatel retezce | Z jednotliveho note nic: tag vypada nahodne a sifrovy text neidentifikuje svuj klic (s vyhradou dukazu anonymity vyse). Dva notes se stejnym tagem naznacuji, ze spolu souviseji |
+| Protistrana | Ktere notes byly poslany na adresu, kterou dostala: jeji vlastni platby |
+| Nekdo jiny, kdo ziska adresu pro protistranu | Ktere notes byly poslany na tuto adresu a kdy. Ne jejich obsah |
+| Dve protistrany porovnavajici sve adresy | Klasicky nic. Kvantovy protivnik je propoji pres `ivk`, stejne jako dnes |
+| Kdokoli, kdo drzi zverejnenou adresu | Jak na ni zaplatit. Ne ktere notes na ni sly |
+| Kvantovy protivnik drzici libovolnou adresu | `ivk`. To samo o sobe uz neotevre zadny note, protoze kazdy klic potrebuje take `ss_pq` |
+
+#### Naklady skenovani
+
+Tato cisla aplikuji odhady jednotlivych kroku z nasledujici casti na kazdy
+design. Jsou to vypocty z odhadu, ne mereni.
+
+| Design | Prace na ulozeny note | 100 000 notes |
+|--------|-----------------------|---------------|
+| Dnes | 1 ECDH | ~10 s |
+| Jeden klic na ucet | 1 ECDH + 1 Decaps | ~14 s |
+| Klic na protistranu s tagy | 1 vyhledani + 1 ECDH + 1 Decaps | ~14 s |
+| Klic na protistranu bez tagu, 50 protistran | 1 ECDH + 50 Decaps | ~3,5 min |
+| Ucet na protistranu bez tagu, 50 protistran | 50 ECDH + 50 Decaps | ~12 min |
+
+S tagy pocet protistran do nakladu nevstupuje. Radek pocita jednu dekapsulaci
+na note. Note, ktery kopiruje znamy tag, aniz by se desifroval, stoji jednu
+navic, asi 40 us, protoze penezenka pak zkusi i klic uctu; ECDH se neopakuje.
+Kdo to dela, zaplati pokazde za note.
+
+#### Zvazovane alternativy
+
+- **Jeden klic na ucet.** Nejjednodussi design a to, co tato kapitola
+  navrhovala nejprve. Drzitele dvou adres je mohou propojit. To je prijatelne
+  tam, kde je o kazde adrese uctu uz znamo, ze patri jednomu vlastnikovi.
+- **Jeden ucet na protistranu.** Nic se nesdili, ani `ivk`, takze adresy
+  zustavaji nepropojitelne i vuci kvantovemu protivnikovi. Znasobuje klicovy
+  material, potrebuje tagy nebo jedno zkusebni desifrovani na ucet a platba,
+  ktera cerpa z notes prijatych od dvou protistran, potrebuje v jednom bundlu
+  dva spending keys.
+- **Tag vazany na note, ne na citac.**
+  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, s `rho`
+  samotneho note, ktere je ulozeno vedle nej. `rho` je nullifier odhaleny
+  akci note, takze se neopakuje, dokud pool zaznamenava nullifier kazde akce,
+  vcetne dummy utraceni v bundlech pouze s vystupy (Dash Platform to dela od
+  verze protokolu 14). Odesilatel pak nevede zadny citac, tag se nemuze
+  vyskytnout dvakrat a tag zkopirovany na jiny note se s nicim neshoduje.
+  Cenou je, ze prijemce uz nemuze tag vyhledat:
+  pro kazdy ulozeny note spocita jeden hash na kazdy klic protistrany. Pri
+  ~0,5 us na BLAKE2b, ktere predpoklada nasledujici cast, to je ~25 us na note
+  pro 50 protistran a ~500 us pro 1 000, oproti ~141 us za zkusebni
+  desifrovani. Citac udrzuje skenovani nezavisle na poctu protistran; tag
+  vazany na note udrzuje odesilatele bez stavu a vylucuje opakovani.
+- **Nekolik klicu pro zapouzdreni pro jeden klic pro dekapsulaci.** To by byla
+  skutecna diverzifikace. ML-KEM ve standardizovane podobe ji nenabizi a
+  nenasli jsme zadnou publikovanou konstrukci, takze design na zadnou
+  nespoleha.
+
+Design Tachyon od Zcash se ubira stejnym smerem: adresa je platebni klic plus
+klic ML-KEM pro zapouzdreni, vytvoreny nove pro kazdeho odesilatele, a notes se
+nachazeji podle tagu (viz
+[popis Tachyonu](https://github.com/tachyon-zcash/tachyon/pull/129)).
+
+#### Priklad: DashPay
+
+Zadost o kontakt v DashPay uz nese chranenou adresu urcenou jen pro tento
+kontakt, odvozenou z unikatniho klice zadosti. Hash tehoz unikatniho klice
+muze slouzit jako `context` a zadost nese adresu pro protistranu s jejim
+klicem ML-KEM. Sifrovani samotne zadosti pak musi byt postkvantove, coz
+vymena klicu secp256k1 z DIP-15 neni. Chranena adresa verejneho profilu je
+zverejnena adresa.
+
+#### Otevrene otazky
+
+- Anonymita sifrovych textu ML-KEM podle FIPS 203, jak je uvedeno vyse.
+- Zda se tag ridi citacem, nebo je vazany na note. S citacem: jak se
+  odesilatel s nekolika zarizenimi vyhne dvojimu pouziti jednoho `n`.
+- Velikost tagu, velikost okna `W` a rezerva po obnoveni.
+- Co dostane zarizeni urcene jen ke sledovani: `kem_root` a kontexty, nebo jen
+  seedy nekterych klicu.
+- Oddelovace domen.
+
+Nic z toho zatim neprezkoumal zadny kryptograf.
 
 ### Vykon trial decryption
 
@@ -344,7 +629,7 @@ nic o sifrovani. Zadne zmeny proving keys, verifying keys ani omezeni obvodu.
 | **Signal** (PQXDH) | X25519 + ML-KEM-768, povinne pro vsechny uzivatele | **Nasazeno** (2023) |
 | **Chrome/Firefox TLS** | X25519 + ML-KEM-768 hybridni vymena klicu | **Nasazeno** (2024) |
 | **X-Wing** (navrh IETF) | X25519 + ML-KEM-768, ucelovy kombinator | Navrh standardu |
-| **Zcash** | Navrh ZIP kvantove obnovitelnosti (obnoveni fondu, ne sifrovani) | Pouze diskuze |
+| **Zcash** | [ZIP 2005](https://zips.z.cash/zip-2005): kvantova obnovitelnost fondu v novem poolu, ktera nechrani obsah notes. Tachyon: adresa pro kazdeho odesilatele, kazda s vlastnim klicem ML-KEM | ZIP 2005 finalni; Tachyon ve fazi navrhu |
 | **Dash Platform** | Pallas ECDH + ML-KEM-768 (navrhovano) | Faze navrhu |
 
 ## Kdy nasadit
@@ -366,12 +651,12 @@ nic o sifrovani. Zadne zmeny proving keys, verifying keys ani omezeni obvodu.
 **1. Navrhujte s ohledem na aktualizovatelnost jiz nyni.** Zajistete, aby format
 ulozeneho zaznamu, struktura `TransmittedNoteCiphertext` a rozlozeni polozek
 BulkAppendTree byly verzovane a rozsiritelne. To je malo nakladne a uchovava
-moznost pridani hybridniho KEM pozdeji.
+moznost pozdeji pridat sifrovy text hybridniho KEM a detekcni tag.
 
 **2. Nasadte hybridni KEM, az bude pripraven, a ucinte ho povinnym.** Nenabizejte
 dva pooly (klasicky a hybridni). Rozdeleni anonymni mnoziny porazi ucel
 chranenych transakci — uzivatele schovavajici se v mensi skupine jsou mene
-soukromi, ne vice. Po nasazeni kazdy note pouziva hybridni schema.
+soukromi, ne vice. Po nasazeni kazdy note pouziva hybridni schema a nese tag.
 
 **3. Ciloujte na okno 2028-2030.** To je dobre pred jakoukoli realistickou
 kvantovou hrozbou, ale po stabilizaci implementaci a velikosti parametru ML-KEM.
@@ -390,6 +675,7 @@ Umoznuje to take ucit se ze zkusenosti s nasazenim Zcash a Signal.
 | Podpisy autorizace utraty | Paddelani je v realnem case, ne retroaktivni. Aktualizace na ML-DSA/SLH-DSA pred prichodem CRQC. |
 | System dukazu Halo 2 | Paddelani dukazu je v realnem case. Migrace na system zalozeny na STARK, az bude potreba. |
 | Odolnost Sinsemilla proti kolizim | Uzitecna pouze pro nove utoky, ne retroaktivni. Zahrnuta v migraci systemu dukazu. |
+| Value commitments | Jejich skryvani nestoji na zadnem predpokladu obtiznosti, takze castky zustavaji skryte. Prolomi se pouze binding, a to v realnem case. Zahrnuto v migraci systemu dukazu. |
 | Infrastruktura GroveDB Merk/MMR/Blake3 | **Jiz kvantove bezpecna na zaklade soucasnych kryptografickych predpokladu.** Neni potreba zadnych akci na zaklade znamych utoku. |
 
 ## Reference postkvantovych alternativ
@@ -434,24 +720,27 @@ Umoznuje to take ucit se ze zkusenosti s nasazenim Zcash a Signal.
 │  SHRNUTÍ KVANTOVÝCH HROZEB PRO GROVEDB + ORCHARD                    │
 │                                                                     │
 │  BEZPEČNÉ ZA SOUČASNÝCH PŘEDPOKLADŮ (založené na hašování):         │
-│    ✓ Blake3 Merk stromy, MMR, BulkAppendTree                       │
-│    ✓ BLAKE2b KDF, PRF^expand                                       │
-│    ✓ Symetrické šifrování ChaCha20-Poly1305                        │
-│    ✓ Všechny autentizační řetězce důkazů GroveDB                   │
+│    ✓ Blake3 Merk stromy, MMR, BulkAppendTree                        │
+│    ✓ BLAKE2b KDF, PRF^expand                                        │
+│    ✓ Symetrické šifrování ChaCha20-Poly1305                         │
+│    ✓ Všechny autentizační řetězce důkazů GroveDB                    │
 │                                                                     │
-│  OPRAVIT PŘED ULOŽENÍM DAT (retroaktivní HNDL):                    │
-│    ✗ Šifrování poznámek (dohoda klíčů ECDH) → Hybridní KEM        │
-│    ✗ Závazky hodnot (Pedersen) → odhalení částek                   │
+│  OPRAVIT PŘED ULOŽENÍM DAT (retroaktivní HNDL):                     │
+│    ✗ Šifrování poznámek (dohoda klíčů ECDH) → Hybridní KEM          │
+│      odhaleno: každý účet se známou adresou                         │
+│      neodhaleno: závazky hodnot, out_ciphertext                     │
 │                                                                     │
-│  OPRAVIT PŘED PŘÍCHODEM KVANTOVÝCH POČÍTAČŮ (pouze reálný čas):    │
-│    ~ Autorizace útraty → ML-DSA / SLH-DSA                         │
-│    ~ ZK důkazy → STARKs / Plonky3                                  │
+│  OPRAVIT PŘED PŘÍCHODEM KVANTOVÝCH POČÍTAČŮ (pouze reálný čas):     │
+│    ~ Autorizace útraty → ML-DSA / SLH-DSA                           │
+│    ~ ZK důkazy → STARKs / Plonky3                                   │
 │    ~ Sinsemilla → hašovací Merkle strom                             │
+│    ~ Vazba závazků hodnot → spolu se systémem důkazů                │
 │                                                                     │
 │  DOPORUČENÝ HARMONOGRAM:                                            │
-│    2026-2028: Návrh pro rozšiřitelnost, verzování formátů          │
-│    2028-2030: Nasazení povinného hybridního KEM pro šifrování      │
-│    2035+: Migrace podpisů a systému důkazů dle potřeby             │
+│    2026-2028: Návrh pro rozšiřitelnost, verzování formátů           │
+│    2028-2030: Nasazení povinného hybridního KEM pro šifrování       │
+│               s klíčem ML-KEM pro každou protistranu a tagy         │
+│    2035+: Migrace podpisů a systému důkazů dle potřeby              │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
