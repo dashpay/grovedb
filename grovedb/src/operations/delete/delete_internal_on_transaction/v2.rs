@@ -1,39 +1,39 @@
 //! Automatic deletion with cached old-value observation on GROVE_V4.
 
+use crate::engine::node_store_error;
+use crate::engine::EngineBatch;
 use crate::operations::indexed_tree::reject_generic_write_into_indexed_primary;
 use crate::BackwardsReferences;
 use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_no_add, storage_cost::removal::StorageRemovedBytes,
     CostResult, CostsExt,
 };
-use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
+use grovedb_merk::store::{NodeChangeSet, NodeStore};
 use grovedb_merk::{
     element::{costs::ElementCostExtensions, delete::ElementDeleteFromStorageExtensions},
     Error as MerkError,
 };
 use grovedb_path::{SubtreePath, SubtreePathBuilder};
-use grovedb_storage::{
-    rocksdb_storage::PrefixedRocksDbTransactionContext, StorageBatch, StorageContext,
-};
 use grovedb_version::version::GroveVersion;
 
-use super::DeleteOptions;
+use super::{DeleteOptions, Deleted};
 use crate::{
     bidirectional_references,
     merk_cache::MerkCache,
+    propagation,
     util::visitor::{GroveVisitor, Visit, WalkResult},
-    Element, Error, GroveDb, Transaction,
+    Element, Engine, Error, GroveDb, Transaction,
 };
 
-impl GroveDb {
+impl<E: Engine> GroveDb<E> {
     /// Automatic V4 delete dispatcher.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn delete_internal_on_transaction_v2<B: AsRef<[u8]>>(
-        &self,
+    pub(crate) fn delete_internal_on_transaction_v2<'db, B: AsRef<[u8]>>(
+        &'db self,
         path: SubtreePath<B>,
         key: &[u8],
         options: &DeleteOptions,
-        transaction: &Transaction,
+        transaction: &Transaction<'db, E>,
         sectioned_removal: &mut impl FnMut(
             &Vec<u8>,
             u32,
@@ -42,9 +42,9 @@ impl GroveDb {
             (StorageRemovedBytes, StorageRemovedBytes),
             MerkError,
         >,
-        batch: &StorageBatch,
+        batch: &E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         self.delete_with_backward_references_v2(
             path,
             key,
@@ -58,12 +58,12 @@ impl GroveDb {
 
     /// The `MerkCache`-based delete flow with backward-references cascade.
     #[allow(clippy::too_many_arguments)]
-    fn delete_with_backward_references_v2<B: AsRef<[u8]>>(
-        &self,
+    fn delete_with_backward_references_v2<'db, B: AsRef<[u8]>>(
+        &'db self,
         path: SubtreePath<B>,
         key: &[u8],
         options: &DeleteOptions,
-        transaction: &Transaction,
+        transaction: &Transaction<'db, E>,
         sectioned_removal: &mut impl FnMut(
             &Vec<u8>,
             u32,
@@ -72,9 +72,9 @@ impl GroveDb {
             (StorageRemovedBytes, StorageRemovedBytes),
             MerkError,
         >,
-        batch: &StorageBatch,
+        batch: &E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<bool, Error> {
+    ) -> CostResult<Deleted, Error> {
         let mut cost = Default::default();
 
         let merk = cost_return_on_error!(
@@ -120,14 +120,21 @@ impl GroveDb {
         // A populated subtree is scanned for participants to maintain only
         // when the caller says there may be some; a `DontCheck` removal
         // takes the ordinary route, whose cleanup walk checks the claim on
-        // the elements it decodes anyway.
+        // the elements it decodes anyway. Whether the subtree is populated
+        // is asked of its boundary while its host is behind.
         let descendants_need_maintenance = if options.backwards_references.should_check()
             && element.is_any_tree()
             && !element.uses_non_merk_data_storage()
-            && element
-                .root_key_and_tree_type()
-                .is_some_and(|(root, _)| root.is_some())
-        {
+            && cost_return_on_error_no_add!(
+                cost,
+                propagation::operations::hosted_merk_has_a_node(
+                    &self.db,
+                    &path.derive_owned_with_child(key).to_vec(),
+                    &element,
+                    transaction,
+                    grove_version,
+                )
+            ) {
             !cost_return_on_error!(
                 &mut cost,
                 self.backward_reference_participants(
@@ -190,7 +197,7 @@ impl GroveDb {
                 cost_return_on_error!(&mut cost, cache.get_merk(merk_to_delete_path.clone()));
             let is_empty = cost_return_on_error!(
                 &mut cost,
-                merk_to_delete.for_merk(|m| m.is_empty_tree().map(Ok))
+                merk_to_delete.read_merk(|m| m.is_empty_tree().map(Ok))
             );
 
             if !options.allow_deleting_non_empty_trees && !is_empty {
@@ -201,7 +208,7 @@ impl GroveDb {
                     ))
                     .wrap_with_cost(cost)
                 } else {
-                    Ok(false).wrap_with_cost(cost)
+                    Ok(Deleted::Nothing).wrap_with_cost(cost)
                 };
             }
 
@@ -269,7 +276,7 @@ impl GroveDb {
             deletion_batch
                 .into_iter()
                 .for_each(|b| batch.merge_overwriting(b));
-            Ok(true).wrap_with_cost(cost)
+            Ok(Deleted::Host).wrap_with_cost(cost)
         } else {
             // A non-tree element deletion was requested. The removed element
             // must be loaded for possible references propagation:
@@ -311,7 +318,7 @@ impl GroveDb {
             // Fill the provided batch with what we ended up with after
             // deletion using the cache:
             cost_return_on_error!(&mut cost, cache.finish_prepared());
-            Ok(true).wrap_with_cost(cost)
+            Ok(Deleted::Element).wrap_with_cost(cost)
         }
     }
 }
@@ -323,18 +330,20 @@ impl GroveDb {
 /// when and how we do modifications inside of the deletion implementation,
 /// we're good as long as we do nothing outside of the cache, then finalize
 /// it, and only then merge with the final deletion batches.
-struct DeletionVisitor<'c, 'db, 'b, 's, B: AsRef<[u8]>> {
+struct DeletionVisitor<'c, 'db, 'tx: 'db, 'b, 's, B: AsRef<[u8]>, E: Engine> {
     backwards_references: BackwardsReferences,
     allow_deleting_subtrees: bool,
-    cache: &'c MerkCache<'db, 'b, B>,
+    cache: &'c MerkCache<'db, 'tx, 'b, B, E>,
     /// The caller's removal-accounting policy, applied to every referrer a
     /// cascade deletes on the way.
     sectioned_removal: bidirectional_references::SectionedRemovalFn<'s>,
 }
 
-impl<'c, 'db, 'b, 's, B: AsRef<[u8]>> DeletionVisitor<'c, 'db, 'b, 's, B> {
+impl<'c, 'db, 'tx: 'db, 'b, 's, B: AsRef<[u8]>, E: Engine>
+    DeletionVisitor<'c, 'db, 'tx, 'b, 's, B, E>
+{
     fn new(
-        cache: &'c MerkCache<'db, 'b, B>,
+        cache: &'c MerkCache<'db, 'tx, 'b, B, E>,
         backwards_references: BackwardsReferences,
         allow_deleting_subtrees: bool,
         sectioned_removal: bidirectional_references::SectionedRemovalFn<'s>,
@@ -348,7 +357,7 @@ impl<'c, 'db, 'b, 's, B: AsRef<[u8]>> DeletionVisitor<'c, 'db, 'b, 's, B> {
     }
 }
 
-impl<'b, B: AsRef<[u8]>> Visit<'b, B> for DeletionVisitor<'_, '_, 'b, '_, B> {
+impl<'b, B: AsRef<[u8]>, E: Engine> Visit<'b, B, E> for DeletionVisitor<'_, '_, '_, 'b, '_, B, E> {
     fn visit_merk(&mut self, _path: SubtreePathBuilder<'b, B>) -> CostResult<bool, Error> {
         Ok(false).wrap_with_cost(Default::default())
     }
@@ -357,7 +366,7 @@ impl<'b, B: AsRef<[u8]>> Visit<'b, B> for DeletionVisitor<'_, '_, 'b, '_, B> {
         &mut self,
         path: SubtreePathBuilder<'b, B>,
         key: &[u8],
-        storage: &PrefixedRocksDbTransactionContext,
+        storage: &E::Subtree<'_>,
         element: Element,
     ) -> CostResult<bool, Error> {
         // The process involves two main tasks during traversal: cleaning up
@@ -391,7 +400,12 @@ impl<'b, B: AsRef<[u8]>> Visit<'b, B> for DeletionVisitor<'_, '_, 'b, '_, B> {
                 ))
                 .wrap_with_cost(cost);
             }
-            cost_return_on_error!(&mut cost, storage.delete(key, None).map_err(Into::into));
+            let mut removal = NodeStore::change_set(storage);
+            removal.delete_node(key, None);
+            cost_return_on_error!(
+                &mut cost,
+                NodeStore::commit(storage, removal).map_err(node_store_error)
+            );
         }
 
         // Step 2: perform backward references' deletion on top of cached

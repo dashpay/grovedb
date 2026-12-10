@@ -131,64 +131,94 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::result_large_err)]
-#![allow(clippy::drop_non_drop)] // Intentional drops to release borrows before re-borrowing
+// Intentional drops to release borrows before re-borrowing
+#![allow(clippy::drop_non_drop)]
+// A test build whose suite has no engine compiles the tests that open no
+// database. What only the other tests call is unused there.
+#![cfg_attr(all(test, not(grovedb_test_engine)), allow(dead_code))]
+// A test build for an engine other than RocksDB, or for none, leaves out the
+// tests that reach under RocksDB, and with them the only users of some
+// imports.
+#![cfg_attr(all(test, not(grovedb_test_engine = "rocksdb")), allow(unused_imports))]
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub mod batch;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 mod bidirectional_references;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 mod checkpoints;
 #[cfg(feature = "grovedbg")]
 pub mod debugger;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub mod element;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(feature = "engine_generic")]
+pub mod engine;
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub mod error;
 #[cfg(feature = "estimated_costs")]
 mod estimated_costs;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 #[allow(dead_code)] // WIP module, will be used in future batch rework
 mod merk_cache;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub mod operations;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(feature = "engine_generic")]
+mod propagation;
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 mod query;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub mod query_result_type;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 #[allow(dead_code)] // WIP module, will be used in future batch rework
 pub mod reference_path;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 /// State replication and synchronization support.
 pub mod replication;
-#[cfg(all(test, feature = "minimal"))]
+#[cfg(all(test, grovedb_test_engine))]
 mod tests;
-#[cfg(feature = "minimal")]
+#[cfg(all(test, feature = "engine_generic", not(grovedb_test_engine)))]
+#[path = "tests_without_engine.rs"]
+mod tests;
+#[cfg(feature = "engine_generic")]
 mod util;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 mod visualize;
 
 #[cfg(feature = "grovedbg")]
 use std::sync::Arc;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use std::{collections::HashMap, option::Option::None, path::Path};
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use bidirectional_references::{BackwardsReferences, BidirectionalReference};
 #[cfg(feature = "grovedbg")]
 use debugger::start_visualizer;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use element::aggregate_sum_query::{AggregateSumQueryOptions, AggregateSumQueryResult};
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use element::Element;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use element::ElementFlags;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
+use engine::DefaultEngine;
+#[cfg(feature = "engine_generic")]
+pub use engine::Engine;
+#[cfg(feature = "lignin_storage")]
+pub use engine::LigninEngine;
+#[cfg(all(
+    feature = "engine_generic",
+    not(any(feature = "rocksdb_storage", feature = "lignin_storage"))
+))]
+use engine::NoEngine;
+#[cfg(feature = "rocksdb_storage")]
+pub use engine::RocksDbEngine;
+#[cfg(all(feature = "rocksdb_storage", feature = "lignin_storage"))]
+pub use engine::{EitherEngine, EngineChoice, EngineKind};
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_bulk_append_tree::RangePage;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use grovedb_costs::cost_return_on_error_into;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
 };
@@ -198,9 +228,9 @@ use grovedb_costs::{
 pub use grovedb_element::{
     BackwardReferences, DEFAULT_BACKWARD_REFERENCES_CAPACITY, MAX_BACKWARD_REFERENCES,
 };
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_merk::calculate_max_tree_depth_from_count;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use grovedb_merk::element::{
     costs::ElementCostExtensions, decode::ElementDecodeExtensions,
     get::ElementFetchFromStorageExtensions, insert::ElementInsertToStorageExtensions,
@@ -213,92 +243,86 @@ pub use grovedb_merk::estimated_costs::{
     },
     worst_case_costs::WorstCaseLayerInformation,
 };
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_merk::proofs::query::query_item::QueryItem;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_merk::proofs::query::SubqueryBranch;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_merk::proofs::query::VerifyOptions;
 /// The axis-read vocabulary: callers build an [`AxisQuery`] (or use
 /// `PathQuery`'s typed axis constructors) and run/prove/verify it
 /// through the unified surface.
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_merk::proofs::query::{AxisProjection, AxisQuery, AxisTraversal};
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_merk::proofs::Query;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_merk::proofs::{
     encoding::Decoder as MerkProofDecoder, Node as MerkProofNode, Op as MerkProofOp,
 };
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
+use grovedb_merk::store::NodeStore;
+#[cfg(feature = "engine_generic")]
 use grovedb_merk::tree::kv::ValueDefinedCostType;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use grovedb_merk::tree::AggregateData;
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_merk::tree::TreeFeatureType;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use grovedb_merk::tree_type::{MaybeTree, TreeType};
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use grovedb_merk::{
     self,
     merk::NodeType,
     tree::{combine_hash, combine_hash_three, value_hash},
     BatchEntry, CryptoHash, KVIterator, Merk,
 };
-#[cfg(feature = "minimal")]
-use grovedb_path::SubtreePath;
-#[cfg(feature = "minimal")]
-use grovedb_storage::rocksdb_storage::PrefixedRocksDbImmediateStorageContext;
-#[cfg(feature = "minimal")]
-use grovedb_storage::rocksdb_storage::RocksDbStorage;
-#[cfg(feature = "minimal")]
-use grovedb_storage::{rocksdb_storage::PrefixedRocksDbTransactionContext, StorageBatch};
-#[cfg(feature = "minimal")]
-use grovedb_storage::{Storage, StorageContext};
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
+use grovedb_path::{SubtreePath, SubtreePathBuilder};
+#[cfg(feature = "engine_generic")]
 use grovedb_version::version::GroveVersion;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use grovedb_visualize::DebugByteVectors;
 /// Telemetry counts from one `flush_pending_prefix_drops` pass — re-exported
 /// so hosts can name the flat-drop reclamation report without reaching into
 /// `operations::delete`.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use operations::delete::PendingPrefixDropsReport;
 /// The unified read dispatch's result types. `operations::get` is
 /// crate-private, so without this re-export `run_path_query` would be
 /// callable from outside the crate but its return type unnameable.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use operations::get::{AxisAggregateValue, PathQueryRun};
-// Gated on `minimal` alone, matching `operations::indexed_tree` itself: the
+// Gated on `engine_generic` alone, matching `operations::indexed_tree` itself: the
 // only APIs that produce an `IndexedTopKPage` are the paginated indexed-axis
 // reads, which need storage. A verify-only build consumes proofs and can
-// never name this type, so widening the gate here to `any(minimal, verify)`
+// never name this type, so widening the gate here to `any(engine_generic, verify)`
 // only breaks that cut on an unresolved import.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 pub use operations::indexed_tree::{IndexedTopKKeysPage, IndexedTopKPage};
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use query::{
     aggregate_sum_path_query::AggregateSumPathQuery, AggregateKind, GroveBranchQueryResult,
     GroveTrunkQueryResult, LeafInfo, PathBranchChunkQuery, PathQuery, PathQueryShape,
     PathTrunkChunkQuery, SizedQuery,
 };
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use query_result_type::{AxisKeys, IndexedAxisEntry, IndexedAxisEntrySliceExt};
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use reference_path::path_from_reference_path_type;
 #[cfg(feature = "grovedbg")]
 use tokio::net::ToSocketAddrs;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use util::{compat, TxRef};
 
-#[cfg(any(feature = "minimal", feature = "verify"))]
+#[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use crate::error::Error;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use crate::operations::proof::util::hex_to_ascii;
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 use crate::Error::MerkError;
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 type Hash = [u8; 32];
 
 /// GroveDb is a hierarchical authenticated data structure database.
@@ -323,26 +347,56 @@ type Hash = [u8; 32];
 /// In Dash Platform, the primary consumer of GroveDb, this constraint is
 /// naturally satisfied because block processing (state transitions) is
 /// sequential.
-pub struct GroveDb {
-    #[cfg(feature = "minimal")]
-    db: RocksDbStorage,
+///
+/// # Engine
+///
+/// `GroveDb` is generic over the storage [`Engine`] underneath it, and
+/// `GroveDb` with no parameter is `GroveDb<RocksDbEngine>`.
+///
+/// `RocksDbEngine` is compiled with the `rocksdb_storage` feature. Without
+/// it and with the `lignin_storage` feature, `GroveDb` with no parameter
+/// is `GroveDb<LigninEngine>`. With neither, it is `GroveDb<NoEngine>`:
+/// there is no database of it, and it has the functions that take none,
+/// the proof verifiers and the estimated costs.
+#[cfg(feature = "engine_generic")]
+pub struct GroveDb<
+    #[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))] E: Engine = DefaultEngine,
+    #[cfg(not(any(feature = "rocksdb_storage", feature = "lignin_storage")))] E = NoEngine,
+> {
+    db: E,
 }
 
-#[cfg(feature = "minimal")]
+/// The proof verifier of GroveDB. Without the `engine_generic` feature
+/// there is no `GroveDb<E>`, and `GroveDb` only names the functions that
+/// verify proofs.
+#[cfg(not(feature = "engine_generic"))]
+pub struct GroveDb {}
+
+#[cfg(feature = "engine_generic")]
 pub(crate) type SubtreePrefix = [u8; blake3::OUT_LEN];
 
-/// Transaction
-#[cfg(feature = "minimal")]
-pub type Transaction<'db> = <RocksDbStorage as Storage<'db>>::Transaction;
-/// TransactionArg
-#[cfg(feature = "minimal")]
-pub type TransactionArg<'db, 'a> = Option<&'a Transaction<'db>>;
+/// A transaction of a `GroveDb` on engine `E`.
+#[cfg(feature = "engine_generic")]
+pub type Transaction<
+    'db,
+    #[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))] E = DefaultEngine,
+    #[cfg(not(any(feature = "rocksdb_storage", feature = "lignin_storage")))] E,
+> = <E as Engine>::Transaction<'db>;
+/// An optional transaction: `None` runs the operation in a transaction of
+/// its own.
+#[cfg(feature = "engine_generic")]
+pub type TransactionArg<
+    'db,
+    'a,
+    #[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))] E = DefaultEngine,
+    #[cfg(not(any(feature = "rocksdb_storage", feature = "lignin_storage")))] E,
+> = Option<&'a Transaction<'db, E>>;
 
 /// Type alias for the return type of the `verify_merk_and_submerks` and
 /// `verify_grovedb` functions. It represents a mapping of paths (as vectors of
 /// vectors of bytes) to a tuple of three cryptographic hashes: the root hash,
 /// the combined value hash, and the expected value hash.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 type VerificationIssues = HashMap<Vec<Vec<u8>>, (CryptoHash, CryptoHash, CryptoHash)>;
 
 /// Type alias for the return type of the `open_merk_for_replication` function.
@@ -355,24 +409,38 @@ type VerificationIssues = HashMap<Vec<Vec<u8>>, (CryptoHash, CryptoHash, CryptoH
 ///   the root subtree (which has no parent element). Replication needs the
 ///   full element for non-Merk append-only trees, whose entry counts and
 ///   parameters drive the raw-replay restore path.
-#[cfg(feature = "minimal")]
-type OpenedMerkForReplication<'tx> = (
-    Merk<PrefixedRocksDbImmediateStorageContext<'tx>>,
+#[cfg(feature = "engine_generic")]
+type OpenedMerkForReplication<'tx, E> = (
+    Merk<<E as Engine>::ImmediateSubtree<'tx>>,
     Option<Vec<u8>>,
     TreeType,
     Option<Element>,
 );
 
-/// Verify that an indexed tree's secondary projection is exactly derivable
-/// from its primary entries. Root-hash binding alone only proves that both
-/// Merks are internally authenticated; it does not prove their relationship.
-#[cfg(feature = "minimal")]
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
+impl<E: Engine> GroveDb<E> {
+    /// Opens the database at `path` on engine `E`, and creates it if there
+    /// is none. [`GroveDb::open`] does this on the default engine.
+    pub fn open_with_engine<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
+        Ok(Self::from_engine(E::open(path)?))
+    }
+
+    /// A `GroveDb` on an engine that is already open.
+    pub fn from_engine(engine: E) -> Self {
+        GroveDb { db: engine }
+    }
+
+    /// The engine underneath.
+    pub fn engine(&self) -> &E {
+        &self.db
+    }
+}
+
+#[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
 impl GroveDb {
     /// Opens a given path
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
-        let db = RocksDbStorage::default_rocksdb_with_path(path)?;
-        Ok(GroveDb { db })
+        Self::open_with_engine(path)
     }
 
     /// Open a GroveDB and run `verify_grovedb` before returning,
@@ -417,9 +485,11 @@ impl GroveDb {
         }
         Ok(db)
     }
+}
 
+#[cfg(feature = "grovedbg")]
+impl<E: Engine> GroveDb<E> {
     /// Starts a visualizer server for the GroveDB instance.
-    #[cfg(feature = "grovedbg")]
     pub fn start_visualizer<A>(self: &Arc<Self>, addr: A)
     where
         A: ToSocketAddrs + Send + 'static,
@@ -427,13 +497,13 @@ impl GroveDb {
         let weak = Arc::downgrade(self);
         start_visualizer(weak, addr);
     }
+}
 
-    /// Uses raw iter to delete GroveDB key values pairs from rocksdb
-    pub fn wipe(&self) -> Result<(), Error> {
-        self.db.wipe()?;
-        Ok(())
-    }
-
+/// The hatches to the storage of the RocksDB engine. No other engine has
+/// them, so they are on that engine by name. The hatches that every engine
+/// has are in `operations/dump_load`.
+#[cfg(all(feature = "unsafe-dump-load", feature = "rocksdb_storage"))]
+impl GroveDb<RocksDbEngine> {
     /// Reborrow the underlying [`grovedb_storage::rocksdb_storage::RocksDbStorage`]
     /// for callers that need to use the public [`grovedb_storage::Storage`]
     /// trait directly — notably to open a [`grovedb_storage::StorageContext`]
@@ -451,7 +521,7 @@ impl GroveDb {
     /// leave it off so this escape hatch isn't even compiled in.
     #[cfg(feature = "unsafe-dump-load")]
     pub fn raw_storage(&self) -> &grovedb_storage::rocksdb_storage::RocksDbStorage {
-        &self.db
+        self.db.storage()
     }
 
     /// Bulk-ingest a single SST file (produced by `rocksdb::SstFileWriter`)
@@ -478,18 +548,27 @@ impl GroveDb {
         cf_name: &str,
         sst_path: &std::path::Path,
     ) -> Result<(), Error> {
-        self.db.ingest_subtree_sst(cf_name, sst_path)?;
+        self.db.storage().ingest_subtree_sst(cf_name, sst_path)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+impl<E: Engine> GroveDb<E> {
+    /// Uses raw iter to delete GroveDB key values pairs from rocksdb
+    pub fn wipe(&self) -> Result<(), Error> {
+        self.db.wipe()?;
         Ok(())
     }
 
     /// Opens the transactional Merk at the given path. Returns CostResult.
-    fn open_transactional_merk_at_path<'db, 'b, B>(
+    fn open_transactional_merk_at_path<'a, 'db: 'a, 'b, B>(
         &'db self,
         path: SubtreePath<'b, B>,
-        tx: &'db Transaction,
-        batch: Option<&'db StorageBatch>,
+        tx: &'a Transaction<'db, E>,
+        batch: Option<&'a E::Batch>,
         grove_version: &GroveVersion,
-    ) -> CostResult<Merk<PrefixedRocksDbTransactionContext<'db>>, Error>
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error>
     where
         B: AsRef<[u8]> + 'b,
     {
@@ -518,22 +597,22 @@ impl GroveDb {
             }
         }
 
-        compat::open_merk::<_, Compat>(&self.db, path, tx, batch, grove_version)
+        compat::open_merk::<_, Compat, E>(&self.db, path, tx, batch, grove_version)
     }
 
-    fn open_transactional_merk_by_prefix<'db>(
+    fn open_transactional_merk_by_prefix<'a, 'db: 'a>(
         &'db self,
         prefix: SubtreePrefix,
         root_key: Option<Vec<u8>>,
         tree_type: TreeType,
-        tx: &'db Transaction,
-        batch: Option<&'db StorageBatch>,
+        tx: &'a Transaction<'db, E>,
+        batch: Option<&'a E::Batch>,
         grove_version: &GroveVersion,
-    ) -> CostResult<Merk<PrefixedRocksDbTransactionContext<'db>>, Error> {
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
         let mut cost = OperationCost::default();
         let storage = self
             .db
-            .get_transactional_storage_context_by_subtree_prefix(prefix, batch, tx)
+            .subtree_by_prefix(prefix, batch, tx)
             .unwrap_add_cost(&mut cost);
         if root_key.is_some() {
             Merk::open_layered_with_root_key(
@@ -566,9 +645,9 @@ impl GroveDb {
     fn open_merk_for_replication<'tx, 'db: 'tx, 'b, B>(
         &'db self,
         path: SubtreePath<'b, B>,
-        tx: &'tx Transaction<'db>,
+        tx: &'tx Transaction<'db, E>,
         grove_version: &GroveVersion,
-    ) -> Result<OpenedMerkForReplication<'tx>, Error>
+    ) -> Result<OpenedMerkForReplication<'tx, E>, Error>
     where
         B: AsRef<[u8]> + 'b,
     {
@@ -576,12 +655,12 @@ impl GroveDb {
 
         let storage = self
             .db
-            .get_immediate_storage_context(path.clone(), tx)
+            .immediate_subtree(path.clone(), tx)
             .unwrap_add_cost(&mut cost);
         if let Some((parent_path, parent_key)) = path.derive_parent() {
             let parent_storage = self
                 .db
-                .get_immediate_storage_context(parent_path.clone(), tx)
+                .immediate_subtree(parent_path.clone(), tx)
                 .unwrap_add_cost(&mut cost);
             let element = Element::get_from_storage(&parent_storage, parent_key, grove_version)
                 .map_err(|e| {
@@ -636,28 +715,38 @@ impl GroveDb {
 
     /// Returns root key of GroveDb.
     /// Will be `None` if GroveDb is empty.
-    pub fn root_key(
-        &self,
-        transaction: TransactionArg,
+    pub fn root_key<'db>(
+        &'db self,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<Option<Vec<u8>>, Error> {
-        let tx = TxRef::new(&self.db, transaction);
+        let tx = TxRef::for_read(&self.db, transaction);
 
         self.open_root_merk(tx.as_ref(), grove_version)
             .map_ok(|merk| merk.root_key())
     }
 
     /// Returns root hash of GroveDb.
-    pub fn root_hash(
-        &self,
-        transaction: TransactionArg,
+    ///
+    /// A transaction in which a write stopped at a stop point has no root
+    /// hash until [`Self::finalize`] has carried it to the root of the
+    /// grove: the call is refused with [`Error::NotFinalized`].
+    pub fn root_hash<'db>(
+        &'db self,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<Hash, Error> {
         let mut cost = OperationCost {
             ..Default::default()
         };
 
-        let tx = TxRef::new(&self.db, transaction);
+        if let Some(transaction) = transaction {
+            cost_return_on_error_no_add!(
+                cost,
+                self.refuse_not_finalized_on(transaction, "a root hash", grove_version)
+            );
+        }
+        let tx = TxRef::for_read(&self.db, transaction);
 
         let root_merk =
             cost_return_on_error!(&mut cost, self.open_root_merk(tx.as_ref(), grove_version));
@@ -665,13 +754,13 @@ impl GroveDb {
         root_merk.root_hash().map(Ok).add_cost(cost)
     }
 
-    fn open_root_merk<'tx, 'db>(
+    fn open_root_merk<'tx, 'db: 'tx>(
         &'db self,
-        tx: &'tx Transaction<'db>,
+        tx: &'tx Transaction<'db, E>,
         grove_version: &GroveVersion,
-    ) -> CostResult<Merk<PrefixedRocksDbTransactionContext<'tx>>, Error> {
+    ) -> CostResult<Merk<E::Subtree<'tx>>, Error> {
         self.db
-            .get_transactional_storage_context(SubtreePath::empty(), None, tx)
+            .subtree(SubtreePath::empty(), None, tx)
             .flat_map(|storage_ctx| {
                 grovedb_merk::Merk::open_base(
                     storage_ctx,
@@ -689,12 +778,12 @@ impl GroveDb {
 
     /// Method to propagate updated subtree key changes one level up inside a
     /// transaction
-    fn propagate_changes_with_batch_transaction<'b, B: AsRef<[u8]>>(
-        &self,
-        storage_batch: &StorageBatch,
-        mut merk_cache: HashMap<SubtreePath<'b, B>, Merk<PrefixedRocksDbTransactionContext>>,
+    fn propagate_changes_with_batch_transaction<'a, 'db: 'a, 'b, B: AsRef<[u8]>>(
+        &'db self,
+        storage_batch: &'a E::Batch,
+        mut merk_cache: HashMap<SubtreePath<'b, B>, Merk<E::Subtree<'a>>>,
         path: &SubtreePath<'b, B>,
-        transaction: &Transaction,
+        transaction: &'a Transaction<'db, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
@@ -727,7 +816,7 @@ impl GroveDb {
             );
             cost_return_on_error!(
                 &mut cost,
-                Self::update_tree_item_preserve_flag(
+                crate::update_tree_item_preserve_flag(
                     &mut parent_tree,
                     parent_key,
                     root_key,
@@ -744,12 +833,12 @@ impl GroveDb {
 
     /// Method to propagate updated subtree key changes one level up inside a
     /// transaction
-    fn propagate_changes_with_transaction<'b, B: AsRef<[u8]>>(
-        &self,
-        merk_cache: HashMap<SubtreePath<'b, B>, Merk<PrefixedRocksDbTransactionContext>>,
+    fn propagate_changes_with_transaction<'a, 'db: 'a, 'b, B: AsRef<[u8]>>(
+        &'db self,
+        merk_cache: HashMap<SubtreePath<'b, B>, Merk<E::Subtree<'a>>>,
         path: SubtreePath<'b, B>,
-        transaction: &Transaction,
-        batch: &StorageBatch,
+        transaction: &'a Transaction<'db, E>,
+        batch: &'a E::Batch,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         self.propagate_changes_with_transaction_with_initial_deferred(
@@ -760,50 +849,6 @@ impl GroveDb {
             batch,
             grove_version,
         )
-    }
-
-    pub(crate) fn capture_indexed_entry_state<'db>(
-        primary_merk: &Merk<PrefixedRocksDbTransactionContext<'db>>,
-        key: &[u8],
-        element: &Element,
-        grove_version: &GroveVersion,
-    ) -> CostResult<Option<crate::operations::indexed_tree::IndexedEntryState>, Error> {
-        let mut cost = OperationCost::default();
-        if !primary_merk.tree_type.is_indexed_primary() {
-            return Ok(None).wrap_with_cost(cost);
-        }
-        let value_hash = cost_return_on_error!(
-            &mut cost,
-            primary_merk
-                .get_value_hash(
-                    key,
-                    true,
-                    Some(&Element::value_defined_cost_for_serialized_value),
-                    grove_version,
-                )
-                .map_err(Error::MerkError)
-        );
-        let (count, sum) = crate::operations::indexed_tree::entry_count_and_sum(
-            element,
-            crate::operations::indexed_tree::is_wide_indexed_primary(primary_merk.tree_type),
-        );
-        // A present entry with no reachable node hash is corruption, not
-        // absence. Collapsing the two would hand the mirror `None` and
-        // delete a live row (or, on the old side, skip the delete of a row
-        // that moved). Fail loudly instead.
-        let value_hash = cost_return_on_error_no_add!(
-            cost,
-            value_hash.ok_or(Error::CorruptedCodeExecution(
-                "an indexed primary entry exists but its node is unreachable from the \
-                 committed root",
-            ))
-        );
-        Ok(Some(crate::operations::indexed_tree::IndexedEntryState {
-            count,
-            sum,
-            value_hash,
-        }))
-        .wrap_with_cost(cost)
     }
 
     /// Propagate after an in-place rewrite of ONE entry under an indexed
@@ -827,19 +872,24 @@ impl GroveDb {
     /// manages it, so a new caller is a one-line change and cannot forget.
     ///
     /// `old_state` must be captured with
-    /// [`Self::capture_indexed_entry_state`] BEFORE the rewrite. It is what
+    /// [`capture_indexed_entry_state`] BEFORE the rewrite. It is what
     /// lets this handle a rewrite that MOVES the row: `replace_subtree_root`
     /// takes a caller-supplied element, so its aggregates — and therefore
     /// the row's sort key — can differ from what was there. Refreshing in
     /// place without it would leave the old row stranded at the old key.
-    pub(crate) fn propagate_changes_with_transaction_refreshing_indexed_row<'b, B: AsRef<[u8]>>(
-        &self,
-        merk_cache: HashMap<SubtreePath<'b, B>, Merk<PrefixedRocksDbTransactionContext>>,
+    pub(crate) fn propagate_changes_with_transaction_refreshing_indexed_row<
+        'a,
+        'db: 'a,
+        'b,
+        B: AsRef<[u8]>,
+    >(
+        &'db self,
+        merk_cache: HashMap<SubtreePath<'b, B>, Merk<E::Subtree<'a>>>,
         path: SubtreePath<'b, B>,
         changed_key: &[u8],
         old_state: Option<crate::operations::indexed_tree::IndexedEntryState>,
-        transaction: &Transaction,
-        batch: &StorageBatch,
+        transaction: &'a Transaction<'db, E>,
+        batch: &'a E::Batch,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         self.propagate_changes_inner(
@@ -854,13 +904,18 @@ impl GroveDb {
         )
     }
 
-    pub(crate) fn propagate_changes_with_transaction_with_initial_deferred<'b, B: AsRef<[u8]>>(
-        &self,
-        merk_cache: HashMap<SubtreePath<'b, B>, Merk<PrefixedRocksDbTransactionContext>>,
+    pub(crate) fn propagate_changes_with_transaction_with_initial_deferred<
+        'a,
+        'db: 'a,
+        'b,
+        B: AsRef<[u8]>,
+    >(
+        &'db self,
+        merk_cache: HashMap<SubtreePath<'b, B>, Merk<E::Subtree<'a>>>,
         path: SubtreePath<'b, B>,
         initial_deferred_secondary: Option<(Hash, Option<Vec<u8>>)>,
-        transaction: &Transaction,
-        batch: &StorageBatch,
+        transaction: &'a Transaction<'db, E>,
+        batch: &'a E::Batch,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         self.propagate_changes_inner(
@@ -873,968 +928,6 @@ impl GroveDb {
             batch,
             grove_version,
         )
-    }
-
-    /// The one propagation walk. `changed_indexed_entry` refreshes a single
-    /// rewritten entry's canonical row when the walk reaches the indexed
-    /// primary holding it — see
-    /// [`Self::propagate_changes_with_transaction_refreshing_indexed_row`].
-    #[allow(clippy::too_many_arguments)]
-    fn propagate_changes_inner<'b, B: AsRef<[u8]>>(
-        &self,
-        mut merk_cache: HashMap<SubtreePath<'b, B>, Merk<PrefixedRocksDbTransactionContext>>,
-        path: SubtreePath<'b, B>,
-        initial_deferred_secondary: Option<(Hash, Option<Vec<u8>>)>,
-        initial_deferred_axes: Option<Vec<(u8, Hash, Option<Vec<u8>>)>>,
-        changed_indexed_entry: Option<(
-            &[u8],
-            Option<crate::operations::indexed_tree::IndexedEntryState>,
-        )>,
-        transaction: &Transaction,
-        batch: &StorageBatch,
-        grove_version: &GroveVersion,
-    ) -> CostResult<(), Error> {
-        use grovedb_merk::element::{
-            get::ElementFetchFromStorageExtensions, insert::ElementInsertToStorageExtensions,
-            reconstruct::ElementReconstructExtensions,
-        };
-
-        use crate::operations::indexed_tree::mirror_indexed_axis_to_secondary;
-
-        let mut cost = OperationCost::default();
-
-        let mut child_tree = cost_return_on_error_no_add!(
-            cost,
-            merk_cache
-                .remove(&path)
-                .ok_or(Error::CorruptedCodeExecution(
-                    "Merk Cache should always contain the last path",
-                ))
-        );
-
-        // NOTE: generic leaf mutations against an indexed-tree primary are
-        // rejected by the callers that perform them
-        // (`reject_generic_write_into_indexed_primary`, called from the
-        // generic insert/delete paths), NOT here. This function is shared
-        // with callers whose mutation provably cannot change a child's
-        // ordering value — the typed non-Merk append APIs (`mmr_tree_append`,
-        // `commitment_tree_insert`, `bulk_append`, `dense_tree_insert`, whose
-        // element count is a constant `1` on both sides of the append, matching
-        // `GroveOp::can_mutate_child_count == false` on the batch path) and the
-        // dedicated indexed-tree APIs, which mirror the secondary themselves.
-        // Guarding here rejected all of those too.
-
-        let mut current_path = path.clone();
-
-        // Carries the secondary's new (root_hash, root_key) when the
-        // previous iteration's `parent_tree` was a CountIndexedTree
-        // primary and its corresponding secondary needs to be folded into
-        // the next iteration's CountIndexedTree element via the H1-A
-        // three-input combine. Cleared once consumed.
-        //
-        // Initial value is supplied by callers like the dedicated
-        // count-indexed insert/delete APIs which have already mirrored to
-        // the secondary at the boundary (so propagate doesn't have to
-        // re-open the secondary by stale root_key).
-        let mut deferred_secondary: Option<(Hash, Option<Vec<u8>>)> = initial_deferred_secondary;
-
-        // PCPSIT's element commits a digest over EVERY axis, so one slot is
-        // not enough: the mirror stages each axis's post-write (root hash,
-        // root key) here and the element rewrite one level up consumes them.
-        // Re-reading the axes from the element instead would open each
-        // secondary by its stale pre-mirror root key and rebuild a digest
-        // over the old state.
-        let mut deferred_axes: Option<Vec<(u8, Hash, Option<Vec<u8>>)>> = initial_deferred_axes;
-
-        // A typed in-place rewrite lands on an entry the walk below will
-        // never look at: the mutation happened at the START path, not at a
-        // level the walk climbs through. Refresh that one row here, before
-        // the climb, and seed the same deferred state the walk uses so the
-        // indexed element one level up is rebuilt over the NEW secondary
-        // roots rather than re-read from stale root keys.
-        if let Some((changed_key, old_state)) = changed_indexed_entry
-            && child_tree.tree_type.is_indexed_primary()
-        {
-            let (container_path, indexed_key) = cost_return_on_error_no_add!(
-                cost,
-                current_path
-                    .derive_parent()
-                    .ok_or(Error::CorruptedCodeExecution(
-                        "an indexed primary requires a parent holding its indexed element",
-                    ))
-            );
-            let indexed_element = {
-                let container = cost_return_on_error!(
-                    &mut cost,
-                    self.open_transactional_merk_at_path(
-                        container_path,
-                        transaction,
-                        Some(batch),
-                        grove_version,
-                    )
-                );
-                cost_return_on_error!(
-                    &mut cost,
-                    Element::get(&container, indexed_key, true, grove_version)
-                        .map_err(Error::MerkError)
-                )
-            };
-
-            // Post-rewrite state, read from the primary the caller already
-            // updated. `None` means the rewrite removed the entry.
-            let new_state = {
-                let maybe = cost_return_on_error!(
-                    &mut cost,
-                    Element::get_optional(&child_tree, changed_key, true, grove_version)
-                        .map_err(Error::MerkError)
-                );
-                match maybe {
-                    None => None,
-                    Some(element) => {
-                        let value_hash = cost_return_on_error!(
-                            &mut cost,
-                            child_tree
-                                .get_value_hash(
-                                    changed_key,
-                                    true,
-                                    Some(&Element::value_defined_cost_for_serialized_value),
-                                    grove_version,
-                                )
-                                .map_err(Error::MerkError)
-                        );
-                        let (count, sum) = crate::operations::indexed_tree::entry_count_and_sum(
-                            &element,
-                            crate::operations::indexed_tree::is_wide_indexed_primary(
-                                child_tree.tree_type,
-                            ),
-                        );
-                        // Present-but-unreachable is corruption, not
-                        // absence: collapsing them would delete a live row.
-                        let value_hash = cost_return_on_error_no_add!(
-                            cost,
-                            value_hash.ok_or(Error::CorruptedCodeExecution(
-                                "a rewritten indexed entry exists but its node is unreachable \
-                                 from the committed root",
-                            ))
-                        );
-                        Some(crate::operations::indexed_tree::IndexedEntryState {
-                            count,
-                            sum,
-                            value_hash,
-                        })
-                    }
-                }
-            };
-
-            let axes: Vec<(u8, Option<Vec<u8>>)> = match indexed_element.underlying() {
-                Element::ProvableCountIndexedTree(_, secondary, ..) => vec![(
-                    grovedb_element::indexed::IndexAxis::Count.tag(),
-                    secondary.clone(),
-                )],
-                Element::ProvableSumIndexedTree(_, secondary, ..) => vec![(
-                    grovedb_element::indexed::IndexAxis::Sum.tag(),
-                    secondary.clone(),
-                )],
-                Element::ProvableBigSumIndexedTree(_, secondary, ..) => vec![(
-                    grovedb_element::indexed::IndexAxis::BigSum.tag(),
-                    secondary.clone(),
-                )],
-                Element::ProvableCountProvableSumIndexedTree(_, _, _, axes, _)
-                | Element::ProvableCountProvableBigSumIndexedTree(_, _, _, axes, _) => axes.clone(),
-                _ => {
-                    return Err(Error::CorruptedData(
-                        "an indexed primary is not held by an indexed-tree element".to_string(),
-                    ))
-                    .wrap_with_cost(cost);
-                }
-            };
-            let is_multi_axis = matches!(
-                indexed_element.underlying(),
-                Element::ProvableCountProvableSumIndexedTree(..)
-                    | Element::ProvableCountProvableBigSumIndexedTree(..)
-            );
-
-            let mut refreshed: Vec<(u8, Hash, Option<Vec<u8>>)> = Vec::with_capacity(axes.len());
-            for (tag, secondary_root_key) in axes {
-                let axis = cost_return_on_error_no_add!(
-                    cost,
-                    grovedb_element::indexed::IndexAxis::try_from_tag(tag).map_err(|e| {
-                        Error::CorruptedData(format!(
-                            "invalid axis tag on an indexed element during row refresh: {e}"
-                        ))
-                    })
-                );
-                let mut secondary = cost_return_on_error!(
-                    &mut cost,
-                    self.open_indexed_secondary_at_path(
-                        current_path.clone(),
-                        axis,
-                        secondary_root_key,
-                        transaction,
-                        Some(batch),
-                        grove_version,
-                    )
-                );
-                // Full old → new transition, NOT an in-place refresh: a
-                // caller-supplied element can carry different aggregates
-                // (`replace_subtree_root` does), which moves the sort key.
-                // Refreshing in place would strand the old row at the old
-                // key.
-                cost_return_on_error!(
-                    &mut cost,
-                    mirror_indexed_axis_to_secondary(
-                        &mut secondary,
-                        axis,
-                        changed_key,
-                        old_state,
-                        new_state,
-                        grove_version,
-                    )
-                );
-                let (sec_hash, sec_key, _) = cost_return_on_error!(
-                    &mut cost,
-                    secondary
-                        .root_hash_key_and_aggregate_data()
-                        .map_err(Error::MerkError)
-                );
-                refreshed.push((tag, sec_hash, sec_key));
-            }
-
-            // Seed the slot this variant's element rebuild actually reads.
-            // The two are not interchangeable, and seeding the wrong one
-            // leaves state set for a later iteration with no indexed
-            // element to apply it to.
-            if is_multi_axis {
-                deferred_axes = Some(refreshed);
-            } else {
-                deferred_secondary = refreshed.first().map(|(_, hash, key)| (*hash, key.clone()));
-            }
-        }
-
-        while let Some((parent_path, parent_key)) = current_path.derive_parent() {
-            let mut parent_tree: Merk<PrefixedRocksDbTransactionContext> = cost_return_on_error!(
-                &mut cost,
-                self.open_transactional_merk_at_path(
-                    parent_path.clone(),
-                    transaction,
-                    Some(batch),
-                    grove_version
-                )
-            );
-            let (root_hash, root_key, aggregate_data) = cost_return_on_error!(
-                &mut cost,
-                child_tree
-                    .root_hash_key_and_aggregate_data()
-                    .map_err(Error::MerkError)
-            );
-
-            let parent_is_indexed_primary = parent_tree.tree_type.is_indexed_primary();
-
-            // Snapshot the old state of the element at parent_key BEFORE we
-            // mutate parent_tree. We need it later to compute the per-axis
-            // delta for secondary mirroring. `count_and_sum` covers every
-            // axis: Count orders on the count, Sum on the sum, and Avg on the
-            // fixed-point ratio of the two. The value hash rides along
-            // because a canonical secondary row binds the primary node's
-            // commitment, so an unchanged `(count, sum)` no longer implies an
-            // unchanged row — which is precisely the case this propagation
-            // path hits, since it runs when a child subtree's root moved.
-            let old_ordering_in_parent = if parent_is_indexed_primary {
-                let old_element = cost_return_on_error!(
-                    &mut cost,
-                    Element::get(&parent_tree, parent_key, true, grove_version)
-                        .map_err(Error::MerkError)
-                );
-                let old_value_hash = cost_return_on_error!(
-                    &mut cost,
-                    parent_tree
-                        .get_value_hash(
-                            parent_key,
-                            true,
-                            Some(&Element::value_defined_cost_for_serialized_value),
-                            grove_version,
-                        )
-                        .map_err(Error::MerkError)
-                );
-                let (count, sum) = crate::operations::indexed_tree::entry_count_and_sum(
-                    &old_element,
-                    crate::operations::indexed_tree::is_wide_indexed_primary(parent_tree.tree_type),
-                );
-                // `Element::get` above already established the entry
-                // exists, so a missing node hash is corruption. Treating it
-                // as absence would skip the delete of a row that moved.
-                let value_hash = cost_return_on_error_no_add!(
-                    cost,
-                    old_value_hash.ok_or(Error::CorruptedCodeExecution(
-                        "an indexed primary entry exists but its node is unreachable from the \
-                         committed root",
-                    ))
-                );
-                Some(crate::operations::indexed_tree::IndexedEntryState {
-                    count,
-                    sum,
-                    value_hash,
-                })
-            } else {
-                None
-            };
-
-            // Whether the element at parent_key in parent_tree is a
-            // CountIndexedTree element. True if either:
-            //   - we have a `deferred_secondary` from the previous
-            //     iteration (parent's child was a CountIndexedTree
-            //     primary, so its parent-side element is the
-            //     CountIndexedTree), OR
-            //   - child_tree itself IS a CountIndexedTree primary, even
-            //     without a `deferred_secondary` from below (this happens
-            //     on the very first iteration after a direct write into
-            //     the cidx primary that bypassed the dedicated insert
-            //     API; we read the secondary state from disk).
-            let child_is_indexed_primary = child_tree.tree_type.is_indexed_primary();
-            if deferred_secondary.is_some() || deferred_axes.is_some() || child_is_indexed_primary {
-                let cidx_element = cost_return_on_error!(
-                    &mut cost,
-                    Element::get(&parent_tree, parent_key, true, grove_version)
-                        .map_err(Error::MerkError)
-                );
-
-                // PCPSIT commits an axes digest rather than a single
-                // secondary root, and rebuilds through `reconstruct_with_axes`
-                // (its `reconstruct_with_two_root_keys` arm is `None` by
-                // design). Handle it on its own path; PCIT and PSIT share the
-                // single-secondary shape below, differing only in which axis
-                // their secondary lives on.
-                let single_axis = match cidx_element.underlying() {
-                    Element::ProvableCountIndexedTree(_, secondary, ..) => Some((
-                        grovedb_element::indexed::IndexAxis::Count,
-                        secondary.clone(),
-                    )),
-                    Element::ProvableSumIndexedTree(_, secondary, ..) => {
-                        Some((grovedb_element::indexed::IndexAxis::Sum, secondary.clone()))
-                    }
-                    Element::ProvableBigSumIndexedTree(_, secondary, ..) => Some((
-                        grovedb_element::indexed::IndexAxis::BigSum,
-                        secondary.clone(),
-                    )),
-                    Element::ProvableCountProvableSumIndexedTree(..)
-                    | Element::ProvableCountProvableBigSumIndexedTree(..) => None,
-                    _ => {
-                        return Err(Error::CorruptedData(
-                            "expected an indexed-tree element when child_tree is an indexed \
-                             primary"
-                                .to_string(),
-                        ))
-                        .wrap_with_cost(cost);
-                    }
-                };
-
-                let reconstructed = if let Some((axis, secondary_root_key_before)) = single_axis {
-                    let (sec_hash, sec_key) = if let Some(s) = deferred_secondary.take() {
-                        s
-                    } else {
-                        // Read secondary's current state from on-disk root.
-                        let secondary_merk = cost_return_on_error!(
-                            &mut cost,
-                            self.open_indexed_secondary_at_path(
-                                current_path.clone(),
-                                axis,
-                                secondary_root_key_before,
-                                transaction,
-                                Some(batch),
-                                grove_version,
-                            )
-                        );
-                        let (sh, sk, _) = cost_return_on_error!(
-                            &mut cost,
-                            secondary_merk
-                                .root_hash_key_and_aggregate_data()
-                                .map_err(Error::MerkError)
-                        );
-                        (sh, sk)
-                    };
-                    let rebuilt = cost_return_on_error_no_add!(
-                        cost,
-                        cidx_element
-                            .reconstruct_with_two_root_keys(
-                                root_key.clone(),
-                                sec_key,
-                                aggregate_data
-                            )
-                            .ok_or(Error::CorruptedCodeExecution(
-                                "reconstruct_with_two_root_keys returned None for a \
-                                 single-axis indexed element during propagation"
-                            ))
-                    );
-                    (rebuilt, sec_hash)
-                } else {
-                    // PCPSIT: rebuild the axes digest over every configured
-                    // axis, exactly as the dedicated insert path composes it.
-                    // Prefer the post-mirror state staged below; only fall back
-                    // to the element's stored root keys when this element was
-                    // not itself just mirrored.
-                    deferred_secondary.take();
-                    let mut axis_roots: Vec<(u8, Option<Vec<u8>>)> = Vec::new();
-                    let mut axis_hashes: Vec<(u8, Hash)> = Vec::new();
-
-                    if let Some(staged) = deferred_axes.take() {
-                        for (tag, sec_hash, sec_key) in staged {
-                            axis_roots.push((tag, sec_key));
-                            axis_hashes.push((tag, sec_hash));
-                        }
-                    } else {
-                        let axes = match cidx_element.underlying() {
-                            Element::ProvableCountProvableSumIndexedTree(_, _, _, axes, _)
-                            | Element::ProvableCountProvableBigSumIndexedTree(_, _, _, axes, _) => {
-                                axes.clone()
-                            }
-                            _ => unreachable!("single_axis is None only for PCPSIT"),
-                        };
-                        for (tag, secondary_root_key) in axes.iter() {
-                            let axis = cost_return_on_error_no_add!(
-                                cost,
-                                grovedb_element::indexed::IndexAxis::try_from_tag(*tag).map_err(
-                                    |e| {
-                                        Error::CorruptedData(format!(
-                                    "invalid axis tag on a PCPSIT element during propagation: {e}"
-                                ))
-                                    }
-                                )
-                            );
-                            let secondary_merk = cost_return_on_error!(
-                                &mut cost,
-                                self.open_indexed_secondary_at_path(
-                                    current_path.clone(),
-                                    axis,
-                                    secondary_root_key.clone(),
-                                    transaction,
-                                    Some(batch),
-                                    grove_version,
-                                )
-                            );
-                            let (sh, sk, _) = cost_return_on_error!(
-                                &mut cost,
-                                secondary_merk
-                                    .root_hash_key_and_aggregate_data()
-                                    .map_err(Error::MerkError)
-                            );
-                            axis_roots.push((*tag, sk));
-                            axis_hashes.push((*tag, sh));
-                        }
-                    }
-                    let digest =
-                        grovedb_merk::tree::axes_digest(&axis_hashes).unwrap_add_cost(&mut cost);
-                    let rebuilt = cost_return_on_error_no_add!(
-                        cost,
-                        cidx_element
-                            .reconstruct_with_axes(root_key.clone(), aggregate_data, axis_roots)
-                            .ok_or(Error::CorruptedCodeExecution(
-                                "reconstruct_with_axes returned None for a PCPSIT element during \
-                                 propagation"
-                            ))
-                    );
-                    (rebuilt, digest)
-                };
-                let (reconstructed, sec_hash) = reconstructed;
-                cost_return_on_error!(
-                    &mut cost,
-                    reconstructed
-                        .insert_count_indexed_subtree(
-                            &mut parent_tree,
-                            parent_key,
-                            root_hash,
-                            sec_hash,
-                            None,
-                            grove_version,
-                        )
-                        .map_err(Error::MerkError)
-                );
-            } else {
-                cost_return_on_error!(
-                    &mut cost,
-                    Self::update_tree_item_preserve_flag(
-                        &mut parent_tree,
-                        parent_key,
-                        root_key,
-                        root_hash,
-                        aggregate_data,
-                        grove_version,
-                    )
-                );
-            }
-
-            // If parent_tree IS a CountIndexedTree primary, mirror the
-            // count delta into its secondary and stage the new secondary
-            // state for the NEXT iteration (which will reach the element
-            // that holds primary_root_key and secondary_root_key).
-            if let Some(old_state) = old_ordering_in_parent {
-                // Take the new ordering values from the element we just wrote,
-                // NOT from `aggregate_data`. The batch path reads both sides
-                // of the delta from the element
-                // (`batch::indexed_tree::capture_indexed_pre_state` /
-                // `apply_indexed_secondary_mirror_post_apply`), and the two
-                // differ for children that carry no count aggregate — a plain
-                // `Tree` or `SumTree` child defaults to 1 via the element, but
-                // `AggregateData::as_count_u64` reports 0. Deriving it from
-                // the aggregate here made `db.insert` and `apply_batch` place
-                // the same child in different secondary buckets, committing
-                // different root hashes for byte-identical writes.
-                let new_element_in_parent = cost_return_on_error!(
-                    &mut cost,
-                    Element::get(&parent_tree, parent_key, true, grove_version)
-                        .map_err(Error::MerkError)
-                );
-                let (new_count, new_sum) = crate::operations::indexed_tree::entry_count_and_sum(
-                    &new_element_in_parent,
-                    crate::operations::indexed_tree::is_wide_indexed_primary(parent_tree.tree_type),
-                );
-                // Read the POST-write commitment: this is the hash the
-                // canonical row must bind, and it is exactly what moved when
-                // the child subtree's root changed.
-                let new_value_hash = cost_return_on_error!(
-                    &mut cost,
-                    parent_tree
-                        .get_value_hash(
-                            parent_key,
-                            true,
-                            Some(&Element::value_defined_cost_for_serialized_value),
-                            grove_version,
-                        )
-                        .map_err(Error::MerkError)
-                );
-                let new_state = cost_return_on_error_no_add!(
-                    cost,
-                    new_value_hash
-                        .map(|value_hash| {
-                            crate::operations::indexed_tree::IndexedEntryState {
-                                count: new_count,
-                                sum: new_sum,
-                                value_hash,
-                            }
-                        })
-                        .ok_or(Error::CorruptedCodeExecution(
-                            "indexed primary entry has element bytes but no node value hash \
-                             immediately after being written during propagation",
-                        ))
-                );
-
-                // The indexed element carrying the secondary root key(s) lives
-                // one level up, at grandparent[indexed_key].
-                let (grandparent_path, indexed_key) = match parent_path.derive_parent() {
-                    Some(p) => p,
-                    None => {
-                        return Err(Error::CorruptedCodeExecution(
-                            "an indexed primary requires a grandparent holding its indexed \
-                             element",
-                        ))
-                        .wrap_with_cost(cost);
-                    }
-                };
-                let grandparent_merk = cost_return_on_error!(
-                    &mut cost,
-                    self.open_transactional_merk_at_path(
-                        grandparent_path,
-                        transaction,
-                        Some(batch),
-                        grove_version,
-                    )
-                );
-                let indexed_element = cost_return_on_error!(
-                    &mut cost,
-                    Element::get(&grandparent_merk, indexed_key, true, grove_version)
-                        .map_err(Error::MerkError)
-                );
-
-                // Mirror the delta into EVERY axis the variant configures:
-                // PCIT indexes on count, PSIT on sum, and PCPSIT on whichever
-                // of count / sum / avg its canonical axes list names.
-                let axes: Vec<(u8, Option<Vec<u8>>)> = match indexed_element.underlying() {
-                    Element::ProvableCountIndexedTree(_, secondary, ..) => {
-                        vec![(
-                            grovedb_element::indexed::IndexAxis::Count.tag(),
-                            secondary.clone(),
-                        )]
-                    }
-                    Element::ProvableSumIndexedTree(_, secondary, ..) => {
-                        vec![(
-                            grovedb_element::indexed::IndexAxis::Sum.tag(),
-                            secondary.clone(),
-                        )]
-                    }
-                    Element::ProvableBigSumIndexedTree(_, secondary, ..) => {
-                        vec![(
-                            grovedb_element::indexed::IndexAxis::BigSum.tag(),
-                            secondary.clone(),
-                        )]
-                    }
-                    Element::ProvableCountProvableSumIndexedTree(_, _, _, axes, _)
-                    | Element::ProvableCountProvableBigSumIndexedTree(_, _, _, axes, _) => {
-                        axes.clone()
-                    }
-                    _ => {
-                        return Err(Error::CorruptedData(
-                            "expected an indexed-tree element in grandparent during cascading \
-                             aggregation"
-                                .to_string(),
-                        ))
-                        .wrap_with_cost(cost);
-                    }
-                };
-                let single_axis = axes.len() == 1
-                    && !matches!(
-                        indexed_element.underlying(),
-                        Element::ProvableCountProvableSumIndexedTree(..)
-                            | Element::ProvableCountProvableBigSumIndexedTree(..)
-                    );
-
-                let mut last_axis_state: Option<(Hash, Option<Vec<u8>>)> = None;
-                let mut staged_axes: Vec<(u8, Hash, Option<Vec<u8>>)> = Vec::new();
-                for (tag, secondary_root_key_before) in axes {
-                    let axis = cost_return_on_error_no_add!(
-                        cost,
-                        grovedb_element::indexed::IndexAxis::try_from_tag(tag).map_err(|e| {
-                            Error::CorruptedData(format!(
-                                "invalid axis tag on an indexed element during propagation: {e}"
-                            ))
-                        })
-                    );
-                    let mut secondary_merk = cost_return_on_error!(
-                        &mut cost,
-                        self.open_indexed_secondary_at_path(
-                            parent_path.clone(),
-                            axis,
-                            secondary_root_key_before,
-                            transaction,
-                            Some(batch),
-                            grove_version,
-                        )
-                    );
-
-                    cost_return_on_error!(
-                        &mut cost,
-                        mirror_indexed_axis_to_secondary(
-                            &mut secondary_merk,
-                            axis,
-                            parent_key,
-                            Some(old_state),
-                            Some(new_state),
-                            grove_version,
-                        )
-                    );
-
-                    let (sec_hash, sec_key, _) = cost_return_on_error!(
-                        &mut cost,
-                        secondary_merk
-                            .root_hash_key_and_aggregate_data()
-                            .map_err(Error::MerkError)
-                    );
-                    last_axis_state = Some((sec_hash, sec_key.clone()));
-                    staged_axes.push((tag, sec_hash, sec_key));
-                }
-
-                if single_axis {
-                    deferred_secondary = last_axis_state;
-                    deferred_axes = None;
-                } else {
-                    deferred_secondary = None;
-                    deferred_axes = Some(staged_axes);
-                }
-            }
-
-            child_tree = parent_tree;
-            current_path = parent_path;
-        }
-
-        if deferred_secondary.is_some() {
-            return Err(Error::CorruptedCodeExecution(
-                "deferred secondary state was set but never consumed (loop reached the root \
-                 before updating the CountIndexedTree element above its primary)",
-            ))
-            .wrap_with_cost(cost);
-        }
-        // The multi-axis half of the same invariant. `deferred_secondary`
-        // and `deferred_axes` are set mutually exclusively — single-axis
-        // (PCIT/PSIT) sets the former, PCPSIT the latter — so checking
-        // only one leaves the identical corruption undetected for the
-        // other. Kept as a separate check with its own message so a
-        // report says WHICH half was stranded.
-        if deferred_axes.is_some() {
-            return Err(Error::CorruptedCodeExecution(
-                "deferred per-axis secondary state was set but never consumed (loop reached \
-                 the root before updating the PCPSIT element above its primary)",
-            ))
-            .wrap_with_cost(cost);
-        }
-
-        Ok(()).wrap_with_cost(cost)
-    }
-
-    /// Updates a tree item and preserves flags. Returns CostResult.
-    pub(crate) fn update_tree_item_preserve_flag<'db, K: AsRef<[u8]>, S: StorageContext<'db>>(
-        parent_tree: &mut Merk<S>,
-        key: K,
-        maybe_root_key: Option<Vec<u8>>,
-        root_tree_hash: Hash,
-        aggregate_data: AggregateData,
-        grove_version: &GroveVersion,
-    ) -> CostResult<(), Error> {
-        let key_ref = key.as_ref();
-
-        Self::get_element_from_subtree(parent_tree, key_ref, grove_version).flat_map_ok(|element| {
-            match element.reconstruct_with_root_key(maybe_root_key, aggregate_data) {
-                Some(tree) => tree
-                    .insert_subtree(parent_tree, key_ref, root_tree_hash, None, grove_version)
-                    .map_err(|e| e.into()),
-                None => Err(Error::InvalidPath(
-                    "can only propagate on tree items".to_owned(),
-                ))
-                .wrap_with_cost(Default::default()),
-            }
-        })
-    }
-
-    /// Pushes to batch an operation which updates a tree item and preserves
-    /// flags. Returns CostResult.
-    pub(crate) fn update_tree_item_preserve_flag_into_batch_operations<
-        'db,
-        K: AsRef<[u8]>,
-        S: StorageContext<'db>,
-    >(
-        parent_tree: &Merk<S>,
-        key: K,
-        maybe_root_key: Option<Vec<u8>>,
-        root_tree_hash: Hash,
-        aggregate_data: AggregateData,
-        batch_operations: &mut Vec<BatchEntry<K>>,
-        grove_version: &GroveVersion,
-    ) -> CostResult<(), Error> {
-        let mut cost = OperationCost::default();
-        Self::get_element_from_subtree(parent_tree, key.as_ref(), grove_version).flat_map_ok(
-            |element| match element.reconstruct_with_root_key(maybe_root_key, aggregate_data) {
-                Some(tree) => {
-                    let merk_feature_type = cost_return_on_error_into!(
-                        &mut cost,
-                        tree.get_feature_type(parent_tree.tree_type)
-                            .wrap_with_cost(OperationCost::default())
-                    );
-                    tree.insert_subtree_into_batch_operations(
-                        key,
-                        root_tree_hash,
-                        true,
-                        batch_operations,
-                        merk_feature_type,
-                        grove_version,
-                    )
-                    .map_err(|e| e.into())
-                }
-                None => Err(Error::InvalidPath(
-                    "can only propagate on tree items".to_owned(),
-                ))
-                .wrap_with_cost(Default::default()),
-            },
-        )
-    }
-
-    /// Rebuild an existing indexed-tree element in `parent_tree` with new
-    /// primary/secondary root state and emit the parent-merk write with its
-    /// H1-A value hash. The element is read from the parent merk, so this is
-    /// the REPLACE side; a freshly-created element goes through
-    /// [`Self::insert_indexed_tree_item_into_batch_operations`], which
-    /// carries the element instead of reading it.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn update_indexed_tree_item_preserve_flag_into_batch_operations<
-        'db,
-        K: AsRef<[u8]>,
-        S: StorageContext<'db>,
-    >(
-        parent_tree: &Merk<S>,
-        key: K,
-        primary_root_key: Option<Vec<u8>>,
-        axes: Vec<(u8, Hash, Option<Vec<u8>>)>,
-        primary_aggregate_data: AggregateData,
-        primary_root_hash: Hash,
-        batch_operations: &mut Vec<BatchEntry<K>>,
-        grove_version: &GroveVersion,
-    ) -> CostResult<(), Error> {
-        let cost = OperationCost::default();
-        if axes.is_empty() {
-            return Err(Error::CorruptedCodeExecution(
-                "an indexed-tree bubble-up must carry at least one axis",
-            ))
-            .wrap_with_cost(cost);
-        }
-        let parent_tree_type = parent_tree.tree_type;
-        Self::get_element_from_subtree(parent_tree, key.as_ref(), grove_version).flat_map_ok(
-            |element| {
-                Self::indexed_tree_item_with_root_state_into_batch_operations(
-                    element,
-                    parent_tree_type,
-                    key,
-                    primary_root_key,
-                    axes,
-                    primary_aggregate_data,
-                    primary_root_hash,
-                    batch_operations,
-                    grove_version,
-                )
-            },
-        )
-    }
-
-    /// Insert-side counterpart of the above, used by
-    /// `GroveOp::InsertAggregateIndexedTreeRootKeys`: the indexed element was
-    /// CREATED in this same batch, so it cannot be read from the parent merk
-    /// — the op carries it instead. Same H1-A composition as the replace
-    /// path; only the element's source differs.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn insert_indexed_tree_item_into_batch_operations<K: AsRef<[u8]>>(
-        element: Element,
-        parent_tree_type: TreeType,
-        key: K,
-        primary_root_key: Option<Vec<u8>>,
-        axes: Vec<(u8, Hash, Option<Vec<u8>>)>,
-        primary_aggregate_data: AggregateData,
-        primary_root_hash: Hash,
-        batch_operations: &mut Vec<BatchEntry<K>>,
-        grove_version: &GroveVersion,
-    ) -> CostResult<(), Error> {
-        if axes.is_empty() {
-            return Err(Error::CorruptedCodeExecution(
-                "an indexed-tree bubble-up must carry at least one axis",
-            ))
-            .wrap_with_cost(OperationCost::default());
-        }
-        Self::indexed_tree_item_with_root_state_into_batch_operations(
-            element,
-            parent_tree_type,
-            key,
-            primary_root_key,
-            axes,
-            primary_aggregate_data,
-            primary_root_hash,
-            batch_operations,
-            grove_version,
-        )
-    }
-
-    /// Shared core of the replace / insert indexed bubble-up: rebuild the
-    /// element with the computed root state and emit the parent-merk write
-    /// with its H1-A value hash (`combine_hash_three` over the primary root
-    /// hash and the lone axis's root hash, or `axes_digest` for PCPSIT).
-    #[allow(clippy::too_many_arguments)]
-    fn indexed_tree_item_with_root_state_into_batch_operations<K: AsRef<[u8]>>(
-        element: Element,
-        parent_tree_type: TreeType,
-        key: K,
-        primary_root_key: Option<Vec<u8>>,
-        axes: Vec<(u8, Hash, Option<Vec<u8>>)>,
-        primary_aggregate_data: AggregateData,
-        primary_root_hash: Hash,
-        batch_operations: &mut Vec<BatchEntry<K>>,
-        grove_version: &GroveVersion,
-    ) -> CostResult<(), Error> {
-        let mut cost = OperationCost::default();
-        // Single-axis variants keep their one secondary root key inline;
-        // PCPSIT keeps a TLV of all of them.
-        let is_multi_axis = matches!(
-            element.underlying(),
-            Element::ProvableCountProvableSumIndexedTree(..)
-                | Element::ProvableCountProvableBigSumIndexedTree(..)
-        );
-        let rebuilt = if is_multi_axis {
-            let axes_tlv: Vec<(u8, Option<Vec<u8>>)> = axes
-                .iter()
-                .map(|(tag, _, root_key)| (*tag, root_key.clone()))
-                .collect();
-            element.reconstruct_with_axes(
-                primary_root_key.clone(),
-                primary_aggregate_data,
-                axes_tlv,
-            )
-        } else {
-            element.reconstruct_with_two_root_keys(
-                primary_root_key.clone(),
-                axes[0].2.clone(),
-                primary_aggregate_data,
-            )
-        };
-        match rebuilt {
-            Some(tree) => {
-                // H1-A second input: the lone axis's root hash, or the
-                // digest over every axis.
-                let second_hash = if is_multi_axis {
-                    let axis_hashes: Vec<(u8, Hash)> =
-                        axes.iter().map(|(tag, hash, _)| (*tag, *hash)).collect();
-                    grovedb_merk::tree::axes_digest(&axis_hashes).unwrap_add_cost(&mut cost)
-                } else {
-                    axes[0].1
-                };
-                let merk_feature_type = cost_return_on_error_into!(
-                    &mut cost,
-                    tree.get_feature_type(parent_tree_type)
-                        .wrap_with_cost(OperationCost::default())
-                );
-                tree.insert_count_indexed_subtree_into_batch_operations(
-                    key,
-                    primary_root_hash,
-                    second_hash,
-                    true,
-                    batch_operations,
-                    merk_feature_type,
-                    grove_version,
-                )
-                .map_err(|e| e.into())
-                .add_cost(cost)
-            }
-            None => Err(Error::InvalidPath(
-                "update_indexed_tree_item_preserve_flag: existing element is not an indexed tree"
-                    .to_owned(),
-            ))
-            .wrap_with_cost(cost),
-        }
-    }
-
-    /// Get element from subtree. Return CostResult.
-    fn get_element_from_subtree<'db, K: AsRef<[u8]>, S: StorageContext<'db>>(
-        subtree: &Merk<S>,
-        key: K,
-        grove_version: &GroveVersion,
-    ) -> CostResult<Element, Error> {
-        subtree
-            .get(
-                key.as_ref(),
-                true,
-                Some(&Element::value_defined_cost_for_serialized_value),
-                grove_version,
-            )
-            .map_err(|e| {
-                Error::InvalidPath(format!(
-                    "can't find subtree in parent during propagation: {e}"
-                ))
-            })
-            .map_ok(|subtree_opt| {
-                subtree_opt.ok_or_else(|| {
-                    let key = hex::encode(key.as_ref());
-                    Error::PathKeyNotFound(format!(
-                        "can't find subtree with key {} in parent during propagation (subtree is \
-                         {})",
-                        key,
-                        if subtree.root_key().is_some() {
-                            "not empty"
-                        } else {
-                            "empty"
-                        }
-                    ))
-                })
-            })
-            .flatten()
-            .map_ok(|element_bytes| {
-                Element::deserialize(&element_bytes, grove_version).map_err(|e| {
-                    Error::CorruptedData(format!(
-                        "failed to deserialize parent during propagation: {e}"
-                    ))
-                })
-            })
-            .flatten()
     }
 
     /// Flush memory table to disk.
@@ -1921,7 +1014,7 @@ impl GroveDb {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn start_transaction(&self) -> Transaction<'_> {
+    pub fn start_transaction<'db>(&'db self) -> Transaction<'db, E> {
         self.db.start_transaction()
     }
 
@@ -1956,7 +1049,7 @@ impl GroveDb {
     /// the returned transaction exposes the hold time, and debug builds
     /// log loudly when a read executes on a snapshot held longer than a
     /// second.
-    pub fn start_snapshot_read_transaction(&self) -> Transaction<'_> {
+    pub fn start_snapshot_read_transaction<'db>(&'db self) -> Transaction<'db, E> {
         self.db.start_snapshot_read_transaction()
     }
 
@@ -1969,7 +1062,28 @@ impl GroveDb {
     ///
     /// For more details on the transaction usage, please check
     /// [`GroveDb::start_transaction`].
-    pub fn commit_transaction(&self, transaction: Transaction) -> CostResult<(), Error> {
+    ///
+    /// A transaction in which a write stopped at a stop point is committed
+    /// once [`Self::finalize`] has carried it to the root of the grove.
+    /// Before that the commit is refused with [`Error::NotFinalized`], and
+    /// the transaction is over, as after any commit that fails:
+    /// [`Self::is_finalized`] says beforehand whether the commit of a
+    /// transaction that this process wrote is taken.
+    ///
+    /// The marks are looked for where a write stopped, or a boundary was
+    /// given, in this process. A mark that came into the database past
+    /// this call, by a commit made below `GroveDb` or by records ingested
+    /// past the transactions, is outside what it holds: a process that put
+    /// no mark commits over it. [`Self::is_finalized`] of a transaction
+    /// tells of such a mark, and a [`Self::finalize`] on a grove version
+    /// that stops carries it and takes it away.
+    pub fn commit_transaction<'db>(
+        &'db self,
+        transaction: Transaction<'db, E>,
+    ) -> CostResult<(), Error> {
+        if let Err(error) = self.refuse_a_commit(&transaction) {
+            return Err(error).wrap_with_cost(OperationCost::default());
+        }
         self.db.commit_transaction(transaction).map_err(Into::into)
     }
 
@@ -1981,14 +1095,50 @@ impl GroveDb {
     ///
     /// For more details on the transaction usage, please check
     /// [`GroveDb::start_transaction`].
-    pub fn rollback_transaction(&self, transaction: &Transaction) -> Result<(), Error> {
+    ///
+    /// It is refused from inside a callback of a call on the transaction,
+    /// where a write of it is ([`propagation::in_flight`]). It is asked
+    /// here, by the transaction a call notes, and by the engine again: an
+    /// engine around another hands the call on with a transaction that is
+    /// at another place.
+    pub fn rollback_transaction<'db>(
+        &'db self,
+        transaction: &Transaction<'db, E>,
+    ) -> Result<(), Error> {
+        self.refuse_inside_a_callback(Some(transaction))?;
         Ok(self.db.rollback_transaction(transaction)?)
     }
 
+    /// Sets a savepoint on a transaction. Savepoints form a stack: a
+    /// [`GroveDb::rollback_to_savepoint`] undoes every write the transaction
+    /// made since its newest savepoint.
+    pub fn set_savepoint<'db>(&'db self, transaction: &Transaction<'db, E>) -> Result<(), Error> {
+        Ok(self.db.set_savepoint(transaction)?)
+    }
+
+    /// Undoes every write a transaction made since its newest savepoint and
+    /// removes that savepoint. Whatever was read through the transaction
+    /// before must be read again.
+    ///
+    /// It is refused from inside a callback of a call on the transaction,
+    /// where a write of it is ([`propagation::in_flight`]): the call read
+    /// what the rollback would take back. It is asked here and by the
+    /// engine again, as for [`Self::rollback_transaction`].
+    pub fn rollback_to_savepoint<'db>(
+        &'db self,
+        transaction: &Transaction<'db, E>,
+    ) -> Result<(), Error> {
+        self.refuse_inside_a_callback(Some(transaction))?;
+        Ok(self.db.rollback_to_savepoint(transaction)?)
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+impl<E: Engine> GroveDb<E> {
     /// Method to visualize hash mismatch after verification
-    pub fn visualize_verify_grovedb(
-        &self,
-        transaction: TransactionArg,
+    pub fn visualize_verify_grovedb<'db>(
+        &'db self,
+        transaction: TransactionArg<'db, '_, E>,
         verify_references: bool,
         allow_cache: bool,
         grove_version: &GroveVersion,
@@ -2024,14 +1174,23 @@ impl GroveDb {
     /// A stored aggregate that cannot be read, or that is not of the kind a
     /// provable tree's root hash commits to, is reported the same way,
     /// without hashing the tree it belongs to.
-    pub fn verify_grovedb(
-        &self,
-        transaction: TransactionArg,
+    pub fn verify_grovedb<'db>(
+        &'db self,
+        transaction: TransactionArg<'db, '_, E>,
         verify_references: bool,
         allow_cache: bool,
         grove_version: &GroveVersion,
     ) -> Result<VerificationIssues, Error> {
-        let tx = TxRef::new(&self.db, transaction);
+        // The hashes of a transaction with a write that stopped are behind
+        // until a finalize, which is no fault of the grove.
+        if let Some(transaction) = transaction {
+            self.refuse_not_finalized_on(
+                transaction,
+                "a verification of the grove",
+                grove_version,
+            )?;
+        }
+        let tx = TxRef::for_read(&self.db, transaction);
 
         let root_merk = self
             .open_transactional_merk_at_path(SubtreePath::empty(), tx.as_ref(), None, grove_version)
@@ -2047,364 +1206,6 @@ impl GroveDb {
         )
     }
 
-    /// Per-entry content-consistency walk between an indexed primary and
-    /// one of its axis secondaries.
-    ///
-    /// The H1-A check binds both Merks' ROOT HASHES into the parent's
-    /// value_hash, but a secondary can be internally consistent (its root
-    /// hash correctly hashes its own content) while its CONTENT is stale
-    /// relative to the primary — a mirror bug leaves exactly that shape.
-    /// Worse, the chain check stops seeing such drift entirely once any
-    /// later legitimate write re-derives the parent hash over the drifted
-    /// secondary; only this walk still catches it.
-    ///
-    /// Invariant enforced: every primary entry at `key` must have exactly
-    /// one secondary entry at `make_axis_secondary_key(axis, count, sum,
-    /// key)`, and the secondary must contain nothing else.
-    ///
-    /// Issues are recorded under `<path>/<label_prefix><kind>__/<key>` so
-    /// the existing `VerificationIssues` shape is unchanged. `label_prefix`
-    /// identifies the variant and axis (`__cidx_` keeps the PCIT sentinels
-    /// byte-identical to what they have always been).
-    /// Short axis name used to build per-axis verification sentinels.
-    fn axis_label(axis: grovedb_element::indexed::IndexAxis) -> &'static str {
-        match axis {
-            grovedb_element::indexed::IndexAxis::Count => "count",
-            grovedb_element::indexed::IndexAxis::Sum => "sum",
-            grovedb_element::indexed::IndexAxis::Avg => "avg",
-            grovedb_element::indexed::IndexAxis::BigSum => "big_sum",
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn verify_indexed_axis_content<'db, S: StorageContext<'db>>(
-        primary_merk: &Merk<S>,
-        secondary_merk: &Merk<S>,
-        axis: grovedb_element::indexed::IndexAxis,
-        label_prefix: &str,
-        new_path: &[Vec<u8>],
-        issues: &mut VerificationIssues,
-        grove_version: &GroveVersion,
-    ) -> Result<(), Error> {
-        use crate::operations::indexed_tree::{axis_sort_key_len, make_axis_secondary_key};
-
-        let mut all_query = Query::new();
-        all_query.insert_all();
-        let sentinel = |kind: &str| format!("{label_prefix}{kind}__").into_bytes();
-        // Name the ordering value the axis sorts on, so a mismatch reads as
-        // `__<prefix>count_mismatch__` / `_sum_` / `_avg_`.
-        let axis_value_name = match axis {
-            grovedb_element::indexed::IndexAxis::Count => "count",
-            grovedb_element::indexed::IndexAxis::Sum => "sum",
-            grovedb_element::indexed::IndexAxis::Avg => "avg",
-            grovedb_element::indexed::IndexAxis::BigSum => "big_sum",
-        };
-        // Decode a secondary key's sort-key prefix back to its ordering
-        // value, right-aligned in a hash slot for reporting.
-        let decode_sort_value = |sec_key: &[u8]| -> CryptoHash {
-            use grovedb_element::indexed::sort_keys::{
-                decode_avg_sort_key, decode_big_sum_sort_key, decode_count_sort_key,
-                decode_sum_sort_key,
-            };
-            let mut slot = [0u8; 32];
-            match axis {
-                grovedb_element::indexed::IndexAxis::Count => {
-                    let mut b = [0u8; 8];
-                    b.copy_from_slice(&sec_key[..8]);
-                    slot[24..32].copy_from_slice(&decode_count_sort_key(&b).to_be_bytes());
-                }
-                grovedb_element::indexed::IndexAxis::Sum => {
-                    let mut b = [0u8; 8];
-                    b.copy_from_slice(&sec_key[..8]);
-                    slot[24..32].copy_from_slice(&decode_sum_sort_key(&b).to_be_bytes());
-                }
-                grovedb_element::indexed::IndexAxis::Avg => {
-                    let mut b = [0u8; 16];
-                    b.copy_from_slice(&sec_key[..16]);
-                    slot[16..32].copy_from_slice(&decode_avg_sort_key(&b).to_be_bytes());
-                }
-                grovedb_element::indexed::IndexAxis::BigSum => {
-                    let mut b = [0u8; 16];
-                    b.copy_from_slice(&sec_key[..16]);
-                    slot[16..32].copy_from_slice(&decode_big_sum_sort_key(&b).to_be_bytes());
-                }
-            }
-            slot
-        };
-
-        // Expected secondary key, canonical row, and bound target hash for
-        // every primary entry, derived exactly as the mirror derives them.
-        //
-        // Indexed rows are validated HERE, in the dedicated indexed context —
-        // never routed through the generic `verify_references` arm. That arm
-        // follows references to their TERMINAL and combines against the
-        // terminal's hash, which is deliberately a different binding from the
-        // immediate-primary-node rule canonical rows use. Ordinary user
-        // references keep their terminal contract and diagnostics untouched;
-        // the one-hop immediate-node rule is selected explicitly here and
-        // nowhere else.
-        let mut expected: HashMap<Vec<u8>, (Vec<u8>, Element, Option<CryptoHash>)> = HashMap::new();
-        let mut content_iter =
-            KVIterator::new(primary_merk.storage.raw_iter(), &all_query).unwrap();
-        while let Some((p_key, p_value)) = content_iter.next_kv().unwrap() {
-            // An item key long enough to push the derived secondary key over
-            // Merk's < 256-byte invariant can only arrive via a path that
-            // bypassed the length check (legacy data, corruption, direct
-            // storage injection). Flag it rather than deriving a key that
-            // could never have been written.
-            let max_len = crate::operations::indexed_tree::max_item_key_len_for_axis(axis);
-            if p_key.len() > max_len {
-                let mut p = new_path.to_vec();
-                p.push(sentinel("primary_key_oversize"));
-                p.push(p_key.clone());
-                let mut len_slot = [0u8; 32];
-                len_slot[24..32].copy_from_slice(&(p_key.len() as u64).to_be_bytes());
-                issues.insert(p, ([0u8; 32], [0u8; 32], len_slot));
-                continue;
-            }
-            let p_elem = Element::raw_decode(&p_value, grove_version)?;
-            let (count, sum) = crate::operations::indexed_tree::entry_count_and_sum(
-                &p_elem,
-                crate::operations::indexed_tree::is_wide_indexed_primary(primary_merk.tree_type),
-            );
-            // The row the mirror writes for this axis, so a row filed under
-            // the right key but carrying the wrong reference or the wrong
-            // carried sum is caught too — the key alone pins neither.
-            let row =
-                crate::operations::indexed_tree::axis_row_reference(axis, &p_key, count, sum)?;
-            // The immediate primary node's committed value hash — read from
-            // the node, not recomputed from `p_value`, because for a tree- or
-            // reference-shaped entry the stored hash is a combined hash that
-            // `value_hash(bytes)` cannot reproduce.
-            //
-            // `None` means the raw iterator found bytes the AVL cannot reach
-            // from the committed root — an unlinked node. That is corruption
-            // in its own right and gets its own sentinel: an operator seeing
-            // a stale-commitment report should not have to guess whether the
-            // node was reachable at all. The walk continues so the rest of
-            // the relational report still lands.
-            let target_value_hash = primary_merk
-                .get_value_hash(
-                    &p_key,
-                    true,
-                    Some(&Element::value_defined_cost_for_serialized_value),
-                    grove_version,
-                )
-                .unwrap()?;
-            if target_value_hash.is_none() {
-                let mut p = new_path.to_vec();
-                p.push(sentinel("primary_unreachable_node"));
-                p.push(p_key.clone());
-                issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
-            }
-            expected.insert(
-                p_key.clone(),
-                (
-                    make_axis_secondary_key(axis, count, sum, &p_key),
-                    row,
-                    target_value_hash,
-                ),
-            );
-        }
-        drop(content_iter);
-
-        // Actual secondary rows, keyed by the item key they point at. A Vec
-        // rather than a single value so duplicate rows for one item key (a
-        // real drift class: the same item in two sort buckets) are visible
-        // instead of silently collapsing.
-        let sort_len = axis_sort_key_len(axis);
-        let mut actual: HashMap<Vec<u8>, Vec<(Vec<u8>, Element, Option<CryptoHash>)>> =
-            HashMap::new();
-        let mut sec_iter = KVIterator::new(secondary_merk.storage.raw_iter(), &all_query).unwrap();
-        // What the rows of this secondary contribute to its aggregate, added
-        // up as they are decoded. `None` once a row's contribution cannot be
-        // told (a row under a malformed key that does not decode either).
-        let mut rows_contributed = Some(ElementsAggregate::default());
-        while let Some((sec_key, sec_value)) = sec_iter.next_kv().unwrap() {
-            let sec_elem = Element::raw_decode(&sec_value, grove_version);
-            // Every row counts towards the secondary's aggregate, a row under
-            // a malformed key included, so the contribution is taken before
-            // the key is looked at.
-            let row_contribution = sec_elem
-                .as_ref()
-                .ok()
-                .and_then(|row| row.get_feature_type(secondary_merk.tree_type).ok());
-            rows_contributed = match (rows_contributed, row_contribution) {
-                (Some(mut total), Some(contribution)) => {
-                    total.add(contribution);
-                    Some(total)
-                }
-                _ => None,
-            };
-            if sec_key.len() < sort_len {
-                let mut p = new_path.to_vec();
-                p.push(sentinel("secondary_malformed_key"));
-                p.push(sec_key.clone());
-                issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
-                continue;
-            }
-            let sec_elem = sec_elem?;
-            // The row's COMMITTED value hash: for a canonical combined
-            // reference this is `combine_hash(H(ref bytes), target hash)`, so
-            // it is what proves the row still binds the primary entry's
-            // current state. Recomputing it from `sec_value` alone would only
-            // re-derive the reference bytes' own hash and see nothing stale.
-            // Same as the primary side: an unlinked row is corruption with its
-            // own name, not a silent skip.
-            let stored_value_hash = secondary_merk
-                .get_value_hash(
-                    &sec_key,
-                    true,
-                    Some(&Element::value_defined_cost_for_serialized_value),
-                    grove_version,
-                )
-                .unwrap()?;
-            if stored_value_hash.is_none() {
-                let mut p = new_path.to_vec();
-                p.push(sentinel("secondary_unreachable_node"));
-                p.push(sec_key.clone());
-                issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
-            }
-            let item_key = sec_key[sort_len..].to_vec();
-            actual.entry(item_key).or_default().push((
-                sec_key.clone(),
-                sec_elem,
-                stored_value_hash,
-            ));
-        }
-        drop(sec_iter);
-
-        for (item_key, rows) in &actual {
-            if rows.len() > 1 {
-                let mut p = new_path.to_vec();
-                p.push(sentinel("secondary_duplicate"));
-                p.push(item_key.clone());
-                let mut dup = [0u8; 32];
-                let n = rows[0].0.len().min(32);
-                dup[..n].copy_from_slice(&rows[0].0[..n]);
-                issues.insert(p, ([0u8; 32], [0u8; 32], dup));
-            }
-        }
-
-        for (item_key, (want_key, want_row, want_target_hash)) in &expected {
-            match actual.get(item_key).and_then(|v| v.first()) {
-                None => {
-                    let mut p = new_path.to_vec();
-                    p.push(sentinel("primary_orphan"));
-                    p.push(item_key.clone());
-                    issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
-                }
-                Some((got_key, ..)) if got_key != want_key => {
-                    // The item is indexed, but under the wrong sort key —
-                    // i.e. the secondary's ordering value is stale. Report
-                    // the DECODED ordering value (right-aligned in the hash
-                    // slot) rather than raw key bytes, so the diagnostic
-                    // reads directly.
-                    let mut p = new_path.to_vec();
-                    p.push(sentinel(&format!("{}_mismatch", axis_value_name)));
-                    p.push(item_key.clone());
-                    issues.insert(
-                        p,
-                        (
-                            [0u8; 32],
-                            decode_sort_value(want_key),
-                            decode_sort_value(got_key),
-                        ),
-                    );
-                }
-                Some((_, got_row, _)) if got_row != want_row => {
-                    // Filed under the right key, but the stored row disagrees
-                    // with what the primary implies — the key encodes the
-                    // ordering value, not the reference or its carried sum,
-                    // so this is invisible to a key-only comparison. Split
-                    // into distinct sentinels so a corruption report says
-                    // WHICH part of the row is wrong.
-                    let describe = "verify_grovedb indexed row";
-                    let kind = match crate::operations::indexed_tree::decode_axis_row_reference(
-                        got_row, describe,
-                    ) {
-                        // Not a canonical row shape at all: a legacy
-                        // placeholder payload, a plain `Reference`, a
-                        // non-sibling reference, or a wrong hop budget.
-                        Err(_) => "secondary_non_canonical_row",
-                        // Canonical shape, but pointing at the wrong primary
-                        // key.
-                        Ok((target, _)) if target != item_key.as_slice() => {
-                            "secondary_wrong_reference_target"
-                        }
-                        // Canonical shape and target, so what differs is the
-                        // carried sum (the axis payload sum).
-                        Ok(_) => "secondary_wrong_payload_sum",
-                    };
-                    let mut p = new_path.to_vec();
-                    p.push(sentinel(kind));
-                    p.push(item_key.clone());
-                    let want_bytes = want_row.serialize(grove_version)?;
-                    let got_bytes = got_row.serialize(grove_version)?;
-                    issues.insert(
-                        p,
-                        (
-                            [0u8; 32],
-                            value_hash(&want_bytes).unwrap(),
-                            value_hash(&got_bytes).unwrap(),
-                        ),
-                    );
-                }
-                Some((_, got_row, got_stored_hash)) => {
-                    // Right key, right row bytes — but the row's COMMITMENT
-                    // can still be stale: a value-only primary update moves
-                    // the target hash while leaving key and bytes identical.
-                    // That is the exact drift the reference representation
-                    // exists to make detectable, so it gets its own sentinel.
-                    //
-                    // Only checkable when both sides are reachable from their
-                    // committed roots; an unlinked row on either side is
-                    // reported by the shape/orphan checks instead.
-                    if let (Some(want_target_hash), Some(got_stored_hash)) =
-                        (want_target_hash, got_stored_hash)
-                    {
-                        let row_bytes = got_row.serialize(grove_version)?;
-                        let want_committed =
-                            combine_hash(&value_hash(&row_bytes).unwrap(), want_target_hash)
-                                .unwrap();
-                        if &want_committed != got_stored_hash {
-                            let mut p = new_path.to_vec();
-                            p.push(sentinel("secondary_stale_target_hash"));
-                            p.push(item_key.clone());
-                            issues.insert(p, ([0u8; 32], want_committed, *got_stored_hash));
-                        }
-                    }
-                }
-            }
-        }
-
-        for item_key in actual.keys() {
-            if !expected.contains_key(item_key) {
-                let mut p = new_path.to_vec();
-                p.push(sentinel("secondary_orphan"));
-                p.push(item_key.clone());
-                issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
-            }
-        }
-
-        // The aggregate the secondary stores must be the total its rows
-        // contribute: counts, sums and averages over the index are answered
-        // from it. The checks above compare the rows with the primary, and
-        // the rows can all be canonical while a node's stored aggregate is
-        // not what its row is worth. The secondary is not walked as a tree of
-        // its own (its rows are not GroveDB elements with subtrees), so it is
-        // checked here, against its own Merk only, and reported under its own
-        // sentinel. Skipped when a row's contribution could not be told; that
-        // row is already reported above.
-        if let Some(rows_contributed) = rows_contributed {
-            let mut p = new_path.to_vec();
-            p.push(sentinel("secondary_aggregate"));
-            record_elements_aggregate_issue(secondary_merk, &rows_contributed, p, issues);
-        }
-
-        Ok(())
-    }
-
     /// Reciprocal audit for one element's referrer list: every backward
     /// entry must name a live `BidirectionalReference` whose forward path
     /// resolves back to this exact position and whose cascade policy the
@@ -2413,13 +1214,13 @@ impl GroveDb {
     /// `issues` keyed by the REFERRER's qualified path, with a zero hash
     /// in the middle slot marking a reciprocity (not value-hash) failure.
     #[allow(clippy::too_many_arguments)]
-    fn verify_reciprocal_backward_references<B: AsRef<[u8]>>(
-        &self,
+    fn verify_reciprocal_backward_references<'db, B: AsRef<[u8]>>(
+        &'db self,
         element: &Element,
         path: &SubtreePath<B>,
         key: &[u8],
         allow_cache: bool,
-        transaction: &Transaction,
+        transaction: &Transaction<'db, E>,
         grove_version: &GroveVersion,
         issues: &mut HashMap<Vec<Vec<u8>>, (CryptoHash, CryptoHash, CryptoHash)>,
     ) -> Result<(), Error> {
@@ -2516,14 +1317,14 @@ impl GroveDb {
     /// propagation or cascade to follow. A violation is recorded in
     /// `issues` under the TARGET's qualified path.
     #[allow(clippy::too_many_arguments)]
-    fn verify_bidirectional_reference_is_registered<B: AsRef<[u8]>>(
-        &self,
+    fn verify_bidirectional_reference_is_registered<'a, 'db: 'a, B: AsRef<[u8]>>(
+        &'db self,
         reference: &BidirectionalReference,
         path: &SubtreePath<B>,
         key: &[u8],
         allow_cache: bool,
-        transaction: &Transaction,
-        batch: Option<&StorageBatch>,
+        transaction: &'a Transaction<'db, E>,
+        batch: Option<&'a E::Batch>,
         grove_version: &GroveVersion,
         issues: &mut HashMap<Vec<Vec<u8>>, (CryptoHash, CryptoHash, CryptoHash)>,
     ) -> Result<(), Error> {
@@ -2573,13 +1374,13 @@ impl GroveDb {
     /// `None` when nothing resolves there. A read that failed in storage,
     /// opening the subtree or fetching the element, is returned as the error
     /// it is: it proves nothing about the edge.
-    fn stored_element_for_reciprocity_audit<'a>(
-        &'a self,
+    fn stored_element_for_reciprocity_audit<'a, 'db: 'a>(
+        &'db self,
         path: &[Vec<u8>],
         key: &[u8],
         allow_cache: bool,
-        transaction: &'a Transaction,
-        batch: Option<&'a StorageBatch>,
+        transaction: &'a Transaction<'db, E>,
+        batch: Option<&'a E::Batch>,
         grove_version: &GroveVersion,
     ) -> Result<Option<Element>, Error> {
         let path_slices: Vec<&[u8]> = path.iter().map(|p| p.as_slice()).collect();
@@ -2596,30 +1397,15 @@ impl GroveDb {
             Err(e @ Error::StorageError(_)) => return Err(e),
             Err(_) => return Ok(None),
         };
-        Self::element_for_reciprocity_audit(&merk, key, allow_cache, grove_version)
+        element_for_reciprocity_audit(&merk, key, allow_cache, grove_version)
     }
 
-    /// The element under `key` in an opened Merk, for
-    /// [`Self::stored_element_for_reciprocity_audit`].
-    fn element_for_reciprocity_audit<'db, S: StorageContext<'db>>(
-        merk: &Merk<S>,
-        key: &[u8],
-        allow_cache: bool,
-        grove_version: &GroveVersion,
-    ) -> Result<Option<Element>, Error> {
-        match Element::get_optional(merk, key, allow_cache, grove_version).unwrap() {
-            Ok(element) => Ok(element),
-            Err(e @ grovedb_merk::Error::StorageError(_)) => Err(MerkError(e)),
-            Err(_) => Ok(None),
-        }
-    }
-
-    fn verify_merk_and_submerks_in_transaction<'db, B: AsRef<[u8]>, S: StorageContext<'db>>(
+    fn verify_merk_and_submerks_in_transaction<'a, 'db: 'a, B: AsRef<[u8]>, S: NodeStore<'a>>(
         &'db self,
         merk: Merk<S>,
         path: &SubtreePath<B>,
-        batch: Option<&'db StorageBatch>,
-        transaction: &Transaction,
+        batch: Option<&'a E::Batch>,
+        transaction: &'a Transaction<'db, E>,
         verify_references: bool,
         allow_cache: bool,
         grove_version: &GroveVersion,
@@ -2628,16 +1414,91 @@ impl GroveDb {
         all_query.insert_all();
 
         let mut issues = HashMap::new();
-        let mut element_iterator = KVIterator::new(merk.storage.raw_iter(), &all_query).unwrap();
+        let mut element_iterator =
+            KVIterator::new(NodeStore::cursor(&merk.storage), &all_query).unwrap();
         // What the elements of this Merk contribute to its aggregate, added
         // up as the walk decodes them. Compared with the aggregate the Merk
         // stores once the walk is done.
-        //
-        // This function calls itself once per tree level and its frame is
-        // large, so the aggregate checks live in helpers: what they would
-        // keep on this frame would be paid again at every level.
         let mut contributed = ElementsAggregate::default();
 
+        // This function calls itself once per tree level, so what it keeps
+        // on its frame is paid again at every level. The walk of the
+        // elements, whose frame is large, is a function of its own: it
+        // returns at each tree whose Merk is walked next, and is called
+        // again to go on from the element after that tree.
+        while let Some((below, below_path)) = self.verify_elements_up_to_a_tree(
+            &merk,
+            &mut element_iterator,
+            &mut contributed,
+            path,
+            batch,
+            transaction,
+            verify_references,
+            allow_cache,
+            grove_version,
+            &mut issues,
+        )? {
+            merge_child_issues(
+                &mut issues,
+                self.verify_merk_and_submerks_in_transaction(
+                    below,
+                    &SubtreePath::from(&below_path),
+                    batch,
+                    transaction,
+                    verify_references,
+                    true,
+                    grove_version,
+                )?,
+            );
+        }
+        element_iterator.status().map_err(Error::StorageError)?;
+        drop(element_iterator);
+
+        // The aggregate this Merk stores (its root node's own value plus what
+        // its links record for the subtrees below) must be the total its
+        // elements contribute. The check in the parent's walk only compares
+        // two stored values, the parent element's recorded aggregate and this
+        // same stored aggregate, so node aggregates that drifted from the
+        // elements pass it. A Merk without an aggregate contributes and
+        // stores nothing, so it compares equal here.
+        //
+        // An indexed tree's primary is covered because it is walked through
+        // this function. Its secondaries are not walked through it; each is
+        // compared with its own rows by `verify_indexed_axis_content`, so
+        // nothing is added up twice.
+        //
+        // Reported at this Merk's own path. An issue already recorded at this
+        // path is kept, and the caller merges this map the same way, so a
+        // hash mismatch found for this tree is never replaced by this one.
+        record_elements_aggregate_issue(&merk, &contributed, path.to_vec(), &mut issues);
+        Ok(issues)
+    }
+
+    /// Verifies the elements of `merk` that `element_iterator` comes to,
+    /// up to and with the first tree whose Merk is walked as this one is:
+    /// returns that Merk with its path, or `None` once the elements are at
+    /// an end. Called again, it goes on from the element after that tree.
+    ///
+    /// It is the walk of
+    /// [`verify_merk_and_submerks_in_transaction`](Self::verify_merk_and_submerks_in_transaction),
+    /// which calls itself for the Merk this returns. This function has
+    /// returned by then, so its frame is on the stack once, whatever the
+    /// depth of the grove.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn verify_elements_up_to_a_tree<'a, 'db: 'a, 'p, B: AsRef<[u8]>, S: NodeStore<'a>>(
+        &'db self,
+        merk: &Merk<S>,
+        element_iterator: &mut KVIterator<'_, S::Cursor>,
+        contributed: &mut ElementsAggregate,
+        path: &SubtreePath<'p, B>,
+        batch: Option<&'a E::Batch>,
+        transaction: &'a Transaction<'db, E>,
+        verify_references: bool,
+        allow_cache: bool,
+        grove_version: &GroveVersion,
+        issues: &mut VerificationIssues,
+    ) -> Result<Option<(Merk<E::Subtree<'a>>, SubtreePathBuilder<'p, B>)>, Error> {
         while let Some((key, element_value)) = element_iterator.next_kv().unwrap() {
             // Look through NonCounted: verification dispatches on inner type.
             // The on-disk value bytes are still the wrapper bytes, so the
@@ -2645,7 +1506,7 @@ impl GroveDb {
             let element = decode_element_adding_its_contribution(
                 &element_value,
                 merk.tree_type,
-                &mut contributed,
+                contributed,
                 grove_version,
             )?
             .into_underlying();
@@ -2718,7 +1579,7 @@ impl GroveDb {
                         primary_root_hash,
                         secondary_root_hash,
                         new_path.to_vec(),
-                        &mut issues,
+                        issues,
                     );
 
                     // Per-entry content walk (see
@@ -2727,28 +1588,17 @@ impl GroveDb {
                     // parent, so a secondary whose content is stale but
                     // internally consistent passes it — and passes forever
                     // once a later write re-heals the parent hash.
-                    Self::verify_indexed_axis_content(
+                    verify_indexed_axis_content(
                         &primary_merk,
                         &secondary_merk,
                         grovedb_element::indexed::IndexAxis::Count,
                         "__cidx_",
                         &new_path.to_vec(),
-                        &mut issues,
+                        issues,
                         grove_version,
                     )?;
 
-                    merge_child_issues(
-                        &mut issues,
-                        self.verify_merk_and_submerks_in_transaction(
-                            primary_merk,
-                            &new_path_ref,
-                            batch,
-                            transaction,
-                            verify_references,
-                            true,
-                            grove_version,
-                        )?,
-                    );
+                    return Ok(Some((primary_merk, new_path)));
                 }
                 Element::SumTree(..)
                 | Element::Tree(..)
@@ -2800,17 +1650,16 @@ impl GroveDb {
                         // below, which all start from that hash or from the
                         // aggregate, can run. The tree is reported at its own
                         // path instead, and what it holds is still walked.
-                        self.verify_tree_with_unreadable_aggregate(
+                        let walked = Self::tree_with_unreadable_aggregate(
                             &element,
                             inner_merk,
                             &new_path_ref,
-                            batch,
-                            transaction,
-                            verify_references,
-                            grove_version,
-                            &mut issues,
-                        )?;
-                        continue;
+                            issues,
+                        );
+                        match walked {
+                            Some(inner_merk) => return Ok(Some((inner_merk, new_path))),
+                            None => continue,
+                        }
                     };
 
                     // Non-Merk tree types use their own root hash as the
@@ -2964,7 +1813,7 @@ impl GroveDb {
                             &inner_merk,
                             root_hash,
                             new_path.to_vec(),
-                            &mut issues,
+                            issues,
                         );
                     }
 
@@ -2974,18 +1823,7 @@ impl GroveDb {
                     // verify_merk_and_submerks would try to deserialize
                     // those entries as Elements and fail.
                     if !element.uses_non_merk_data_storage() {
-                        merge_child_issues(
-                            &mut issues,
-                            self.verify_merk_and_submerks_in_transaction(
-                                inner_merk,
-                                &new_path_ref,
-                                batch,
-                                transaction,
-                                verify_references,
-                                true,
-                                grove_version,
-                            )?,
-                        );
+                        return Ok(Some((inner_merk, new_path)));
                     }
                 }
                 Element::Item(..) | Element::SumItem(..) | Element::ItemWithSumItem(..) => {
@@ -3046,7 +1884,7 @@ impl GroveDb {
                             allow_cache,
                             transaction,
                             grove_version,
-                            &mut issues,
+                            issues,
                         )?;
                     }
                 }
@@ -3110,7 +1948,7 @@ impl GroveDb {
                                 grove_version,
                             )
                             .unwrap()?;
-                        let item = Self::reference_terminal_as_committed(
+                        let item = GroveDb::reference_terminal_as_committed(
                             item,
                             &self_actual_value_hash,
                             &element_value_hash,
@@ -3141,7 +1979,7 @@ impl GroveDb {
                             allow_cache,
                             transaction,
                             grove_version,
-                            &mut issues,
+                            issues,
                         )?;
                         if let Element::BidirectionalReference(ref reference, _) = element {
                             self.verify_bidirectional_reference_is_registered(
@@ -3152,7 +1990,7 @@ impl GroveDb {
                                 transaction,
                                 batch,
                                 grove_version,
-                                &mut issues,
+                                issues,
                             )?;
                         }
                     }
@@ -3224,18 +2062,18 @@ impl GroveDb {
                         primary_root_hash,
                         secondary_root_hash,
                         new_path.to_vec(),
-                        &mut issues,
+                        issues,
                     );
 
                     // Per-entry content walk over the sum axis (see
                     // `verify_indexed_axis_content`).
-                    Self::verify_indexed_axis_content(
+                    verify_indexed_axis_content(
                         &primary_merk,
                         &secondary_merk,
                         sum_axis,
                         "__psit_",
                         &new_path.to_vec(),
-                        &mut issues,
+                        issues,
                         grove_version,
                     )?;
 
@@ -3245,18 +2083,7 @@ impl GroveDb {
                     // secondary element stored at the right key is the one
                     // canonically derived from the primary element.
 
-                    merge_child_issues(
-                        &mut issues,
-                        self.verify_merk_and_submerks_in_transaction(
-                            primary_merk,
-                            &new_path_ref,
-                            batch,
-                            transaction,
-                            verify_references,
-                            true,
-                            grove_version,
-                        )?,
-                    );
+                    return Ok(Some((primary_merk, new_path)));
                 }
                 // ProvableCountProvableSumIndexedTree integrity: open
                 // each axis's secondary Merk, build the canonical
@@ -3330,13 +2157,13 @@ impl GroveDb {
                         }
                         // Per-axis content walk while this axis's secondary
                         // is open (see `verify_indexed_axis_content`).
-                        Self::verify_indexed_axis_content(
+                        verify_indexed_axis_content(
                             &primary_merk,
                             &secondary_merk,
                             axis,
-                            &format!("__pcpsit_{}_", Self::axis_label(axis)),
+                            &format!("__pcpsit_{}_", axis_label(axis)),
                             &new_path.to_vec(),
-                            &mut issues,
+                            issues,
                             grove_version,
                         )?;
                     }
@@ -3366,70 +2193,35 @@ impl GroveDb {
                         primary_root_hash,
                         axes_digest_value,
                         new_path.to_vec(),
-                        &mut issues,
+                        issues,
                     );
 
-                    merge_child_issues(
-                        &mut issues,
-                        self.verify_merk_and_submerks_in_transaction(
-                            primary_merk,
-                            &new_path_ref,
-                            batch,
-                            transaction,
-                            verify_references,
-                            true,
-                            grove_version,
-                        )?,
-                    );
+                    return Ok(Some((primary_merk, new_path)));
                 }
                 Element::NonCounted(_) | Element::NotSummed(_) | Element::NotCountedOrSummed(_) => {
                     unreachable!("unwrapped above")
                 }
             }
         }
-        drop(element_iterator);
-
-        // The aggregate this Merk stores (its root node's own value plus what
-        // its links record for the subtrees below) must be the total its
-        // elements contribute. The check in the parent's walk only compares
-        // two stored values, the parent element's recorded aggregate and this
-        // same stored aggregate, so node aggregates that drifted from the
-        // elements pass it. A Merk without an aggregate contributes and
-        // stores nothing, so it compares equal here.
-        //
-        // An indexed tree's primary is covered because it is walked through
-        // this function. Its secondaries are not walked through it; each is
-        // compared with its own rows by `verify_indexed_axis_content`, so
-        // nothing is added up twice.
-        //
-        // Reported at this Merk's own path. An issue already recorded at this
-        // path is kept, and the caller merges this map the same way, so a
-        // hash mismatch found for this tree is never replaced by this one.
-        record_elements_aggregate_issue(&merk, &contributed, path.to_vec(), &mut issues);
-        Ok(issues)
+        Ok(None)
     }
 
     /// Report a tree whose Merk has no root hash to compute because the
     /// aggregate that hash commits to cannot be read or is of another kind
-    /// (see [`root_hash_if_computable`]), and verify what it holds.
+    /// (see [`root_hash_if_computable`]), and say whether what it holds is
+    /// walked: gives back the Merk that is.
     ///
     /// A tree backed by a Merk is walked like any other: its walk records the
     /// unusable aggregate at the tree's path when it is done. A non-Merk
     /// data tree is not walked (its data is not elements); its inner Merk is
     /// empty by design and contributes nothing, so it is reported against
     /// that.
-    #[allow(clippy::too_many_arguments)]
-    fn verify_tree_with_unreadable_aggregate<'db, B: AsRef<[u8]>, S: StorageContext<'db>>(
-        &'db self,
+    fn tree_with_unreadable_aggregate<'a, B: AsRef<[u8]>, S: NodeStore<'a>>(
         element: &Element,
         inner_merk: Merk<S>,
         path: &SubtreePath<B>,
-        batch: Option<&'db StorageBatch>,
-        transaction: &Transaction,
-        verify_references: bool,
-        grove_version: &GroveVersion,
         issues: &mut VerificationIssues,
-    ) -> Result<(), Error> {
+    ) -> Option<Merk<S>> {
         if element.uses_non_merk_data_storage() {
             record_elements_aggregate_issue(
                 &inner_merk,
@@ -3437,21 +2229,10 @@ impl GroveDb {
                 path.to_vec(),
                 issues,
             );
+            None
         } else {
-            merge_child_issues(
-                issues,
-                self.verify_merk_and_submerks_in_transaction(
-                    inner_merk,
-                    path,
-                    batch,
-                    transaction,
-                    verify_references,
-                    true,
-                    grove_version,
-                )?,
-            );
+            Some(inner_merk)
         }
-        Ok(())
     }
 
     /// Run the PrivateDocumentStore entry-size integrity walk, returning a
@@ -3461,11 +2242,11 @@ impl GroveDb {
     /// Kept separate from `compute_non_merk_child_hash` so a violation is
     /// reported with its actual message instead of being signalled by
     /// returning a deliberately-wrong hash.
-    fn private_document_store_entry_size_issue<'b, B: AsRef<[u8]>>(
-        &self,
+    fn private_document_store_entry_size_issue<'db, 'b, B: AsRef<[u8]>>(
+        &'db self,
         element: &Element,
         subtree_path: SubtreePath<'b, B>,
-        transaction: &Transaction,
+        transaction: &Transaction<'db, E>,
     ) -> Option<String> {
         let Element::PrivateDocumentStore(total_count, entry_size, chunk_power, _) =
             element.underlying()
@@ -3475,10 +2256,7 @@ impl GroveDb {
         if *total_count == 0 {
             return None;
         }
-        let storage_ctx = self
-            .db
-            .get_transactional_storage_context(subtree_path, None, transaction)
-            .unwrap();
+        let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
         match grovedb_private_document_store::PrivateDocumentStore::from_state(
             *total_count,
             *entry_size,
@@ -3499,11 +2277,11 @@ impl GroveDb {
     /// buffer has no current record (filled under GROVE_V1..V3 — caught up by
     /// the next append, not an error), agreement, or a tree that cannot be
     /// opened (the hash comparison reports that).
-    fn dense_buffer_record_issue<'b, B: AsRef<[u8]>>(
-        &self,
+    fn dense_buffer_record_issue<'db, 'b, B: AsRef<[u8]>>(
+        &'db self,
         element: &Element,
         subtree_path: SubtreePath<'b, B>,
-        transaction: &Transaction,
+        transaction: &Transaction<'db, E>,
         grove_version: &GroveVersion,
     ) -> Option<grovedb_bulk_append_tree::BufferRecordMismatch> {
         match element.underlying() {
@@ -3511,10 +2289,7 @@ impl GroveDb {
                 if *total_count == 0 {
                     return None;
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 grovedb_commitment_tree::CommitmentTree::<_>::open(
                     *total_count,
                     *chunk_power,
@@ -3531,10 +2306,7 @@ impl GroveDb {
                 if *total_count == 0 {
                     return None;
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 grovedb_bulk_append_tree::BulkAppendTree::from_state(
                     *total_count,
                     *chunk_power,
@@ -3549,10 +2321,7 @@ impl GroveDb {
                 if *count == 0 {
                     return None;
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 let tree =
                     grovedb_dense_fixed_sized_merkle_tree::DenseFixedSizedMerkleTree::from_state(
                         *height,
@@ -3569,10 +2338,7 @@ impl GroveDb {
                 if *total_count == 0 {
                     return None;
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 grovedb_private_document_store::PrivateDocumentStore::from_state(
                     *total_count,
                     *entry_size,
@@ -3588,7 +2354,385 @@ impl GroveDb {
             _ => None,
         }
     }
+}
 
+/// Short axis name used to build per-axis verification sentinels.
+#[cfg(feature = "engine_generic")]
+pub(crate) fn axis_label(axis: grovedb_element::indexed::IndexAxis) -> &'static str {
+    match axis {
+        grovedb_element::indexed::IndexAxis::Count => "count",
+        grovedb_element::indexed::IndexAxis::Sum => "sum",
+        grovedb_element::indexed::IndexAxis::Avg => "avg",
+        grovedb_element::indexed::IndexAxis::BigSum => "big_sum",
+    }
+}
+
+/// Per-entry content-consistency walk between an indexed primary and
+/// one of its axis secondaries.
+///
+/// The H1-A check binds both Merks' ROOT HASHES into the parent's
+/// value_hash, but a secondary can be internally consistent (its root
+/// hash correctly hashes its own content) while its CONTENT is stale
+/// relative to the primary — a mirror bug leaves exactly that shape.
+/// Worse, the chain check stops seeing such drift entirely once any
+/// later legitimate write re-derives the parent hash over the drifted
+/// secondary; only this walk still catches it.
+///
+/// Invariant enforced: every primary entry at `key` must have exactly
+/// one secondary entry at `make_axis_secondary_key(axis, count, sum,
+/// key)`, and the secondary must contain nothing else.
+///
+/// Issues are recorded under `<path>/<label_prefix><kind>__/<key>` so
+/// the existing `VerificationIssues` shape is unchanged. `label_prefix`
+/// identifies the variant and axis (`__cidx_` keeps the PCIT sentinels
+/// byte-identical to what they have always been).
+#[cfg(feature = "engine_generic")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_indexed_axis_content<'db, S: NodeStore<'db>>(
+    primary_merk: &Merk<S>,
+    secondary_merk: &Merk<S>,
+    axis: grovedb_element::indexed::IndexAxis,
+    label_prefix: &str,
+    new_path: &[Vec<u8>],
+    issues: &mut VerificationIssues,
+    grove_version: &GroveVersion,
+) -> Result<(), Error> {
+    use crate::operations::indexed_tree::{axis_sort_key_len, make_axis_secondary_key};
+
+    let mut all_query = Query::new();
+    all_query.insert_all();
+    let sentinel = |kind: &str| format!("{label_prefix}{kind}__").into_bytes();
+    // Name the ordering value the axis sorts on, so a mismatch reads as
+    // `__<prefix>count_mismatch__` / `_sum_` / `_avg_`.
+    let axis_value_name = match axis {
+        grovedb_element::indexed::IndexAxis::Count => "count",
+        grovedb_element::indexed::IndexAxis::Sum => "sum",
+        grovedb_element::indexed::IndexAxis::Avg => "avg",
+        grovedb_element::indexed::IndexAxis::BigSum => "big_sum",
+    };
+    // Decode a secondary key's sort-key prefix back to its ordering
+    // value, right-aligned in a hash slot for reporting.
+    let decode_sort_value = |sec_key: &[u8]| -> CryptoHash {
+        use grovedb_element::indexed::sort_keys::{
+            decode_avg_sort_key, decode_big_sum_sort_key, decode_count_sort_key,
+            decode_sum_sort_key,
+        };
+        let mut slot = [0u8; 32];
+        match axis {
+            grovedb_element::indexed::IndexAxis::Count => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&sec_key[..8]);
+                slot[24..32].copy_from_slice(&decode_count_sort_key(&b).to_be_bytes());
+            }
+            grovedb_element::indexed::IndexAxis::Sum => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&sec_key[..8]);
+                slot[24..32].copy_from_slice(&decode_sum_sort_key(&b).to_be_bytes());
+            }
+            grovedb_element::indexed::IndexAxis::Avg => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&sec_key[..16]);
+                slot[16..32].copy_from_slice(&decode_avg_sort_key(&b).to_be_bytes());
+            }
+            grovedb_element::indexed::IndexAxis::BigSum => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&sec_key[..16]);
+                slot[16..32].copy_from_slice(&decode_big_sum_sort_key(&b).to_be_bytes());
+            }
+        }
+        slot
+    };
+
+    // Expected secondary key, canonical row, and bound target hash for
+    // every primary entry, derived exactly as the mirror derives them.
+    //
+    // Indexed rows are validated HERE, in the dedicated indexed context —
+    // never routed through the generic `verify_references` arm. That arm
+    // follows references to their TERMINAL and combines against the
+    // terminal's hash, which is deliberately a different binding from the
+    // immediate-primary-node rule canonical rows use. Ordinary user
+    // references keep their terminal contract and diagnostics untouched;
+    // the one-hop immediate-node rule is selected explicitly here and
+    // nowhere else.
+    let mut expected: HashMap<Vec<u8>, (Vec<u8>, Element, Option<CryptoHash>)> = HashMap::new();
+    let mut content_iter =
+        KVIterator::new(NodeStore::cursor(&primary_merk.storage), &all_query).unwrap();
+    while let Some((p_key, p_value)) = content_iter.next_kv().unwrap() {
+        // An item key long enough to push the derived secondary key over
+        // Merk's < 256-byte invariant can only arrive via a path that
+        // bypassed the length check (legacy data, corruption, direct
+        // storage injection). Flag it rather than deriving a key that
+        // could never have been written.
+        let max_len = crate::operations::indexed_tree::max_item_key_len_for_axis(axis);
+        if p_key.len() > max_len {
+            let mut p = new_path.to_vec();
+            p.push(sentinel("primary_key_oversize"));
+            p.push(p_key.clone());
+            let mut len_slot = [0u8; 32];
+            len_slot[24..32].copy_from_slice(&(p_key.len() as u64).to_be_bytes());
+            issues.insert(p, ([0u8; 32], [0u8; 32], len_slot));
+            continue;
+        }
+        let p_elem = Element::raw_decode(&p_value, grove_version)?;
+        let (count, sum) = crate::operations::indexed_tree::entry_count_and_sum(
+            &p_elem,
+            crate::operations::indexed_tree::is_wide_indexed_primary(primary_merk.tree_type),
+        );
+        // The row the mirror writes for this axis, so a row filed under
+        // the right key but carrying the wrong reference or the wrong
+        // carried sum is caught too — the key alone pins neither.
+        let row = crate::operations::indexed_tree::axis_row_reference(axis, &p_key, count, sum)?;
+        // The immediate primary node's committed value hash — read from
+        // the node, not recomputed from `p_value`, because for a tree- or
+        // reference-shaped entry the stored hash is a combined hash that
+        // `value_hash(bytes)` cannot reproduce.
+        //
+        // `None` means the raw iterator found bytes the AVL cannot reach
+        // from the committed root — an unlinked node. That is corruption
+        // in its own right and gets its own sentinel: an operator seeing
+        // a stale-commitment report should not have to guess whether the
+        // node was reachable at all. The walk continues so the rest of
+        // the relational report still lands.
+        let target_value_hash = primary_merk
+            .get_value_hash(
+                &p_key,
+                true,
+                Some(&Element::value_defined_cost_for_serialized_value),
+                grove_version,
+            )
+            .unwrap()?;
+        if target_value_hash.is_none() {
+            let mut p = new_path.to_vec();
+            p.push(sentinel("primary_unreachable_node"));
+            p.push(p_key.clone());
+            issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
+        }
+        expected.insert(
+            p_key.clone(),
+            (
+                make_axis_secondary_key(axis, count, sum, &p_key),
+                row,
+                target_value_hash,
+            ),
+        );
+    }
+    content_iter.status().map_err(Error::StorageError)?;
+    drop(content_iter);
+
+    // Actual secondary rows, keyed by the item key they point at. A Vec
+    // rather than a single value so duplicate rows for one item key (a
+    // real drift class: the same item in two sort buckets) are visible
+    // instead of silently collapsing.
+    let sort_len = axis_sort_key_len(axis);
+    let mut actual: HashMap<Vec<u8>, Vec<(Vec<u8>, Element, Option<CryptoHash>)>> = HashMap::new();
+    let mut sec_iter =
+        KVIterator::new(NodeStore::cursor(&secondary_merk.storage), &all_query).unwrap();
+    // What the rows of this secondary contribute to its aggregate, added
+    // up as they are decoded. `None` once a row's contribution cannot be
+    // told (a row under a malformed key that does not decode either).
+    let mut rows_contributed = Some(ElementsAggregate::default());
+    while let Some((sec_key, sec_value)) = sec_iter.next_kv().unwrap() {
+        let sec_elem = Element::raw_decode(&sec_value, grove_version);
+        // Every row counts towards the secondary's aggregate, a row under
+        // a malformed key included, so the contribution is taken before
+        // the key is looked at.
+        let row_contribution = sec_elem
+            .as_ref()
+            .ok()
+            .and_then(|row| row.get_feature_type(secondary_merk.tree_type).ok());
+        rows_contributed = match (rows_contributed, row_contribution) {
+            (Some(mut total), Some(contribution)) => {
+                total.add(contribution);
+                Some(total)
+            }
+            _ => None,
+        };
+        if sec_key.len() < sort_len {
+            let mut p = new_path.to_vec();
+            p.push(sentinel("secondary_malformed_key"));
+            p.push(sec_key.clone());
+            issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
+            continue;
+        }
+        let sec_elem = sec_elem?;
+        // The row's COMMITTED value hash: for a canonical combined
+        // reference this is `combine_hash(H(ref bytes), target hash)`, so
+        // it is what proves the row still binds the primary entry's
+        // current state. Recomputing it from `sec_value` alone would only
+        // re-derive the reference bytes' own hash and see nothing stale.
+        // Same as the primary side: an unlinked row is corruption with its
+        // own name, not a silent skip.
+        let stored_value_hash = secondary_merk
+            .get_value_hash(
+                &sec_key,
+                true,
+                Some(&Element::value_defined_cost_for_serialized_value),
+                grove_version,
+            )
+            .unwrap()?;
+        if stored_value_hash.is_none() {
+            let mut p = new_path.to_vec();
+            p.push(sentinel("secondary_unreachable_node"));
+            p.push(sec_key.clone());
+            issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
+        }
+        let item_key = sec_key[sort_len..].to_vec();
+        actual
+            .entry(item_key)
+            .or_default()
+            .push((sec_key.clone(), sec_elem, stored_value_hash));
+    }
+    sec_iter.status().map_err(Error::StorageError)?;
+    drop(sec_iter);
+
+    for (item_key, rows) in &actual {
+        if rows.len() > 1 {
+            let mut p = new_path.to_vec();
+            p.push(sentinel("secondary_duplicate"));
+            p.push(item_key.clone());
+            let mut dup = [0u8; 32];
+            let n = rows[0].0.len().min(32);
+            dup[..n].copy_from_slice(&rows[0].0[..n]);
+            issues.insert(p, ([0u8; 32], [0u8; 32], dup));
+        }
+    }
+
+    for (item_key, (want_key, want_row, want_target_hash)) in &expected {
+        match actual.get(item_key).and_then(|v| v.first()) {
+            None => {
+                let mut p = new_path.to_vec();
+                p.push(sentinel("primary_orphan"));
+                p.push(item_key.clone());
+                issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
+            }
+            Some((got_key, ..)) if got_key != want_key => {
+                // The item is indexed, but under the wrong sort key —
+                // i.e. the secondary's ordering value is stale. Report
+                // the DECODED ordering value (right-aligned in the hash
+                // slot) rather than raw key bytes, so the diagnostic
+                // reads directly.
+                let mut p = new_path.to_vec();
+                p.push(sentinel(&format!("{}_mismatch", axis_value_name)));
+                p.push(item_key.clone());
+                issues.insert(
+                    p,
+                    (
+                        [0u8; 32],
+                        decode_sort_value(want_key),
+                        decode_sort_value(got_key),
+                    ),
+                );
+            }
+            Some((_, got_row, _)) if got_row != want_row => {
+                // Filed under the right key, but the stored row disagrees
+                // with what the primary implies — the key encodes the
+                // ordering value, not the reference or its carried sum,
+                // so this is invisible to a key-only comparison. Split
+                // into distinct sentinels so a corruption report says
+                // WHICH part of the row is wrong.
+                let describe = "verify_grovedb indexed row";
+                let kind = match crate::operations::indexed_tree::decode_axis_row_reference(
+                    got_row, describe,
+                ) {
+                    // Not a canonical row shape at all: a legacy
+                    // placeholder payload, a plain `Reference`, a
+                    // non-sibling reference, or a wrong hop budget.
+                    Err(_) => "secondary_non_canonical_row",
+                    // Canonical shape, but pointing at the wrong primary
+                    // key.
+                    Ok((target, _)) if target != item_key.as_slice() => {
+                        "secondary_wrong_reference_target"
+                    }
+                    // Canonical shape and target, so what differs is the
+                    // carried sum (the axis payload sum).
+                    Ok(_) => "secondary_wrong_payload_sum",
+                };
+                let mut p = new_path.to_vec();
+                p.push(sentinel(kind));
+                p.push(item_key.clone());
+                let want_bytes = want_row.serialize(grove_version)?;
+                let got_bytes = got_row.serialize(grove_version)?;
+                issues.insert(
+                    p,
+                    (
+                        [0u8; 32],
+                        value_hash(&want_bytes).unwrap(),
+                        value_hash(&got_bytes).unwrap(),
+                    ),
+                );
+            }
+            Some((_, got_row, got_stored_hash)) => {
+                // Right key, right row bytes — but the row's COMMITMENT
+                // can still be stale: a value-only primary update moves
+                // the target hash while leaving key and bytes identical.
+                // That is the exact drift the reference representation
+                // exists to make detectable, so it gets its own sentinel.
+                //
+                // Only checkable when both sides are reachable from their
+                // committed roots; an unlinked row on either side is
+                // reported by the shape/orphan checks instead.
+                if let (Some(want_target_hash), Some(got_stored_hash)) =
+                    (want_target_hash, got_stored_hash)
+                {
+                    let row_bytes = got_row.serialize(grove_version)?;
+                    let want_committed =
+                        combine_hash(&value_hash(&row_bytes).unwrap(), want_target_hash).unwrap();
+                    if &want_committed != got_stored_hash {
+                        let mut p = new_path.to_vec();
+                        p.push(sentinel("secondary_stale_target_hash"));
+                        p.push(item_key.clone());
+                        issues.insert(p, ([0u8; 32], want_committed, *got_stored_hash));
+                    }
+                }
+            }
+        }
+    }
+
+    for item_key in actual.keys() {
+        if !expected.contains_key(item_key) {
+            let mut p = new_path.to_vec();
+            p.push(sentinel("secondary_orphan"));
+            p.push(item_key.clone());
+            issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
+        }
+    }
+
+    // The aggregate the secondary stores must be the total its rows
+    // contribute: counts, sums and averages over the index are answered
+    // from it. The checks above compare the rows with the primary, and
+    // the rows can all be canonical while a node's stored aggregate is
+    // not what its row is worth. The secondary is not walked as a tree of
+    // its own (its rows are not GroveDB elements with subtrees), so it is
+    // checked here, against its own Merk only, and reported under its own
+    // sentinel. Skipped when a row's contribution could not be told; that
+    // row is already reported above.
+    if let Some(rows_contributed) = rows_contributed {
+        let mut p = new_path.to_vec();
+        p.push(sentinel("secondary_aggregate"));
+        record_elements_aggregate_issue(secondary_merk, &rows_contributed, p, issues);
+    }
+
+    Ok(())
+}
+
+/// The element under `key` in an opened Merk, for
+/// [`GroveDb::stored_element_for_reciprocity_audit`].
+#[cfg(feature = "engine_generic")]
+pub(crate) fn element_for_reciprocity_audit<'db, S: NodeStore<'db>>(
+    merk: &Merk<S>,
+    key: &[u8],
+    allow_cache: bool,
+    grove_version: &GroveVersion,
+) -> Result<Option<Element>, Error> {
+    match Element::get_optional(merk, key, allow_cache, grove_version).unwrap() {
+        Ok(element) => Ok(element),
+        Err(e @ grovedb_merk::Error::StorageError(_)) => Err(MerkError(e)),
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+impl<E: Engine> GroveDb<E> {
     /// Compute the child hash for a non-Merk tree element by reconstructing
     /// its tree from storage and computing the state root.
     /// Falls back to `merk_root_hash` on any error or for standard Merk trees.
@@ -3598,11 +2742,11 @@ impl GroveDb {
     /// records: the record fast path would return what the records say and
     /// miss a payload altered underneath them. The records themselves are
     /// audited against the values separately (`dense_buffer_record_issue`).
-    fn compute_non_merk_child_hash<'b, B: AsRef<[u8]>>(
-        &self,
+    fn compute_non_merk_child_hash<'db, 'b, B: AsRef<[u8]>>(
+        &'db self,
         element: &Element,
         subtree_path: SubtreePath<'b, B>,
-        transaction: &Transaction,
+        transaction: &Transaction<'db, E>,
         merk_root_hash: [u8; 32],
         grove_version: &GroveVersion,
     ) -> [u8; 32] {
@@ -3611,10 +2755,7 @@ impl GroveDb {
                 if *total_count == 0 {
                     return grovedb_commitment_tree::EMPTY_COMMITMENT_TREE_STATE_ROOT;
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 match grovedb_commitment_tree::CommitmentTree::<_>::open(
                     *total_count,
                     *chunk_power,
@@ -3633,10 +2774,7 @@ impl GroveDb {
                 if *total_count == 0 {
                     return merk_root_hash;
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 match grovedb_bulk_append_tree::BulkAppendTree::from_state(
                     *total_count,
                     *chunk_power,
@@ -3652,10 +2790,7 @@ impl GroveDb {
                 if *mmr_size == 0 {
                     return merk_root_hash;
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 let store = grovedb_merkle_mountain_range::MmrStore::new(&storage_ctx);
                 let mmr = grovedb_merkle_mountain_range::MMR::new(*mmr_size, &store);
                 match mmr.get_root(grove_version).value {
@@ -3667,10 +2802,7 @@ impl GroveDb {
                 if *count == 0 {
                     return merk_root_hash;
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 use grovedb_dense_fixed_sized_merkle_tree::DenseFixedSizedMerkleTree;
                 match DenseFixedSizedMerkleTree::from_state(*height, *count, storage_ctx) {
                     Ok(t) => match t.root_hash_from_values().unwrap() {
@@ -3690,10 +2822,7 @@ impl GroveDb {
                         *chunk_power,
                     );
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 match grovedb_private_document_store::PrivateDocumentStore::from_state(
                     *total_count,
                     *entry_size,
@@ -3745,11 +2874,11 @@ impl GroveDb {
     /// Returns an error if `element` is not a non-Merk data tree, or if the
     /// payload cannot be read back as a consistent tree of the declared
     /// size.
-    pub(crate) fn compute_non_merk_state_root<'b, B: AsRef<[u8]>>(
-        &self,
+    pub(crate) fn compute_non_merk_state_root<'db, 'b, B: AsRef<[u8]>>(
+        &'db self,
         element: &Element,
         subtree_path: SubtreePath<'b, B>,
-        transaction: &Transaction,
+        transaction: &Transaction<'db, E>,
         grove_version: &GroveVersion,
     ) -> Result<CryptoHash, Error> {
         use grovedb_merk::tree::hash::NULL_HASH;
@@ -3758,10 +2887,7 @@ impl GroveDb {
                 if *total_count == 0 {
                     return Ok(grovedb_commitment_tree::EMPTY_COMMITMENT_TREE_STATE_ROOT);
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 let ct = grovedb_commitment_tree::CommitmentTree::<_>::open(
                     *total_count,
                     *chunk_power,
@@ -3784,10 +2910,7 @@ impl GroveDb {
                 if *total_count == 0 {
                     return Ok(NULL_HASH);
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 let tree = grovedb_bulk_append_tree::BulkAppendTree::from_state(
                     *total_count,
                     *chunk_power,
@@ -3808,10 +2931,7 @@ impl GroveDb {
                 if *mmr_size == 0 {
                     return Ok(NULL_HASH);
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 let store = grovedb_merkle_mountain_range::MmrStore::new(&storage_ctx);
                 let mmr = grovedb_merkle_mountain_range::MMR::new(*mmr_size, &store);
                 mmr.get_root(grove_version)
@@ -3827,10 +2947,7 @@ impl GroveDb {
                 if *count == 0 {
                     return Ok(NULL_HASH);
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 use grovedb_dense_fixed_sized_merkle_tree::DenseFixedSizedMerkleTree;
                 DenseFixedSizedMerkleTree::from_state(*height, *count, storage_ctx)
                     .map_err(|e| {
@@ -3858,10 +2975,7 @@ impl GroveDb {
                         ),
                     );
                 }
-                let storage_ctx = self
-                    .db
-                    .get_transactional_storage_context(subtree_path, None, transaction)
-                    .unwrap();
+                let storage_ctx = self.db.subtree(subtree_path, None, transaction).unwrap();
                 let store = grovedb_private_document_store::PrivateDocumentStore::from_state(
                     *total_count,
                     *entry_size,
@@ -3889,12 +3003,326 @@ impl GroveDb {
     }
 }
 
+#[cfg(feature = "engine_generic")]
+/// Updates a tree item and preserves flags. Returns CostResult.
+pub(crate) fn update_tree_item_preserve_flag<'db, K: AsRef<[u8]>, S: NodeStore<'db>>(
+    parent_tree: &mut Merk<S>,
+    key: K,
+    maybe_root_key: Option<Vec<u8>>,
+    root_tree_hash: Hash,
+    aggregate_data: AggregateData,
+    grove_version: &GroveVersion,
+) -> CostResult<(), Error> {
+    let key_ref = key.as_ref();
+
+    get_element_from_subtree(parent_tree, key_ref, grove_version).flat_map_ok(|element| {
+        match element.reconstruct_with_root_key(maybe_root_key, aggregate_data) {
+            Some(tree) => tree
+                .insert_subtree(parent_tree, key_ref, root_tree_hash, None, grove_version)
+                .map_err(|e| e.into()),
+            None => Err(Error::InvalidPath(
+                "can only propagate on tree items".to_owned(),
+            ))
+            .wrap_with_cost(Default::default()),
+        }
+    })
+}
+
+#[cfg(feature = "engine_generic")]
+/// Pushes to batch an operation which updates a tree item and preserves
+/// flags. Returns CostResult.
+pub(crate) fn update_tree_item_preserve_flag_into_batch_operations<
+    'db,
+    K: AsRef<[u8]>,
+    S: NodeStore<'db>,
+>(
+    parent_tree: &Merk<S>,
+    key: K,
+    maybe_root_key: Option<Vec<u8>>,
+    root_tree_hash: Hash,
+    aggregate_data: AggregateData,
+    batch_operations: &mut Vec<BatchEntry<K>>,
+    grove_version: &GroveVersion,
+) -> CostResult<(), Error> {
+    let mut cost = OperationCost::default();
+    get_element_from_subtree(parent_tree, key.as_ref(), grove_version).flat_map_ok(|element| {
+        match element.reconstruct_with_root_key(maybe_root_key, aggregate_data) {
+            Some(tree) => {
+                let merk_feature_type = cost_return_on_error_into!(
+                    &mut cost,
+                    tree.get_feature_type(parent_tree.tree_type)
+                        .wrap_with_cost(OperationCost::default())
+                );
+                tree.insert_subtree_into_batch_operations(
+                    key,
+                    root_tree_hash,
+                    true,
+                    batch_operations,
+                    merk_feature_type,
+                    grove_version,
+                )
+                .map_err(|e| e.into())
+            }
+            None => Err(Error::InvalidPath(
+                "can only propagate on tree items".to_owned(),
+            ))
+            .wrap_with_cost(Default::default()),
+        }
+    })
+}
+
+#[cfg(feature = "engine_generic")]
+/// Rebuild an existing indexed-tree element in `parent_tree` with new
+/// primary/secondary root state and emit the parent-merk write with its
+/// H1-A value hash. The element is read from the parent merk, so this is
+/// the REPLACE side; a freshly-created element goes through
+/// [`insert_indexed_tree_item_into_batch_operations`], which
+/// carries the element instead of reading it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_indexed_tree_item_preserve_flag_into_batch_operations<
+    'db,
+    K: AsRef<[u8]>,
+    S: NodeStore<'db>,
+>(
+    parent_tree: &Merk<S>,
+    key: K,
+    primary_root_key: Option<Vec<u8>>,
+    axes: Vec<(u8, Hash, Option<Vec<u8>>)>,
+    primary_aggregate_data: AggregateData,
+    primary_root_hash: Hash,
+    batch_operations: &mut Vec<BatchEntry<K>>,
+    grove_version: &GroveVersion,
+) -> CostResult<(), Error> {
+    let cost = OperationCost::default();
+    if axes.is_empty() {
+        return Err(Error::CorruptedCodeExecution(
+            "an indexed-tree bubble-up must carry at least one axis",
+        ))
+        .wrap_with_cost(cost);
+    }
+    let parent_tree_type = parent_tree.tree_type;
+    get_element_from_subtree(parent_tree, key.as_ref(), grove_version).flat_map_ok(|element| {
+        indexed_tree_item_with_root_state_into_batch_operations(
+            element,
+            parent_tree_type,
+            key,
+            primary_root_key,
+            axes,
+            primary_aggregate_data,
+            primary_root_hash,
+            batch_operations,
+            grove_version,
+        )
+    })
+}
+
+#[cfg(feature = "engine_generic")]
+/// Insert-side counterpart of the above, used by
+/// `GroveOp::InsertAggregateIndexedTreeRootKeys`: the indexed element was
+/// CREATED in this same batch, so it cannot be read from the parent merk
+/// — the op carries it instead. Same H1-A composition as the replace
+/// path; only the element's source differs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_indexed_tree_item_into_batch_operations<K: AsRef<[u8]>>(
+    element: Element,
+    parent_tree_type: TreeType,
+    key: K,
+    primary_root_key: Option<Vec<u8>>,
+    axes: Vec<(u8, Hash, Option<Vec<u8>>)>,
+    primary_aggregate_data: AggregateData,
+    primary_root_hash: Hash,
+    batch_operations: &mut Vec<BatchEntry<K>>,
+    grove_version: &GroveVersion,
+) -> CostResult<(), Error> {
+    if axes.is_empty() {
+        return Err(Error::CorruptedCodeExecution(
+            "an indexed-tree bubble-up must carry at least one axis",
+        ))
+        .wrap_with_cost(OperationCost::default());
+    }
+    indexed_tree_item_with_root_state_into_batch_operations(
+        element,
+        parent_tree_type,
+        key,
+        primary_root_key,
+        axes,
+        primary_aggregate_data,
+        primary_root_hash,
+        batch_operations,
+        grove_version,
+    )
+}
+
+#[cfg(feature = "engine_generic")]
+/// Shared core of the replace / insert indexed bubble-up: rebuild the
+/// element with the computed root state and emit the parent-merk write
+/// with its H1-A value hash (`combine_hash_three` over the primary root
+/// hash and the lone axis's root hash, or `axes_digest` for PCPSIT).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn indexed_tree_item_with_root_state_into_batch_operations<K: AsRef<[u8]>>(
+    element: Element,
+    parent_tree_type: TreeType,
+    key: K,
+    primary_root_key: Option<Vec<u8>>,
+    axes: Vec<(u8, Hash, Option<Vec<u8>>)>,
+    primary_aggregate_data: AggregateData,
+    primary_root_hash: Hash,
+    batch_operations: &mut Vec<BatchEntry<K>>,
+    grove_version: &GroveVersion,
+) -> CostResult<(), Error> {
+    let mut cost = OperationCost::default();
+    // Single-axis variants keep their one secondary root key inline;
+    // PCPSIT keeps a TLV of all of them.
+    let is_multi_axis = matches!(
+        element.underlying(),
+        Element::ProvableCountProvableSumIndexedTree(..)
+            | Element::ProvableCountProvableBigSumIndexedTree(..)
+    );
+    let rebuilt = if is_multi_axis {
+        let axes_tlv: Vec<(u8, Option<Vec<u8>>)> = axes
+            .iter()
+            .map(|(tag, _, root_key)| (*tag, root_key.clone()))
+            .collect();
+        element.reconstruct_with_axes(primary_root_key.clone(), primary_aggregate_data, axes_tlv)
+    } else {
+        element.reconstruct_with_two_root_keys(
+            primary_root_key.clone(),
+            axes[0].2.clone(),
+            primary_aggregate_data,
+        )
+    };
+    match rebuilt {
+        Some(tree) => {
+            // H1-A second input: the lone axis's root hash, or the
+            // digest over every axis.
+            let second_hash = if is_multi_axis {
+                let axis_hashes: Vec<(u8, Hash)> =
+                    axes.iter().map(|(tag, hash, _)| (*tag, *hash)).collect();
+                grovedb_merk::tree::axes_digest(&axis_hashes).unwrap_add_cost(&mut cost)
+            } else {
+                axes[0].1
+            };
+            let merk_feature_type = cost_return_on_error_into!(
+                &mut cost,
+                tree.get_feature_type(parent_tree_type)
+                    .wrap_with_cost(OperationCost::default())
+            );
+            tree.insert_count_indexed_subtree_into_batch_operations(
+                key,
+                primary_root_hash,
+                second_hash,
+                true,
+                batch_operations,
+                merk_feature_type,
+                grove_version,
+            )
+            .map_err(|e| e.into())
+            .add_cost(cost)
+        }
+        None => Err(Error::InvalidPath(
+            "update_indexed_tree_item_preserve_flag: existing element is not an indexed tree"
+                .to_owned(),
+        ))
+        .wrap_with_cost(cost),
+    }
+}
+
+#[cfg(feature = "engine_generic")]
+/// Get element from subtree. Return CostResult.
+pub(crate) fn get_element_from_subtree<'db, K: AsRef<[u8]>, S: NodeStore<'db>>(
+    subtree: &Merk<S>,
+    key: K,
+    grove_version: &GroveVersion,
+) -> CostResult<Element, Error> {
+    subtree
+        .get(
+            key.as_ref(),
+            true,
+            Some(&Element::value_defined_cost_for_serialized_value),
+            grove_version,
+        )
+        .map_err(|e| {
+            Error::InvalidPath(format!(
+                "can't find subtree in parent during propagation: {e}"
+            ))
+        })
+        .map_ok(|subtree_opt| {
+            subtree_opt.ok_or_else(|| {
+                let key = hex::encode(key.as_ref());
+                Error::PathKeyNotFound(format!(
+                    "can't find subtree with key {} in parent during propagation (subtree is \
+                     {})",
+                    key,
+                    if subtree.root_key().is_some() {
+                        "not empty"
+                    } else {
+                        "empty"
+                    }
+                ))
+            })
+        })
+        .flatten()
+        .map_ok(|element_bytes| {
+            Element::deserialize(&element_bytes, grove_version).map_err(|e| {
+                Error::CorruptedData(format!(
+                    "failed to deserialize parent during propagation: {e}"
+                ))
+            })
+        })
+        .flatten()
+}
+
+#[cfg(feature = "engine_generic")]
+pub(crate) fn capture_indexed_entry_state<'db, S: NodeStore<'db>>(
+    primary_merk: &Merk<S>,
+    key: &[u8],
+    element: &Element,
+    grove_version: &GroveVersion,
+) -> CostResult<Option<crate::operations::indexed_tree::IndexedEntryState>, Error> {
+    let mut cost = OperationCost::default();
+    if !primary_merk.tree_type.is_indexed_primary() {
+        return Ok(None).wrap_with_cost(cost);
+    }
+    let value_hash = cost_return_on_error!(
+        &mut cost,
+        primary_merk
+            .get_value_hash(
+                key,
+                true,
+                Some(&Element::value_defined_cost_for_serialized_value),
+                grove_version,
+            )
+            .map_err(Error::MerkError)
+    );
+    let (count, sum) = crate::operations::indexed_tree::entry_count_and_sum(
+        element,
+        crate::operations::indexed_tree::is_wide_indexed_primary(primary_merk.tree_type),
+    );
+    // A present entry with no reachable node hash is corruption, not
+    // absence. Collapsing the two would hand the mirror `None` and
+    // delete a live row (or, on the old side, skip the delete of a row
+    // that moved). Fail loudly instead.
+    let value_hash = cost_return_on_error_no_add!(
+        cost,
+        value_hash.ok_or(Error::CorruptedCodeExecution(
+            "an indexed primary entry exists but its node is unreachable from the \
+             committed root",
+        ))
+    );
+    Ok(Some(crate::operations::indexed_tree::IndexedEntryState {
+        count,
+        sum,
+        value_hash,
+    }))
+    .wrap_with_cost(cost)
+}
+
 /// Add a child Merk's verification issues to its parent's, keeping an issue
 /// the parent already recorded at the same path. The only path both can
 /// report is the child Merk's own, where the parent records a hash-chain or
 /// recorded-aggregate mismatch and the child a recomputed-aggregate one; the
 /// parent's is the more specific and stays.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 fn merge_child_issues(issues: &mut VerificationIssues, child_issues: VerificationIssues) {
     for (path, issue) in child_issues {
         issues.entry(path).or_insert(issue);
@@ -3908,14 +3336,14 @@ fn merge_child_issues(issues: &mut VerificationIssues, child_issues: Verificatio
 /// reported as an issue instead of wrapping or panicking. The sum is kept as
 /// an `i128` for every tree type: a total outside `i64` in a tree whose
 /// aggregate is an `i64` then simply fails to equal the stored value.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ElementsAggregate {
     count: Option<u64>,
     sum: Option<i128>,
 }
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 impl Default for ElementsAggregate {
     fn default() -> Self {
         Self {
@@ -3925,7 +3353,7 @@ impl Default for ElementsAggregate {
     }
 }
 
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 impl ElementsAggregate {
     /// Add one element's contribution, given as the feature type the write
     /// path derives for it (`Element::get_feature_type`).
@@ -3951,7 +3379,7 @@ impl ElementsAggregate {
 /// sides, as does an empty Merk or one without an aggregate. The labels are
 /// meant to be hashed into placeholder `CryptoHash` values for
 /// `VerificationIssues`, like those of [`aggregate_consistency_labels`].
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 fn elements_aggregate_labels(
     contributed: &ElementsAggregate,
     stored: &Result<AggregateData, String>,
@@ -3984,7 +3412,7 @@ fn elements_aggregate_labels(
 /// `NotSummed` / `NotCountedOrSummed` wrappers decide it, so it is taken
 /// before the caller looks through them. `get_feature_type` is the rule every
 /// write uses to derive a node's own aggregate from its element.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 fn decode_element_adding_its_contribution(
     value: &[u8],
     tree_type: TreeType,
@@ -4010,9 +3438,9 @@ fn decode_element_adding_its_contribution(
 /// A hash is `None` when it cannot be computed (see
 /// [`root_hash_if_computable`]); the Merk it belongs to is reported by its
 /// own check, and the comparisons that need the hash are left out.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 #[allow(clippy::too_many_arguments)]
-fn record_indexed_tree_binding_issues<'db, S: StorageContext<'db>>(
+fn record_indexed_tree_binding_issues<'db, S: NodeStore<'db>>(
     element: &Element,
     primary_merk: &Merk<S>,
     kv_value: &[u8],
@@ -4052,8 +3480,8 @@ fn record_indexed_tree_binding_issues<'db, S: StorageContext<'db>>(
 ///
 /// An issue already recorded at that path is kept: a hash-chain mismatch
 /// found for the same tree is more diagnostic than the aggregate placeholder.
-#[cfg(feature = "minimal")]
-fn record_recorded_aggregate_issue<'db, S: StorageContext<'db>>(
+#[cfg(feature = "engine_generic")]
+fn record_recorded_aggregate_issue<'db, S: NodeStore<'db>>(
     element: &Element,
     inner_merk: &Merk<S>,
     root_hash: CryptoHash,
@@ -4088,8 +3516,8 @@ fn record_recorded_aggregate_issue<'db, S: StorageContext<'db>>(
 /// root hash for locality, or zeroes when the stored aggregate cannot be
 /// read, since the root hash cannot be computed then (see
 /// [`root_hash_if_computable`]).
-#[cfg(feature = "minimal")]
-fn record_elements_aggregate_issue<'db, S: StorageContext<'db>>(
+#[cfg(feature = "engine_generic")]
+fn record_elements_aggregate_issue<'db, S: NodeStore<'db>>(
     merk: &Merk<S>,
     contributed: &ElementsAggregate,
     issue_path: Vec<Vec<u8>>,
@@ -4117,8 +3545,8 @@ fn record_elements_aggregate_issue<'db, S: StorageContext<'db>>(
 /// such a tree as an issue instead, so it asks here before it hashes. The
 /// other tree types hash without their aggregate: their root hash is always
 /// there to compute, whatever the aggregate reads as.
-#[cfg(feature = "minimal")]
-fn root_hash_if_computable<'db, S: StorageContext<'db>>(merk: &Merk<S>) -> Option<CryptoHash> {
+#[cfg(feature = "engine_generic")]
+fn root_hash_if_computable<'db, S: NodeStore<'db>>(merk: &Merk<S>) -> Option<CryptoHash> {
     if root_hash_commits_to_aggregate(merk.tree_type) && usable_stored_aggregate(merk).is_err() {
         return None;
     }
@@ -4137,8 +3565,8 @@ fn root_hash_if_computable<'db, S: StorageContext<'db>>(merk: &Merk<S>) -> Optio
 ///
 /// The reason completes the sentence "stored aggregate ...", which is how
 /// [`elements_aggregate_labels`] reports it.
-#[cfg(feature = "minimal")]
-fn usable_stored_aggregate<'db, S: StorageContext<'db>>(
+#[cfg(feature = "engine_generic")]
+fn usable_stored_aggregate<'db, S: NodeStore<'db>>(
     merk: &Merk<S>,
 ) -> Result<AggregateData, String> {
     let aggregate = merk
@@ -4166,7 +3594,7 @@ fn usable_stored_aggregate<'db, S: StorageContext<'db>>(
 /// another kind than the tree type's own. The other tree types hash their
 /// nodes without it. The match is over every node type on purpose: a new one
 /// has to be placed here.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 fn root_hash_commits_to_aggregate(tree_type: TreeType) -> bool {
     match tree_type.inner_node_type() {
         NodeType::ProvableCountNode
@@ -4220,7 +3648,7 @@ fn root_hash_commits_to_aggregate(tree_type: TreeType) -> bool {
 /// Merk reports `AggregateData::Count(_)` instead of `ProvableSum(_)`) is
 /// also reported, because the inner Merk's tree-type has drifted from what
 /// the parent element claims.
-#[cfg(feature = "minimal")]
+#[cfg(feature = "engine_generic")]
 fn aggregate_consistency_labels(
     element: &Element,
     actual: &AggregateData,
@@ -4492,7 +3920,7 @@ fn aggregate_consistency_labels(
     }
 }
 
-#[cfg(all(test, feature = "minimal"))]
+#[cfg(all(test, feature = "engine_generic"))]
 mod aggregate_consistency_labels_tests {
     //! Unit tests for the `aggregate_consistency_labels` helper. Each
     //! aggregate-bearing tree variant has a match arm; covering each arm
@@ -4830,7 +4258,7 @@ mod aggregate_consistency_labels_tests {
 }
 
 /// Test-only helpers for verifying internal storage state.
-#[cfg(all(test, feature = "minimal"))]
+#[cfg(all(test, grovedb_test_engine))]
 impl GroveDb {
     /// Read a raw key from a subtree's transactional storage context.
     ///
@@ -4843,15 +4271,7 @@ impl GroveDb {
         key: &[u8],
         transaction: &Transaction,
     ) -> Result<Option<Vec<u8>>, Error> {
-        let storage_ctx = self
-            .db
-            .get_transactional_storage_context(path, None, transaction)
-            .value;
-
-        let result = storage_ctx.get(key).value;
-        match result {
-            Ok(opt) => Ok(opt.map(|v| v.to_vec())),
-            Err(e) => Err(e.into()),
-        }
+        let subtree = self.db.subtree(path, None, transaction).value;
+        Ok(grovedb_storage::flat::FlatStore::get(&subtree, key).value?)
     }
 }

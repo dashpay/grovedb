@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes` (`grovedb`): the
+  worst case of a batch that is told the tree type of each Merk beside its
+  count or its height. It is of a grove version whose writes stop at stop
+  points, which is grove version 6, defined and not yet listed; a grove
+  version whose writes carry to the root is refused. It stops where the
+  batch stops and has the rows of an indexed tree, which
+  `EstimatedCostsType::WorstCaseCostsType` has not. **BREAKING** for
+  exhaustive matches on `EstimatedCostsType`.
+- `GroveDb::average_case_finalize`, `GroveDb::worst_case_finalize` and
+  `GroveDb::worst_case_indexed_secondary_mirror` (`grovedb`) are public: the
+  two estimates of a finalize, and the worst case of the rows that an
+  indexed tree keeps for one entry.
+- The slots `operations.average_case.average_case_layer_key_size`,
+  `operations.worst_case.worst_case_indexed_secondary_mirror` and
+  `apply_batch.indexed_mirror_row_key` (`grovedb-version`), each 0 in
+  V1..V5. **BREAKING** for code building
+  `GroveDBOperationsAverageCaseVersions`,
+  `GroveDBOperationsWorstCaseVersions` or `GroveDBApplyBatchVersions` by
+  hand.
+
 ## [7.0.0] - 2026-11-24
 
 ### Added
