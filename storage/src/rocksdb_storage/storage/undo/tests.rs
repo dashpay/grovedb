@@ -215,16 +215,20 @@ fn unresolved_scopes_cannot_leak_through_commit_or_reuse() {
     ));
     for mode in 0..4 {
         let tx = store.start_transaction();
+        assert!(!tx.is_poisoned());
         assert!(tx.rollback_undo_scope().is_err());
         assert!(tx.finish_undo_scope().is_err());
+        assert!(!tx.is_poisoned());
         tx.begin_undo_scope().unwrap();
         tx.put(b"refused", b"value").unwrap();
         assert!(tx.rollback_to_savepoint().is_err());
+        assert!(!tx.is_poisoned());
         match mode {
             0 => drop(tx),
             1 => assert!(tx.commit().is_err()),
             2 => {
                 tx.set_savepoint();
+                assert!(tx.is_poisoned());
                 assert!(tx.rollback_to_savepoint().is_err());
                 assert!(tx.rollback_undo_scope().is_err());
                 assert!(tx.finish_undo_scope().is_err());
@@ -411,6 +415,7 @@ fn partial_replay_failure_forbids_commit() {
     tx.put(b"second", b"reverted").unwrap();
     tx.undo.borrow_mut().fail_on_key = Some(b"first".to_vec());
     assert!(tx.rollback_undo_scope().is_err());
+    assert!(tx.is_poisoned());
     assert_eq!(tx.get(b"second").unwrap(), None);
     assert_eq!(tx.get(b"first").unwrap().unwrap(), b"dirty");
     assert!(tx.begin_undo_scope().is_err());
@@ -517,10 +522,12 @@ fn nested_reads_track_child_finish_rollback_and_failed_replay() {
     tx.delete(b"k").unwrap();
     tx.undo.borrow_mut().fail_on_key = Some(b"k".to_vec());
     assert!(tx.rollback_undo_scope().is_err());
+    assert!(tx.is_poisoned());
     assert_eq!(tx.get(b"k").unwrap(), None);
     assert_eq!(tx.get_cf(cf_default(&store.db), b"k").unwrap(), None);
     assert!(tx.finish_undo_scope().is_err());
     tx.rollback().unwrap();
+    assert!(!tx.is_poisoned());
     assert_eq!(tx.get(b"k").unwrap(), None);
     assert!(tx.undo.borrow().scopes.is_empty());
     tx.begin_undo_scope().unwrap();

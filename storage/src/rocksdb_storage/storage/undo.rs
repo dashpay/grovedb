@@ -167,6 +167,14 @@ fn visit(
 }
 
 impl Tx<'_> {
+    /// Whether a failed undo replay or a native savepoint pushed inside an
+    /// undo scope has made the transaction unsafe to reuse. If true, discard
+    /// the transaction or perform a full [`Tx::rollback`] before reuse.
+    /// Closing a missing scope returns an error without poisoning the transaction.
+    pub fn is_poisoned(&self) -> bool {
+        self.undo.borrow().poisoned
+    }
+
     /// Start a nested write scope on a plain transaction. Close the innermost
     /// scope with [`Tx::finish_undo_scope`] or [`Tx::rollback_undo_scope`]
     /// before committing. Snapshot read transactions refuse this operation.
@@ -273,13 +281,13 @@ impl Tx<'_> {
         }
     }
 
-    // Capture against the transaction's current view, including the block
-    // prefix. Bookkeeping never changes the caller's logical OperationCost.
+    // Capture the current view, including earlier pending writes in the transaction.
+    // Bookkeeping never changes the caller's logical OperationCost.
     fn capture(
         &self,
         scope: &mut Scope,
         slot: usize,
-        cf: &ColumnFamily,
+        cf: Option<&ColumnFamily>,
         key: &[u8],
     ) -> Result<(), Error> {
         let hash = scope.hash(slot, key);
@@ -298,7 +306,10 @@ impl Tx<'_> {
                 Some(sample) => sample,
                 None => Sample {
                     key: key.to_vec(),
-                    value: self.tx.get_cf_opt(cf, key, &scope.options)?,
+                    value: match cf {
+                        Some(cf) => self.tx.get_cf_opt(cf, key, &scope.options)?,
+                        None => self.tx.get_opt(key, &scope.options)?,
+                    },
                 },
             };
             entry.insert_hashed_nocheck(hash, (slot, key), value);
@@ -315,15 +326,14 @@ impl Tx<'_> {
         let mut state = self.undo.borrow_mut();
         state.check()?;
         if let Some(scope) = state.scopes.last_mut() {
-            let handles = families(&self.storage.db);
             let slot = match cf {
                 None => 0,
-                Some(cf) => handles
+                Some(cf) => families(&self.storage.db)
                     .iter()
                     .position(|handle| std::ptr::eq(*handle, cf))
                     .ok_or_else(|| StorageError("unknown undo column family".into()))?,
             };
-            self.capture(scope, slot, handles[slot], key)?;
+            self.capture(scope, slot, cf, key)?;
         }
         Ok(())
     }
@@ -348,7 +358,7 @@ impl Tx<'_> {
             visit(batch, |id, _| slot_for(id).map(|_| ()))?;
             visit(batch, |id, key| {
                 let slot = slot_for(id)?;
-                self.capture(scope, slot, handles[slot], key)
+                self.capture(scope, slot, Some(handles[slot]), key)
             })?;
         }
         Ok(())
