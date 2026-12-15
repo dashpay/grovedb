@@ -15,6 +15,7 @@ grovedb-visualize = { version = "7.0.0", path = "../visualize" }
 
 blake3 = { workspace = true, optional = true }
 hex = { workspace = true }
+indexmap = { workspace = true, optional = true }
 integer-encoding = { workspace = true, optional = true }
 lazy_static = { version = "1.5.0", optional = true }
 num_cpus = { workspace = true, optional = true }
@@ -24,7 +25,7 @@ tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [features]
-rocksdb_storage = ["rocksdb", "num_cpus", "lazy_static", "tempfile", "blake3", "integer-encoding"]
+rocksdb_storage = ["indexmap", "rocksdb", "num_cpus", "lazy_static", "tempfile", "blake3", "integer-encoding"]
 # See `grovedb`'s `unsafe-dump-load` feature for context. On this crate it
 # gates `RocksDbStorage::ingest_subtree_sst` — the RocksDB IngestExternalFile
 # wrapper used to bulk-load a precomputed subtree SST.

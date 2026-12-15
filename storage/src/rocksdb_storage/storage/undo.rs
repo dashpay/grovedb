@@ -1,0 +1,359 @@
+//! Transaction-local compensating writes. Requires the storage single-writer
+//! contract: a concurrent commit between capture and mutation could be lost.
+
+use std::hash::BuildHasher;
+
+use indexmap::{
+    map::{raw_entry_v1::RawEntryMut, RawEntryApiV1},
+    IndexMap,
+};
+use integer_encoding::VarInt;
+use rocksdb::{ColumnFamily, ReadOptions, WriteBatchIteratorCf, WriteBatchWithTransaction};
+
+use super::{cf_aux, cf_default, cf_meta, cf_roots, Db, RocksDbStorage, Tx};
+use crate::error::Error::{self, StorageError};
+
+type Journal = IndexMap<(usize, Vec<u8>), Option<Vec<u8>>>;
+
+// Direct-mapped hints bound the extra memory spent on read-only keys.
+// The hash selects a candidate, never the identity of a key.
+const READ_SLOTS: usize = 256;
+const MAX_SAMPLE_BYTES: usize = 2048;
+
+#[derive(Clone)]
+struct Sample {
+    key: Vec<u8>,
+    value: Option<Vec<u8>>,
+}
+
+struct Scope {
+    images: Journal,
+    reads: Vec<Option<Sample>>,
+    options: ReadOptions,
+}
+
+impl Scope {
+    fn new() -> Self {
+        Self {
+            images: Journal::with_capacity(48),
+            reads: vec![None; READ_SLOTS],
+            options: ReadOptions::default(),
+        }
+    }
+
+    fn hash(&self, slot: usize, key: &[u8]) -> u64 {
+        // Slice and Vec hash identically, including for an empty key.
+        self.images.hasher().hash_one((slot, key))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    scopes: Vec<Scope>,
+    poisoned: bool,
+    #[cfg(test)]
+    fail_on_key: Option<Vec<u8>>,
+}
+
+impl State {
+    fn check(&self) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(StorageError(
+                "transaction poisoned, roll back the entire transaction or discard it".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn allow_savepoint(&mut self) -> bool {
+        // A native rewind inside a scope could resurrect compensated writes.
+        self.poisoned |= !self.scopes.is_empty();
+        !self.poisoned
+    }
+
+    pub(super) fn require_closed(&self) -> Result<(), Error> {
+        self.check()?;
+        if !self.scopes.is_empty() {
+            return Err(StorageError("undo scope still open".into()));
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Result<Scope, Error> {
+        self.check()?;
+        self.scopes
+            .pop()
+            .ok_or_else(|| StorageError("no undo scope".into()))
+    }
+}
+
+fn families(db: &Db) -> [&ColumnFamily; 4] {
+    [cf_default(db), cf_aux(db), cf_roots(db), cf_meta(db)]
+}
+
+impl RocksDbStorage {
+    // rust-rocksdb exposes IDs through batch iteration but not CF handles.
+    // Probe on the first scoped batch only. CF creation order may vary.
+    fn undo_cf_ids(&self) -> Result<[u32; 4], Error> {
+        if let Some(ids) = self.cf_ids.get() {
+            return Ok(*ids);
+        }
+        let mut probe = WriteBatchWithTransaction::default();
+        for cf in families(&self.db) {
+            probe.delete_cf(cf, b"probe");
+        }
+        let mut ids = Vec::with_capacity(4);
+        visit(&probe, |id, _| {
+            ids.push(id);
+            Ok(())
+        })?;
+        let ids = ids
+            .try_into()
+            .map_err(|_| StorageError("missing column family".into()))?;
+        Ok(*self.cf_ids.get_or_init(|| ids))
+    }
+}
+
+// The binding discards Iterate's status and exposes only put/delete/merge.
+// The callback count catches skipped range and single deletes, but log data
+// is absent from both the callbacks and RocksDB's operation count.
+// Account for every serialized byte too: sequence + count, then one tag,
+// optional non-default CF varint and length-prefixed key/value per record.
+fn visit(
+    batch: &WriteBatchWithTransaction<true>,
+    callback: impl FnMut(u32, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    struct Visitor<F> {
+        callback: F,
+        status: Result<(), Error>,
+        count: usize,
+        bytes: usize,
+    }
+    impl<F: FnMut(u32, &[u8]) -> Result<(), Error>> WriteBatchIteratorCf for Visitor<F> {
+        fn delete_cf(&mut self, id: u32, key: &[u8]) {
+            self.count += 1;
+            self.bytes += 1 + key.len().required_space() + key.len();
+            if id != 0 {
+                self.bytes += id.required_space();
+            }
+            if self.status.is_ok() {
+                self.status = (self.callback)(id, key);
+            }
+        }
+        fn put_cf(&mut self, id: u32, key: &[u8], value: &[u8]) {
+            self.bytes += value.len().required_space() + value.len();
+            self.delete_cf(id, key);
+        }
+        fn merge_cf(&mut self, _: u32, _: &[u8], _: &[u8]) {
+            self.status = Err(StorageError("undo does not support merges".into()));
+        }
+    }
+    const HEADER_BYTES: usize = size_of::<u64>() + size_of::<u32>();
+    if batch.size_in_bytes() < HEADER_BYTES {
+        return Err(StorageError("truncated undo batch header".into()));
+    }
+    let mut visitor = Visitor {
+        callback,
+        status: Ok(()),
+        count: 0,
+        bytes: HEADER_BYTES,
+    };
+    batch.iterate_cf(&mut visitor);
+    visitor.status?;
+    if visitor.count != batch.len() || visitor.bytes != batch.size_in_bytes() {
+        return Err(StorageError("unsupported record in undo batch".into()));
+    }
+    Ok(())
+}
+
+impl Tx<'_> {
+    /// Start a nested write scope on a plain transaction. Close the innermost
+    /// scope with [`Tx::finish_undo_scope`] or [`Tx::rollback_undo_scope`]
+    /// before committing. Snapshot read transactions refuse this operation.
+    ///
+    /// The caller must enforce a single writer from the first read through
+    /// commit. A concurrent commit or direct database write could invalidate
+    /// a cached read or be overwritten by replay. A native savepoint may
+    /// enclose scopes, but pushing one inside a scope poisons the transaction.
+    ///
+    /// Each scope retains one before-image per distinct (column family, key)
+    /// plus up to 256 default-family reads of at most 2,048 key and value
+    /// bytes each. Only writes applied to this transaction participate.
+    /// Capture and replay do not contribute to logical operation costs.
+    pub fn begin_undo_scope(&self) -> Result<(), Error> {
+        self.refuse_snapshot_write("begin undo")?;
+        let mut state = self.undo.borrow_mut();
+        state.check()?;
+        state.scopes.push(Scope::new());
+        Ok(())
+    }
+
+    /// Close the innermost scope, keeping its writes pending in the transaction.
+    /// The parent inherits only before-images it does not already hold.
+    /// Returns an error if there is no scope or the transaction is poisoned.
+    pub fn finish_undo_scope(&self) -> Result<(), Error> {
+        let mut state = self.undo.borrow_mut();
+        let Scope { images, .. } = state.pop()?;
+        if let Some(parent) = state.scopes.last_mut() {
+            // The child can have changed any cached key, including one
+            // already captured by the parent.
+            parent.reads.fill(None);
+            for (key, value) in images {
+                parent.images.entry(key).or_insert(value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the innermost scope by restoring values in reverse first-touch
+    /// order. Replay visits only distinct touched keys and their original
+    /// bytes, without rebuilding the earlier write batch. Compensating writes
+    /// remain in the write set, conflict tracking and, on commit, the WAL.
+    ///
+    /// Drop live iterators before rewinding. Discard unapplied batches,
+    /// continuations and cached tree handles from the discarded state.
+    /// A replay error poisons the transaction. Reads bypass the cache and
+    /// may see partial results. Discard it or call [`Tx::rollback`] before
+    /// attempting any more writes, scope operations or commit.
+    pub fn rollback_undo_scope(&self) -> Result<(), Error> {
+        let mut state = self.undo.borrow_mut();
+        let Scope { images, .. } = state.pop()?;
+        state.poisoned = true;
+        let handles = families(&self.storage.db);
+        for ((slot, key), value) in images.into_iter().rev() {
+            #[cfg(test)]
+            if state.fail_on_key.as_ref() == Some(&key) {
+                return Err(StorageError("injected compensating write error".into()));
+            }
+            match value {
+                Some(value) => self.tx.put_cf(handles[slot], key, value)?,
+                None => self.tx.delete_cf(handles[slot], key)?,
+            }
+        }
+        // The child's cache was dropped with its scope. The parent's cache
+        // describes the restored state and is usable only after full replay.
+        state.poisoned = false;
+        Ok(())
+    }
+
+    // Only plain, single-writer transactions can open scopes. A default-CF
+    // read remains current up to the next mutation of this key. The caller
+    // still charges every logical read. Snapshot reads always bypass hints.
+    pub(super) fn read_point(
+        &self,
+        cf: Option<&ColumnFamily>,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, rocksdb::Error> {
+        let mut state = self.undo.borrow_mut();
+        if !state.poisoned
+            && let Some(scope) = state.scopes.last_mut()
+        {
+            if let Some(cf) = cf
+                && !std::ptr::eq(cf, cf_default(&self.storage.db))
+            {
+                return self.tx.get_cf_opt(cf, key, &scope.options);
+            }
+            let index = scope.hash(0, key) as usize % READ_SLOTS;
+            let hint = &mut scope.reads[index];
+            if let Some(sample) = hint.as_ref().filter(|s| s.key == key) {
+                return Ok(sample.value.clone());
+            }
+            let value = self.tx.get_opt(key, &scope.options)?;
+            if key.len() + value.as_ref().map_or(0, Vec::len) <= MAX_SAMPLE_BYTES {
+                *hint = Some(Sample {
+                    key: key.to_vec(),
+                    value: value.clone(),
+                });
+            }
+            return Ok(value);
+        }
+        match cf {
+            Some(cf) => self.tx.get_cf_opt(cf, key, &self.read_options()),
+            None => self.tx.get_opt(key, &self.read_options()),
+        }
+    }
+
+    // Capture against the transaction's current view, including the block
+    // prefix. Bookkeeping never changes the caller's logical OperationCost.
+    fn capture(
+        &self,
+        scope: &mut Scope,
+        slot: usize,
+        cf: &ColumnFamily,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        let hash = scope.hash(slot, key);
+        // Invalidate even on a repeat write, before submitting the mutation.
+        let hint = if slot == 0 {
+            scope.reads[hash as usize % READ_SLOTS].take_if(|s| s.key == key)
+        } else {
+            None
+        };
+        let entry = scope
+            .images
+            .raw_entry_mut_v1()
+            .from_hash(hash, |(id, bytes)| *id == slot && bytes == key);
+        if let RawEntryMut::Vacant(entry) = entry {
+            let Sample { key, value } = match hint {
+                Some(sample) => sample,
+                None => Sample {
+                    key: key.to_vec(),
+                    value: self.tx.get_cf_opt(cf, key, &scope.options)?,
+                },
+            };
+            entry.insert_hashed_nocheck(hash, (slot, key), value);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn record_before_write(
+        &self,
+        cf: Option<&ColumnFamily>,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        let mut state = self.undo.borrow_mut();
+        state.check()?;
+        if let Some(scope) = state.scopes.last_mut() {
+            let handles = families(&self.storage.db);
+            let slot = match cf {
+                None => 0,
+                Some(cf) => handles
+                    .iter()
+                    .position(|handle| std::ptr::eq(*handle, cf))
+                    .ok_or_else(|| StorageError("unknown undo column family".into()))?,
+            };
+            self.capture(scope, slot, handles[slot], key)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn record_before_batch(
+        &self,
+        batch: &WriteBatchWithTransaction<true>,
+    ) -> Result<(), Error> {
+        let mut state = self.undo.borrow_mut();
+        state.check()?;
+        if let Some(scope) = state.scopes.last_mut() {
+            let handles = families(&self.storage.db);
+            let ids = self.storage.undo_cf_ids()?;
+            let slot_for = |id| {
+                ids.iter()
+                    .position(|&n| n == id)
+                    .ok_or_else(|| StorageError(format!("unknown undo column family {id}")))
+            };
+            // Validate the entire immutable batch before touching the cache
+            // or journal. A second walk avoids copying every repeated key.
+            visit(batch, |id, _| slot_for(id).map(|_| ()))?;
+            visit(batch, |id, key| {
+                let slot = slot_for(id)?;
+                self.capture(scope, slot, handles[slot], key)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
