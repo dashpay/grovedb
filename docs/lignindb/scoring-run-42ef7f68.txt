@@ -1,0 +1,768 @@
+The scoring run's second measurement, at 42ef7f684 (scoring-run.md, section 12): what lignin-bench
+score printed over the head's reports, then over the scored engine's call on host F, then the lines
+of the runs that are not reports. Report paths: a1/ are host D's, b1/ to b5/ host E's, c/ host F's.
+
+$ lignin-bench score a1/run-a.json a1/run-b.json a1/reads256-1.json a1/reads162-1.json a1/reads162-2.json a1/reads256-2.json b1/load-paced.json b2/pb162.json b2/pb256.json b2/bb162.json b2/bb256.json b3/bb256-a.json b3/bb256-b.json b3/bb162-a.json b4/lim-lignindb.json b4/lim-rocksdb.json b4/ctl162.json c/load-paced.json c/pb256-a.json c/pb256-b.json
+
+a1/run-a.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | load | 0 x RocksDB | 0 x RocksDB | 3.08 lookups | 57.02 | 0.054 | missed |
+| Point get | `point_get` | warm | 0.225 x RocksDB | 0.562 x RocksDB | 20.45 us | 26.08 | 0.784 | missed |
+| Point get | `point_get` | settled | 0.225 x RocksDB | 0.562 x RocksDB | 20.41 us | 28.86 | 0.707 | missed |
+| Point query with proof | `point_query_proof` | warm | 0.136 x RocksDB | 0.272 x RocksDB | 124 us | 167 | 0.742 | missed |
+| Point query with proof | `point_query_proof` | settled | 0.136 x RocksDB | 0.272 x RocksDB | 117 us | 207 | 0.565 | missed |
+| 100 references to documents, with proof | `references_proof` | warm | 0.357 x RocksDB | 0.594 x RocksDB | 2586 us | 3217 | 0.804 | missed |
+| 100 references to documents, with proof | `references_proof` | settled | 0.357 x RocksDB | 0.594 x RocksDB | 2602 us | 3621 | 0.719 | missed |
+| Size after 1M transitions, random documents | `size_on_disk` | flushed | 0.842 x RocksDB | 0.990 x RocksDB | 964.4 M B | 1022.8 M | 0.943 | accept met |
+| Checkpoint | `checkpoint` | flushed | 1.50 x RocksDB | 4 x RocksDB | 2.81 ms | 3.15 | 0.890 | target met |
+| Reopen | `reopen` | flushed | 0.645 x RocksDB | 1.94 x RocksDB | 12.33 ms | 21.34 | 0.578 | target met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| load | 1000000 | 0.0% / 15.3% | 0.0% / 15.8% | 11.49 | 964.4 M / 1023.3 M B |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+a1/run-b.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | load | 0 x RocksDB | 0 x RocksDB | 3.08 lookups | 57.02 | 0.054 | missed |
+| Point get | `point_get` | warm | 0.225 x RocksDB | 0.562 x RocksDB | 21.53 us | 27.51 | 0.782 | missed |
+| Point get | `point_get` | settled | 0.225 x RocksDB | 0.562 x RocksDB | 21.99 us | 28.82 | 0.763 | missed |
+| Point query with proof | `point_query_proof` | warm | 0.136 x RocksDB | 0.272 x RocksDB | 126 us | 174 | 0.723 | missed |
+| Point query with proof | `point_query_proof` | settled | 0.136 x RocksDB | 0.272 x RocksDB | 118 us | 200 | 0.591 | missed |
+| 100 references to documents, with proof | `references_proof` | warm | 0.357 x RocksDB | 0.594 x RocksDB | 2643 us | 3199 | 0.826 | missed |
+| 100 references to documents, with proof | `references_proof` | settled | 0.357 x RocksDB | 0.594 x RocksDB | 2683 us | 3514 | 0.763 | missed |
+| Size after 1M transitions, random documents | `size_on_disk` | flushed | 0.842 x RocksDB | 0.990 x RocksDB | 963.6 M B | 1031.9 M | 0.934 | accept met |
+| Checkpoint | `checkpoint` | flushed | 1.50 x RocksDB | 4 x RocksDB | 3.08 ms | 4.40 | 0.701 | target met |
+| Reopen | `reopen` | flushed | 0.645 x RocksDB | 1.94 x RocksDB | 13.38 ms | 21.49 | 0.623 | target met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| load | 1000000 | 0.0% / 15.6% | 0.0% / 16.5% | 12.13 | 963.6 M / 1032.1 M B |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+a1/reads256-1.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Point get | `point_get` | settled | 0.225 x RocksDB | 0.562 x RocksDB | 17.24 us | 24.83 | 0.694 | missed |
+| Point query with proof | `point_query_proof` | settled | 0.136 x RocksDB | 0.272 x RocksDB | 107 us | 183 | 0.584 | missed |
+| 100 references to documents, with proof | `references_proof` | settled | 0.357 x RocksDB | 0.594 x RocksDB | 2607 us | 3584 | 0.727 | missed |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Keyed lookups per transition: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+a1/reads162-1.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Point get | `point_get` | settled | 0.225 x RocksDB | 0.562 x RocksDB | 18.23 us | 24.53 | 0.743 | missed |
+| Point query with proof | `point_query_proof` | settled | 0.136 x RocksDB | 0.272 x RocksDB | 118 us | 184 | 0.640 | missed |
+| 100 references to documents, with proof | `references_proof` | settled | 0.357 x RocksDB | 0.594 x RocksDB | 3957 us | 3590 | 1.10 | missed |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Keyed lookups per transition: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+a1/reads162-2.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Point get | `point_get` | settled | 0.225 x RocksDB | 0.562 x RocksDB | 17.92 us | 24.65 | 0.727 | missed |
+| Point query with proof | `point_query_proof` | settled | 0.136 x RocksDB | 0.272 x RocksDB | 117 us | 183 | 0.638 | missed |
+| 100 references to documents, with proof | `references_proof` | settled | 0.357 x RocksDB | 0.594 x RocksDB | 3933 us | 3536 | 1.11 | missed |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Keyed lookups per transition: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+a1/reads256-2.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Point get | `point_get` | settled | 0.225 x RocksDB | 0.562 x RocksDB | 16.78 us | 24.48 | 0.686 | missed |
+| Point query with proof | `point_query_proof` | settled | 0.136 x RocksDB | 0.272 x RocksDB | 104 us | 183 | 0.568 | missed |
+| 100 references to documents, with proof | `references_proof` | settled | 0.357 x RocksDB | 0.594 x RocksDB | 2517 us | 3590 | 0.701 | missed |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Keyed lookups per transition: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b1/load-paced.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | load | 0 x RocksDB | 0 x RocksDB | 3.08 lookups | 57.02 | 0.054 | missed |
+| Point get | `point_get` | warm | 0.225 x RocksDB | 0.562 x RocksDB | 16.73 us | 21.29 | 0.786 | missed |
+| Point get | `point_get` | settled | 0.225 x RocksDB | 0.562 x RocksDB | 16.76 us | 23.36 | 0.718 | missed |
+| Point query with proof | `point_query_proof` | warm | 0.136 x RocksDB | 0.272 x RocksDB | 101 us | 144 | 0.699 | missed |
+| Point query with proof | `point_query_proof` | settled | 0.136 x RocksDB | 0.272 x RocksDB | 101 us | 174 | 0.579 | missed |
+| 100 references to documents, with proof | `references_proof` | warm | 0.357 x RocksDB | 0.594 x RocksDB | 2501 us | 3043 | 0.822 | missed |
+| 100 references to documents, with proof | `references_proof` | settled | 0.357 x RocksDB | 0.594 x RocksDB | 2510 us | 3414 | 0.735 | missed |
+| Size after 1M transitions, random documents | `size_on_disk` | flushed | 0.842 x RocksDB | 0.990 x RocksDB | 977.0 M B | 1031.9 M | 0.947 | accept met |
+| Checkpoint | `checkpoint` | flushed | 1.50 x RocksDB | 4 x RocksDB | 3.67 ms | 3.70 | 0.991 | target met |
+| Reopen | `reopen` | flushed | 0.645 x RocksDB | 1.94 x RocksDB | 15.20 ms | 22.10 | 0.688 | accept met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| load | 1000000 | 0.0% / 17.1% | 0.0% / 17.7% | 4.25 | 977.0 M / 1032.1 M B |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b2/pb162.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Bytes logged per transition | `bytes_logged_per_transition` | create | 0.100 x RocksDB | 0.134 x RocksDB | 3949 B | 22828 | 0.173 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | update | 0.100 x RocksDB | 0.134 x RocksDB | 3264 B | 21004 | 0.155 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | delete | 0.100 x RocksDB | 0.134 x RocksDB | 2425 B | 22022 | 0.110 | accept met |
+| Physical bytes written per transition | `physical_bytes_per_transition` | create | 0.089 x RocksDB | 0.143 x RocksDB | 43903 B | 66056 | 0.665 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | update | 0.089 x RocksDB | 0.143 x RocksDB | 43289 B | 58558 | 0.739 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | delete | 0.089 x RocksDB | 0.143 x RocksDB | 40979 B | 60346 | 0.679 | missed |
+| Wall time per transition | `wall_per_transition` | create | 0.168 x RocksDB | 0.268 x RocksDB | 1253 us | 569 | 2.20 | missed |
+| Wall time per transition | `wall_per_transition` | update | 0.168 x RocksDB | 0.268 x RocksDB | 1181 us | 570 | 2.07 | missed |
+| Wall time per transition | `wall_per_transition` | delete | 0.168 x RocksDB | 0.268 x RocksDB | 1257 us | 605 | 2.08 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+| Commit of a 20-transition block | `block_commit` | create | 0.200 x RocksDB | 0.500 x RocksDB | 1.52 ms | 2.77 | 0.547 | missed |
+| Commit of a 20-transition block | `block_commit` | update | 0.200 x RocksDB | 0.500 x RocksDB | 1.30 ms | 2.66 | 0.488 | accept met |
+| Commit of a 20-transition block | `block_commit` | delete | 0.200 x RocksDB | 0.500 x RocksDB | 1.23 ms | 2.82 | 0.436 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | create | 2 pages | 3 pages | 2.87 pages | - | 2.87 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | update | 2 pages | 3 pages | 3.12 pages | - | 3.12 | missed |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | delete | 2 pages | 3 pages | 2.80 pages | - | 2.80 | accept met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 16.1% | 17.7% / 17.9% | 4.68 | 1068.7 M / 1154.7 M B |
+| create | 200000 | 16.1% / 16.9% | 17.9% / 17.7% | 4.76 | 1263.4 M / 1330.7 M B |
+| update | 200000 | 16.9% / 16.6% | 17.7% / 17.9% | 7.30 | 1252.3 M / 1288.5 M B |
+| delete | 200000 | 16.6% / 16.3% | 17.9% / 17.7% | 4.32 | 1076.3 M / 1260.0 M B |
+
+Not scored in this report:
+
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b2/pb256.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Bytes logged per transition | `bytes_logged_per_transition` | create | 0.100 x RocksDB | 0.134 x RocksDB | 3947 B | 22828 | 0.173 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | update | 0.100 x RocksDB | 0.134 x RocksDB | 3260 B | 21004 | 0.155 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | delete | 0.100 x RocksDB | 0.134 x RocksDB | 2428 B | 22022 | 0.110 | accept met |
+| Physical bytes written per transition | `physical_bytes_per_transition` | create | 0.089 x RocksDB | 0.143 x RocksDB | 44069 B | 66056 | 0.667 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | update | 0.089 x RocksDB | 0.143 x RocksDB | 43171 B | 58558 | 0.737 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | delete | 0.089 x RocksDB | 0.143 x RocksDB | 40892 B | 60350 | 0.678 | missed |
+| Wall time per transition | `wall_per_transition` | create | 0.168 x RocksDB | 0.268 x RocksDB | 1216 us | 572 | 2.13 | missed |
+| Wall time per transition | `wall_per_transition` | update | 0.168 x RocksDB | 0.268 x RocksDB | 1141 us | 571 | 2.00 | missed |
+| Wall time per transition | `wall_per_transition` | delete | 0.168 x RocksDB | 0.268 x RocksDB | 1213 us | 607 | 2.00 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+| Commit of a 20-transition block | `block_commit` | create | 0.200 x RocksDB | 0.500 x RocksDB | 1.53 ms | 2.77 | 0.551 | missed |
+| Commit of a 20-transition block | `block_commit` | update | 0.200 x RocksDB | 0.500 x RocksDB | 1.30 ms | 2.68 | 0.485 | accept met |
+| Commit of a 20-transition block | `block_commit` | delete | 0.200 x RocksDB | 0.500 x RocksDB | 1.24 ms | 2.85 | 0.435 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | create | 2 pages | 3 pages | 2.23 pages | - | 2.23 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | update | 2 pages | 3 pages | 2.43 pages | - | 2.43 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | delete | 2 pages | 3 pages | 2.25 pages | - | 2.25 | accept met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 16.9% | 17.7% / 17.8% | 4.76 | 1071.8 M / 1154.7 M B |
+| create | 200000 | 16.9% / 16.5% | 17.8% / 18.0% | 4.71 | 1264.3 M / 1330.7 M B |
+| update | 200000 | 16.5% / 17.1% | 18.0% / 17.8% | 7.25 | 1255.9 M / 1288.5 M B |
+| delete | 200000 | 17.1% / 16.6% | 17.8% / 17.5% | 4.37 | 1076.7 M / 1259.0 M B |
+
+Not scored in this report:
+
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b2/bb162.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Bytes logged per transition | `bytes_logged_per_transition` | update | 0.100 x RocksDB | 0.134 x RocksDB | 3581 B | 21004 | 0.170 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | update | 0.089 x RocksDB | 0.143 x RocksDB | 43779 B | 58555 | 0.748 | missed |
+| Wall time per transition | `wall_per_transition` | update | 0.168 x RocksDB | 0.268 x RocksDB | 1202 us | 563 | 2.14 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+| Commit of a 20-transition block | `block_commit` | update | 0.200 x RocksDB | 0.500 x RocksDB | 1.33 ms | 2.64 | 0.504 | missed |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | update | 2 pages | 3 pages | 4.25 pages | - | 4.25 | missed |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 15.6% | 17.7% / 16.0% | 11.74 | 1053.6 M / 1154.7 M B |
+| create | 200000 | 15.6% / 16.4% | 16.0% / 17.3% | 15.57 | 1269.8 M / 1331.1 M B |
+| update | 200000 | 16.4% / 15.3% | 17.3% / 18.0% | 13.99 | 1244.1 M / 1289.7 M B |
+| delete | 200000 | 15.3% / 16.4% | 18.0% / 19.2% | 4.03 | 1088.2 M / 1260.9 M B |
+
+Not scored in this report:
+
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b2/bb256.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 16.8% | 17.7% / 14.4% | 7.33 | 1046.1 M / 1154.7 M B |
+| create | 200000 | 16.8% / 15.1% | 14.4% / 17.9% | 12.53 | 1259.8 M / 1330.7 M B |
+| update | 200000 | 15.1% / 16.7% | 17.9% / 12.6% | 13.64 | 1219.7 M / 1288.5 M B |
+| delete | 200000 | 16.7% / 15.8% | 12.6% / 17.7% | 3.68 | 1072.1 M / 1259.5 M B |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b3/bb256-a.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 16.8% | 17.7% / 12.7% | 12.62 | 1033.7 M / 1154.7 M B |
+| create | 200000 | 16.8% / 17.2% | 12.7% / 16.9% | 6.43 | 1261.9 M / 1330.7 M B |
+| update | 200000 | 17.2% / 16.4% | 16.9% / 10.6% | 16.71 | 1207.8 M / 1288.5 M B |
+| delete | 200000 | 16.4% / 16.9% | 10.6% / 19.8% | 3.74 | 1095.1 M / 1259.9 M B |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b3/bb256-b.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 16.6% | 17.7% / 12.7% | 10.56 | 1032.7 M / 1154.7 M B |
+| create | 200000 | 16.6% / 16.7% | 12.7% / 17.9% | 4.77 | 1263.2 M / 1330.7 M B |
+| update | 200000 | 16.7% / 16.9% | 17.9% / 10.4% | 16.83 | 1209.2 M / 1288.5 M B |
+| delete | 200000 | 16.9% / 16.9% | 10.4% / 19.9% | 4.19 | 1094.4 M / 1259.5 M B |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b3/bb162-a.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Bytes logged per transition | `bytes_logged_per_transition` | update | 0.100 x RocksDB | 0.134 x RocksDB | 3740 B | 21004 | 0.178 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | update | 0.089 x RocksDB | 0.143 x RocksDB | 49189 B | 58560 | 0.840 | missed |
+| Wall time per transition | `wall_per_transition` | update | 0.168 x RocksDB | 0.268 x RocksDB | 1156 us | 540 | 2.14 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+| Commit of a 20-transition block | `block_commit` | update | 0.200 x RocksDB | 0.500 x RocksDB | 1.29 ms | 2.46 | 0.527 | missed |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | update | 2 pages | 3 pages | 4.54 pages | - | 4.54 | missed |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 17.1% | 17.7% / 15.0% | 11.10 | 1051.3 M / 1154.7 M B |
+| create | 200000 | 17.1% / 17.2% | 15.0% / 17.6% | 13.71 | 1267.9 M / 1331.1 M B |
+| update | 200000 | 17.2% / 17.1% | 17.6% / 17.3% | 16.87 | 1248.8 M / 1288.5 M B |
+| delete | 200000 | 17.1% / 16.7% | 17.3% / 19.1% | 3.86 | 1087.8 M / 1259.0 M B |
+
+Not scored in this report:
+
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b4/lim-lignindb.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Bytes logged per transition | `bytes_logged_per_transition` | create | 0.100 x RocksDB | 0.134 x RocksDB | 3952 B | - | - | no RocksDB row in the run |
+| Bytes logged per transition | `bytes_logged_per_transition` | update | 0.100 x RocksDB | 0.134 x RocksDB | 3261 B | - | - | no RocksDB row in the run |
+| Bytes logged per transition | `bytes_logged_per_transition` | delete | 0.100 x RocksDB | 0.134 x RocksDB | 2426 B | - | - | no RocksDB row in the run |
+| Physical bytes written per transition | `physical_bytes_per_transition` | create | 0.089 x RocksDB | 0.143 x RocksDB | 46316 B | - | - | no RocksDB row in the run |
+| Physical bytes written per transition | `physical_bytes_per_transition` | update | 0.089 x RocksDB | 0.143 x RocksDB | 44339 B | - | - | no RocksDB row in the run |
+| Physical bytes written per transition | `physical_bytes_per_transition` | delete | 0.089 x RocksDB | 0.143 x RocksDB | 41629 B | - | - | no RocksDB row in the run |
+| Wall time per transition | `wall_per_transition` | create | 0.168 x RocksDB | 0.268 x RocksDB | 2008 us | - | - | no RocksDB row in the run |
+| Wall time per transition | `wall_per_transition` | update | 0.168 x RocksDB | 0.268 x RocksDB | 2019 us | - | - | no RocksDB row in the run |
+| Wall time per transition | `wall_per_transition` | delete | 0.168 x RocksDB | 0.268 x RocksDB | 2085 us | - | - | no RocksDB row in the run |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | - | - | no RocksDB row in the run |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | - | - | no RocksDB row in the run |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | - | - | no RocksDB row in the run |
+| Commit of a 20-transition block | `block_commit` | create | 0.200 x RocksDB | 0.500 x RocksDB | 1.48 ms | - | - | no RocksDB row in the run |
+| Commit of a 20-transition block | `block_commit` | update | 0.200 x RocksDB | 0.500 x RocksDB | 1.35 ms | - | - | no RocksDB row in the run |
+| Commit of a 20-transition block | `block_commit` | delete | 0.200 x RocksDB | 0.500 x RocksDB | 1.26 ms | - | - | no RocksDB row in the run |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | create | 2 pages | 3 pages | 2.87 pages | - | 2.87 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | update | 2 pages | 3 pages | 3.11 pages | - | 3.11 | missed |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | delete | 2 pages | 3 pages | 2.80 pages | - | 2.80 | accept met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 16.8% | 17.7% / 17.4% | 4.85 | 1068.7 M / - B |
+| create | 200000 | 16.8% / 16.2% | 17.4% / 17.9% | 4.81 | 1260.1 M / - B |
+| update | 200000 | 16.2% / 17.0% | 17.9% / 17.7% | 7.29 | 1254.5 M / - B |
+| delete | 200000 | 17.0% / 17.0% | 17.7% / 17.9% | 4.32 | 1081.3 M / - B |
+
+Not scored in this report:
+
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b4/lim-rocksdb.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Keyed lookups per transition: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+b4/ctl162.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | - | - | no RocksDB row in the run |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | - | - | no RocksDB row in the run |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | - | - | no RocksDB row in the run |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 17.5% / 16.9% | 17.7% / 41.9% | 0 | 1328.2 M / - B |
+| create | 200000 | 16.9% / 16.5% | 41.9% / 55.3% | 0 | 1872.7 M / - B |
+| update | 200000 | 16.5% / 16.3% | 55.3% / 60.5% | 0 | 2034.2 M / - B |
+| delete | 200000 | 16.3% / 17.1% | 60.5% / 64.5% | 0 | 1889.9 M / - B |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+c/load-paced.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | load | 0 x RocksDB | 0 x RocksDB | 3.08 lookups | 57.02 | 0.054 | missed |
+| Point get | `point_get` | warm | 0.225 x RocksDB | 0.562 x RocksDB | 16.29 us | 19.96 | 0.816 | missed |
+| Point get | `point_get` | settled | 0.225 x RocksDB | 0.562 x RocksDB | 15.96 us | 24.82 | 0.643 | missed |
+| Point query with proof | `point_query_proof` | warm | 0.136 x RocksDB | 0.272 x RocksDB | 99.68 us | 136 | 0.736 | missed |
+| Point query with proof | `point_query_proof` | settled | 0.136 x RocksDB | 0.272 x RocksDB | 99.67 us | 171 | 0.582 | missed |
+| 100 references to documents, with proof | `references_proof` | warm | 0.357 x RocksDB | 0.594 x RocksDB | 2581 us | 2968 | 0.870 | missed |
+| 100 references to documents, with proof | `references_proof` | settled | 0.357 x RocksDB | 0.594 x RocksDB | 2468 us | 3355 | 0.736 | missed |
+| Size after 1M transitions, random documents | `size_on_disk` | flushed | 0.842 x RocksDB | 0.990 x RocksDB | 971.7 M B | 1031.9 M | 0.942 | accept met |
+| Checkpoint | `checkpoint` | flushed | 1.50 x RocksDB | 4 x RocksDB | 3.96 ms | 4.08 | 0.972 | target met |
+| Reopen | `reopen` | flushed | 0.645 x RocksDB | 1.94 x RocksDB | 15.02 ms | 21.33 | 0.704 | accept met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| load | 1000000 | 0.0% / 16.3% | 0.0% / 17.7% | 4.27 | 973.5 M / 1032.1 M B |
+
+Not scored in this report:
+
+- Bytes logged per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Physical bytes written per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Wall time per transition: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Commit of a 20-transition block: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Page reads per transition, state far larger than cache: scored at steady state: a `writes` or `run` report with a churn, in phases at size of 100,000 transitions or more and of one regime
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+c/pb256-a.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Bytes logged per transition | `bytes_logged_per_transition` | create | 0.100 x RocksDB | 0.134 x RocksDB | 3945 B | 22828 | 0.173 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | update | 0.100 x RocksDB | 0.134 x RocksDB | 3265 B | 21004 | 0.155 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | delete | 0.100 x RocksDB | 0.134 x RocksDB | 2429 B | 22022 | 0.110 | accept met |
+| Physical bytes written per transition | `physical_bytes_per_transition` | create | 0.089 x RocksDB | 0.143 x RocksDB | 44384 B | 66053 | 0.672 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | update | 0.089 x RocksDB | 0.143 x RocksDB | 42746 B | 58559 | 0.730 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | delete | 0.089 x RocksDB | 0.143 x RocksDB | 40680 B | 60346 | 0.674 | missed |
+| Wall time per transition | `wall_per_transition` | create | 0.168 x RocksDB | 0.268 x RocksDB | 1125 us | 541 | 2.08 | missed |
+| Wall time per transition | `wall_per_transition` | update | 0.168 x RocksDB | 0.268 x RocksDB | 1103 us | 524 | 2.10 | missed |
+| Wall time per transition | `wall_per_transition` | delete | 0.168 x RocksDB | 0.268 x RocksDB | 1177 us | 557 | 2.11 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+| Commit of a 20-transition block | `block_commit` | create | 0.200 x RocksDB | 0.500 x RocksDB | 1.32 ms | 2.53 | 0.520 | missed |
+| Commit of a 20-transition block | `block_commit` | update | 0.200 x RocksDB | 0.500 x RocksDB | 1.23 ms | 2.33 | 0.526 | missed |
+| Commit of a 20-transition block | `block_commit` | delete | 0.200 x RocksDB | 0.500 x RocksDB | 1.16 ms | 2.49 | 0.467 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | create | 2 pages | 3 pages | 2.22 pages | - | 2.22 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | update | 2 pages | 3 pages | 2.44 pages | - | 2.44 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | delete | 2 pages | 3 pages | 2.25 pages | - | 2.25 | accept met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 16.3% / 17.1% | 17.7% / 17.8% | 4.74 | 1073.7 M / 1154.7 M B |
+| create | 200000 | 17.1% / 16.1% | 17.8% / 17.9% | 4.67 | 1259.3 M / 1331.1 M B |
+| update | 200000 | 16.1% / 16.4% | 17.9% / 17.9% | 7.36 | 1251.6 M / 1288.9 M B |
+| delete | 200000 | 16.4% / 15.9% | 17.9% / 18.0% | 4.38 | 1075.9 M / 1260.4 M B |
+
+Not scored in this report:
+
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+c/pb256-b.json: documents 1000000, commit 42ef7f684
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Bytes logged per transition | `bytes_logged_per_transition` | create | 0.100 x RocksDB | 0.134 x RocksDB | 3945 B | 22828 | 0.173 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | update | 0.100 x RocksDB | 0.134 x RocksDB | 3265 B | 21004 | 0.155 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | delete | 0.100 x RocksDB | 0.134 x RocksDB | 2426 B | 22022 | 0.110 | accept met |
+| Physical bytes written per transition | `physical_bytes_per_transition` | create | 0.089 x RocksDB | 0.143 x RocksDB | 44215 B | 66053 | 0.669 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | update | 0.089 x RocksDB | 0.143 x RocksDB | 42986 B | 58557 | 0.734 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | delete | 0.089 x RocksDB | 0.143 x RocksDB | 41233 B | 60347 | 0.683 | missed |
+| Wall time per transition | `wall_per_transition` | create | 0.168 x RocksDB | 0.268 x RocksDB | 1120 us | 541 | 2.07 | missed |
+| Wall time per transition | `wall_per_transition` | update | 0.168 x RocksDB | 0.268 x RocksDB | 1103 us | 527 | 2.09 | missed |
+| Wall time per transition | `wall_per_transition` | delete | 0.168 x RocksDB | 0.268 x RocksDB | 1175 us | 560 | 2.10 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+| Commit of a 20-transition block | `block_commit` | create | 0.200 x RocksDB | 0.500 x RocksDB | 1.31 ms | 2.55 | 0.514 | missed |
+| Commit of a 20-transition block | `block_commit` | update | 0.200 x RocksDB | 0.500 x RocksDB | 1.22 ms | 2.37 | 0.516 | missed |
+| Commit of a 20-transition block | `block_commit` | delete | 0.200 x RocksDB | 0.500 x RocksDB | 1.17 ms | 2.52 | 0.463 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | create | 2 pages | 3 pages | 2.23 pages | - | 2.23 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | update | 2 pages | 3 pages | 2.45 pages | - | 2.45 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | delete | 2 pages | 3 pages | 2.25 pages | - | 2.25 | accept met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 16.3% / 16.2% | 17.7% / 17.9% | 4.68 | 1068.1 M / 1154.7 M B |
+| create | 200000 | 16.2% / 16.6% | 17.9% / 17.9% | 4.69 | 1262.4 M / 1331.1 M B |
+| update | 200000 | 16.6% / 16.8% | 17.9% / 17.7% | 7.35 | 1252.7 M / 1289.3 M B |
+| delete | 200000 | 16.8% / 16.7% | 17.7% / 18.1% | 4.33 | 1080.8 M / 1260.4 M B |
+
+Not scored in this report:
+
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+
+$ lignin-bench score c/pb256-s.json
+
+c/pb256-s.json: documents 1000000, commit d8957896e
+
+| Measure | Row | Phase | Target | Accept | LigninDB | RocksDB, same run | Scored | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Bytes logged per transition | `bytes_logged_per_transition` | create | 0.100 x RocksDB | 0.134 x RocksDB | 3948 B | 22828 | 0.173 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | update | 0.100 x RocksDB | 0.134 x RocksDB | 3260 B | 21004 | 0.155 | missed |
+| Bytes logged per transition | `bytes_logged_per_transition` | delete | 0.100 x RocksDB | 0.134 x RocksDB | 2431 B | 22022 | 0.110 | accept met |
+| Physical bytes written per transition | `physical_bytes_per_transition` | create | 0.089 x RocksDB | 0.143 x RocksDB | 44538 B | 66056 | 0.674 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | update | 0.089 x RocksDB | 0.143 x RocksDB | 42554 B | 58558 | 0.727 | missed |
+| Physical bytes written per transition | `physical_bytes_per_transition` | delete | 0.089 x RocksDB | 0.143 x RocksDB | 41371 B | 60346 | 0.686 | missed |
+| Wall time per transition | `wall_per_transition` | create | 0.168 x RocksDB | 0.268 x RocksDB | 1170 us | 543 | 2.15 | missed |
+| Wall time per transition | `wall_per_transition` | update | 0.168 x RocksDB | 0.268 x RocksDB | 1146 us | 534 | 2.15 | missed |
+| Wall time per transition | `wall_per_transition` | delete | 0.168 x RocksDB | 0.268 x RocksDB | 1221 us | 565 | 2.16 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | create | 0 x RocksDB | 0 x RocksDB | 3.10 lookups | 60.52 | 0.051 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | update | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 58.55 | 0.019 | missed |
+| Keyed lookups per transition | `keyed_lookups_per_transition` | delete | 0 x RocksDB | 0 x RocksDB | 1.10 lookups | 62.49 | 0.018 | missed |
+| Commit of a 20-transition block | `block_commit` | create | 0.200 x RocksDB | 0.500 x RocksDB | 1.30 ms | 2.56 | 0.508 | missed |
+| Commit of a 20-transition block | `block_commit` | update | 0.200 x RocksDB | 0.500 x RocksDB | 1.21 ms | 2.40 | 0.504 | missed |
+| Commit of a 20-transition block | `block_commit` | delete | 0.200 x RocksDB | 0.500 x RocksDB | 1.14 ms | 2.54 | 0.448 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | create | 2 pages | 3 pages | 2.24 pages | - | 2.24 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | update | 2 pages | 3 pages | 2.44 pages | - | 2.44 | accept met |
+| Page reads per transition, state far larger than cache | `page_reads_per_transition` | delete | 2 pages | 3 pages | 2.25 pages | - | 2.25 | accept met |
+
+| Phase | Transitions | Segments dead, start / end | Value log dead, start / end | Values the value cleaner moved a transition | Size at the end, LigninDB / RocksDB |
+| --- | --- | --- | --- | --- | --- |
+| churn | 100000 | 16.3% / 16.4% | 17.7% / 17.9% | 4.65 | 1069.9 M / 1154.7 M B |
+| create | 200000 | 16.4% / 16.2% | 17.9% / 17.7% | 4.73 | 1258.3 M / 1330.7 M B |
+| update | 200000 | 16.2% / 16.2% | 17.7% / 17.8% | 7.24 | 1249.6 M / 1288.5 M B |
+| delete | 200000 | 16.2% / 16.4% | 17.8% / 17.7% | 4.44 | 1075.9 M / 1259.9 M B |
+
+Not scored in this report:
+
+- Hashes computed per transition, iteration two: iteration two (PERF-02): not scored before stop points
+- Write throughput, 8 threads on disjoint Merks, iteration two: iteration two (PERF-10): not scored before parallel writers; higher is better
+- Bulk load of 1M transitions: the bulk loader's test through the engine (TREE-10, TXN-10: lignin-testkit's `the_reference_workload_loads_through_the_engine_within_the_time_and_fill`), against GroveDB's build of the same grove on RocksDB in that run; RocksDB's value is the middle of the plan's 138 to 151 s. A report's `bulk_load` is the load through GroveDB's write transactions, not the loader
+- Point get: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Point query with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- 100 references to documents, with proof: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Size after 1M transitions, random documents: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Checkpoint: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Reopen: no LigninDB row of its phases with samples in this report (a `run` or `reads` report has it)
+- Crash recovery, 256 MB of log: by its value in s, as the plan measured none on RocksDB: lignin-store's ignored test `recovery_after_256_mb_of_log_completes_within_5_s` (STORE-07)
+- Root hash, proof bytes, OperationCost: identical: the golden corpus replayed on LigninDB (VER-02), which compares root hashes, proof bytes and every OperationCost; a report shows only that both engines end on one root hash
+
+
+$ bulk_load-tests --ignored --nocapture --exact the_reference_workload_loads_through_the_engine_within_the_time_and_fill   # host E
+
+building the grove: 250000 operations, 128 s
+building the grove: 500000 operations, 279 s
+building the grove: 750000 operations, 437 s
+building the grove: 1000000 operations, 602 s
+read 2020007 nodes of 20007 Merks and handed them over in 30.0 s
+6 batches loaded 2020007 nodes into 12535 pages: 161.1 nodes per page, 95.61% of what cells can use, 65302 fragments; the emptiest page that was filled has 29474 of 32746 bytes in use
+1000001 values out of line of 441000329 bytes went into the value log before their commits, which took over 1000001 pointers; the groups are 424290286 bytes, 0 of them values
+the load took 13.14 s: 10.06 s in the scopes, 3.07 s in the commits, 0.00 s in the flush; the process held at most 3822 MiB
+read back 2020007 nodes through the engine in 20.5 s
+the physical invariant checker, in 5.1 s: sound: every rule holds
+12535 tree pages with 2020007 cells: 2020007 of 20007 Merks in use, 0 left by 0 dropped Merks
+277 flat pages with 60029 records, 0 more pages left by range deletes; 0 entries below dropped Merks
+20006 hosted roots followed, the hashes of 2020007 cells recomputed
+1000001 values in 7 value-log files, 0 pending
+page ids: 12812 live, 0 retired, 0 private, 0 free below the highest used
+12812 links of the page table name 12812 blocks of 317070108 bytes in 8 segments
+checked in 5.00 s: pages 0.71, flat trees 0.10, Merks 3.98, census 0.00, segments 0.22
+test the_reference_workload_loads_through_the_engine_within_the_time_and_fill ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 691.21s
+
+$ lignin_store-tests --ignored --nocapture --exact recovery::tests::acceptance::recovery_after_256_mb_of_log_completes_within_5_s   # host D
+
+recovered 258 MiB of log in 776.697376ms: RecoveryReport { landed: v16785, covers: v74, items: 350986, log_bytes: 271195468, commits: 16711, changes: 334200, steps: 334200, changes_dropped: 0, pages_freed: 0, pages_spilled: 0, pages_rebuilt: 2633, pending_values: 20, miscounts: 0 }
+recovered 258 MiB of log in 706.081607ms: RecoveryReport { landed: v16785, covers: v74, items: 350986, log_bytes: 271195468, commits: 16711, changes: 334200, steps: 334200, changes_dropped: 0, pages_freed: 0, pages_spilled: 0, pages_rebuilt: 2633, pending_values: 20, miscounts: 0 }
+recovered 258 MiB of log in 808.895269ms: RecoveryReport { landed: v16785, covers: v74, items: 350986, log_bytes: 271195468, commits: 16711, changes: 334200, steps: 334200, changes_dropped: 0, pages_freed: 0, pages_spilled: 3940, pages_rebuilt: 585, pending_values: 20, miscounts: 0 }
+test recovery::tests::acceptance::recovery_after_256_mb_of_log_completes_within_5_s ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 781 filtered out; finished in 39.12s
+
+$ cargo run --release --locked -p lignin-testkit --bin lignin-golden -- replay --engine lignindb   # host D
+
+golden corpus: 430 traces replayed on LigninDB, 430 as recorded (235858 steps), 0 not
+
+The bulk load's bound, derived from the lines above (not printed by a run): the build's last report,
+"1000000 operations, 602 s", is rounded to the second, so the build took more than 601.5 s; the load
+took 13.14 s; 13.14 / 601.5 = 0.02185, less than 0.0219 (and under 0.022).
