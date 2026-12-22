@@ -390,8 +390,8 @@ fn pinned_on(below: &[u64], from: u64) -> Pinned {
 
 /// What chains are trimmed by ([`TrimBound`]): an answer about the pins
 /// is used once the operations of before its epoch have ended, each
-/// answer allows what the one before it allowed, and an answer that allows
-/// no more starts no epoch.
+/// answer rules out what the one before it ruled out, and the last answer
+/// again starts no epoch.
 #[test]
 fn an_answer_about_the_pins_waits_for_its_operations_and_only_narrows() {
     let pins = Scripted::new();
@@ -425,8 +425,8 @@ fn an_answer_about_the_pins_waits_for_its_operations_and_only_narrows() {
     pins.set(&[5], 9);
     assert_eq!(ask(&pins), (Some((pinned_on(&[2], 5), 1)), 3));
     assert_eq!(pins.epochs(), 4);
-    // An answer that says less than the last one allows no more: version
-    // 2 stays ruled out, and no epoch is started.
+    // An answer that lists a version the last one ruled out is narrowed to
+    // the last one: version 2 stays ruled out, and no epoch is started.
     pins.set(&[2, 5], 9);
     assert_eq!(ask(&pins), (Some((pinned_on(&[2], 5), 1)), 3));
     assert_eq!(pins.epochs(), 4);

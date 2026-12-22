@@ -29,18 +29,18 @@ pub(super) const MAX_BOUNDS: usize = 8;
 /// beginning, which is the answer's bound or a later one.
 ///
 /// **Each answer is narrowed by the one before it** ([`Pinned::meet`]),
-/// so every answer allows what the one before it allowed, and more or the
-/// same: a version that a reader had announced and did not keep can show
-/// in a later answer though an earlier one had ruled it out, and both are
-/// true. An answer is given an epoch if it allows more than the last one
-/// and has room to wait, and one that is given none is not used
-/// ([`Self::ask`]).
+/// so a version that one answer rules out stays ruled out by every answer
+/// after it: a version that a reader had announced and did not keep can
+/// show in what the pins say later though an earlier answer had ruled it
+/// out, and both are true. An answer that differs from the last one, by
+/// what it rules out or by its bound, is given an epoch if it has room
+/// to wait, and one that is given none is not used ([`Self::ask`]).
 #[derive(Debug, Default)]
 pub(crate) struct TrimBound {
     /// Answers about the pinned versions, each with the epoch that was
     /// started once it was given: every pin is as it says, and it waits
     /// for the operations that held a guard when that epoch began. Each
-    /// allows what the one before it allows.
+    /// rules out what the one before it rules out.
     waiting: VecDeque<(Epoch, Pinned)>,
     /// The last of those answers whose operations have ended: neither a
     /// version pin nor a running operation reads what it calls unseen.
@@ -56,10 +56,10 @@ impl TrimBound {
     /// `None` while no such answer is known.
     ///
     /// It asks `versions` for the pinned versions and narrows the answer
-    /// by the last one it asked with. If the result allows more than that
+    /// by the last one it asked with. If the result differs from that
     /// one, and fewer than [`MAX_BOUNDS`] answers wait, it starts an
-    /// epoch and keeps the answer with it: an answer that allows no more,
-    /// or that has no room, starts none. Then it asks for the oldest
+    /// epoch and keeps the answer with it: the last answer again, or one
+    /// that has no room, starts none. Then it asks for the oldest
     /// guard, and every answer whose epoch that guard has reached is
     /// ready: the last answer that became ready is returned.
     pub(crate) fn ask<P: Pins + ?Sized>(&mut self, versions: &P) -> Option<(&Pinned, u64)> {
@@ -70,12 +70,12 @@ impl TrimBound {
             .back()
             .map(|(_, last)| last)
             .or(self.at.as_ref());
-        // Only an answer that allows more is worth an epoch.
-        let allows_more = last.is_none_or(|last| {
+        // The last answer again is worth no epoch.
+        let differs = last.is_none_or(|last| {
             answer.meet(last);
             answer != *last
         });
-        if allows_more && self.waiting.len() < MAX_BOUNDS {
+        if differs && self.waiting.len() < MAX_BOUNDS {
             self.waiting.push_back((versions.next_epoch(), answer));
         }
         let oldest_guard = versions.oldest_guard();

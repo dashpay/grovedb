@@ -211,8 +211,8 @@ fn pages_made_and_freed_under_a_held_snapshot_stay_in_no_frame() {
         );
     }
     // The workload did free pages under the snapshot, by the hundred, and
-    // the snapshot kept the ids of every one: what it no longer keeps is
-    // their frames.
+    // the snapshot kept the ids of every one: their frames are what it
+    // does not keep.
     assert!(freed > 2 * ROUNDS, "{freed} ids wait for the snapshot");
     assert!(
         most_kept <= SEEN + 32 + 8,

@@ -201,7 +201,7 @@
 //! Were the chain of a page that a commit freed meanwhile trimmed at
 //! once, the operation would find no such page. So the cleaner asks its
 //! questions here as it does for a file (PN6): the pinned versions, then
-//! an epoch for an answer that allows more than its last and has room to
+//! an epoch for an answer that differs from its last and has room to
 //! wait among the eight that can, and such an answer is used once every
 //! operation guard of before its epoch is released. An answer that is
 //! given no epoch is not used. Write-back's own trims go by the same
