@@ -182,10 +182,13 @@ was given a value for a page which no commit had changed since the
 snapshot was taken: by write-back placing a value that still waited for
 its place, by a regrouping, or by a move of the cleaner. A file that was
 given values only for pages changed after the snapshot is not held for
-it, so none is added once no page is left as the snapshot saw it: under
+it, so none is added once no page is left as the snapshot saw it. Under
 a paced churn of a million documents the files kept for a snapshot came
-to 1.6 to 1.8 times the value log of the moment it was taken, and
-stopped growing after 16 minutes. A
+to between one and a half and two times the value log of the moment it
+was taken where the store kept the pace, and to as much as three times
+where it fell behind the pace on a crowded machine and the cleaner
+copied the most; nearly all of that was added in the first 16 minutes,
+or 23 where it fell behind. A
 checkpoint that is kept holds the files it links, whatever the cleaner's
 settings
 ([backup and full disk](backup-and-full-disk.md#space-that-does-not-come-back)).
