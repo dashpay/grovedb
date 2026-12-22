@@ -523,6 +523,150 @@ fn no_file_is_cleaned_for_the_sake_of_one_that_waits_to_be_deleted() {
     db.check_warm();
 }
 
+/// One history: twenty values in a file that is then closed, each of them
+/// replaced into a second file that is closed too, and five values in the
+/// file that is being filled, two of them replaced since and dead. With
+/// `pinned`, a snapshot from before the replacements reads the first file,
+/// so it waits to be deleted; without, it is gone. Returns the store, the
+/// first file and the one that is being filled.
+fn replaced_and_filling(pinned: bool) -> (Db, FileId, FileId) {
+    let mut db = Db::with(small_segments());
+    let values = {
+        let manifest = db.manifest.lock().expect("the manifest");
+        ValueStore::open(&manifest, &[]).expect("the value log")
+    };
+    db.values = values.with_target_file_len(1 << 20);
+    let filling = |db: &Db| {
+        let named = db.values.files_named().expect("the files");
+        let open: Vec<FileId> = (named.iter())
+            .filter(|file| file.state() == FileState::Open)
+            .map(|file| file.id())
+            .collect();
+        assert_eq!(open.len(), 1, "{named:?}");
+        open[0]
+    };
+    for id in 1..=4u8 {
+        let cells: Vec<Op> = (1..=5u8)
+            .map(|at| {
+                let value = long(id * 10 + at, 400);
+                insert((u32::from(id), u16::from(at)), &[b'k', at], value)
+            })
+            .collect();
+        db.commit(&cells);
+        db.wb().pass().expect("a pass");
+    }
+    let first = filling(&db);
+    assert!(db.wb().close_value_file(first).expect("closed"));
+    if pinned {
+        db.versions.pin(db.latest());
+    }
+    for id in 1..=4u8 {
+        let cells: Vec<Op> = (1..=5u8)
+            .map(|at| {
+                set(
+                    (u32::from(id), u16::from(at)),
+                    long(100 + id * 10 + at, 400),
+                )
+            })
+            .collect();
+        db.commit(&cells);
+        db.wb().pass().expect("a pass");
+    }
+    let second = filling(&db);
+    assert!(db.wb().close_value_file(second).expect("closed"));
+
+    // The commits emptied the first file. A cleaner that closes and cleans
+    // nothing drops it, unless the snapshot reads it.
+    let state = CleanerState::new(CleanerConfig {
+        value_dead_percent: 100,
+        seal_dead_percent: 101,
+        ..eager()
+    });
+    let (moved, dropped) = settle_values(&Cleaner::new(db.wb(), &state), &Cells(&db));
+    assert_eq!(moved, 0);
+    assert_eq!(dropped.contains(&first), !pinned, "{dropped:?}");
+
+    let cells: Vec<Op> = (1..=3u8)
+        .map(|at| insert((5, u16::from(at)), &[b'k', at], long(200 + at, 400)))
+        .collect();
+    db.commit(&cells);
+    db.wb().pass().expect("a pass");
+    db.commit(&[set((5, 1), long(211, 400)), set((5, 2), long(212, 400))]);
+    db.wb().pass().expect("a pass");
+    let third = filling(&db);
+    (db, first, third)
+}
+
+/// **A file that is being filled is closed where it is closed with no
+/// file waiting to be deleted.** It is held against the value bytes with
+/// those of the files that hold no live value left out, both for the
+/// share it may be of them ([`CleanerConfig::max_segment_percent`]) and
+/// for the share that may be dead in it
+/// ([`CleanerConfig::seal_dead_percent`]). A file that a snapshot keeps is
+/// such a file: counted, it would keep the file that is being filled
+/// under either share for as long as the snapshot lives, and the more
+/// files wait, the longer a file would get.
+///
+/// Two stores are given one history, and in one a snapshot keeps the file
+/// that the commits emptied. The same pass closes the same file in both.
+#[test]
+fn a_file_being_filled_is_closed_as_with_no_file_waiting_for_a_pin() {
+    let bytes = |file: &lignin_format::manifest::LiveFile| {
+        file.valid_len() - lignin_format::value_log::FIRST_RECORD_OFFSET
+    };
+    // The share of the bytes that the file may be, and the share of them
+    // that may be dead in it: one at a time.
+    for (max_segment_percent, seal_dead_percent) in [(15u8, 101u8), (101, 6)] {
+        let closed = |pinned: bool| {
+            let (db, first, filling) = replaced_and_filling(pinned);
+            let named = db.values.files_named().expect("the files");
+            let all: u64 = named.iter().map(bytes).sum();
+            let waiting: u64 = (named.iter())
+                .filter(|file| file.id() == first)
+                .map(bytes)
+                .sum();
+            assert_eq!(waiting != 0, pinned, "{named:?}");
+            let len = (named.iter().find(|file| file.id() == filling)).map_or(0, bytes);
+            let live = db.values.count(filling).expect("its count").bytes;
+            // What the file is measured by, and against: with the bytes of
+            // the file that waits left out it has reached the share, and
+            // with them counted it has not.
+            let (part, percent) = match seal_dead_percent {
+                101 => (len, max_segment_percent),
+                percent => (len - live, percent),
+            };
+            let (part, percent) = (u128::from(part) * 100, u128::from(percent));
+            assert!(
+                part >= u128::from(all - waiting) * percent,
+                "{len} bytes, {live} live, of {all} with {waiting} waiting"
+            );
+            assert_eq!(
+                part < u128::from(all) * percent,
+                pinned,
+                "{len} bytes, {live} live, of {all} with {waiting} waiting"
+            );
+
+            let state = CleanerState::new(CleanerConfig {
+                max_segment_percent,
+                seal_dead_percent,
+                value_dead_percent: 100,
+                ..eager()
+            });
+            let cleaner = Cleaner::new(db.wb(), &state);
+            let pass = cleaner.pass_values(&Cells(&db)).expect("a pass");
+            assert!(pass.cleaned.is_none(), "{pass:?}");
+            let named = db.values.files_named().expect("the files");
+            let now = (named.iter().find(|file| file.id() == filling)).expect("it is there");
+            assert_eq!(value_on_disk(&db, first), pinned);
+            db.check_warm();
+            (state.stats().value_files_closed, now.state(), bytes(now))
+        };
+        let (with, without) = (closed(true), closed(false));
+        assert_eq!(with, without, "with a file waiting, and with none");
+        assert_eq!((without.0, without.1), (1, FileState::Closed));
+    }
+}
+
 /// A move is put off while a write transaction holds a private copy of
 /// the page (PV7), and made by a later pass.
 #[test]

@@ -72,13 +72,15 @@ pub struct CleanerConfig {
     /// A segment that is being filled is sealed when its dead blocks are
     /// this share of the bytes of all blocks, in a hundred, and a
     /// value-log file that is being filled is closed when its dead values
-    /// are this share of the bytes of all values. A file is not cleaned
-    /// while it is written.
+    /// are this share of the bytes of the values of the value log, those
+    /// of the closed files that hold no live value and wait to be deleted
+    /// left out. A file is not cleaned while it is written.
     pub seal_dead_percent: u8,
     /// A file that is being filled is also closed when what it holds is
-    /// this share of the bytes of all blocks, or of all values, in a
-    /// hundred. Until a file is deleted the store holds what was moved
-    /// out of it twice, so no file is to be a large part of the store.
+    /// this share of the bytes of all blocks, or of the values that
+    /// [`Self::seal_dead_percent`] counts, in a hundred. Until a file is
+    /// deleted the store holds what was moved out of it twice, so no file
+    /// is to be a large part of the store.
     pub max_segment_percent: u8,
     /// A file that is being filled is not closed for the cleaner before
     /// what it holds takes this many bytes: a store that is small against
@@ -135,8 +137,10 @@ impl CleanerConfig {
     /// most 4 in a
     /// hundred wait for a table
     /// checkpoint; close a file that is being filled when it holds 1 in a
-    /// hundred of the store, or when 2 in a hundred of the store are dead
-    /// in it, and none before it holds 64 KiB; copy 8 MiB of blocks in a
+    /// hundred of the bytes of its kind
+    /// ([`CleanerConfig::max_segment_percent`]), or when 2 in a hundred of
+    /// them are dead in it, and none before it holds 64 KiB; copy 8 MiB
+    /// of blocks in a
     /// pass, into segments of 64 MiB; sleep 100 ms between passes.
     ///
     /// With these, the dead space of a store stays below 20 in a hundred

@@ -141,8 +141,8 @@ is `CleanerConfig::new`.
 | `CleanerConfig::value_min_file_dead_percent` | 40 % | the floor: the share of a value-log file's own bytes that must be dead for a pass to clean it, the first file or a nearly empty one, while the value log is not over its ceiling, and one byte in a hundred at least; over the ceiling one byte in a hundred is enough, and with `value_dead_percent` at 0 any dead byte is. Each live value of a file costs a copy and a page step that has its page read and written again | lower to keep the value log smaller, at the price of copying files that are mostly live; leave it |
 | `CleanerConfig::value_ceiling_dead_percent` | 20 % | over this share of dead bytes in the value log, a pass cleans the most dead file it may take once one byte in a hundred of it is dead. **It is the worst case of the value log's dead space**: once the cleaner has caught up, the share is at most this, but for the files being filled, those that wait to be deleted or that a pin or a checkpoint keeps, and those set aside after cleanings that moved nothing, as files whose pages most commits change can be while commits come back to back; a log whose deaths are spread evenly over its files, so that no file reaches the floor, can rise to it | with `value_dead_percent`; keep it at or above it |
 | `CleanerConfig::checkpoint_dead_percent` | 4 % | the most bytes of segment blocks, as a share of the bytes of all segment blocks, that may wait for a table checkpoint to be deleted, before the cleaner asks for one | leave it |
-| `CleanerConfig::seal_dead_percent` | 2 % | a file that is being filled is closed for cleaning when its dead bytes are this share of the bytes of its kind (the blocks of the segments, or the values of the value log), not of the database | leave it |
-| `CleanerConfig::max_segment_percent` | 1 % | a file that is being filled is closed when it holds this share of the bytes of its kind (the blocks of the segments, or the values of the value log), not of the database | leave it |
+| `CleanerConfig::seal_dead_percent` | 2 % | a file that is being filled is closed for cleaning when its dead bytes are this share of the bytes of its kind (the blocks of the segments, or the values of the value log but for the files that hold no live value and wait to be deleted), not of the database | leave it |
+| `CleanerConfig::max_segment_percent` | 1 % | a file that is being filled is closed when it holds this share of the bytes of its kind (the blocks of the segments, or the values of the value log but for the files that hold no live value and wait to be deleted), not of the database | leave it |
 | `CleanerConfig::min_segment_len` | 64 KiB | no file is closed for the cleaner before it holds this much | leave it |
 | `CleanerConfig::max_pass_bytes` | 8 MiB | the bytes of blocks after which a pass over the segments stops copying: it looks before each block, so the last block it copies can take it past that many. A pass over the value log cleans one file whole, and after it nearly empty files whose live bytes stay within this; if none of those moved anything, it goes on to the next files worth cleaning while that sum is at most this, so the last can take it past. With `idle` it bounds how fast the cleaner copies blocks | lower where the cleaner's writes compete with the node's; higher where dead space grows faster than the cleaner gives it back |
 | `CleanerConfig::segment_len` | 64 MiB | the length of the segments the cleaner moves blocks into | leave it |
@@ -278,6 +278,9 @@ begun, at the first of these
 
 The cleaner then empties files and gives them back, and copies what is
 still live out of them into files of its own, which the same rules close.
+A value-log file that holds no live value and waits to be deleted, as
+the files that a snapshot keeps do, is not among the bytes of its kind:
+value-log files are closed at the same length while a snapshot is held.
 So **a file is about 1 % of its kind**, or less where it was closed by
 the share of it that died or by the end of a session. On a full node of
 a test network that keeps three checkpoints, a store of 1.05 GB had 72

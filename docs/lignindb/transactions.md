@@ -4389,6 +4389,7 @@ makes no commit wait. No rule was taken back.
 | Write-back folds the versions of a page into one write wherever no pinned version is between them, and trims from a chain every link that no reader is given. The cleaner trims what a pin kept once the pin has gone. | FL3, CL1; `page-table.md` T11 |
 | A value-log file that is empty is deleted unless a pinned version can reach it: one from the version that bore the oldest page version which held a pointer into it to below the version at which it became empty. The store is told that version with the pointers it counts, and keeps it in memory. | CL5; `value-log-format.md` O8 |
 | No bound at which a committer waits counts what a version pin keeps. | FL5, PN7 |
+| A value-log file that is being filled is closed at its share of the value bytes with those of the files that hold no live value and wait to be deleted left out, as the files a pin keeps are: a file is closed at the same length while a pin is held. | `operator/tuning.md`, "What sets the number of files" |
 | The id of a freed page still waits for the oldest pin. | ID2; `page-alloc.md` A7 |
 
 No file, no record and no step of recovery changed: what a pin keeps is

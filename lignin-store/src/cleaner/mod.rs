@@ -341,7 +341,12 @@
 //! while it is moved. So a store is held to the target once its blocks
 //! are large against that length, whatever length a segment is sealed at
 //! when nobody asks. A value-log file that is being filled is closed by
-//! the same rule ([`WriteBack::close_value_file`]).
+//! the same rule ([`WriteBack::close_value_file`]), held against the
+//! bytes of the values with those of the closed files that hold no live
+//! value left out. Such a file waits to be deleted, whatever it waits
+//! for, and is left out as well where the dead space of the value log is
+//! held against its target: a file is closed at the same length however
+//! many files wait.
 //!
 //! # The value log
 //!
