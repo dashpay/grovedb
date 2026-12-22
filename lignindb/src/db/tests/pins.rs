@@ -10,6 +10,7 @@
 //! workload on two sessions, one with a snapshot held from the first
 //! commit of the workload on and one with none.
 
+use lignin_format::manifest::FileState;
 use lignin_store::flush::FlushConfig;
 
 use super::*;
@@ -357,6 +358,77 @@ fn a_held_snapshot_keeps_the_blocks_of_its_version_and_of_none_after_it() {
     assert_eq!(under.pinned_bytes(), 0);
     assert_eq!(under.live_bytes(), beside.live_bytes());
     assert_eq!(held.shared.store.table.links(), links_at_rest);
+    held.close().expect("closed");
+    free.close().expect("closed");
+}
+
+/// Closes the value-log file that write-back fills, if it fills one, so
+/// that the values of the next commits go to a file of their own.
+fn next_value_file(db: &Db) {
+    let store = &db.shared.store;
+    let open = store
+        .values
+        .files_named()
+        .expect("the files of the value log");
+    for file in open.iter().filter(|file| file.state() == FileState::Open) {
+        (db.shared.write_back().close_value_file(file.id())).expect("the file is closed");
+    }
+}
+
+/// Every long value of the subtree is written anew, round after round,
+/// into a value-log file of the round, and the store comes to rest after
+/// each round. A snapshot that is held from before the first round reads
+/// its values in the file of before it, which waits for it. The file of
+/// a round is emptied by the next round, and no snapshot is on a version
+/// that points into it: it is deleted with the snapshot held. So what the
+/// value log keeps for the snapshot is the same after the last round as
+/// after the first (`value-log-format.md` O8).
+#[test]
+fn a_held_snapshot_keeps_the_value_files_its_version_points_into_and_no_later_one() {
+    const RECORDS: u64 = 24;
+    const LEN: usize = 6 << 10;
+    let (with, without) = (temp(), temp());
+    let held = at_rest(with.path(), 16 << 20, 32 << 20);
+    let free = at_rest(without.path(), 16 << 20, 32 << 20);
+    let round = |db: &Db, round: u64| {
+        rewrite(db, round, RECORDS, LEN);
+        settled(db);
+        next_value_file(db);
+        settled(db);
+    };
+    round(&held, 0);
+    round(&free, 0);
+    let (_, taken_at) = held.space().expect("the space");
+    assert!(taken_at.live_bytes >= RECORDS * LEN as u64, "{taken_at:?}");
+    assert_eq!(taken_at.waiting_bytes, 0, "{taken_at:?}");
+    let snapshot = held.snapshot();
+
+    let mut kept = Vec::new();
+    for number in 1..=6 {
+        round(&held, number);
+        round(&free, number);
+        let (_, under) = held.space().expect("the space");
+        let (_, beside) = free.space().expect("the space");
+        assert_eq!(beside.waiting_bytes, 0, "round {number}: {beside:?}");
+        assert_eq!(under.live_bytes, beside.live_bytes, "round {number}");
+        assert_eq!(
+            under.bytes - under.waiting_bytes,
+            beside.bytes,
+            "round {number}: {under:?}, and with no snapshot {beside:?}"
+        );
+        kept.push((under.waiting_bytes, under.files - beside.files));
+    }
+    // The file of before the snapshot, and no other.
+    assert!(kept[0].0 >= RECORDS * LEN as u64, "{kept:?}");
+    assert!(kept[0].0 <= taken_at.bytes, "{kept:?}, of {taken_at:?}");
+    assert!(kept.iter().all(|round| *round == kept[0]), "{kept:?}");
+    reads(&snapshot, 0, &[0, 11, RECORDS - 1], LEN);
+
+    drop(snapshot);
+    settled(&held);
+    let (_, under) = held.space().expect("the space");
+    let (_, beside) = free.space().expect("the space");
+    assert_eq!(under, beside);
     held.close().expect("closed");
     free.close().expect("closed");
 }
