@@ -174,9 +174,12 @@ worst, and the store to 1.6 to 1.9 GB where a paced churn holds it under
 1 GB; it came back when the load ended. Leave room on the device for twice
 the store during a resync or a bulk load of large values. What a burst
 of commits frees faster than the cleaner moves shows until it has caught
-up. A snapshot that is kept holds what was freed after its version, and
-a checkpoint that is kept holds the files it links, whatever the
-cleaner's settings
+up. A snapshot that is kept holds what its version reads of what was
+changed or freed after it was taken, which is no more than the store held
+then: a page as it was, and the value-log files its values are in. What
+is written and replaced again while it is kept is not held for it. A
+checkpoint that is kept holds the files it links, whatever the cleaner's
+settings
 ([backup and full disk](backup-and-full-disk.md#space-that-does-not-come-back)).
 **What to watch:** the `on disk:` line of `lignin stats`, against what
 the database holds.
