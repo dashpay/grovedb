@@ -7,8 +7,9 @@
 //! write-back over its bounds and by nobody else, so the same commits
 //! make the same turns in every run, and two sessions that are given the
 //! same commits can be compared commit by commit. Each test runs one
-//! workload on two sessions, one with a snapshot held from the first
-//! commit of the workload on and one with none.
+//! workload on two sessions, one with a snapshot that is taken at one of
+//! the first commits of the workload and held to its end, and one with
+//! none.
 
 use lignin_format::manifest::FileState;
 use lignin_store::flush::FlushConfig;
@@ -64,11 +65,12 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
     (0..len).map(next).collect()
 }
 
-/// One value of 8 KiB a commit, over 8 keys, back to back. Each commit
-/// supersedes a page version whose values are still pending, and
-/// write-back keeps that version in the pool for its readers, with its
-/// values: in 400 commits that is a hundred times write-back's bound on
-/// pending values.
+/// One value of 8 KiB a commit, over 8 keys, back to back. Three commits
+/// in four supersede a page version whose values are still pending, with
+/// one, two and three values. At the fourth write-back takes a turn and
+/// keeps those versions in the pool for their readers, with their
+/// values: 48 KiB a turn, and in 400 commits 75 times write-back's bound
+/// on pending values.
 ///
 /// The snapshot is taken with three values pending, at the last commit
 /// before the first turn of write-back: the page version it reads is kept
@@ -113,7 +115,7 @@ fn commits_under_a_held_snapshot_wait_as_they_do_without_one() {
     assert!(before.pending_value_bytes >= KEPT as usize * VALUE);
     let kept = KEPT as usize * VALUE;
     let snapshot = held.snapshot();
-    let (mut most_held, mut most_pending) = (0, 0);
+    let mut most_pending = 0;
     for round in KEPT..=400 {
         put(&held, round);
         put(&free, round);
@@ -124,20 +126,20 @@ fn commits_under_a_held_snapshot_wait_as_they_do_without_one() {
             "commit {round}: the waits for room with a snapshot and without"
         );
         assert_eq!(under.pending_value_bytes, beside.pending_value_bytes);
-        most_held = most_held.max(under.held_value_bytes);
         most_pending = most_pending.max(under.pending_value_bytes);
-        // What is kept for readers beyond what the session without a
-        // snapshot keeps is what the snapshot reads: the first three
-        // values.
-        assert!(
-            under.held_value_bytes <= beside.held_value_bytes + kept,
-            "commit {round}: {} bytes are kept for readers, and {} with no snapshot",
+        // The turn of the first commit after the snapshot keeps the
+        // version the snapshot reads in both sessions, for the readers
+        // of that moment. From the next commit on, what is kept for
+        // readers beyond what the session without a snapshot keeps is
+        // that version, with its three values, and nothing else.
+        let more = if round == KEPT { 0 } else { kept };
+        assert_eq!(
             under.held_value_bytes,
-            beside.held_value_bytes
+            beside.held_value_bytes + more,
+            "commit {round}: the bytes kept for readers with a snapshot and without"
         );
     }
     assert!(held.stats().store.watch.room_waits > 0, "the bound was met");
-    assert!(most_held >= kept, "the snapshot's version was kept");
     // Counted against the bound, what the snapshot keeps would have made
     // a commit wait that found room.
     assert!(
@@ -235,8 +237,8 @@ fn pages_made_and_freed_under_a_held_snapshot_stay_in_no_frame() {
         );
     }
     // The workload did free pages under the snapshot, by the hundred, and
-    // the snapshot kept the ids of every one: their frames are what it
-    // does not keep.
+    // the snapshot kept the ids of every one: the frames of the pages
+    // that were made after it was taken are what it does not keep.
     assert!(freed > 2 * ROUNDS, "{freed} ids wait for the snapshot");
     assert!(
         most_kept <= SEEN + 32 + 8,
