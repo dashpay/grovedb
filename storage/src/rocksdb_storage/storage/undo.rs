@@ -175,9 +175,23 @@ impl Tx<'_> {
         self.undo.borrow().poisoned
     }
 
+    /// The number of undo scopes currently open, 0 when there are none.
+    ///
+    /// Closing is positional: [`Tx::finish_undo_scope`] and
+    /// [`Tx::rollback_undo_scope`] act on whichever scope is innermost. An
+    /// extra close therefore succeeds on the caller's scope, and a scope
+    /// left open does not set [`Tx::is_poisoned`]. To detect either, compare
+    /// the depth before opening a scope with the depth after closing it. A
+    /// depth other than 0 before [`Tx::commit`] means the commit would be
+    /// refused and the transaction lost with it.
+    pub fn undo_scope_depth(&self) -> usize {
+        self.undo.borrow().scopes.len()
+    }
+
     /// Start a nested write scope on a plain transaction. Close the innermost
     /// scope with [`Tx::finish_undo_scope`] or [`Tx::rollback_undo_scope`]
-    /// before committing. Snapshot read transactions refuse this operation.
+    /// before committing, on error paths too ([`Tx::undo_scope_depth`] tells
+    /// whether one is open). Snapshot read transactions refuse this operation.
     ///
     /// The caller must enforce a single writer from the first read through
     /// commit. A concurrent commit or direct database write could invalidate
@@ -215,8 +229,10 @@ impl Tx<'_> {
 
     /// Close the innermost scope by restoring values in reverse first-touch
     /// order. Replay visits only distinct touched keys and their original
-    /// bytes, without rebuilding the earlier write batch. Compensating writes
-    /// remain in the write set, conflict tracking and, on commit, the WAL.
+    /// bytes, without rebuilding the earlier write batch. Unlike a native
+    /// savepoint rewind, it does not shrink that batch: the undone writes and
+    /// the writes compensating them all remain in it, in conflict tracking
+    /// and, on commit, in the WAL. Bound how much one transaction may rewind.
     ///
     /// Drop live iterators before rewinding. Discard unapplied batches,
     /// continuations and cached tree handles from the discarded state.

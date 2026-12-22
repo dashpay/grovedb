@@ -342,7 +342,9 @@ impl<'db> Tx<'db> {
     /// Consume and commit the transaction. Refused on a snapshot read
     /// transaction (which by construction has nothing to commit — its
     /// writes were already refused). Also refuses an open undo scope or a
-    /// poisoned transaction. A refused commit consumes the transaction.
+    /// poisoned transaction. A refused commit consumes the transaction, so
+    /// check [`Tx::undo_scope_depth`] and [`Tx::is_poisoned`] first where its
+    /// writes must not be lost.
     pub fn commit(self) -> Result<(), Error> {
         self.refuse_snapshot_write("commit")?;
         self.undo.borrow().require_closed()?;

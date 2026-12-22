@@ -246,6 +246,45 @@ fn unresolved_scopes_cannot_leak_through_commit_or_reuse() {
 }
 
 #[test]
+fn depth_reveals_missing_and_extra_closes() {
+    let store = TempStorage::new();
+    assert_eq!(
+        store.start_snapshot_read_transaction().undo_scope_depth(),
+        0
+    );
+    let tx = store.start_transaction();
+    assert_eq!(tx.undo_scope_depth(), 0);
+    tx.begin_undo_scope().unwrap();
+    tx.put(b"outer", b"value").unwrap();
+    let entry = tx.undo_scope_depth();
+    assert_eq!(entry, 1);
+
+    // A missing close. Balanced nested scopes neither hide nor repair it.
+    tx.begin_undo_scope().unwrap();
+    tx.begin_undo_scope().unwrap();
+    tx.finish_undo_scope().unwrap();
+    assert!(!tx.is_poisoned());
+    assert_eq!(tx.undo_scope_depth(), entry + 1);
+    tx.rollback_undo_scope().unwrap();
+    assert_eq!(tx.undo_scope_depth(), entry);
+
+    // An extra close succeeds on the outer scope. Only the depth shows it.
+    tx.rollback_undo_scope().unwrap();
+    assert!(!tx.is_poisoned());
+    assert_eq!(tx.undo_scope_depth(), entry - 1);
+    assert_eq!(tx.get(b"outer").unwrap(), None);
+
+    // A refused close does not count, and a full rollback drops every scope.
+    assert!(tx.finish_undo_scope().is_err());
+    assert_eq!(tx.undo_scope_depth(), 0);
+    tx.begin_undo_scope().unwrap();
+    tx.begin_undo_scope().unwrap();
+    tx.rollback().unwrap();
+    assert_eq!(tx.undo_scope_depth(), 0);
+    tx.commit().unwrap();
+}
+
+#[test]
 fn inactive_transactions_skip_batch_inspection() {
     let store = TempStorage::new();
     let tx = store.start_transaction();
