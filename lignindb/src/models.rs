@@ -48,7 +48,7 @@ use lignin_store::{
 };
 use rt::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread,
@@ -88,6 +88,13 @@ fn flag() -> AtomicBool {
     let flag = AtomicBool::new(false);
     flag.store(false, Ordering::SeqCst);
     flag
+}
+
+/// A version that is not recorded yet (0), stored as [`flag`] is.
+fn unrecorded() -> AtomicU64 {
+    let version = AtomicU64::new(0);
+    version.store(0, Ordering::SeqCst);
+    version
 }
 
 fn version(raw: u64) -> CommitVersion {
@@ -130,6 +137,11 @@ struct Store {
     pool: Arc<BufferPool>,
     /// Whether write-back had version 1 of the page held for readers.
     held: AtomicBool,
+    /// The version a reader was given another version of its page at, or
+    /// 0 ([`Self::checked`]).
+    misread_at: AtomicU64,
+    /// The version a reader found its page version reclaimed at, or 0.
+    reclaimed_at: AtomicU64,
 }
 
 /// What a page version of the models holds: the number of its commit, in
@@ -151,6 +163,8 @@ impl Store {
             versions: Versions::with_reclaim(version(1), Box::new(PoolHook(pool.clone()))),
             pool,
             held: flag(),
+            misread_at: unrecorded(),
+            reclaimed_at: unrecorded(),
         })
     }
 
@@ -187,17 +201,41 @@ impl Store {
     /// A read of the page at the version `at`: the reader is given the
     /// page version of its version from the pool, whole. No segment holds
     /// it, so a miss is a page version that was reclaimed under a reader.
+    /// A read that goes wrong is recorded, and fails the model at its end
+    /// ([`Self::checked`]).
     fn read(&self, at: CommitVersion) {
         match self.pool.get(page(), at) {
             Ok(frame) => {
                 let expected = fill(at.get());
-                assert!(
-                    frame.first() == Some(&expected) && frame.last() == Some(&expected),
-                    "a reader of version {at} was given another version of its page"
-                );
+                if frame.first() != Some(&expected) || frame.last() != Some(&expected) {
+                    self.misread_at.store(at.get(), Ordering::SeqCst);
+                }
             }
-            Err(_) => panic!("a reader of version {at} found its page version reclaimed"),
+            Err(_) => self.reclaimed_at.store(at.get(), Ordering::SeqCst),
         }
+    }
+
+    /// The end of a model, once every thread it spawned has ended: it
+    /// fails if a reader's read went wrong, after the store is dropped.
+    ///
+    /// A reader does not panic itself: a thread that panics while another
+    /// is suspended ends loom's execution, and since generator 0.8.17 the
+    /// suspended thread is then unwound outside the model, where its drop
+    /// of the model's `Arc` panics again and the process aborts. So the
+    /// readers record what they read, and the model's own thread fails
+    /// once every other has ended and nothing of loom is left to drop.
+    fn checked(store: Arc<Self>) {
+        let misread_at = store.misread_at.load(Ordering::SeqCst);
+        let reclaimed_at = store.reclaimed_at.load(Ordering::SeqCst);
+        drop(store);
+        assert_eq!(
+            misread_at, 0,
+            "a reader of version {misread_at} was given another version of its page"
+        );
+        assert_eq!(
+            reclaimed_at, 0,
+            "a reader of version {reclaimed_at} found its page version reclaimed"
+        );
     }
 }
 
@@ -227,13 +265,15 @@ fn readers_race(reader: impl Fn(&Store) + Send + Sync + Copy + 'static) {
         store.versions.reclaim();
         store.versions.reclaim();
         store.read(version(2));
-        if store.held.load(Ordering::SeqCst) {
-            assert!(
-                store.pool.get(page(), version(1)).is_err(),
-                "a page version that was held for readers stays with no reader left"
-            );
-        }
-        assert_eq!(store.versions.pins_held(), 0);
+        let held_stays =
+            store.held.load(Ordering::SeqCst) && store.pool.get(page(), version(1)).is_ok();
+        let pins_held = store.versions.pins_held();
+        Store::checked(store);
+        assert!(
+            !held_stays,
+            "a page version that was held for readers stays with no reader left"
+        );
+        assert_eq!(pins_held, 0);
     });
 }
 
@@ -293,6 +333,9 @@ struct Ids {
     page: PageId,
     /// Whether the id of the page names another page by now.
     reused: AtomicBool,
+    /// The version of a reader the id was given out again under, or 0
+    /// ([`Self::checked`]).
+    reused_under: AtomicU64,
 }
 
 impl Ids {
@@ -305,6 +348,7 @@ impl Ids {
             ids,
             page,
             reused: flag(),
+            reused_under: unrecorded(),
         })
     }
 
@@ -325,14 +369,24 @@ impl Ids {
 
     /// A read of the page at the version `at`: a reader below the freeing
     /// version follows the id to the page it names at its version, so the
-    /// id must not name another page yet (ID2, T-PN3).
+    /// id must not name another page yet (ID2, T-PN3). An id that does is
+    /// recorded, and fails the model at its end ([`Self::checked`]).
     fn read(&self, at: CommitVersion) {
-        if at < version(2) {
-            assert!(
-                !self.reused.load(Ordering::SeqCst),
-                "the id of a page was given out again under a reader of version {at}"
-            );
+        if at < version(2) && self.reused.load(Ordering::SeqCst) {
+            self.reused_under.store(at.get(), Ordering::SeqCst);
         }
+    }
+
+    /// The end of a model, once every thread it spawned has ended: it
+    /// fails if a reader found the id given out again, after the store is
+    /// dropped, for the reason [`Store::checked`] gives.
+    fn checked(store: Arc<Self>) {
+        let at = store.reused_under.load(Ordering::SeqCst);
+        drop(store);
+        assert_eq!(
+            at, 0,
+            "the id of a page was given out again under a reader of version {at}"
+        );
     }
 }
 
@@ -357,7 +411,9 @@ fn ids_race(reader: impl Fn(&Ids) + Send + Sync + Copy + 'static) {
         // With every reader gone the id is free again, or in use again.
         store.versions.reclaim();
         store.versions.reclaim();
-        assert_ne!(store.ids.state(store.page), PageState::Retired);
+        let state = store.ids.state(store.page);
+        Ids::checked(store);
+        assert_ne!(state, PageState::Retired);
     });
 }
 
