@@ -1,5 +1,6 @@
 mod allocator;
 mod model_check;
+mod pinned;
 mod recovery;
 mod states;
 mod threads;
