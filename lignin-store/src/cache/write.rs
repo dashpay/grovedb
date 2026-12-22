@@ -8,6 +8,7 @@ use lignin_format::{CommitVersion, PageId};
 
 use super::{
     error::{CacheError, StepRefusal},
+    flush::attached_len,
     frame::{flag, kind, Exclusive, Links, NO_VERSION},
     guard::{Blank, PageRef, PrivateRef},
     pool::{current, lookup, privates, published, BufferPool, Held, Miss, Unwritten},
@@ -370,7 +371,10 @@ impl BufferPool {
     /// What write-back still owed of the page is never written back
     /// (`page-table.md` T18). Those page versions leave the unwritten lists
     /// and stay in the pool, where they cannot be evicted, until
-    /// [`Self::reclaim`] finds that no reader can ask for them (FL6).
+    /// [`Self::reclaim`] finds that no reader can ask for them (FL6): for
+    /// each of them, that no pin is on a version from its birth to before
+    /// the version that superseded it. A page that was made and freed
+    /// since the oldest pin was taken keeps nothing for that pin.
     ///
     /// It fails with [`CacheError::VersionNotAfter`] if `version` is not
     /// after every version of the page in the pool.
@@ -384,6 +388,9 @@ impl BufferPool {
         }
         let mut held = Vec::new();
         let mut spent = Vec::new();
+        // The versions that are held from here on with values attached,
+        // pinned so that their bytes can be counted.
+        let mut with_values = Vec::new();
         for entry in published(&chain, page) {
             let frame = entry.frame();
             let flags = frame.flags();
@@ -396,6 +403,10 @@ impl BufferPool {
             if flags & flag::UNWRITTEN != 0 {
                 frame.set_flags((flags & !flag::UNWRITTEN) | flag::HELD);
                 held.push(version);
+                if flags & flag::ATTACHED != 0 {
+                    let frozen = entry.freeze(&self.arena);
+                    with_values.extend(frozen.map(|frozen| PageRef::new(self, frozen)));
+                }
             } else if flags == 0 && spent.len() < Unwritten::SPENT_BOUND {
                 // What a segment holds of a freed page is spent: nothing
                 // follows it, and nothing is written of the page. No more
@@ -406,6 +417,9 @@ impl BufferPool {
         }
         chain.advance_stamp();
         drop(chain);
+        // Under the page step lock no reclaim drops one of them, so each
+        // is counted before its frame can be reset.
+        self.count_held(with_values.iter().map(attached_len).sum());
         let mut unwritten = lock(&self.turnover.unwritten);
         for entry in &held {
             unwritten.remove(entry.born, page);
@@ -414,6 +428,9 @@ impl BufferPool {
         unwritten.spend(spent);
         drop(unwritten);
         drop(step);
+        // A pin of a frame beside the fixed ones is given back under the
+        // lock of its part of the table, which is free again here.
+        drop(with_values);
         Ok(())
     }
 

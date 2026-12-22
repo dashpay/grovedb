@@ -591,3 +591,211 @@ fn the_id_of_a_freed_page_names_a_new_page_beside_the_old_frames() {
     assert!(pool.get(page(1), version(3)).is_ok());
     check(&pool, 0);
 }
+
+/// The first commit of a page, with a value of `len` bytes attached.
+fn create_with_value<'p>(pool: &'p BufferPool, page: u32, born: u64, len: usize) -> PageRef<'p> {
+    let copy = pool
+        .new_private(owner(born), self::page(page))
+        .expect("a new page");
+    {
+        let mut latch = copy.write().expect("private");
+        content(page, born, 0).write(&mut latch);
+        latch.attach(name(u64::from(page)), value(&vec![7; len]));
+    }
+    pool.install(&copy, version(born)).expect("a commit")
+}
+
+/// A page version that was born after the oldest pin was taken, and
+/// superseded since, is held for no reader: no pin is on a version at
+/// which it is the page (`transactions.md` PV3, the exact test). Where the
+/// pins are listed it goes at the next reclaim, with its value, whatever
+/// the age of the oldest pin.
+#[test]
+fn a_held_version_that_no_pin_can_see_does_not_wait_for_the_oldest_pin() {
+    let pool = pool(4);
+    // A snapshot on version 1. Page 1 is made by commit 2, with a value
+    // that is still pending when commit 3 supersedes it.
+    let first = create_with_value(&pool, 1, 2, 10);
+    drop(commit(&pool, 1, 2));
+    pool.hold_for_readers(&first).expect("superseded and owed");
+    drop(first);
+    assert_eq!(pool.census().held, 1);
+    assert_eq!((pool.attached_bytes(), pool.held_bytes()), (20, 10));
+    check(&pool, 0);
+
+    // Whoever knows the oldest pin alone keeps it: superseded at 3, above
+    // the pin on 1.
+    let oldest_alone = TestPins::at(1);
+    assert_eq!(pool.reclaim(&oldest_alone), 0);
+    assert!(pool.get(page(1), version(2)).is_ok());
+
+    // A pin on the version it is the page at keeps it too.
+    let on_it = TestPins::on(&[1, 2], 3);
+    assert_eq!(pool.reclaim(&on_it), 0);
+    assert!(pool.get(page(1), version(2)).is_ok());
+
+    // With the pins listed, and none from 2 to before 3, it goes.
+    let pins = TestPins::on(&[1], 3);
+    assert_eq!(pool.reclaim(&pins), 1);
+    assert!(pool.get(page(1), version(2)).is_err());
+    assert_eq!(pool.census().held, 0);
+    assert_eq!((pool.attached_bytes(), pool.held_bytes()), (10, 0));
+    assert_eq!(pool.pending_bytes(), 10);
+    check(&pool, 0);
+}
+
+/// The commit that supersedes it is not published yet: a reader can still
+/// pin the version before it, so the page version stays, pins listed or
+/// not.
+#[test]
+fn a_held_version_stays_until_the_commit_that_superseded_it_is_published() {
+    let pool = pool(4);
+    let first = create_with_value(&pool, 1, 2, 10);
+    drop(commit(&pool, 1, 2));
+    pool.hold_for_readers(&first).expect("superseded and owed");
+    drop(first);
+
+    // The latest published version is 2: commit 3 is installed only.
+    let pins = TestPins::on(&[], 2);
+    assert_eq!(pool.reclaim(&pins), 0);
+    assert!(pool.get(page(1), version(2)).is_ok());
+    pins.set_pinned(&[], 3);
+    assert_eq!(pool.reclaim(&pins), 1);
+    check(&pool, 0);
+}
+
+/// An operation that began before no pin was found to see the page
+/// version may still read it: it goes when that operation has ended
+/// (PN6), as by the simple test.
+#[test]
+fn a_held_version_that_no_pin_can_see_waits_for_the_operations_of_before() {
+    let pool = pool(4);
+    let first = create_with_value(&pool, 1, 2, 10);
+    drop(commit(&pool, 1, 2));
+    pool.hold_for_readers(&first).expect("superseded and owed");
+    drop(first);
+
+    let pins = TestPins::on(&[1], 3);
+    pins.set_oldest_guard(0);
+    assert_eq!(pool.reclaim(&pins), 0);
+    assert_eq!(pool.reclaim(&pins), 0);
+    assert!(pool.get(page(1), version(2)).is_ok());
+    // The epoch it waits for is the one of the first call.
+    pins.set_oldest_guard(1);
+    assert_eq!(pool.reclaim(&pins), 1);
+    check(&pool, 0);
+}
+
+/// A page that was made and freed since the oldest pin was taken keeps
+/// nothing in the pool for that pin, and a page that the pin can see keeps
+/// the one version it sees. So what a pin keeps of freed pages is bounded
+/// by the pages it can see, whatever is made and freed after it.
+#[test]
+fn a_page_made_and_freed_since_the_oldest_pin_keeps_nothing_for_it() {
+    let pool = pool(4);
+    // Page 9 is there at version 1, which a snapshot pins.
+    drop(create(&pool, 9, 1));
+    // Page 1 is made by commit 2, changed by commit 3 and freed by commit
+    // 4, and nothing of it was written back.
+    drop(create(&pool, 1, 2));
+    drop(commit(&pool, 1, 2));
+    pool.free(page(1), version(4)).expect("a later commit");
+    // Commit 5 changes page 9, and commit 6 frees it.
+    drop(commit(&pool, 9, 4));
+    pool.free(page(9), version(6)).expect("a later commit");
+    assert_eq!(pool.census().held, 4);
+    check(&pool, 0);
+
+    let pins = TestPins::on(&[1], 6);
+    assert_eq!(pool.reclaim(&pins), 3);
+    assert_eq!(pool.census().held, 1);
+    assert!(pool.get(page(1), version(2)).is_err());
+    assert!(pool.get(page(1), version(3)).is_err());
+    assert!(pool.get(page(9), version(5)).is_err());
+    // What the snapshot reads of page 9 is all that is kept.
+    assert_eq!(
+        Content::read(&pool.get(page(9), version(1)).expect("held")),
+        content(9, 1, 0)
+    );
+    assert_eq!(pool.reclaim(&pins), 0);
+    check(&pool, 0);
+
+    pins.set_pinned(&[], 6);
+    assert_eq!(pool.reclaim(&pins), 1);
+    assert_eq!(pool.census(), Census::default());
+    check(&pool, 0);
+}
+
+/// The bytes of the values of held page versions are counted apart from
+/// those that a commit or write-back can still take off, from the moment a
+/// version is held to the moment its frame is given back
+/// (`transactions.md` FL5: write-back's bound counts the second kind only).
+#[test]
+fn the_values_of_held_versions_are_counted_apart() {
+    let pool = pool(6);
+    let pins = TestPins::on(&[1, 2, 3], 3);
+    assert_eq!((pool.held_bytes(), pool.pending_bytes()), (0, 0));
+
+    // Held by write-back: superseded with its value pending.
+    let first = create_with_value(&pool, 1, 1, 10);
+    assert_eq!((pool.held_bytes(), pool.pending_bytes()), (0, 10));
+    drop(commit(&pool, 1, 1));
+    assert_eq!((pool.held_bytes(), pool.pending_bytes()), (0, 20));
+    pool.hold_for_readers(&first).expect("superseded and owed");
+    drop(first);
+    assert_eq!((pool.held_bytes(), pool.pending_bytes()), (10, 10));
+    check(&pool, 0);
+
+    // Held by a commit that frees the page: both versions of page 1, and
+    // page 2 with a value of its own.
+    drop(create_with_value(&pool, 2, 2, 100));
+    pool.free(page(1), version(3)).expect("a later commit");
+    pool.free(page(2), version(3)).expect("a later commit");
+    assert_eq!(pool.census().held, 3);
+    assert_eq!((pool.held_bytes(), pool.pending_bytes()), (120, 0));
+    assert_eq!(pool.attached_bytes(), 120);
+    check(&pool, 0);
+
+    // A reader holds the frame of page 2 past the reclaim that drops it:
+    // its bytes are counted, on both sides, until the reader lets go.
+    let reader = pool.get(page(2), version(2)).expect("held");
+    pins.set_pinned(&[], 3);
+    assert_eq!(pool.reclaim(&pins), 3);
+    assert_eq!(pool.census().held, 0);
+    assert_eq!((pool.held_bytes(), pool.pending_bytes()), (100, 0));
+    check(&pool, 1);
+    drop(reader);
+    assert_eq!((pool.held_bytes(), pool.attached_bytes()), (0, 0));
+    assert_eq!(pool.census(), Census::default());
+    check(&pool, 0);
+}
+
+/// A spent page version, superseded and in a segment with a later version
+/// written too, leaves its frame once no pin can see it, where the pins
+/// are listed, and does not wait for an older pin.
+#[test]
+fn a_spent_version_that_no_pin_can_see_leaves_its_frame_under_an_older_pin() {
+    let pool = pool(4);
+    let mut disk = Disk::default();
+    // Version 2 of page 1 is written, then version 3: version 2 is spent.
+    let first = create(&pool, 1, 2);
+    disk.write(Content::read(&first));
+    pool.mark_written(&first).expect("owed");
+    drop(first);
+    let second = commit(&pool, 1, 2);
+    disk.write(Content::read(&second));
+    pool.mark_written(&second).expect("owed");
+    drop(second);
+    assert_eq!(spent_listed(&pool), 1);
+
+    let oldest_alone = TestPins::at(1);
+    pool.reclaim(&oldest_alone);
+    assert_eq!((spent_listed(&pool), pool.stats().releases), (1, 0));
+
+    let pins = TestPins::on(&[1], 3);
+    pool.reclaim(&pins);
+    assert_eq!((spent_listed(&pool), pool.stats().releases), (0, 1));
+    assert!(pool.get(page(1), version(2)).is_err());
+    assert!(pool.get(page(1), version(3)).is_ok());
+    check(&pool, 0);
+}

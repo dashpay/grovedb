@@ -211,6 +211,9 @@ pub(super) struct Turnover {
     pub(super) unwritten: Mutex<Unwritten>,
     overflow: Counter,
     attached: Counter,
+    /// Those of the attached bytes that belong to page versions held for
+    /// readers.
+    held_attached: Counter,
     evictions: Counter,
     overflows: Counter,
     pub(super) releases: Counter,
@@ -373,6 +376,7 @@ impl BufferPool {
                 unwritten: Mutex::new(Unwritten::default()),
                 overflow: Counter::default(),
                 attached: Counter::default(),
+                held_attached: Counter::default(),
                 evictions: Counter::default(),
                 overflows: Counter::default(),
                 releases: Counter::default(),
@@ -460,6 +464,25 @@ impl BufferPool {
         self.turnover.attached.get()
     }
 
+    /// Those of [`Self::attached_bytes`] that are attached to page versions
+    /// held for readers ([`Self::hold_for_readers`], [`Self::free`]): the
+    /// values of superseded page versions that a reader on an older
+    /// version can still ask for. No value among them is ever placed, and
+    /// they go when [`Self::reclaim`] drops their page versions.
+    pub fn held_bytes(&self) -> usize {
+        self.turnover.held_attached.get()
+    }
+
+    /// Those of [`Self::attached_bytes`] that a commit or write-back can
+    /// still take off: the values of private copies and of page versions
+    /// that wait to be written back. It is what write-back's bound on
+    /// pending values counts (`transactions.md` FL5): the bytes of held
+    /// page versions are not among them, since nothing that a committer
+    /// could wait for lowers those.
+    pub fn pending_bytes(&self) -> usize {
+        self.attached_bytes().saturating_sub(self.held_bytes())
+    }
+
     /// What the pool has done since it was made.
     pub fn stats(&self) -> PoolStats {
         let (hits, misses) = self.arena.lanes().counts();
@@ -517,6 +540,12 @@ impl BufferPool {
 
     pub(super) fn count_detached(&self, bytes: usize) {
         self.turnover.attached.sub(bytes);
+    }
+
+    /// Counts the attached bytes of a page version that is held for
+    /// readers from now on. They are counted off when its frame is reset.
+    pub(super) fn count_held(&self, bytes: usize) {
+        self.turnover.held_attached.add(bytes);
     }
 
     /// The version of `page` that a reader at version `at` sees
@@ -766,8 +795,14 @@ impl BufferPool {
     }
 
     fn reset(&self, frame: &mut OwnedFrame) {
+        // A frame keeps its marks until it is reset, also once it is
+        // retired.
+        let held = frame.header().has(flag::HELD);
         let attached = frame.reset();
         self.turnover.attached.sub(attached);
+        if held {
+            self.turnover.held_attached.sub(attached);
+        }
     }
 
     /// A dead frame whose last pin is gone, made free.
