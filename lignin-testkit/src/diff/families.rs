@@ -108,12 +108,13 @@
 //!   every other is the subtree a removed tree was in, with what the
 //!   caller of a partial batch adds among them; or, for a batch of
 //!   plain deletes that also writes elsewhere: the subtree that the
-//!   batch opens first (on grove versions 1 to 3 its deepest, alone at
-//!   its depth; from grove version 4 on that of the operation listed
-//!   first, in a case that has met no element with backward
-//!   references) is under a
-//!   record that a plain delete left, which the reference holds as a
-//!   tree that keeps a Merk and LigninDB does not hold
+//!   batch cannot open first on the candidate (on grove versions 1 to
+//!   3 the first of its deepest level, in the order of paths, whose
+//!   element the candidate does not hold as a tree; from grove version
+//!   4 on that of the operation listed first, in a case that has met
+//!   no element with backward references) is under a record that a
+//!   plain delete left, which the reference holds as a tree that keeps
+//!   a Merk and LigninDB does not hold
 //!   ([`Known::under_a_left_record`]); both answers are `InvalidPath`;
 //!   LigninDB's remark is GroveDB's words for no element above that
 //!   subtree and the reference's is the same words for a path that
@@ -1556,16 +1557,21 @@ impl Known {
     ///
     /// - On the first three grove versions a batch of plain deletes
     ///   opens its subtrees from the deepest level up, and opens nothing
-    ///   before: there the subtree is deeper than every other subtree
-    ///   the batch writes into. From the fourth on such a batch looks at
-    ///   its operations in the order they are listed, before it applies
-    ///   any: there the subtree is that of the first operation listed,
-    ///   and the case has met no element that takes part in backward
-    ///   references.
+    ///   before; within a level it opens its paths in their order, key
+    ///   by key and byte by byte (`KeyInfoPath`'s). There the subtree is
+    ///   of the deepest level among the subtrees the batch writes into,
+    ///   and the first of that level in that order whose element
+    ///   `candidate` does not hold as a tree: it opens every one before
+    ///   it, and refuses at that one. From the fourth on such a batch
+    ///   looks at its operations in the order they are listed, before
+    ///   it applies any: there the subtree is that of the first
+    ///   operation listed, and the case has met no element that takes
+    ///   part in backward references.
     /// - `op` is a batch or a batch with the flags callbacks that lists
     ///   plain deletes and nothing else: it puts no tree, follows no
     ///   reference, and opens the paths of [`opened_by`] alone.
-    /// - Either way the subtree is the first that the batch opens.
+    /// - Either way the subtree is the first that the batch cannot open
+    ///   on `candidate`.
     /// - The record under the subtree's key in the subtree above is one
     ///   the case remembers ([`Known::left_records`],
     ///   [`Known::forgets`]), which `reference` holds as the element of
@@ -1593,18 +1599,33 @@ impl Known {
         subtrees.sort();
         subtrees.dedup();
         let deepest = subtrees.iter().map(Vec::len).max().unwrap_or(0);
-        let alone = subtrees.iter().filter(|path| path.len() == deepest).count() == 1;
-        let first_listed = op.batch_ops().next().map(BatchOp::path);
-        subtrees.retain(|subtree| {
+        let held_by_the_candidate = |subtree: &Path| {
+            let Some((key, above)) = subtree.split_last() else {
+                return false;
+            };
+            let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
+            let (db, transaction) = candidate;
+            let element = db.get_raw(
+                above.as_slice().into(),
+                key,
+                Some(transaction),
+                grove_version,
+            );
+            element.value.is_ok_and(|element| element.is_any_tree())
+        };
+        let opened_first = match listed {
+            true => op.batch_ops().next().map(BatchOp::path).cloned(),
+            false => (subtrees.iter())
+                .filter(|path| path.len() == deepest)
+                .find(|path| !held_by_the_candidate(path))
+                .cloned(),
+        };
+        let under_a_left_record = |subtree: &Path| {
             let Some((key, above)) = subtree.split_last() else {
                 return false;
             };
             let record = (above.to_vec(), key.clone());
-            let opened_first = match listed {
-                true => first_listed == Some(subtree),
-                false => alone && subtree.len() == deepest,
-            };
-            if !opened_first || !self.left_records.contains(&record) {
+            if !self.left_records.contains(&record) {
                 return false;
             }
             let (db, transaction) = reference;
@@ -1612,8 +1633,11 @@ impl Known {
             let kept = node_records_below(db, transaction, above, most, grove_version);
             let a_tree = matches!(kept, Ok(Some(kept)) if kept.get(&record) == Some(&true));
             a_tree && a_node_is_under(candidate.0, candidate.1, above, key) == Ok(false)
-        });
-        subtrees
+        };
+        opened_first
+            .filter(under_a_left_record)
+            .into_iter()
+            .collect()
     }
 
     /// Whether a batch of plain deletes looks at its operations in the
@@ -5014,6 +5038,12 @@ mod tests {
                 (insert(&[b"p"], b"t", Element::empty_tree()), None),
                 (insert(&[b"p", b"t"], b"held", sum_tree()), None),
                 (insert(&[b"p"], b"u", Element::empty_tree()), None),
+                (insert(&[b"p"], b"a", Element::empty_tree()), None),
+                (insert(&[b"p", b"a"], b"x", sum_tree()), None),
+                (
+                    insert(&[b"p", b"a"], b"i", Element::new_item(vec![1])),
+                    None,
+                ),
                 (Op::Commit, None),
                 (delete.clone(), Some(delete_tree.clone())),
                 (Op::Commit, None),
@@ -5154,10 +5184,12 @@ mod tests {
             assert_eq!(asked(&removes_it), [path(&[b"p", b"t", b"held"])]);
             // The subtree of a batch of plain deletes under a record
             // that a delete left, which the reference holds as a tree:
-            // on grove versions 1 to 3, where it is the deepest of the
-            // batch alone. None for a batch with a put, for a direct
-            // insert, where another subtree is as deep, or where the
-            // case has forgotten the record.
+            // on grove versions 1 to 3, where it is of the deepest level
+            // of the batch and the first of that level, in the order of
+            // paths, whose element the candidate does not hold. None for
+            // a batch with a put, for a direct insert, where a subtree
+            // as deep that the candidate does not hold comes first, or
+            // where the case has forgotten the record.
             let delete_in = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
                 path: path(at),
                 key: key.to_vec(),
@@ -5199,11 +5231,41 @@ mod tests {
             assert!(under(&known, &with_another).is_empty());
             assert!(under(&known, &removes_it).is_empty());
             assert!(under(&known, &direct).is_empty());
-            let as_deep = Op::Batch(vec![
+            // A subtree as deep that comes after it in the order of
+            // paths ("u" after "t"); one that comes before it ("a"),
+            // which both hold, so that the batch opens it and goes on;
+            // and one that comes before it and that the candidate does
+            // not hold ("fresh" before "held"), or holds as an item
+            // ("a", "i"), at which the batch is refused on the
+            // candidate first.
+            let as_deep_after = Op::Batch(vec![
                 delete_in(&[b"p", b"u", b"x"], b"k"),
                 delete_in(&[b"p", b"t", b"held"], b"k"),
             ]);
-            assert!(under(&known, &as_deep).is_empty());
+            let first_of_its_depth = match listed {
+                true => Vec::new(),
+                false => the_subtree.clone(),
+            };
+            assert_eq!(under(&known, &as_deep_after), first_of_its_depth);
+            let as_deep_before = Op::Batch(vec![
+                delete_in(&[b"p", b"t", b"held"], b"k"),
+                delete_in(&[b"p", b"a", b"x"], b"k"),
+            ]);
+            assert_eq!(under(&known, &as_deep_before), the_subtree);
+            let unheld_before = Op::Batch(vec![
+                delete_in(&[b"p", b"t", b"held"], b"k"),
+                delete_in(&[b"p", b"t", b"fresh"], b"k"),
+            ]);
+            let listed_first = match listed {
+                true => the_subtree.clone(),
+                false => Vec::new(),
+            };
+            assert_eq!(under(&known, &unheld_before), listed_first);
+            let item_before = Op::Batch(vec![
+                delete_in(&[b"p", b"t", b"held"], b"k"),
+                delete_in(&[b"p", b"a", b"i"], b"k"),
+            ]);
+            assert_eq!(under(&known, &item_before), listed_first);
             assert!(under(&Known::default(), &deletes).is_empty());
             let partial = Op::PartialBatch(PartialBatch {
                 ops: vec![batch_op(&[b"p", b"t", b"held"], b"k")],
