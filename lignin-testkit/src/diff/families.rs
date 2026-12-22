@@ -6,7 +6,13 @@
 //! drops a subtree with its element, and refuses a write that would put
 //! such records to use. Such histories are ruled as stated differences,
 //! and are no defect of an engine. Each is a [`Family`]. Four have a rule
-//! that is a path:
+//! that is a path, and of an answer each has a read alone, by its result,
+//! its error and its cost ([`Known::family_of_answer`]): a read changes
+//! nothing, and takes the records under a prefix as they are. A write
+//! that names a place of one of the four is compared as anywhere else: a
+//! difference in its result, its error or its cost, in the root hash
+//! after it, or a write that one engine takes and the other refuses, ends
+//! the run, but for the kinds of a write that are counted apart below.
 //!
 //! - [`Family::WrittenOver`]: an element was put over a tree that held
 //!   elements. The family is the subtree of that tree, and every subtree
@@ -31,20 +37,18 @@
 //!   tree that held elements, which a plain delete does not look at, and
 //!   RocksDB kept a record under the tree's path. The family is the
 //!   subtree at that path and every subtree below it, also once a tree
-//!   is made at the path again. It is the narrowest of the four: of an
-//!   answer it has a read alone, and of a read its result, its error and
-//!   its cost ([`Known::family_of_answer`]). The read is one of a
-//!   subtree at such a place: a read of one key by the subtree it reads
-//!   in, so that a read of the removed tree's own element in the tree
-//!   above is none, and a query by its own subtree and those below that
-//!   it reads. A read that returns a proof or the root of an append-only
-//!   tree as its result is none either, and a difference in it ends
-//!   the run. A read that is of the family ends no case: it is counted
-//!   and passed over, for a read changes nothing, and the case goes on
-//!   to the tree that is made again and the writes into it. A write
-//!   that names such a place, the root hash after it, and a proof with
-//!   its cost are compared as anywhere else, and a difference there
-//!   ends the run, but for the three kinds of a write below.
+//!   is made at the path again. It is the narrowest of the four: the
+//!   read is one of a subtree at such a place: a read of one key by the
+//!   subtree it reads in, so that a read of the removed tree's own
+//!   element in the tree above is none, and a query by its own subtree
+//!   and those below that it reads. A read that is of the family ends no
+//!   case: it is counted and passed over, and the case goes on to the
+//!   tree that is made again and the writes into it.
+//!
+//! Of the four, a read that returns a proof or the root of an append-only
+//! tree as its result is of none, and neither is a read whose proof, or
+//! the cost of its proof, differs: a difference in it ends the run, but
+//! for the kind of a proof that is counted apart below.
 //!
 //! Of the family of a dropped tree one more kind of a step is counted
 //! apart, by the owner's ruling D-348, of an answer alone:
@@ -216,10 +220,8 @@
 //!   it that keeps a Merk, not under a tree of flat records. The
 //!   outcome, the bytes added, replaced and removed and the root hash
 //!   are compared, and the hash calls within that bound. A cost that
-//!   differs otherwise in a write that both engines take ends the run,
-//!   or, where the first of the places the write names that is of a
-//!   family is one of the first three families' ([`Known::family_of_answer`]
-//!   asks of that one place alone), the case.
+//!   differs otherwise in a write that both engines take ends the run, at
+//!   a place of a family as anywhere else.
 //!
 //! Three have no place, and are of an answer alone:
 //!
@@ -280,13 +282,14 @@
 //!   compared. Where the two engines hold different records there, the
 //!   case counts the difference for the family and goes on.
 //! - **An answer.** A result, an error, a cost, a root hash and a proof
-//!   are compared at every step, also of a family. Where they differ at an
-//!   operation that names a place of a family, the case ends there, is
-//!   counted for the family, and is no divergence of the run. They differ
-//!   there because the read takes the records under a prefix as they are.
-//!   Below a plain delete that holds for a read alone, where the engines
-//!   differ in its result, its error or its cost and in nothing else,
-//!   and the case does not end: the read is counted and passed over.
+//!   are compared at every step, also of a family. Where a read that
+//!   names a place of a family differs in its result, its error or its
+//!   cost and in nothing else, the case ends there, is counted for the
+//!   family with its seed, and is no divergence of the run; below a plain
+//!   delete the case does not end, and the read is counted and passed
+//!   over. A write that names such a place and differs in any part ends
+//!   the run, and the divergence names the family of the place
+//!   ([`Divergence::family`](super::pair::Divergence::family)).
 //!   A query names the subtree it is of and every subtree below it that
 //!   it reads: one under a key its items select, where the branch of that
 //!   key has a subquery path or a subquery to go down by, and so on down
@@ -306,7 +309,9 @@
 //! reference took such a put, for that of the root-key record those in
 //! which both engines took such a delete, those with a stored
 //! difference passed over and those ended at an answer, and for the last
-//! two the seed of one such case.
+//! two the seed of one such case. A fuzzing run lists every case that
+//! ended at an answer of a family by its seed and step
+//! ([`Summary::apart`](super::fuzz::Summary::apart)).
 
 use std::collections::BTreeSet;
 
@@ -758,6 +763,20 @@ fn refuses_for_the_root_key_left_behind(remark: &str) -> bool {
         Some(record != Some(root) && rest == REFUSAL_OF_A_ROOT_KEY_LEFT_BEHIND)
     };
     parsed().unwrap_or(false)
+}
+
+/// Whether `read` returns a proof or the root of an append-only tree as
+/// its result: an answer that differs there differs in a hash, which no
+/// family holds.
+fn returns_a_proof_or_a_root(read: &Read) -> bool {
+    matches!(
+        read,
+        Read::Prove(_)
+            | Read::Tree {
+                read: TreeRead::MmrRootHash | TreeRead::DenseRootHash | TreeRead::CommitmentAnchor,
+                ..
+            }
+    )
 }
 
 /// Whether `op` is a write of elements: a direct write other than of an
@@ -2362,25 +2381,31 @@ impl Known {
     }
 
     /// The family an answer to `op` that differs in `parts` is of, where
-    /// `taken` says whether the reference took the operation: that of
-    /// the first place the operation names that is of one ([`places`]),
-    /// and else, for a query, that of a subtree below its own that it
-    /// reads. Where that is [`Family::BelowPlainDelete`], the answer is
-    /// of it only where the operation is a read and the engines differ
-    /// in its result, its error or its cost and in no other part: else
-    /// it is of no family.
+    /// `taken` says whether the reference took the operation. Only a read
+    /// is of one: a read that returns neither a proof nor the root of an
+    /// append-only tree as its result ([`returns_a_proof_or_a_root`]),
+    /// where the engines differ in its result, its error or its cost and
+    /// in no other part. It is of the family the read names
+    /// ([`Known::family_named`]), and where that is
+    /// [`Family::BelowPlainDelete`], only where the read takes the records
+    /// of a subtree at or below a plain delete as they are
+    /// ([`Known::reads_below_a_plain_delete`]). A write is of no family,
+    /// whatever place it names and whatever part of its answer differs: a
+    /// root hash, a proof, a cost, or a write that one engine takes and
+    /// the other refuses.
     pub fn family_of_answer(&self, op: &Op, taken: bool, parts: &[Part]) -> Option<Family> {
-        let family = self.family_named(op, taken)?;
-        if family != Family::BelowPlainDelete {
-            return Some(family);
-        }
         let (Op::Read(read)
         | Op::Transaction(TransactionOp::SnapshotRead(read) | TransactionOp::BlockRead(read))) = op
         else {
             return None;
         };
         let of_the_read = |part: &Part| matches!(part, Part::Result | Part::Error | Part::Cost);
-        (parts.iter().all(of_the_read) && self.reads_below_a_plain_delete(read)).then_some(family)
+        if !parts.iter().all(of_the_read) || returns_a_proof_or_a_root(read) {
+            return None;
+        }
+        let family = self.family_named(op, taken)?;
+        (family != Family::BelowPlainDelete || self.reads_below_a_plain_delete(read))
+            .then_some(family)
     }
 
     /// Whether `read` takes the records of a subtree at or below a plain
@@ -2424,9 +2449,13 @@ impl Known {
         }
     }
 
-    /// The family of the first place `op` names that is of one, and else,
-    /// for a query, that of a subtree below its own that it reads.
-    fn family_named(&self, op: &Op, taken: bool) -> Option<Family> {
+    /// The family of the first place `op` names that is of one
+    /// ([`places`]), where `taken` says whether the reference took the
+    /// operation, and else, for a query, that of a subtree below its own
+    /// that it reads. A run names it with a step at which the engines
+    /// differ, also where the answer is of no family
+    /// ([`Divergence::family`](super::pair::Divergence::family)).
+    pub fn family_named(&self, op: &Op, taken: bool) -> Option<Family> {
         let named = places(op, taken)
             .iter()
             .find_map(|place| self.family(place));
@@ -2544,9 +2573,10 @@ mod tests {
     };
 
     impl Known {
-        /// The family of an answer to an operation the reference took.
+        /// The family of the places that an operation the reference took
+        /// names.
         fn family_of_taken(&self, op: &Op) -> Option<Family> {
-            self.family_of_answer(op, true, &[Part::Result])
+            self.family_named(op, true)
         }
     }
 
@@ -3447,8 +3477,8 @@ mod tests {
         }
     }
 
-    /// An answer is of a family where its operation names a place of the
-    /// family, and of none otherwise.
+    /// An operation names a place of a family where it reads or writes a
+    /// subtree of the family's, and of none otherwise.
     #[test]
     fn an_answer_is_of_a_family_where_its_operation_names_a_place_of_it() {
         let known = known();
@@ -3675,10 +3705,7 @@ mod tests {
         assert!(puts(&nothing_of_its_own).is_empty());
         assert!(flat_drops(&nothing_of_its_own).is_empty());
         assert_eq!(known.family_of_taken(&nothing_of_its_own), None);
-        assert_eq!(
-            known.family_of_answer(&nothing_of_its_own, false, &[Part::Result]),
-            None
-        );
+        assert_eq!(known.family_named(&nothing_of_its_own, false), None);
         let one_of_its_own = added(vec![BatchOp::InsertOnly {
             path: path(&[b"c"]),
             key: b"k".to_vec(),
@@ -3687,18 +3714,12 @@ mod tests {
         assert_eq!(puts(&one_of_its_own).len(), 2);
         assert_eq!(flat_drops(&one_of_its_own), vec![path(&[b"a", b"dropped"])]);
         assert_eq!(known.family_of_taken(&one_of_its_own), over);
-        assert_eq!(
-            known.family_of_answer(&one_of_its_own, false, &[Part::Result]),
-            None
-        );
+        assert_eq!(known.family_named(&one_of_its_own, false), None);
         let own_over = added(vec![BatchOp::Delete {
             path: path(&[b"b"]),
             key: b"over".to_vec(),
         }]);
-        assert_eq!(
-            known.family_of_answer(&own_over, false, &[Part::Result]),
-            over
-        );
+        assert_eq!(known.family_named(&own_over, false), over);
         // A put or a flat drop at a key that another operation of the
         // batch names as well is not counted: one can take the place of
         // the other. The operations still name the place.
@@ -3952,15 +3973,165 @@ mod tests {
         ]);
         assert!(plain_deletes(&twice).is_empty());
 
-        // An element written over a tree at the same path: that family,
-        // for any operation.
+        // An element written over a tree at the same path: the place is
+        // of that family, which has a read by the same rule, and no write.
         known.took(&made_again, vec![removed.clone()], Vec::new(), false);
         let over = Some(Family::WrittenOver);
-        assert_eq!(known.family_of_answer(&write, true, &[Part::Cost]), over);
+        assert_eq!(known.family_named(&write, true), over);
+        assert_eq!(known.family_of_answer(&write, true, &[Part::Cost]), None);
         assert_eq!(
-            known.family_of_answer(&reads[0], true, &[Part::Proof]),
+            known.family_of_answer(&reads[0], true, &[Part::Result]),
             over
         );
+        assert_eq!(
+            known.family_of_answer(&reads[0], true, &[Part::Proof]),
+            None
+        );
+    }
+
+    /// At a place of each family that has one, a write is of no family,
+    /// whatever part of its answer differs: the root hash after it, its
+    /// cost, its result, or that one engine refused it. A read there is of
+    /// the family where the engines differ in its result, its error or
+    /// its cost and in nothing else, and of none where they differ in a
+    /// proof, its cost or a root hash, or where the read returns a proof
+    /// or the root of an append-only tree. The operation still names the
+    /// place.
+    #[test]
+    fn at_a_place_of_any_family_a_write_is_of_none_and_a_read_is_of_the_family() {
+        let removed = path(&[b"p", b"t"]);
+        let mut known = known();
+        let gone = Op::Write(Write::DropFlat {
+            path: path(&[b"d"]),
+            key: b"gone".to_vec(),
+        });
+        known.took(&gone, Vec::new(), Vec::new(), false);
+        known.pending(vec![path(&[b"d", b"gone"])]);
+        let delete = Op::Batch(vec![BatchOp::Delete {
+            path: path(&[b"p"]),
+            key: b"t".to_vec(),
+        }]);
+        known.took(&delete, Vec::new(), vec![removed.clone()], false);
+        let places: [(Family, Path); 4] = [
+            (Family::WrittenOver, path(&[b"b", b"over"])),
+            (Family::BelowFlatDrop, path(&[b"a", b"dropped", b"child"])),
+            (Family::DroppedTree, path(&[b"d", b"gone"])),
+            (Family::BelowPlainDelete, removed),
+        ];
+        let of_a_read: [&[Part]; 5] = [
+            &[Part::Result],
+            &[Part::Cost],
+            &[Part::Error],
+            &[Part::Result, Part::Cost],
+            &[Part::Error, Part::Cost],
+        ];
+        let of_a_write: [&[Part]; 8] = [
+            &[Part::RootHash],
+            &[Part::Cost],
+            &[Part::Result],
+            &[Part::Error],
+            &[Part::Error, Part::RootHash],
+            &[Part::Cost, Part::RootHash],
+            &[Part::Result, Part::Cost, Part::RootHash],
+            &[Part::Proof],
+        ];
+        let of_more: [&[Part]; 5] = [
+            &[Part::RootHash],
+            &[Part::Proof],
+            &[Part::ProofCost],
+            &[Part::Result, Part::Proof],
+            &[Part::Cost, Part::ProofCost],
+        ];
+        for (family, place) in places {
+            assert_eq!(known.family(&place), Some(family), "{place:?}");
+            let (above, key) = (
+                place[..place.len() - 1].to_vec(),
+                place[place.len() - 1].clone(),
+            );
+            let writes = [
+                Op::Write(Write::Insert {
+                    path: place.clone(),
+                    key: vec![1],
+                    element: Element::new_item(vec![2]),
+                }),
+                Op::Write(Write::Delete {
+                    path: place.clone(),
+                    key: vec![1],
+                }),
+                Op::Write(Write::DeleteUpTree {
+                    path: place.clone(),
+                    key: vec![1],
+                    stop_path_height: Some(1),
+                    built: true,
+                }),
+                Op::Batch(vec![BatchOp::InsertOrReplace {
+                    path: place.clone(),
+                    key: vec![1],
+                    element: Element::new_item(vec![2]),
+                }]),
+                Op::Batch(vec![BatchOp::Delete { path: above, key }]),
+            ];
+            for write in &writes {
+                for taken in [true, false] {
+                    assert_eq!(known.family_named(write, taken), Some(family), "{write:?}");
+                    for parts in of_a_write {
+                        let answer = known.family_of_answer(write, taken, parts);
+                        assert_eq!(answer, None, "{family:?} {write:?} {parts:?}");
+                    }
+                }
+            }
+            let reads = [
+                Read::HasRaw {
+                    path: place.clone(),
+                    key: vec![1],
+                },
+                Read::Get {
+                    path: place.clone(),
+                    key: vec![1],
+                },
+                Read::IsEmptyTree {
+                    path: place.clone(),
+                },
+            ];
+            for read in reads {
+                for op in [
+                    Op::Read(read.clone()),
+                    Op::Transaction(TransactionOp::BlockRead(read.clone())),
+                    Op::Transaction(TransactionOp::SnapshotRead(read)),
+                ] {
+                    for parts in of_a_read {
+                        let answer = known.family_of_answer(&op, true, parts);
+                        assert_eq!(answer, Some(family), "{op:?} {parts:?}");
+                    }
+                    for parts in of_more {
+                        let answer = known.family_of_answer(&op, true, parts);
+                        assert_eq!(answer, None, "{op:?} {parts:?}");
+                    }
+                }
+            }
+            let everything =
+                grovedb::PathQuery::new_unsized(place.clone(), grovedb::Query::new_range_full());
+            let as_its_result = [
+                Read::Prove(Prove::PathQuery(Box::new(everything))),
+                Read::Tree {
+                    path: place.clone(),
+                    read: TreeRead::MmrRootHash,
+                },
+                Read::Tree {
+                    path: place.clone(),
+                    read: TreeRead::DenseRootHash,
+                },
+                Read::Tree {
+                    path: place.clone(),
+                    read: TreeRead::CommitmentAnchor,
+                },
+            ];
+            for read in as_its_result {
+                let op = Op::Read(read);
+                assert_eq!(known.family_named(&op, true), Some(family), "{op:?}");
+                assert_eq!(known.family_of_answer(&op, true, &[Part::Result]), None);
+            }
+        }
     }
 
     /// A plain delete of a batch makes a place where the reference read

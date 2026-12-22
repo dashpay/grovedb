@@ -412,6 +412,7 @@ mod tests {
             parts: vec![Part::Cost],
             reference: Vec::new(),
             candidate: Vec::new(),
+            family: None,
         };
         let scratch = scratch();
         let shrunk = on_a_deep_stack(|| {
@@ -444,6 +445,7 @@ mod tests {
             parts: vec![Part::Cost],
             reference: Vec::new(),
             candidate: Vec::new(),
+            family: None,
         };
         let scratch = scratch();
         let shrunk = on_a_deep_stack(|| {

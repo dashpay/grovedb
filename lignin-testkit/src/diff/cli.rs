@@ -794,6 +794,7 @@ mod tests {
             parts: vec![Part::Cost],
             reference: vec!["cost 1".to_string()],
             candidate: vec!["cost 2".to_string()],
+            family: None,
         }
     }
 

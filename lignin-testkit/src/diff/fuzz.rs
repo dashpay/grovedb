@@ -131,17 +131,15 @@ pub struct Summary {
     /// Why the first case that ended early without a divergence did: both
     /// engines panicked, or neither could be observed.
     pub first_cut_short: Option<String>,
-    /// The cases that ended at a step that is counted apart
-    /// ([`Family::DroppedTreeProof`], [`Family::InsertOnlyOverIndexed`],
-    /// [`Family::RootKeyLeftBehind`], [`Family::TakenBelowPlainDelete`],
-    /// [`Family::SweptByARefusedInsert`]),
-    /// and those that passed over an
-    /// answer that is ([`Family::KeptRecordsCost`],
-    /// [`Family::RefusedBelowPlainDelete`], by the first such step of
-    /// the case): the family, the seed of the case and the step, in the
-    /// order of the seeds, and for a case that ended at a write which
-    /// the reference alone took what the reference's own check answered
-    /// with that write ([`super::pair::Run::reference_check`]).
+    /// Every case that ended at an answer of a named open difference,
+    /// whatever its family ([`Family::ends_a_case`]), and every case that
+    /// passed over an answer of a write that is counted apart
+    /// ([`Family::KeptRecordsCost`], [`Family::RefusedBelowPlainDelete`],
+    /// by the first such step of the case): the family, the seed of the
+    /// case and the step, in the order of the seeds, and for a case that
+    /// ended at a write which the reference alone took what the
+    /// reference's own check answered with that write
+    /// ([`super::pair::Run::reference_check`]).
     pub apart: Vec<(Family, u64, usize, Option<ReferenceCheck>)>,
 }
 
@@ -236,17 +234,7 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
                 }
             }
             tally.lock().expect("no worker panics").add(&compared);
-            if let (
-                Some(
-                    family @ (Family::DroppedTreeProof
-                    | Family::InsertOnlyOverIndexed
-                    | Family::RootKeyLeftBehind
-                    | Family::TakenBelowPlainDelete
-                    | Family::SweptByARefusedInsert),
-                ),
-                Some(ended),
-            ) = (run.ended_at, &run.ended_with)
-            {
+            if let (Some(family), Some(ended)) = (run.ended_at, &run.ended_with) {
                 let mut apart = apart.lock().expect("no worker panics");
                 apart.push((family, case.seed, ended.step, run.reference_check));
             }

@@ -160,6 +160,14 @@ pub struct Divergence {
     pub reference: Vec<String>,
     /// What the candidate returned.
     pub candidate: Vec<String>,
+    /// The named open difference a place of which the operation names
+    /// ([`Known::family_named`]), where the engines answered it and it
+    /// names one: what a report says the step is of. An answer at such a
+    /// place that no rule of the family holds is a divergence as one
+    /// anywhere else: a write that differs in any part, or a read that
+    /// differs in more than its result, its error and its cost
+    /// ([`Known::family_of_answer`]).
+    pub family: Option<Family>,
 }
 
 /// How the line begins that stands for an engine that panicked.
@@ -192,8 +200,11 @@ impl Divergence {
     /// lines of the two engines that are not the same.
     pub fn report(&self, case: &Case, reference: &str, candidate: &str) -> Vec<String> {
         let parts: Vec<&str> = self.parts.iter().map(|part| part.name()).collect();
+        let place = self.family.map_or(String::new(), |family| {
+            format!(", at a place of the open difference: {}", family.name())
+        });
         let mut lines = vec![format!(
-            "step {} of {}: the engines differ in {}",
+            "step {} of {}: the engines differ in {}{place}",
             self.step,
             case.ops.len(),
             parts.join(", ")
@@ -625,6 +636,7 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
                 parts: vec![Part::Check],
                 reference,
                 candidate,
+                family: None,
             });
         }
     }
@@ -672,12 +684,13 @@ fn compared<A: StreamEngine, B: StreamEngine>(
             reference_check: None,
         })
     };
-    let diverged = |tally, step, parts, reference, candidate| {
+    let diverged = |tally, step, parts, reference, candidate, family| {
         let divergence = Divergence {
             step,
             parts,
             reference,
             candidate,
+            family,
         };
         ended(tally, Some(divergence), None, false)
     };
@@ -746,7 +759,9 @@ fn compared<A: StreamEngine, B: StreamEngine>(
         let (was, is) = match both(was, is, |observed| lines(&observed)) {
             Both::Answered(was, is) => (was, is),
             Both::Alike(why) => return cut_short(tally, step, why),
-            Both::Differ(part, was, is) => return diverged(tally, step, vec![part], was, is),
+            Both::Differ(part, was, is) => {
+                return diverged(tally, step, vec![part], was, is, None);
+            }
         };
         let parts = differences(&was.step, &is.step);
         // Whether an answer that differs is passed over at this step.
@@ -819,7 +834,8 @@ fn compared<A: StreamEngine, B: StreamEngine>(
                 .or_else(|| known.family_of_answer(op, taken, &parts))
                 .or_else(through_a_proof);
             let Some(family) = family else {
-                return diverged(tally, step, parts, lines(&was), lines(&is));
+                let named = known.family_named(op, taken);
+                return diverged(tally, step, parts, lines(&was), lines(&is), named);
             };
             if family.ends_a_case() {
                 known.ended_at(family, case.seed);
@@ -843,6 +859,7 @@ fn compared<A: StreamEngine, B: StreamEngine>(
                     parts,
                     reference: lines(&was),
                     candidate: lines(&is),
+                    family: Some(family),
                 };
                 return Ok(Run {
                     tally,
@@ -867,6 +884,7 @@ fn compared<A: StreamEngine, B: StreamEngine>(
                 parts: parts.clone(),
                 reference: lines(&was),
                 candidate: lines(&is),
+                family: Some(family),
             };
             match family {
                 Family::KeptRecordsCost => passed_costs.borrow_mut().push(passed()),
@@ -903,6 +921,7 @@ fn compared<A: StreamEngine, B: StreamEngine>(
                 parts: vec![Part::Stored],
                 reference: lines(&was),
                 candidate: lines(&is),
+                family: Some(family),
             };
             return Ok(Run {
                 tally,
@@ -988,7 +1007,9 @@ fn compared<A: StreamEngine, B: StreamEngine>(
         let (was, is) = match both(was, is, listed) {
             Both::Answered(was, is) => (was, is),
             Both::Alike(why) => return cut_short(tally, step, why),
-            Both::Differ(part, was, is) => return diverged(tally, step, vec![part], was, is),
+            Both::Differ(part, was, is) => {
+                return diverged(tally, step, vec![part], was, is, None);
+            }
         };
         tally.walks += 1;
         tally.records += was.records.len() as u64;
@@ -1000,7 +1021,7 @@ fn compared<A: StreamEngine, B: StreamEngine>(
             let text = |record: Option<&Record>| {
                 vec![record.map_or("no further record".to_string(), Record::text)]
             };
-            return diverged(tally, step, vec![Part::Stored], text(was), text(is));
+            return diverged(tally, step, vec![Part::Stored], text(was), text(is), None);
         }
         places = was.handed_on();
     }
@@ -1644,6 +1665,7 @@ mod tests {
             parts: parts.to_vec(),
             reference: vec![reference.to_string()],
             candidate: vec![candidate.to_string()],
+            family: None,
         };
         let cost = divergence(&[Part::Cost, Part::RootHash], "cost 1", "cost 2");
         assert!(cost.shows_again_as(&cost));
@@ -1757,6 +1779,7 @@ mod tests {
                 long("4567"),
                 "# only here".to_string(),
             ],
+            family: None,
         };
         let report = divergence.report(&case(vec![Op::Commit]), "one", "two");
         assert_eq!(
@@ -1778,9 +1801,19 @@ mod tests {
         // A step past the case, which a report of another case would name.
         let stray = Divergence {
             step: 5,
-            ..divergence
+            ..divergence.clone()
         };
         assert!(!stray.report(&case(Vec::new()), "one", "two")[1].contains("operation"));
+        // A step at a place of a named open difference says which.
+        let at_a_place = Divergence {
+            family: Some(Family::DroppedTree),
+            ..divergence
+        };
+        assert_eq!(
+            at_a_place.report(&case(vec![Op::Commit]), "one", "two")[0],
+            "step 0 of 1: the engines differ in proof, observation, at a place of the open \
+             difference: a tree that was dropped flat, until the drain of its drop"
+        );
     }
 
     #[test]
