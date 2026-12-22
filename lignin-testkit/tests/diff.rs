@@ -206,6 +206,13 @@ fn the_candidate_answers_as_the_reference_does() {
         }
         assert_eq!(summary.progress.cases, CASES_OF_A_VERSION);
         assert_eq!(summary.first_cut_short, None);
+        // Every case that ended at an answer of a family is listed by its
+        // seed, whatever the family.
+        let listed = summary
+            .apart
+            .iter()
+            .filter(|(family, ..)| family.ends_a_case());
+        assert_eq!(listed.count() as u64, tally.ended, "grove version {number}");
         cases += summary.progress.cases;
         steps += tally.steps;
         proofs += tally.proofs;
@@ -2308,4 +2315,238 @@ fn a_partial_batch_into_full_tree_pages_is_answered_alike() {
     assert_eq!(run.tally.families.answers, [0; 12]);
     assert_eq!(run.tally.families.stored, [0; 12]);
     assert!(run.passed_costs.is_empty());
+}
+
+/// A history at a place of each family that has one, after which RocksDB
+/// holds records under the prefix of a tree there and LigninDB holds
+/// none, and two ends of it: a raw query of the tree, which the engines
+/// answer differently in its rows and its cost, and the delete of the one
+/// element of the tree by `delete_operations_for_delete_up_tree_while_empty`,
+/// applied as a batch, which goes on up the tree while the trees it
+/// leaves are empty. RocksDB finds its records under the tree's prefix
+/// and deletes the element alone; LigninDB finds the tree empty and
+/// deletes it as well, so the two answer the write with another count and
+/// another root hash after it.
+///
+/// The read is of the family: below a plain delete it is passed over and
+/// the case runs to its end, and at a place of the other three the case
+/// ends at it, counted for the family. The write is of none: the run ends
+/// there as a divergence that names the family of the place. An element
+/// written over a tree and a plain delete are on every grove version; a
+/// flat drop is on grove versions 4 and 5, and both engines refuse it on
+/// the others.
+#[test]
+fn a_root_hash_that_differs_after_a_write_at_a_place_of_any_family_ends_the_run() {
+    use lignin_testkit::{
+        diff::{Case, Family},
+        workload::{BatchOp, Op, Query, QueryItem, Read, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let top = |key: &[u8]| {
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: key.to_vec(),
+            element: grovedb::Element::empty_tree(),
+        })
+    };
+    let drop = |at: &[&[u8]], key: &[u8]| {
+        Op::Write(Write::DropFlat {
+            path: path(at),
+            key: key.to_vec(),
+        })
+    };
+    let tree = grovedb::Element::empty_tree;
+    let item = || grovedb::Element::new_item(vec![5; 4]);
+    let range = |at: &[&[u8]]| {
+        Op::Read(Read::Query(Query {
+            path: path(at),
+            items: vec![QueryItem::RangeFull],
+            subquery_path: None,
+            subquery_all: false,
+            limit: None,
+            left_to_right: true,
+            raw: true,
+        }))
+    };
+    let has = |at: &[&[u8]], key: &[u8]| {
+        Op::Read(Read::HasRaw {
+            path: path(at),
+            key: key.to_vec(),
+        })
+    };
+    let up = |at: &[&[u8]], key: &[u8], stop: u16| {
+        Op::Write(Write::DeleteUpTree {
+            path: path(at),
+            key: key.to_vec(),
+            stop_path_height: Some(stop),
+            built: true,
+        })
+    };
+    let written_over = vec![
+        top(b"p"),
+        put(&[b"p"], b"t", tree()),
+        put(&[b"p", b"t"], &[1], tree()),
+        put(&[b"p", b"t", &[1]], b"k", item()),
+        Op::Commit,
+        // An empty tree over the tree that holds an element.
+        put(&[b"p", b"t"], &[1], tree()),
+        Op::Commit,
+        put(&[b"p", b"t", &[1]], b"new", item()),
+        Op::Commit,
+    ];
+    let below_a_flat_drop = vec![
+        top(b"a"),
+        put(&[b"a"], b"t", tree()),
+        put(&[b"a", b"t"], b"c", tree()),
+        put(&[b"a", b"t", b"c"], b"k", item()),
+        Op::Commit,
+        // Dropped flat while it holds a tree, and drained.
+        drop(&[b"a"], b"t"),
+        Op::Commit,
+        Op::FlushPendingDrops,
+        Op::Commit,
+        put(&[b"a"], b"t", tree()),
+        put(&[b"a", b"t"], b"c", tree()),
+        put(&[b"a", b"t", b"c"], b"new", item()),
+        Op::Commit,
+    ];
+    let dropped_tree = vec![
+        top(b"a"),
+        put(&[b"a"], b"t", tree()),
+        put(&[b"a", b"t"], b"k", item()),
+        Op::Commit,
+        drop(&[b"a"], b"t"),
+        Op::Commit,
+        // Made again before any drain.
+        put(&[b"a"], b"t", tree()),
+        put(&[b"a", b"t"], b"new", item()),
+    ];
+    let below_a_plain_delete = vec![
+        top(b"p"),
+        Op::Batch(vec![
+            BatchOp::InsertOrReplace {
+                path: path(&[b"p"]),
+                key: b"t".to_vec(),
+                element: tree(),
+            },
+            BatchOp::InsertOrReplace {
+                path: path(&[b"p", b"t"]),
+                key: vec![1],
+                element: item(),
+            },
+        ]),
+        Op::Commit,
+        Op::Batch(vec![BatchOp::Delete {
+            path: path(&[b"p"]),
+            key: b"t".to_vec(),
+        }]),
+        Op::Commit,
+        put(&[b"p"], b"t", tree()),
+        put(&[b"p", b"t"], b"new", item()),
+        Op::Commit,
+    ];
+    let histories = [
+        (
+            Family::WrittenOver,
+            written_over,
+            range(&[b"p", b"t", &[1]]),
+            up(&[b"p", b"t", &[1]], b"new", 1),
+            1,
+        ),
+        (
+            Family::BelowFlatDrop,
+            below_a_flat_drop,
+            range(&[b"a", b"t", b"c"]),
+            up(&[b"a", b"t", b"c"], b"new", 1),
+            4,
+        ),
+        (
+            Family::DroppedTree,
+            dropped_tree,
+            range(&[b"a", b"t"]),
+            up(&[b"a", b"t"], b"new", 0),
+            4,
+        ),
+        (
+            Family::BelowPlainDelete,
+            below_a_plain_delete,
+            has(&[b"p", b"t"], &[1]),
+            up(&[b"p", b"t"], b"new", 0),
+            1,
+        ),
+    ];
+    for (family, history, read, write, first_version) in histories {
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            let number = number + 1;
+            if number < first_version {
+                continue;
+            }
+            let what = format!("{family:?} on grove version {number}");
+            let at = history.len();
+            let mut reads = history.clone();
+            reads.push(read.clone());
+            let case = Case::of(31, grove_version, reads);
+            let run = ran(&case);
+            if let Some(divergence) = &run.divergence {
+                let report = divergence.report(&case, "RocksDB", "LigninDB");
+                panic!("{what}:\n{}", report.join("\n"));
+            }
+            assert!(
+                run.failed_steps.is_empty(),
+                "{what}: {:?}",
+                run.failed_steps
+            );
+            assert_eq!(run.tally.families.answers_of(family), 1, "{what}");
+            if family == Family::BelowPlainDelete {
+                assert_eq!(run.ended_at, None, "{what}");
+                assert_eq!(run.tally.steps as usize, at + 1, "{what}");
+            } else {
+                assert_eq!(run.ended_at, Some(family), "{what}");
+                let ended = run.ended_with.as_ref().expect("the answers it ended with");
+                assert_eq!((ended.step, ended.family), (at, Some(family)), "{what}");
+                let of_the_read = [Part::Result, Part::Error, Part::Cost];
+                assert!(ended.parts.contains(&Part::Result), "{what}: {ended:?}");
+                assert!(
+                    ended.parts.iter().all(|part| of_the_read.contains(part)),
+                    "{what}: {ended:?}"
+                );
+                assert_eq!(
+                    run.tally.families.answer_seed.iter().flatten().count(),
+                    1,
+                    "{what}"
+                );
+            }
+
+            let mut writes = history.clone();
+            writes.push(write.clone());
+            let case = Case::of(37, grove_version, writes);
+            let run = ran(&case);
+            let divergence = run.divergence.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "{what}: the write ran alike, or ended at {:?}",
+                    run.ended_at
+                )
+            });
+            assert_eq!(run.ended_at, None, "{what}");
+            assert_eq!(divergence.step, at, "{what}");
+            assert_eq!(divergence.family, Some(family), "{what}");
+            for part in [Part::Result, Part::RootHash] {
+                assert!(divergence.parts.contains(&part), "{what}: {divergence:?}");
+            }
+            let report = divergence.report(&case, "RocksDB", "LigninDB");
+            let place = format!("at a place of the open difference: {}", family.name());
+            assert!(report[0].ends_with(&place), "{what}: {}", report[0]);
+            assert_eq!(run.tally.families.answers_of(family), 0, "{what}");
+        }
+    }
 }
