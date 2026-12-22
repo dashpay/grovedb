@@ -2,12 +2,15 @@
 //! and an index of them by record key (`transactions.md` WT2, WT3).
 
 use std::{
-    collections::{hash_map, BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{hash_map, BTreeMap, BTreeSet},
     ops::Bound,
 };
 
 use lignin_format::{tree_page::Hash, CommitVersion};
-use lignin_tree::hash::Stale;
+use lignin_tree::{
+    hash::Stale,
+    seeded::{HashMap, HashSet},
+};
 
 use super::{
     arena::{Arena, ArenaMark, Span},
@@ -1188,7 +1191,7 @@ impl WriteSet {
     fn covered(arena: &Arena, entry: &Entry) -> Vec<Unit> {
         let subtree = entry.unit.subtree;
         if matches!(entry.kind, Kind::Moved) {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let covered = Names::of(arena.get(entry.key)).covered();
             let named = covered.filter(|subtree| seen.insert(*subtree));
             let units = |subtree| Column::ALL.map(|column| Unit::new(column, subtree));
@@ -3442,7 +3445,7 @@ mod held {
         /// The operations by subtree, made anew from every operation
         /// of the set as [`WriteSet::add`] notes them.
         fn said_by_every_op(&self) -> HashMap<Subtree, Says> {
-            let mut said: HashMap<Subtree, Says> = HashMap::new();
+            let mut said: HashMap<Subtree, Says> = HashMap::default();
             let note = |ops: &mut Vec<usize>, op: usize| {
                 if ops.last() != Some(&op) {
                     ops.push(op);
@@ -3470,7 +3473,7 @@ mod held {
 
         /// The operations of each open scope, from every operation.
         fn scoped_by_every_op(&self) -> HashMap<ScopeId, Vec<usize>> {
-            let mut scoped: HashMap<ScopeId, Vec<usize>> = HashMap::new();
+            let mut scoped: HashMap<ScopeId, Vec<usize>> = HashMap::default();
             for (at, op) in self.ops.iter().enumerate().filter(|(_, op)| op.scope != 0) {
                 scoped.entry(op.scope).or_default().push(at);
             }
@@ -3612,11 +3615,11 @@ mod held {
         /// entries takes what is below, or one leaves that to the
         /// version, which has the Merk with a node or with none.
         pub(crate) fn hold_taken(&self) {
-            let mut taken: HashMap<Subtree, Taken> = HashMap::new();
+            let mut taken: HashMap<Subtree, Taken> = HashMap::default();
             // For each subtree, whether the list takes what is
             // below it: where the version has its Merk with no
             // node, and where it has it with one.
-            let mut listed: HashMap<Subtree, [bool; 2]> = HashMap::new();
+            let mut listed: HashMap<Subtree, [bool; 2]> = HashMap::default();
             for (subtree, rooted) in self.taking() {
                 *taken.entry(subtree).or_default().said(rooted) += 1;
                 let takes = listed.entry(subtree).or_default();
@@ -3633,7 +3636,7 @@ mod held {
         /// Holds the counts that [`WriteSet::named_by_a_move`] answers
         /// from to the list of the names ([`WriteSet::moved_names`]).
         pub(crate) fn hold_named(&self) {
-            let mut named: HashMap<Subtree, u32> = HashMap::new();
+            let mut named: HashMap<Subtree, u32> = HashMap::default();
             for name in self.moved_names() {
                 *named.entry(name).or_default() += 1;
             }

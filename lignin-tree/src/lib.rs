@@ -11,6 +11,7 @@ pub mod fragment;
 mod guard;
 pub mod hash;
 pub mod node;
+pub mod seeded;
 pub mod value;
 
 pub use guard::OperationGuard;

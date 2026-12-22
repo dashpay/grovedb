@@ -2,10 +2,7 @@
 //! or clearing it, and the records of a batch that are in no page yet
 //! ([`Pending`]).
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use lignin_format::CellAddress;
 
@@ -22,6 +19,7 @@ use super::{
 use crate::{
     flat::{Changes, FlatPages, FlatPagesMut},
     fragment::Carried,
+    seeded::{HashMap, HashSet},
 };
 
 /// The records that the writes of one batch put into the directory and
@@ -340,7 +338,7 @@ impl Directory {
             /// takes, where it moves.
             moved: Option<(Vec<u8>, Vec<u8>)>,
         }
-        let mut named = HashSet::new();
+        let mut named = HashSet::default();
         let mut stated = Vec::with_capacity(changes.len());
         for change in changes {
             let prefix = *change.prefix;
@@ -376,7 +374,7 @@ impl Directory {
                 .filter_map(|merk| Some((merk, merk.moved.as_ref()?)))
         };
         let left: HashSet<&[u8]> = moves().map(|(_, (from, _))| &from[..]).collect();
-        let mut taken = HashSet::new();
+        let mut taken = HashSet::default();
         for (merk, (_, to)) in moves() {
             let free = left.contains(&to[..]) || self.get_in(pending, pages, to)?.is_none();
             if !taken.insert(&to[..]) || !free {
@@ -447,7 +445,7 @@ impl Directory {
         changes: &[RootChange<'_>],
     ) -> Result<(), DirectoryError> {
         let mut merks: Vec<Changed<'_>> = Vec::new();
-        let mut places: HashMap<Prefix, usize> = HashMap::new();
+        let mut places: HashMap<Prefix, usize> = HashMap::default();
         let mut became_roots = Vec::new();
         for change in changes {
             let &RootChange::Carried { from, to } = change else {
@@ -474,8 +472,8 @@ impl Directory {
             let now = Now::At(to);
             merks.push(Changed { prefix, entry, now });
         }
-        let mut named = HashSet::new();
-        let mut named_roots = HashSet::new();
+        let mut named = HashSet::default();
+        let mut named_roots = HashSet::default();
         for change in changes {
             let &RootChange::Named { prefix, root } = change else {
                 continue;
@@ -499,7 +497,7 @@ impl Directory {
             }
         }
 
-        let mut roots = HashSet::new();
+        let mut roots = HashSet::default();
         for merk in &merks {
             let Some(address) = merk.address() else {
                 continue;
