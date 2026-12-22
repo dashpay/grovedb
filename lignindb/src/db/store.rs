@@ -39,6 +39,7 @@ use super::{
     open::LOCK_FILE,
     reclaim::{ReclaimStats, Reclaiming},
     reserve::{Marks, SessionReserve},
+    ThreadEnd,
 };
 use crate::{
     commit::{CommitLock, CommitState, Committer},
@@ -238,8 +239,11 @@ pub(super) struct Troubles {
     pub(super) reclaim: AtomicU64,
     /// Passes of the cleaner that failed.
     pub(super) cleaner: AtomicU64,
-    /// The last of these, as text.
+    /// The last of these, as text, or the last thread that ended.
     pub(super) last: Mutex<Option<String>>,
+    /// The threads of the background work that ended before the session
+    /// did ([`Self::thread_ended`]).
+    pub(super) threads_ended: Mutex<Vec<ThreadEnd>>,
     /// Why the session takes no write any more: the first reason that was
     /// seen where the session is answered for ([`Store::refusal`]), the
     /// commit path's or the store's own. It is set once, and every answer
@@ -325,6 +329,15 @@ impl Troubles {
     /// the cleaner's segment not durable, if there was one.
     pub(super) fn segment_lost(&self) -> Option<CleanerError> {
         lock(&self.segment_lost).take()
+    }
+
+    /// A thread of the background work ended by a panic: it is kept for
+    /// as long as the session lives, and is the session's last error.
+    /// The thread tells it before it ends, so a look at the session's
+    /// counts after its end sees it.
+    pub(super) fn thread_ended(&self, ended: ThreadEnd) {
+        *lock(&self.last) = Some(ended.to_string());
+        lock(&self.threads_ended).push(ended);
     }
 
     pub(super) fn reclaim_failed(&self, error: &(dyn Error + 'static)) {

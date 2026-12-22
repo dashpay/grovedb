@@ -378,6 +378,35 @@
 //! the session releases its reserve meanwhile (`disk-full-and-backup.md`,
 //! DF12).
 //!
+//! **A thread that ends before the session is told at once.** None of the
+//! three ends before it is told to but by a panic. Each runs its loop under
+//! a guard that tells the session before the thread ends: from then on
+//! [`Db::stats`] names the thread and the words of its panic
+//! ([`Background::ended`]), which are its last error as well, until a later
+//! error takes that place. The close answers [`DbError::Panicked`] with the
+//! thread. What the thread held when it panicked is as a crash leaves it,
+//! and the next open recovers it.
+//!
+//! Nothing starts the thread again in the session, and nothing is refused
+//! for it: commits are taken and readers answered as before. What the
+//! thread did is then done by nobody, or by the callers that do it
+//! already:
+//!
+//! - **Write-back's**: a committer that finds write-back over one of its
+//!   bounds, the log held among them, makes the turn itself, syncs and
+//!   table checkpoint and all, since write-back's loop has said that it
+//!   ended ([`WriteBack::wait_for_room`]). Write-back is then made at the
+//!   pace of the commits and on their threads.
+//! - **The reclaimer's**: what dropped and cleared subtrees leave stays in
+//!   their pages, and what readers give up is given back at the next
+//!   commit ([`Db::reclaim`] does a round on its caller's thread).
+//! - **The cleaner's**: no segment and no file of the value log is given
+//!   back, and a reserve that was released is not filled again
+//!   ([`Db::clean`] makes a turn on its caller's thread).
+//!
+//! So the session costs disk space as it goes on, and the database is
+//! closed and opened again to end that: the open starts the three anew.
+//!
 //! **Closing waits for a reclaiming that holds cells.** From the moment
 //! the record of a dropped Merk is out of the directory, the cells that
 //! are left of it are known to the session and to nothing on disk
@@ -577,8 +606,10 @@ mod store;
 mod tests;
 
 use std::{
+    any::Any,
     ffi::OsString,
     fmt,
+    panic::{self, AssertUnwindSafe},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -647,8 +678,34 @@ pub struct Background {
     pub reclaim_errors: u64,
     /// Passes of the cleaner that failed. Its loop goes on after one.
     pub cleaner_errors: u64,
-    /// The last of these, as text.
+    /// The last of these, as text, or the last thread that ended
+    /// ([`Self::ended`]).
     pub last_error: Option<String>,
+    /// The threads of the background work that ended before the session
+    /// did, in the order they ended: each by a panic, which the thread
+    /// tells here before it ends. What such a thread did is done by
+    /// nobody else, or by the callers that do it already, until the
+    /// database is opened again ("A thread that ends before the session"
+    /// in the [module documentation](self#background-work)), and the
+    /// close answers [`DbError::Panicked`].
+    pub ended: Vec<ThreadEnd>,
+}
+
+/// A thread of the background work that ended by a panic
+/// ([`Background::ended`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadEnd {
+    /// The thread, as [`DbError::Panicked`] names it: `write-back`,
+    /// `reclaim` or `cleaner`.
+    pub thread: &'static str,
+    /// The words of the panic.
+    pub panic: String,
+}
+
+impl fmt::Display for ThreadEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the {} thread panicked: {}", self.thread, self.panic)
+    }
 }
 
 /// What the open of a database took, by its parts ([`DbStats::opening`]).
@@ -852,7 +909,14 @@ impl fmt::Display for DbStats {
             "readers: {} pins, {} guards, {} directory handles kept",
             self.pins, self.guards, self.directories
         )?;
-        if let Some(error) = &self.background.last_error {
+        let background = &self.background;
+        for ended in &background.ended {
+            writeln!(f, "ended: {ended}")?;
+        }
+        let last_ended = background.ended.last().map(ThreadEnd::to_string);
+        if let Some(error) = &background.last_error
+            && last_ended.as_ref() != Some(error)
+        {
             writeln!(f, "background: {error}")?;
         }
         if self.reserve.len != 0 {
@@ -1074,11 +1138,13 @@ impl Db {
         #[cfg(test)]
         let before_the_loop = BEFORE_THE_LOOP.with(|hook| hook.borrow_mut().take());
         let write_back = spawn("lignindb-write-back", move || {
-            #[cfg(test)]
-            if let Some(before_the_loop) = before_the_loop {
-                before_the_loop();
-            }
-            write_back(&writer);
+            told_at_its_end(&writer, "write-back", || {
+                #[cfg(test)]
+                if let Some(before_the_loop) = before_the_loop {
+                    before_the_loop();
+                }
+                write_back(&writer);
+            });
         })?;
         while !shared.write_back().is_running() {
             if write_back.is_finished() {
@@ -1091,7 +1157,9 @@ impl Db {
         // A thread that is never to sleep would spin.
         let idle = options.idle.max(Duration::from_millis(1));
         let reclaimer = shared.clone();
-        let reclaim = spawn("lignindb-reclaim", move || reclaimer.reclaim_loop(idle));
+        let reclaim = spawn("lignindb-reclaim", move || {
+            told_at_its_end(&reclaimer, "reclaim", || reclaimer.reclaim_loop(idle));
+        });
         let reclaim = match reclaim {
             Ok(reclaim) => reclaim,
             Err(error) => {
@@ -1101,7 +1169,10 @@ impl Db {
             }
         };
         let cleaning = shared.clone();
-        let cleaner = match spawn("lignindb-cleaner", move || clean(&cleaning)) {
+        let cleaner = spawn("lignindb-cleaner", move || {
+            told_at_its_end(&cleaning, "cleaner", || clean(&cleaning));
+        });
+        let cleaner = match cleaner {
             Ok(cleaner) => cleaner,
             Err(error) => {
                 shared.store.signal.stop();
@@ -1857,6 +1928,7 @@ impl Db {
                 reclaim_errors: troubles.reclaim.load(Ordering::Relaxed),
                 cleaner_errors: troubles.cleaner.load(Ordering::Relaxed),
                 last_error: lock(&troubles.last).clone(),
+                ended: lock(&troubles.threads_ended).clone(),
             },
             reserve: troubles.reserve.stats(),
             reopen: store.refusal(),
@@ -2026,6 +2098,32 @@ thread_local! {
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, OpenError> {
     let builder = thread::Builder::new().name(name.to_owned());
     builder.spawn(work).map_err(OpenError::Thread)
+}
+
+/// Runs the loop of a background thread of the session, `work`. Where it
+/// ends by a panic, the session is told before the thread ends: the
+/// thread and the words of the panic are in [`Background::ended`] and are
+/// its last error, for the next [`Db::stats`] to show. The panic then goes
+/// on, so that the thread ends with it and the close answers
+/// [`DbError::Panicked`].
+fn told_at_its_end(shared: &Shared, thread: &'static str, work: impl FnOnce()) {
+    if let Err(panicked) = panic::catch_unwind(AssertUnwindSafe(work)) {
+        let troubles = &shared.store.troubles;
+        troubles.thread_ended(ThreadEnd {
+            thread,
+            panic: panic_words(&*panicked),
+        });
+        panic::resume_unwind(panicked);
+    }
+}
+
+/// The words a panic was raised with.
+fn panic_words(panicked: &(dyn Any + Send)) -> String {
+    if let Some(words) = panicked.downcast_ref::<&str>() {
+        return (*words).to_owned();
+    }
+    let words = panicked.downcast_ref::<String>().cloned();
+    words.unwrap_or_else(|| "a panic with no words".to_owned())
 }
 
 /// Runs `work` with the view of write-back that the background threads
