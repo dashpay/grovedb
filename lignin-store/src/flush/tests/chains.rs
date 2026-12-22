@@ -41,16 +41,16 @@ fn a_version_that_a_reader_can_ask_for_has_a_link_of_its_own() {
     db.versions.pin(pinned);
 
     let pass = db.wb().pass().expect("a pass");
-    // Version 2 is folded into 3, which the snapshot reads. 4 and 5 each
-    // have a reader that could come between them and the next.
-    assert_eq!((pass.written, pass.held), (3, 1));
-    assert_eq!(db.shape(page(1)), "Bddd");
+    // Version 2 is folded into 3, which the snapshot reads, and version 4
+    // into 5, the latest: no pin is on 4, and none can come to be.
+    assert_eq!((pass.written, pass.held), (2, 2));
+    assert_eq!(db.shape(page(1)), "Bdd");
     let versions: Vec<u64> = db
         .chain(page(1))
         .iter()
         .map(|link| link.version.get())
         .collect();
-    assert_eq!(versions, [1, 3, 4, 5]);
+    assert_eq!(versions, [1, 3, 5]);
     db.check_cold();
 }
 
@@ -104,6 +104,7 @@ fn a_page_that_is_made_again_under_a_freed_id_starts_with_a_base_image() {
     db.versions.pin(old);
     db.commit(&[Op::Free { page: page(5) }]);
     db.commit(&[insert((5, 3), b"new", inline(b"w"))]);
+    db.wb().pass().expect("a pass");
     db.commit(&[hash((5, 3), 2)]);
     let pass = db.wb().pass().expect("a pass");
     assert_eq!(pass.waiting, 0);
@@ -318,6 +319,7 @@ fn a_chain_that_is_over_the_thresholds_is_consolidated() {
         insert((1, 1), b"k", inline(b"v")),
         insert((2, 1), b"k", inline(b"v")),
     ]);
+    db.wb().pass().expect("a pass");
     for round in 0..5u8 {
         db.commit(&[hash((1, 1), round)]);
         db.wb().pass().expect("a pass");

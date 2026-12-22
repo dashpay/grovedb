@@ -193,7 +193,7 @@
 //! | --- | --- |
 //! | is the page's current version and holds a pending value | Places the value if it can (below), and otherwise leaves the page for a later pass. No page version with a pending value reaches a segment (`page-delta.md` PD16): the image is checked, and so is the page at the end of every run. |
 //! | is superseded, and holds a pending value or bytes attached for one | Keeps it in the pool for the readers that can still ask for it ([`BufferPool::hold_for_readers`](crate::cache::BufferPool::hold_for_readers)), and puts its changes into the block of the next version of the page that is written. This is the choice for a superseded version with a pending value (`transactions.md`, choice 25): the version stays in memory, and its value is placed for the version that carries it on. |
-//! | is superseded, and no reader can ask for it: the oldest pin is at or past the version that superseded it | The same: one block for several commits (FL3). A version that a pin can still reach, and that has no pending value and no bytes attached, gets a block of its own. |
+//! | is superseded, and no pin can see it: the commit that superseded it is published, and no pin is on a version from its birth to before that commit's (`transactions.md` PV3, the exact test, on [`Pins::pinned`](crate::alloc::Pins::pinned)) | The same: one block for several commits (FL3). So under a snapshot that is held for long, the versions that are born and superseded after it fold as they do with no snapshot. A version that a pin can see, and that has no pending value and no bytes attached, gets a block of its own. |
 //! | is older than the free link of its page | Nothing. Nothing older than a free link is written back (`page-table.md` T18), and the pool keeps the version until no reader needs it. |
 //! | is of a page that was freed after the pass took the version in hand | Its block may be written, and gets no link. The link is pushed in a page step, and only while the pool still owes that version: a page that was made under an id used before and freed before it had a link has no free link of its own to refuse the block (T18), and its id may name another page by then. |
 //! | is the page's current version, and the pass is a turn of the loop that leaves the page for a later turn | No block ([deferral](#deferral)). A pending value of it is placed and bytes that are attached for no cell are taken off, as for any current version. The versions before it are dealt with as the rows above say. |
@@ -563,7 +563,7 @@
 //! | Bound | Default | What it bounds |
 //! | --- | --- | --- |
 //! | [`max_unwritten`](FlushConfig::max_unwritten) | 4096 | the page versions that wait to be written back, which the pool cannot evict |
-//! | [`max_pending_bytes`](FlushConfig::max_pending_bytes) | 32 MiB | the bytes of pending values that frames hold |
+//! | [`max_pending_bytes`](FlushConfig::max_pending_bytes) | 32 MiB | the bytes of pending values that frames hold for a commit or for their place: those of private copies and of page versions that wait to be written back ([`BufferPool::pending_bytes`](crate::cache::BufferPool::pending_bytes)) |
 //! | [`max_log_held`](FlushConfig::max_log_held) | 256 MiB | the log from the oldest commit that no table checkpoint covers, which is what no log file can be dropped from and what a recovery reads ([`WriteBack::log_held`]) |
 //!
 //! The committer waits for the turns of the background loop
@@ -573,6 +573,20 @@
 //! nothing on ([`Room::Stalled`]): what is left then waits for something
 //! that cannot happen during the wait, such as the end of a transaction
 //! that holds a private copy.
+//!
+//! **No bound counts what a version pin keeps.** A page version that was
+//! superseded with a pending value, or freed before it was written back,
+//! is kept in the pool for the readers that can still see it, and its
+//! value is never placed
+//! ([`BufferPool::held_bytes`](crate::cache::BufferPool::held_bytes)). No
+//! turn lowers those bytes, so no committer waits for them: a pin never
+//! blocks a commit (`transactions.md` PN7). What bounds them is what a pin
+//! can see. The pool keeps such a version only while a pin is on a version
+//! at which it is the page
+//! ([`BufferPool::reclaim`](crate::cache::BufferPool::reclaim)), and that
+//! version was the newest of its page when the pin was taken, with its
+//! value pending then. So for each pinned version they are at most the
+//! pending bytes of that moment, which this bound had counted.
 //!
 //! **Where the committer waits decides what the wait can do.** Before step
 //! 2 of CM3 it holds the copies of its transaction, and what they hold
@@ -725,8 +739,9 @@
 //!
 //! - It does not reclaim the page versions it held for readers:
 //!   [`BufferPool::reclaim`](crate::cache::BufferPool::reclaim) is called
-//!   by whoever knows the pins and the guards. Until then such a version
-//!   counts among the pending bytes.
+//!   by whoever knows the pins and the guards. Such a version counts
+//!   among the pending bytes until a pass has kept it for its readers,
+//!   and not after ([backpressure](#backpressure)).
 //! - It moves no block from one segment to another and deletes no segment
 //!   (STORE-08), and it does not recover ([`crate::recovery`]).
 //! - It does not rescue the blocks of a segment whose sync failed by

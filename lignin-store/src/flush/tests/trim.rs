@@ -250,6 +250,7 @@ fn a_page_that_waits_is_trimmed_each_time_the_version_advances() {
     let second = db.commit(&[hash((1, 1), 3)]);
     db.wb().pass().expect("a pass");
     db.commit(&[hash((1, 1), 4)]);
+    db.wb().pass().expect("a pass");
     let newest = db.commit(&[hash((1, 1), 5)]);
     db.wb().pass().expect("a pass");
     assert_eq!(db.shape(page(1)), "BBBB");

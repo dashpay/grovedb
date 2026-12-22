@@ -459,12 +459,16 @@ fn a_committer_waits_for_room_and_never_for_its_own_copies() {
     assert_eq!(db.wb().wait_for_room().expect("room"), Room::Stalled);
     txn.commit(&[hash((3, 1), 1)]);
     db.wb().place_ready().expect("placed");
-    // The version that was superseded with the value pending is kept for
-    // its readers, with the value's bytes, until whoever keeps the pins
-    // asks the pool to reclaim. Waiting does not help with that either.
-    assert_eq!(db.wb().wait_for_room().expect("room"), Room::Stalled);
-    assert_eq!(db.pool.reclaim(&db.versions), 1);
+    // The version that was superseded with the value pending still waits
+    // to be written back, with the value's bytes. The turn that the
+    // committer waits for keeps it for its readers, and from then on its
+    // bytes are not what a committer waits for: only whoever keeps the
+    // pins makes them go.
+    assert!(!db.wb().has_room());
     assert_eq!(db.wb().wait_for_room().expect("room"), Room::Free);
+    assert_eq!((db.pool.held_bytes(), db.pool.pending_bytes()), (2000, 0));
+    assert_eq!(db.pool.reclaim(&db.versions), 1);
+    assert_eq!(db.pool.held_bytes(), 0);
     db.check_cold();
 }
 

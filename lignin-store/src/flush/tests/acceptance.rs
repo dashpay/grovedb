@@ -175,9 +175,12 @@ fn with_no_runs_allowed_every_block_is_a_base_image() {
         ..FlushConfig::new(Db::SIZE)
     };
     let db = Db::with(config);
-    db.versions.pin(version(0));
+    // An operation that goes on running: no chain is trimmed under it.
+    db.versions.hold_guard();
     db.commit(&[insert((1, 1), b"k", inline(b"v"))]);
+    db.wb().pass().expect("a pass");
     db.commit(&[hash((1, 1), 1)]);
+    db.wb().pass().expect("a pass");
     db.commit(&[hash((1, 1), 2)]);
     db.wb().pass().expect("a pass");
     assert_eq!(db.shape(page(1)), "BBB");

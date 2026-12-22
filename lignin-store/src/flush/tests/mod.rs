@@ -14,6 +14,7 @@ pub(crate) mod handles;
 mod log_files;
 mod measure;
 mod pacing;
+mod pinned;
 pub(crate) mod recover;
 mod recovered;
 mod regroup;
@@ -49,7 +50,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::{
-    alloc::{Epoch, Pins},
+    alloc::{Epoch, Pinned, Pins},
     cache::{BufferPool, OwnerId, PageRef, PoolConfig, PrivateRef},
     load::{LoadBuffers, LoadError, PageLoader, FRAME_FORMAT},
     recovery::{self, RecoveryOptions},
@@ -147,12 +148,15 @@ pub(crate) fn sample_counts(info: Option<&CheckpointInfo>) -> Vec<FileCount> {
         .collect()
 }
 
-/// Who publishes and who pins, for a store with one snapshot at most and
-/// no operation that outlives a call.
+/// Who publishes and who pins, for a store with two snapshots at most and
+/// no operation that outlives a call. It lists its pins
+/// ([`Pins::pinned`]), as the engine's keeper of the pins does.
 #[derive(Debug)]
 pub(crate) struct Versions {
     latest: AtomicU64,
     pin: AtomicU64,
+    /// The version a second snapshot pins, or `u64::MAX`.
+    second: AtomicU64,
     epoch: AtomicU64,
     guards: AtomicU64,
     /// The epoch of an operation guard that a test holds, or `u64::MAX`.
@@ -167,6 +171,7 @@ impl Versions {
         Self {
             latest: AtomicU64::new(0),
             pin: AtomicU64::new(u64::MAX),
+            second: AtomicU64::new(u64::MAX),
             epoch: AtomicU64::new(0),
             guards: AtomicU64::new(0),
             held: AtomicU64::new(u64::MAX),
@@ -215,6 +220,25 @@ impl Versions {
         self.pin.store(u64::MAX, Ordering::SeqCst);
     }
 
+    /// Pins `version` as well, as a second snapshot does.
+    pub(crate) fn pin_second(&self, version: CommitVersion) {
+        self.second.store(version.get(), Ordering::SeqCst);
+    }
+
+    pub(crate) fn unpin_second(&self) {
+        self.second.store(u64::MAX, Ordering::SeqCst);
+    }
+
+    /// The versions a reader can ask for now: the pinned ones and the
+    /// latest, ascending.
+    pub(crate) fn readable(&self) -> Vec<CommitVersion> {
+        let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+        self.pinned(&mut pinned);
+        let mut readable = pinned.below().to_vec();
+        readable.push(pinned.from());
+        readable
+    }
+
     /// How many times write-back read blocks under an operation guard.
     pub(crate) fn guards(&self) -> u64 {
         self.guards.load(Ordering::SeqCst)
@@ -224,7 +248,21 @@ impl Versions {
 impl Pins for Versions {
     fn oldest_pin(&self) -> CommitVersion {
         let latest = self.latest.load(Ordering::SeqCst);
-        version(self.pin.load(Ordering::SeqCst).min(latest))
+        let second = self.second.load(Ordering::SeqCst);
+        version(self.pin.load(Ordering::SeqCst).min(second).min(latest))
+    }
+
+    fn pinned(&self, pinned: &mut Pinned) {
+        // The latest version first, and the pins after it, as for the
+        // oldest pin.
+        let latest = self.latest.load(Ordering::SeqCst);
+        pinned.reset(version(latest));
+        for pin in [&self.pin, &self.second] {
+            let pin = pin.load(Ordering::SeqCst);
+            if pin != u64::MAX {
+                pinned.add(version(pin));
+            }
+        }
     }
 
     fn next_epoch(&self) -> Epoch {
@@ -1181,8 +1219,8 @@ impl Db {
         self.begin().commit(ops)
     }
 
-    /// Checks every version from the oldest a reader can ask for to the
-    /// latest, as a reader gets it through this store's pool.
+    /// Checks every version that a reader can ask for, the pinned ones and
+    /// the latest, as a reader gets it through this store's pool.
     pub(crate) fn check_warm(&self) {
         self.check(&self.pool, false);
     }
@@ -1198,8 +1236,7 @@ impl Db {
         let model = self.model.lock().expect("the model");
         let loader = self.loader(pool);
         let mut buffers = LoadBuffers::new();
-        let oldest = self.versions.oldest_pin().get();
-        for at in (oldest..=self.latest().get()).map(version) {
+        for at in self.versions.readable() {
             for &id in model.pages.keys() {
                 let expected = model.at(id, at);
                 match loader.get(id, at, &mut buffers) {

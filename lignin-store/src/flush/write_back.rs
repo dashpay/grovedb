@@ -20,7 +20,7 @@ use super::{
     state::{lock, Changes, Files, FlushState, Rested, Untrimmed},
 };
 use crate::{
-    alloc::Pins,
+    alloc::{Pinned, Pins},
     cache::{BufferPool, CacheError, PageRef},
     load::FRAME_FORMAT,
     segment::{BlockLocation, ManifestStore, SegmentStore, SegmentStoreError, SegmentWriter},
@@ -206,7 +206,8 @@ enum Form {
 /// What a pass carries from page to page.
 pub(super) struct Round {
     pass: Pass,
-    oldest_pin: CommitVersion,
+    /// The versions that pins were on when the pass began.
+    pinned: Pinned,
     /// Whether the values of a page are still regrouped in this pass.
     regroups: bool,
     /// How many pages the pass may leave for a later one.
@@ -667,9 +668,11 @@ impl<'s> WriteBack<'s> {
     /// it did even if it ended with an error.
     pub(super) fn pass_through(&self, leave: usize) -> (Pass, Result<(), FlushError>) {
         let mut files = lock(&self.state.files);
+        let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+        self.stores.versions.pinned(&mut pinned);
         let mut round = Round {
             pass: Pass::default(),
-            oldest_pin: self.stores.versions.oldest_pin(),
+            pinned,
             regroups: self.stores.page_values.is_some(),
             leave,
             deferred: BTreeSet::new(),
@@ -858,8 +861,11 @@ impl<'s> WriteBack<'s> {
                     return Ok(None);
                 }
             } else {
+                // No pin can see it (`transactions.md` PV3, the exact
+                // test): the commit that superseded it is published, and
+                // no pin is on a version at which it is the page.
                 let successor = look.frames.get(index + 1).map(PageRef::born);
-                let unneeded = successor.is_some_and(|next| round.oldest_pin >= next);
+                let unneeded = successor.is_some_and(|next| !round.pinned.sees(born, Some(next)));
                 if pending || attached || unneeded {
                     match self.hold(page, frame)? {
                         Held::Kept => {

@@ -67,13 +67,21 @@ impl Tick {
 
 impl WriteBack<'_> {
     /// Whether write-back is within its bounds: no more page versions wait
-    /// to be written back, no more bytes of pending values are held in
-    /// frames, and no more log is held ([`Self::log_held`]), than the
+    /// to be written back, no more bytes of pending values wait in frames
+    /// for a commit or for their place
+    /// ([`BufferPool::pending_bytes`](crate::cache::BufferPool::pending_bytes)),
+    /// and no more log is held ([`Self::log_held`]), than the
     /// configuration allows.
+    ///
+    /// **The values of page versions that are kept for readers are not
+    /// counted** ([`BufferPool::held_bytes`](crate::cache::BufferPool::held_bytes)).
+    /// No turn of write-back lowers them: they go when no pin can see
+    /// their page versions any more, and a committer is made to wait only
+    /// for what can happen while it waits (`transactions.md` FL5, PN7).
     pub fn has_room(&self) -> bool {
         let config = &self.state.config;
         self.state.owed.load(Ordering::Relaxed) <= config.max_unwritten
-            && self.stores.pool.attached_bytes() <= config.max_pending_bytes
+            && self.stores.pool.pending_bytes() <= config.max_pending_bytes
             && self.log_held() <= config.max_log_held
     }
 
