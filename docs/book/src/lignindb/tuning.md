@@ -177,9 +177,14 @@ worst, and the store to 1.6 to 1.9 GB where a paced churn holds it under
 the store during a resync or a bulk load of large values. What a burst
 of commits frees faster than the cleaner moves shows until it has caught
 up. A snapshot that is kept holds what its version reads of what was
-changed or freed after it was taken, which is no more than the store held
-then: a page as it was, and the value-log files its values are in. What
-is written and replaced again while it is kept is not held for it. A
+changed or freed after it was taken: a page as it was, and the value-log
+files its values are in. The pages are no more than the store held then.
+The value-log files are those of then and those written soon after,
+while regroupings and the cleaner still move values of pages that no
+commit has changed since: under a paced churn of a million documents
+the files kept for a snapshot came to 1.6 to 1.8 times the value log of
+the moment it was taken, and stopped growing after 16 minutes. What is
+written and replaced again after that is not held for it. A
 checkpoint that is kept holds the files it links, whatever the cleaner's
 settings
 ([backup and full disk](backup-and-full-disk.md#space-that-does-not-come-back)).
