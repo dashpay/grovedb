@@ -13,6 +13,7 @@
 use lignin_store::flush::FlushConfig;
 
 use super::*;
+use crate::snapshot::Snapshot;
 
 const SUBTREE: u8 = 1;
 
@@ -232,6 +233,130 @@ fn pages_made_and_freed_under_a_held_snapshot_stay_in_no_frame() {
     drop(opened);
     drop(operation);
     drop(snapshot);
+    held.close().expect("closed");
+    free.close().expect("closed");
+}
+
+/// Turns of write-back until nothing waits to be written or placed, and
+/// then passes of the cleaner: the state a store comes to at rest.
+fn settled(db: &Db) {
+    crate::db::with_page_values(&db.shared, |write_back| {
+        for turn in 0.. {
+            write_back.tick().expect("a turn of write-back");
+            let watch = db.stats().store.watch;
+            if watch.unwritten == 0 && watch.pending_value_bytes == 0 {
+                break;
+            }
+            assert!(turn < 50, "write-back stands still: {}", db.stats());
+        }
+    });
+    for _ in 0..3 {
+        db.clean().expect("a turn of the cleaner");
+    }
+}
+
+/// Gives each of `records` records of the subtree the value of `round`,
+/// of `len` bytes, in commits of 50 records.
+fn rewrite(db: &Db, round: u64, records: u64, len: usize) {
+    for first in (0..records).step_by(50) {
+        let puts: Vec<(Vec<u8>, Vec<u8>)> = (first..records.min(first + 50))
+            .map(|record| (record_key(record), bytes(round * 10_000 + record, len)))
+            .collect();
+        let puts: Vec<RecordWrite<'_>> = (puts.iter())
+            .map(|(key, value)| RecordWrite::put(Column::Aux, subtree(SUBTREE), key, value))
+            .collect();
+        write(db, &puts);
+    }
+}
+
+fn record_key(record: u64) -> Vec<u8> {
+    format!("record{record:05}").into_bytes()
+}
+
+/// What a snapshot reads of the records `records`: each must have the
+/// value that `round` gave it.
+fn reads(snapshot: &Snapshot<'_>, round: u64, records: &[u64], len: usize) {
+    let operation = snapshot.operation();
+    let opened = operation.open(subtree(SUBTREE)).expect("a read");
+    let opened = opened.expect("the subtree was entered");
+    for &record in records {
+        let mut value = Vec::new();
+        assert!(opened
+            .get(Column::Aux, &record_key(record), &mut value)
+            .expect("a read"));
+        assert_eq!(
+            value,
+            bytes(round * 10_000 + record, len),
+            "record {record}"
+        );
+    }
+}
+
+/// Every record of the subtree is written anew, round after round, and
+/// the store comes to rest after each round. A snapshot that is held from
+/// before the first round keeps the blocks of its own version, which is
+/// no more than the store held when it was taken. The page versions of
+/// the rounds between it and the latest are trimmed out of their chains
+/// as they are with no snapshot, so what the snapshot keeps is the same
+/// after the last round as after the first, and what the latest version
+/// reads takes the bytes it takes with no snapshot (`page-table.md` T11).
+#[test]
+fn a_held_snapshot_keeps_the_blocks_of_its_version_and_of_none_after_it() {
+    const RECORDS: u64 = 600;
+    const LEN: usize = 200;
+    let (with, without) = (temp(), temp());
+    let held = at_rest(with.path(), 16 << 20, 32 << 20);
+    let free = at_rest(without.path(), 16 << 20, 32 << 20);
+    for db in [&held, &free] {
+        rewrite(db, 0, RECORDS, LEN);
+        settled(db);
+    }
+    let (taken_at, _) = held.space().expect("the space");
+    assert_eq!(taken_at.pinned_bytes(), 0);
+    let links_at_rest = held.shared.store.table.links();
+    assert_eq!(links_at_rest, free.shared.store.table.links());
+    let snapshot = held.snapshot();
+
+    let mut kept = Vec::new();
+    for round in 1..=6 {
+        for db in [&held, &free] {
+            rewrite(db, round, RECORDS, LEN);
+            settled(db);
+        }
+        let (under, _) = held.space().expect("the space");
+        let (beside, _) = free.space().expect("the space");
+        assert_eq!(beside.pinned_bytes(), 0, "round {round}");
+        assert_eq!(
+            under.live_bytes() - under.pinned_bytes(),
+            beside.live_bytes(),
+            "round {round}: what the latest version reads, with the snapshot and without"
+        );
+        assert!(
+            under.pinned_bytes() <= taken_at.live_bytes(),
+            "round {round}: {} bytes are kept for a snapshot of a store of {}",
+            under.pinned_bytes(),
+            taken_at.live_bytes()
+        );
+        let links = held.shared.store.table.links();
+        assert_eq!(free.shared.store.table.links(), links_at_rest);
+        kept.push((under.pinned_bytes(), links - links_at_rest));
+    }
+    // Every leaf changed in the first round, and from then on the
+    // snapshot keeps the same blocks and the same links.
+    let (bytes_kept, links_kept) = kept[0];
+    assert!(bytes_kept > 0 && links_kept > 0, "{kept:?}");
+    assert!(kept.iter().all(|round| *round == kept[0]), "{kept:?}");
+    reads(&snapshot, 0, &[0, 299, RECORDS - 1], LEN);
+
+    // With the snapshot gone the cleaner trims what it kept, and the two
+    // stores hold the same.
+    drop(snapshot);
+    settled(&held);
+    let (under, _) = held.space().expect("the space");
+    let (beside, _) = free.space().expect("the space");
+    assert_eq!(under.pinned_bytes(), 0);
+    assert_eq!(under.live_bytes(), beside.live_bytes());
+    assert_eq!(held.shared.store.table.links(), links_at_rest);
     held.close().expect("closed");
     free.close().expect("closed");
 }
