@@ -206,6 +206,13 @@ fn the_candidate_answers_as_the_reference_does() {
         }
         assert_eq!(summary.progress.cases, CASES_OF_A_VERSION);
         assert_eq!(summary.first_cut_short, None);
+        // Every case that ended at an answer of a family is listed by its
+        // seed, whatever the family.
+        let listed = summary
+            .apart
+            .iter()
+            .filter(|(family, ..)| family.ends_a_case());
+        assert_eq!(listed.count() as u64, tally.ended, "grove version {number}");
         cases += summary.progress.cases;
         steps += tally.steps;
         proofs += tally.proofs;
@@ -239,9 +246,10 @@ fn two_cases_reported_for_a_column_shown_twice_run_alike_to_their_end() {
     };
 
     let scratch = scratch();
-    let shape = Shape::default()
+    let mut shape = Shape::default()
         .for_grove_version(4)
         .expect("a grove version");
+    shape.keeps_the_put_contract = false;
     for seed in [0x6eb9_0601_2079_bb8a_u64, 0x1aeb_7a21_f504_221b] {
         let case = Case::generate(seed, &shape);
         let moves = |op: &lignin_testkit::workload::Op| {
@@ -307,6 +315,7 @@ fn a_tree_made_again_before_the_drain_of_its_flat_drop_ends_the_case_for_its_fam
         .for_grove_version(4)
         .expect("a grove version");
     shape.scenes = 0;
+    shape.keeps_the_put_contract = false;
     let case = Case::generate(0x9c66_50fd_c2d8_568e, &shape);
     let ran = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -681,9 +690,10 @@ fn an_indexed_tree_over_an_indexed_tree_ends_the_case_for_its_family() {
         (2, 0x837d_de9f_e613_4f53_u64, 234),
         (3, 0xfe7c_8837_0e0d_d536, 319),
     ] {
-        let shape = Shape::default()
+        let mut shape = Shape::default()
             .for_grove_version(version)
             .expect("a grove version");
+        shape.keeps_the_put_contract = false;
         let case = Case::generate(seed, &shape);
         let ran = std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -790,9 +800,10 @@ fn a_proof_of_a_tree_made_again_before_the_drain_ends_the_case_counted_apart() {
         })
         .expect("the run")
     };
-    let shape = Shape::default()
+    let mut shape = Shape::default()
         .for_grove_version(5)
         .expect("a grove version");
+    shape.keeps_the_put_contract = false;
     let seed = 0x3d7d_3d53_98d4_88dc;
     let case = Case::generate(seed, &shape);
     let ran = on_both(&case);
@@ -881,9 +892,10 @@ fn an_insert_known_not_to_replace_over_an_indexed_tree_ends_the_case_counted_apa
     };
 
     let scratch = scratch();
-    let shape = Shape::default()
+    let mut shape = Shape::default()
         .for_grove_version(4)
         .expect("a grove version");
+    shape.keeps_the_put_contract = false;
     let seed = 0xb444_9622_848f_067e;
     let case = Case::generate(seed, &shape);
     let ran = std::thread::scope(|scope| {
@@ -2281,6 +2293,7 @@ fn a_partial_batch_into_full_tree_pages_is_answered_alike() {
         .for_grove_version(5)
         .expect("a grove version");
     shape.scenes = 0;
+    shape.keeps_the_put_contract = false;
     let case = Case::generate(0x2de2_9de8_f6fb_659c, &shape);
     assert_eq!(
         case.digest(),
@@ -2308,4 +2321,444 @@ fn a_partial_batch_into_full_tree_pages_is_answered_alike() {
     assert_eq!(run.tally.families.answers, [0; 12]);
     assert_eq!(run.tally.families.stored, [0; 12]);
     assert!(run.passed_costs.is_empty());
+}
+
+/// A history at a place of each family that has one, after which RocksDB
+/// holds records under the prefix of a tree there and LigninDB holds
+/// none, and two ends of it: a raw query of the tree, which the engines
+/// answer differently in its rows and its cost, and the delete of the one
+/// element of the tree by `delete_operations_for_delete_up_tree_while_empty`,
+/// applied as a batch, which goes on up the tree while the trees it
+/// leaves are empty. RocksDB finds its records under the tree's prefix
+/// and deletes the element alone; LigninDB finds the tree empty and
+/// deletes it as well, so the two answer the write with another count and
+/// another root hash after it.
+///
+/// The read is of the family: below a plain delete it is passed over and
+/// the case runs to its end, and at a place of the other three the case
+/// ends at it, counted for the family. The write is of none: the run ends
+/// there as a divergence that names the family of the place. An element
+/// written over a tree and a plain delete are on every grove version; a
+/// flat drop is on grove versions 4 and 5, and both engines refuse it on
+/// the others.
+#[test]
+fn a_root_hash_that_differs_after_a_write_at_a_place_of_any_family_ends_the_run() {
+    use lignin_testkit::{
+        diff::{Case, Family},
+        workload::{BatchOp, Op, Query, QueryItem, Read, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let top = |key: &[u8]| {
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: key.to_vec(),
+            element: grovedb::Element::empty_tree(),
+        })
+    };
+    let drop = |at: &[&[u8]], key: &[u8]| {
+        Op::Write(Write::DropFlat {
+            path: path(at),
+            key: key.to_vec(),
+        })
+    };
+    let tree = grovedb::Element::empty_tree;
+    let item = || grovedb::Element::new_item(vec![5; 4]);
+    let range = |at: &[&[u8]]| {
+        Op::Read(Read::Query(Query {
+            path: path(at),
+            items: vec![QueryItem::RangeFull],
+            subquery_path: None,
+            subquery_all: false,
+            limit: None,
+            left_to_right: true,
+            raw: true,
+        }))
+    };
+    let has = |at: &[&[u8]], key: &[u8]| {
+        Op::Read(Read::HasRaw {
+            path: path(at),
+            key: key.to_vec(),
+        })
+    };
+    let up = |at: &[&[u8]], key: &[u8], stop: u16| {
+        Op::Write(Write::DeleteUpTree {
+            path: path(at),
+            key: key.to_vec(),
+            stop_path_height: Some(stop),
+            built: true,
+        })
+    };
+    let written_over = vec![
+        top(b"p"),
+        put(&[b"p"], b"t", tree()),
+        put(&[b"p", b"t"], &[1], tree()),
+        put(&[b"p", b"t", &[1]], b"k", item()),
+        Op::Commit,
+        // An empty tree over the tree that holds an element.
+        put(&[b"p", b"t"], &[1], tree()),
+        Op::Commit,
+        put(&[b"p", b"t", &[1]], b"new", item()),
+        Op::Commit,
+    ];
+    let below_a_flat_drop = vec![
+        top(b"a"),
+        put(&[b"a"], b"t", tree()),
+        put(&[b"a", b"t"], b"c", tree()),
+        put(&[b"a", b"t", b"c"], b"k", item()),
+        Op::Commit,
+        // Dropped flat while it holds a tree, and drained.
+        drop(&[b"a"], b"t"),
+        Op::Commit,
+        Op::FlushPendingDrops,
+        Op::Commit,
+        put(&[b"a"], b"t", tree()),
+        put(&[b"a", b"t"], b"c", tree()),
+        put(&[b"a", b"t", b"c"], b"new", item()),
+        Op::Commit,
+    ];
+    let dropped_tree = vec![
+        top(b"a"),
+        put(&[b"a"], b"t", tree()),
+        put(&[b"a", b"t"], b"k", item()),
+        Op::Commit,
+        drop(&[b"a"], b"t"),
+        Op::Commit,
+        // Made again before any drain.
+        put(&[b"a"], b"t", tree()),
+        put(&[b"a", b"t"], b"new", item()),
+    ];
+    let below_a_plain_delete = vec![
+        top(b"p"),
+        Op::Batch(vec![
+            BatchOp::InsertOrReplace {
+                path: path(&[b"p"]),
+                key: b"t".to_vec(),
+                element: tree(),
+            },
+            BatchOp::InsertOrReplace {
+                path: path(&[b"p", b"t"]),
+                key: vec![1],
+                element: item(),
+            },
+        ]),
+        Op::Commit,
+        Op::Batch(vec![BatchOp::Delete {
+            path: path(&[b"p"]),
+            key: b"t".to_vec(),
+        }]),
+        Op::Commit,
+        put(&[b"p"], b"t", tree()),
+        put(&[b"p", b"t"], b"new", item()),
+        Op::Commit,
+    ];
+    let histories = [
+        (
+            Family::WrittenOver,
+            written_over,
+            range(&[b"p", b"t", &[1]]),
+            up(&[b"p", b"t", &[1]], b"new", 1),
+            1,
+        ),
+        (
+            Family::BelowFlatDrop,
+            below_a_flat_drop,
+            range(&[b"a", b"t", b"c"]),
+            up(&[b"a", b"t", b"c"], b"new", 1),
+            4,
+        ),
+        (
+            Family::DroppedTree,
+            dropped_tree,
+            range(&[b"a", b"t"]),
+            up(&[b"a", b"t"], b"new", 0),
+            4,
+        ),
+        (
+            Family::BelowPlainDelete,
+            below_a_plain_delete,
+            has(&[b"p", b"t"], &[1]),
+            up(&[b"p", b"t"], b"new", 0),
+            1,
+        ),
+    ];
+    for (family, history, read, write, first_version) in histories {
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            let number = number + 1;
+            if number < first_version {
+                continue;
+            }
+            let what = format!("{family:?} on grove version {number}");
+            let at = history.len();
+            let mut reads = history.clone();
+            reads.push(read.clone());
+            let case = Case::of(31, grove_version, reads);
+            let run = ran(&case);
+            if let Some(divergence) = &run.divergence {
+                let report = divergence.report(&case, "RocksDB", "LigninDB");
+                panic!("{what}:\n{}", report.join("\n"));
+            }
+            assert!(
+                run.failed_steps.is_empty(),
+                "{what}: {:?}",
+                run.failed_steps
+            );
+            assert_eq!(run.tally.families.answers_of(family), 1, "{what}");
+            if family == Family::BelowPlainDelete {
+                assert_eq!(run.ended_at, None, "{what}");
+                assert_eq!(run.tally.steps as usize, at + 1, "{what}");
+            } else {
+                assert_eq!(run.ended_at, Some(family), "{what}");
+                let ended = run.ended_with.as_ref().expect("the answers it ended with");
+                assert_eq!((ended.step, ended.family), (at, Some(family)), "{what}");
+                let of_the_read = [Part::Result, Part::Error, Part::Cost];
+                assert!(ended.parts.contains(&Part::Result), "{what}: {ended:?}");
+                assert!(
+                    ended.parts.iter().all(|part| of_the_read.contains(part)),
+                    "{what}: {ended:?}"
+                );
+                assert_eq!(
+                    run.tally.families.answer_seed.iter().flatten().count(),
+                    1,
+                    "{what}"
+                );
+            }
+
+            let mut writes = history.clone();
+            writes.push(write.clone());
+            let case = Case::of(37, grove_version, writes);
+            let run = ran(&case);
+            let divergence = run.divergence.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "{what}: the write ran alike, or ended at {:?}",
+                    run.ended_at
+                )
+            });
+            assert_eq!(run.ended_at, None, "{what}");
+            assert_eq!(divergence.step, at, "{what}");
+            assert_eq!(divergence.family, Some(family), "{what}");
+            for part in [Part::Result, Part::RootHash] {
+                assert!(divergence.parts.contains(&part), "{what}: {divergence:?}");
+            }
+            let report = divergence.report(&case, "RocksDB", "LigninDB");
+            let place = format!("at a place of the open difference: {}", family.name());
+            assert!(report[0].ends_with(&place), "{what}: {}", report[0]);
+            assert_eq!(run.tally.families.answers_of(family), 0, "{what}");
+        }
+    }
+}
+
+/// A batch of plain deletes that LigninDB refuses at a record a plain
+/// delete left, which RocksDB holds as a tree, and that RocksDB refuses
+/// further on, where another subtree of the batch is as deep. On grove
+/// versions 1 to 3 the batch opens the subtrees of its deepest level
+/// first, in the order of their paths. In the two cases of those
+/// versions the subtree under the kept record is the first of them whose
+/// element LigninDB does not hold as a tree: the refusal is passed over
+/// for its family and the case goes on. On grove versions 4 and 5 the
+/// batch looks at its operations in the order they are listed, and in
+/// the case of grove version 5 the subtree under the kept record is not
+/// that of the first: no rule holds the refusal, and the run ends there
+/// as a divergence in the cost alone. Each case is generated as it was
+/// found, without the contract of a put.
+#[test]
+fn a_batch_of_plain_deletes_refused_under_a_kept_record_beside_a_subtree_as_deep() {
+    use lignin_testkit::{
+        diff::{run, Case, Family, Part, Stored},
+        golden::run::STACK_BYTES,
+        workload::{BatchOp, Op},
+    };
+
+    let scratch = scratch();
+    let only_plain_deletes = |op: &Op| {
+        matches!(op, Op::Batch(_) | Op::FlagsBatch(_))
+            && op
+                .batch_ops()
+                .all(|op| matches!(op, BatchOp::Delete { .. }))
+    };
+    let refused_with_invalid_path =
+        |lines: &[String]| lines.iter().any(|line| line == "failed InvalidPath");
+    for (version, seed) in [
+        (2, 0xd589_89a4_8ca4_e070_u64),
+        (3, 0x62aa_4864_d9c2_b9d3),
+        (5, 0x32fa_dc4d_cfc7_3754),
+    ] {
+        let mut shape = Shape::default()
+            .for_grove_version(version)
+            .expect("a grove version");
+        shape.keeps_the_put_contract = false;
+        let case = Case::generate(seed, &shape);
+        let ran = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    run(
+                        &case,
+                        &Side::<Reference>::of("RocksDB"),
+                        &Side::<Candidate>::of("LigninDB"),
+                        scratch.path(),
+                        Stored::Every(32),
+                        &|| false,
+                    )
+                })
+                .expect("a thread")
+                .join()
+                .expect("the case runs")
+        })
+        .expect("the run");
+        let what = format!("{seed:#x} on grove version {version}");
+        let shown = |divergence: &lignin_testkit::diff::Divergence| {
+            divergence.report(&case, "RocksDB", "LigninDB").join("\n")
+        };
+        for passed in &ran.passed_refusals {
+            println!("{what}: passed over\n{}", shown(passed));
+        }
+        if version <= 3 {
+            if let Some(divergence) = &ran.divergence {
+                panic!("{what}:\n{}", shown(divergence));
+            }
+            assert_eq!(ran.cut_short, None, "{what}");
+            let refusals: Vec<usize> = (ran.passed_refusals.iter())
+                .filter(|passed| only_plain_deletes(&case.ops[passed.step]))
+                .filter(|passed| {
+                    refused_with_invalid_path(&passed.reference)
+                        && refused_with_invalid_path(&passed.candidate)
+                })
+                .map(|passed| passed.step)
+                .collect();
+            assert!(!refusals.is_empty(), "{what}");
+            // The case goes on after the refusal: to its end, or to an
+            // answer of a family at which a case ends.
+            if let Some(ended) = &ran.ended_with {
+                assert!(
+                    refusals.iter().all(|at| *at < ended.step),
+                    "{what}: {ended:?}"
+                );
+                println!(
+                    "{what}: ended at step {} for {:?}",
+                    ended.step, ran.ended_at
+                );
+            }
+            assert!(
+                ran.tally
+                    .families
+                    .answers_of(Family::RefusedBelowPlainDelete)
+                    >= 1,
+                "{what}"
+            );
+        } else {
+            let divergence = ran.divergence.as_ref().expect("a divergence");
+            let report = shown(divergence);
+            assert!(
+                only_plain_deletes(&case.ops[divergence.step]),
+                "{what}:\n{report}"
+            );
+            assert_eq!(divergence.parts, [Part::Cost], "{what}:\n{report}");
+            assert!(
+                refused_with_invalid_path(&divergence.reference),
+                "{what}:\n{report}"
+            );
+            assert!(
+                refused_with_invalid_path(&divergence.candidate),
+                "{what}:\n{report}"
+            );
+            println!("{what}: no rule holds it\n{report}");
+        }
+    }
+}
+
+/// A case that keeps the contract of a put, as a generated case does by
+/// default, leaves out on both engines an insert known not to replace at
+/// a key that holds an element and an element put over a tree that holds
+/// elements. The history after which the write at a place of an element
+/// written over a tree differs then makes no such place: the engines
+/// answer every operation alike, the write as well, and what they store
+/// is the same after each. The same history that does not keep it ends
+/// as a divergence at the write.
+#[test]
+fn a_case_that_keeps_the_contract_of_a_put_leaves_out_a_put_over_a_tree_that_holds_elements() {
+    use lignin_testkit::{
+        diff::{Case, Family},
+        workload::{BatchOp, Op, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let tree = grovedb::Element::empty_tree;
+    let item = || grovedb::Element::new_item(vec![5; 4]);
+    let history = vec![
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: b"p".to_vec(),
+            element: tree(),
+        }),
+        put(&[b"p"], b"t", tree()),
+        put(&[b"p", b"t"], &[1], tree()),
+        put(&[b"p", b"t", &[1]], b"k", item()),
+        Op::Commit,
+        // An insert known not to replace, at a key that holds a tree.
+        Op::Batch(vec![BatchOp::InsertOnly {
+            path: path(&[b"p", b"t"]),
+            key: vec![1],
+            element: item(),
+        }]),
+        // An empty tree over the tree that holds an element.
+        put(&[b"p", b"t"], &[1], tree()),
+        Op::Commit,
+        put(&[b"p", b"t", &[1]], b"new", item()),
+        Op::Commit,
+        Op::Write(Write::DeleteUpTree {
+            path: path(&[b"p", b"t", &[1]]),
+            key: b"new".to_vec(),
+            stop_path_height: Some(1),
+            built: true,
+        }),
+        Op::Commit,
+    ];
+    let write = history.len() - 2;
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let kept = Case::of(41, grove_version, history.clone()).keeping_the_put_contract(true);
+        let run = ran(&kept);
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(&kept, "RocksDB", "LigninDB");
+            panic!("grove version {number}:\n{}", report.join("\n"));
+        }
+        assert_eq!(run.tally.left_out, 2, "{number}");
+        assert_eq!(run.tally.steps as usize, history.len() - 2, "{number}");
+        assert!(
+            run.failed_steps.is_empty(),
+            "{number}: {:?}",
+            run.failed_steps
+        );
+        assert_eq!(run.ended_at, None, "{number}");
+        assert_eq!(run.tally.families.answers, [0; 12], "{number}");
+        assert_eq!(run.tally.families.stored, [0; 12], "{number}");
+
+        let broken = Case::of(43, grove_version, history.clone());
+        let run = ran(&broken);
+        let divergence = run.divergence.as_ref().unwrap_or_else(|| {
+            panic!("grove version {number}: the case that breaks the contract ran alike")
+        });
+        assert_eq!(run.tally.left_out, 0, "{number}");
+        assert_eq!(divergence.step, write, "{number}");
+        assert_eq!(divergence.family, Some(Family::WrittenOver), "{number}");
+    }
 }

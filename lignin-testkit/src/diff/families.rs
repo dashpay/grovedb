@@ -6,11 +6,19 @@
 //! drops a subtree with its element, and refuses a write that would put
 //! such records to use. Such histories are ruled as stated differences,
 //! and are no defect of an engine. Each is a [`Family`]. Four have a rule
-//! that is a path:
+//! that is a path, and of an answer each has a read alone, by its result,
+//! its error and its cost ([`Known::family_of_answer`]): a read changes
+//! nothing, and takes the records under a prefix as they are. A write
+//! that names a place of one of the four is compared as anywhere else: a
+//! difference in its result, its error or its cost, in the root hash
+//! after it, or a write that one engine takes and the other refuses, ends
+//! the run, but for the kinds of a write that are counted apart below.
 //!
 //! - [`Family::WrittenOver`]: an element was put over a tree that held
 //!   elements. The family is the subtree of that tree, and every subtree
-//!   below it.
+//!   below it. A case that keeps the contract of a put, as a generated
+//!   case does by default, leaves out every operation that would make
+//!   such a place ([`breaks_the_put_contract`]).
 //! - [`Family::BelowFlatDrop`]: a tree was dropped flat. Where it held a
 //!   tree, against its caller's word, the engines differ below it. The
 //!   family is every subtree below a tree that was dropped flat, and not
@@ -31,20 +39,18 @@
 //!   tree that held elements, which a plain delete does not look at, and
 //!   RocksDB kept a record under the tree's path. The family is the
 //!   subtree at that path and every subtree below it, also once a tree
-//!   is made at the path again. It is the narrowest of the four: of an
-//!   answer it has a read alone, and of a read its result, its error and
-//!   its cost ([`Known::family_of_answer`]). The read is one of a
-//!   subtree at such a place: a read of one key by the subtree it reads
-//!   in, so that a read of the removed tree's own element in the tree
-//!   above is none, and a query by its own subtree and those below that
-//!   it reads. A read that returns a proof or the root of an append-only
-//!   tree as its result is none either, and a difference in it ends
-//!   the run. A read that is of the family ends no case: it is counted
-//!   and passed over, for a read changes nothing, and the case goes on
-//!   to the tree that is made again and the writes into it. A write
-//!   that names such a place, the root hash after it, and a proof with
-//!   its cost are compared as anywhere else, and a difference there
-//!   ends the run, but for the three kinds of a write below.
+//!   is made at the path again. It is the narrowest of the four: the
+//!   read is one of a subtree at such a place: a read of one key by the
+//!   subtree it reads in, so that a read of the removed tree's own
+//!   element in the tree above is none, and a query by its own subtree
+//!   and those below that it reads. A read that is of the family ends no
+//!   case: it is counted and passed over, and the case goes on to the
+//!   tree that is made again and the writes into it.
+//!
+//! Of the four, a read that returns a proof or the root of an append-only
+//! tree as its result is of none, and neither is a read whose proof, or
+//! the cost of its proof, differs: a difference in it ends the run, but
+//! for the kind of a proof that is counted apart below.
 //!
 //! Of the family of a dropped tree one more kind of a step is counted
 //! apart, by the owner's ruling D-348, of an answer alone:
@@ -102,12 +108,13 @@
 //!   every other is the subtree a removed tree was in, with what the
 //!   caller of a partial batch adds among them; or, for a batch of
 //!   plain deletes that also writes elsewhere: the subtree that the
-//!   batch opens first (on grove versions 1 to 3 its deepest, alone at
-//!   its depth; from grove version 4 on that of the operation listed
-//!   first, in a case that has met no element with backward
-//!   references) is under a
-//!   record that a plain delete left, which the reference holds as a
-//!   tree that keeps a Merk and LigninDB does not hold
+//!   batch cannot open first on the candidate (on grove versions 1 to
+//!   3 the first of its deepest level, in the order of paths, whose
+//!   element the candidate does not hold as a tree; from grove version
+//!   4 on that of the operation listed first, in a case that has met
+//!   no element with backward references) is under a record that a
+//!   plain delete left, which the reference holds as a tree that keeps
+//!   a Merk and LigninDB does not hold
 //!   ([`Known::under_a_left_record`]); both answers are `InvalidPath`;
 //!   LigninDB's remark is GroveDB's words for no element above that
 //!   subtree and the reference's is the same words for a path that
@@ -216,10 +223,8 @@
 //!   it that keeps a Merk, not under a tree of flat records. The
 //!   outcome, the bytes added, replaced and removed and the root hash
 //!   are compared, and the hash calls within that bound. A cost that
-//!   differs otherwise in a write that both engines take ends the run,
-//!   or, where the first of the places the write names that is of a
-//!   family is one of the first three families' ([`Known::family_of_answer`]
-//!   asks of that one place alone), the case.
+//!   differs otherwise in a write that both engines take ends the run, at
+//!   a place of a family as anywhere else.
 //!
 //! Three have no place, and are of an answer alone:
 //!
@@ -280,13 +285,14 @@
 //!   compared. Where the two engines hold different records there, the
 //!   case counts the difference for the family and goes on.
 //! - **An answer.** A result, an error, a cost, a root hash and a proof
-//!   are compared at every step, also of a family. Where they differ at an
-//!   operation that names a place of a family, the case ends there, is
-//!   counted for the family, and is no divergence of the run. They differ
-//!   there because the read takes the records under a prefix as they are.
-//!   Below a plain delete that holds for a read alone, where the engines
-//!   differ in its result, its error or its cost and in nothing else,
-//!   and the case does not end: the read is counted and passed over.
+//!   are compared at every step, also of a family. Where a read that
+//!   names a place of a family differs in its result, its error or its
+//!   cost and in nothing else, the case ends there, is counted for the
+//!   family with its seed, and is no divergence of the run; below a plain
+//!   delete the case does not end, and the read is counted and passed
+//!   over. A write that names such a place and differs in any part ends
+//!   the run, and the divergence names the family of the place
+//!   ([`Divergence::family`](super::pair::Divergence::family)).
 //!   A query names the subtree it is of and every subtree below it that
 //!   it reads: one under a key its items select, where the branch of that
 //!   key has a subquery path or a subquery to go down by, and so on down
@@ -306,7 +312,9 @@
 //! reference took such a put, for that of the root-key record those in
 //! which both engines took such a delete, those with a stored
 //! difference passed over and those ended at an answer, and for the last
-//! two the seed of one such case.
+//! two the seed of one such case. A fuzzing run lists every case that
+//! ended at an answer of a family by its seed and step
+//! ([`Summary::apart`](super::fuzz::Summary::apart)).
 
 use std::collections::BTreeSet;
 
@@ -758,6 +766,89 @@ fn refuses_for_the_root_key_left_behind(remark: &str) -> bool {
         Some(record != Some(root) && rest == REFUSAL_OF_A_ROOT_KEY_LEFT_BEHIND)
     };
     parsed().unwrap_or(false)
+}
+
+/// Whether `read` returns a proof or the root of an append-only tree as
+/// its result: an answer that differs there differs in a hash, which no
+/// family holds.
+fn returns_a_proof_or_a_root(read: &Read) -> bool {
+    matches!(
+        read,
+        Read::Prove(_)
+            | Read::Tree {
+                read: TreeRead::MmrRootHash | TreeRead::DenseRootHash | TreeRead::CommitmentAnchor,
+                ..
+            }
+    )
+}
+
+/// Whether `op` breaks the contract that a caller of GroveDB keeps of a
+/// put ([`Case::keeps_the_put_contract`](super::case::Case)), as the
+/// grove of `db` stands in `transaction`, before the operation: it lists
+/// an insert known not to replace (`InsertOnly`) at a key under which an
+/// element is read, or it puts an element over a tree that is read as
+/// holding an element, by a direct insert, an insert made where the
+/// element differs from the one read there, a put of a batch made
+/// whatever the key holds, a replace, a patch, or a move to the key. A
+/// move to a key that another move of the batch moves away from puts
+/// nothing over it: two keys trade places. A conditional insert puts
+/// nothing over what is there, and the dedicated insert of an indexed
+/// tree is held by its own rule ([`Family::SweptByARefusedInsert`]).
+pub fn breaks_the_put_contract<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    op: &Op,
+    grove_version: &GroveVersion,
+) -> bool {
+    let read = |place: &Path| -> Option<Element> {
+        let (key, above) = place.split_last()?;
+        let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
+        let element = db.get_raw(
+            above.as_slice().into(),
+            key,
+            Some(transaction),
+            grove_version,
+        );
+        element.value.ok()
+    };
+    let holds_an_element = |place: &Path| read(place).is_some();
+    let moved_away: Vec<Path> = (op.batch_ops())
+        .filter_map(|batch_op| match batch_op {
+            BatchOp::Move { path, key, .. } => Some(joined(path, key)),
+            _ => None,
+        })
+        .collect();
+    let mut over = Vec::new();
+    match op {
+        Op::Write(Write::Insert { path, key, .. }) => over.push(joined(path, key)),
+        Op::Write(Write::InsertIfChanged { path, key, element }) => {
+            let place = joined(path, key);
+            if read(&place).as_ref() != Some(element) {
+                over.push(place);
+            }
+        }
+        _ => {}
+    }
+    for batch_op in op.batch_ops() {
+        match batch_op {
+            BatchOp::InsertOnly { path, key, .. } => {
+                if holds_an_element(&joined(path, key)) {
+                    return true;
+                }
+            }
+            BatchOp::InsertOrReplace { path, key, .. }
+            | BatchOp::Replace { path, key, .. }
+            | BatchOp::Patch { path, key, .. } => over.push(joined(path, key)),
+            BatchOp::Move { path, new_key, .. } => {
+                let to = joined(path, new_key);
+                if !moved_away.contains(&to) {
+                    over.push(to);
+                }
+            }
+            _ => {}
+        }
+    }
+    (over.iter()).any(|place| holds_elements(db, transaction, place, grove_version))
 }
 
 /// Whether `op` is a write of elements: a direct write other than of an
@@ -1466,16 +1557,21 @@ impl Known {
     ///
     /// - On the first three grove versions a batch of plain deletes
     ///   opens its subtrees from the deepest level up, and opens nothing
-    ///   before: there the subtree is deeper than every other subtree
-    ///   the batch writes into. From the fourth on such a batch looks at
-    ///   its operations in the order they are listed, before it applies
-    ///   any: there the subtree is that of the first operation listed,
-    ///   and the case has met no element that takes part in backward
-    ///   references.
+    ///   before; within a level it opens its paths in their order, key
+    ///   by key and byte by byte (`KeyInfoPath`'s). There the subtree is
+    ///   of the deepest level among the subtrees the batch writes into,
+    ///   and the first of that level in that order whose element
+    ///   `candidate` does not hold as a tree: it opens every one before
+    ///   it, and refuses at that one. From the fourth on such a batch
+    ///   looks at its operations in the order they are listed, before
+    ///   it applies any: there the subtree is that of the first
+    ///   operation listed, and the case has met no element that takes
+    ///   part in backward references.
     /// - `op` is a batch or a batch with the flags callbacks that lists
     ///   plain deletes and nothing else: it puts no tree, follows no
     ///   reference, and opens the paths of [`opened_by`] alone.
-    /// - Either way the subtree is the first that the batch opens.
+    /// - Either way the subtree is the first that the batch cannot open
+    ///   on `candidate`.
     /// - The record under the subtree's key in the subtree above is one
     ///   the case remembers ([`Known::left_records`],
     ///   [`Known::forgets`]), which `reference` holds as the element of
@@ -1503,18 +1599,33 @@ impl Known {
         subtrees.sort();
         subtrees.dedup();
         let deepest = subtrees.iter().map(Vec::len).max().unwrap_or(0);
-        let alone = subtrees.iter().filter(|path| path.len() == deepest).count() == 1;
-        let first_listed = op.batch_ops().next().map(BatchOp::path);
-        subtrees.retain(|subtree| {
+        let held_by_the_candidate = |subtree: &Path| {
+            let Some((key, above)) = subtree.split_last() else {
+                return false;
+            };
+            let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
+            let (db, transaction) = candidate;
+            let element = db.get_raw(
+                above.as_slice().into(),
+                key,
+                Some(transaction),
+                grove_version,
+            );
+            element.value.is_ok_and(|element| element.is_any_tree())
+        };
+        let opened_first = match listed {
+            true => op.batch_ops().next().map(BatchOp::path).cloned(),
+            false => (subtrees.iter())
+                .filter(|path| path.len() == deepest)
+                .find(|path| !held_by_the_candidate(path))
+                .cloned(),
+        };
+        let under_a_left_record = |subtree: &Path| {
             let Some((key, above)) = subtree.split_last() else {
                 return false;
             };
             let record = (above.to_vec(), key.clone());
-            let opened_first = match listed {
-                true => first_listed == Some(subtree),
-                false => alone && subtree.len() == deepest,
-            };
-            if !opened_first || !self.left_records.contains(&record) {
+            if !self.left_records.contains(&record) {
                 return false;
             }
             let (db, transaction) = reference;
@@ -1522,8 +1633,11 @@ impl Known {
             let kept = node_records_below(db, transaction, above, most, grove_version);
             let a_tree = matches!(kept, Ok(Some(kept)) if kept.get(&record) == Some(&true));
             a_tree && a_node_is_under(candidate.0, candidate.1, above, key) == Ok(false)
-        });
-        subtrees
+        };
+        opened_first
+            .filter(under_a_left_record)
+            .into_iter()
+            .collect()
     }
 
     /// Whether a batch of plain deletes looks at its operations in the
@@ -2362,25 +2476,31 @@ impl Known {
     }
 
     /// The family an answer to `op` that differs in `parts` is of, where
-    /// `taken` says whether the reference took the operation: that of
-    /// the first place the operation names that is of one ([`places`]),
-    /// and else, for a query, that of a subtree below its own that it
-    /// reads. Where that is [`Family::BelowPlainDelete`], the answer is
-    /// of it only where the operation is a read and the engines differ
-    /// in its result, its error or its cost and in no other part: else
-    /// it is of no family.
+    /// `taken` says whether the reference took the operation. Only a read
+    /// is of one: a read that returns neither a proof nor the root of an
+    /// append-only tree as its result ([`returns_a_proof_or_a_root`]),
+    /// where the engines differ in its result, its error or its cost and
+    /// in no other part. It is of the family the read names
+    /// ([`Known::family_named`]), and where that is
+    /// [`Family::BelowPlainDelete`], only where the read takes the records
+    /// of a subtree at or below a plain delete as they are
+    /// ([`Known::reads_below_a_plain_delete`]). A write is of no family,
+    /// whatever place it names and whatever part of its answer differs: a
+    /// root hash, a proof, a cost, or a write that one engine takes and
+    /// the other refuses.
     pub fn family_of_answer(&self, op: &Op, taken: bool, parts: &[Part]) -> Option<Family> {
-        let family = self.family_named(op, taken)?;
-        if family != Family::BelowPlainDelete {
-            return Some(family);
-        }
         let (Op::Read(read)
         | Op::Transaction(TransactionOp::SnapshotRead(read) | TransactionOp::BlockRead(read))) = op
         else {
             return None;
         };
         let of_the_read = |part: &Part| matches!(part, Part::Result | Part::Error | Part::Cost);
-        (parts.iter().all(of_the_read) && self.reads_below_a_plain_delete(read)).then_some(family)
+        if !parts.iter().all(of_the_read) || returns_a_proof_or_a_root(read) {
+            return None;
+        }
+        let family = self.family_named(op, taken)?;
+        (family != Family::BelowPlainDelete || self.reads_below_a_plain_delete(read))
+            .then_some(family)
     }
 
     /// Whether `read` takes the records of a subtree at or below a plain
@@ -2424,9 +2544,13 @@ impl Known {
         }
     }
 
-    /// The family of the first place `op` names that is of one, and else,
-    /// for a query, that of a subtree below its own that it reads.
-    fn family_named(&self, op: &Op, taken: bool) -> Option<Family> {
+    /// The family of the first place `op` names that is of one
+    /// ([`places`]), where `taken` says whether the reference took the
+    /// operation, and else, for a query, that of a subtree below its own
+    /// that it reads. A run names it with a step at which the engines
+    /// differ, also where the answer is of no family
+    /// ([`Divergence::family`](super::pair::Divergence::family)).
+    pub fn family_named(&self, op: &Op, taken: bool) -> Option<Family> {
         let named = places(op, taken)
             .iter()
             .find_map(|place| self.family(place));
@@ -2544,9 +2668,10 @@ mod tests {
     };
 
     impl Known {
-        /// The family of an answer to an operation the reference took.
+        /// The family of the places that an operation the reference took
+        /// names.
         fn family_of_taken(&self, op: &Op) -> Option<Family> {
-            self.family_of_answer(op, true, &[Part::Result])
+            self.family_named(op, true)
         }
     }
 
@@ -3447,8 +3572,8 @@ mod tests {
         }
     }
 
-    /// An answer is of a family where its operation names a place of the
-    /// family, and of none otherwise.
+    /// An operation names a place of a family where it reads or writes a
+    /// subtree of the family's, and of none otherwise.
     #[test]
     fn an_answer_is_of_a_family_where_its_operation_names_a_place_of_it() {
         let known = known();
@@ -3675,10 +3800,7 @@ mod tests {
         assert!(puts(&nothing_of_its_own).is_empty());
         assert!(flat_drops(&nothing_of_its_own).is_empty());
         assert_eq!(known.family_of_taken(&nothing_of_its_own), None);
-        assert_eq!(
-            known.family_of_answer(&nothing_of_its_own, false, &[Part::Result]),
-            None
-        );
+        assert_eq!(known.family_named(&nothing_of_its_own, false), None);
         let one_of_its_own = added(vec![BatchOp::InsertOnly {
             path: path(&[b"c"]),
             key: b"k".to_vec(),
@@ -3687,18 +3809,12 @@ mod tests {
         assert_eq!(puts(&one_of_its_own).len(), 2);
         assert_eq!(flat_drops(&one_of_its_own), vec![path(&[b"a", b"dropped"])]);
         assert_eq!(known.family_of_taken(&one_of_its_own), over);
-        assert_eq!(
-            known.family_of_answer(&one_of_its_own, false, &[Part::Result]),
-            None
-        );
+        assert_eq!(known.family_named(&one_of_its_own, false), None);
         let own_over = added(vec![BatchOp::Delete {
             path: path(&[b"b"]),
             key: b"over".to_vec(),
         }]);
-        assert_eq!(
-            known.family_of_answer(&own_over, false, &[Part::Result]),
-            over
-        );
+        assert_eq!(known.family_named(&own_over, false), over);
         // A put or a flat drop at a key that another operation of the
         // batch names as well is not counted: one can take the place of
         // the other. The operations still name the place.
@@ -3952,15 +4068,165 @@ mod tests {
         ]);
         assert!(plain_deletes(&twice).is_empty());
 
-        // An element written over a tree at the same path: that family,
-        // for any operation.
+        // An element written over a tree at the same path: the place is
+        // of that family, which has a read by the same rule, and no write.
         known.took(&made_again, vec![removed.clone()], Vec::new(), false);
         let over = Some(Family::WrittenOver);
-        assert_eq!(known.family_of_answer(&write, true, &[Part::Cost]), over);
+        assert_eq!(known.family_named(&write, true), over);
+        assert_eq!(known.family_of_answer(&write, true, &[Part::Cost]), None);
         assert_eq!(
-            known.family_of_answer(&reads[0], true, &[Part::Proof]),
+            known.family_of_answer(&reads[0], true, &[Part::Result]),
             over
         );
+        assert_eq!(
+            known.family_of_answer(&reads[0], true, &[Part::Proof]),
+            None
+        );
+    }
+
+    /// At a place of each family that has one, a write is of no family,
+    /// whatever part of its answer differs: the root hash after it, its
+    /// cost, its result, or that one engine refused it. A read there is of
+    /// the family where the engines differ in its result, its error or
+    /// its cost and in nothing else, and of none where they differ in a
+    /// proof, its cost or a root hash, or where the read returns a proof
+    /// or the root of an append-only tree. The operation still names the
+    /// place.
+    #[test]
+    fn at_a_place_of_any_family_a_write_is_of_none_and_a_read_is_of_the_family() {
+        let removed = path(&[b"p", b"t"]);
+        let mut known = known();
+        let gone = Op::Write(Write::DropFlat {
+            path: path(&[b"d"]),
+            key: b"gone".to_vec(),
+        });
+        known.took(&gone, Vec::new(), Vec::new(), false);
+        known.pending(vec![path(&[b"d", b"gone"])]);
+        let delete = Op::Batch(vec![BatchOp::Delete {
+            path: path(&[b"p"]),
+            key: b"t".to_vec(),
+        }]);
+        known.took(&delete, Vec::new(), vec![removed.clone()], false);
+        let places: [(Family, Path); 4] = [
+            (Family::WrittenOver, path(&[b"b", b"over"])),
+            (Family::BelowFlatDrop, path(&[b"a", b"dropped", b"child"])),
+            (Family::DroppedTree, path(&[b"d", b"gone"])),
+            (Family::BelowPlainDelete, removed),
+        ];
+        let of_a_read: [&[Part]; 5] = [
+            &[Part::Result],
+            &[Part::Cost],
+            &[Part::Error],
+            &[Part::Result, Part::Cost],
+            &[Part::Error, Part::Cost],
+        ];
+        let of_a_write: [&[Part]; 8] = [
+            &[Part::RootHash],
+            &[Part::Cost],
+            &[Part::Result],
+            &[Part::Error],
+            &[Part::Error, Part::RootHash],
+            &[Part::Cost, Part::RootHash],
+            &[Part::Result, Part::Cost, Part::RootHash],
+            &[Part::Proof],
+        ];
+        let of_more: [&[Part]; 5] = [
+            &[Part::RootHash],
+            &[Part::Proof],
+            &[Part::ProofCost],
+            &[Part::Result, Part::Proof],
+            &[Part::Cost, Part::ProofCost],
+        ];
+        for (family, place) in places {
+            assert_eq!(known.family(&place), Some(family), "{place:?}");
+            let (above, key) = (
+                place[..place.len() - 1].to_vec(),
+                place[place.len() - 1].clone(),
+            );
+            let writes = [
+                Op::Write(Write::Insert {
+                    path: place.clone(),
+                    key: vec![1],
+                    element: Element::new_item(vec![2]),
+                }),
+                Op::Write(Write::Delete {
+                    path: place.clone(),
+                    key: vec![1],
+                }),
+                Op::Write(Write::DeleteUpTree {
+                    path: place.clone(),
+                    key: vec![1],
+                    stop_path_height: Some(1),
+                    built: true,
+                }),
+                Op::Batch(vec![BatchOp::InsertOrReplace {
+                    path: place.clone(),
+                    key: vec![1],
+                    element: Element::new_item(vec![2]),
+                }]),
+                Op::Batch(vec![BatchOp::Delete { path: above, key }]),
+            ];
+            for write in &writes {
+                for taken in [true, false] {
+                    assert_eq!(known.family_named(write, taken), Some(family), "{write:?}");
+                    for parts in of_a_write {
+                        let answer = known.family_of_answer(write, taken, parts);
+                        assert_eq!(answer, None, "{family:?} {write:?} {parts:?}");
+                    }
+                }
+            }
+            let reads = [
+                Read::HasRaw {
+                    path: place.clone(),
+                    key: vec![1],
+                },
+                Read::Get {
+                    path: place.clone(),
+                    key: vec![1],
+                },
+                Read::IsEmptyTree {
+                    path: place.clone(),
+                },
+            ];
+            for read in reads {
+                for op in [
+                    Op::Read(read.clone()),
+                    Op::Transaction(TransactionOp::BlockRead(read.clone())),
+                    Op::Transaction(TransactionOp::SnapshotRead(read)),
+                ] {
+                    for parts in of_a_read {
+                        let answer = known.family_of_answer(&op, true, parts);
+                        assert_eq!(answer, Some(family), "{op:?} {parts:?}");
+                    }
+                    for parts in of_more {
+                        let answer = known.family_of_answer(&op, true, parts);
+                        assert_eq!(answer, None, "{op:?} {parts:?}");
+                    }
+                }
+            }
+            let everything =
+                grovedb::PathQuery::new_unsized(place.clone(), grovedb::Query::new_range_full());
+            let as_its_result = [
+                Read::Prove(Prove::PathQuery(Box::new(everything))),
+                Read::Tree {
+                    path: place.clone(),
+                    read: TreeRead::MmrRootHash,
+                },
+                Read::Tree {
+                    path: place.clone(),
+                    read: TreeRead::DenseRootHash,
+                },
+                Read::Tree {
+                    path: place.clone(),
+                    read: TreeRead::CommitmentAnchor,
+                },
+            ];
+            for read in as_its_result {
+                let op = Op::Read(read);
+                assert_eq!(known.family_named(&op, true), Some(family), "{op:?}");
+                assert_eq!(known.family_of_answer(&op, true, &[Part::Result]), None);
+            }
+        }
     }
 
     /// A plain delete of a batch makes a place where the reference read
@@ -4772,6 +5038,12 @@ mod tests {
                 (insert(&[b"p"], b"t", Element::empty_tree()), None),
                 (insert(&[b"p", b"t"], b"held", sum_tree()), None),
                 (insert(&[b"p"], b"u", Element::empty_tree()), None),
+                (insert(&[b"p"], b"a", Element::empty_tree()), None),
+                (insert(&[b"p", b"a"], b"x", sum_tree()), None),
+                (
+                    insert(&[b"p", b"a"], b"i", Element::new_item(vec![1])),
+                    None,
+                ),
                 (Op::Commit, None),
                 (delete.clone(), Some(delete_tree.clone())),
                 (Op::Commit, None),
@@ -4912,10 +5184,12 @@ mod tests {
             assert_eq!(asked(&removes_it), [path(&[b"p", b"t", b"held"])]);
             // The subtree of a batch of plain deletes under a record
             // that a delete left, which the reference holds as a tree:
-            // on grove versions 1 to 3, where it is the deepest of the
-            // batch alone. None for a batch with a put, for a direct
-            // insert, where another subtree is as deep, or where the
-            // case has forgotten the record.
+            // on grove versions 1 to 3, where it is of the deepest level
+            // of the batch and the first of that level, in the order of
+            // paths, whose element the candidate does not hold. None for
+            // a batch with a put, for a direct insert, where a subtree
+            // as deep that the candidate does not hold comes first, or
+            // where the case has forgotten the record.
             let delete_in = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
                 path: path(at),
                 key: key.to_vec(),
@@ -4957,11 +5231,41 @@ mod tests {
             assert!(under(&known, &with_another).is_empty());
             assert!(under(&known, &removes_it).is_empty());
             assert!(under(&known, &direct).is_empty());
-            let as_deep = Op::Batch(vec![
+            // A subtree as deep that comes after it in the order of
+            // paths ("u" after "t"); one that comes before it ("a"),
+            // which both hold, so that the batch opens it and goes on;
+            // and one that comes before it and that the candidate does
+            // not hold ("fresh" before "held"), or holds as an item
+            // ("a", "i"), at which the batch is refused on the
+            // candidate first.
+            let as_deep_after = Op::Batch(vec![
                 delete_in(&[b"p", b"u", b"x"], b"k"),
                 delete_in(&[b"p", b"t", b"held"], b"k"),
             ]);
-            assert!(under(&known, &as_deep).is_empty());
+            let first_of_its_depth = match listed {
+                true => Vec::new(),
+                false => the_subtree.clone(),
+            };
+            assert_eq!(under(&known, &as_deep_after), first_of_its_depth);
+            let as_deep_before = Op::Batch(vec![
+                delete_in(&[b"p", b"t", b"held"], b"k"),
+                delete_in(&[b"p", b"a", b"x"], b"k"),
+            ]);
+            assert_eq!(under(&known, &as_deep_before), the_subtree);
+            let unheld_before = Op::Batch(vec![
+                delete_in(&[b"p", b"t", b"held"], b"k"),
+                delete_in(&[b"p", b"t", b"fresh"], b"k"),
+            ]);
+            let listed_first = match listed {
+                true => the_subtree.clone(),
+                false => Vec::new(),
+            };
+            assert_eq!(under(&known, &unheld_before), listed_first);
+            let item_before = Op::Batch(vec![
+                delete_in(&[b"p", b"t", b"held"], b"k"),
+                delete_in(&[b"p", b"a", b"i"], b"k"),
+            ]);
+            assert_eq!(under(&known, &item_before), listed_first);
             assert!(under(&Known::default(), &deletes).is_empty());
             let partial = Op::PartialBatch(PartialBatch {
                 ops: vec![batch_op(&[b"p", b"t", b"held"], b"k")],
@@ -5448,6 +5752,164 @@ mod tests {
             };
             assert_eq!(of(&written_over), expected(b"other"), "{number}");
             assert!(of(&none).is_empty(), "{number}");
+        }
+    }
+
+    /// An operation breaks the contract of a put where it lists an insert
+    /// known not to replace at a key that holds an element, of any kind,
+    /// or puts an element over a tree that holds elements: by a direct
+    /// insert, an insert made where the element differs, a put of a
+    /// batch, a replace, a patch or a move to the key. Over an empty tree,
+    /// an item or nothing it keeps it, and so does a conditional insert, a
+    /// delete, and two moves that trade the places of two keys.
+    #[test]
+    fn an_operation_breaks_the_contract_of_a_put_over_a_tree_that_holds_elements() {
+        let at = |key: &[u8]| (path(&[b"t"]), key.to_vec());
+        let item = || Element::new_item(vec![7]);
+        let writes = |key: &[u8]| {
+            let (path, key) = at(key);
+            vec![
+                Op::Write(Write::Insert {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                }),
+                Op::Write(Write::InsertIfChanged {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                }),
+                Op::Batch(vec![BatchOp::InsertOrReplace {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                }]),
+                Op::Batch(vec![BatchOp::Replace {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                }]),
+                Op::Batch(vec![BatchOp::Patch {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                    change_in_bytes: 0,
+                }]),
+                Op::Batch(vec![BatchOp::Move {
+                    path,
+                    key: b"item".to_vec(),
+                    new_key: key,
+                }]),
+            ]
+        };
+        let insert_only = |key: &[u8]| {
+            let (path, key) = at(key);
+            Op::Batch(vec![BatchOp::InsertOnly {
+                path,
+                key,
+                element: item(),
+            }])
+        };
+        for grove_version in GROVE_VERSIONS.iter() {
+            let number = grove_version.protocol_version;
+            let dir = scratch();
+            let db: GroveDb<RocksDbEngine> =
+                GroveDb::open_with_engine(dir.path()).expect("a database");
+            let mut transactions = Transactions::new(&db);
+            for op in [
+                Op::Write(Write::Insert {
+                    path: path(&[]),
+                    key: b"t".to_vec(),
+                    element: Element::empty_tree(),
+                }),
+                Op::Write(Write::Insert {
+                    path: path(&[b"t"]),
+                    key: b"full".to_vec(),
+                    element: Element::empty_tree(),
+                }),
+                Op::Write(Write::Insert {
+                    path: path(&[b"t", b"full"]),
+                    key: b"x".to_vec(),
+                    element: item(),
+                }),
+                Op::Write(Write::Insert {
+                    path: path(&[b"t"]),
+                    key: b"empty".to_vec(),
+                    element: Element::empty_tree(),
+                }),
+                Op::Write(Write::Insert {
+                    path: path(&[b"t"]),
+                    key: b"item".to_vec(),
+                    element: item(),
+                }),
+                Op::Commit,
+            ] {
+                transactions
+                    .apply(&op, grove_version)
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("{op:?}: {error}"));
+            }
+            let breaks =
+                |op: &Op| breaks_the_put_contract(&db, transactions.block(), op, grove_version);
+
+            for op in writes(b"full") {
+                assert!(breaks(&op), "{number}: {op:?}");
+            }
+            for key in [&b"empty"[..], b"absent"] {
+                for op in writes(key) {
+                    assert!(!breaks(&op), "{number}: {op:?}");
+                }
+            }
+            for op in writes(b"item").into_iter().take(5) {
+                assert!(!breaks(&op), "{number}: {op:?}");
+            }
+            for key in [&b"full"[..], b"empty", b"item"] {
+                assert!(breaks(&insert_only(key)), "{number}: {key:?}");
+            }
+            assert!(!breaks(&insert_only(b"absent")), "{number}");
+
+            let (t, full) = at(b"full");
+            let as_it_is = db
+                .get_raw(
+                    [&b"t"[..]].as_slice().into(),
+                    b"full",
+                    Some(transactions.block()),
+                    grove_version,
+                )
+                .unwrap()
+                .expect("the tree");
+            let kept = [
+                Op::Write(Write::InsertIfChanged {
+                    path: t.clone(),
+                    key: full.clone(),
+                    element: as_it_is,
+                }),
+                Op::Batch(vec![BatchOp::InsertIfNotExists {
+                    path: t.clone(),
+                    key: full.clone(),
+                    element: item(),
+                }]),
+                Op::Batch(vec![BatchOp::Delete {
+                    path: t.clone(),
+                    key: full.clone(),
+                }]),
+                Op::Batch(vec![
+                    BatchOp::Move {
+                        path: t.clone(),
+                        key: b"item".to_vec(),
+                        new_key: full.clone(),
+                    },
+                    BatchOp::Move {
+                        path: t.clone(),
+                        key: full.clone(),
+                        new_key: b"item".to_vec(),
+                    },
+                ]),
+                Op::Commit,
+            ];
+            for op in kept {
+                assert!(!breaks(&op), "{number}: {op:?}");
+            }
         }
     }
 }

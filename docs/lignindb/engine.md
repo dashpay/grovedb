@@ -565,6 +565,15 @@ The write over the tree, every read of an element that was written since by its 
 | an insert of an item only where its key holds none (`insert_if_not_exists_op`), in a later batch, under a key that only the old tree had | the insert finds the old record, and the batch is refused | the insert finds no record, and is made |
 | `get` by a path through an element that only the old tree had, or under an element that is no tree any more | the element of the old subtree | no such path |
 
+Four kinds of write read the records under the prefix as they are too, and answer differently after such a put:
+
+- **Emptiness.** A delete that goes on up the tree while the trees it leaves are empty (`delete_up_tree_while_empty`, and the batch that `delete_operations_for_delete_up_tree_while_empty` builds) asks Merk whether a tree is empty by the first record under its prefix (`Merk::is_empty_tree`, `is_empty_tree_except`). RocksDB finds a record of the old tree and stops; LigninDB goes on and deletes the tree as well. The two answer with another count, are charged otherwise, and hold another root hash after it.
+- **A move.** RocksDB's move of a subtree (`Engine::move_subtree`) copies every record under the prefix, the old tree's too, and is charged for each; LigninDB moves the Merks the tree holds ([Moving a subtree on LigninDB](#moving-a-subtree-on-lignindb)). The cost differs, and the root hash is the same.
+- **A delete of a tree with its children** (`DeleteTree`). GroveDB finds the subtrees and removes their records by the prefix of each (`find_subtrees`, `clear_subtree_storage_recursively`), and RocksDB removes, and is charged for, the records of the old tree as well. The cost differs, and the root hash is the same.
+- **A refusal through the old element.** A write into a subtree that only the old tree had opens it through the element read by its key under the parent's prefix. RocksDB finds the old tree's element there, goes on and refuses at the propagation (`PathKeyNotFound`); LigninDB reads no element and refuses at once (`InvalidPath`, or `InvalidParentLayerPath`). Both refuse and keep their root hash; the error's variant and the cost differ.
+
+Every read and write of this difference comes after a put that breaks a contract that the callers of GroveDB keep: an insert known not to replace (`insert_only_known_to_not_already_exist_op`, which GroveDB applies with no look at what the key holds) is made at a key that holds nothing, and no element is put over a tree that holds elements. Only a caller that breaks that contract reaches it, and no caller does today. The differential fuzzer keeps the contract by default, and with it off a write of this difference ends its run ([test-engines.md](test-engines.md#the-workloads-and-the-differential-fuzzer)).
+
 What this does not do:
 
 - It reads the element as the group states it, and not the element that was there. An element that is written again as a tree with a root key, or whose subtree the group writes on through the handle that fetched its root, keeps its subtree, whatever tree type the entry of the subtree names.
