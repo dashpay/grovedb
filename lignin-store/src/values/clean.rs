@@ -154,6 +154,18 @@ impl PointerRewrite<'_> {
         let miscount = self.counts.apply(&change, latest).err();
         Installed { miscount }
     }
+
+    /// [`Self::install`], by an owner that says which page version it
+    /// gave the new pointer: the one that the version `born` bore, which
+    /// the page step replaces and whose version the new one keeps
+    /// ([`ValueStore::apply_born`]). The file of [`Self::to`] can then go,
+    /// once it is empty, while a pin on a version below `born` is held.
+    pub fn install_born(self, latest: CommitVersion, born: CommitVersion) -> Installed {
+        self.counted.store(true, Ordering::Release);
+        let change = self.change();
+        let miscount = self.counts.apply_born(&change, latest, born).err();
+        Installed { miscount }
+    }
 }
 
 /// Proof that a pointer rewrite was counted, from

@@ -364,6 +364,6 @@ impl ValueOwners for Cells<'_> {
         TreePageMut::open(&mut blank, db.size, FRAME_FORMAT)?
             .set_value(slot, CellValue::OutOfLine(to))?;
         guard.replace(&old, blank)?;
-        Ok(Rewrite::Installed(step.install(db.latest())))
+        Ok(Rewrite::Installed(step.install_born(db.latest(), born)))
     }
 }

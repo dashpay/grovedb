@@ -5,7 +5,7 @@
 use lignin_format::{
     manifest::{FileState, LiveFile},
     value_log::FIRST_RECORD_OFFSET,
-    FileId,
+    CommitVersion, FileId,
 };
 
 use super::{
@@ -17,6 +17,7 @@ use super::{
     state::{lock, Work},
 };
 use crate::{
+    alloc::Pinned,
     flush::Stores,
     values::{Cleanable, Cleaned, ValueOwners, ValueStore, ValueStoreError, ValueWriter},
 };
@@ -308,17 +309,20 @@ impl<'s> Cleaner<'s> {
                 self.write_back.sync_log()?;
                 work.values_synced = Some(mark);
             }
-            // The three questions, in their order (PN6): the oldest pin,
+            // The questions, in their order (PN6): the pinned versions,
             // then the epoch, and the oldest guard when a later pass looks.
-            let asked = (values.retire(versions.oldest_pin()), mark);
+            let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+            versions.pinned(&mut pinned);
+            let asked = (values.retire(&pinned), mark);
             // The same answer drops what it dropped before, unless a hold
             // on the files was given back meanwhile: it is asked for again
             // now and then, and not in every pass.
-            if work.values_asked == Some(asked) && work.asks_spared + 1 < ASK_AGAIN_AFTER {
+            let same = work.values_asked.as_ref() == Some(&asked);
+            if same && work.asks_spared + 1 < ASK_AGAIN_AFTER {
                 work.asks_spared += 1;
             } else {
                 work.asks_spared = 0;
-                work.values_asked = Some(asked);
+                work.values_asked = Some(asked.clone());
                 work.value_tokens
                     .push_back((asked.0, versions.next_epoch()));
                 // With no operation running, nothing is waited for.

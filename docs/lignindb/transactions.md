@@ -765,7 +765,10 @@ that test has passed, and the page version is reclaimed once *e* ≤ *g*, as
 above. The buffer pool (FL6, FL7), write-back, where it folds the versions
 of a page into one write (FL3), and the trims of the page table
 (`page-table.md` T11), which make a block dead (CL1), go by this answer.
-The reuse of a freed page's id goes by the oldest pin (ID2).
+So does the deletion of a value-log file that is empty, with the file for
+the page version: born where the oldest page version that held a pointer
+into it was, and superseded where it became empty (CL5). The reuse of a
+freed page's id goes by the oldest pin (ID2).
 
 **PN7. Pins never block and are never refused.** A pin held for a long time
 costs disk space, never correctness: it holds back the cleaner (CL1) and page
@@ -2769,7 +2772,9 @@ for such a copy too. It need not.
 
 The old entry stays live while any needed page version still points to it.
 So a file that such moves emptied while *L* was *v* is deleted only when no
-version before *v* is pinned (`value-log-format.md` O8) and PN6 allows it.
+pinned version can reach it, which is one before *v* and not before the
+version that bore the oldest page version that held a pointer into the
+file (`value-log-format.md` O8), and PN6 allows it.
 It is also deleted only once the rewrites that emptied it, and the copies
 they point to, are durable: otherwise a crash could bring back pages that
 point into a file that is gone.
@@ -3704,6 +3709,26 @@ TREE-09, VER-05)**
   pressure. They are never written back. The pool drops them when no reader
   can ask for them any more. A crash at any point lands on a version at
   which every page in use is whole.
+- T-PN8: what a pin keeps, and what it does not (PN7, with PV3 by the
+  exact test and FL5), owed by VER-09-F3. Each is held by two runs of the
+  same commits, one with a snapshot held and one with none, compared
+  commit by commit or round by round:
+  - no commit waits for what the snapshot keeps: the waits for room are
+    the same in both runs, and none is in vain (FL5);
+  - a page that is made and freed after the snapshot keeps no frame for
+    it (FL6);
+  - a page version that is written and superseded after the snapshot has
+    no link and no block: what the snapshot keeps in the segments and in
+    the page table is the same after every round of rewrites
+    (`page-table.md` T11);
+  - a value-log file that is filled and emptied after the snapshot is
+    deleted while the snapshot is held (CL5);
+  - the snapshot reads what it read when it was taken.
+
+  With two pins, what lies between them and neither can see goes while
+  both are held, and what one of them can see stays: a page version in
+  the buffer pool, a link in a chain, a value-log file. A crash at any
+  point of such a trim or such a deletion recovers every page.
 - T-ID1: after a crash at any point the allocator derived from the page
   table and from what replay reports is the allocator of the version
   recovery landed on: no id of a lost commit or of an open transaction is
@@ -4348,3 +4373,25 @@ them. No batch is refused that was taken before, none is taken that was
 refused, and a refused batch is refused with the error it was refused with.
 
 New test: T-BC2.
+
+### 18.12 From VER-09-F3, what a pin keeps
+
+PV3 allows either test. Under the simple one a reader that stays keeps
+whatever is superseded while it stays, and the space it holds has no
+bound. VER-09-F3 gave PN6 the question for the pinned versions, said in
+PV3 which reclaimer goes by which test, and said in FL5 and PN7 that a pin
+makes no commit wait. No rule was taken back.
+
+| Change | Rules |
+| --- | --- |
+| A reclaimer may ask for the pinned versions in the place of the oldest pin, and then goes by the exact test. A keeper of pins that knows the oldest pin alone answers with it. | PN6, PV3; `page-alloc.md` 4.1 |
+| The buffer pool keeps a page version for a pin only while a pin can see it, also one of a freed page. | FL6, FL7, PV3 |
+| Write-back folds the versions of a page into one write wherever no pinned version is between them, and trims from a chain every link that no reader is given. The cleaner trims what a pin kept once the pin has gone. | FL3, CL1; `page-table.md` T11 |
+| A value-log file that is empty is deleted unless a pinned version can reach it: one from the version that bore the oldest page version which held a pointer into it to below the version at which it became empty. The store is told that version with the pointers it counts, and keeps it in memory. | CL5; `value-log-format.md` O8 |
+| No bound at which a committer waits counts what a version pin keeps. | FL5, PN7 |
+| The id of a freed page still waits for the oldest pin. | ID2; `page-alloc.md` A7 |
+
+No file, no record and no step of recovery changed: what a pin keeps is
+in memory and ends with the session.
+
+New test: T-PN8.

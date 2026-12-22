@@ -268,7 +268,8 @@ impl<'s, L: StepLog> TreeOwners<'s, L> {
         if let Err(refusal) = self.repoint(&step, &frame, born, from, to)? {
             return Ok(Err(refusal));
         }
-        let counted = counts.apply(&ValueChange::moved(from, to), self.log.latest());
+        let moved = ValueChange::moved(from, to);
+        let counted = counts.apply_born(&moved, self.log.latest(), born);
         *miscount = miscount.take().or(counted.err());
         Ok(Ok(()))
     }
@@ -359,7 +360,9 @@ impl<L: StepLog> lignin_store::values::ValueOwners for TreeOwners<'_, L> {
         };
         let guard = self.pool.page_step(page);
         match self.repoint(&guard, &frame, found, from, to)? {
-            Ok(()) => Ok(Rewrite::Installed(step.install(self.log.latest()))),
+            Ok(()) => Ok(Rewrite::Installed(
+                step.install_born(self.log.latest(), found),
+            )),
             Err(refusal) => Ok(Rewrite::Refused(refusal)),
         }
     }

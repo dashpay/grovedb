@@ -21,6 +21,7 @@ use lignin_io::{
     Vfs,
 };
 use lignin_store::{
+    alloc::Pinned,
     segment::ManifestStore,
     wal::{LogError, LogOptions, SyncPolicy},
 };
@@ -650,7 +651,8 @@ fn a_load_whose_commit_is_unsettled_keeps_its_values_for_the_session() {
         assert!(!session.db.load_files.close(file).expect("no file"));
         let gone = |session: &Session| {
             let values = &session.db.values;
-            let retired = values.retire(session.versions.latest());
+            let latest = Pinned::from_oldest(session.versions.latest());
+            let retired = values.retire(&latest);
             let dropped = values.drop_empty(retired).expect("what is empty goes");
             dropped.contains(&file)
         };

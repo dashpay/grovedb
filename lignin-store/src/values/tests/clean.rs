@@ -44,6 +44,7 @@ fn cleaning_never_changes_a_logical_value() {
         all.moved += tally.moved;
         all.unowned += tally.unowned;
         all.dropped += tally.dropped;
+        all.dropped_past_a_pin += tally.dropped_past_a_pin;
         all.pins += tally.pins;
 
         run.flush().unwrap();
@@ -55,6 +56,10 @@ fn cleaning_never_changes_a_logical_value() {
     assert!(all.passes > 300 && all.moved > 1500, "{all:?}");
     assert!(all.unowned > 1500 && all.dropped > 200, "{all:?}");
     assert!(all.pins > 100, "{all:?}");
+    // Files that a snapshot was held below, and that no snapshot could
+    // see: each went with that snapshot held, and every snapshot went on
+    // reading its values.
+    assert_eq!(all.dropped_past_a_pin, 271, "{all:?}");
 }
 
 #[test]
@@ -1109,7 +1114,9 @@ fn a_pass_takes_only_what_its_own_store_made() {
         Err(ValueStoreError::WrongStore)
     ));
     assert!(matches!(
-        store.values.drop_empty(other.values.retire(version(9))),
+        store
+            .values
+            .drop_empty(other.values.retire(&Pinned::from_oldest(version(9)))),
         Err(ValueStoreError::WrongStore)
     ));
     let earlier = store.values.applied();

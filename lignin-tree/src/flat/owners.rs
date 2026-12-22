@@ -152,6 +152,10 @@ impl<L: StepLog> ValueOwners for FlatOwners<'_, L> {
         guard.replace(&frame, blank)?;
         // The step is dated by the latest version as it is now, which a
         // commit to another page can have moved since the page was read.
-        Ok(Rewrite::Installed(step.install(self.log.latest())))
+        // The leaf that takes the pointer keeps the version it was born
+        // at.
+        Ok(Rewrite::Installed(
+            step.install_born(self.log.latest(), found),
+        ))
     }
 }

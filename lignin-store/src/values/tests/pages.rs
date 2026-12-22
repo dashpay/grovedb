@@ -552,9 +552,18 @@ impl PageStore {
 
     /// The oldest pinned version, or the latest one if nothing is pinned.
     pub(super) fn oldest_pin(&self) -> CommitVersion {
+        self.pinned().oldest()
+    }
+
+    /// The pinned versions, with the latest one for the bound from which
+    /// later pins come.
+    pub(super) fn pinned(&self) -> Pinned {
         let inner = self.inner.borrow();
-        let oldest = inner.pins.iter().copied().min().unwrap_or(inner.latest);
-        version(oldest)
+        let mut pinned = Pinned::from_oldest(version(inner.latest));
+        for pin in &inner.pins {
+            pinned.add(version(*pin));
+        }
+        pinned
     }
 
     /// Pins the latest version and returns it.
@@ -640,7 +649,9 @@ impl ValueOwners for PageStore {
         inner.log(&Record::Step { page, from, to })?;
         assert!(inner.pages.rewrite_current(page, from, to));
         let latest = version(inner.latest);
-        Ok(Rewrite::Installed(step.install(latest)))
+        Ok(Rewrite::Installed(
+            step.install_born(latest, version(found)),
+        ))
     }
 }
 
@@ -979,7 +990,9 @@ impl Db {
             inner.pages.install(id, cells, version);
         }
         inner.latest = version;
-        let counted = step.apply(&change, super::version(version));
+        // The pages that hold what the commit acquires are of its version.
+        let born = super::version(version);
+        let counted = step.apply_born(&change, born, born);
         drop(txn);
         counted.map(|()| version)
     }
@@ -1100,13 +1113,18 @@ impl Db {
     }
 
     /// Drops the files nothing can reach and replaces the manifest, which
-    /// deletes them.
-    pub(super) fn drop_empty(&mut self) -> Result<Vec<FileId>, ValueStoreError> {
+    /// deletes them. Returns them with how many of them had become empty
+    /// at a version above the oldest pin: files that a pin was held below
+    /// and that no pin could see.
+    pub(super) fn drop_empty_past_a_pin(&mut self) -> Result<(Vec<FileId>, u64), ValueStoreError> {
+        let oldest = self.pages.oldest_pin();
+        let emptied = self.values.emptied_since(oldest);
         let dropped = self
             .values
-            .drop_empty(self.values.retire(self.pages.oldest_pin()))?;
+            .drop_empty(self.values.retire(&self.pages.pinned()))?;
         self.values.commit(&mut self.manifest)?;
-        Ok(dropped)
+        let past = dropped.iter().filter(|file| emptied.contains(file)).count();
+        Ok((dropped, past as u64))
     }
 
     /// Reads the value at `pointer` for a cell of `page`, and checks that it

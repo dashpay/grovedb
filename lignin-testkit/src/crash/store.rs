@@ -1867,7 +1867,9 @@ impl ValueOwners for Owners<'_> {
         };
         let guard = session.pool.page_step(page);
         match session.repoint(&guard, &frame, found, from, to) {
-            Ok(Ok(())) => Ok(Rewrite::Installed(step.install(session.latest()))),
+            Ok(Ok(())) => Ok(Rewrite::Installed(
+                step.install_born(session.latest(), found),
+            )),
             Ok(Err(refusal)) => Ok(Rewrite::Refused(refusal)),
             Err(StepError::Log(error)) => {
                 let said = text(&error);

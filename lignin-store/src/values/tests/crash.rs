@@ -214,6 +214,66 @@ fn a_crash_after_moves_emptied_a_file_never_recovers_a_page_that_points_into_a_d
     assert_eq!(tally.versions, (0..=3).collect(), "{tally:?}");
 }
 
+/// Two snapshots, and what the value log keeps for them. The first is on
+/// version 1, whose values are in file 1. File 2 takes the values of
+/// version 2 and is emptied by version 3, which the second snapshot is on:
+/// no snapshot is on a version at which a cell points into file 2, and it
+/// is dropped and deleted with both held. File 1 is emptied by version 4,
+/// and both snapshots are on versions that point into it: it stays until
+/// the second of them has gone, and they read their values in it.
+fn a_file_is_emptied_between_two_snapshots(run: &mut Run) -> Result<(), ValueStoreError> {
+    run.open()?;
+    run.commit(&[put(1, 10, 300), put(2, 20, 90)])?;
+    run.flush()?;
+    let first = run.pin();
+    run.db().rotate()?;
+    run.commit(&[put(3, 30, 64), put(3, 31, 800)])?;
+    run.db().rotate()?;
+    run.commit(&[put(3, 30, 65), Op::Delete { key: 31 }])?;
+    let second = run.pin();
+    run.flush()?;
+    assert_eq!((first, second), (1, 3));
+    assert_eq!(run.drop_empty()?, [file_id(2)]);
+    assert_eq!(run.tally.dropped_past_a_pin, 1);
+
+    // The snapshots read their versions, while the power is on to read by.
+    let reads = |run: &Run| {
+        if !run.fs.is_powered_off() {
+            run.check_session();
+        }
+    };
+    run.commit(&[put(1, 10, 301), put(2, 20, 91)])?;
+    run.flush()?;
+    assert!(run.drop_empty()?.is_empty());
+    reads(run);
+    run.unpin(first);
+    assert!(run.drop_empty()?.is_empty());
+    reads(run);
+    run.unpin(second);
+    assert_eq!(run.drop_empty()?, [file_id(1)]);
+    run.commit(&[Op::Delete { key: 10 }])?;
+    run.flush()
+}
+
+/// Whatever crash comes while a file goes from between two snapshots, or
+/// while one that a snapshot reads waits for it, recovery has pages and
+/// counts that agree, and no page points into a file that is gone.
+#[test]
+fn a_crash_at_any_step_of_a_files_drop_between_two_snapshots_recovers_what_the_record_allows() {
+    let script = a_file_is_emptied_between_two_snapshots;
+    let tally = crash_everywhere(&SimConfig::new(14), 14, &MOST_STATES, script);
+    println!("{tally:?}");
+    assert_eq!(
+        (tally.crash_points, tally.exhaustive),
+        (92, 92),
+        "{tally:?}"
+    );
+    assert_eq!((tally.plans, tally.states), (1_492, 382), "{tally:?}");
+    assert!(tally.at_durable > 0 && tally.past_durable > 0, "{tally:?}");
+    assert!(tally.with_a_deleted_file > 0, "{tally:?}");
+    assert_eq!(tally.versions, (0..=5).collect(), "{tally:?}");
+}
+
 #[test]
 fn a_crash_at_any_operation_of_a_drawn_workload_leaves_what_the_record_allows() {
     let mut all = CrashTally::default();

@@ -123,6 +123,12 @@ pub(super) struct Account {
     /// The place the changes had reached when a cleaning pass last left the
     /// file with live values.
     pub(super) cleaned: Option<u64>,
+    /// The oldest version that bore a page version which holds, or held, a
+    /// pointer into the file, as far as whoever counted the pointers said:
+    /// `None` while no pointer into the file was counted, and
+    /// [`CommitVersion::EMPTY`], which is below every version a reader can
+    /// be on, once a pointer was counted with no version said.
+    pub(super) born: Option<CommitVersion>,
 }
 
 impl Account {
@@ -134,19 +140,27 @@ impl Account {
         changed: 0,
         acquired: 0,
         cleaned: None,
+        born: None,
     };
 
+    /// The account of a file that a count of an earlier session speaks
+    /// of. Which page versions hold its values is not known: they are
+    /// taken to be as old as a page version can be.
     pub(super) fn from_count(count: &FileCount) -> Self {
+        let counted = count.values != 0 || count.miscounted;
         Self {
             values: count.values,
             bytes: count.bytes,
             miscounted: count.miscounted,
+            born: counted.then_some(CommitVersion::EMPTY),
             ..Self::EMPTY
         }
     }
 
     /// The account as a session takes it over from recovery: with the
-    /// counts recovery reached, and empty, if it is, since `change`.
+    /// counts recovery reached, and empty, if it is, since `change`. The
+    /// page versions that hold its values are taken to be as old as a page
+    /// version can be.
     pub(super) fn handed_over(&self, change: u64) -> Self {
         Self {
             values: self.values,
@@ -156,6 +170,7 @@ impl Account {
                 version: CommitVersion::EMPTY,
                 change,
             },
+            born: self.is_counted().then_some(CommitVersion::EMPTY),
             ..Self::EMPTY
         }
     }
@@ -173,11 +188,24 @@ impl Account {
         self.values != 0 || self.miscounted
     }
 
-    pub(super) fn acquire(&mut self, extent: u64, change: u64) {
+    /// Counts one value of `extent` bytes that a cell starts to hold.
+    /// `born` is the version that bore the page version of that cell, or
+    /// `None` if the caller does not say: the value is then taken to be
+    /// held by a page version as old as one can be.
+    pub(super) fn acquire(&mut self, extent: u64, change: u64, born: Option<CommitVersion>) {
         self.values = self.values.saturating_add(1);
         self.bytes = self.bytes.saturating_add(extent);
         self.changed = change;
         self.acquired = change;
+        let born = born.unwrap_or(CommitVersion::EMPTY);
+        self.born = Some(self.born.map_or(born, |oldest| oldest.min(born)));
+    }
+
+    /// The version from which a reader can be given a value of the file:
+    /// no page version that was born before it holds, or held, a pointer
+    /// into the file.
+    pub(super) fn readable_from(&self) -> CommitVersion {
+        self.born.unwrap_or(CommitVersion::EMPTY)
     }
 
     /// Takes one value of `extent` bytes off the count.
