@@ -89,6 +89,9 @@ struct World {
     /// The version the superseded page version was retired at, once the
     /// commit has installed, or 0.
     retired_at: AtomicU64,
+    /// The version a reader read the reclaimed page version at, or 0
+    /// ([`checked`]).
+    read_reclaimed_at: AtomicU64,
 }
 
 impl World {
@@ -97,6 +100,7 @@ impl World {
             versions: Versions::new(version(1)),
             reclaimed: flag(),
             retired_at: counter(0),
+            read_reclaimed_at: counter(0),
         })
     }
 
@@ -118,15 +122,30 @@ impl World {
         }
     }
 
-    /// A read of the page at the version `at`.
+    /// A read of the page at the version `at`. A read of the reclaimed
+    /// page version is recorded, and fails the model at its end
+    /// ([`checked`]).
     fn read(&self, at: CommitVersion) {
-        if at < version(2) {
-            assert!(
-                !self.reclaimed.load(Ordering::SeqCst),
-                "a reader of version {at} read a reclaimed page version"
-            );
+        if at < version(2) && self.reclaimed.load(Ordering::SeqCst) {
+            self.read_reclaimed_at.store(at.get(), Ordering::SeqCst);
         }
     }
+}
+
+/// The end of a model, once every thread it spawned has ended: it fails if
+/// a reader read the reclaimed page version. The world goes first, so the
+/// failure leaves nothing of loom to drop. A reader does not panic itself:
+/// a thread that panics while another is suspended ends loom's execution,
+/// and since generator 0.8.17 the suspended thread is then unwound outside
+/// the model, where its drop of the world panics again and the process
+/// aborts.
+fn checked(world: Arc<World>) {
+    let at = world.read_reclaimed_at.load(Ordering::SeqCst);
+    drop(world);
+    assert_eq!(
+        at, 0,
+        "a reader of version {at} read a reclaimed page version"
+    );
 }
 
 fn race(reader: impl Fn(&World) + Send + Sync + Copy + 'static) {
@@ -151,7 +170,9 @@ fn race(reader: impl Fn(&World) + Send + Sync + Copy + 'static) {
         }
         world.reclaim();
         world.reclaim();
-        assert!(world.reclaimed.load(Ordering::SeqCst));
+        let reclaimed = world.reclaimed.load(Ordering::SeqCst);
+        checked(world);
+        assert!(reclaimed);
     });
 }
 
@@ -210,6 +231,7 @@ fn two_readers_pin_beside_a_commit() {
         }
         assert_eq!(world.versions.oldest_pin(), version(2));
         assert_eq!(world.versions.pins_held(), 0);
+        checked(world);
     });
 }
 
