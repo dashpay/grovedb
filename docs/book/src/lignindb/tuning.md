@@ -120,7 +120,9 @@ the database's page size, and the defaults below are for pages of
 **What to watch** is `Db::stats` of the node's own handle while it runs,
 which counts from the open of that session: the log held against
 `max_log_held`, the table checkpoints put off and failed, the waits for
-room and the segments whose sync failed. `lignin stats` prints the same
+room and the segments whose sync failed, and a line `ended:` where a
+thread of the background work has ended
+([messages](messages.md#a-background-thread-that-ended)). `lignin stats` prints the same
 counts, as lines `log held:` and `checkpoints put off`, for the session
 that it opens itself on a stopped database or a checkpoint, so its
 counts begin at that open. Commits that wait for room often mean that

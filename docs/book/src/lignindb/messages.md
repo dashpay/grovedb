@@ -396,6 +396,23 @@ A commit that meets the end itself says so in words of its own:
 | `a scope of the transaction is open` | the application committed a transaction whose write scope it had not ended | nothing for the database; the application's | `lignindb/src/commit/error.rs` |
 | `the transaction has a pending mark left` | the application committed a transaction that a mark of it still waits in | nothing for the database; the application's | `lignindb/src/commit/error.rs` |
 
+## A background thread that ended
+
+A session has three threads of background work: write-back, the
+reclaimer of what dropped subtrees left, and the cleaner. None of them
+ends before the session but by a panic, which is a defect of the engine:
+Rust prints the panic's words and where it happened on the node's
+standard error. From that moment `Db::stats` of the node's handle says so
+in a line of its own, for as long as the session lives. Nothing starts the
+thread again before the next open, and nothing is refused for it: commits
+are taken and reads answered, and nothing that was committed is lost. What
+the thread did is not done, so the session costs disk space as it goes
+on. `lignin stats` opens a session of its own and does not see the node's.
+
+| Message | What it means | What to do | Code |
+| --- | --- | --- | --- |
+| `ended: …` followed by `the … thread panicked: …` | a line of `Db::stats` (`Background::ended`; the same words are its last error until a later error takes their place): the thread it names (`write-back`, `reclaim` or `cleaner`) panicked with the words after it. Without `cleaner`, no segment and no value-log file is given back and a reserve that was released is not filled again: the directory grows by what commits free. Without `reclaim`, what dropped subtrees left stays in the database. Without `write-back`, a commit that finds write-back behind its bounds makes the turns itself, and commits are slower. The close answers `the … thread panicked` | restart the node before the device fills, at a time that suits it: the next open recovers, starts the three threads again and gives back what this session did not. Report the panic, with its words from the standard error | `lignindb/src/db/mod.rs` |
+
 ## At a close
 
 | Message | What it means | What to do | Code |
@@ -404,7 +421,7 @@ A commit that meets the end itself says so in words of its own:
 | `a sync of a segment failed in this session, and no table checkpoint is installed until the store is opened again` | after `write-back: `: a segment could not be made durable in the session | open again | `lignin-store/src/flush/error.rs` |
 | `the cleaner: …` | the cleaner could not close the files it was moving into; what it moved stands | open again | `lignindb/src/db/error.rs` |
 | `segment …, which takes the moved blocks, could not be made durable: …` | after `the cleaner: `: the cleaner's segment could not be made durable | open again | `lignin-store/src/cleaner/error.rs` |
-| `the … thread panicked` | a background thread of the engine panicked: what it held is as a crash leaves it | open again, and report it | `lignindb/src/db/error.rs` |
+| `the … thread panicked` | a background thread of the engine panicked: what it held is as a crash leaves it. `Db::stats` said so from the moment it ended ([A background thread that ended](#a-background-thread-that-ended)) | open again, and report it | `lignindb/src/db/error.rs` |
 | `… was not found to hold this database any more: it was removed or replaced while the database was open, and the close finished nothing in it` | the close could not find that the directory still holds this database: it was removed or replaced under the open handle, or the close could not read its `LOCK` or its `MANIFEST` (their permissions, the device) | find out first whether the directory at that path is still the database's: its `MANIFEST` and its files as they were, on the device it was on. Where it is, check its permissions and its device, and open it again, which recovers it from what was committed. Where it was replaced, find the database's directory before anything opens that path, since an open of a path that holds no database makes a new, empty one there. Where it was removed: a checkpoint removed on purpose while it was open asks for nothing; any other database is restored there from a backup, or found, before anything opens that path | `lignindb/src/db/error.rs` |
 
 ## At a checkpoint

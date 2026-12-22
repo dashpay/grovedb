@@ -245,7 +245,9 @@ section 12).
    few turns of write-back, then the fill of the reserve where the
    options keep one.
 8. **The session begins**: the three background threads start, and go
-   on with what is still owed.
+   on with what is still owed. One that panics later is named in
+   `Db::stats` at once, and the session goes on without it until the
+   next open ([messages](messages.md#a-background-thread-that-ended)).
 
 So the database opens at one committed version, never a part of one, and
 never one older than the newest that was made durable. A file that the
