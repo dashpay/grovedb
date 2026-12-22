@@ -170,6 +170,17 @@ impl Slots {
             .unwrap_or(VACANT)
     }
 
+    /// Calls `each` with what every claimed cell announces at the moment
+    /// the scan passes it.
+    pub(super) fn each(&self, mut each: impl FnMut(u64)) {
+        for cell in self.cells() {
+            let announced = cell.load(Ordering::SeqCst);
+            if announced != VACANT {
+                each(announced);
+            }
+        }
+    }
+
     /// How many cells are claimed, each counted as the scan passes it.
     pub(super) fn claimed(&self) -> usize {
         self.cells()
