@@ -127,11 +127,12 @@ fn commits_under_a_held_snapshot_wait_as_they_do_without_one() {
         );
         assert_eq!(under.pending_value_bytes, beside.pending_value_bytes);
         most_pending = most_pending.max(under.pending_value_bytes);
-        // The turn of the first commit after the snapshot keeps the
-        // version the snapshot reads in both sessions, for the readers
-        // of that moment. From the next commit on, what is kept for
-        // readers beyond what the session without a snapshot keeps is
-        // that version, with its three values, and nothing else.
+        // A turn keeps the versions it finds superseded until the next
+        // commit's reclaim, in both sessions, and at the first commit
+        // after the snapshot the version the snapshot reads is one of
+        // them. From the next commit on, what is kept for readers
+        // beyond what the session without a snapshot keeps is that
+        // version, with its three values, and nothing else.
         let more = if round == KEPT { 0 } else { kept };
         assert_eq!(
             under.held_value_bytes,
