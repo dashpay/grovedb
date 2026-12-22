@@ -23,6 +23,7 @@ mod moves;
 mod open;
 mod open_files;
 mod pacing;
+mod panics;
 mod power;
 mod quiet;
 mod reads;

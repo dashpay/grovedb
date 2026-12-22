@@ -660,6 +660,8 @@ pub enum DbError {
     Clean(CleanerError),
     /// A thread of the background work panicked. Its work is not done, and
     /// what it held is as a crash would leave it: the next open recovers.
+    /// [`Db::stats`](super::Db::stats) has named it since it ended
+    /// ([`Background::ended`](super::Background::ended)).
     Panicked(&'static str),
     /// The directory was removed while the database was open, or holds
     /// another database now, or the close could not find out that it is
