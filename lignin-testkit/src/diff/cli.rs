@@ -4,11 +4,11 @@
 use std::{io::Write, path::PathBuf, time::Duration};
 
 use super::{
-    case::Case,
+    case::{Case, Shape},
     engines::{Candidate, Fault, Reference, StandIn},
     families::Family,
     fuzz::{fuzz, Finding, Progress, Settings},
-    pair::{quoted, run, Side, Stored},
+    pair::{quoted, run, Side, Stored, Tally},
     scenes::Scene,
     shrink::{shrink, Shrunk},
 };
@@ -48,6 +48,12 @@ options:
                       flat before the drain of its drop: for a debug build
                       on grove versions 4 and 5, where GroveDB asserts what
                       such a history breaks
+  --no-put-contract   cases do not keep the contract of a put that every
+                      caller keeps (no insert known not to replace over a
+                      key that holds an element, no element put over a
+                      tree that holds elements): for exploration. The
+                      engines answer such a history's later writes
+                      differently, and those fail the run
   --no-scenes         no case takes the stream of a scene beside its
                       workloads: the cases as their seeds gave them before
                       there were scenes
@@ -67,8 +73,11 @@ options:
   --no-shrink         leave a stream the engines differ on as it is
 
 A case is a function of its seed and of --grove-version, --max-ops,
---keep-the-drop-contract, --no-scenes and --no-plain-delete-scene, so `case`
-takes the five as the run had them. fuzz and case exit with 1 when the
+--keep-the-drop-contract, --no-put-contract, --no-scenes and
+--no-plain-delete-scene, so `case` takes the six as the run had them. A case
+keeps the contract of a put unless --no-put-contract is given: an operation
+that would break it, as the reference's grove stands before it, is left out
+on both engines and counted. fuzz and case exit with 1 when the
 engines differ at a step or in a stored record that is of no named open
 difference, and with 0 when the run was made and found no such difference:
 also where a case ended at an answer of a named open difference, which the
@@ -132,6 +141,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--grove-version" => grove_version = Some(number(value()?)?),
             "--max-ops" => settings.shape.max_ops_per_stream = number(value()?)?.max(1) as usize,
             "--keep-the-drop-contract" => settings.shape.keeps_the_drop_contract = true,
+            "--no-put-contract" => settings.shape.keeps_the_put_contract = false,
             "--no-scenes" => settings.shape.scenes = 0,
             "--no-plain-delete-scene" => {
                 let kinds = &mut settings.shape.scene_kinds;
@@ -223,6 +233,23 @@ fn progress_line(progress: &Progress) -> String {
     )
 }
 
+/// What a report says of the contract of a put: whether the cases kept it,
+/// and how many operations it left out. Nothing where they kept it and it
+/// left none out.
+fn left_out_line(tally: &Tally, shape: &Shape) -> Option<String> {
+    match (shape.keeps_the_put_contract, tally.left_out) {
+        (true, 0) => None,
+        (true, left_out) => Some(format!(
+            "{left_out} operations left out, which would have broken the contract of a put"
+        )),
+        (false, _) => Some(
+            "the cases do not keep the contract of a put (--no-put-contract): a write after an \
+             element put over a tree that held elements fails the run"
+                .to_string(),
+        ),
+    }
+}
+
 /// Writes out a stream that was shrunk: every operation it is left with,
 /// and how the engines differ on it.
 fn write_shrunk(out: &mut dyn Write, shrunk: &Shrunk, reference: &str, candidate: &str) {
@@ -279,7 +306,8 @@ fn write_finding(out: &mut dyn Write, finding: &Finding, reference: &str, candid
     let _ = writeln!(
         out,
         "to run the case again: lignin-diff case --seed {:#x} (with the --grove-version, \
-         --max-ops, --keep-the-drop-contract, --no-scenes, --no-plain-delete-scene, --stored-every and --fault of this run)",
+         --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
+         --no-plain-delete-scene, --stored-every and --fault of this run)",
         finding.case.seed
     );
 }
@@ -316,6 +344,9 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
         let _ = writeln!(out, "  {}", progress_line(progress));
         let _ = out.flush();
     })?;
+    if let Some(line) = left_out_line(&summary.progress.tally, &settings.shape) {
+        let _ = writeln!(out, "  {line}");
+    }
     for line in summary.progress.tally.families.lines() {
         let _ = writeln!(out, "  {line}");
     }
@@ -421,6 +452,9 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
         "  {} steps, {} operations failed alike, {} proofs, {} comparisons of {} stored records",
         tally.steps, tally.failed, tally.proofs, tally.walks, tally.records
     );
+    if let Some(line) = left_out_line(&tally, &settings.shape) {
+        let _ = writeln!(out, "  {line}");
+    }
     if let Some(why) = ran.cut_short {
         let _ = writeln!(out, "  cut short {why}");
     }
@@ -649,6 +683,13 @@ mod tests {
         let case = parse(&arguments("case --seed 9")).expect("an invocation");
         assert_eq!(case.command, Command::Case);
         assert_eq!((case.settings.seed, case.settings.duration), (9, None));
+        // The contract of a put is kept unless it is turned off.
+        assert!(case.settings.shape.keeps_the_put_contract);
+        assert!(fuzz.settings.shape.keeps_the_put_contract);
+        let exploring = parse(&arguments("fuzz --no-put-contract")).expect("an invocation");
+        assert!(!exploring.settings.shape.keeps_the_put_contract);
+        let again = parse(&arguments("case --seed 9 --no-put-contract")).expect("an invocation");
+        assert!(!again.settings.shape.keeps_the_put_contract);
     }
 
     #[test]
@@ -841,7 +882,8 @@ mod tests {
         assert!(text.contains("\nthe stream was not shrunk: no database any more\n"));
         assert!(text.ends_with(
             "to run the case again: lignin-diff case --seed 0x9 (with the --grove-version, \
-             --max-ops, --keep-the-drop-contract, --no-scenes, --no-plain-delete-scene, --stored-every and --fault of this run)\n"
+             --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
+             --no-plain-delete-scene, --stored-every and --fault of this run)\n"
         ));
 
         // The case command: a candidate that opens once, for the run that
@@ -896,5 +938,20 @@ mod tests {
             "2.0 s: 3 cases, 400 steps (200 a second), 5 operations failed alike, 6 proofs, 7 \
              comparisons of 8 stored records, 9 cases cut short"
         );
+        // What a report says of the contract of a put.
+        let kept = Shape::default();
+        let mut left_out = Tally::default();
+        assert_eq!(left_out_line(&left_out, &kept), None);
+        left_out.left_out = 4;
+        assert_eq!(
+            left_out_line(&left_out, &kept).as_deref(),
+            Some("4 operations left out, which would have broken the contract of a put")
+        );
+        let broken = Shape {
+            keeps_the_put_contract: false,
+            ..Shape::default()
+        };
+        let said = left_out_line(&Tally::default(), &broken).expect("a line");
+        assert!(said.starts_with("the cases do not keep the contract of a put"));
     }
 }

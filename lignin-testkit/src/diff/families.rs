@@ -16,7 +16,9 @@
 //!
 //! - [`Family::WrittenOver`]: an element was put over a tree that held
 //!   elements. The family is the subtree of that tree, and every subtree
-//!   below it.
+//!   below it. A case that keeps the contract of a put, as a generated
+//!   case does by default, leaves out every operation that would make
+//!   such a place ([`breaks_the_put_contract`]).
 //! - [`Family::BelowFlatDrop`]: a tree was dropped flat. Where it held a
 //!   tree, against its caller's word, the engines differ below it. The
 //!   family is every subtree below a tree that was dropped flat, and not
@@ -777,6 +779,75 @@ fn returns_a_proof_or_a_root(read: &Read) -> bool {
                 ..
             }
     )
+}
+
+/// Whether `op` breaks the contract that a caller of GroveDB keeps of a
+/// put ([`Case::keeps_the_put_contract`](super::case::Case)), as the
+/// grove of `db` stands in `transaction`, before the operation: it lists
+/// an insert known not to replace (`InsertOnly`) at a key under which an
+/// element is read, or it puts an element over a tree that is read as
+/// holding an element, by a direct insert, an insert made where the
+/// element differs from the one read there, a put of a batch made
+/// whatever the key holds, a replace, a patch, or a move to the key. A
+/// move to a key that another move of the batch moves away from puts
+/// nothing over it: two keys trade places. A conditional insert puts
+/// nothing over what is there, and the dedicated insert of an indexed
+/// tree is held by its own rule ([`Family::SweptByARefusedInsert`]).
+pub fn breaks_the_put_contract<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    op: &Op,
+    grove_version: &GroveVersion,
+) -> bool {
+    let read = |place: &Path| -> Option<Element> {
+        let (key, above) = place.split_last()?;
+        let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
+        let element = db.get_raw(
+            above.as_slice().into(),
+            key,
+            Some(transaction),
+            grove_version,
+        );
+        element.value.ok()
+    };
+    let holds_an_element = |place: &Path| read(place).is_some();
+    let moved_away: Vec<Path> = (op.batch_ops())
+        .filter_map(|batch_op| match batch_op {
+            BatchOp::Move { path, key, .. } => Some(joined(path, key)),
+            _ => None,
+        })
+        .collect();
+    let mut over = Vec::new();
+    match op {
+        Op::Write(Write::Insert { path, key, .. }) => over.push(joined(path, key)),
+        Op::Write(Write::InsertIfChanged { path, key, element }) => {
+            let place = joined(path, key);
+            if read(&place).as_ref() != Some(element) {
+                over.push(place);
+            }
+        }
+        _ => {}
+    }
+    for batch_op in op.batch_ops() {
+        match batch_op {
+            BatchOp::InsertOnly { path, key, .. } => {
+                if holds_an_element(&joined(path, key)) {
+                    return true;
+                }
+            }
+            BatchOp::InsertOrReplace { path, key, .. }
+            | BatchOp::Replace { path, key, .. }
+            | BatchOp::Patch { path, key, .. } => over.push(joined(path, key)),
+            BatchOp::Move { path, new_key, .. } => {
+                let to = joined(path, new_key);
+                if !moved_away.contains(&to) {
+                    over.push(to);
+                }
+            }
+            _ => {}
+        }
+    }
+    (over.iter()).any(|place| holds_elements(db, transaction, place, grove_version))
 }
 
 /// Whether `op` is a write of elements: a direct write other than of an
@@ -5619,6 +5690,164 @@ mod tests {
             };
             assert_eq!(of(&written_over), expected(b"other"), "{number}");
             assert!(of(&none).is_empty(), "{number}");
+        }
+    }
+
+    /// An operation breaks the contract of a put where it lists an insert
+    /// known not to replace at a key that holds an element, of any kind,
+    /// or puts an element over a tree that holds elements: by a direct
+    /// insert, an insert made where the element differs, a put of a
+    /// batch, a replace, a patch or a move to the key. Over an empty tree,
+    /// an item or nothing it keeps it, and so does a conditional insert, a
+    /// delete, and two moves that trade the places of two keys.
+    #[test]
+    fn an_operation_breaks_the_contract_of_a_put_over_a_tree_that_holds_elements() {
+        let at = |key: &[u8]| (path(&[b"t"]), key.to_vec());
+        let item = || Element::new_item(vec![7]);
+        let writes = |key: &[u8]| {
+            let (path, key) = at(key);
+            vec![
+                Op::Write(Write::Insert {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                }),
+                Op::Write(Write::InsertIfChanged {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                }),
+                Op::Batch(vec![BatchOp::InsertOrReplace {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                }]),
+                Op::Batch(vec![BatchOp::Replace {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                }]),
+                Op::Batch(vec![BatchOp::Patch {
+                    path: path.clone(),
+                    key: key.clone(),
+                    element: item(),
+                    change_in_bytes: 0,
+                }]),
+                Op::Batch(vec![BatchOp::Move {
+                    path,
+                    key: b"item".to_vec(),
+                    new_key: key,
+                }]),
+            ]
+        };
+        let insert_only = |key: &[u8]| {
+            let (path, key) = at(key);
+            Op::Batch(vec![BatchOp::InsertOnly {
+                path,
+                key,
+                element: item(),
+            }])
+        };
+        for grove_version in GROVE_VERSIONS.iter() {
+            let number = grove_version.protocol_version;
+            let dir = scratch();
+            let db: GroveDb<RocksDbEngine> =
+                GroveDb::open_with_engine(dir.path()).expect("a database");
+            let mut transactions = Transactions::new(&db);
+            for op in [
+                Op::Write(Write::Insert {
+                    path: path(&[]),
+                    key: b"t".to_vec(),
+                    element: Element::empty_tree(),
+                }),
+                Op::Write(Write::Insert {
+                    path: path(&[b"t"]),
+                    key: b"full".to_vec(),
+                    element: Element::empty_tree(),
+                }),
+                Op::Write(Write::Insert {
+                    path: path(&[b"t", b"full"]),
+                    key: b"x".to_vec(),
+                    element: item(),
+                }),
+                Op::Write(Write::Insert {
+                    path: path(&[b"t"]),
+                    key: b"empty".to_vec(),
+                    element: Element::empty_tree(),
+                }),
+                Op::Write(Write::Insert {
+                    path: path(&[b"t"]),
+                    key: b"item".to_vec(),
+                    element: item(),
+                }),
+                Op::Commit,
+            ] {
+                transactions
+                    .apply(&op, grove_version)
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("{op:?}: {error}"));
+            }
+            let breaks =
+                |op: &Op| breaks_the_put_contract(&db, transactions.block(), op, grove_version);
+
+            for op in writes(b"full") {
+                assert!(breaks(&op), "{number}: {op:?}");
+            }
+            for key in [&b"empty"[..], b"absent"] {
+                for op in writes(key) {
+                    assert!(!breaks(&op), "{number}: {op:?}");
+                }
+            }
+            for op in writes(b"item").into_iter().take(5) {
+                assert!(!breaks(&op), "{number}: {op:?}");
+            }
+            for key in [&b"full"[..], b"empty", b"item"] {
+                assert!(breaks(&insert_only(key)), "{number}: {key:?}");
+            }
+            assert!(!breaks(&insert_only(b"absent")), "{number}");
+
+            let (t, full) = at(b"full");
+            let as_it_is = db
+                .get_raw(
+                    [&b"t"[..]].as_slice().into(),
+                    b"full",
+                    Some(transactions.block()),
+                    grove_version,
+                )
+                .unwrap()
+                .expect("the tree");
+            let kept = [
+                Op::Write(Write::InsertIfChanged {
+                    path: t.clone(),
+                    key: full.clone(),
+                    element: as_it_is,
+                }),
+                Op::Batch(vec![BatchOp::InsertIfNotExists {
+                    path: t.clone(),
+                    key: full.clone(),
+                    element: item(),
+                }]),
+                Op::Batch(vec![BatchOp::Delete {
+                    path: t.clone(),
+                    key: full.clone(),
+                }]),
+                Op::Batch(vec![
+                    BatchOp::Move {
+                        path: t.clone(),
+                        key: b"item".to_vec(),
+                        new_key: full.clone(),
+                    },
+                    BatchOp::Move {
+                        path: t.clone(),
+                        key: full.clone(),
+                        new_key: b"item".to_vec(),
+                    },
+                ]),
+                Op::Commit,
+            ];
+            for op in kept {
+                assert!(!breaks(&op), "{number}: {op:?}");
+            }
         }
     }
 }

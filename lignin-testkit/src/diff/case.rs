@@ -68,6 +68,11 @@ pub struct Shape {
     /// what such a history breaks, so a debug run on a grove version with
     /// flat drops sets it; a release run does not.
     pub keeps_the_drop_contract: bool,
+    /// Whether a case keeps the contract that a caller of GroveDB keeps of
+    /// a put ([`Case::keeps_the_put_contract`]): on by default. A case
+    /// that does not can put an element over a tree that holds elements,
+    /// whose later writes the engines answer differently.
+    pub keeps_the_put_contract: bool,
     /// Out of this many cases of a grove version that has a scene,
     /// [`Shape::scenes`] take one.
     pub scenes_out_of: u64,
@@ -88,6 +93,7 @@ impl Default for Shape {
             mutated: 1,
             max_mutations: 6,
             keeps_the_drop_contract: false,
+            keeps_the_put_contract: true,
             scenes_out_of: 4,
             scenes: 1,
             scene_kinds: Scene::ALL.to_vec(),
@@ -318,6 +324,16 @@ pub struct Case {
     /// The scene the case took, and where its stream went. It is the
     /// last of [`Case::sources`].
     pub scene: Option<(Scene, Placing)>,
+    /// Whether the case keeps the contract that a caller of GroveDB keeps
+    /// of a put: no insert known not to replace (`InsertOnly`) at a key
+    /// that holds an element, and no element put over a tree that holds
+    /// elements. A stream cannot know what the engines refused before
+    /// an operation, so the run asks the reference, as the grove stands
+    /// in its block right before each operation
+    /// ([`breaks_the_put_contract`](super::families::breaks_the_put_contract)),
+    /// and leaves out of the case, on both engines, an operation that
+    /// would break it ([`Tally::left_out`](super::pair::Tally::left_out)).
+    pub keeps_the_put_contract: bool,
 }
 
 impl Case {
@@ -385,11 +401,13 @@ impl Case {
             arrangement,
             mutations,
             scene: scene.map(|(scene, placing, _)| (scene, placing)),
+            keeps_the_put_contract: shape.keeps_the_put_contract,
         }
     }
 
     /// A case of operations written out, for a stream that was shrunk or is
-    /// replayed.
+    /// replayed. It applies every operation it is given: it keeps no
+    /// contract of a put ([`Case::keeping_the_put_contract`]).
     pub fn of(seed: u64, grove_version: &'static GroveVersion, ops: Vec<Op>) -> Case {
         Case {
             seed,
@@ -399,7 +417,14 @@ impl Case {
             arrangement: Arrangement::Sequential,
             mutations: Vec::new(),
             scene: None,
+            keeps_the_put_contract: false,
         }
+    }
+
+    /// This case, keeping the contract of a put or not.
+    pub fn keeping_the_put_contract(mut self, keeps: bool) -> Case {
+        self.keeps_the_put_contract = keeps;
+        self
     }
 
     /// This case with other operations: what a shrinking step tries.
@@ -412,6 +437,7 @@ impl Case {
             arrangement: self.arrangement,
             mutations: self.mutations.clone(),
             scene: self.scene,
+            keeps_the_put_contract: self.keeps_the_put_contract,
         }
     }
 
