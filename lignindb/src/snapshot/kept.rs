@@ -1,5 +1,6 @@
 //! The directory handles an open database keeps: one for each version that
-//! a reader can still read at.
+//! a reader can still read at, which are the pinned versions and the
+//! latest one.
 
 use std::{
     collections::VecDeque,
@@ -8,7 +9,7 @@ use std::{
 };
 
 use lignin_format::CommitVersion;
-use lignin_store::alloc::{Epoch, Pins};
+use lignin_store::alloc::{Epoch, Pinned, Pins};
 use lignin_tree::directory::Directory;
 
 /// The handles on the subtree directory that one open database keeps, by
@@ -29,13 +30,17 @@ use lignin_tree::directory::Directory;
 ///
 /// | Who asks | For which version | Why the handle is there |
 /// | --- | --- | --- |
-/// | a snapshot, a cursor of a write transaction, the frames of a write transaction | the version it pins | a handle goes only once no pin is on its version or an older one |
+/// | a snapshot, a cursor of a write transaction, the frames of a write transaction | the version it pins | a handle goes only once no pin is on its version |
 /// | an operation that pins nothing | the latest version, read under its guard | a handle goes only once every guard that was held when its version was found unpinned has been released |
 ///
-/// That is the rule the page id allocator frees a page id by
-/// (`page-alloc.md` A7 to A9), with "superseded" in the place of "freed":
-/// the handle of version *V* is no version's any more once *V* + 1 is
-/// published. [`Self::reclaim`] asks the three questions in their order.
+/// The handle of version *V* is read at *V* alone: it is no version's any
+/// more once *V* + 1 is published, and from then on only a pin on *V*
+/// asks for it. So a handle goes by the exact test of `transactions.md`
+/// PV3, on the pinned versions ([`Pins::pinned`]): a snapshot that is
+/// held for long keeps the handle of its own version, and not one for
+/// every commit since. [`Self::reclaim`] asks for the pinned versions
+/// where the page id allocator asks for the oldest pin (`page-alloc.md`
+/// A7 to A9), and then the other two questions in their order.
 ///
 /// # Who writes
 ///
@@ -134,20 +139,23 @@ impl Directories {
     }
 
     /// Gives up the handles that no reader can ask for any more, by the
-    /// three questions in their order (`page-alloc.md` A9), and returns
-    /// how many went.
+    /// pinned versions and the two questions after them in their order
+    /// (`page-alloc.md` A9), and returns how many went.
     ///
-    /// The handle of a version below the oldest pin is superseded and
-    /// pinned by nobody. It is stamped with the epoch that begins then, and
-    /// goes once no guard of an earlier epoch is held: an operation that
-    /// pins nothing and read that version as the latest took its guard
-    /// before the next version was published, which was before the stamp.
+    /// The handle of a version that is superseded and that no pin is on is
+    /// read by nobody who begins from then on. It is stamped with the
+    /// epoch that begins then, and goes once no guard of an earlier epoch
+    /// is held: an operation that pins nothing and read that version as
+    /// the latest took its guard before the next version was published,
+    /// which was before the stamp. A handle that is stamped stays so: a
+    /// pin comes to be on the latest version of its moment only.
     ///
     /// It is called from the [`Reclaim`](super::Reclaim) of the database,
     /// and like every reclaimer it never waits.
     pub fn reclaim<P: Pins + ?Sized>(&self, pins: &P) -> usize {
-        let oldest = pins.oldest_pin();
-        let unstamped = |kept: &Kept| kept.version < oldest && kept.retired.is_none();
+        let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+        pins.pinned(&mut pinned);
+        let unstamped = |kept: &Kept| !pinned.holds(kept.version) && kept.retired.is_none();
         if !self
             .read()
             .iter()
@@ -162,15 +170,8 @@ impl Directories {
             kept.retired = Some(epoch);
         }
         let before = kept.len();
-        // The oldest go first, and a handle stays behind an older one that
-        // stays: both wait for a guard of the older one's epoch.
-        while kept.front().is_some_and(|first| {
-            first
-                .retired
-                .is_some_and(|stamp| stamp.get() <= guard.get())
-        }) {
-            kept.pop_front();
-        }
+        // What stays is in the order of its versions still.
+        kept.retain(|kept| kept.retired.is_none_or(|stamp| stamp.get() > guard.get()));
         before - kept.len()
     }
 }
