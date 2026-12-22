@@ -131,3 +131,45 @@ fn whoever_knows_the_oldest_pin_alone_answers_with_it() {
     registry.pinned(&mut answer);
     assert_eq!(answer, Pinned::from_oldest(version(8)));
 }
+
+/// Two answers about the pins of one keeper, narrowed to what both say:
+/// every pair of answers with a bound of up to five, version by version.
+#[test]
+fn two_answers_narrow_to_the_versions_that_both_hold() {
+    let answers: Vec<Pinned> = (0..=5u64)
+        .flat_map(|from| {
+            (0..1u64 << from).map(move |pins| {
+                let pins: Vec<u64> = (0..from).filter(|at| pins >> at & 1 == 1).collect();
+                pinned(from, &pins)
+            })
+        })
+        .collect();
+    assert_eq!(answers.len(), 63);
+    let (mut narrowed, mut unchanged) = (0, 0);
+    for one in &answers {
+        for other in &answers {
+            let mut both = one.clone();
+            both.meet(other);
+            for held in (0..=8).map(version) {
+                assert_eq!(
+                    both.holds(held),
+                    one.holds(held) && other.holds(held),
+                    "{one:?} and {other:?} at {held}: {both:?}"
+                );
+            }
+            assert_eq!(both.from(), one.from().max(other.from()));
+            assert!(both.below().windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(both.below().iter().all(|pin| *pin < both.from()));
+            // The other way round it is the same answer.
+            let mut again = other.clone();
+            again.meet(one);
+            assert_eq!(both, again);
+            narrowed += u32::from(both != *one && both != *other);
+            unchanged += u32::from(both == *one);
+        }
+    }
+    assert!(
+        narrowed > 1_000 && unchanged > 500,
+        "{narrowed}, {unchanged}"
+    );
+}

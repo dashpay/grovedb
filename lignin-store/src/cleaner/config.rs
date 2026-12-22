@@ -183,8 +183,8 @@ pub struct CleanerStats {
     /// none for a pass that found the store as the pass before left it.
     pub scans: u64,
     /// Links to blocks that were trimmed out of chains at the cleaner's
-    /// asking: no reader at the oldest pinned version or later needed
-    /// them.
+    /// asking: neither a reader on a pinned version nor one on the latest
+    /// was given them.
     pub links_trimmed: u64,
     /// The bytes their blocks take in their segments.
     pub bytes_trimmed: u64,

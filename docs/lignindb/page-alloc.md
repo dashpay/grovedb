@@ -106,11 +106,12 @@ A page that was freed at version *w* was reachable at the versions below
 test for each.
 
 **A7. No version pin can reach the page** (ID2): the oldest pinned version,
-*H*, is *w* or later. This is the simple test of PV3, the one
-`PageTable::trim` uses. It can hold an id longer than the exact test would:
-a page that was born after the oldest pin was taken, and freed since, waits
-for that pin, though the pin cannot reach it. A pin that is held for a long
-time costs ids, never correctness (PN7).
+*H*, is *w* or later. This is the simple test of PV3. It can hold an id
+longer than the exact test would, which the page table's trims go by
+(`page-table.md` T11): a page that was born after the oldest pin was taken,
+and freed since, waits for that pin, though the pin cannot reach it and the
+table has no link of it any more. A pin that is held for a long time costs
+ids, never correctness (PN7).
 
 **A8. No running operation can reach the page** (ID3). An operation of a
 write transaction with an empty write set holds no version pin (PN1). It
@@ -194,6 +195,14 @@ every guard that is taken from then on is taken in *e* or later.
 **N3. `oldest_guard`** returns an epoch *g* such that no guard that is held
 now was taken in an epoch before *g*, and none that is taken later will be.
 When no guard is held it is the current epoch.
+
+`Pins` has a fourth question, `pinned`, which the allocator does not ask.
+It is asked in the place of N1 by a reclaimer that keeps page versions and
+goes by the exact test of PV3 (`transactions.md` PN6): it gives the
+versions that pins are on, with a bound from which every later pin comes,
+and the oldest of them is the answer of N1. Whoever keeps the pins one by
+one lists them. Whoever knows the oldest pin alone answers with it, and the
+reclaimer then keeps the simple test.
 
 ### 4.2 From every operation (PN5)
 

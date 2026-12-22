@@ -85,6 +85,27 @@ impl Pinned {
         version >= self.from || self.below.binary_search(&version).is_ok()
     }
 
+    /// Narrows this answer by `other`, an answer about the pins of the
+    /// same keeper that was given earlier or later: afterwards a version
+    /// may be pinned by this answer only if it may be by both.
+    ///
+    /// Each of the two is true of every pin that was held when the later
+    /// one was given and of every pin that is taken after that, so what
+    /// both say is true of those pins as well. It is never less than
+    /// either says: a version that one of them rules out stays ruled out.
+    pub fn meet(&mut self, other: &Self) {
+        let from = self.from.max(other.from);
+        let mut below: Vec<CommitVersion> = (self.below.iter())
+            .chain(&other.below)
+            .copied()
+            .filter(|pin| *pin < from && self.holds(*pin) && other.holds(*pin))
+            .collect();
+        below.sort_unstable();
+        below.dedup();
+        self.below = below;
+        self.from = from;
+    }
+
     /// The exact test of PV3: whether a pin can see what was born at
     /// `born` and superseded at `superseded`, with `None` for what nothing
     /// has superseded. It is seen by a pin on a version *s* with `born` ≤

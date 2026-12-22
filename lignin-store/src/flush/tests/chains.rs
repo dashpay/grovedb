@@ -100,8 +100,9 @@ fn a_page_that_is_made_again_under_a_freed_id_starts_with_a_base_image() {
     ]);
     db.commit(&[hash((5, 1), 1)]);
     db.wb().pass().expect("a pass");
-    let old = db.latest();
-    db.versions.pin(old);
+    // An operation that reads the old page goes on running, and holds
+    // every trim back.
+    db.versions.hold_guard();
     db.commit(&[Op::Free { page: page(5) }]);
     db.commit(&[insert((5, 3), b"new", inline(b"w"))]);
     db.wb().pass().expect("a pass");
@@ -111,7 +112,7 @@ fn a_page_that_is_made_again_under_a_freed_id_starts_with_a_base_image() {
     assert_eq!(db.shape(page(5)), "BFBd");
     db.check_cold();
 
-    db.versions.unpin();
+    db.versions.release_guard();
     db.commit(&[hash((6, 1), 1)]);
     db.wb().pass().expect("a pass");
     db.commit(&[hash((5, 3), 3)]);
@@ -314,7 +315,8 @@ fn a_page_step_that_write_back_was_not_told_of_makes_a_base_image() {
 #[test]
 fn a_chain_that_is_over_the_thresholds_is_consolidated() {
     let db = Db::new();
-    db.versions.pin(version(0));
+    // An operation that goes on running holds every trim back.
+    db.versions.hold_guard();
     db.commit(&[
         insert((1, 1), b"k", inline(b"v")),
         insert((2, 1), b"k", inline(b"v")),
@@ -369,7 +371,7 @@ fn a_chain_that_is_over_the_thresholds_is_consolidated() {
     assert_eq!(wb.consolidate_long_chains().expect("nothing to do"), 0);
     // And a chain of a page that is changed afterwards goes on from the
     // new image.
-    db.versions.unpin();
+    db.versions.release_guard();
     db.commit(&[hash((1, 1), 77)]);
     db.wb().pass().expect("a pass");
     assert_eq!(db.shape(page(1)), "Bd");

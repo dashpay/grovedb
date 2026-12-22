@@ -123,22 +123,26 @@ fn chain_length_never_exceeds_the_threshold() {
     assert_eq!(db.shape(page(2)), "B");
     db.check_cold();
 
-    // With a snapshot held, the old links stay for it, and every chain a
+    // With a snapshot held, the image and the run of the page version it
+    // reads stay for it. The links of the versions between that one and
+    // the newest image go as they do with no snapshot, and every chain a
     // reader is given is still within the threshold.
     db.versions.pin(db.latest());
+    let before = db.dead_blocks();
     for round in 0..9u8 {
         db.commit(&[hash((1, 1), 100 + round)]);
         db.wb().pass().expect("a pass");
         db.check_chains();
     }
-    assert_eq!(db.shape(page(1)), "BdddBdddBdd");
+    assert_eq!(db.shape(page(1)), "BdBdd");
+    assert_eq!(db.dead_blocks() - before, 6);
     db.check_cold();
+    // What the snapshot was given stays in the chain when it has gone,
+    // for whoever cleans segments to trim.
     db.versions.unpin();
     db.commit(&[hash((2, 1), 1)]);
     db.wb().pass().expect("a pass");
-    assert_eq!(db.shape(page(1)), "Bdd");
-    let dead = db.dead_blocks();
-    assert!(dead >= 8, "{dead} blocks were reported dead");
+    assert_eq!(db.shape(page(1)), "BdBdd");
     db.check_cold();
 }
 
@@ -154,7 +158,9 @@ fn a_chain_is_consolidated_when_its_runs_pass_the_byte_threshold() {
     let db = Db::with(config);
     db.commit(&[insert((1, 1), b"k", inline(b"v"))]);
     db.wb().pass().expect("a pass");
-    db.versions.pin(db.latest());
+    // An operation that goes on running holds every trim back, so the
+    // chain shows each block that is written.
+    db.versions.hold_guard();
     for round in 0..12u16 {
         // An inserted cell with 500 bytes in it that do not compress: a
         // block of some 600 bytes.

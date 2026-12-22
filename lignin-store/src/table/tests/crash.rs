@@ -8,7 +8,7 @@
 use lignin_io::sim::{CrashPoint, SimConfig};
 
 use super::{
-    model::{check_recovered, Run, Step, RECOVERIES},
+    model::{check_recovered, Run, Step, PINNED_TRIMS, RECOVERIES},
     *,
 };
 use crate::segment::tests::sim::{
@@ -76,6 +76,77 @@ pub(super) const TABLE_LIFE: [Step; 47] = [
     Step::Background(3),
     Step::CheckpointBehind,
     Step::WriteBack(1),
+];
+
+/// The life of four pages under two readers that stay, and what a trim
+/// leaves of each chain while they do.
+///
+/// The first reader is on version 4, where each page has its first image,
+/// and the second on version 11. Between them page 1 gets an image and
+/// page 2 a run that are superseded before the second reader comes: no
+/// reader is given them. Page 3 is freed and made again between the two,
+/// and page 4 is freed there, made again after the second reader and freed
+/// once more. A checkpoint is written before the trims, with the log
+/// durable through every commit, and one after them that covers no more
+/// than the log has, with the newest free link that the trims removed
+/// above it. Then the first reader lets go, and what it alone was given
+/// goes; a third comes; and a later session, which has no reader, trims
+/// what the last two were given.
+pub(super) const TWO_READERS: [Step; 54] = [
+    Step::Base(1),
+    Step::Base(2),
+    Step::Base(3),
+    Step::Base(4),
+    Step::Sync,
+    Step::Pin,
+    Step::Base(1),
+    Step::Delta(2),
+    Step::Free(3),
+    Step::Free(4),
+    Step::Base(1),
+    Step::Delta(2),
+    Step::Sync,
+    Step::Consolidate(2),
+    Step::Base(3),
+    Step::Pin,
+    Step::Base(4),
+    Step::Free(4),
+    Step::Delta(1),
+    Step::Base(2),
+    Step::Sync,
+    Step::Checkpoint,
+    Step::Free(3),
+    Step::Base(3),
+    Step::Trim(1),
+    Step::Trim(2),
+    Step::Trim(3),
+    Step::Trim(4),
+    Step::CheckpointBehind,
+    Step::Unpin,
+    Step::Trim(1),
+    Step::Trim(2),
+    Step::Trim(3),
+    Step::Trim(4),
+    Step::CheckpointBehind,
+    Step::Delta(1),
+    Step::Pin,
+    Step::Base(1),
+    Step::Free(2),
+    Step::Trim(1),
+    Step::Trim(2),
+    Step::Checkpoint,
+    Step::DropUnused,
+    Step::Free(1),
+    Step::Trim(1),
+    Step::CheckpointBehind,
+    Step::Restart,
+    Step::Trim(1),
+    Step::Trim(2),
+    Step::Trim(3),
+    Step::Base(2),
+    Step::CheckpointBehind,
+    Step::DropUnused,
+    Step::Checkpoint,
 ];
 
 /// What the crashes of one workload came to.
@@ -172,6 +243,90 @@ fn every_state_of_a_crash_at_any_step_of_a_tables_life_has_a_checkpoint_and_its_
     );
 }
 
+/// The kinds of the links of `raw_page` in the model of `run`, from the
+/// oldest, each with its version: `B` a base image, `d` a delta, `F` a
+/// free link.
+fn chain_in(run: &Run, raw_page: u32) -> String {
+    let links = run.model.table.chain(raw_page).iter().map(|link| {
+        let kind = match link.kind {
+            LinkKind::Base(_) => 'B',
+            LinkKind::Delta(_) => 'd',
+            LinkKind::Free => 'F',
+        };
+        format!("{kind}{}", link.version.get())
+    });
+    links.collect::<Vec<_>>().join(" ")
+}
+
+/// With two readers that stay, a trim removes the links of the versions
+/// between them that neither is given, and leaves each what it is given.
+/// Whatever crash comes, before such a trim, in the checkpoint that
+/// follows it or after, recovery has every page as the log left it.
+#[test]
+fn a_crash_at_any_step_of_trims_between_two_readers_recovers_every_page() {
+    // What the script holds, step by step, with the power on.
+    let fs = sim_fs(SimConfig::new(13));
+    let mut run = Run::new(&fs, 13);
+    let mut trims = Vec::new();
+    for step in TWO_READERS {
+        let before = match step {
+            Step::Trim(raw_page) => Some((raw_page, chain_in(&run, raw_page))),
+            _ => None,
+        };
+        run.take(step).expect("the script runs with the power on");
+        if let Some((raw_page, before)) = before {
+            trims.push(format!(
+                "{raw_page}: {before} -> {}",
+                chain_in(&run, raw_page)
+            ));
+        }
+    }
+    run.check_session();
+    let expected = [
+        // Readers on 4 and 11. The image of version 5 is between them.
+        "1: B1 B5 B9 d14 -> B1 B9 d14",
+        // The runs of versions 6 and 10 go: the second reader is given
+        // the image that was made of them.
+        "2: B2 d6 d10 B10 B15 -> B2 B10 B15",
+        // Both free links go from between images that stay.
+        "3: B3 F7 B11 F16 B17 -> B3 B11 B17",
+        // The second reader finds the page free, and the first an image
+        // below that: both free links stay, and the image between them.
+        "4: B4 F8 B12 F13 -> B4 F8 B12 F13",
+        // The reader on 11 alone.
+        "1: B1 B9 d14 -> B9 d14",
+        "2: B2 B10 B15 -> B10 B15",
+        "3: B3 B11 B17 -> B11 B17",
+        "4: B4 F8 B12 F13 -> ",
+        // Readers on 11 and 18.
+        "1: B9 d14 d18 B19 -> B9 d14 d18 B19",
+        "2: B10 B15 F20 -> B10 B15 F20",
+        "1: B9 d14 d18 B19 F21 -> B9 d14 d18 F21",
+        // A later session, with no reader.
+        "1: B9 d14 d18 F21 -> ",
+        "2: B10 B15 F20 -> ",
+        "3: B11 B17 -> B17",
+    ];
+    assert_eq!(trims, expected);
+
+    let tally = crash_everywhere(&SimConfig::new(13), 13, &EVERY_STATE, |run| {
+        run.script(&TWO_READERS)
+    });
+    let met = RECOVERIES.get();
+    let (pinned, left_for_a_pin) = PINNED_TRIMS.get();
+    println!("{tally:?}, {met:?}, {pinned} trims under a reader, {left_for_a_pin} that left a link for one");
+    assert!(
+        tally.crash_points >= 140 && tally.exhaustive >= 140,
+        "{tally:?}"
+    );
+    assert!(tally.old > 0 && tally.new > 0, "{tally:?}");
+    assert!(met.pages > 15_000, "{met:?}");
+    assert!(
+        pinned > 800 && left_for_a_pin > 600,
+        "{pinned}, {left_for_a_pin}"
+    );
+}
+
 #[test]
 fn a_crash_tears_writes_at_any_sixteen_bytes_of_a_tables_life() {
     let config = SimConfig {
@@ -194,11 +349,16 @@ fn a_crash_at_any_operation_of_a_drawn_workload_leaves_what_the_model_allows() {
         all.new += tally.new;
     }
     let met = RECOVERIES.get();
-    println!("{met:?}");
+    let (pinned, left_for_a_pin) = PINNED_TRIMS.get();
+    println!("{met:?}, {pinned} trims under a reader, {left_for_a_pin} that left a link for one");
     assert!(all.old > 0 && all.new > 0, "{all:?}");
     assert!(
         met.forgotten > 0 && met.dropped > 0 && met.steps > 0,
         "{met:?}"
+    );
+    assert!(
+        pinned > 0 && left_for_a_pin > 0,
+        "{pinned}, {left_for_a_pin}"
     );
 }
 
@@ -242,9 +402,14 @@ fn a_database_goes_on_through_one_crash_after_another() {
         run.check_session();
     }
     let met = RECOVERIES.get();
+    let (pinned, left_for_a_pin) = PINNED_TRIMS.get();
     println!(
         "{tally:?}, {installed} crashes with a checkpoint in force, {lost_commits} that lost \
-         commits, {met:?}"
+         commits, {met:?}, {pinned} trims under a reader, {left_for_a_pin} that left a link for one"
+    );
+    assert!(
+        pinned > 0 && left_for_a_pin > 0,
+        "{pinned}, {left_for_a_pin}"
     );
     assert!(met.forgotten > 0, "{met:?}");
     assert_eq!(tally.crash_points, 100);

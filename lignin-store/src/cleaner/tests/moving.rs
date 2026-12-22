@@ -480,8 +480,10 @@ fn a_page_that_is_freed_while_its_block_is_copied_stays_freed() {
 
     let (id, from, before) = (freed.lock().expect("seen").take()).expect("a block was copied");
     let after = db.chain(id);
-    // The chain has what it had and the free link, which is its newest.
+    // The chain has what the reader below the freeing version is given
+    // and the free link, which is its newest.
     let mut expected = kinds(&before);
+    expected.retain(|(born, _)| *born <= pinned);
     expected.push((db.latest(), 'F'));
     assert_eq!(kinds(&after), expected);
     assert_eq!(db.table.newest(id), Some(Link::free(db.latest())));

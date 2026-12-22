@@ -235,29 +235,39 @@
 //! within them by [`WriteBack::consolidate_long_chains`], which builds each
 //! image from the blocks of the chain (`page-table.md` T9).
 //!
-//! Once a page has a new base image and no reader can ask for a version
-//! before it, the pass trims the older links from its chain (T11) and
-//! counts their blocks as dead space of their segments
-//! ([`FlushState::dead_space`]), for whoever cleans segments (STORE-08).
-//! After its trims a pass makes one step of the compaction of the page
-//! table's older links, while one is due or under way (T19,
-//! [`FlushStats::table_compaction_steps`]).
+//! Once a page has a new base image, the pass trims from its chain the
+//! links that no reader is given (T11) and counts their blocks as dead
+//! space of their segments ([`FlushState::dead_space`]), for whoever
+//! cleans segments (STORE-08). After its trims a pass makes one step of
+//! the compaction of the page table's older links, while one is due or
+//! under way (T19, [`FlushStats::table_compaction_steps`]).
 //!
-//! **No reader means no version pin and no running operation.** The table
-//! asks for the oldest version a reader can ask for, and the oldest pin
-//! alone is not it. An operation that holds no pin reads the latest
-//! version of its beginning under its guard, and a link it has not looked
-//! up yet is no location it has read (`transactions.md` RD4, PN5): were
-//! the chain trimmed at once under a commit that superseded the page
-//! meanwhile, the operation would find no version of the page at the
-//! version it reads. So a pass puts the three questions as the cleaner
-//! does for its own trims (PN6, [`crate::cleaner`]): the oldest pin, then
-//! an epoch, and then the oldest guard, which every later pass asks for
-//! again. The first pass that finds no operation guard held from before
-//! that epoch, which can be the pass that asked, trims at that version,
-//! or at a higher answer whose epoch is ready as well. A page waits in a
-//! list that write-back keeps from pass to pass until chains are trimmed
-//! at the version of its newest image or at a later one.
+//! **A reader is a version pin or a running operation.** The table asks
+//! for the versions that readers can be on, and the pinned versions alone
+//! are not it. An operation that holds no pin reads the latest version of
+//! its beginning under its guard, and a link it has not looked up yet is
+//! no location it has read (`transactions.md` RD4, PN5): were the chain
+//! trimmed at once under a commit that superseded the page meanwhile, the
+//! operation would find no version of the page at the version it reads.
+//! So a pass puts its questions as the cleaner does for its own trims
+//! (PN6, [`crate::cleaner`]): the pinned versions
+//! ([`Pins::pinned`](crate::alloc::Pins::pinned)), then an epoch, and
+//! then the oldest guard, which every later pass asks for again. The
+//! first pass that finds no operation guard held from before that epoch,
+//! which can be the pass that asked, trims by that answer, or by a later
+//! one whose epoch is ready as well. A page waits in a list that
+//! write-back keeps from pass to pass until chains are trimmed by an
+//! answer whose bound, which is the latest version of the moment it was
+//! given, is the version of the page's newest image or a later one.
+//!
+//! **A version pin holds no trim back.** The links of the page version
+//! that a pin reads stay in the chain, and the links of every page
+//! version between that one and the next that a reader is given go, with
+//! the pin held (`transactions.md` PV3, the exact test). A page does not
+//! wait for a pin either: once its newest image is at the bound, the page
+//! leaves the list, with what a pin reads still in its chain. Those links
+//! go when the page next gets an image with the pin gone, or when whoever
+//! cleans segments trims them, which reads every chain.
 //!
 //! So a trim waits for the operations that held a guard when the epoch
 //! was started, and for no other. One that began after the oldest pin
@@ -265,8 +275,8 @@
 //! before the pass looks at the guards holds nothing back.
 //!
 //! For a page that a pass gave an image, with the image's commit
-//! published and no pin below it, the answer that the pass gets, or one
-//! that waits already, reaches the image:
+//! published, the answer that the pass gets, or one that waits already,
+//! reaches the image:
 //!
 //! - If the pass finds no guard held from before that answer's epoch, it
 //!   trims the chain itself.
@@ -276,21 +286,20 @@
 //!   one when such an operation goes on through more passes.
 //!
 //! A pass that has as many answers waiting as write-back keeps takes no
-//! new one: a later pass that has room does. A pin below the image holds
-//! the trim back until the pin is gone, and a commit that is not
-//! published yet until it is.
+//! new one: a later pass that has room does. A commit that is not
+//! published yet holds the trim back until it is.
 //!
-//! While a page waits, its chain is trimmed at each version that chains
-//! may be trimmed at, once. So a page that gets an image in every pass,
-//! as a flat page that every commit changes does, keeps the images from
-//! the one that a reader at that version sees and no older ones.
+//! While a page waits, its chain is trimmed by each answer that chains
+//! may be trimmed by, once. So a page that gets an image in every pass,
+//! as a flat page that every commit changes does, keeps the images that
+//! a reader is given under that answer and no others.
 //!
 //! **What bounds the wait is what bounds a guard.** A guard is held for
 //! one operation, and for as long as a node view that the operation
 //! handed out lives (PN5). A guard that is never released stalls these
-//! trims as a pin that is never released does, and as it stalls the
-//! cleaner's trims and the reuse of page ids: the links stay, and their
-//! blocks are not dead space yet, so no segment is cleaned of them.
+//! trims, as it stalls the cleaner's trims and the reuse of page ids: the
+//! links stay, and their blocks are not dead space yet, so no segment is
+//! cleaned of them.
 //! Nothing else waits for a trim. The page is written, no log is held
 //! for a link that waits, and [backpressure](#backpressure) counts none
 //! of it: a committer never waits for a trim, as it never waits for a
@@ -723,8 +732,9 @@
 //! [`WriteBack::append_change`] where it would call the log.
 //!
 //! **Whoever cleans segments** ([`crate::cleaner`], STORE-08) takes the
-//! live blocks from the page table. It trims the chains of freed pages and
-//! those an earlier session left, which a pass does not, through
+//! live blocks from the page table. It trims the chains of freed pages,
+//! the links that a version pin kept once the pin has gone, and the
+//! chains an earlier session left, which a pass does not, through
 //! [`WriteBack::trim_chains`], between two passes. It drops a segment that
 //! [`FlushState::checkpoint_segments`] does not list, has the segment and
 //! the value-log file that are being filled closed when they hold too

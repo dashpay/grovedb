@@ -10,14 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lignin_format::{CommitVersion, FileId};
+use lignin_format::FileId;
 
 use super::{
     config::{CleanerConfig, CleanerStats, Counters},
     space::Space,
 };
 use crate::{
-    alloc::Epoch,
+    alloc::{Epoch, Pinned},
     flush::trim_bound::TrimBound,
     segment::{SegmentWriter, SyncRecord},
     values::{ChangeMark, Retired, ValueWriter},
@@ -39,12 +39,14 @@ pub(super) struct RetiredSegment {
 }
 
 /// What told the last pass that it had nothing to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Seen {
     pub(super) links: u64,
     pub(super) pages: u64,
     pub(super) blocks_written: u64,
-    pub(super) oldest_pin: CommitVersion,
+    /// The versions that pins are on: a pin that goes from between two
+    /// others lets links go, with the oldest pin where it was.
+    pub(super) pinned: Pinned,
     pub(super) segments: usize,
     /// The segments that have a writer: one that loses its writer can be
     /// cleaned from then on, with nothing else changed.
@@ -86,7 +88,7 @@ pub(super) struct Work {
     /// tried again and how many cleanings in a row moved nothing, counted
     /// up to the number of times its wait is doubled.
     pub(super) busy_files: BTreeMap<FileId, (u64, u32)>,
-    /// The version at which chains are trimmed.
+    /// The pinned versions by which chains are trimmed.
     pub(super) trim_bound: TrimBound,
     /// Where the blocks of each sealed segment end.
     pub(super) blocks_end: BTreeMap<FileId, u64>,

@@ -153,9 +153,11 @@
 //!
 //! **A block is live while a link of the page table points to it, and dead
 //! otherwise** (CL1). The table keeps the link of a block for as long as a
-//! reader at the oldest pinned version or later can be given it, so this
-//! is the liveness of `transactions.md`, by its simple test (PV3): a block
-//! that only a pinned version needs has its link, and is live.
+//! reader on a pinned version or on the latest one can be given it, so
+//! this is the liveness of `transactions.md`, by its exact test (PV3): a
+//! block that only a pinned version needs has its link, and is live, and a
+//! block of a page version that was written and superseded between two
+//! pinned versions has none.
 //!
 //! The accounting is a read of the page table and keeps no count of its
 //! own between passes. A count that is kept up with every write goes
@@ -167,7 +169,8 @@
 //! are found and deleted with no rule of their own. [`Space`] is what one
 //! read found, for each segment: the bytes of its blocks, the live ones
 //! among them, and those of the live ones that a version pin alone keeps
-//! ([`SegmentSpace::pinned_bytes`], the cost of PN7).
+//! ([`SegmentSpace::pinned_bytes`], the cost of PN7): the page version
+//! that each pinned version is given of each page that has changed since.
 //!
 //! **The dead space of a store is the dead bytes in a hundred of the
 //! bytes of all its blocks** ([`Space::dead_percent`]). File headers and
@@ -185,22 +188,24 @@
 //!
 //! A pass trims every chain in which a trim removes a link
 //! (`page-table.md` T11): the chains of freed pages, which go whole once
-//! no reader below the freeing version is left, and the chains an earlier
-//! session left with links under a newer base image. Write-back trims the
-//! chains it gives a base image itself.
+//! no reader is given anything of them, the links that a version pin kept
+//! and that are left when the pin has gone, and the chains an earlier
+//! session left with links under a newer base image. Write-back trims a
+//! chain when it gives it a base image, and until the pins' bound has
+//! reached that image.
 //!
-//! **The version it trims at is one that no version pin and no running
-//! operation reads below.** The oldest pin is not that version by itself:
-//! an operation that holds no pin reads the latest version of its
-//! beginning (RD4), and a link it has not looked up yet is no location it
-//! has read. Were the chain of a page that a commit freed meanwhile
-//! trimmed at once, the operation would find no such page. So the cleaner
-//! asks its three questions here as it does for a file (PN6): the oldest
-//! pin, then an epoch for an answer that is higher than its last and has
-//! room to wait among the eight that can, and such an answer is used
-//! once every operation guard of before its epoch is released. An answer
-//! that is given no epoch is not used. Write-back's own trims go by the
-//! same rule, which is kept in one place.
+//! **What it trims by is an answer about the pinned versions that no
+//! running operation reads against.** The pins are not every reader: an
+//! operation that holds no pin reads the latest version of its beginning
+//! (RD4), and a link it has not looked up yet is no location it has read.
+//! Were the chain of a page that a commit freed meanwhile trimmed at
+//! once, the operation would find no such page. So the cleaner asks its
+//! questions here as it does for a file (PN6): the pinned versions, then
+//! an epoch for an answer that allows more than its last and has room to
+//! wait among the eight that can, and such an answer is used once every
+//! operation guard of before its epoch is released. An answer that is
+//! given no epoch is not used. Write-back's own trims go by the same
+//! rule, which is kept in one place.
 //!
 //! The chains are trimmed through [`WriteBack::trim_chains`], between two
 //! passes of write-back. A trim can take the free link of a page away,

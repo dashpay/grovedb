@@ -192,3 +192,94 @@ fn a_page_made_and_freed_after_a_pin_keeps_no_frame_for_it() {
     db.check_warm();
     db.check_cold();
 }
+
+/// Two snapshots, and images of a page between them that neither is
+/// given. The pass that writes a newer image trims them, with both
+/// snapshots held, and each snapshot reads its page version from the
+/// segments as before (`page-table.md` T11). No page waits for a
+/// snapshot to go.
+#[test]
+fn the_links_between_two_pins_go_while_both_are_held() {
+    let db = Db::with(FlushConfig {
+        max_chain_deltas: 0,
+        ..FlushConfig::new(Db::SIZE)
+    });
+    let waiting = |db: &Db| db.state.files.lock().expect("the files").untrimmed.len();
+    let first = db.commit(&[insert((1, 1), b"k", inline(b"v"))]);
+    db.wb().pass().expect("a pass");
+    db.versions.pin(first);
+    for round in 0..3 {
+        db.commit(&[hash((1, 1), round)]);
+        db.wb().pass().expect("a pass");
+        // The first snapshot's image, and the newest.
+        assert_eq!(db.shape(page(1)), "BB");
+    }
+    assert_eq!(db.dead_blocks(), 2);
+    let second = db.latest();
+    db.versions.pin_second(second);
+    for round in 3..6 {
+        db.commit(&[hash((1, 1), round)]);
+        db.wb().pass().expect("a pass");
+        assert_eq!(db.shape(page(1)), "BBB");
+        assert_eq!(waiting(&db), 0);
+    }
+    let born = |db: &Db| -> Vec<CommitVersion> {
+        (db.chain(page(1)).iter().map(|link| link.version)).collect()
+    };
+    assert_eq!(born(&db), [first, second, db.latest()]);
+    assert_eq!(db.dead_blocks(), 4);
+    db.check_cold();
+
+    // The first snapshot goes. The next image of the page takes with it
+    // what that snapshot alone was given.
+    db.versions.unpin();
+    db.commit(&[hash((1, 1), 9)]);
+    db.wb().pass().expect("a pass");
+    assert_eq!(born(&db), [second, db.latest()]);
+    assert_eq!(db.dead_blocks(), 6);
+    db.check_cold();
+}
+
+/// A page that is freed and made again under its id after a snapshot was
+/// taken. The snapshot reads the old page. While no reader is on a version
+/// at which the page is free, the free link goes from between the two
+/// images as soon as the new page has its own. A snapshot that is on such
+/// a version keeps the free link, which says to it that the page has no
+/// version there.
+#[test]
+fn a_free_link_stays_between_two_images_only_for_a_pin_that_finds_the_page_free() {
+    let db = Db::new();
+    db.commit(&[
+        insert((5, 1), b"old", inline(b"v")),
+        insert((6, 1), b"k", inline(b"v")),
+    ]);
+    db.wb().pass().expect("a pass");
+    db.versions.pin(db.latest());
+    db.commit(&[Op::Free { page: page(5) }]);
+    db.commit(&[insert((5, 3), b"new", inline(b"w"))]);
+    db.wb().pass().expect("a pass");
+    assert_eq!(db.shape(page(5)), "BB");
+    db.check_cold();
+
+    // The page is freed again, and a second snapshot is taken while it is
+    // free. The page that is made under the id after that leaves the free
+    // link where it is, and the image of the page between the snapshots
+    // goes.
+    db.commit(&[Op::Free { page: page(5) }]);
+    db.wb().pass().expect("a pass");
+    assert_eq!(db.shape(page(5)), "BBF");
+    let free_at = db.latest();
+    db.versions.pin_second(free_at);
+    db.commit(&[insert((5, 2), b"again", inline(b"x"))]);
+    db.wb().pass().expect("a pass");
+    assert_eq!(db.shape(page(5)), "BFB");
+    let cold = new_pool(db.size);
+    let found = db
+        .loader(&cold)
+        .get(page(5), free_at, &mut LoadBuffers::new());
+    assert!(
+        matches!(found, Err(LoadError::NoPage { freed, .. }) if freed == Some(free_at)),
+        "the page at {free_at}"
+    );
+    db.check_cold();
+}

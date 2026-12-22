@@ -13,14 +13,15 @@ use lignin_format::{
 use super::{
     config::{count, CleanerConfig, DeadClass},
     error::CleanerError,
-    space::{is_at_least, is_over, trimmable, Live, SegmentSpace, Space},
+    space::{is_at_least, is_over, Live, SegmentSpace, Space},
     state::{lock, CleanerState, RetiredSegment, Seen, Work},
 };
 use crate::{
+    alloc::Pinned,
     flush::{Checkpointed, Stores, WriteBack},
     segment::{BlockLocation, SegmentStoreError, SegmentWriter},
     stats::Stats,
-    table::{Link, LinkError, LinkKind, PageTable},
+    table::{trim_plan, Link, LinkError, LinkKind, PageTable},
 };
 
 /// What one pass over the segments did ([`Cleaner::pass`]).
@@ -203,7 +204,7 @@ impl<'s> Cleaner<'s> {
     /// One pass runs at a time, and a second call waits for the first. A
     /// pass that finds the store as the pass before left it, with no
     /// segment waiting, does not read the page table: it looks at the
-    /// counts of the table and of write-back, the oldest pin, and which
+    /// counts of the table and of write-back, the pinned versions, and which
     /// segments there are and which have a writer.
     ///
     /// Whatever it returns, what it did stands, and it can be called
@@ -231,11 +232,13 @@ impl<'s> Cleaner<'s> {
         } = self.stores();
         let written = self.write_back.state().stats();
         let extents = segments.extents();
+        let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+        versions.pinned(&mut pinned);
         Seen {
             links: table.links(),
             pages: table.pages(),
             blocks_written: written.base_blocks + written.delta_blocks + written.links_refused,
-            oldest_pin: versions.oldest_pin(),
+            pinned,
             segments: extents.len(),
             writers: extents.iter().filter(|extent| extent.has_writer).count(),
         }
@@ -243,7 +246,7 @@ impl<'s> Cleaner<'s> {
 
     fn pass_with(&self, work: &mut Work, pass: &mut Pass) -> Result<(), CleanerError> {
         let seen = self.seen();
-        if work.idle_at == Some(seen) && work.retired.is_empty() {
+        if work.idle_at.as_ref() == Some(&seen) && work.retired.is_empty() {
             return Ok(());
         }
         work.idle_at = None;
@@ -283,15 +286,16 @@ impl<'s> Cleaner<'s> {
     ) -> Result<bool, CleanerError> {
         let config = &self.state.config;
         let counters = &self.state.counters;
-        let trim_at = work.trim_bound.ask(self.stores().versions);
-        let (mut space, trim) = self.read_table(work, trim_at)?;
+        let trim_by = work.trim_bound.ask(self.stores().versions);
+        let trim_by = trim_by.map(|(pinned, _)| pinned.clone());
+        let (mut space, trim) = self.read_table(work, trim_by.as_ref())?;
         pass.scanned = true;
         count(&counters.scans, 1);
-        for (pages, trim_at) in trim
+        for (pages, trim_by) in trim
             .chunks(TRIM_CHAINS)
-            .zip(std::iter::repeat(trim_at).flatten())
+            .zip(std::iter::repeat(&trim_by).flatten())
         {
-            let removed = self.write_back.trim_chains(pages, trim_at);
+            let removed = self.write_back.trim_chains(pages, trim_by);
             let bytes: u64 = removed
                 .iter()
                 .filter_map(Link::location)
@@ -438,12 +442,12 @@ impl<'s> Cleaner<'s> {
     }
 
     /// Reads the page table through: what each segment holds that a link
-    /// points to, and the pages whose chains a trim at `trim_at` would
-    /// shorten.
+    /// points to, and the pages whose chains a trim by the pinned versions
+    /// `trim_by` would shorten.
     fn read_table(
         &self,
         work: &mut Work,
-        trim_at: Option<CommitVersion>,
+        trim_by: Option<&Pinned>,
     ) -> Result<(Space, Vec<PageId>), CleanerError> {
         let Stores {
             table,
@@ -456,20 +460,22 @@ impl<'s> Cleaner<'s> {
         // pushed before its writer went: every link into it that the read
         // does not find is gone for good.
         let extents = segments.extents();
+        let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+        versions.pinned(&mut pinned);
         let latest = versions.latest();
-        let oldest = versions.oldest_pin();
 
         let mut live = Live::default();
         let mut trim = Vec::new();
         let mut chain: Vec<Link> = Vec::new();
+        let mut goes = Vec::new();
         scan_table(table, |links| {
             for of_page in links.chunk_by(|one, other| one.0 == other.0) {
                 chain.clear();
                 chain.extend(of_page.iter().map(|(_, link)| *link));
-                if trim_at.is_some_and(|at| trimmable(&chain, at) > 0) {
+                if trim_by.is_some_and(|by| trim_plan(&chain, by, &mut goes) > 0) {
                     trim.push(of_page[0].0);
                 }
-                live.chain(&chain, oldest, latest);
+                live.chain(&chain, &pinned, latest);
             }
         });
 
@@ -477,7 +483,7 @@ impl<'s> Cleaner<'s> {
             .retain(|file, _| extents.iter().any(|extent| extent.file == *file));
         let mut space = Space {
             segments: Vec::with_capacity(extents.len()),
-            oldest_pin: Some(oldest),
+            oldest_pin: Some(pinned.oldest()),
         };
         for extent in extents {
             let blocks_end = match (extent.state, work.blocks_end.get(&extent.file)) {

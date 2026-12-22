@@ -8,9 +8,10 @@ use std::{
 };
 
 use super::{
-    model::{ModelTable, Rng},
+    model::{stays_under, ModelTable, Rng},
     *,
 };
+use crate::alloc::Pinned;
 
 #[test]
 fn a_page_without_a_link_has_nothing() {
@@ -687,6 +688,9 @@ pub(super) fn drawn_workload(mut before: impl FnMut(&PageTable, u64, u32, usize,
         let mut blocks = 0u64;
         let mut taken = [0; 7];
         let mut refused = 0;
+        // The trims under readers that removed a link and left one that a
+        // trim with no reader removes.
+        let mut between = 0;
         for step in 0..6_000 {
             let raw = PAGES[rng.below(PAGES.len() as u64) as usize];
             let chain = model.chain(raw).to_vec();
@@ -752,11 +756,31 @@ pub(super) fn drawn_workload(mut before: impl FnMut(&PageTable, u64, u32, usize,
                 }
                 80..98 => {
                     taken[5] += 1;
-                    let oldest = version(newest.saturating_sub(rng.below(6)));
+                    let from = newest.saturating_sub(rng.below(6));
+                    let mut pinned = Pinned::from_oldest(version(from));
+                    // Half of the trims are made under readers that stay
+                    // on up to three versions below it.
+                    for _ in 0..rng.below(2) * (1 + rng.below(3)) {
+                        pinned.add(version(from.saturating_sub(1 + rng.below(8))));
+                    }
                     let mut removed = Vec::new();
-                    let vacant = table.trim(page(raw), oldest, &mut removed);
+                    let (vacant, expected) = if pinned.below().is_empty() {
+                        let vacant = table.trim(page(raw), pinned.from(), &mut removed);
+                        (vacant, model.trim(raw, pinned.from()))
+                    } else {
+                        let before = model.chain(raw).to_vec();
+                        let vacant = table.trim_by(page(raw), &pinned, &mut removed);
+                        let expected = model.trim_by(raw, &pinned);
+                        let latest = Pinned::from_oldest(pinned.from());
+                        let left = model.chain(raw);
+                        between += u32::from(
+                            left.len() < before.len()
+                                && stays_under(left, &latest).contains(&false),
+                        );
+                        (vacant, expected)
+                    };
                     removed.reverse();
-                    assert_eq!((removed, vacant), model.trim(raw, oldest));
+                    assert_eq!((removed, vacant), expected);
                     true
                 }
                 _ => {
@@ -774,6 +798,7 @@ pub(super) fn drawn_workload(mut before: impl FnMut(&PageTable, u64, u32, usize,
         check_against(&table, &model, newest);
         assert!(taken.iter().all(|count| *count > 50), "{taken:?}");
         assert!(refused > 300, "{refused}");
+        assert!(between > 20, "{between}");
         assert_eq!(table.high_water(), Some(page(50_000_000)));
     }
 }

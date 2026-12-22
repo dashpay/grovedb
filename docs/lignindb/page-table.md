@@ -116,21 +116,58 @@ that was superseded and trimmed is never brought back (CL4). A block that
 was superseded and is still in its chain is still live (CL1), and is
 relocated like any other.
 
-**T11. Trim** removes from one chain the links that no reader at a version
-*h* or later needs (PV3, the simple test), and reports the removed links
-that point to a block. Find the newest link at or below *h* that is a base
-or a free link:
+**T11. Trim** removes from one chain the links that no reader is given
+(PV3, the exact test), and reports the removed links that point to a block.
+Whoever calls it says which versions a reader can be on: the versions that
+pins are on, and a bound *f* from which every later pin comes
+(`Pins::pinned`). A reader is on a pinned version, or on *f* or a later
+one.
 
-- If it is a base, every link older than it goes.
-- If it is a free link, it goes with every link older than it. A page that
-  is left with no link has no entry, and its id can be used again (ID2).
-- If there is none, nothing goes.
+Find the **top**: the newest link at or below *f* that is a base or a free
+link. If there is none, nothing goes. Otherwise:
 
-The table remembers the newest free link it removes this way (T17).
+- Every link newer than the top stays, and a base at the top stays. They
+  are what a reader on *f* or later is given.
+- For each pinned version below *f*, take the newest link that is not above
+  it (T5). If that link is older than the top and is a base or a delta, it
+  stays with the links before it back to its base: the page version a
+  reader on that pin is given.
+- If that link is older than the top and is a free link, it stays where the
+  newest older link that stays is a base or a delta. It tells the reader on
+  that pin that the page has no version there. Where no older link stays,
+  or the newest of them is a free link, the reader finds as much without
+  it.
+- A free link at the top stays if an older link stays. If none does, it
+  goes with every link older than it. A page that is left with no link has
+  no entry, and its id can be used again (ID2).
+- Where a free link at the top stays and the newest older link that stays
+  is a free link too, the newest base below the top stays between them: a
+  free link is followed by a base or by nothing (T4). No reader is given
+  that base. It is of the page version that the top freed, and a pinned
+  version at which it could be read would have kept a link of that page
+  version.
+- Every other link older than the top goes. These are the links of the page
+  versions that were written back after one pin was taken and superseded
+  before the next reader came: no pin can see them.
 
-Trim never changes what a reader at *h* or later is given. Whoever calls it
-knows *h*, the oldest version a reader can ask for, and retires the blocks
-it reports (PN6).
+With no pinned version below *f* this is the simple test of PV3 at *f*:
+the links older than the newest base at or below *f* go, or, if a free link
+is newer than that base and at or below *f*, that free link and every link
+older than it. `PageTable::trim` is that form, for a caller that knows the
+oldest version a reader can be on and no more. `PageTable::trim_by` takes
+the pinned versions.
+
+The table remembers the newest free link it removes, in either form (T17).
+
+Trim keeps the order of T4, and it never changes what a reader on a pinned
+version, or on *f* or a later one, is given: the same blocks, of a page
+version born at the same version, or nothing as before. The link that
+follows what a pinned reader is given can be a newer one than before the
+trim, so `PageTable::read_version` can give that reader a later version
+from which it is given something else. No reader is on a version between
+the two. Whoever calls trim knows the pinned versions, has waited for the
+operations that read without a pin, and retires the blocks it reports
+(PN6).
 
 **T12. Discard** removes every link with a version above *r*, from every
 chain. It is for a recovery that lands on *r* (K4).
@@ -154,9 +191,10 @@ link: a link below the free link is refused (T7, `LinkError::OutOfOrder`).
 It does not need one:
 
 - A reader below the freeing version is given those page versions by the
-  buffer pool (T6). The buffer pool keeps them, and cannot evict them,
-  until no reader can ask for a version below the freeing one, which is the
-  test T11 uses for the chain. Then it drops them.
+  buffer pool (T6). The buffer pool keeps each of them, and cannot evict
+  it, while a pin can see it: a pin on a version from the one it was born
+  at to below the one that superseded or freed it. That is the test T11
+  uses for the chain. Then it drops them.
 - No recovery needs them. A checkpoint that holds the free link, or that
   was written after the free link was trimmed away, is named only once the
   log is durable through the freeing version (K4, K10), so a recovery from
@@ -221,11 +259,14 @@ chain that brings the number of links appended in that step to at least
 allocated chunk left ends the walk.
 
 **T19. The older links are put in order again once the arena is mostly
-unused** (`PageTable::compact`). A reader that stays long makes every chain
-long. When it has gone and its links are trimmed away (T11), the arena is
-as large as it was under the reader, and what is left of each chain lies
-wherever a place came free: a walk of a chain can then wait for memory at
-every link. So the arena has a bound, and is compacted when it is over it:
+unused** (`PageTable::compact`). A reader that stays keeps, in the chain of
+every page that changes under it, the page version it is given, and under a
+caller that trims by the oldest pin alone it keeps every link that is
+pushed after it came (T11). When it has gone and those links are trimmed
+away, the arena is as large as it was under the reader, and what is left of
+each chain lies wherever a place came free: a walk of a chain can then wait
+for memory at every link. So the arena has a bound, and is compacted when
+it is over it:
 
 - **The bound.** A compaction is due once the arena holds more places than
   twice the older links (those that are not the newest of their page) and
@@ -602,9 +643,9 @@ made again by a later commit that replay takes.
   that earlier sessions freed and trimmed: no crash can bring those back.
   `CheckpointInfo::trimmed_free` is therefore set for a checkpoint that was
   written and empty for one that was loaded.
-- It asks for no more of the log where the page still has a link: a free
-  link that went from under a newer base image (T11) is older than that
-  image, which "reaches" covers.
+- It asks for no more of the log where the page still has a newer link: a
+  free link that went from under a newer link of its page (T11) is older
+  than that link, which "reaches" covers.
 
 **K11. Replay can meet a change to a page that the table has no link of.**
 Let a checkpoint cover *C* and lack a page that was freed at *w* (K10), with
@@ -971,9 +1012,30 @@ STORE-10 build on it.
 4. **Links of one version are allowed** (T4), so a consolidation is named by
    the location of the last link it includes (T9), and a relocation by the
    location it moves (T10).
-5. **Trim uses the simple test of PV3** (T11): one oldest version, not the
-   set of pinned versions. A link between two pins that no pin needs stays
-   until the older pin goes.
+5. **Trim uses the exact test of PV3** (T11): the versions that pins are
+   on, not the oldest of them alone. A link between two pins that no pin
+   can see goes while both pins are held.
+   - The reason is what a reader that stays costs (PN7). Under the simple
+     test it keeps every link that is pushed after it came, so the blocks
+     it holds, the table's memory and the time to read the table through
+     all grow with the time it stays and with what is written meanwhile,
+     without a bound. When it goes, all of that is dead space at once.
+     Under the exact test it keeps the page version it is given of each
+     page that has changed since it came, which is no more than the store
+     held at its version.
+   - What it costs: whoever trims has to know the pinned versions, not one
+     version, and a trim looks at the chain once for each of them. A free
+     link can stay in the middle of a chain, between what two readers are
+     given, and in one case a base that no reader is given stays with it.
+   - No change to the checkpoint file or to recovery. What a recovery uses
+     of a chain is its newest link and the links back to that link's base:
+     it lands at or above every link of the checkpoint it loads (K4), and
+     replays onto the page what is newer (K3). A trim by the exact test
+     leaves those links as the simple test at the bound leaves them. A
+     free link that goes is remembered as before (T17, K10).
+   - The simple test stays as `PageTable::trim`, for a caller that knows
+     the oldest pin alone. The ids of freed pages still wait by it
+     (page-alloc.md A7).
 6. **The table has one lock, and its changes take `&self`** (T16). It is
    read on a buffer pool miss and written once for each block that is
    written back, so one lock is not on the path of a cached read. Sharding
@@ -1166,12 +1228,12 @@ Run the tests with `cargo test -p lignin-format table` and
 | --- | --- | --- |
 | T1 to T8 | `table::PageTable::{push, read, read_version, newest, chain}` | What a reader is given at every version, with the version of the link that follows; each refused link, by its error; a freed page and its reuse. A drawn workload of 36,000 steps, with refused ones, against a model that keeps each chain as a list. |
 | T9, T10 | `PageTable::{consolidate, relocate}` | An image through the newest link and through an older one; a later delta of the same version is kept; a location that is gone. |
-| T11, T12 | `PageTable::{trim, discard_after}` | Every oldest version of a chain with two base images; a freed page before and after its freeing version; the arena reuses what a trim frees. |
+| T11, T12 | `PageTable::{trim, trim_by, discard_after}`, `table::trim` (`trim_plan`) | Every oldest version of a chain with two base images; a freed page before and after its freeing version; the arena reuses what a trim frees, also from the middle of a chain. **The exact test** (`table::tests::trim`): each of the 5,651 chains of up to six links that the table takes, with versions that go up by one or stay, under every bound and every set of pinned versions below it, 310,113 trims. What is left is in the order of T4, gives each reader what it was given before, ends in what the simple test at the bound leaves, and has nothing below that but what a pinned reader finds and, in 2,628 of the trims, one base between two free links. 185,052 of the trims remove a link and leave one that a trim with no pin removes. For 12,000 drawn chains of up to nine links, with versions that skip, every choice of the links below the top is tried, 131,950 choices: none that serves every reader has fewer blocks than the trim leaves. The table's trim is held to the rule for every chain of up to four links: the chain that is left, the removed links in their order, the counts, the newest free link removed, each reader's read, and a second trim that removes nothing. The model of the drawn workload has the rule written a second time, by what stays, and half of that workload's trims are made under one to three drawn pins. |
 | T17 | `PageTable::trimmed_free` | Free links trimmed in any order of their versions, with and without a newer link of the page; a trim that removes none; a discard. The drawn workload compares it with the model's. |
 | T18 | none: a rule for STORE-06 | The model of 4.4 has commits whose changes stay in the buffer pool, is told that a checkpoint covers them once their page is freed, and never writes them back: every landing version still has every page. |
 | T14, T15 | `table::chains` | **Acceptance test:** the newest link is one node read, and a page version one read for each of its links, in tables of 1 to 1,000,000 pages and for any page id. |
 | T16 | `PageTable`, `PageTable::scan` | Readers on three threads see whole chains while a writer pushes, relocates and trims. The scan test takes the chains of 3000, 1095 and 1 links in one step, takes page 4's 4096 links in the next, and gives the 5000-link chain whole. It checks the cursor at a chunk boundary and termination at the last page id. It adds links to one visited page and two unvisited pages between steps. The ongoing walk gives the additions to the unvisited pages. A step into a buffer that already holds 4096 links counts only the links it appends. The checkpoint test writes 14,001 links in three full records of 4096 links and a final record of 1713 links, and loads every chain whole. |
-| T19 | `PageTable::compact`, `table::chains` (`Chains::compact`) | **Acceptance test of VER-09-F1** (`table::tests::compaction`): a model of write-back's links on a tree of 20,000 pages, 10,000 blocks under a reader that stays and 2,000 after it, with a step after each pass, and the steps left of a compaction under way made at the end: the arena holds no more places than twice the older links and one chunk, and the table's memory is under a quarter of what it was under the reader. After a compaction with no other change in between, the older links are at the places 1, 2, 3 and on in the order of a walk. The bound to the link: 4096 older links in 12,288 places are left alone, 4095 are compacted to one chunk. In the step-bound test, one copying step ends after the chain that takes its total to at least 4096 links, and another ends at the end of its chunk. The drawn workload of T1 to T12 with compactions begun at drawn steps and made three links a step: 36,000 steps, each kind of step more than a hundred times on a page the compaction had passed and on one it had not. Each step answers as the model does; the table has what the model has (the scan, each chain, each newest link, each read at every version) at every 97th step and at the end; every call of the compaction leaves the scan of the table as it was; and the compaction under way at every 150th step is made to its end with every answer of the table as it was. An arena of eight places: a push and a consolidation are refused when it is full, and a chain that the second arena has no room for stays whole where it is until there is room. Three readers, a scan of the whole table and a writer on threads: between any two steps of each of three compactions, each reader makes three read requests for every page, the scan reads every chain, and the writer adds a link to every chain. In `flush::tests::trim`: a pass of write-back makes one step and counts it. |
+| T19 | `PageTable::compact`, `table::chains` (`Chains::compact`) | **Acceptance test of VER-09-F1** (`table::tests::compaction`): a model of write-back's links on a tree of 20,000 pages, with trims by the oldest pin alone, 10,000 blocks under a reader that stays and 2,000 after it, with a step after each pass, and the steps left of a compaction under way made at the end: the arena holds no more places than twice the older links and one chunk, and the table's memory is under a quarter of what it was under the reader. After a compaction with no other change in between, the older links are at the places 1, 2, 3 and on in the order of a walk. The bound to the link: 4096 older links in 12,288 places are left alone, 4095 are compacted to one chunk. In the step-bound test, one copying step ends after the chain that takes its total to at least 4096 links, and another ends at the end of its chunk. The drawn workload of T1 to T12 with compactions begun at drawn steps and made three links a step: 36,000 steps, each kind of step more than a hundred times on a page the compaction had passed and on one it had not. Each step answers as the model does; the table has what the model has (the scan, each chain, each newest link, each read at every version) at every 97th step and at the end; every call of the compaction leaves the scan of the table as it was; and the compaction under way at every 150th step is made to its end with every answer of the table as it was. An arena of eight places: a push and a consolidation are refused when it is full, and a chain that the second arena has no room for stays whole where it is until there is room. Three readers, a scan of the whole table and a writer on threads: between any two steps of each of three compactions, each reader makes three read requests for every page, the scan reads every chain, and the writer adds a link to every chain. In `flush::tests::trim`: a pass of write-back makes one step and counts it. |
 | Section 5 | `PageTable::memory_usage`, `TableCheckpoints::write` | **Acceptance test** (`tests/page_table.rs`): one million pages are at most 32,000,000 bytes in memory and exactly 28,002,278 in the checkpoint file, which loads back; so are one million pages with 1.1 million links, in memory. |
 | P1 to P6 | `lignin_format::table::{Encoder, Decoder, encode, decode}` | Golden bytes; round trip in both directions; records of 4095, 4096, 4097 and 8192 links; misplaced, empty and oversized records; every shorter and longer input; every single-bit flip; zero-filled bytes. |
 | P7 to P11 | `lignin_format::table::{Link, LinkKind, BlockPointer}` | A forged link for each rule, with a valid checksum; each order and chain that is refused, also across records; every chain that is allowed. |
@@ -1192,7 +1254,7 @@ Run the tests with `cargo test -p lignin-format table` and
 | K1, K13: background changes | none: rules for STORE-06 and STORE-07 | The model of 4.4 has page steps of background work: a record of no commit, and a block with the change. It replays them as LG28 says, from the place of the sample on and none before it, and for every log a crash can leave each page must hold exactly the steps whose records are left. Two of the script's steps are on a page that a checkpoint then holds whose sample was taken before them, with the log not durable through their records. In 2,801 of the script's recoveries replay makes a page step that the chain of the checkpoint lacks. The model's page steps place or move a value: none takes a cell out or frees a page, so what holds for a page the checkpoint has lost is tested with recovery (the row of K11). |
 | K6, K7 | `TableCheckpoints::install`, `PageTable::load` | A link past a segment's end and one into no segment are not installed; a manifest with a shorter or a missing segment does not load; a checkpoint that covers less is refused. |
 | K8, K9 | `TableCheckpoints::{open, discard, manifest_replaced}` | Ids across sessions; an older checkpoint does not replace a newer one; what opening removes and leaves. |
-| 4.4 | the whole module | A crash after every operation that can leave something new, in a script of 47 steps: all 210 crash points, every state of each (401,874 plans, 3,330 distinct states); again with writes torn at 16 bytes; three drawn workloads; a database that goes on through 100 crashes, 50 of which lose commits. Each state is opened as a session opens it and checked against a model: the checkpoint is the old one or the new one, it loads, every block it points to reads back with the bytes appended, `table/` holds no other checkpoint, and a new checkpoint can be installed. The model keeps the log, item by item, how many of its items are durable and the changes each block holds, and for every number of items the crash can leave it works out what the checkpoint and the replayed log give of each page: that must be the page as those items left it, for a page in use and for a free one, with the page steps whose records are left and no other. The script frees pages and trims them away while the log is behind, one with a change that was never written back and one whose id is used again, and takes checkpoints that cover no more than the log has, with a sample from where the durable log ends: 864 of its recoveries are from a checkpoint that has no link of a page which was in use at the version it covers, and replay drops a change in each. |
+| 4.4 | the whole module | A crash after every operation that can leave something new, in a script of 47 steps: all 210 crash points, every state of each (401,874 plans, 3,330 distinct states); again with writes torn at 16 bytes; three drawn workloads; a database that goes on through 100 crashes, 59 of which lose commits. **Trims under readers that stay** (T11): a script of 54 steps with two readers on versions 4 and 11 and four pages, each trimmed while both stay. One page has an image between the two readers that neither is given, one has runs there, one is freed and made again there, and one is freed there, made again after the second reader and freed once more. A checkpoint is written before those trims, with the log durable through every commit, and one after them that covers no more than the log has. Then the first reader goes, a third comes, and a later session trims what the readers were given. The test first holds each of the 14 trims of the script to the chain it must leave, and then crashes it at all 149 crash points (93,675 plans, 819 distinct states, every state of 148 of the points). The drawn workloads have readers too: a reader comes on the latest version, or goes, one time in eight between two steps, by a generator of its own. Each state is opened as a session opens it and checked against a model: the checkpoint is the old one or the new one, it loads, every block it points to reads back with the bytes appended, `table/` holds no other checkpoint, and a new checkpoint can be installed. The model keeps the log, item by item, how many of its items are durable and the changes each block holds, and for every number of items the crash can leave it works out what the checkpoint and the replayed log give of each page: that must be the page as those items left it, for a page in use and for a free one, with the page steps whose records are left and no other. The script frees pages and trims them away while the log is behind, one with a change that was never written back and one whose id is used again, and takes checkpoints that cover no more than the log has, with a sample from where the durable log ends: 864 of its recoveries are from a checkpoint that has no link of a page which was in use at the version it covers, and replay drops a change in each. |
 | 4.5 | the whole module | `EIO` and `ENOSPC` at every operation of the same script, once and as a full disk, and appends that cannot be taken back: the step fails with the injected error, every crash state and the next session are checked as above, and a session that settles the failure goes on. |
 
 The golden bytes and their checksums were computed with an independent

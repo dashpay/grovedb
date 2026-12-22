@@ -329,9 +329,10 @@ pub(super) struct Untrimmed {
     /// The version of the newest image the page got. A trim below it
     /// leaves links that a later trim removes.
     pub(super) newest: CommitVersion,
-    /// The version the chain was trimmed at last since the page waits, if
-    /// it was: a trim at that version again removes nothing.
-    pub(super) trimmed_at: Option<CommitVersion>,
+    /// The number of the answer about the pinned versions that the chain
+    /// was trimmed by last since the page waits, if it was
+    /// ([`TrimBound::ask`]): a trim by that answer again removes nothing.
+    pub(super) trimmed_at: Option<u64>,
 }
 
 /// A page that a pass left with nothing to do for it ([`Files::rested`]).
@@ -359,7 +360,7 @@ pub(super) struct Files {
     /// Pages that got a base image: the links older than an image are
     /// trimmed once no reader can ask for a version before it.
     pub(super) untrimmed: BTreeMap<PageId, Untrimmed>,
-    /// The version at which the chains of those pages are trimmed.
+    /// The pinned versions by which the chains of those pages are trimmed.
     pub(super) trim_bound: TrimBound,
     /// The pages that a pass left for a later one with nothing to do for
     /// them meanwhile, each as that pass found it: one version waited,

@@ -1449,19 +1449,20 @@ impl<'s> WriteBack<'s> {
     }
 
     /// Removes from the chain of each of `pages` the links that no reader
-    /// at the version `oldest` or later needs (`page-table.md` T11),
+    /// is given while the pins are as `pinned` says (`page-table.md` T11),
     /// between two passes, and returns the removed links that point to a
     /// block. Their blocks are counted as dead space
     /// ([`FlushState::dead_space`]).
     ///
-    /// The caller vouches for `oldest`: no version pin is below it, and
-    /// none will be. A caller that also waits until every operation that
-    /// was running when it found that has ended spares the operations
-    /// that hold no pin and read the latest version of their beginning.
+    /// The caller vouches for `pinned`: it is an answer of
+    /// [`Pins::pinned`], and every operation that was running when it was
+    /// given has ended, so that an operation which holds no pin reads the
+    /// latest version of its beginning at or after the answer's bound.
     ///
     /// This is for whoever cleans segments, which trims the chains that a
-    /// pass does not: those of freed pages, and those an earlier session
-    /// left. **A chain is trimmed between passes because a trim can take
+    /// pass does not: those of freed pages, what a version pin kept of a
+    /// chain once the pin has gone, and those an earlier session left.
+    /// **A chain is trimmed between passes because a trim can take
     /// the free link of a page away**, with everything older. A pass looks
     /// at the page versions that were unwritten when it began, and what
     /// tells it, before it writes a block, that one of them is of a page
@@ -1470,15 +1471,15 @@ impl<'s> WriteBack<'s> {
     /// where it is pushed, because the pool owes the version no more. A
     /// pass that begins afterwards does not list such a version: the pool
     /// takes it off its list before the freeing commit is published, and
-    /// `oldest` is no version that is not published.
+    /// the bound of `pinned` is no version that is not published.
     ///
     /// It waits for a pass that is under way, and holds no other lock of
     /// the store while it does.
-    pub fn trim_chains(&self, pages: &[PageId], oldest: CommitVersion) -> Vec<Link> {
+    pub fn trim_chains(&self, pages: &[PageId], pinned: &Pinned) -> Vec<Link> {
         let _files = lock(&self.state.files);
         let mut removed = Vec::new();
         for &page in pages {
-            self.stores.table.trim(page, oldest, &mut removed);
+            self.stores.table.trim_by(page, pinned, &mut removed);
         }
         if !removed.is_empty() {
             let mut kept = lock(&self.state.kept);
@@ -1529,34 +1530,39 @@ impl<'s> WriteBack<'s> {
         Ok(true)
     }
 
-    /// Removes the links that no reader needs any more from the chains of
-    /// the pages that got a base image, once no reader can ask for a
-    /// version before that image's (`page-table.md` T11).
+    /// Removes the links that no reader is given any more from the chains
+    /// of the pages that got a base image (`page-table.md` T11): the links
+    /// before an image that no pin reads, once the image's version is at
+    /// or below the bound from which later pins come.
     ///
-    /// A page stays in the list while its newest image is newer than the
-    /// version the chains may be trimmed at, which is found by the rule
-    /// the cleaner's trims go by too
-    /// ([`TrimBound`](super::trim_bound::TrimBound)), and a later pass
-    /// trims it. Meanwhile its chain is trimmed at that version, once for
-    /// each version: the links under an older image of the page go as
-    /// soon as no reader is below that image, whatever newer images the
-    /// page has got since. A page that gets an image in every pass would
-    /// keep them all otherwise, while operations follow one another
-    /// closely enough that the version is always a pass old.
+    /// The pinned versions are found by the rule the cleaner's trims go
+    /// by too ([`TrimBound`](super::trim_bound::TrimBound)). A page stays
+    /// in the list while its newest image is newer than their bound, and
+    /// a later pass trims it. Meanwhile its chain is trimmed by each
+    /// answer about the pins, once: the links under an older image of the
+    /// page go as soon as no reader is given them, whatever newer images
+    /// the page has got since. A page that gets an image in every pass
+    /// would keep them all otherwise, while operations follow one another
+    /// closely enough that the answer is always a pass old.
+    ///
+    /// A pin that is held does not keep the page in the list. What a pin
+    /// reads of the page stays in its chain, and when that pin goes those
+    /// links are trimmed by whoever cleans segments, which reads every
+    /// chain ([`Self::trim_chains`]).
     fn trim(&self, files: &mut Files) {
         if files.untrimmed.is_empty() {
             return;
         }
-        let Some(at) = files.trim_bound.ask(self.stores.versions) else {
+        let Some((pinned, turn)) = files.trim_bound.ask(self.stores.versions) else {
             return;
         };
         let mut removed = Vec::new();
         files.untrimmed.retain(|&page, waits| {
-            if waits.trimmed_at < Some(at) {
-                self.stores.table.trim(page, at, &mut removed);
-                waits.trimmed_at = Some(at);
+            if waits.trimmed_at < Some(turn) {
+                self.stores.table.trim_by(page, pinned, &mut removed);
+                waits.trimmed_at = Some(turn);
             }
-            waits.newest > at
+            waits.newest > pinned.from()
         });
         if !removed.is_empty() {
             let mut kept = lock(&self.state.kept);

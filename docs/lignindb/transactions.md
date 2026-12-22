@@ -752,11 +752,33 @@ a reclaimer never waits, and several can run at once.
 The page allocator (ID2, ID3) and the cleaner (CL3, CL5, CL6, STORE-08) use
 the same three questions.
 
+**The pinned versions.** A reclaimer that keeps page versions may ask for
+more than the oldest pin, in its place (`Pins::pinned`): the versions that
+pins are on, with a bound *F* such that every pin held now, and every pin
+taken later, is on one of those versions or on *F* or a later one. *F* is
+never above the last published version, and the oldest of the versions
+given is *H*. Such an answer stays true as the oldest pin does. A page
+version that was born at version *b* and superseded at version *w* then
+meets the first condition by the exact test of PV3: when *w* ≤ *F* and no
+version *s* of the answer has *b* ≤ *s* < *w*. The epoch is started after
+that test has passed, and the page version is reclaimed once *e* ≤ *g*, as
+above. The buffer pool (FL6, FL7), write-back, where it folds the versions
+of a page into one write (FL3), and the trims of the page table
+(`page-table.md` T11), which make a block dead (CL1), go by this answer.
+The reuse of a freed page's id goes by the oldest pin (ID2).
+
 **PN7. Pins never block and are never refused.** A pin held for a long time
 costs disk space, never correctness: it holds back the cleaner (CL1) and page
 id reuse (ID2). STORE-08 bounds and reports that cost. It costs memory as
 well, where a page version it needs is kept in the buffer pool and nowhere
 else (FL6, FL7).
+
+What a pin keeps is what it can see (PV3): of each page that has changed
+since it was taken, the page version of its own version, on disk or in the
+buffer pool. A page version that was born after the pin and superseded
+since is kept for no pin. And a pin makes no commit wait: no bound at which
+a committer waits counts what a pin keeps, because no turn of write-back
+can lower it (FL5).
 
 **PN8. A location is good only at the version it was read at.** A location is
 a page id, with or without a slot. An id names a page only together with a
@@ -853,6 +875,14 @@ The simple sufficient test is *w* ≤ *H*: nothing older than the oldest pin
 can be asked for. The exact test is that no pinned *s* has *b* ≤ *s* < *w*.
 An implementation may use either. It must never reclaim a page version that
 the exact test calls needed.
+
+The simple test lets a pin keep everything that is superseded while it is
+held, whatever was born after it: the space it holds then grows with the
+time it stays and with what is written meanwhile, and is all dead at once
+when it goes. So what keeps page versions goes by the exact test (PN6, the
+pinned versions): a page version that no pin can see is reclaimed while
+older pins are held. The simple test is kept where what it holds back is
+small: the ids of freed pages (ID2).
 
 Readable means in memory, or rebuildable from what is on disk (PN2). For
 one kind of page version it means in memory only. What was not yet written
@@ -2600,7 +2630,12 @@ it holds the commit lock. Readers are never slowed by backpressure.
 
 What the committer waits for must be able to happen while it waits.
 Write-back that a private copy of the waiting transaction itself holds back
-(PV7, FL7) cannot, so the committer is never made to wait for that.
+(PV7, FL7) cannot, so the committer is never made to wait for that. Nor can
+write-back lower what the buffer pool keeps for a version pin: a page
+version that a pin can see and that is not in a segment, with its pending
+values (FL6, FL7). It goes when the pin does. So the bytes that a committer
+waits for are those of the page versions that write-back can still write
+or drop, and a pin never makes a commit wait (PN7).
 
 **FL6. A log file is deleted only when nothing in it is the only copy** of a
 needed page version, of a commit that the last durable table checkpoint does
@@ -2616,10 +2651,12 @@ only the log and the buffer pool hold then:
 - leave the write-back queue
 - count as written back when the version a table checkpoint covers is
   chosen (`page-table.md` K1)
-- stay in the buffer pool, which cannot evict them, until no reader can ask
-  for a version below the freeing one: no pin is below it, and the
-  operations that were running when that became true have ended (PV3, PN6).
-  Then the pool drops them.
+- stay in the buffer pool, which cannot evict them, each for as long as a
+  reader can be given it: until no pin is on a version from the one it was
+  born at to below the one that superseded or freed it, and the operations
+  that were running when that became true have ended (PV3, PN6). Then the
+  pool drops it. A change of a page that is made and freed between two
+  pins is kept for neither.
 
 Those page versions, and a pending value in one of them, are needed only by
 readers of the running session, which the pool serves. No recovery needs
