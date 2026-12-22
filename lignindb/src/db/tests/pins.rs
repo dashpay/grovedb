@@ -70,17 +70,23 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 /// values: in 400 commits that is a hundred times write-back's bound on
 /// pending values.
 ///
-/// The versions that were born after the snapshot go as they do with
-/// none, and the one that the snapshot reads is not what a commit waits
-/// for (FL5). So the session with the snapshot waits for room as often as
-/// the one without, commit by commit, never in vain (PN7), and keeps one
-/// value more.
+/// The snapshot is taken with three values pending, at the last commit
+/// before the first turn of write-back: the page version it reads is kept
+/// with all three for as long as it lives. The versions that were born
+/// after the snapshot go as they do with none, and the one that the
+/// snapshot reads is not what a commit waits for (FL5): its values and
+/// the most that are pending together are more than the bound, so a
+/// commit would wait a commit early if they were counted. So the session
+/// with the snapshot waits for room as often as the one without, commit
+/// by commit, never in vain (PN7), and keeps three values more.
 #[test]
 fn commits_under_a_held_snapshot_wait_as_they_do_without_one() {
     const VALUE: usize = 8 << 10;
+    const KEPT: u64 = 3;
+    let bound = 8 * VALUE;
     let (with, without) = (temp(), temp());
-    let held = at_rest(with.path(), 16 << 20, 8 * VALUE);
-    let free = at_rest(without.path(), 16 << 20, 8 * VALUE);
+    let held = at_rest(with.path(), 16 << 20, bound);
+    let free = at_rest(without.path(), 16 << 20, bound);
     let key = |number: u64| format!("key{:02}", number % 8).into_bytes();
     let put = |db: &Db, round: u64| {
         let (key, value) = (key(round), bytes(round, VALUE));
@@ -95,13 +101,20 @@ fn commits_under_a_held_snapshot_wait_as_they_do_without_one() {
         );
     };
 
-    // The snapshot is taken with the first value pending: it reads a page
-    // version that the next commit supersedes before the value is placed.
-    put(&held, 0);
-    put(&free, 0);
+    // The snapshot is taken with the first three values pending and no
+    // turn of write-back made yet: it reads a page version that the next
+    // commit supersedes before any of them is placed.
+    for round in 0..KEPT {
+        put(&held, round);
+        put(&free, round);
+    }
+    let before = held.stats().store.watch;
+    assert_eq!((before.room_waits, before.held_value_bytes), (0, 0));
+    assert!(before.pending_value_bytes >= KEPT as usize * VALUE);
+    let kept = KEPT as usize * VALUE;
     let snapshot = held.snapshot();
-    let mut most_held = 0;
-    for round in 1..=400 {
+    let (mut most_held, mut most_pending) = (0, 0);
+    for round in KEPT..=400 {
         put(&held, round);
         put(&free, round);
         let (under, beside) = (held.stats().store.watch, free.stats().store.watch);
@@ -112,27 +125,38 @@ fn commits_under_a_held_snapshot_wait_as_they_do_without_one() {
         );
         assert_eq!(under.pending_value_bytes, beside.pending_value_bytes);
         most_held = most_held.max(under.held_value_bytes);
+        most_pending = most_pending.max(under.pending_value_bytes);
         // What is kept for readers beyond what the session without a
-        // snapshot keeps is what the snapshot reads: the first value.
+        // snapshot keeps is what the snapshot reads: the first three
+        // values.
         assert!(
-            under.held_value_bytes <= beside.held_value_bytes + VALUE,
+            under.held_value_bytes <= beside.held_value_bytes + kept,
             "commit {round}: {} bytes are kept for readers, and {} with no snapshot",
             under.held_value_bytes,
             beside.held_value_bytes
         );
     }
     assert!(held.stats().store.watch.room_waits > 0, "the bound was met");
-    assert!(most_held >= VALUE, "the snapshot's version was kept");
+    assert!(most_held >= kept, "the snapshot's version was kept");
+    // Counted against the bound, what the snapshot keeps would have made
+    // a commit wait that found room.
+    assert!(
+        most_pending <= bound && most_pending + kept > bound,
+        "{most_pending} bytes were pending at the most"
+    );
 
     // The snapshot reads what it read when it was taken.
     let operation = snapshot.operation();
     let opened = operation.open(subtree(SUBTREE)).expect("a read");
     let opened = opened.expect("the subtree was entered");
     let mut value = Vec::new();
-    assert!(opened
-        .get(Column::Aux, &key(0), &mut value)
-        .expect("a read"));
-    assert_eq!(value, bytes(0, VALUE));
+    for round in 0..KEPT {
+        value.clear();
+        assert!(opened
+            .get(Column::Aux, &key(round), &mut value)
+            .expect("a read"));
+        assert_eq!(value, bytes(round, VALUE), "key {round}");
+    }
     drop(opened);
     drop(operation);
     drop(snapshot);
