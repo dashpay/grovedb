@@ -2785,6 +2785,121 @@ fn cases_after_a_savepoint_or_backward_references_end_at_the_write_rocksdb_alone
     }
 }
 
+/// A tree `a` with an item is removed by a batch's plain delete, or an
+/// item is put over it, and a tree beside it, `s`, which holds three
+/// items, is then read from right to left by a range that ends past its
+/// last key. The read seeks past that key and steps back, and lands on
+/// it only where a record follows the subtree of `s` in the order of
+/// the prefixes, which are hashes of the paths. RocksDB still holds the
+/// record of `a`'s item there and LigninDB does not, so where that
+/// record comes right after `s` and nothing else does, RocksDB answers
+/// the three rows and LigninDB none. Everything before the read is the
+/// same on both, the root hashes too. The read is of no family, so the
+/// run ends there; with `a` under other names the engines answer alike.
+#[test]
+fn a_descending_read_past_the_last_key_of_a_tree_beside_a_removed_one_differs_by_what_follows() {
+    use lignin_testkit::{
+        diff::{Case, Part},
+        workload::{BatchOp, Op, Query, QueryItem, Read, Write},
+    };
+
+    let insert = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: at.iter().map(|segment| segment.to_vec()).collect(),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let read = Op::Read(Read::Query(Query {
+        path: vec![b"s".to_vec()],
+        items: vec![QueryItem::RangeTo(vec![9])],
+        subquery_path: None,
+        subquery_all: false,
+        limit: None,
+        left_to_right: false,
+        raw: true,
+    }));
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        for overwritten in [false, true] {
+            let mut differ = 0;
+            for name in 0..12 {
+                let a = format!("a{name}").into_bytes();
+                let removed = match overwritten {
+                    false => BatchOp::Delete {
+                        path: Vec::new(),
+                        key: a.clone(),
+                    },
+                    true => BatchOp::InsertOrReplace {
+                        path: Vec::new(),
+                        key: a.clone(),
+                        element: grovedb::Element::new_item(vec![1]),
+                    },
+                };
+                let mut ops = vec![insert(&[], b"s", grovedb::Element::empty_tree())];
+                for key in 1..=3u8 {
+                    ops.push(insert(
+                        &[b"s"],
+                        &[key],
+                        grovedb::Element::new_item(vec![key]),
+                    ));
+                }
+                ops.extend([
+                    insert(&[], &a, grovedb::Element::empty_tree()),
+                    insert(&[&a], b"x", grovedb::Element::new_item(vec![9])),
+                    Op::Commit,
+                    Op::Batch(vec![removed]),
+                    Op::Commit,
+                    read.clone(),
+                ]);
+                let case = Case::of(53, grove_version, ops);
+                let run = ran(&case);
+                let what = format!("a{name}, overwritten {overwritten}, grove version {number}");
+                let Some(divergence) = &run.divergence else {
+                    assert!(
+                        run.failed_steps.is_empty(),
+                        "{what}: {:?}",
+                        run.failed_steps
+                    );
+                    continue;
+                };
+                differ += 1;
+                let report = divergence.report(&case, "RocksDB", "LigninDB").join("\n");
+                assert_eq!(divergence.step, case.ops.len() - 1, "{what}:\n{report}");
+                assert_eq!(divergence.family, None, "{what}:\n{report}");
+                assert!(
+                    divergence.parts.contains(&Part::Result),
+                    "{what}:\n{report}"
+                );
+                let not_of_the_read = [Part::RootHash, Part::Proof, Part::Error];
+                let other = divergence
+                    .parts
+                    .iter()
+                    .find(|part| not_of_the_read.contains(part));
+                assert_eq!(other, None, "{what}:\n{report}");
+                // RocksDB answers the three rows of `s`, LigninDB none.
+                let rows =
+                    |lines: &[String]| lines.iter().find(|line| line.starts_with("rows ")).cloned();
+                assert_eq!(
+                    rows(&divergence.reference).as_deref(),
+                    Some("rows 3"),
+                    "{what}:\n{report}"
+                );
+                assert_eq!(
+                    rows(&divergence.candidate).as_deref(),
+                    Some("rows 0"),
+                    "{what}:\n{report}"
+                );
+                println!("{what}:\n{report}");
+            }
+            assert!(
+                0 < differ && differ < 12,
+                "{differ} of 12 differ, {overwritten}, {number}"
+            );
+        }
+    }
+}
+
 /// A case that keeps the contract of a put, as a generated case does by
 /// default, leaves out on both engines an insert known not to replace at
 /// a key that holds an element and an element put over a tree that holds
