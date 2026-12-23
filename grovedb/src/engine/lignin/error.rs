@@ -44,7 +44,21 @@ pub(super) fn txn_error(error: TxnError) -> Error {
 pub(super) fn savepoint_error(error: SavepointError) -> Error {
     match error {
         SavepointError::ScopesOpen => Error::WriteScope(WriteScopeError::ScopesOpen),
-        SavepointError::NoSavepoint => failed(error),
+        SavepointError::NoSavepoint
+        | SavepointError::UndoScopeOpen
+        | SavepointError::NoUndoScope
+        | SavepointError::Poisoned => failed(error),
+    }
+}
+
+/// What a savepoint that is asked for answers at the seam. Inside an undo
+/// scope it poisons the transaction and sets none, which the storage of
+/// the RocksDB engine does without a word (`Tx::set_savepoint` returns
+/// nothing): the seam answers `Ok` there, and so here.
+pub(super) fn savepoint_asked(asked: Result<(), SavepointError>) -> Result<(), Error> {
+    match asked {
+        Ok(()) | Err(SavepointError::Poisoned) => Ok(()),
+        Err(error) => Err(savepoint_error(error)),
     }
 }
 

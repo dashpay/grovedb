@@ -445,6 +445,54 @@ impl EitherTransaction<'_> {
     pub fn is_snapshot_read(&self) -> bool {
         held!(self, transaction => transaction.is_snapshot_read())
     }
+
+    /// Opens an undo scope on the transaction of the engine that is held:
+    /// a group of writes that [`Self::finish_undo_scope`] keeps and
+    /// [`Self::rollback_undo_scope`] takes out. Scopes nest, and a close
+    /// acts on the innermost one.
+    ///
+    /// The five calls have the names and the rules of the undo scopes of
+    /// the transaction of the RocksDB engine
+    /// (`grovedb_storage::rocksdb_storage::Tx`) on either engine
+    /// (`docs/lignindb/engine.md`, "Undo scopes"): a caller that holds a
+    /// transaction of this type calls them as it calls them there.
+    pub fn begin_undo_scope(&self) -> Result<(), Error> {
+        held!(self, transaction => transaction.begin_undo_scope())
+    }
+
+    /// Closes the innermost undo scope and keeps its writes. With no
+    /// scope open it fails and does not poison the transaction.
+    pub fn finish_undo_scope(&self) -> Result<(), Error> {
+        held!(self, transaction => transaction.finish_undo_scope())
+    }
+
+    /// Closes the innermost undo scope and undoes every write made since
+    /// it was opened. Whatever was read through the transaction before
+    /// must be read again. With no scope open it fails and does not
+    /// poison the transaction.
+    ///
+    /// It is refused from inside a callback of a call of `GroveDb` on the
+    /// transaction, whichever engine is held, as a rollback to a
+    /// savepoint is (`propagation::in_flight`). A call notes the
+    /// transaction it was handed, which is this one and not the one
+    /// inside it.
+    pub fn rollback_undo_scope(&self) -> Result<(), Error> {
+        super::not_inside_a_callback(self)?;
+        held!(self, transaction => transaction.rollback_undo_scope())
+    }
+
+    /// How many undo scopes are open. A commit with one open is refused,
+    /// and the transaction is over.
+    pub fn undo_scope_depth(&self) -> usize {
+        held!(self, transaction => transaction.undo_scope_depth())
+    }
+
+    /// Whether the transaction is poisoned: it is read and no more, its
+    /// commit is refused, and only a rollback of the whole transaction
+    /// makes it usable again.
+    pub fn is_poisoned(&self) -> bool {
+        held!(self, transaction => transaction.is_poisoned())
+    }
 }
 
 /// The batch of an [`EitherEngine`]: a batch of each engine, since a batch
@@ -1233,6 +1281,46 @@ impl Engine for EitherEngine {
             |engine, own| engine.rollback_to_savepoint(own),
             Err(self.refused("a transaction"))
         )
+    }
+
+    fn begin_undo_scope(&self, transaction: &EitherTransaction<'_>) -> Result<(), Error> {
+        with_its_own!(
+            self,
+            transaction,
+            |engine, own| engine.begin_undo_scope(own),
+            Err(self.refused("a transaction"))
+        )
+    }
+
+    fn finish_undo_scope(&self, transaction: &EitherTransaction<'_>) -> Result<(), Error> {
+        with_its_own!(
+            self,
+            transaction,
+            |engine, own| engine.finish_undo_scope(own),
+            Err(self.refused("a transaction"))
+        )
+    }
+
+    fn rollback_undo_scope(&self, transaction: &EitherTransaction<'_>) -> Result<(), Error> {
+        super::not_inside_a_callback(transaction)?;
+        with_its_own!(
+            self,
+            transaction,
+            |engine, own| engine.rollback_undo_scope(own),
+            Err(self.refused("a transaction"))
+        )
+    }
+
+    /// The depth of the transaction, which is its own to say: also for one
+    /// of the engine that is not held.
+    fn undo_scope_depth(&self, transaction: &EitherTransaction<'_>) -> usize {
+        transaction.undo_scope_depth()
+    }
+
+    /// Whether the transaction is poisoned, which is its own to say: also
+    /// for one of the engine that is not held.
+    fn is_poisoned(&self, transaction: &EitherTransaction<'_>) -> bool {
+        transaction.is_poisoned()
     }
 
     /// Opens a write scope where LigninDB is held, as that engine does.

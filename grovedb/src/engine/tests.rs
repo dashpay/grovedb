@@ -573,9 +573,21 @@ fn the_rocksdb_engine_allows_one_write_scope_at_a_time() {
     overlap(engine.open_write_scope(&other));
     scopes_open(engine.set_savepoint(&transaction));
     scopes_open(engine.rollback_to_savepoint(&transaction));
-    // The savepoints of another transaction are its own.
+    // An undo scope is opened and closed through the engine only while
+    // the transaction's write scope is closed, as a savepoint is set, and
+    // the refusal changes nothing of the transaction.
+    scopes_open(engine.begin_undo_scope(&transaction));
+    scopes_open(engine.finish_undo_scope(&transaction));
+    scopes_open(engine.rollback_undo_scope(&transaction));
+    assert_eq!(engine.undo_scope_depth(&transaction), 0);
+    assert!(!engine.is_poisoned(&transaction));
+    // The savepoints and the undo scopes of another transaction are its
+    // own.
     engine.set_savepoint(&other).expect("savepoint");
     engine.rollback_to_savepoint(&other).expect("rollback");
+    engine.begin_undo_scope(&other).expect("an undo scope");
+    assert_eq!(engine.undo_scope_depth(&other), 1);
+    engine.finish_undo_scope(&other).expect("a finish");
 
     // What takes a transaction takes the scope's view of it, and the
     // scope's writes are the transaction's.

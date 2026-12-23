@@ -176,6 +176,12 @@ pub(super) fn refused_inside(db: &GroveDb, tx: &Transaction, asked: &Cell<usize>
         "the engine's rollback of the transaction",
         engine.rollback_transaction(tx),
     );
+    // The rollback of an undo scope is a rollback, with a scope open or
+    // with none: it is refused before a scope is looked for.
+    is_the_engines_refusal(
+        "the engine's rollback of an undo scope",
+        engine.rollback_undo_scope(tx),
+    );
     assert_eq!(super::stop_point_batch_support::marks(db, tx), marks);
     asked.set(asked.get() + 1);
 }
@@ -1039,6 +1045,83 @@ fn grovedb_refuses_by_itself_where_its_engine_hands_on_a_transaction_that_is_els
         "{absent:?}"
     );
     (db.commit_transaction(tx).unwrap()).expect("a finalized transaction commits");
+    let issues = db
+        .verify_grovedb(None, true, false, &GROVE_V6)
+        .expect("the grove is verified");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+/// An undo scope that is open over a call that calls back is not rolled
+/// back from inside the callback. The engine refuses it on every engine,
+/// and on LigninDB and on the engine that is one of two so does the method
+/// of the transaction itself, which is what a caller that names its engine
+/// calls. The scope stays open with its writes. After the call it is
+/// rolled back, and the write that stopped inside it leaves with its mark.
+#[test]
+fn an_undo_scope_is_not_rolled_back_from_inside_a_callback() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let db: GroveDb = GroveDb::open_with_engine(dir.path()).expect("a database");
+    let a: &[&[u8]] = &[b"a"];
+    for (at, key, element) in [
+        (ROOT, b"a", Element::empty_tree()),
+        (ROOT, b"f", flagged(b"first")),
+        (a, b"i", item(b"in a")),
+    ] {
+        (db.insert(at, key, element, None, None, &GROVE_V5).unwrap()).expect("the grove is built");
+    }
+    let tx = db.start_transaction();
+    let engine = db.engine();
+    engine.begin_undo_scope(&tx).expect("a scope is opened");
+    (db.insert(a, b"k", item(b"k"), None, Some(&tx), &GROVE_V6)
+        .unwrap())
+    .expect("a write that stops");
+    assert!(!db.is_finalized(Some(&tx)).unwrap());
+    let asked = Cell::new(0);
+    db.apply_batch_with_element_flags_update(
+        vec![insert(ROOT, b"f", flagged(b"a longer value"))],
+        None,
+        |_: &StorageCost, _: Option<ElementFlags>, _: &mut ElementFlags| {
+            is_the_engines_refusal(
+                "the engine's rollback of an undo scope",
+                engine.rollback_undo_scope(&tx),
+            );
+            #[cfg(any(
+                grovedb_test_engine = "lignin",
+                grovedb_test_engine = "either-rocksdb",
+                grovedb_test_engine = "either-lignin"
+            ))]
+            is_the_engines_refusal(
+                "the transaction's rollback of an undo scope",
+                tx.rollback_undo_scope(),
+            );
+            assert_eq!(engine.undo_scope_depth(&tx), 1);
+            asked.set(asked.get() + 1);
+            Ok(false)
+        },
+        not_sectioned,
+        Some(&tx),
+        &GROVE_V6,
+    )
+    .unwrap()
+    .expect("the batch is applied");
+    assert!(asked.get() > 0, "the caller was asked for flags");
+    (db.get(a, b"k", Some(&tx), &GROVE_V6).unwrap()).expect("the write of the scope");
+
+    engine.rollback_undo_scope(&tx).expect("the scope is open");
+    assert_eq!(
+        (engine.undo_scope_depth(&tx), engine.is_poisoned(&tx)),
+        (0, false)
+    );
+    assert!(
+        db.is_finalized(Some(&tx)).unwrap(),
+        "the mark of the write that stopped left with the write"
+    );
+    let absent = db.get(a, b"k", Some(&tx), &GROVE_V6).unwrap();
+    assert!(
+        matches!(absent, Err(Error::PathKeyNotFound(_))),
+        "{absent:?}"
+    );
+    (db.commit_transaction(tx).unwrap()).expect("a commit");
     let issues = db
         .verify_grovedb(None, true, false, &GROVE_V6)
         .expect("the grove is verified");

@@ -116,6 +116,7 @@ use grovedb_version::version::GroveVersion;
 use lignin_io::Vfs;
 use lignindb::{
     commit::NoStaleHashes,
+    savepoint::SavepointError,
     txn::{Batch, Column, RecordWrite, Subtree, SubtreeWrite, Unit, WriteTxn},
     Db, Options,
 };
@@ -501,19 +502,35 @@ trait ScopeView: Send {
     fn merge(self: Box<Self>);
 
     fn rollback(self: Box<Self>);
+
+    /// How many undo scopes of the scope's transaction are open.
+    fn undo_scope_depth(&self) -> usize;
 }
 
-impl ScopeView for LigninWriter<'_, '_> {
+/// The writer of a write scope, with how many undo scopes of its
+/// transaction were open when the scope was: none is opened or closed
+/// while a write scope is open, so that many are open for as long as the
+/// scope lives.
+struct ScopeWriter<'t, 's> {
+    writer: LigninWriter<'t, 's>,
+    undo_scopes: usize,
+}
+
+impl ScopeView for ScopeWriter<'_, '_> {
     fn view(&self) -> LigninView<'_> {
-        self.into()
+        (&self.writer).into()
     }
 
     fn merge(self: Box<Self>) {
-        self.into_scope().merge();
+        self.writer.into_scope().merge();
     }
 
     fn rollback(self: Box<Self>) {
-        self.into_scope().rollback();
+        self.writer.into_scope().rollback();
+    }
+
+    fn undo_scope_depth(&self) -> usize {
+        self.undo_scopes
     }
 }
 
@@ -542,6 +559,16 @@ trait WriteView: Send + Sync {
 
     fn rollback_to_savepoint(&self) -> Result<(), Error>;
 
+    fn begin_undo_scope(&self) -> Result<(), Error>;
+
+    fn finish_undo_scope(&self) -> Result<(), Error>;
+
+    fn rollback_undo_scope(&self) -> Result<(), Error>;
+
+    fn undo_scope_depth(&self) -> usize;
+
+    fn is_poisoned(&self) -> bool;
+
     fn scope(&self) -> Result<Box<dyn ScopeView + '_>, Error>;
 
     /// Has `to` look at the transaction, once.
@@ -564,16 +591,43 @@ impl WriteView for WriteTxn<'_> {
     }
 
     fn set_savepoint(&self) -> Result<(), Error> {
-        WriteTxn::set_savepoint(self).map_err(error::savepoint_error)
+        error::savepoint_asked(WriteTxn::set_savepoint(self))
     }
 
     fn rollback_to_savepoint(&self) -> Result<(), Error> {
         WriteTxn::rollback_to_savepoint(self).map_err(error::savepoint_error)
     }
 
+    fn begin_undo_scope(&self) -> Result<(), Error> {
+        WriteTxn::begin_undo_scope(self).map_err(error::savepoint_error)
+    }
+
+    fn finish_undo_scope(&self) -> Result<(), Error> {
+        WriteTxn::finish_undo_scope(self).map_err(error::savepoint_error)
+    }
+
+    fn rollback_undo_scope(&self) -> Result<(), Error> {
+        WriteTxn::rollback_undo_scope(self).map_err(error::savepoint_error)
+    }
+
+    fn undo_scope_depth(&self) -> usize {
+        WriteTxn::undo_scope_depth(self)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        WriteTxn::is_poisoned(self)
+    }
+
     fn scope(&self) -> Result<Box<dyn ScopeView + '_>, Error> {
         let scope = WriteTxn::scope(self).map_err(txn_error)?;
-        Ok(Box::new(LigninWriter::new(scope)))
+        // Read with the scope open: no undo scope is opened or closed
+        // beside it.
+        let undo_scopes = WriteTxn::undo_scope_depth(self);
+        let writer = LigninWriter::new(scope);
+        Ok(Box::new(ScopeWriter {
+            writer,
+            undo_scopes,
+        }))
     }
 
     fn lend(&self, to: &mut dyn FnMut(&WriteTxn<'_>)) {
@@ -656,6 +710,88 @@ impl<'db> LigninTransaction<'db> {
     /// refuses every write.
     pub fn is_snapshot_read(&self) -> bool {
         matches!(self.kind, Kind::Snapshot(..))
+    }
+
+    /// Opens an undo scope: a group of writes that
+    /// [`Self::finish_undo_scope`] keeps and [`Self::rollback_undo_scope`]
+    /// takes out. Scopes nest, and a close acts on the innermost one.
+    ///
+    /// These are the undo scopes of the transaction of the RocksDB engine
+    /// (`grovedb_storage::rocksdb_storage::Tx`), with its names and its
+    /// rules (`docs/lignindb/engine.md`, "Undo scopes"): a commit with a
+    /// scope open is refused and ends the transaction, a rollback to a
+    /// savepoint is refused while one is open, and a savepoint that is
+    /// asked for inside one poisons the transaction. A scope is a mark in
+    /// the transaction's write set (`lignindb::savepoint`): no value is
+    /// kept for it, and what it undoes leaves the write set.
+    ///
+    /// A snapshot opens none, a transaction that is poisoned opens none,
+    /// and the view of a write scope opens none
+    /// ([`WriteScopeError::ScopesOpen`]).
+    pub fn begin_undo_scope(&self) -> Result<(), Error> {
+        match &self.kind {
+            Kind::Write(transaction) => transaction.begin_undo_scope(),
+            Kind::Snapshot(..) => Err(Error::SnapshotReadOnlyTransaction("begin undo")),
+            Kind::Scope(_) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
+        }
+    }
+
+    /// Closes the innermost undo scope and keeps its writes, which then
+    /// belong to the scope around it, or to none. With no scope open it
+    /// fails and does not poison the transaction.
+    pub fn finish_undo_scope(&self) -> Result<(), Error> {
+        match &self.kind {
+            Kind::Write(transaction) => transaction.finish_undo_scope(),
+            Kind::Snapshot(..) => Err(error::savepoint_error(SavepointError::NoUndoScope)),
+            Kind::Scope(_) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
+        }
+    }
+
+    /// Closes the innermost undo scope and takes out every write made
+    /// since it was opened. Whatever was read through the transaction
+    /// before must be read again: a batch that is not applied, a
+    /// continuation and a Merk that is held open are of the state the
+    /// rollback took back. With no scope open it fails and does not
+    /// poison the transaction.
+    ///
+    /// It is refused from inside a callback of a call of `GroveDb` on the
+    /// transaction, as a rollback to a savepoint is
+    /// (`propagation::in_flight`).
+    pub fn rollback_undo_scope(&self) -> Result<(), Error> {
+        self.not_inside_a_callback()?;
+        match &self.kind {
+            Kind::Write(transaction) => transaction.rollback_undo_scope(),
+            Kind::Snapshot(..) => Err(error::savepoint_error(SavepointError::NoUndoScope)),
+            Kind::Scope(_) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
+        }
+    }
+
+    /// How many undo scopes are open: none on a snapshot, and for the
+    /// view of a write scope those of the transaction its scope is of.
+    ///
+    /// Closing is positional. A caller that has to know that it closed
+    /// its own scope compares the depth before its open with the depth
+    /// after its close, and one that commits asks for a depth of zero
+    /// first: a commit with a scope open is refused, and the transaction
+    /// is over.
+    pub fn undo_scope_depth(&self) -> usize {
+        match &self.kind {
+            Kind::Write(transaction) => transaction.undo_scope_depth(),
+            Kind::Snapshot(..) => 0,
+            Kind::Scope(scope) => scope.undo_scope_depth(),
+        }
+    }
+
+    /// Whether the transaction is poisoned: a savepoint was asked for
+    /// inside an undo scope. It is read and no more, its commit is
+    /// refused, and only a rollback of the whole transaction makes it
+    /// usable again. A snapshot is never poisoned, and neither is a
+    /// transaction with a write scope open.
+    pub fn is_poisoned(&self) -> bool {
+        match &self.kind {
+            Kind::Write(transaction) => transaction.is_poisoned(),
+            Kind::Snapshot(..) | Kind::Scope(_) => false,
+        }
     }
 
     /// Has `with` look at the write transaction of the database
@@ -1235,11 +1371,29 @@ impl Engine for LigninEngine {
                     set.checked_sub(1)
                 })
                 .map(|_| ())
-                .map_err(|_| {
-                    error::savepoint_error(lignindb::savepoint::SavepointError::NoSavepoint)
-                }),
+                .map_err(|_| error::savepoint_error(SavepointError::NoSavepoint)),
             Kind::Scope(_) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
         }
+    }
+
+    fn begin_undo_scope(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
+        transaction.begin_undo_scope()
+    }
+
+    fn finish_undo_scope(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
+        transaction.finish_undo_scope()
+    }
+
+    fn rollback_undo_scope(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
+        transaction.rollback_undo_scope()
+    }
+
+    fn undo_scope_depth(&self, transaction: &LigninTransaction<'_>) -> usize {
+        transaction.undo_scope_depth()
+    }
+
+    fn is_poisoned(&self, transaction: &LigninTransaction<'_>) -> bool {
+        transaction.is_poisoned()
     }
 
     fn open_write_scope<'a>(
