@@ -155,7 +155,7 @@
 use std::{
     cell::Cell,
     collections::HashMap,
-    hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState},
+    hash::{BuildHasher, Hasher, RandomState},
 };
 
 use lignin_format::{PageId, SlotId};
@@ -223,7 +223,7 @@ struct Entry {
 pub(crate) struct Places<S = RandomState> {
     lease: Option<Lease>,
     /// The entry that was put last under each hash of a subtree and a key.
-    newest: HashMap<u64, u32, BuildHasherDefault<Hashed>>,
+    newest: HashMap<u64, u32>,
     entries: Vec<Entry>,
     keys: Vec<u8>,
     /// How many entries have something of their key.
@@ -236,27 +236,6 @@ pub(crate) struct Places<S = RandomState> {
     /// name another page now.
     indexed: usize,
     hashes: S,
-}
-
-/// The hasher of a table's map of hashes: its key is the table's own hash
-/// of a subtree and a key, which it takes as it is.
-#[derive(Debug, Default)]
-struct Hashed(u64);
-
-impl Hasher for Hashed {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
-        }
-    }
-
-    fn write_u64(&mut self, hash: u64) {
-        self.0 = hash;
-    }
 }
 
 impl<S: BuildHasher> Places<S> {
