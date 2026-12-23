@@ -60,6 +60,21 @@ The runs are refused as repeats where they differ in the workload or the method,
 - **6 GiB for the writes.** RocksDB keeps the old files of a compaction beside the new ones, on tmpfs in memory, and came to 2.7 GiB in a short pilot.
 - **384 MiB** is the smallest limit that was tried, and both engines ran in it. The state is about 1 GB, so 2.6 to 2.8 times as large. RocksDB held 319 MiB of it in memory that cannot be taken back and LigninDB 269 MiB, which leaves both little for file cache.
 
+## Whether the ruler shows what is there
+
+A build of the engine was given a loop of 500,000 instructions (125,000 rounds of four, counted apart) once in the application of every batch, which is once a transition. That one binary sat the same turns with the loop off and with it on. The engine of the branch has no such loop. From the first sitting to the second, in instructions:
+
+| | RocksDB | LigninDB |
+| --- | --- | --- |
+| a create / an update | -1,876 / +3,501 | **+498,819 / +498,771** |
+| a whole block, create / update | +56,013 / +219,553 | **+9,978,210 / +9,976,819** |
+| a commit, create / update | +0.97 / +1.67% | +0.05 / +0.04% |
+| a point get / a proof of 100 references | +213 / -20,338 (+0.2 / -0.1%) | +7 / -9,787 (0.0 / -0.1%) |
+
+So a cost that is put into the application of a batch shows in the transition and in the whole block, at its size to within 0.3%, and neither in the commit nor in a read.
+
+**The cycles did not show it.** The loop is some 11% of LigninDB's instructions in a create, and its cycles a create came out 63,132 lower in the second sitting; an update's came out 377,962 higher. Between two sittings on a loaded machine the cycles move by more than such a change. So a change of the engine by a few percent is judged on instructions, or on both builds in one sitting; a card says where a row stands against RocksDB, and two cards do not show a small change in cycles.
+
 ## Held out of the tuning
 
 A change can fit the inputs it was made on. So these are named before the tuning begins, and a unit that tunes the engine neither profiles them nor reads their rows; they are run at checkpoints only, on the head a round of work ends on, and a gain that they do not show is not a gain of the card:
