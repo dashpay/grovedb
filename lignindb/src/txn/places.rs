@@ -609,6 +609,13 @@ impl<S: BuildHasher> Places<S> {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use lignin_format::{
+        delta::Delta,
+        tree_page::{CellContent, CellValue},
+        PageSize,
+    };
+    use lignin_tree::node::{ChangeSink, NodePageMut};
+
     use super::*;
 
     fn subtree(name: u8) -> Subtree {
@@ -650,6 +657,69 @@ mod tests {
         assert_eq!(places.get(lease, &subtree(1), b"a"), None);
         assert_eq!(places.get(other, &subtree(1), b"a"), None);
         assert_eq!(places.get(other, &subtree(2), b"c"), Some(Place::Absent));
+    }
+
+    /// A page's sink that keeps nothing.
+    struct Unwatched;
+
+    impl ChangeSink for Unwatched {
+        fn created(&mut self, _: PageId, _: u64) {}
+
+        fn changed(&mut self, _: PageId, _: &Delta<'_>) {}
+    }
+
+    /// The handle of the one node, under `key`, of a page of its own.
+    fn handle(page: u32, lease: Lease, key: &[u8]) -> NodeHandle {
+        let mut frame = vec![0; PageSize::DEFAULT.get()];
+        let page = PageId::new(page).expect("not zero");
+        let mut nodes = NodePageMut::create(&mut frame, PageSize::DEFAULT, page, lease, Unwatched)
+            .expect("a page");
+        let node = CellContent {
+            key,
+            feature: &[0],
+            value_hash: &[1; 32],
+            kv_hash: &[2; 32],
+            left: None,
+            right: None,
+            hosted_roots: &[],
+            value: CellValue::Inline(b"value"),
+            fragment_root: true,
+        };
+        nodes.insert(&node).expect("room")
+    }
+
+    /// A key whose cell goes to and fro between two pages leaves a row of
+    /// the index of places by page each time. The index is made again
+    /// before the rows of gone places are more than twice the entries and
+    /// 1,024, and has every place that is kept.
+    #[test]
+    fn the_index_by_page_is_made_again_and_keeps_every_place() {
+        let lease = Lease::take();
+        let mut places = Places::<RandomState>::default();
+        let still = handle(3, lease, b"b");
+        places.put(subtree(1), b"b", still);
+        let between = [handle(1, lease, b"a"), handle(2, lease, b"a")];
+        let mut most = 0;
+        for turn in 0..5_000 {
+            places.put(subtree(1), b"a", between[turn % 2]);
+            most = most.max(places.indexed);
+        }
+        assert_eq!(places.len(), 2);
+        assert_eq!(most, 2 * 2 + 1024);
+        assert!(places.indexed <= most);
+
+        // A place is told of what its page went through by the index alone.
+        for (page, key, there) in [(3, b"b", still), (2, b"a", between[1])] {
+            let mut asked = Vec::new();
+            let page = PageId::new(page).expect("not zero");
+            places.refresh_in(page, there.departures(), &[], |slot, key| {
+                asked.push((slot, key.to_vec()));
+                None
+            });
+            assert_eq!(asked, [(there.slot(), key.to_vec())]);
+            assert_eq!(places.get(lease, &subtree(1), key), None);
+        }
+        assert_eq!(places.len(), 0);
     }
 
     #[test]
