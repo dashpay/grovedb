@@ -1920,7 +1920,24 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             // No read is answered from what a caller told.
             Some(Place::Told(_)) | None => {}
         }
-        let found = find(&mut self.tree, root, key)?;
+        let walked = self.tree.walked().find(root, key);
+        let found = match walked {
+            Some(found) => {
+                #[cfg(any(test, feature = "held_reads"))]
+                places_held::to_the_search(
+                    &mut self.tree,
+                    subtree,
+                    root,
+                    key,
+                    match found {
+                        Some(at) => places_held::Answer::Kept(at),
+                        None => places_held::Answer::Absent,
+                    },
+                )?;
+                found
+            }
+            None => find(&mut self.tree, root, key)?,
+        };
         match found {
             Some(at) => {
                 let handle = handle_at(&mut self.tree, at)?;
