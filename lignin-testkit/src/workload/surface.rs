@@ -89,6 +89,11 @@ const ESTIMATE: Status = Status::LeftOut(
      keeps the estimates free of the engine",
 );
 
+const UNDO_SCOPE: Status = Status::LeftOut(
+    "of the undo scopes RocksDB's transaction has; no operation of a stream opens one, and \
+     tests of the storage crate and `grovedb/tests/undo_journal.rs` hold them",
+);
+
 const VERIFIER: Status = Status::LeftOut(
     "checks proof bytes and reads no database, so an engine cannot change it; the acceptance \
      harness and the golden corpus call the verifier that matches each proof",
@@ -128,7 +133,10 @@ const AGGREGATE_READER: Status = inside("run_path_query");
 /// for it included, and every public method of the transaction it hands
 /// out under the name `Transaction::…`, in alphabetical order.
 pub const PUBLIC_OPERATIONS: &[(&str, Status)] = &[
+    ("Transaction::begin_undo_scope", UNDO_SCOPE),
     ("Transaction::commit", inside("commit_transaction")),
+    ("Transaction::finish_undo_scope", UNDO_SCOPE),
+    ("Transaction::is_poisoned", UNDO_SCOPE),
     (
         "Transaction::is_snapshot_read",
         produced(&[Operation::SnapshotRead]),
@@ -138,6 +146,7 @@ pub const PUBLIC_OPERATIONS: &[(&str, Status)] = &[
         "Transaction::rollback_to_savepoint",
         inside("rollback_to_savepoint"),
     ),
+    ("Transaction::rollback_undo_scope", UNDO_SCOPE),
     ("Transaction::set_savepoint", inside("set_savepoint")),
     (
         "Transaction::snapshot_age",
@@ -145,6 +154,7 @@ pub const PUBLIC_OPERATIONS: &[(&str, Status)] = &[
             "reads a clock: how long a snapshot has been held, which no stream can pin",
         ),
     ),
+    ("Transaction::undo_scope_depth", UNDO_SCOPE),
     ("add_average_case_get_cost", ESTIMATE),
     ("add_average_case_get_cost_engine_free", ESTIMATE),
     ("add_average_case_get_merk_at_path", ESTIMATE),

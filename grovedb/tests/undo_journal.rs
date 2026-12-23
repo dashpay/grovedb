@@ -1,7 +1,7 @@
 //! Compare transactional roots, logical costs and non-Merk aux state across
 //! both rewind implementations, then commit and reopen the database.
 
-#![cfg(feature = "minimal")]
+#![cfg(feature = "rocksdb_storage")]
 
 use grovedb::{batch::QualifiedGroveDbOp, Element, GroveDb, Transaction, TransactionArg};
 use grovedb_version::version::GroveVersion;
