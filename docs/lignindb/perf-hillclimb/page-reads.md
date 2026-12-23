@@ -77,8 +77,8 @@ bottom ran at once with `--perf`, so its time rows are of one sitting.
 | physical bytes written, ratio | 0.650–0.655 / 0.729–0.732 / 0.666–0.673 | 0.649–0.656 / 0.720–0.733 / 0.670 |
 | size at each phase's end, ratio | 0.946–0.950 / 0.965–0.972 / 0.867–0.868 | 0.942–0.949 / 0.967–0.968 / 0.863–0.869 |
 | values the value cleaner moved a transition | 4.69–4.77 / 7.14–7.21 / 4.32–4.39 | 4.64–4.83 / 7.17–7.24 / 4.26–4.42 |
-| instructions a transition, LigninDB (`--perf`) | 4.704 / 4.544 / 4.919 M and 4.704 / 4.549 / 4.921 M | 4.706 / 4.545 / 4.921 M (hash set), 4.714 / 4.554 / 4.928 M (the list) |
-| instructions of a block's commit, LigninDB (`--perf`) | 6.443 / 5.917 / 5.350 M and 6.439 / 5.907 / 5.348 M | 6.449 / 5.923 / 5.361 M (hash set), 6.436 / 5.907 / 5.342 M (the list) |
+| instructions a transition, LigninDB (`--perf`) | 4.7043 / 4.5435 / 4.9194 M and 4.7043 / 4.5492 / 4.9208 M | 4.7061 / 4.5453 / 4.9208 M (hash set), 4.7137 / 4.5536 / 4.9284 M (the list) |
+| instructions of a block's commit, LigninDB (`--perf`) | 6.4434 / 5.9166 / 5.3503 M and 6.4386 / 5.9073 / 5.3483 M | 6.4486 / 5.9228 / 5.3606 M (hash set), 6.4360 / 5.9067 / 5.3416 M (the list) |
 | wall time a transition, LigninDB (`--perf` pair) | 593 / 760 / 605 µs | 592 / 737 / 598 µs |
 | wall time ratio (`--perf` pair) | 1.92 / 2.78 / 2.27 | 1.91 / 2.72 / 2.25 |
 | commit of a block, LigninDB (`--perf` pair) | 0.931 / 1.158 / 0.706 ms | 0.959 / 1.153 / 0.694 ms |
