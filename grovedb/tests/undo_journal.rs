@@ -3,16 +3,20 @@
 
 #![cfg(feature = "rocksdb_storage")]
 
-use grovedb::{batch::QualifiedGroveDbOp, Element, GroveDb, Transaction, TransactionArg};
+use grovedb::{batch::QualifiedGroveDbOp, Element, RocksDbEngine};
 use grovedb_version::version::GroveVersion;
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use tempfile::TempDir;
+
+type GroveDb = grovedb::GroveDb<RocksDbEngine>;
+type Transaction<'db> = grovedb::Transaction<'db, RocksDbEngine>;
+type TransactionArg<'db, 'a> = grovedb::TransactionArg<'db, 'a, RocksDbEngine>;
 
 #[test]
 fn undo_restores_tree_and_aux_and_preserves_costs() {
     let version = GroveVersion::latest();
     let dir = TempDir::new().unwrap();
-    let db = GroveDb::open(dir.path()).unwrap();
+    let db = GroveDb::open_with_engine(dir.path()).unwrap();
     let tree = b"tree".as_slice();
     db.insert(
         &[] as &[&[u8]],
@@ -81,7 +85,7 @@ fn undo_restores_tree_and_aux_and_preserves_costs() {
     }
     db.commit_transaction(tx).unwrap().unwrap();
     drop(db);
-    let reopened = GroveDb::open(dir.path()).unwrap();
+    let reopened = GroveDb::open_with_engine(dir.path()).unwrap();
     assert_eq!(
         reopened.root_hash(None, version).unwrap().unwrap(),
         before.0
@@ -124,7 +128,7 @@ fn seeded_nested_scopes_match_native_roots_reads_and_costs() {
         let mut rng = StdRng::seed_from_u64(seed);
         let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
         let [control, journal] = dirs.each_ref().map(|dir| {
-            let db = GroveDb::open(dir.path()).unwrap();
+            let db = GroveDb::open_with_engine(dir.path()).unwrap();
             db.insert(
                 &[] as &[&[u8]],
                 TREE,
@@ -215,7 +219,7 @@ fn seeded_nested_scopes_match_native_roots_reads_and_costs() {
         journal.commit_transaction(undo).unwrap().unwrap();
         drop((control, journal));
         for dir in &dirs {
-            let reopened = GroveDb::open(dir.path()).unwrap();
+            let reopened = GroveDb::open_with_engine(dir.path()).unwrap();
             assert_eq!(view(&reopened, None), expected, "seed {seed}");
         }
     }
