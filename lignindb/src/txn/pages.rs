@@ -3,13 +3,13 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 use lignin_format::{
     delta::{Delta, DeltaRun, DeltaRunWriter},
-    tree_page::Side,
-    CellAddress, CommitVersion, PageId, PageSize,
+    tree_page::{HashField, Side},
+    CellAddress, CommitVersion, PageId, PageSize, SlotId,
 };
 use lignin_store::{
     alloc::PageAllocator,
@@ -372,17 +372,47 @@ pub(crate) fn follow<P: NodePages>(
 /// The sink of one private copy: every change the page took is put into
 /// the run of that page, which the commit writes to the log
 /// (`page-delta.md` PD1).
+///
+/// A hash that a cell's field is given again overwrites the bytes of the
+/// record that gave it the one before, where no record in between set the
+/// link of that side or put, replaced or removed the cell: the run then
+/// takes the page to the same bytes with one record fewer.
 struct RunSink<'r> {
     run: &'r mut Vec<u8>,
+    hashes: &'r mut HashMap<(SlotId, HashField), usize>,
 }
 
 impl ChangeSink for RunSink<'_> {
     fn created(&mut self, page: PageId, departures: u64) {
         self.run.clear();
+        self.hashes.clear();
         DeltaRunWriter::new(page, Some(departures), self.run);
     }
 
     fn changed(&mut self, _: PageId, change: &Delta<'_>) {
+        match *change {
+            Delta::Hash { slot, field, hash } => {
+                if let Some(&at) = self.hashes.get(&(slot, field)) {
+                    self.run[at..at + hash.len()].copy_from_slice(hash);
+                    return;
+                }
+                self.hashes.insert(
+                    (slot, field),
+                    self.run.len() + change.encoded_len() - hash.len(),
+                );
+            }
+            Delta::Insert { slot, .. } | Delta::Replace { slot, .. } | Delta::Remove { slot } => {
+                if !self.hashes.is_empty() {
+                    for field in HashField::ALL {
+                        self.hashes.remove(&(slot, field));
+                    }
+                }
+            }
+            Delta::Link { slot, side, .. } => {
+                self.hashes.remove(&(slot, HashField::Child(side)));
+            }
+            _ => {}
+        }
         change
             .encode_into(self.run)
             .expect("a record that a page took is one a run takes");
@@ -400,6 +430,9 @@ pub(crate) struct TreeCopy<'s> {
     /// what it is, in the order they were made (`DeltaRun`). A copy that is
     /// as the page was has a run with no record.
     pub(crate) run: Vec<u8>,
+    /// Where in the run the last hash record of each field of a cell holds
+    /// its hash, while a later one may still overwrite it ([`RunSink`]).
+    hashes: HashMap<(SlotId, HashField), usize>,
 }
 
 impl TreeCopy<'_> {
@@ -535,6 +568,7 @@ impl<'s> TreePages<'s> {
                     frame,
                     created,
                     run,
+                    hashes: HashMap::new(),
                 },
             );
         }
@@ -699,7 +733,10 @@ impl Pages for TreePages<'_> {
         let (size, lease) = (self.size, self.lease);
         let copy = self.copy(page).map_err(TxnError::into_pages)?;
         let mut latch = (copy.frame.write()).map_err(|error| TxnError::from(error).into_pages())?;
-        let mut sink = RunSink { run: &mut copy.run };
+        let mut sink = RunSink {
+            run: &mut copy.run,
+            hashes: &mut copy.hashes,
+        };
         let sink: &mut dyn ChangeSink = &mut sink;
         let mut open = NodePageMut::open(&mut latch, size, lease, sink)?;
         Ok(change(&mut open)?)
@@ -723,11 +760,15 @@ impl Pages for TreePages<'_> {
                 frame,
                 created,
                 run,
+                hashes: HashMap::new(),
             },
         );
         let copy = self.copies.get_mut(&page).expect("the copy was just made");
         let mut latch = (copy.frame.write()).map_err(|error| pages(error.into()))?;
-        let mut sink = RunSink { run: &mut copy.run };
+        let mut sink = RunSink {
+            run: &mut copy.run,
+            hashes: &mut copy.hashes,
+        };
         let sink: &mut dyn ChangeSink = &mut sink;
         NodePageMut::create(&mut latch, self.size, page, self.lease, sink)?;
         Ok(page)
