@@ -207,7 +207,16 @@ pub fn thread_id() -> Option<u32> {
 /// A counter of `/proc/self/io` (Linux only), such as `read_bytes`: bytes
 /// the process caused to be read from storage.
 pub fn process_io(field: &str) -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/self/io").ok()?;
+    io_count("/proc/self/io", field)
+}
+
+/// The same counter of the calling thread alone.
+pub fn thread_io(field: &str) -> Option<u64> {
+    io_count("/proc/thread-self/io", field)
+}
+
+fn io_count(path: &str, field: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
     text.lines()
         .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
         .and_then(|value| value.trim().parse().ok())
@@ -242,6 +251,16 @@ pub struct StorageReads {
 }
 
 impl StorageReads {
+    /// No read, counted.
+    pub fn nothing() -> StorageReads {
+        StorageReads {
+            process_bytes: Some(0),
+            process_calls: Some(0),
+            device_reads: Some(0),
+            device_bytes: Some(0),
+        }
+    }
+
     /// The counts now.
     pub fn now() -> StorageReads {
         let device = cgroup_io_stat().map(|text| device_reads(&text));
@@ -250,6 +269,17 @@ impl StorageReads {
             process_calls: process_io("syscr"),
             device_reads: device.map(|(reads, _)| reads),
             device_bytes: device.map(|(_, bytes)| bytes),
+        }
+    }
+
+    /// The counts of both, a count that either lacks `None`.
+    pub fn and(&self, other: &StorageReads) -> StorageReads {
+        let sum = |one: Option<u64>, two: Option<u64>| Some(one? + two?);
+        StorageReads {
+            process_bytes: sum(self.process_bytes, other.process_bytes),
+            process_calls: sum(self.process_calls, other.process_calls),
+            device_reads: sum(self.device_reads, other.device_reads),
+            device_bytes: sum(self.device_bytes, other.device_bytes),
         }
     }
 

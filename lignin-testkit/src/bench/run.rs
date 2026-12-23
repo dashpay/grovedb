@@ -1865,12 +1865,12 @@ fn lock_copy(scratch: &Path, engine: &str) -> Result<std::fs::File, BenchError> 
 /// behind the load.
 pub(super) fn over_a_copy<E: Engine, T>(
     settings: &Settings,
-    work: impl FnOnce(&mut E, &mut Stream) -> Result<T, BenchError>,
+    work: impl FnOnce(E, &mut Stream) -> Result<T, BenchError>,
 ) -> Result<T, BenchError> {
     settings.check()?;
     with_copy::<E, T>(settings, |dir| {
-        let (mut engine, mut stream) = open_behind_the_load::<E>(settings, dir)?;
-        work(&mut engine, &mut stream)
+        let (engine, mut stream) = open_behind_the_load::<E>(settings, dir)?;
+        work(engine, &mut stream)
     })
 }
 

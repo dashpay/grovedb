@@ -27,6 +27,13 @@
 //! the controls leave open is the row's noise floor, and no claim is made
 //! inside it ([`Verdict`]).
 //!
+//! **Cold reads.** A phase named `cold_` and a kind of read closes the
+//! database before every read, drops its files from the page cache and opens
+//! it again. The read alone is in the rows, and the opening is printed
+//! beside them ([`Cold`]). The bytes of a row are those the reading thread
+//! read from storage: what an engine's other threads read meanwhile is
+//! printed too, since it is none of the read's.
+//!
 //! **What is dropped.** [`DropRule`] is given before the sitting. It reads
 //! the machine and never a result, and a group is dropped whole, so both
 //! engines lose the same turns.
@@ -41,8 +48,8 @@ use grovedb_version::version::GroveVersion;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    engine::Engine,
-    machine::{self, CgroupMemory, CpuClocks, StorageReads},
+    engine::{timed, Engine},
+    machine::{self, CgroupMemory, ColdMethod, CpuClocks, StorageReads},
     queries::Shape,
     run::{self, Answers, Meter, OpenPhase, ReadKind, Reads, Settings},
     BenchError,
@@ -129,8 +136,12 @@ pub struct Turn {
     pub page_reads: Option<u64>,
     /// The database directory at the turn's end.
     pub size_bytes: u64,
-    /// What the system counted of the process's reads.
+    /// What the system counted of the process's reads; in a turn of cold
+    /// reads over the reads alone, and not over the openings between them.
     pub reads: StorageReads,
+    /// The openings of a turn of cold reads.
+    #[serde(default)]
+    pub cold: Option<Cold>,
     /// The memory of the process's cgroup at the turn's end.
     #[serde(default)]
     pub memory: CgroupMemory,
@@ -139,6 +150,20 @@ pub struct Turn {
     pub file_system: Option<String>,
     /// The machine meanwhile.
     pub strain: Strain,
+}
+
+/// What a turn of cold reads has beside its reads.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cold {
+    /// The bytes that each read caused the reading thread to read from
+    /// storage. The other threads' are in [`Turn::reads`] too.
+    pub read_bytes: Vec<u64>,
+    /// How long each opening took, µs.
+    pub open_us: Vec<f64>,
+    /// The bytes the process read from storage in all of them.
+    pub open_bytes: u64,
+    /// The instructions of the opening thread in all of them.
+    pub open_instructions: Option<u64>,
 }
 
 /// Readings of the machine whose difference over a turn is its [`Strain`].
@@ -207,8 +232,18 @@ impl Machine {
     }
 }
 
+/// What a phase of cold reads is named with before the kind of the read.
+const COLD: &str = "cold_";
+
+/// Whether each read of a phase of this name is made on a database that
+/// was just opened, with its files dropped from the page cache before.
+pub fn is_cold(phase: &str) -> bool {
+    phase.starts_with(COLD)
+}
+
 /// The kind of read a phase name names, if it names one.
 fn read_kind(phase: &str) -> Option<ReadKind> {
+    let phase = phase.strip_prefix(COLD).unwrap_or(phase);
     ReadKind::named(phase)
 }
 
@@ -231,7 +266,8 @@ const ANSWERED: u64 = 16;
 /// Serves turns of the engine `E` over a copy of its kept database: reads a
 /// line `PHASE UNITS` from `commands`, takes the turn, and writes its
 /// [`Turn`] as a line of JSON to `answers`, until `commands` ends. A line
-/// `ready` comes first. A phase that names a read makes that many reads;
+/// `ready` comes first. A phase that names a read makes that many reads,
+/// and with `cold_` before the name each on a database just opened;
 /// any other applies the next blocks of the stream until it has that many
 /// transitions, so the caller asks for the creates, the updates and the
 /// deletes in the numbers and the order of `settings`. A line
@@ -244,9 +280,11 @@ pub fn worker<E: Engine>(
     mut answers: impl std::io::Write,
 ) -> Result<(), BenchError> {
     let io = |error| BenchError::io("answering the driver", error);
-    run::over_a_copy::<E, _>(settings, |engine, stream| {
+    run::over_a_copy::<E, _>(settings, |mut engine, stream| {
+        let dir = engine.dir().to_path_buf();
+        let mut method = None;
         let mut reads = Reads::settled(settings)?;
-        run::warm_up(engine, &mut reads, settings, grove_version)?;
+        run::warm_up(&engine, &mut reads, settings, grove_version)?;
         engine.wait_for_background()?;
         writeln!(answers, "ready")
             .and_then(|()| answers.flush())
@@ -265,7 +303,7 @@ pub fn worker<E: Engine>(
                 let (kind, count) = (read_kind(phase).zip(count.parse().ok()))
                     .ok_or_else(|| BenchError::Check(format!("no reads to answer: {line:?}")))?;
                 kind.check(settings)?;
-                let seen = run::answers(engine, kind, count, settings, grove_version)?;
+                let seen = run::answers(&engine, kind, count, settings, grove_version)?;
                 said(serde_json::to_string(&seen))?;
                 continue;
             }
@@ -283,28 +321,84 @@ pub fn worker<E: Engine>(
             };
             let mut unit_meter = Meter::new(settings, &format!("{}-units", E::NAME));
             let mut commit_meter = Meter::new(settings, &format!("{}-commits", E::NAME));
-            let mut open = OpenPhase::begin(engine, phase)?;
+            let mut open = OpenPhase::begin(&mut engine, phase)?;
+            let mut pages = None;
             if let Some(kind) = read_kind(phase) {
                 kind.check(settings)?;
+                // Looked for once, and only where a cold read is asked for.
+                let copies = dir.parent().unwrap_or(&dir);
+                if is_cold(phase)
+                    && *method.get_or_insert_with(|| ColdMethod::detect(copies))
+                        != ColdMethod::ReopenAndDropFileCache
+                {
+                    return Err(BenchError::Check(format!(
+                        "{phase}: a file in {} is not read from storage again after it was \
+                         dropped from the page cache, so no read is cold there (--copies DIR)",
+                        dir.display()
+                    )));
+                }
                 let requests: Vec<_> = (0..units)
                     .map(|_| kind.request(&mut reads, settings.documents))
                     .collect();
-                let mark = unit_meter.start();
-                for request in &requests {
-                    let (elapsed, _) = request.make(engine, grove_version)?;
-                    turn.unit_us.push(elapsed.as_secs_f64() * 1e6);
+                if is_cold(phase) {
+                    let mut cold = Cold::default();
+                    let mut opening = Meter::new(settings, &format!("{}-openings", E::NAME));
+                    let mut seen = StorageReads::nothing();
+                    pages = Some(0);
+                    for request in &requests {
+                        drop(engine);
+                        if !machine::drop_dir_cache(&dir) {
+                            return Err(BenchError::Check(
+                                "the page cache could not be dropped for a cold read".to_string(),
+                            ));
+                        }
+                        let bytes = || machine::process_io("read_bytes").unwrap_or(0);
+                        let (began, mark) = (bytes(), opening.start());
+                        let (opened, elapsed) = timed(|| E::open_with(&dir, &settings.engine));
+                        opening.stop(mark);
+                        engine = opened?;
+                        engine.settle()?;
+                        cold.open_us.push(elapsed.as_secs_f64() * 1e6);
+                        cold.open_bytes += bytes() - began;
+                        open = OpenPhase::begin(&mut engine, phase)?;
+                        let counted = engine.counters()?.page_reads;
+                        let own = || machine::thread_io("read_bytes");
+                        let (thread, process) = (own(), StorageReads::now());
+                        let mark = unit_meter.start();
+                        let (elapsed, _) = request.make(&engine, grove_version)?;
+                        unit_meter.stop(mark);
+                        let read = own().zip(thread).map(|(now, then)| now - then);
+                        seen = seen.and(&StorageReads::now().since(&process));
+                        cold.read_bytes.push(read.ok_or_else(|| {
+                            BenchError::Check("no count of a thread's reads here".to_string())
+                        })?);
+                        turn.unit_us.push(elapsed.as_secs_f64() * 1e6);
+                        let read_in = engine.counters()?.page_reads.zip(counted);
+                        pages = pages
+                            .zip(read_in)
+                            .map(|(sum, (now, then))| sum + now - then);
+                    }
+                    cold.open_instructions = opening.finish().perf.map(|perf| perf.instructions);
+                    turn.reads = seen;
+                    turn.cold = Some(cold);
+                } else {
+                    let mark = unit_meter.start();
+                    for request in &requests {
+                        let (elapsed, _) = request.make(&engine, grove_version)?;
+                        turn.unit_us.push(elapsed.as_secs_f64() * 1e6);
+                    }
+                    unit_meter.stop(mark);
                 }
-                unit_meter.stop(mark);
             } else {
                 while open.totals.transitions < units {
                     let meters = (&mut unit_meter, &mut commit_meter);
-                    open.block(engine, stream, meters, settings, grove_version)?;
+                    open.block(&mut engine, stream, meters, settings, grove_version)?;
                 }
                 turn.units = open.totals.transitions;
             }
             let (units, commits) = (unit_meter.finish(), commit_meter.finish());
             let drained = Instant::now();
-            let done = open.finish(engine, units, commits)?;
+            let done = open.finish(&mut engine, units, commits)?;
             turn.drain_seconds = drained.elapsed().as_secs_f64();
             turn.blocks = done.totals.blocks;
             if read_kind(phase).is_none() {
@@ -320,9 +414,14 @@ pub fn worker<E: Engine>(
             turn.background_cpu_us = done.other_threads_cpu_ns as f64 / 1e3;
             turn.logged_bytes = done.totals.counters.log_bytes;
             turn.physical_bytes = done.totals.counters.physical_bytes();
-            turn.page_reads = done.totals.counters.page_reads;
+            turn.page_reads = match turn.cold {
+                Some(_) => pages,
+                None => done.totals.counters.page_reads,
+            };
             turn.size_bytes = done.size_at_end;
-            turn.reads = done.totals.storage_reads;
+            if turn.cold.is_none() {
+                turn.reads = done.totals.storage_reads;
+            }
             turn.memory = CgroupMemory::now();
             turn.file_system = machine::file_system(engine.dir());
             turn.strain = Machine::now().since(&before);
@@ -797,6 +896,13 @@ pub const MEASURES: &[Measure] = &[
     paired("instructions", |turn| {
         Some(turn.instructions? as f64 / turn.units as f64)
     }),
+    paired("bytes read", |turn| {
+        mean(
+            &(turn.cold.as_ref()?.read_bytes.iter())
+                .map(|bytes| *bytes as f64)
+                .collect::<Vec<_>>(),
+        )
+    }),
     paired("commit wall median", |turn| middle(&turn.commit_us)),
     paired("commit cycles", |turn| a_block(turn, turn.commit_cycles)),
     paired("commit instructions", |turn| {
@@ -864,6 +970,36 @@ impl Sitting {
             .sum();
         let units: u64 = self.of_engine(phase, engine).map(|turn| turn.units).sum();
         (units > 0).then(|| pages.map(|pages| pages as f64 / units as f64))?
+    }
+
+    /// What the openings of a phase of cold reads took of `engine`, which
+    /// no row is of, and what its other threads read while a read ran.
+    fn openings(&self, phase: &str, engine: &str) -> Option<String> {
+        let turns: Vec<(&Turn, &Cold)> = (self.of_engine(phase, engine))
+            .filter_map(|turn| Some((turn, turn.cold.as_ref()?)))
+            .collect();
+        let reads = turns.iter().map(|(turn, _)| turn.units).sum::<u64>().max(1) as f64;
+        let sum = |of: &dyn Fn(&Turn, &Cold) -> Option<u64>| -> Option<f64> {
+            let all: Option<u64> = turns.iter().map(|(turn, cold)| of(turn, cold)).sum();
+            Some(all? as f64 / reads)
+        };
+        let bytes = sum(&|_, cold| Some(cold.open_bytes))?;
+        let own = sum(&|_, cold| Some(cold.read_bytes.iter().sum()))?;
+        let all = sum(&|turn, _| turn.reads.process_bytes)?;
+        let took: Vec<f64> = (turns.iter())
+            .flat_map(|(_, cold)| cold.open_us.iter().copied())
+            .collect();
+        Some(format!(
+            "not scored: an opening took {:.1} ms, {:.1} KB read and {} instructions; other \
+             threads read {:.1} KB while a read ran",
+            middle(&took)? / 1e3,
+            bytes / 1e3,
+            sum(&|_, cold| cold.open_instructions).map_or(
+                "no count of".to_string(),
+                |count| format!("{:.2} M", count / 1e6)
+            ),
+            (all - own) / 1e3,
+        ))
     }
 
     /// The groups of `phase` in which a turn of `engine` was past the rule.
@@ -999,6 +1135,9 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
                     most as f64 / 1e6,
                     pages.map_or("no count of".to_string(), |pages| format!("{pages:.3}")),
                 );
+            }
+            if let Some(said) = sitting.openings(&phase.phase, engine) {
+                let _ = writeln!(out, "{:<18} {engine:<9} {said}", "");
             }
         }
     }

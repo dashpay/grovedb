@@ -1205,9 +1205,13 @@ fn a_sitting_takes_both_engines_in_turns() {
 }
 
 /// Loads a small state with the index `index` on both engines and sits
-/// `phases` over it, two reads a turn.
+/// `phases` over it, two reads a turn. What a refused sitting said is the
+/// error.
 #[cfg(grovedb_engine_seam)]
-fn sitting_of_queries(index: &str, phases: &[&str]) -> lignin_testkit::bench::pair::Sitting {
+fn sitting_of_queries(
+    index: &str,
+    phases: &[&str],
+) -> Result<lignin_testkit::bench::pair::Sitting, String> {
     let dir = tempfile::tempdir().unwrap();
     let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
     let args =
@@ -1234,8 +1238,46 @@ fn sitting_of_queries(index: &str, phases: &[&str]) -> lignin_testkit::bench::pa
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&ran.stderr);
-    assert!(ran.status.success(), "{said}");
-    serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap()
+    if !ran.status.success() {
+        return Err(said.into_owned());
+    }
+    Ok(serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap())
+}
+
+/// A turn of cold reads has the bytes of each read, and its openings apart.
+/// Where a file dropped from the page cache is not read from storage again,
+/// as in a file system in memory, the sitting is refused.
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn a_cold_read_is_made_on_a_database_just_opened() {
+    use lignin_testkit::bench::ColdMethod;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sat = sitting_of_queries("owner", &["cold_document_query", "cold_owner_proof"]);
+    if ColdMethod::detect(dir.path()) == ColdMethod::Reopen {
+        let refused = sat.unwrap_err();
+        assert!(refused.contains("no read is cold there"), "{refused}");
+        return;
+    }
+    let sitting = sat.unwrap();
+    assert_eq!(sitting.answers.len(), 2);
+    let cold = (sitting.turns.iter()).filter(|turn| turn.phase.starts_with("cold_"));
+    assert_eq!(cold.clone().count(), 8);
+    for turn in cold {
+        let of = turn.cold.as_ref().unwrap();
+        assert_eq!((turn.unit_us.len(), of.open_us.len()), (2, 2));
+        assert_eq!(of.read_bytes.len(), 2);
+        assert!(of.open_bytes > 0, "{turn:?}");
+        let own: u64 = of.read_bytes.iter().sum();
+        assert!(turn.reads.process_bytes.unwrap() >= own, "{turn:?}");
+        assert_eq!(turn.page_reads.is_some(), turn.engine == "lignindb");
+    }
+    let written = (sitting.turns.iter()).filter(|turn| turn.phase == "create");
+    assert!(written.clone().all(|turn| turn.cold.is_none()));
+    assert_eq!(written.count(), 4);
+    let table = lignin_testkit::bench::pair::table(&sitting);
+    assert!(table.contains("not scored: an opening took"), "{table}");
+    assert!(table.contains(" bytes read "), "{table}");
 }
 
 /// Both engines answered every kind of read of `phases` alike, and each
@@ -1275,21 +1317,21 @@ fn both_engines_answer_reads_of_one_document_alike() {
         "absent_query",
         "absent_proof",
     ];
-    answered(&sitting_of_queries("owner", &phases), &phases);
+    answered(&sitting_of_queries("owner", &phases).unwrap(), &phases);
 }
 
 #[cfg(grovedb_engine_seam)]
 #[test]
 fn both_engines_answer_queries_for_many_ids_alike() {
     let phases = ["keys_query", "keys_proof", "range_query", "range_proof"];
-    answered(&sitting_of_queries("owner", &phases), &phases);
+    answered(&sitting_of_queries("owner", &phases).unwrap(), &phases);
 }
 
 #[cfg(grovedb_engine_seam)]
 #[test]
 fn both_engines_answer_queries_through_the_owners_index_alike() {
     let phases = ["references_proof", "owner_query", "owner_proof"];
-    answered(&sitting_of_queries("owner", &phases), &phases);
+    answered(&sitting_of_queries("owner", &phases).unwrap(), &phases);
 }
 
 #[cfg(grovedb_engine_seam)]
@@ -1301,5 +1343,8 @@ fn both_engines_answer_queries_through_an_index_by_time_alike() {
         "dated_query",
         "dated_proof",
     ];
-    answered(&sitting_of_queries("owner-created", &phases), &phases);
+    answered(
+        &sitting_of_queries("owner-created", &phases).unwrap(),
+        &phases,
+    );
 }

@@ -335,6 +335,9 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
     if plan.is_empty() {
         return refused("`pair` needs --plan PHASE:UNITS:GROUPS".to_string());
     }
+    if drop_rule.warm && plan.iter().any(|phase| pair::is_cold(&phase.phase)) {
+        return refused("a plan of cold reads has no --drop-group cold".to_string());
+    }
     let deletes = plan.iter().position(|phase| phase.phase == "delete");
     if deletes.is_some_and(|at| plan[at..].iter().any(|phase| pair::is_read(&phase.phase))) {
         // The reads ask for any document of the load.
@@ -910,6 +913,10 @@ mod tests {
             (
                 "--out s --index owner-created --plan owner_query:1:1",
                 "owner_query: the state has no such index (--index owner)",
+            ),
+            (
+                "--out s --drop-group cold --plan cold_point_get:1:1",
+                "a plan of cold reads has no --drop-group cold",
             ),
             ("--drop-group odd", "--drop-group takes cold, not \"odd\""),
             ("--engine rocksdb", "`pair` is of both engines"),
