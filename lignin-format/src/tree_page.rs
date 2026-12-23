@@ -101,8 +101,8 @@ mod write;
 pub(crate) mod tests;
 
 pub use cell::{
-    CellContent, CellField, CellValue, Hash, HashField, HostedRoots, Side, TreeCell, TreeLink,
-    HASH_LEN,
+    CellContent, CellField, CellShape, CellValue, Hash, HashField, HostedRoots, Side, TreeCell,
+    TreeLink, HASH_LEN,
 };
 pub use page::{Cells, TreePage};
 pub use write::TreePageMut;

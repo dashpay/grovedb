@@ -4,7 +4,8 @@ use std::iter::FusedIterator;
 
 use lignin_format::{
     tree_page::{
-        CellValue, Cells, Hash, HashField, HostedRoots, Side, TreeCell, TreeLink, TreePage,
+        CellShape, CellValue, Cells, Hash, HashField, HostedRoots, Side, TreeCell, TreeLink,
+        TreePage,
     },
     CellAddress, PageId, SlotId,
 };
@@ -91,11 +92,22 @@ impl<'a> NodePage<'a> {
     /// page since it was issued.
     #[inline]
     pub fn resolve(&self, handle: NodeHandle) -> Option<NodeRef<'a>> {
+        self.resolve_shaped(handle).map(|(node, _)| node)
+    }
+
+    /// As [`Self::node`], with the shape of the node's cell.
+    pub(super) fn shaped_node(&self, slot: SlotId) -> Option<(NodeRef<'a>, CellShape)> {
+        let (cell, shape) = self.page.shaped_cell(slot)?;
+        Some((self.view(slot, cell), shape))
+    }
+
+    /// As [`Self::resolve`], with the shape of the node's cell.
+    pub(super) fn resolve_shaped(&self, handle: NodeHandle) -> Option<(NodeRef<'a>, CellShape)> {
         let good = handle.lease() == self.lease
             && handle.page() == self.id()
             && handle.departures() == self.departures();
         if good {
-            self.node(handle.slot())
+            self.shaped_node(handle.slot())
         } else {
             None
         }
@@ -163,6 +175,15 @@ pub struct NodeRef<'a> {
 }
 
 impl<'a> NodeRef<'a> {
+    /// The node `handle` names, whose cell `shape` was taken of in `page`,
+    /// the bytes of the node's page version, which have not changed since.
+    pub(super) fn of_shape(handle: NodeHandle, page: &'a [u8], shape: CellShape) -> Self {
+        Self {
+            handle,
+            cell: TreePage::cell_of_shape(page, shape),
+        }
+    }
+
     /// The node's name, to keep: good until a cell leaves the node's page or
     /// the lease ends.
     pub const fn handle(&self) -> NodeHandle {
