@@ -3723,6 +3723,12 @@ TREE-09, VER-05)**
     (`page-table.md` T11);
   - a value-log file that is filled and emptied after the snapshot is
     deleted while the snapshot is held (CL5);
+  - a value-log file that carried values name (`log-format.md` LG24) and
+    that no snapshot can read is kept by the holds of the names alone,
+    and is deleted when they end, with a snapshot from before the file's
+    first value still held; a snapshot that reads the file keeps it past
+    the end of the holds, with the values that were released since, and
+    keeps nothing else of the value log (three runs of the same commits);
   - the snapshot reads what it read when it was taken.
 
   With two pins, what lies between them and neither can see goes while
