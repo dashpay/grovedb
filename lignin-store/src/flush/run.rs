@@ -391,10 +391,13 @@ impl WriteBack<'_> {
 
     fn close(&self) -> Result<(), FlushError> {
         let mut files = lock(&self.state.files);
-        let sealed = match files.segment.take() {
-            Some(writer) => self.seal(&mut files, writer),
-            None => Ok(()),
-        };
+        let mut sealed = Ok(());
+        for writer in [files.segment.take(), files.hot.take()]
+            .into_iter()
+            .flatten()
+        {
+            sealed = sealed.and(self.seal(&mut files, writer));
+        }
         let finished = match files.values.take() {
             Some(writer) => self.finish_value_file(writer),
             None => Ok(()),

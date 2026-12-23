@@ -313,9 +313,9 @@
 //! until one is taken: meanwhile only a segment that fits beside it is
 //! moved, as while a running operation keeps what waits.
 //!
-//! **A segment is not cleaned while it is written.** The one that
-//! write-back fills holds what the pages it wrote first have left behind
-//! since, and the one that takes the cleaner's copies holds copies that
+//! **A segment is not cleaned while it is written.** Each of the two
+//! that write-back fills holds what the pages it wrote first have left
+//! behind since, and the one that takes the cleaner's copies holds copies that
 //! were superseded. A pass has such a segment sealed
 //! ([`WriteBack::seal_segment`]) once it holds
 //! [`CleanerConfig::min_segment_len`] and either its dead bytes are
