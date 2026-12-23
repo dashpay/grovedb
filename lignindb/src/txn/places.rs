@@ -159,7 +159,10 @@ use std::{
 };
 
 use lignin_format::{PageId, SlotId};
-use lignin_tree::node::{Lease, NodeHandle};
+use lignin_tree::{
+    mixing::Mixing,
+    node::{Lease, NodeHandle},
+};
 
 use super::key::Subtree;
 
@@ -228,7 +231,7 @@ pub(crate) struct Places<S = RandomState> {
     /// For each page that a handle of an entry named since the table was
     /// last emptied, the entries that named it: every entry whose handle
     /// names the page is among them, with others.
-    by_page: HashMap<PageId, Vec<u32>>,
+    by_page: HashMap<PageId, Vec<u32>, Mixing>,
     /// How many entries [`Self::by_page`] holds, with those of entries that
     /// name another page now.
     indexed: usize,

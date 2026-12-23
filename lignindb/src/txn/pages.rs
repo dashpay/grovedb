@@ -21,6 +21,7 @@ use lignin_store::{
 };
 use lignin_tree::{
     fragment::{FragmentError, PageMut, Pages},
+    mixing::Mixing,
     node::{
         ChangeSink, Lease, NodeError, NodeHandle, NodePage, NodePageMut, NodeReader, NodeRef,
         PinnedNode,
@@ -160,7 +161,7 @@ const WALKED_KEY_BYTES: usize = 1 << 20;
 /// pages, and reads no page.
 #[derive(Debug, Default)]
 pub(crate) struct Walked {
-    cells: HashMap<CellAddress, WalkedCell>,
+    cells: HashMap<CellAddress, WalkedCell, Mixing>,
     keys: Vec<u8>,
 }
 
@@ -504,11 +505,11 @@ struct Merges {
     /// The hash of the last hash record of each field of a cell, while no
     /// later record set the link of that side or put, replaced or removed
     /// the cell.
-    hashes: HashMap<(SlotId, HashField), usize>,
+    hashes: HashMap<(SlotId, HashField), usize, Mixing>,
     /// The place of the value of a cell, in the last record that gave it a
     /// value out of line, while no later record gave it a value in line or
     /// removed it.
-    places: HashMap<SlotId, Place>,
+    places: HashMap<SlotId, Place, Mixing>,
 }
 
 /// Where a run holds the place of a cell's value out of line.
@@ -692,7 +693,7 @@ pub(crate) struct TreePages<'s> {
     made: Vec<PageId>,
     /// The cells the writes took out of each page since this was last
     /// taken ([`Self::take_departed`]).
-    departed: HashMap<PageId, Departed>,
+    departed: HashMap<PageId, Departed, Mixing>,
 }
 
 /// The cells that writes took out of one page: its count of departures
@@ -731,7 +732,7 @@ impl<'s> TreePages<'s> {
             stats: None,
             walked: Walked::default(),
             made: Vec::new(),
-            departed: HashMap::new(),
+            departed: HashMap::default(),
         }
     }
 
