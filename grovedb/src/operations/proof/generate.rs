@@ -86,10 +86,16 @@ enum CountSumForRef {
 
 /// `path` with `key` after it: the path of the layer below a key, in a
 /// vector with room for no more.
-fn path_with<'a>(path: &[&'a [u8]], key: &'a [u8]) -> Vec<&'a [u8]> {
+///
+/// The prover calls itself for every layer, and has this call in many of
+/// its arms. It takes the two as its caller has them: without optimization
+/// each slice that an arm made for the call would have a place of its own
+/// in every frame of the prover.
+fn path_with<'a>(path: &impl AsRef<[&'a [u8]]>, key: &'a impl AsRef<[u8]>) -> Vec<&'a [u8]> {
+    let path = path.as_ref();
     let mut lower = Vec::with_capacity(path.len() + 1);
     lower.extend_from_slice(path);
-    lower.push(key);
+    lower.push(key.as_ref());
     lower
 }
 
@@ -1703,7 +1709,7 @@ impl<E: Engine> GroveDb<E> {
                                 }
                                 // We only want to check in sub nodes for the proof if the tree has
                                 // elements
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
 
                                 let previous_limit = *overall_limit;
 
@@ -3084,7 +3090,7 @@ impl<E: Engine> GroveDb<E> {
                             // a plain descent.
                             Ok(ref elem)
                                 if !done_with_results && {
-                                    let lower_path = path_with(&path, key.as_slice());
+                                    let lower_path = path_with(&path, key);
                                     path_query.sum_budget_read_at_path(&lower_path).is_some()
                                 } =>
                             {
@@ -3120,7 +3126,7 @@ impl<E: Engine> GroveDb<E> {
                                     .wrap_with_cost(cost);
                                 }
 
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
                                 let payload = cost_return_on_error!(
                                     &mut cost,
                                     self.build_sum_budget_window_payload(
@@ -3151,7 +3157,7 @@ impl<E: Engine> GroveDb<E> {
                                 if !done_with_results
                                     && descends =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
                                     self.prove_non_merk_lower_layer_v1(
@@ -3174,7 +3180,7 @@ impl<E: Engine> GroveDb<E> {
                                 if !done_with_results
                                     && descends =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
                                     self.prove_non_merk_lower_layer_v1(
@@ -3200,7 +3206,7 @@ impl<E: Engine> GroveDb<E> {
                             )) if !done_with_results
                                 && descends =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
                                     self.prove_non_merk_lower_layer_v1(
@@ -3223,7 +3229,7 @@ impl<E: Engine> GroveDb<E> {
                                 if !done_with_results
                                     && descends =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
                                     self.prove_non_merk_lower_layer_v1(
@@ -3265,7 +3271,7 @@ impl<E: Engine> GroveDb<E> {
                                     ))
                                     .wrap_with_cost(cost);
                                 }
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
                                     self.prove_non_merk_lower_layer_v1(
@@ -3299,11 +3305,11 @@ impl<E: Engine> GroveDb<E> {
                             | Ok(Element::ProvableSumIndexedTree(..) | Element::ProvableBigSumIndexedTree(..))
                             | Ok(Element::ProvableCountProvableSumIndexedTree(..) | Element::ProvableCountProvableBigSumIndexedTree(..))
                                 if !done_with_results && {
-                                    let lower_path = path_with(&path, key.as_slice());
+                                    let lower_path = path_with(&path, key);
                                     path_query.axis_read_at_path(&lower_path).is_some()
                                 } =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
                                 let Some(axis_query) = path_query.axis_read_at_path(&lower_path)
                                 else {
                                     return Err(Error::CorruptedCodeExecution(
@@ -3407,7 +3413,7 @@ impl<E: Engine> GroveDb<E> {
                                     .wrap_with_cost(cost);
                                 }
 
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
 
                                 let previous_consumed_rows = limit_state.consumed_rows;
                                 let previous_consumed_total = limit_state.consumed_total;
@@ -3525,7 +3531,7 @@ impl<E: Engine> GroveDb<E> {
                                     .wrap_with_cost(cost);
                                 }
 
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
 
                                 let previous_consumed_rows = limit_state.consumed_rows;
                                 let previous_consumed_total = limit_state.consumed_total;
@@ -3644,7 +3650,7 @@ impl<E: Engine> GroveDb<E> {
                                     .wrap_with_cost(cost);
                                 }
 
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
 
                                 let previous_consumed_rows = limit_state.consumed_rows;
                                 let previous_consumed_total = limit_state.consumed_total;
@@ -3750,7 +3756,7 @@ impl<E: Engine> GroveDb<E> {
                                 if !done_with_results
                                     && descends =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
 
                                 let previous_consumed_rows = limit_state.consumed_rows;
                                 let previous_consumed_total = limit_state.consumed_total;
@@ -3972,7 +3978,7 @@ impl<E: Engine> GroveDb<E> {
                                     && descends_into_empty_aggregate_tree
                                     && descends =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
 
                                 let previous_consumed_rows = limit_state.consumed_rows;
                                 let previous_consumed_total = limit_state.consumed_total;
@@ -4018,7 +4024,7 @@ impl<E: Engine> GroveDb<E> {
                                     && descends_into_empty_aggregate_tree
                                     && descends =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
 
                                 let previous_consumed_rows = limit_state.consumed_rows;
                                 let previous_consumed_total = limit_state.consumed_total;
@@ -4058,7 +4064,7 @@ impl<E: Engine> GroveDb<E> {
                                     && descends_into_empty_aggregate_tree
                                     && descends =>
                             {
-                                let lower_path = path_with(&path, key.as_slice());
+                                let lower_path = path_with(&path, key);
 
                                 let previous_consumed_rows = limit_state.consumed_rows;
                                 let previous_consumed_total = limit_state.consumed_total;
