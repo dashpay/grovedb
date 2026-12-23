@@ -629,9 +629,9 @@ impl<'s> WriteBack<'s> {
         Ok(())
     }
 
-    /// A sync of the segment that write-back is filling failed. Its writer
-    /// is kept, so that every block of it stays readable, and no
-    /// checkpoint is installed in this session any more.
+    /// A sync of the segments failed. The writers of the two segments that
+    /// write-back is filling are kept, so that every block of them stays
+    /// readable, and no checkpoint is installed in this session any more.
     fn fail_segment(&self) {
         let mut files = lock(&self.state.files);
         let writers = [files.segment.take(), files.hot.take()];

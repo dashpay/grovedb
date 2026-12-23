@@ -66,3 +66,37 @@ Longer chains add live bytes (deltas a reader still needs), which a lower cleane
 | 4 | The quarter of the mean that makes a chain young is a guess: a looser or a tighter cut might sort the blocks better | The cut at a half and at an eighth of the mean, by a local build that reads it from the environment (not committed) | 3: 36,961 / 35,263 / 31,700 and 37,005 / 35,347 / 31,790 → a half: 36,997 / 35,735 / 32,051; an eighth: 40,246 / 37,581 / 35,166 | A half sends more of the blocks of chains of middling age to the young segment, where they are not young enough to die together; an eighth leaves more of the young blocks among the others (cleaner block copies 17.8 / 15.8 / 17.0 KB) | no: a quarter stays |
 | 5 | The value log mixes as the segments did: a regrouping of a page whose chain is young appends values that the next regrouping of the page, a few hundred versions later, leaves dead, beside values that live for thousands | Write-back fills a second value-log file with the copies of the regroupings of young chains | 3 (as above) → 38,589 / 36,074 / 32,133 and 38,298 / 36,213 / 31,834 (+1 to +4%) | The value cleaner moved as much as before (2.1 / 3.4 / 2.0 KB, 4.7 / 7.3 / 4.4 values a transition, out of files 40 to 60% dead): the values it moves die by the updates and deletes of their documents, spread evenly, and not by regroupings. The block copies were also up, 16.0 to 16.1 / 14.5 / 14.5 to 14.7 KB, for a reason this profile does not show | no, reverted |
 | 6 | With 3, a trace of where the cleaner's copies come from (a local build that names each victim's writer) says 70% of them are out of the cleaner's own segments, 20% out of the segments of the load, 10% out of write-back's segment of young chains and none out of its other one. The cleaner copies chains whose page is about to get a new base image: a chain ends whole once it has its 8 runs, so a copy of a chain with most of its runs, or behind a newer image, dies soon after the copy, among copies of chains with their life before them, and the cleaner copies the survivors again | The cleaner fills a second segment with the copies of the blocks of chains with at least half the runs `max_chain_deltas` allows, and of the blocks behind a newer base image | 3: 36,961 / 35,263 / 31,700 and 37,005 / 35,347 / 31,790 → 36,110 / 33,259 / 30,648 and 35,758 / 33,252 / 30,701 (two runs): −2.8 / −5.8 / −3.4%. Ratio to RocksDB **0.544 / 0.568 / 0.508**. Size at the phase's end 1,266 / 1,246 / 1,076 and 1,265 / 1,246 / 1,077 MB against 1,261 / 1,247 / 1,075 and 1,261 / 1,249 / 1,084 MB | Cleaner block copies 15.2 / 14.1 / 14.5 → 14.6 / 12.6 / 13.8 KB, checkpoints 4.2 / 3.9 / 4.3 → 3.9 / 3.5 / 4.1 KB; page reads as before. Measured on a fork of the sandbox (the same machine type), the runs of 3 on the sandbox itself | yes |
+| 7 | With 6 the copies come out of the cleaner's segment of chains soon to end (65%), the segments of the load (25%) and write-back's segment of young chains (10%), and none out of its other segment: a tighter cut, three quarters of the runs, might leave a segment that dies more completely | The cut at three quarters of `max_chain_deltas` (6 of 8) instead of half | 6: 36,110 / 33,259 / 30,648 and 35,758 / 33,252 / 30,701 → 35,148 / 33,897 / 30,563 and 35,247 / 33,866 / 30,689: −2.0 / +1.9 / −0.1% | Fewer copies in create (14.0 against 14.6 KB), more in update (13.1 against 12.6 KB): what the tighter cut sends to the other segment dies there instead | no: half stays |
+
+A code review of the whole diff (Claude Opus, `code-review-validator`) found no blocker against the constraints: the on-disk format, what readers are given, root hashes, proofs and `OperationCost` are unchanged; every segment, write-back's two and the cleaner's two, is synced by `SegmentStore::sync` before a table checkpoint that names it is installed; a sync that fails on either writer is handled as before; nothing assumes a single writer; recovery adopts any number of open segments. Its should-fix (a stale sentence of the cleaner's module documentation) and its notes on doc comments that still named one segment are fixed, and the running mean of chain lifetimes is now taken only from blocks that were written.
+
+## Where it stops, and why
+
+Kept: 3 and 6. Same host, paced, 162 MiB, create / update / delete:
+
+| | Physical, B a transition | LigninDB / RocksDB | Size at the phase's end |
+| --- | --- | --- | --- |
+| baseline `42ef7f684` (two runs) | 44,739 / 42,989 / 40,909; 44,698 / 43,734 / 41,864 | 0.677 / 0.734 / 0.678 | 1,261 / 1,252 / 1,075 MB; 1,263 / 1,256 / 1,079 MB |
+| 3 + 6 (two runs) | 36,110 / 33,259 / 30,648; 35,758 / 33,252 / 30,701 | **0.544 / 0.568 / 0.508** | 1,266 / 1,246 / 1,076 MB; 1,265 / 1,246 / 1,077 MB |
+| accept / target | 9,446 / 8,374 / 8,630; 5,879 / 5,212 / 5,371 | 0.143 / 0.089 | |
+
+**The accept is out of reach without a change of format or behavior.** After 3 and 6 the parts are, create / update / delete in KB a transition:
+
+| Part | KB |
+| --- | --- |
+| log (commit groups, page steps) | 3.9 / 3.3 / 2.4 |
+| new blocks | 7.9 / 7.3 / 7.3 |
+| new values | 0.7 / 0.5 / 0.0 |
+| regrouped values | 2.7 / 2.8 / 1.0 |
+| value cleaner | 2.2 / 3.3 / 2.0 |
+| table checkpoints | 3.9 / 3.5 / 4.1 |
+| block cleaner | 14.6 / 12.6 / 13.8 |
+
+The first five alone are 17.4 / 17.2 / 12.7 KB, about 0.26 / 0.29 / 0.21 of RocksDB: with a block cleaner and table checkpoints that wrote nothing at all, the row would still be at about twice the accept. Each of those five is set by something this hillclimb may not change:
+
+- **The new blocks** are mostly base images: a page of 32 KiB gets a new image every 8 delta runs (0.32 consolidations a transition), an image of about 23 KB that LZ4 brings to about 18 KB (Merkle hashes do not compress). Fewer images means longer chains, which the settings measured above show costs 2 to 4% of size on disk (the size row) and more blocks a cold read; smaller images means another page size or another compression, which are the format.
+- **The log** is the commit groups, the cells and hashes each transition changes (`log-format.md`), already 0.17 / 0.16 / 0.11 of RocksDB's log: its encoding is the format.
+- **The values** are written twice by design, once in the commit's group and once in the value log (`value-log-format.md`), and regrouped before a new base image for the locality of the reads of the proofs and scans: fewer regroupings is a trade with the read rows, which this target does not own.
+- **The block cleaner and the table checkpoints** are what holding the segments to 14% dead costs (`CleanerConfig::target_dead_percent`), and a table checkpoint is the whole page table (3 MB at this size) by format. A looser target buys bytes with the size row.
+
+What is left within the rules is small: the last iteration that moved the row moved it 3 to 6%, and the three around it moved it not at all.

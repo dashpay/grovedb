@@ -185,7 +185,7 @@ close answers with one of the two errors below.
 
 | The close answers | What that says |
 | --- | --- |
-| `DbError::Clean` with `CleanerError::SegmentNotDurable` | The cleaner's segment could not be made durable, at the close or in a pass of the cleaner's thread before it. The error names the segment, and has what the device answered as its cause where the cleaner's own call met the refusal: `lignindb::space::out_of_space` then says whether the device was full. |
+| `DbError::Clean` with `CleanerError::SegmentNotDurable` | One of the cleaner's segments could not be made durable, at the close or in a pass of the cleaner's thread before it. The error names the segment, and has what the device answered as its cause where the cleaner's own call met the refusal: `lignindb::space::out_of_space` then says whether the device was full. |
 | `DbError::Flush` with `FlushError::SegmentsNotDurable` | A sync of a segment failed in the session, and the close installed no table checkpoint. The error has no cause. What the device answered was given to the call that met the refusal, or was counted with its text among the errors of the background work (`DbStats::background`), which goes with the handle. |
 
 Both are the state that `Db::reopen` calls `Reopen::SegmentsNotDurable`,

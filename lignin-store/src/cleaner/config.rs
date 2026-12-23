@@ -95,7 +95,7 @@ pub struct CleanerConfig {
     /// are at most this, so the last can take it past
     /// ([module documentation](super#which-files-a-pass-cleans)).
     pub max_pass_bytes: u64,
-    /// The length at which the segment that takes the moved blocks is
+    /// The length at which each segment that takes the moved blocks is
     /// sealed and the next one begun.
     pub segment_len: u64,
     /// The share of dead bytes of the value log, in a hundred, above which

@@ -523,7 +523,7 @@ impl<'s> Cleaner<'s> {
         count(&self.state.counters.segments_retired, 1);
     }
 
-    /// Moves the live blocks of `victims` to the cleaner's segment, in the
+    /// Moves the live blocks of `victims` to the cleaner's segments, in the
     /// order of the victims, until the throttle ends the pass. A victim
     /// that is left with no live block is retired. The first damaged block
     /// it meets is put into `failed`, unless `failed` holds an error
@@ -677,7 +677,8 @@ impl<'s> Cleaner<'s> {
     }
 
     /// Copies the block at `from`, which a link of `page` points to, to
-    /// the cleaner's segment, and points the link at the copy
+    /// the cleaner's segment of chains soon to end if `dying` and to its
+    /// other one if not, and points the link at the copy
     /// (`transactions.md` CL2). If the link is gone by then, because the
     /// block was superseded and trimmed while it was copied, nothing is
     /// switched and the copy is dead (CL4).
@@ -720,8 +721,9 @@ impl<'s> Cleaner<'s> {
         }
     }
 
-    /// Appends one block to the segment that takes the moved blocks, and
-    /// starts a segment first if there is none or the one there is is
+    /// Appends one block to the segment that takes the moved blocks of
+    /// chains soon to end if `dying`, or to the one that takes the others,
+    /// and starts a segment first if there is none or the one there is is
     /// full.
     fn append(
         &self,
@@ -904,7 +906,7 @@ impl<'s> Cleaner<'s> {
         failed.map_or(Ok(kept), |error| Err(error.into()))
     }
 
-    /// What a session does with the cleaner before it ends: the segment
+    /// What a session does with the cleaner before it ends: the segments
     /// and the value-log file that took the copies are closed. Call it
     /// once the background loop has returned ([`Self::stop`]) and before
     /// write-back's own [`WriteBack::finish`], whose manifest then names
