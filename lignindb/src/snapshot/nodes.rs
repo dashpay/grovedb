@@ -45,7 +45,7 @@ fn child_keys(
     for side in [Side::Left, Side::Right] {
         let key = children.slot(side);
         if let Some(link) = node.node().link(side) {
-            let child = reader.node(link.child, buffers)?;
+            let child = reader.node_near(node, link.child, buffers)?;
             let child = child.node();
             key.extend_from_slice(child.key());
             children.found_at(side, child.handle());
