@@ -311,6 +311,7 @@ impl Add for OperationCost {
 }
 
 impl AddAssign for OperationCost {
+    #[inline]
     fn add_assign(&mut self, rhs: Self) {
         self.seek_count = self.seek_count.saturating_add(rhs.seek_count);
         self.storage_cost += rhs.storage_cost;
