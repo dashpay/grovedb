@@ -186,7 +186,7 @@ use grovedb_element::ElementType;
 use grovedb_storage::Error as StorageError;
 use grovedb_version::version::GroveVersion;
 
-use self::access::{Access, Child, Location, NodeKey, StoredLink, StoredNode};
+use self::access::{Access, Child, Location, NodeKey, StoredLink, StoredNode, StoredParts};
 pub use self::feature::{aggregate_bytes, feature_bytes};
 pub use self::{
     access::{LigninEntryRefused, LigninWriter},
@@ -441,7 +441,7 @@ pub fn kept_root_key(subtree: &[u8; 32]) -> Vec<u8> {
 /// The record length of a stored node: the bytes Merk's own record of it
 /// takes (`cost-model.md` N1). It is measured from the cell alone: a link
 /// holds the length of its child's key.
-fn record_len(node: &StoredNode) -> Result<usize, Error> {
+fn record_len(node: &StoredParts) -> Result<usize, Error> {
     if let Some(record) = &node.record {
         return Ok(record.len());
     }
@@ -852,7 +852,7 @@ impl<'db> LigninNodeStore<'db> {
         walked: bool,
     ) -> CostResult<Option<StoredNode>, Error> {
         self.charged(self.load(key, with_value, walked).and_then(|node| {
-            let len = node.as_ref().map(record_len).transpose()?;
+            let len = node.as_deref().map(record_len).transpose()?;
             Ok((node, len))
         }))
     }
@@ -1061,17 +1061,16 @@ impl<'db> NodeStore<'db> for LigninNodeStore<'db> {
 
     fn get_node_for_read(&self, key: &[u8]) -> CostResult<Option<TreeNodeInner>, Error> {
         self.read(key, true, false)
-            .map_ok(|node| match node {
-                None => Ok(None),
-                Some(StoredNode {
-                    record: Some(record),
-                    ..
-                }) => {
+            .map_ok(|node| {
+                let Some(mut node) = node else {
+                    return Ok(None);
+                };
+                if let Some(record) = node.record.take() {
                     let mut inner = TreeNode::decode_raw_for_read(&record)?;
                     inner.marks.from_flat_record = true;
-                    Ok(Some(inner))
+                    return Ok(Some(inner));
                 }
-                Some(node) => node_inner(Vec::new(), node).map(Some),
+                node_inner(Vec::new(), node).map(Some)
             })
             .flatten()
     }
@@ -1106,7 +1105,7 @@ impl<'db> NodeStore<'db> for LigninNodeStore<'db> {
     fn has_node(&self, key: &[u8]) -> CostResult<bool, Error> {
         let prefix = &self.held.subtree.prefix;
         let node = self.held.access.node(prefix, key, self.hint(key), false);
-        let len = node.and_then(|node| node.as_ref().map(record_len).transpose());
+        let len = node.and_then(|node| node.as_deref().map(record_len).transpose());
         self.charged(len.map(|len| (len.is_some(), len)))
     }
 
