@@ -650,6 +650,8 @@ pub(crate) struct TreePages<'s> {
     stats: Option<&'s Stats>,
     /// The cells shown since the pages last changed.
     walked: Walked,
+    /// The pages made since they were last taken ([`Self::take_made`]).
+    made: Vec<PageId>,
 }
 
 impl<'s> TreePages<'s> {
@@ -678,6 +680,7 @@ impl<'s> TreePages<'s> {
             buffers: LoadBuffers::new(),
             stats: None,
             walked: Walked::default(),
+            made: Vec::new(),
         }
     }
 
@@ -703,6 +706,12 @@ impl<'s> TreePages<'s> {
     /// The cells these pages showed since they last changed.
     pub(crate) fn walked(&self) -> &Walked {
         &self.walked
+    }
+
+    /// The ids of the pages made since this was last asked, each under
+    /// which a page that a commit freed before can be made anew.
+    pub(crate) fn take_made(&mut self) -> std::vec::Drain<'_, PageId> {
+        self.made.drain(..)
     }
 
     /// How many private copies the transaction holds: of pages it changed,
@@ -955,6 +964,7 @@ impl Pages for TreePages<'_> {
         self.walked.forget();
         let pages = |error: TxnError| error.into_pages();
         let page = self.ids.allocate().map_err(|error| pages(error.into()))?;
+        self.made.push(page);
         let frame = match self.pool.new_private(self.owner, page) {
             Ok(frame) => frame,
             Err(error) => {

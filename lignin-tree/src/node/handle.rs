@@ -191,6 +191,14 @@ impl NodeHandle {
     pub const fn lease(&self) -> Lease {
         self.lease
     }
+
+    /// The same name under `lease`: for a holder that vouches that the
+    /// pages read under `lease` are the pages this handle was issued for,
+    /// as a transaction's are those of the commit before it, where no
+    /// commit came between.
+    pub const fn under(self, lease: Lease) -> Self {
+        Self { lease, ..self }
+    }
 }
 
 impl fmt::Display for NodeHandle {

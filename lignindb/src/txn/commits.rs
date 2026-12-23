@@ -8,8 +8,9 @@ use std::{
 };
 
 use lignin_format::CommitVersion;
+use lignin_tree::node::Lease;
 
-use super::{key::KeySet, reads::KEPT_COMMITS};
+use super::{key::KeySet, places::Places, reads::KEPT_COMMITS};
 
 /// The key sets of the newest commits of one database, for as long as an
 /// open write transaction has still to compare its write set with them
@@ -59,6 +60,10 @@ use super::{key::KeySet, reads::KEPT_COMMITS};
 /// runs no operation.
 pub struct Commits {
     inner: Mutex<Inner>,
+    /// Where the transaction of the newest commit that left one saw the
+    /// nodes it asked for by their keys, as of the version it published
+    /// ([`Self::hand_over`]).
+    handed: Mutex<Option<(CommitVersion, Lease, Places)>>,
 }
 
 struct Inner {
@@ -117,6 +122,30 @@ impl Commits {
                 newest: latest,
                 watchers: Vec::new(),
             }),
+            handed: Mutex::new(None),
+        }
+    }
+
+    /// Keeps `places`, the table of a transaction whose commit published
+    /// `version` and whose frames were read under `lease` last, for the
+    /// next transaction whose first read is of that version
+    /// ([`Self::take_handed`]). The committer calls this under the commit
+    /// lock, once the version is published.
+    pub(crate) fn hand_over(&self, version: CommitVersion, lease: Lease, places: Places) {
+        let mut handed = self.handed.lock().unwrap_or_else(PoisonError::into_inner);
+        *handed = Some((version, lease, places));
+    }
+
+    /// The table that the commit of `version` handed over, with the lease
+    /// it was handed over with, if that is the newest that one was handed
+    /// over by and no transaction took it yet.
+    pub(crate) fn take_handed(&self, version: CommitVersion) -> Option<(Lease, Places)> {
+        let mut handed = self.handed.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*handed {
+            Some((at, ..)) if *at == version => {
+                handed.take().map(|(_, lease, places)| (lease, places))
+            }
+            _ => None,
         }
     }
 
