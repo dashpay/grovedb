@@ -14,7 +14,9 @@
 //! wait is in no time row. What the engine's other threads ran in it is in
 //! the turn's CPU ([`Turn::background_cpu_us`]), and its length is
 //! [`Turn::drain_seconds`]. What a process ran between its turns is
-//! measured too ([`Turn::cpu_between_us`]): work that escaped the wait.
+//! measured too ([`Turn::cpu_between_us`]): work that escaped the wait. It
+//! is in the row of the engine's CPU, and a table gives its share of that
+//! time for each phase.
 //!
 //! **What is compared.** A group gives two ratios of LigninDB to RocksDB,
 //! each of two turns side by side, and for each engine one ratio of its two
@@ -684,7 +686,7 @@ pub const MEASURES: &[Measure] = &[
         a_block(turn, Some(turn.cycles? + turn.commit_cycles?))
     }),
     total("CPU, every thread", |turn| {
-        Some(turn.thread_cpu_us? + turn.background_cpu_us)
+        Some(turn.thread_cpu_us? + turn.background_cpu_us + turn.cpu_between_us)
     }),
     total("bytes logged", |turn| {
         (turn.blocks > 0).then_some(turn.logged_bytes as f64)
@@ -757,10 +759,25 @@ impl Sitting {
             .collect()
     }
 
-    /// The CPU an engine's process used between its turns, over the time it
-    /// stood there: what escaped the wait at a turn's end.
-    pub fn leaked(&self, engine: &str) -> f64 {
-        let of_engine = || self.turns.iter().filter(|turn| turn.engine == engine);
+    /// The turns of `engine` in `phase`.
+    fn of_engine<'a>(&'a self, phase: &'a str, engine: &'a str) -> impl Iterator<Item = &'a Turn> {
+        (self.turns.iter()).filter(move |turn| turn.engine == engine && turn.phase == phase)
+    }
+
+    /// The storage reads the kernel counted for the cgroup of `engine`, for
+    /// one transition or read of `phase`; none where it counts none.
+    pub fn storage_reads(&self, phase: &str, engine: &str) -> Option<f64> {
+        let reads: Option<u64> = (self.of_engine(phase, engine))
+            .map(|turn| turn.reads.device_reads)
+            .sum();
+        let units: u64 = self.of_engine(phase, engine).map(|turn| turn.units).sum();
+        (units > 0).then(|| reads.map(|reads| reads as f64 / units as f64))?
+    }
+
+    /// The CPU the process of `engine` used before its turns of `phase`, over
+    /// the time it stood there: what escaped the wait at a turn's end.
+    pub fn leaked(&self, phase: &str, engine: &str) -> f64 {
+        let of_engine = || self.of_engine(phase, engine);
         let stood: f64 = of_engine().map(|turn| turn.between_us).sum();
         of_engine().map(|turn| turn.cpu_between_us).sum::<f64>() / stood.max(1.0)
     }
@@ -774,9 +791,17 @@ pub fn table(sitting: &Sitting) -> String {
         "{second} over {first}; bar {BAR}, 95% intervals; drop rule {:?}\n",
         sitting.drop_rule
     );
-    for engine in &sitting.engines {
-        let share = sitting.leaked(engine) * 100.0;
-        let _ = writeln!(out, "{engine}: {share:.2}% of a CPU between its turns");
+    for phase in &sitting.plan {
+        for engine in &sitting.engines {
+            let share = sitting.leaked(&phase.phase, engine) * 100.0;
+            let reads = sitting.storage_reads(&phase.phase, engine);
+            let _ = writeln!(
+                out,
+                "{:<18} {engine:<9} {} storage reads a unit, {share:.2}% of a CPU between turns",
+                phase.phase,
+                reads.map_or("no count of".to_string(), |reads| format!("{reads:.3}")),
+            );
+        }
     }
     let strain = |read: fn(&Strain) -> Option<f64>| {
         let mut seen: Vec<f64> = (sitting.turns.iter())
@@ -987,7 +1012,9 @@ mod tests {
     #[test]
     fn what_a_process_ran_between_its_turns_is_a_share_of_that_time() {
         let mut all = sitting(1, 1.0, |_| 1.0);
+        assert_eq!(all.storage_reads("create", "rocksdb"), None);
         for turn in &mut all.turns {
+            turn.reads.device_reads = Some(50);
             turn.between_us = 1_000.0;
             turn.cpu_between_us = if turn.engine == "lignindb" {
                 250.0
@@ -995,8 +1022,12 @@ mod tests {
                 0.0
             };
         }
-        assert_eq!((all.leaked("rocksdb"), all.leaked("lignindb")), (0.0, 0.25));
-        assert!(table(&all).contains("lignindb: 25.00% of a CPU between its turns"));
+        assert_eq!(all.leaked("create", "rocksdb"), 0.0);
+        assert_eq!(all.leaked("create", "lignindb"), 0.25);
+        assert_eq!(all.storage_reads("create", "lignindb"), Some(2.5));
+        assert_eq!(all.storage_reads("churn", "lignindb"), None);
+        let said = "2.500 storage reads a unit, 25.00% of a CPU between turns";
+        assert!(table(&all).contains(said), "{}", table(&all));
     }
 
     #[test]

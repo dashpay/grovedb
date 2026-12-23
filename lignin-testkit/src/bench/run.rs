@@ -1305,8 +1305,14 @@ fn rewarm<E: Engine>(
     settings: &Settings,
     grove_version: &GroveVersion,
 ) -> Result<(), BenchError> {
+    read_every_file(engine.dir())?;
+    warm_up(engine, reads, settings, grove_version)
+}
+
+/// Reads every file under `dir` once, which brings it into the page cache.
+fn read_every_file(dir: &Path) -> Result<(), BenchError> {
     let io = |error| BenchError::io("warming the database", error);
-    for path in machine::files_under(engine.dir()).map_err(io)? {
+    for path in machine::files_under(dir).map_err(io)? {
         // The engine deletes files in the background, between listing and opening.
         match std::fs::File::open(&path) {
             Ok(mut file) => {
@@ -1316,7 +1322,7 @@ fn rewarm<E: Engine>(
             Err(error) => return Err(io(error)),
         }
     }
-    warm_up(engine, reads, settings, grove_version)
+    Ok(())
 }
 
 /// The untimed reads before timed warm ones.
@@ -1648,6 +1654,9 @@ fn with_copy<E: Engine, T>(
     }
     machine::copy_tree(&kept, &dir)
         .map_err(|error| BenchError::io("copying the kept database", error))?;
+    // A file system that copies by sharing blocks reads nothing, and the
+    // copy would be read from storage while it is measured.
+    read_every_file(&dir)?;
     let result = work(&dir);
     if settings.keep {
         return result;
