@@ -907,3 +907,6 @@ impl Pages for TreePages<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
