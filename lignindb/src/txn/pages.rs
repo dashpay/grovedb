@@ -8,7 +8,8 @@ use std::{
 
 use lignin_format::{
     delta::{Delta, DeltaRun, DeltaRunWriter},
-    tree_page::{CellValue, HashField, Side},
+    tree_page::{CellValue, HashField, Side, TreeCell},
+    value_log::ValuePointer,
     CellAddress, CommitVersion, PageId, PageSize, SlotId,
 };
 use lignin_store::{
@@ -408,17 +409,19 @@ enum Place {
     Cell { len: usize, place: usize },
 }
 
-/// Bytes of a record before its fields: the kind and the slot.
-const RECORD_HEADER_LEN: usize = 3;
-/// Bytes of a cell record before the cell: the header and the length.
+/// Bytes of a record before its fields: the kind and the slot
+/// (`page-delta.md` 2.2).
+const RECORD_HEADER_LEN: usize = 1 + SlotId::ENCODED_LEN;
+/// Bytes of a cell record before the cell: the header and the cell's
+/// length, a `u16`.
 const CELL_RECORD_HEADER_LEN: usize = RECORD_HEADER_LEN + 2;
-/// The flag of a cell whose value is out of line (`tree-page.md` 2.3).
-const OUT_OF_LINE: u8 = 1 << 2;
-/// Where a cell holds the length of its value.
+/// Where a cell holds the length of its value, a `u32` (`tree-page.md`
+/// 2.3). [`RunSink`] checks it against the length the cell decodes to.
 const CELL_VALUE_LEN_AT: usize = 4;
-/// Bytes of the place of a value in a cell, and in a value record.
-const CELL_PLACE_LEN: usize = 12;
-const RECORD_PLACE_LEN: usize = 16;
+/// Bytes of the place of a value out of line at the end of its cell, and
+/// in a value record.
+const CELL_PLACE_LEN: usize = TreeCell::VALUE_LOCATION_LEN;
+const RECORD_PLACE_LEN: usize = ValuePointer::ENCODED_LEN;
 
 impl Merges {
     fn clear(&mut self) {
@@ -472,14 +475,16 @@ impl ChangeSink for RunSink<'_> {
             .encode_into(self.run)
             .expect("a record that a page took is one a run takes");
         match *change {
-            Delta::Insert { slot, .. } | Delta::Replace { slot, .. } => {
-                let cell = start + CELL_RECORD_HEADER_LEN;
-                if self.run[cell] & OUT_OF_LINE != 0 {
-                    let place = Place::Cell {
-                        len: cell + CELL_VALUE_LEN_AT,
-                        place: self.run.len() - CELL_PLACE_LEN,
-                    };
-                    self.merges.places.insert(slot, place);
+            Delta::Insert { slot, cell } | Delta::Replace { slot, cell } => {
+                if cell.value_place().is_some() {
+                    let len = start + CELL_RECORD_HEADER_LEN + CELL_VALUE_LEN_AT;
+                    debug_assert_eq!(
+                        self.run[len..len + 4],
+                        cell.value_len().to_le_bytes(),
+                        "the length of the value is where the cell's layout has it"
+                    );
+                    let place = self.run.len() - CELL_PLACE_LEN;
+                    self.merges.places.insert(slot, Place::Cell { len, place });
                 }
             }
             Delta::Value {

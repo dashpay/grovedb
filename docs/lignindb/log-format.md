@@ -646,9 +646,12 @@ the holds are back, no value-log file is deleted.
 A file that several pending values name, of one cell that was carried twice
 or of several cells, is held until the last of them has ended.
 
-A read of a named pending value is not answered from the frame, as FL7
-says of a new value: the frame has the name, and the bytes are read from
-the value log, with the owner the record gives.
+A read through the name goes to the value log, with the owner the record
+gives: the record holds no bytes. A store that keeps the bytes of a named
+value with its frame, as FL7 says of a new value, answers its readers from
+the frame and reads through the name only where a frame has no bytes
+(below: the store keeps them, and only recovery and write-back read
+through a name).
 
 **What is not taken:** keeping the old pointer counted until the placing,
 which would then be a move of the value (section 7). The counts would keep
