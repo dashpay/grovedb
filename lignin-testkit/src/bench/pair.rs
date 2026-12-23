@@ -54,7 +54,8 @@ const RESAMPLES: usize = 10_000;
 /// What the machine was doing over a turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Strain {
-    /// The one-minute load average at the turn's end over the logical CPUs.
+    /// The one-minute load average at the turn's end over the machine's
+    /// logical CPUs, however few of them the process may run on.
     pub load_per_cpu: Option<f64>,
     /// The share of the turn in which some task waited for a CPU
     /// (`/proc/pressure/cpu`, `some`).
@@ -123,6 +124,7 @@ struct Machine {
     cpu_waited: Option<u64>,
     io_waited: Option<u64>,
     stat: Option<(u64, u64)>,
+    cpus: Option<usize>,
 }
 
 /// The `total` of the `some` line of a pressure file, µs.
@@ -141,14 +143,26 @@ fn stolen_of_all(text: &str) -> Option<(u64, u64)> {
     Some((*ticks.get(7)?, ticks.iter().sum()))
 }
 
+/// The CPUs `/proc/stat` lists: the machine's, where
+/// `available_parallelism` gives those this process may run on.
+fn listed_cpus(text: &str) -> Option<usize> {
+    let of_one = |line: &&str| {
+        (line.strip_prefix("cpu"))
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    Some(text.lines().filter(of_one).count()).filter(|cpus| *cpus > 0)
+}
+
 impl Machine {
     fn now() -> Machine {
         let read = |path: &str| std::fs::read_to_string(path).ok();
+        let stat = read("/proc/stat");
         Machine {
             at: Instant::now(),
             cpu_waited: read("/proc/pressure/cpu").and_then(|text| some_total(&text)),
             io_waited: read("/proc/pressure/io").and_then(|text| some_total(&text)),
-            stat: read("/proc/stat").and_then(|text| stolen_of_all(&text)),
+            stat: stat.as_deref().and_then(stolen_of_all),
+            cpus: stat.as_deref().and_then(listed_cpus),
         }
     }
 
@@ -157,9 +171,9 @@ impl Machine {
         let share = |now: Option<u64>, then: Option<u64>| {
             Some((now?.saturating_sub(then?) as f64 / elapsed).min(1.0))
         };
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from) as f64;
         Strain {
-            load_per_cpu: machine::load_average().map(|load| load[0] / cpus),
+            load_per_cpu: (machine::load_average().zip(self.cpus))
+                .map(|(load, cpus)| load[0] / cpus as f64),
             cpu_pressure: share(self.cpu_waited, earlier.cpu_waited),
             io_pressure: share(self.io_waited, earlier.io_waited),
             steal: self.stat.zip(earlier.stat).map(|(now, then)| {
@@ -725,6 +739,16 @@ pub fn table(sitting: &Sitting) -> String {
         "phase", "measure", "ratio", "interval", first, second, "floor", "groups"
     );
     let interval = |one: &Estimate| format!("{:.3} to {:.3}", one.low, one.high);
+    for phase in &sitting.plan {
+        let (groups, dropped) = sitting.groups(&phase.phase);
+        if groups.is_empty() {
+            let _ = writeln!(
+                out,
+                "{:<18} no row: the rule dropped all {dropped} groups",
+                phase.phase
+            );
+        }
+    }
     for row in sitting.rows() {
         let _ = writeln!(
             out,
@@ -854,6 +878,14 @@ mod tests {
         let row = wall(&all);
         assert_eq!((row.groups, row.dropped), (10, 2));
         assert!(table(&all).contains(" 10 -2 "), "{}", table(&all));
+        assert!(!table(&all).contains("no row"));
+        // A phase with nothing left says so.
+        all.drop_rule.load_per_cpu = Some(-1.0);
+        all.turns
+            .iter_mut()
+            .for_each(|turn| turn.strain.load_per_cpu = Some(0.0));
+        let said = "no row: the rule dropped all 12 groups";
+        assert!(table(&all).contains(said), "{}", table(&all));
     }
 
     #[test]
@@ -892,17 +924,25 @@ mod tests {
         let stat = "cpu  10 1 5 100 4 0 0 30 7 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n";
         assert_eq!(stolen_of_all(stat), Some((30, 150)));
         assert_eq!(stolen_of_all("cpu 1 2"), None);
+        assert_eq!(listed_cpus(stat), Some(1));
+        assert_eq!(
+            listed_cpus("cpu  1 2\ncpu0 1\ncpu11 1\ncpufreq 1\n"),
+            Some(2)
+        );
+        assert_eq!(listed_cpus(""), None);
         let earlier = Machine {
             at: Instant::now(),
             cpu_waited: Some(100),
             io_waited: None,
             stat: Some((10, 100)),
+            cpus: Some(2),
         };
         let later = Machine {
             at: earlier.at + std::time::Duration::from_micros(1_000),
             cpu_waited: Some(600),
             io_waited: Some(5),
             stat: Some((30, 200)),
+            cpus: Some(2),
         };
         let strain = later.since(&earlier);
         assert_eq!(strain.cpu_pressure, Some(0.5));
