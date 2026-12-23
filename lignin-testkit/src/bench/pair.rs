@@ -11,16 +11,17 @@
 //! **How a turn ends.** A worker ends its turn by waiting until its own
 //! engine's background work is idle, and only then answers, so the other
 //! engine's turn begins with none of it left that the engine tells of. The
-//! wait is in no time row. Its CPU is in the turn's, as is that of every
-//! other thread of the process ([`Turn::process_cpu_us`]), and its length
-//! is [`Turn::drain_seconds`]. What a process ran between its turns is
+//! wait is in no time row. What the engine's other threads ran in it is in
+//! the turn's CPU ([`Turn::background_cpu_us`]), and its length is
+//! [`Turn::drain_seconds`]. What a process ran between its turns is
 //! measured too ([`Turn::cpu_between_us`]): work that escaped the wait.
 //!
 //! **What is compared.** A group gives two ratios of LigninDB to RocksDB,
 //! each of two turns side by side, and for each engine one ratio of its two
 //! turns in the group: its control, an unchanged build against itself in
-//! the same rotation. A row is the median of the ratios, with a 95%
-//! interval from resampling whole groups ([`Estimate`]). A row whose
+//! the same rotation. A row is the median of the ratios, or for work that
+//! comes seldom the ratio of the sums ([`Reading`]), with a 95% interval
+//! from resampling whole groups ([`Estimate`]). A row whose
 //! controls cannot tell a difference of the size the bar asks for is "not
 //! resolved" ([`Verdict`]).
 //!
@@ -96,6 +97,10 @@ pub struct Turn {
     pub commit_cycles: Option<u64>,
     /// CPU of the measuring thread over the applies and commits, or reads.
     pub thread_cpu_us: Option<f64>,
+    /// CPU of the process's other threads, the engine's background ones,
+    /// from the turn's start to the end of its wait; under `--perf` also of
+    /// the harness's threads that read `perf`'s replies.
+    pub background_cpu_us: f64,
     /// CPU of every thread of the process from the turn's start to the end
     /// of its wait, the harness's own work among them.
     pub process_cpu_us: f64,
@@ -271,6 +276,7 @@ pub fn worker<E: Engine>(
             turn.commit_cycles = commits.perf.and_then(|counts| counts.cycles);
             turn.thread_cpu_us = (units.cpu_ns.zip(commits.cpu_ns))
                 .map(|(units, commits)| (units + commits) as f64 / 1e3);
+            turn.background_cpu_us = done.other_threads_cpu_ns as f64 / 1e3;
             turn.logged_bytes = done.totals.counters.log_bytes;
             turn.physical_bytes = done.totals.counters.physical_bytes();
             turn.size_bytes = done.size_at_end;
@@ -468,23 +474,20 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 impl Estimate {
-    /// The estimate of `groups`, the ratios of each group together: whole
-    /// groups are drawn again, since the ratios of one share its moment.
-    /// None for no ratio.
-    pub fn of(groups: &[Vec<f64>]) -> Option<Estimate> {
-        let mut all: Vec<f64> = groups.iter().flatten().copied().collect();
-        if all.is_empty() {
+    /// The estimate of `groups`: whole groups are drawn again, since the
+    /// turns of one share its moment. None for no group.
+    fn of(reading: Reading, groups: &[Shares]) -> Option<Estimate> {
+        if groups.is_empty() {
             return None;
         }
-        let ratio = median(&mut all);
+        let ratio = ratio_of(reading, &groups.iter().collect::<Vec<_>>());
         let mut rng = Rng::new(0x9A12);
         let mut medians: Vec<f64> = (0..RESAMPLES)
             .map(|_| {
-                let mut drawn: Vec<f64> = (0..groups.len())
-                    .flat_map(|_| &groups[rng.below(groups.len() as u64) as usize])
-                    .copied()
+                let drawn: Vec<&Shares> = (0..groups.len())
+                    .map(|_| &groups[rng.below(groups.len() as u64) as usize])
                     .collect();
-                median(&mut drawn)
+                ratio_of(reading, &drawn)
             })
             .collect();
         medians.sort_by(f64::total_cmp);
@@ -534,6 +537,23 @@ impl std::fmt::Display for Verdict {
             Verdict::Behind => "behind",
             Verdict::NotResolved => "not resolved",
         })
+    }
+}
+
+/// The ratios of one group, or with [`Reading::Total`] its two sums.
+type Shares = Vec<(f64, f64)>;
+
+/// The ratio over the drawn `groups`.
+fn ratio_of(reading: Reading, groups: &[&Shares]) -> f64 {
+    let shares = groups.iter().flat_map(|group| group.iter());
+    match reading {
+        Reading::Paired => {
+            median(&mut shares.map(|(over, under)| over / under).collect::<Vec<_>>())
+        }
+        Reading::Total => {
+            let (over, under) = shares.fold((0.0, 0.0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+            over / under
+        }
     }
 }
 
@@ -590,30 +610,67 @@ fn middle(values: &[f64]) -> Option<f64> {
     (!values.is_empty()).then(|| median(&mut values.to_vec()))
 }
 
-/// A measure of a turn.
-type Measure = (&'static str, fn(&Turn) -> Option<f64>);
+/// How the turns of a sitting make one ratio of a measure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// The median of the ratios of turns side by side: for what every turn
+    /// has its share of.
+    Paired,
+    /// One engine's sum over the other's, whole groups resampled: for work
+    /// that comes seldom and much at once, as a compaction does, of which a
+    /// median tells nothing.
+    Total,
+}
+
+/// A measure: its name, how it is read, and what it is of one turn.
+#[derive(Clone, Copy)]
+pub struct Measure {
+    /// The name in a table.
+    pub name: &'static str,
+    /// How the turns make a ratio.
+    pub reading: Reading,
+    value: fn(&Turn) -> Option<f64>,
+}
+
+const fn paired(name: &'static str, value: fn(&Turn) -> Option<f64>) -> Measure {
+    Measure {
+        name,
+        reading: Reading::Paired,
+        value,
+    }
+}
+
+const fn total(name: &'static str, value: fn(&Turn) -> Option<f64>) -> Measure {
+    Measure {
+        name,
+        reading: Reading::Total,
+        value,
+    }
+}
+
+/// `count` of a turn's commits over its blocks, for a turn that has any.
+fn a_block(turn: &Turn, count: Option<u64>) -> Option<f64> {
+    (turn.blocks > 0).then_some(())?;
+    Some(count? as f64 / turn.blocks as f64)
+}
 
 /// What a turn is read for. The whole block is the sum of its applies and
 /// its commit, block by block.
 pub const MEASURES: &[Measure] = &[
-    ("wall, median", |turn| middle(&turn.unit_us)),
-    ("wall, mean", |turn| mean(&turn.unit_us)),
-    ("cycles", |turn| {
+    paired("wall, median", |turn| middle(&turn.unit_us)),
+    paired("wall, mean", |turn| mean(&turn.unit_us)),
+    paired("cycles", |turn| {
         Some(turn.cycles? as f64 / turn.units as f64)
     }),
-    ("instructions", |turn| {
+    paired("instructions", |turn| {
         Some(turn.instructions? as f64 / turn.units as f64)
     }),
-    ("commit wall, median", |turn| middle(&turn.commit_us)),
-    ("commit cycles", |turn| {
-        (turn.blocks > 0).then_some(())?;
-        Some(turn.commit_cycles? as f64 / turn.blocks as f64)
+    paired("commit wall, median", |turn| middle(&turn.commit_us)),
+    paired("commit cycles", |turn| a_block(turn, turn.commit_cycles)),
+    paired("commit instructions", |turn| {
+        a_block(turn, turn.commit_instructions)
     }),
-    ("commit instructions", |turn| {
-        (turn.blocks > 0).then_some(())?;
-        Some(turn.commit_instructions? as f64 / turn.blocks as f64)
-    }),
-    ("whole block wall, median", |turn| {
+    paired("whole block wall, median", |turn| {
         (turn.blocks > 0).then_some(())?;
         let applied = turn.units as f64 / turn.blocks as f64;
         let blocks = turn.unit_us.iter().zip(&turn.commit_us);
@@ -623,12 +680,17 @@ pub const MEASURES: &[Measure] = &[
                 .collect::<Vec<_>>(),
         )
     }),
-    ("whole block cycles", |turn| {
-        (turn.blocks > 0).then_some(())?;
-        Some((turn.cycles? + turn.commit_cycles?) as f64 / turn.blocks as f64)
+    paired("whole block cycles", |turn| {
+        a_block(turn, Some(turn.cycles? + turn.commit_cycles?))
     }),
-    ("CPU of all threads", |turn| {
-        Some(turn.process_cpu_us / turn.units as f64)
+    total("CPU, every thread", |turn| {
+        Some(turn.thread_cpu_us? + turn.background_cpu_us)
+    }),
+    total("bytes logged", |turn| {
+        (turn.blocks > 0).then_some(turn.logged_bytes as f64)
+    }),
+    total("physical bytes", |turn| {
+        (turn.blocks > 0).then_some(turn.physical_bytes as f64)
     }),
 ];
 
@@ -658,7 +720,7 @@ impl Sitting {
             let mut of_engine = [Vec::new(), Vec::new()];
             for turn in group {
                 let engine = self.engines.iter().position(|name| *name == turn.engine)?;
-                of_engine[engine].push((measure.1)(turn).filter(|value| *value > 0.0)?);
+                of_engine[engine].push((measure.value)(turn).filter(|value| *value > 0.0)?);
             }
             let [first, second] = of_engine;
             if first.len() != 2 || second.len() != 2 {
@@ -666,19 +728,22 @@ impl Sitting {
             }
             // The order is a palindrome: each engine's n-th turn stands
             // beside the other's n-th.
-            ratios.push(vec![second[0] / first[0], second[1] / first[1]]);
+            ratios.push(vec![(second[0], first[0]), (second[1], first[1])]);
             // The later turn over the earlier in two groups, the other way
             // about in the next two, so that a load that only grows moves a
             // control to neither side.
             let swapped = group[0].group / 2 % 2;
-            controls[0].push(vec![first[1 - swapped] / first[swapped]]);
-            controls[1].push(vec![second[1 - swapped] / second[swapped]]);
+            controls[0].push(vec![(first[1 - swapped], first[swapped])]);
+            controls[1].push(vec![(second[1 - swapped], second[swapped])]);
         }
         Some(PairedRow {
             phase: phase.to_string(),
-            measure: measure.0,
-            ratio: Estimate::of(&ratios)?,
-            controls: [Estimate::of(&controls[0])?, Estimate::of(&controls[1])?],
+            measure: measure.name,
+            ratio: Estimate::of(measure.reading, &ratios)?,
+            controls: [
+                Estimate::of(measure.reading, &controls[0])?,
+                Estimate::of(measure.reading, &controls[1])?,
+            ],
             groups: groups.len(),
             dropped,
         })
@@ -888,11 +953,29 @@ mod tests {
         assert!(table(&all).contains(said), "{}", table(&all));
     }
 
+    /// A compaction in one turn of twelve groups is most of what RocksDB
+    /// wrote: the sums hold it, and a median would not.
+    #[test]
+    fn work_that_comes_seldom_is_read_from_the_sums() {
+        let mut all = sitting(12, 1.0, |_| 1.0);
+        for turn in &mut all.turns {
+            turn.physical_bytes = 100;
+        }
+        let rocksdb = (all.turns.iter_mut()).find(|turn| turn.engine == "rocksdb");
+        rocksdb.unwrap().physical_bytes = 2_500;
+        let physical = MEASURES.iter().find(|one| one.name == "physical bytes");
+        let row = all.row("create", physical.unwrap()).unwrap();
+        assert_eq!(row.ratio.ratio, 0.5);
+        assert!(row.ratio.low < 0.5 && row.ratio.high == 1.0, "{row:?}");
+        // What one turn decides is not resolved.
+        assert_eq!(row.verdict(), Verdict::NotResolved);
+    }
+
     #[test]
     fn the_whole_block_is_its_applies_and_its_commit() {
         let row = |name: &str| {
-            let measure = MEASURES.iter().find(|one| one.0 == name).unwrap();
-            (measure.1)(&sitting(1, 1.0, |_| 1.0).turns[0])
+            let measure = MEASURES.iter().find(|one| one.name == name).unwrap();
+            (measure.value)(&sitting(1, 1.0, |_| 1.0).turns[0])
         };
         assert_eq!(row("whole block wall, median"), Some(100.0 * 20.0 + 500.0));
         assert_eq!(row("cycles"), Some(5_000.0));

@@ -502,7 +502,7 @@ pub(super) struct PhaseRun {
     /// Nanoseconds the process's threads other than the measuring one ran
     /// from the phase's first block to the end of the background work it
     /// set off.
-    other_threads_cpu_ns: u64,
+    pub(super) other_threads_cpu_ns: u64,
     /// The counters and the details as the reading that ended the phase
     /// gave them, from which a span that follows the phase is counted.
     ended: (Counters, Vec<Detail>),

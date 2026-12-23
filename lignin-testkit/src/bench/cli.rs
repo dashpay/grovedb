@@ -280,6 +280,11 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
     if plan.is_empty() {
         return refused("`pair` needs --plan PHASE:UNITS:GROUPS".to_string());
     }
+    let deletes = plan.iter().position(|phase| phase.phase == "delete");
+    if deletes.is_some_and(|at| plan[at..].iter().any(|phase| pair::is_read(&phase.phase))) {
+        // The reads ask for any document of the load.
+        return refused("a plan reads before it deletes".to_string());
+    }
     let mut last = 0;
     for (at, (name, option)) in WRITES.iter().enumerate() {
         let mut of_phase = (0..plan.len()).filter(|index| plan[*index].phase == *name);
@@ -813,6 +818,10 @@ mod tests {
             (
                 "--out s --plan create:20:1 --creates 20",
                 "--creates: the plan says how much is written",
+            ),
+            (
+                "--out s --plan delete:20:1 --plan point_get:1:1",
+                "a plan reads before it deletes",
             ),
             ("--engine rocksdb", "`pair` is of both engines"),
             (
