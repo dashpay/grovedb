@@ -1,0 +1,363 @@
+//! Undo scopes around the writes of a stream.
+//!
+//! No workload opens an undo scope, as Platform's batch processing does
+//! around the items of a batch. Whoever applies a stream puts them around
+//! what the workloads write, in one of two ways:
+//!
+//! - [`scoped`], for a stream whose operations may fail, as the
+//!   differential fuzzer's may: stretches of writes go into scopes, one
+//!   inside another, each rolled back or finished. What the stream writes
+//!   after a scope that was rolled back can then be refused, and two
+//!   engines have to refuse it alike.
+//! - [`rewound_and_made_again`], for a stream every operation of which has
+//!   to be taken, as the crash campaign's has: what a scope that is rolled
+//!   back held is made again right after the rollback, so the stream
+//!   leaves what it left without the scopes, and the blocks it commits
+//!   were rewound on their way.
+
+use super::{Op, Rng, TransactionOp};
+
+/// The deepest that the undo scopes of [`scoped`] are nested.
+pub const SCOPE_DEPTH: usize = 4;
+
+/// Whether `op` is a write of the block's transaction: what a case opens
+/// an undo scope before.
+pub fn writes_the_block(op: &Op) -> bool {
+    let writes = matches!(
+        op,
+        Op::Write(_)
+            | Op::Batch(_)
+            | Op::PartialBatch(_)
+            | Op::FlagsBatch(_)
+            | Op::FlagsPartialBatch(_)
+            | Op::FlagsHandoverBatch(_)
+    );
+    writes && !op.commits_by_itself()
+}
+
+/// Puts stretches of the writes of `ops` into undo scopes, and says how
+/// many it opened.
+///
+/// Before a write of the block a scope is opened one time in five, up to
+/// [`SCOPE_DEPTH`] inside one another. After a write the innermost open
+/// scope is closed one time in three, rolled back or finished by an even
+/// draw. After a rollback, half the time, the last read the block made
+/// inside its transaction is made again: what a caller reads by key and
+/// by cursor after a rewind.
+///
+/// A commit refuses an open scope, a savepoint that is asked for inside
+/// one poisons the transaction, and a rollback to a savepoint is refused
+/// there. So before an operation that ends the transaction, and before a
+/// step on its savepoints, every open scope is closed, and the scopes of
+/// a case are inside the savepoints its workloads set. One time in forty
+/// they are left open instead, and the stream asks for exactly that.
+pub fn scoped(ops: Vec<Op>, rng: &mut Rng) -> (Vec<Op>, usize) {
+    let close = |rng: &mut Rng| {
+        Op::Transaction(match rng.chance(1, 2) {
+            true => TransactionOp::RollbackUndoScope,
+            false => TransactionOp::FinishUndoScope,
+        })
+    };
+    let mut out = Vec::with_capacity(ops.len() + ops.len() / 2);
+    let (mut open, mut opened) = (0, 0);
+    let mut last_read: Option<Op> = None;
+    for op in ops {
+        let ends = op.ends_transaction();
+        let on_savepoints = matches!(
+            op,
+            Op::Transaction(TransactionOp::SetSavepoint | TransactionOp::RollbackToSavepoint)
+        );
+        if (ends || on_savepoints) && open > 0 && rng.chance(39, 40) {
+            for _ in 0..open {
+                out.push(close(rng));
+            }
+            open = 0;
+        }
+        let writes = writes_the_block(&op);
+        if writes && open < SCOPE_DEPTH && rng.chance(1, 5) {
+            out.push(Op::Transaction(TransactionOp::BeginUndoScope));
+            open += 1;
+            opened += 1;
+        }
+        if matches!(op, Op::Transaction(TransactionOp::BlockRead(_))) {
+            last_read = Some(op.clone());
+        }
+        out.push(op);
+        if ends {
+            // Whatever ends the transaction ends its scopes with it.
+            open = 0;
+            last_read = None;
+        }
+        if writes && open > 0 && rng.chance(1, 3) {
+            let close = close(rng);
+            let rewound = close == Op::Transaction(TransactionOp::RollbackUndoScope);
+            out.push(close);
+            open -= 1;
+            if let (true, Some(read)) = (rewound && rng.chance(1, 2), &last_read) {
+                out.push(read.clone());
+            }
+        }
+    }
+    (out, opened)
+}
+
+/// The most operations of one scope of [`rewound_and_made_again`].
+const STRETCH: usize = 3;
+
+/// Puts stretches of the writes of `ops` into undo scopes and makes again
+/// what a scope that is rolled back held, and says how many scopes it
+/// rolled back.
+///
+/// Before a write of the block, one time in six, a scope is opened over
+/// that write and up to two operations after it that are writes of the
+/// block or reads inside it. Then, by an even draw of three:
+///
+/// - the scope is rolled back, and the stretch is made again;
+/// - the scope is finished;
+/// - where the stretch has more than one operation, a second scope is
+///   opened after the first of them, rolled back after the last, the
+///   operations it held are made again, and the scope around is finished.
+///
+/// A scope is open over operations of its stretch alone, which are
+/// writes of the block and reads inside it: it is closed before the
+/// operation after the stretch, so no commit, no rollback and no step on
+/// a savepoint or a snapshot meets one that is open. Every operation of
+/// the stream is applied last with every write before it in place: a
+/// stream that applies without a failure still does.
+pub fn rewound_and_made_again(ops: Vec<Op>, rng: &mut Rng) -> (Vec<Op>, usize) {
+    let step = Op::Transaction;
+    let held = |op: &Op| {
+        writes_the_block(op) || matches!(op, Op::Transaction(TransactionOp::BlockRead(_)))
+    };
+    let mut out = Vec::with_capacity(ops.len() + ops.len() / 3);
+    let mut rewound = 0;
+    let mut at = 0;
+    while at < ops.len() {
+        if !writes_the_block(&ops[at]) || !rng.chance(1, 6) {
+            out.push(ops[at].clone());
+            at += 1;
+            continue;
+        }
+        let most = rng.between(1, STRETCH as u64) as usize;
+        let len = (ops[at..].iter().take(most))
+            .take_while(|op| held(op))
+            .count();
+        let stretch = &ops[at..at + len];
+        out.push(step(TransactionOp::BeginUndoScope));
+        match rng.below(3) {
+            0 => {
+                out.extend_from_slice(stretch);
+                out.push(step(TransactionOp::RollbackUndoScope));
+                out.extend_from_slice(stretch);
+                rewound += 1;
+            }
+            2 if len > 1 => {
+                out.push(stretch[0].clone());
+                out.push(step(TransactionOp::BeginUndoScope));
+                out.extend_from_slice(&stretch[1..]);
+                out.push(step(TransactionOp::RollbackUndoScope));
+                out.extend_from_slice(&stretch[1..]);
+                out.push(step(TransactionOp::FinishUndoScope));
+                rewound += 1;
+            }
+            _ => {
+                out.extend_from_slice(stretch);
+                out.push(step(TransactionOp::FinishUndoScope));
+            }
+        }
+        at += len;
+    }
+    (out, rewound)
+}
+
+#[cfg(test)]
+mod tests {
+    use grovedb::Element;
+
+    use super::*;
+    use crate::workload::{Path, Read, Write};
+
+    const SCOPES: u64 = 0x7363_6f70_6573;
+
+    fn insert(path: Path) -> Op {
+        Op::Write(Write::Insert {
+            path,
+            key: b"key".to_vec(),
+            element: Element::new_item(vec![1]),
+        })
+    }
+
+    /// A stream of inserts into one tree, with a savepoint, a rollback to
+    /// it, a read inside the block and a commit among them, as a workload
+    /// puts them.
+    fn blocks() -> Vec<Op> {
+        let step = |step| Op::Transaction(step);
+        let mut ops = Vec::new();
+        for block in 0..60 {
+            for at in 0..40 {
+                match at {
+                    7 | 23 => ops.push(step(TransactionOp::SetSavepoint)),
+                    31 => ops.push(step(TransactionOp::RollbackToSavepoint)),
+                    12 | 35 => ops.push(step(TransactionOp::BlockRead(Read::GetAux {
+                        key: vec![block, at],
+                    }))),
+                    _ => ops.push(insert(vec![vec![block], vec![at]])),
+                }
+            }
+            ops.push(match block % 7 {
+                3 => step(TransactionOp::Rollback),
+                5 => step(TransactionOp::Abandon),
+                _ => Op::Commit,
+            });
+        }
+        ops
+    }
+
+    /// What [`scoped`] makes of a stream, over many draws: the operations
+    /// of the stream in their order, with scopes opened before writes and
+    /// closed after them, never deeper than [`SCOPE_DEPTH`], and closed
+    /// before nearly everything that ends the transaction or is a step on
+    /// its savepoints. Each kind of close is drawn, a read is made again
+    /// after a rollback, and some scope is left open where the stream
+    /// asks for what an engine refuses.
+    #[test]
+    fn undo_scopes_are_put_around_the_writes_of_a_stream() {
+        let plain = blocks();
+        let is_scope_step = |op: &Op| {
+            matches!(
+                op,
+                Op::Transaction(
+                    TransactionOp::BeginUndoScope
+                        | TransactionOp::FinishUndoScope
+                        | TransactionOp::RollbackUndoScope
+                )
+            )
+        };
+        let needs_closed = |op: &Op| {
+            op.ends_transaction()
+                || matches!(
+                    op,
+                    Op::Transaction(
+                        TransactionOp::SetSavepoint | TransactionOp::RollbackToSavepoint
+                    )
+                )
+        };
+        let (mut finished, mut rewound, mut left_open, mut met_closed, mut read_again) =
+            (0, 0, 0, 0, 0);
+        for seed in 0..20 {
+            let (ops, opened) = scoped(plain.clone(), &mut Rng::derive(seed, SCOPES, 1));
+            let begun = |op: &&Op| **op == Op::Transaction(TransactionOp::BeginUndoScope);
+            assert_eq!(ops.iter().filter(begun).count(), opened);
+            assert!(opened > 100, "seed {seed}: {opened} scopes");
+            // The stream is there, in its order.
+            let mut rest = ops.iter();
+            for op in &plain {
+                assert!(rest.any(|kept| kept == op), "seed {seed}: {op:?} is gone");
+            }
+            let reads = |ops: &[Op]| {
+                let read = |op: &&Op| matches!(op, Op::Transaction(TransactionOp::BlockRead(_)));
+                ops.iter().filter(read).count()
+            };
+            read_again += reads(&ops) - reads(&plain);
+            let added = ops.len() - plain.len();
+            let steps = ops.iter().filter(|op| is_scope_step(op)).count();
+            assert_eq!(added, steps + reads(&ops) - reads(&plain), "seed {seed}");
+
+            let mut open = 0usize;
+            for (at, op) in ops.iter().enumerate() {
+                match op {
+                    Op::Transaction(TransactionOp::BeginUndoScope) => {
+                        open += 1;
+                        assert!(open <= SCOPE_DEPTH, "seed {seed}, operation {at}");
+                        assert!(
+                            writes_the_block(&ops[at + 1]),
+                            "seed {seed}, operation {at}"
+                        );
+                    }
+                    Op::Transaction(
+                        close @ (TransactionOp::FinishUndoScope | TransactionOp::RollbackUndoScope),
+                    ) => {
+                        assert!(open > 0, "seed {seed}: a close with no scope at {at}");
+                        open -= 1;
+                        match close {
+                            TransactionOp::FinishUndoScope => finished += 1,
+                            _ => rewound += 1,
+                        }
+                    }
+                    op if needs_closed(op) => {
+                        match open {
+                            0 => met_closed += 1,
+                            _ => left_open += 1,
+                        }
+                        if op.ends_transaction() {
+                            open = 0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(finished > 1_000 && rewound > 1_000, "{finished} {rewound}");
+        assert!(read_again > 100, "{read_again}");
+        assert!(left_open > 0, "no scope was left open");
+        assert!(met_closed > 20 * left_open, "{met_closed} {left_open}");
+    }
+
+    /// What [`rewound_and_made_again`] makes of a stream: with the
+    /// operations of every scope that is rolled back taken out, and the
+    /// steps on the scopes, it is the stream. Every scope is closed
+    /// before an operation that is no write of the block and no read
+    /// inside it, and each of the three shapes is drawn.
+    #[test]
+    fn what_a_rolled_back_scope_held_is_made_again() {
+        let plain = blocks();
+        let (mut rolled_back, mut finished, mut nested) = (0, 0, 0);
+        for seed in 0..20 {
+            let mut rng = Rng::derive(seed, SCOPES, 2);
+            let (ops, rewound) = rewound_and_made_again(plain.clone(), &mut rng);
+            // The stream as an engine is left with it: a scope that is
+            // rolled back takes out what came after its open.
+            let mut left: Vec<Op> = Vec::new();
+            let mut opened: Vec<usize> = Vec::new();
+            let mut rewinds = 0;
+            for op in &ops {
+                match op {
+                    Op::Transaction(TransactionOp::BeginUndoScope) => {
+                        nested += usize::from(!opened.is_empty());
+                        opened.push(left.len());
+                    }
+                    Op::Transaction(TransactionOp::FinishUndoScope) => {
+                        opened.pop().expect("a scope is open");
+                        finished += 1;
+                    }
+                    Op::Transaction(TransactionOp::RollbackUndoScope) => {
+                        left.truncate(opened.pop().expect("a scope is open"));
+                        rewinds += 1;
+                    }
+                    op => {
+                        let inside = writes_the_block(op)
+                            || matches!(op, Op::Transaction(TransactionOp::BlockRead(_)));
+                        assert!(
+                            inside || opened.is_empty(),
+                            "seed {seed}: {op:?} in a scope"
+                        );
+                        assert!(opened.len() <= 2, "seed {seed}");
+                        left.push(op.clone());
+                    }
+                }
+            }
+            assert!(opened.is_empty(), "seed {seed}: a scope is left open");
+            assert_eq!(left, plain, "seed {seed}");
+            assert_eq!(rewinds, rewound, "seed {seed}");
+            assert!(
+                rewound > 50,
+                "seed {seed}: {rewound} scopes were rolled back"
+            );
+            rolled_back += rewound;
+        }
+        assert!(
+            finished > rolled_back / 2 && nested > 100,
+            "{finished} {nested}"
+        );
+    }
+}

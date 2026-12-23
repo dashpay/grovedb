@@ -54,9 +54,43 @@ impl Savepoints for GroveDb {
     }
 }
 
+/// A step on the undo scopes of a transaction.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum UndoStep {
+    /// A scope is opened.
+    Begin,
+    /// The innermost scope is closed and its writes kept.
+    Finish,
+    /// The innermost scope is closed and its writes discarded.
+    Rollback,
+}
+
 #[cfg(grovedb_engine_seam)]
 mod engine {
-    use grovedb::{Engine, GroveDb, Transaction, TransactionArg};
+    use grovedb::{Engine, Error, GroveDb, Transaction, TransactionArg};
+
+    use super::UndoStep;
+
+    /// Makes `step` on the undo scopes of `transaction`, through the seam,
+    /// and says how many scopes are open after it and whether the
+    /// transaction is poisoned.
+    #[allow(clippy::result_large_err)]
+    pub(in super::super) fn undo_scope<E: StreamEngine>(
+        db: &Db<E>,
+        step: UndoStep,
+        transaction: &Tx<'_, E>,
+    ) -> Result<(usize, bool), Error> {
+        let engine = db.engine();
+        match step {
+            UndoStep::Begin => engine.begin_undo_scope(transaction),
+            UndoStep::Finish => engine.finish_undo_scope(transaction),
+            UndoStep::Rollback => engine.rollback_undo_scope(transaction),
+        }?;
+        Ok((
+            engine.undo_scope_depth(transaction),
+            engine.is_poisoned(transaction),
+        ))
+    }
 
     /// The engine of a database that names none.
     pub use grovedb::engine::DefaultEngine;
@@ -86,7 +120,22 @@ mod engine {
 
 #[cfg(not(grovedb_engine_seam))]
 mod engine {
-    use grovedb::{GroveDb, Transaction};
+    use grovedb::{Error, GroveDb, Transaction};
+
+    use super::UndoStep;
+
+    /// The engine the corpus is pinned to has no undo scopes, and no
+    /// stream of the corpus asks for one.
+    #[allow(clippy::result_large_err)]
+    pub(in super::super) fn undo_scope(
+        _: &Db<Upstream>,
+        _: UndoStep,
+        _: &Tx<'_, Upstream>,
+    ) -> Result<(usize, bool), Error> {
+        Err(Error::InvalidInput(
+            "the engine the corpus is pinned to has no undo scopes",
+        ))
+    }
 
     /// What stands for an engine where `GroveDb` has none to name: the
     /// types of the database and of its transactions.

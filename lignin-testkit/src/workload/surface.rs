@@ -90,8 +90,12 @@ const ESTIMATE: Status = Status::LeftOut(
 );
 
 const UNDO_SCOPE: Status = Status::LeftOut(
-    "of the undo scopes RocksDB's transaction has; no operation of a stream opens one, and \
-     tests of the storage crate and `grovedb/tests/undo_journal.rs` hold them",
+    "of the undo scopes of a transaction, which every engine's has; no workload opens one, and \
+     the corpus is recorded from an engine that has none. The differential fuzzer and the crash \
+     campaign put them around the writes of their streams (`workload::scopes`), through the \
+     operations of the same names of the engine seam, and the tests of the storage crate, of \
+     `lignindb` and of `grovedb` (`tests/undo_journal.rs`, `engine::lignin::tests::undo_scopes`) \
+     hold their rules",
 );
 
 const VERIFIER: Status = Status::LeftOut(

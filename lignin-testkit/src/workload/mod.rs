@@ -61,6 +61,7 @@ pub mod drive;
 pub mod flags;
 pub mod op;
 pub mod rng;
+pub mod scopes;
 pub mod surface;
 pub mod zoo;
 

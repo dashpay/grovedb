@@ -30,12 +30,13 @@ use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use super::model::Position;
 use crate::{
     crash::campaign::Faults,
-    workload::{Features, Op, Rng, Workload},
+    workload::{scopes::rewound_and_made_again, Features, Op, Rng, Workload},
 };
 
 const PLAN: u64 = 0x7665_7230_3420_706c;
 const STREAM: u64 = 0x7665_7230_3420_7374;
 const STEPS: u64 = 0x7665_7230_3420_7370;
+const SCOPES: u64 = 0x7665_7230_3420_7363;
 
 /// What the streams of the campaign are generated for: everything the
 /// grove version has, a move in a batch and the conversion of a tree in
@@ -45,7 +46,9 @@ pub fn features(grove_version: &GroveVersion) -> Features {
     Features::for_grove_version(grove_version)
 }
 
-/// One stream of a plan.
+/// One stream of a plan: the operations of its workload, with undo scopes
+/// around stretches of its writes
+/// ([`rewound_and_made_again`](crate::workload::scopes::rewound_and_made_again)).
 #[derive(Clone, Debug)]
 pub struct Stream {
     /// The name of its workload.
@@ -99,6 +102,13 @@ impl Plan {
                 .filter(|op| !op.commits_by_itself())
                 .take(self.max_stream_ops)
                 .collect();
+            // The blocks of a stream are rewound on their way to their
+            // commits: stretches of their writes go into undo scopes, and
+            // what a scope that is rolled back held is made again, so the
+            // stream leaves what its workload gave it. A crash after such
+            // a commit has to leave the block as after any other.
+            let mut scopes = Rng::derive(self.seed, SCOPES, made as u64);
+            let (ops, _) = rewound_and_made_again(ops, &mut scopes);
             self.streams.push(Stream {
                 workload: workload.name(),
                 seed,
@@ -282,7 +292,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::workload::{BatchOp, Write};
+    use crate::workload::{BatchOp, TransactionOp, Write};
 
     #[test]
     fn a_plan_is_a_function_of_its_seed() {
@@ -296,7 +306,20 @@ mod tests {
             let (one, other) = (plan.stream(index).clone(), again.stream(index).clone());
             assert_eq!((one.workload, one.seed), (other.workload, other.seed));
             assert_eq!(one.ops, other.ops);
-            assert!(!one.ops.is_empty() && one.ops.len() <= 40);
+            // What the stream leaves: the operations of its workload, a
+            // rolled-back scope taking out what came after its open.
+            let (mut left, mut opened) = (0, Vec::new());
+            for op in one.ops.iter() {
+                match op {
+                    Op::Transaction(TransactionOp::BeginUndoScope) => opened.push(left),
+                    Op::Transaction(TransactionOp::FinishUndoScope) => drop(opened.pop()),
+                    Op::Transaction(TransactionOp::RollbackUndoScope) => {
+                        left = opened.pop().expect("a scope is open");
+                    }
+                    _ => left += 1,
+                }
+            }
+            assert!(opened.is_empty() && (1..=40).contains(&left), "{left}");
         }
         let first = plan.stream(0).clone();
         assert_eq!(

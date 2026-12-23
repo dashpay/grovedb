@@ -122,7 +122,7 @@ use super::pinned::Savepoints as _;
 // The one engine there is where `GroveDb` is not generic over its engine.
 #[cfg(not(grovedb_engine_seam))]
 use super::pinned::Upstream as E;
-use super::pinned::{Db, DefaultEngine, StreamEngine, Tx, TxArg};
+use super::pinned::{undo_scope, Db, DefaultEngine, StreamEngine, Tx, TxArg, UndoStep};
 
 // The RocksDB engine's transactions say what they are themselves.
 #[cfg(grovedb_engine_seam)]
@@ -195,6 +195,14 @@ pub enum Outcome {
     RolledBack,
     /// A savepoint was set.
     SavepointSet,
+    /// An undo scope was opened or closed: how many are open after the
+    /// step, and whether the transaction is poisoned.
+    UndoScopes {
+        /// The scopes that are open.
+        open: u64,
+        /// Whether the transaction is poisoned.
+        poisoned: bool,
+    },
     /// The op was [`TransactionOp::Abandon`]: the caller drops its
     /// transaction and starts another.
     Abandoned,
@@ -427,6 +435,22 @@ fn apply_transaction_op<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine>(
             open.and_then(|transaction| db.rollback_to_savepoint(transaction))
                 .map(|()| Outcome::RolledBack),
         ),
+        TransactionOp::BeginUndoScope
+        | TransactionOp::FinishUndoScope
+        | TransactionOp::RollbackUndoScope => {
+            let step = match step {
+                TransactionOp::BeginUndoScope => UndoStep::Begin,
+                TransactionOp::FinishUndoScope => UndoStep::Finish,
+                _ => UndoStep::Rollback,
+            };
+            free(
+                open.and_then(|transaction| undo_scope(db, step, transaction))
+                    .map(|(open, poisoned)| Outcome::UndoScopes {
+                        open: open as u64,
+                        poisoned,
+                    }),
+            )
+        }
         TransactionOp::Abandon => free(Ok(Outcome::Abandoned)),
         TransactionOp::OpenSnapshot => free(Ok(Outcome::SnapshotOpens)),
         TransactionOp::CloseSnapshot => free(Ok(Outcome::SnapshotCloses)),

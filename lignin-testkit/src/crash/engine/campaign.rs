@@ -577,6 +577,11 @@ pub fn leaves_all(image: &CrashImage, plan: &CrashPlan) -> bool {
 /// planted to do: no violation of a run where it never did fits it.
 pub const ACTED: &str = "times the planted defect acted";
 
+/// The count of the undo scopes that a block had open where a wipe left
+/// it open and the lineage went on in the next stream, and that were
+/// finished there.
+pub const SCOPES_FINISHED: &str = "undo scopes finished in a block left open over a wipe";
+
 /// The counts by which a campaign says what the crashes during a wipe
 /// left, of every crash plan and not only of the states that were new: as
 /// the database was before the wipe, at a block before the wipe that was
@@ -1453,6 +1458,20 @@ impl Run {
         }
     }
 
+    /// Finishes every undo scope that the open block has open, in the
+    /// database and in the one that is not crashed. A stream closes the
+    /// scopes it opens, and a block that stays open while the lineage
+    /// goes on in another stream is left before its stream does: what the
+    /// scopes held stays in the block, and its commit finds none open.
+    fn finish_the_undo_scopes(&mut self, session: &mut Session<'_>) {
+        let finish = Op::Transaction(TransactionOp::FinishUndoScope);
+        let version = self.plan.grove_version;
+        while session.live.apply(&finish, version).unwrap().is_ok() {
+            let _ = session.shadow.apply(&finish, version).unwrap();
+            self.tally.count(SCOPES_FINISHED, 1);
+        }
+    }
+
     /// The block that is open is given up, in the database and in the one
     /// that is not crashed, and is made again from its beginning.
     fn give_up(&mut self, lineage: &mut Lineage, session: &mut Session<'_>) {
@@ -2163,6 +2182,7 @@ impl Run {
         // wrote before the wipe: its commit then meets the wipe.
         if session.dirty && lineage.steps.below(2) == 0 {
             self.tally.count("blocks left open over a wipe", 1);
+            self.finish_the_undo_scopes(session);
         } else {
             self.give_up(lineage, session);
             lineage.position = next;

@@ -892,6 +892,13 @@ impl Coverage {
                 self.produced(Operation::BlockRead);
                 self.operations.extend(unproven(read));
             }
+            // No workload opens an undo scope: the differential fuzzer
+            // puts them around the operations of its cases
+            // (`diff::case`), so there is no operation of a workload to
+            // count here.
+            TransactionOp::BeginUndoScope
+            | TransactionOp::FinishUndoScope
+            | TransactionOp::RollbackUndoScope => {}
         }
     }
 
