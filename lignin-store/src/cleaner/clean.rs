@@ -940,14 +940,26 @@ impl<'s> Cleaner<'s> {
     /// once the background loop has returned ([`Self::stop`]) and before
     /// write-back's own [`WriteBack::finish`], whose manifest then names
     /// them as they are.
+    ///
+    /// Each of them is closed whatever became of the one before it. Where
+    /// more than one fails, the error of a segment that could not be made
+    /// durable ([`CleanerError::SegmentNotDurable`]) is the one returned,
+    /// the first of them, and with none of those the first error: that
+    /// segment is why write-back installs no table checkpoint.
     pub fn finish(&self) -> Result<(), CleanerError> {
         let mut work = lock(&self.state.work);
+        let lost = |sealed: &Result<(), CleanerError>| {
+            matches!(sealed, Err(CleanerError::SegmentNotDurable { .. }))
+        };
         let mut sealed = Ok(());
         for writer in [work.segment.take(), work.dying.take()]
             .into_iter()
             .flatten()
         {
-            sealed = sealed.and(self.seal(&mut work, writer));
+            let one = self.seal(&mut work, writer);
+            if sealed.is_ok() || (lost(&one) && !lost(&sealed)) {
+                sealed = one;
+            }
         }
         let finished = match work.values.take() {
             Some(writer) => writer.finish().map(drop).map_err(CleanerError::from),
