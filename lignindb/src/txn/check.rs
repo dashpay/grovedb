@@ -57,7 +57,11 @@ const MAX_TREE_TYPE: usize = u8::MAX as usize;
 /// refused here then: the pages say it. Every other batch is refused it
 /// here, where this rule stands among the others.
 pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError> {
-    let mut keys: HashSet<(Unit, &[u8])> = HashSet::new();
+    let written = (batch.merks.iter())
+        .map(|merk| merk.nodes.len() + merk.removed.len())
+        .sum::<usize>()
+        + batch.records.len();
+    let mut keys: HashSet<(Unit, &[u8])> = HashSet::with_capacity(written);
     let mut merks = HashSet::new();
     let (mut entered, mut left) = (HashSet::new(), HashSet::new());
     let (mut stated, mut removing) = (HashSet::new(), HashSet::new());
