@@ -46,7 +46,7 @@ use super::{
     engine::{Block, Counters, Engine, NodeAnatomy},
     BenchError,
 };
-use crate::workload::{apply, Op, Outcome, TransactionOp};
+use crate::workload::{apply, apply_finalized, stop_points, Op, Outcome, TransactionOp};
 
 /// GroveDB on RocksDB, as `GroveDb::open` sets it up.
 pub struct RocksDbEngine {
@@ -366,7 +366,14 @@ impl Block for RocksDbBlock<'_> {
             }
             _ => &self.transaction,
         };
-        let CostContext { value, cost } = apply(self.db, op, Some(transaction), grove_version);
+        // A snapshot reads committed state, which is finalized: only the
+        // block's transaction can be asked for a finalize.
+        let CostContext { value, cost } = match op {
+            Op::Transaction(TransactionOp::SnapshotRead(_)) => {
+                apply(self.db, op, Some(transaction), grove_version)
+            }
+            _ => apply_finalized(self.db, op, transaction, grove_version),
+        };
         match value? {
             Outcome::Abandoned => self.transaction = self.db.start_transaction(),
             Outcome::SnapshotOpens => {
@@ -375,6 +382,13 @@ impl Block for RocksDbBlock<'_> {
             Outcome::SnapshotCloses => self.snapshot = None,
             _ => {}
         }
+        Ok(cost)
+    }
+
+    fn finalize(&mut self, grove_version: &GroveVersion) -> Result<OperationCost, BenchError> {
+        let CostContext { value, cost } =
+            stop_points::finalize(self.db, &self.transaction, grove_version);
+        value?;
         Ok(cost)
     }
 
@@ -430,6 +444,7 @@ mod tests {
             )
             .unwrap();
         assert!(cost.seek_count > 0);
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
         engine.settle().unwrap();
         let after_block = engine.counters().unwrap();
@@ -494,6 +509,7 @@ mod tests {
                 grove_version,
             )
             .unwrap();
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
         engine.settle().unwrap();
         let root_hash = engine.root_hash(grove_version).unwrap();
@@ -532,6 +548,7 @@ mod tests {
                 grove_version,
             )
             .unwrap();
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
         reopened.settle().unwrap();
         let counted = reopened.counters().unwrap();
@@ -561,6 +578,7 @@ mod tests {
 
         let mut block = engine.begin_block();
         block.apply(&item(b"committed"), grove_version).unwrap();
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
 
         let mut block = engine.begin_block();
@@ -610,6 +628,7 @@ mod tests {
         block
             .apply(&step(TransactionOp::Abandon), grove_version)
             .unwrap();
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
         let abandoned = Op::Read(get(b"later"));
         assert!(
@@ -662,6 +681,7 @@ mod tests {
                 grove_version,
             )
             .unwrap();
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
         engine.settle().unwrap();
         let (_, live) = engine.log_files().unwrap().into_iter().next_back().unwrap();

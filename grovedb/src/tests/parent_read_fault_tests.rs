@@ -12,7 +12,7 @@ use grovedb_merk::{
     Error as MerkError, Merk, TreeType,
 };
 use grovedb_storage::{FlatStore, RawIterator};
-use grovedb_version::version::{v4::GROVE_V4, GroveVersion, GROVE_VERSIONS};
+use grovedb_version::version::{v4::GROVE_V4, v5::GROVE_V5, GroveVersion, GROVE_VERSIONS};
 
 use crate::{
     bidirectional_references::BidirectionalReference,
@@ -90,6 +90,24 @@ fn hop_query() -> PathQuery {
     PathQuery::new_unsized(vec![TEST_LEAF.to_vec()], query)
 }
 
+/// The seeks a read is charged for the read of the parent element at the
+/// open of a subtree: one on grove versions 1 to 5, by name, and none on a
+/// grove version whose writes stop, where the open of a Merk is charged
+/// nothing for its host (`cost-model.md`, SP2). The engine reads the parent
+/// on every grove version, and the tests below hold what a read answers
+/// when that read fails.
+fn seeks_of_the_read_of_a_parent(grove_version: &GroveVersion) -> u32 {
+    let stops = crate::propagation::writes_stop(grove_version).expect("a known grove version");
+    assert_eq!(
+        stops,
+        grove_version.protocol_version > GROVE_V5.protocol_version
+    );
+    match stops {
+        true => 0,
+        false => 1,
+    }
+}
+
 #[test]
 fn should_return_the_storage_error_when_the_parent_read_fails_on_a_single_read() {
     for grove_version in GROVE_VERSIONS {
@@ -110,9 +128,13 @@ fn should_return_the_storage_error_when_the_parent_read_fails_on_a_single_read()
 
         with_failed_parent_read(PARENT, || {
             let read = db.get_raw_optional(path.as_ref().into(), KEY, None, grove_version);
-            // The failed seek is still paid for.
+            // The failed seek is still paid for, where the read of a
+            // parent is charged at all.
             assert_eq!(read.cost, absent.cost);
-            assert_eq!(read.cost.seek_count, 1);
+            assert_eq!(
+                read.cost.seek_count,
+                seeks_of_the_read_of_a_parent(grove_version)
+            );
             assert_injected_failure(read.value, "get_raw_optional");
 
             assert_injected_failure(
@@ -182,7 +204,7 @@ fn should_still_report_a_missing_parent_key_as_absence() {
             let read = db.get_raw_optional(path.as_ref().into(), KEY, None, grove_version);
             assert_eq!(
                 (read.cost.seek_count, read.cost.storage_loaded_bytes),
-                (1, 0)
+                (seeks_of_the_read_of_a_parent(grove_version), 0)
             );
             assert_eq!(read.value.expect("absence, not an error"), None);
 
@@ -306,6 +328,9 @@ fn should_not_reclaim_a_dropped_path_whose_liveness_read_fails() {
     )
     .unwrap()
     .expect("drop in a transaction");
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(tx).unwrap().expect("commit");
     db.insert(
         [TEST_LEAF].as_ref(),
@@ -374,6 +399,9 @@ fn should_reclaim_a_dropped_path_once_its_liveness_read_succeeds_again() {
     )
     .unwrap()
     .expect("drop in a transaction");
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     db.commit_transaction(tx).unwrap().expect("commit");
 
     let flush = || db.flush_pending_prefix_drops(grove_version).expect("flush");

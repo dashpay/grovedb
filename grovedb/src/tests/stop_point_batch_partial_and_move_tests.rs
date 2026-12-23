@@ -459,3 +459,245 @@ fn a_move_is_taken_after_a_rollback_to_a_savepoint_that_was_set_before_the_stop(
     });
     groves.end_alike(carried_tx, stopped_tx, &[(&[], b"a"), (&[b"a"], b"b2")]);
 }
+
+/// Whether grove version 5 takes a partial batch whose second segment is a
+/// trusted refresh of a reference at the element of a tree one level above
+/// the tree its first segment wrote into. RocksDB does. LigninDB refuses
+/// it: the subtree that was written into has no tree to be entered under.
+const TAKEN_BY_THE_CARRY: bool = !cfg!(any(
+    grovedb_test_engine = "lignin",
+    grovedb_test_engine = "either-lignin"
+));
+
+#[test]
+fn the_second_segment_of_a_partial_batch_is_refused_every_operation_at_a_tree_its_first_wrote_into()
+{
+    use crate::reference_path::ReferencePathType;
+
+    // A refresh of a reference under `key` in `at`, to the item `i` beside
+    // it. One that is trusted reads nothing of what is there.
+    fn refresh(at: &[&[u8]], key: &[u8], trusted: bool) -> QualifiedGroveDbOp {
+        QualifiedGroveDbOp::refresh_reference_op(
+            path(at),
+            key.to_vec(),
+            ReferencePathType::SiblingReference(b"i".to_vec()),
+            None,
+            None,
+            false,
+            trusted,
+        )
+    }
+    type Second = fn() -> Vec<QualifiedGroveDbOp>;
+    // What grove version 5 answers: the text it refuses with, or that it
+    // takes the batch.
+    type Case = (&'static str, Second, Option<&'static str>);
+    let under_a_refresh = Some("insertion of element under a refreshed reference");
+    // The first segment writes into `d`, and the second has an operation at
+    // the element of `d`. On grove version 5 the first segment left a carry
+    // pending at that element, and the second segment's operation meets
+    // it.
+    let at_the_tree: [Case; 5] = [
+        (
+            "a refresh that is trusted",
+            || vec![refresh(&[], b"d", true)],
+            under_a_refresh,
+        ),
+        (
+            "a refresh that is not trusted",
+            || vec![refresh(&[], b"d", false)],
+            under_a_refresh,
+        ),
+        (
+            "an item put in its place",
+            || {
+                vec![QualifiedGroveDbOp::replace_op(
+                    vec![],
+                    b"d".to_vec(),
+                    item(b"x"),
+                )]
+            },
+            Some("add-on element must preserve the pending tree type"),
+        ),
+        (
+            "its removal with what it holds",
+            || {
+                vec![QualifiedGroveDbOp::delete_tree_op(
+                    vec![],
+                    b"d".to_vec(),
+                    TreeType::NormalTree,
+                    SubelementsDeletionBehavior::DeleteChildren,
+                )]
+            },
+            Some("modification of tree when it will be deleted"),
+        ),
+        (
+            "a tree put if none is there",
+            || {
+                vec![QualifiedGroveDbOp::insert_if_not_exists_op(
+                    vec![],
+                    b"d".to_vec(),
+                    Element::empty_tree(),
+                )]
+            },
+            Some("attempting to insert subtree that already exists"),
+        ),
+    ];
+    let into_d: Second = || vec![insert(&[b"d"], b"k", item(b"1"))];
+    // And a trusted refresh at the element of a tree above the one the
+    // first segment wrote into: `a` in the root Merk, and `b` in `a`.
+    //
+    // Grove version 5 refuses the first. The second it takes on RocksDB:
+    // `b` is a reference afterwards, and what `b` held is behind an
+    // element that is no tree. LigninDB refuses that batch as a storage
+    // error, since the subtree the first segment wrote into has no tree
+    // element to be entered under once the batch is applied. Each is held
+    // to be what grove version 5 does there, and not held to be right: a
+    // refresh that is trusted is a caller's word that a reference is
+    // there, and here the word is false.
+    let into_c: Second = || vec![insert(&[b"a", b"b", b"c"], b"k", item(b"1"))];
+    let above_the_tree: [Case; 2] = [
+        (
+            "a refresh two levels above",
+            || vec![refresh(&[], b"a", true)],
+            under_a_refresh,
+        ),
+        (
+            "a refresh one level above",
+            || vec![refresh(&[b"a"], b"b", true)],
+            None,
+        ),
+    ];
+    let cases = (at_the_tree.into_iter().map(|case| (into_d, case)))
+        .chain(above_the_tree.into_iter().map(|case| (into_c, case)));
+    let (mut refused_on_both, mut taken_by_the_carry) = (0, 0);
+    for (first, (what, second, carried_says)) in cases {
+        let groves = Groves::built_by(build);
+        let carried_tx = groves.carried.start_transaction();
+        let stopped_tx = groves.stopped.start_transaction();
+        let in_two = |db: &GroveDb, tx: &Transaction, grove_version: &GroveVersion| {
+            db.apply_partial_batch(first(), None, |_, _| Ok(second()), Some(tx), grove_version)
+                .unwrap()
+        };
+        let root = |db: &GroveDb, tx: Option<&Transaction>, grove_version: &GroveVersion| {
+            db.root_hash(tx, grove_version)
+                .unwrap()
+                .expect("a root hash")
+        };
+        let committed = root(&groves.carried, None, &GROVE_V5);
+        let carried = in_two(&groves.carried, &carried_tx, &GROVE_V5);
+        match (carried, carried_says) {
+            (Err(Error::InvalidBatchOperation(why)), Some(says)) => {
+                assert_eq!(why, says, "{what}");
+                // Nothing of it was staged.
+                assert_eq!(
+                    root(&groves.carried, Some(&carried_tx), &GROVE_V5),
+                    committed,
+                    "{what}"
+                );
+                refused_on_both += 1;
+            }
+            (Err(Error::StorageError(refused)), None) if !TAKEN_BY_THE_CARRY => {
+                assert!(
+                    format!("{refused:?}").contains("is not entered"),
+                    "{what}: {refused:?}"
+                );
+                assert_eq!(
+                    root(&groves.carried, Some(&carried_tx), &GROVE_V5),
+                    committed,
+                    "{what}"
+                );
+                taken_by_the_carry += 1;
+            }
+            (Ok(()), None) if TAKEN_BY_THE_CARRY => {
+                let b = groves
+                    .carried
+                    .get_raw(
+                        grovedb_path::SubtreePath::from(&[b"a".as_slice()][..]),
+                        b"b",
+                        Some(&carried_tx),
+                        &GROVE_V5,
+                    )
+                    .unwrap()
+                    .expect("the element under b");
+                assert!(b.is_reference(), "{what}: {b:?}");
+                taken_by_the_carry += 1;
+            }
+            (answered, _) => panic!("{what}: grove version 5 answered {answered:?}"),
+        }
+        // A batch that stops left the tree at its stop point, with nothing
+        // pending at its element. The gate between the segments refuses
+        // the operation, whatever its kind and at whatever level above
+        // what the first segment wrote.
+        let stopped = in_two(&groves.stopped, &stopped_tx, &GROVE_V6)
+            .expect_err("grove version 6 refuses it");
+        assert!(
+            matches!(
+                &stopped,
+                Error::InvalidBatchOperation(why) if why.contains("the initial segment wrote into")
+            ),
+            "{what}: {stopped:?}"
+        );
+        // The gate is not one of the checks of a segment that a caller can
+        // turn off: with them off the refusal is the same.
+        let unchecked = BatchApplyOptions {
+            disable_operation_consistency_check: true,
+            ..Default::default()
+        };
+        let stopped = (groves.stopped)
+            .apply_partial_batch(
+                first(),
+                Some(unchecked),
+                |_, _| Ok(second()),
+                Some(&stopped_tx),
+                &GROVE_V6,
+            )
+            .unwrap()
+            .expect_err("grove version 6 refuses it with the checks of a segment off");
+        assert!(
+            matches!(
+                &stopped,
+                Error::InvalidBatchOperation(why) if why.contains("the initial segment wrote into")
+            ),
+            "{what}: {stopped:?}"
+        );
+        // Nothing of the refused batch was staged: the transaction has no
+        // mark and the root hash of what is committed, which is the same
+        // grove on both.
+        assert!(groves.marks(&stopped_tx).is_empty(), "{what}");
+        assert!(
+            groves.stopped.is_finalized(Some(&stopped_tx)).unwrap(),
+            "{what}"
+        );
+        assert_eq!(root(&groves.stopped, None, &GROVE_V6), committed, "{what}");
+        assert_eq!(
+            root(&groves.stopped, Some(&stopped_tx), &GROVE_V6),
+            committed,
+            "{what}"
+        );
+    }
+    // Six that both grove versions refuse, and the one that grove version
+    // 5 answers by its engine.
+    assert_eq!((refused_on_both, taken_by_the_carry), (6, 1));
+
+    // A write beside the first segment's, into the same tree, is at no
+    // element of a tree and is taken on both.
+    let groves = Groves::built_by(build);
+    let carried_tx = groves.carried.start_transaction();
+    let stopped_tx = groves.stopped.start_transaction();
+    for (db, tx, grove_version) in [
+        (&groves.carried, &carried_tx, &GROVE_V5),
+        (&groves.stopped, &stopped_tx, &GROVE_V6),
+    ] {
+        db.apply_partial_batch(
+            into_d(),
+            None,
+            |_, _| Ok(vec![insert(&[b"d"], b"k2", item(b"2"))]),
+            Some(tx),
+            grove_version,
+        )
+        .unwrap()
+        .expect("a write beside the first segment's is taken");
+    }
+    assert_eq!(groves.marks(&stopped_tx), vec![path(&[b"d"])]);
+    groves.end_alike(carried_tx, stopped_tx, &[(ROOT, b"d")]);
+}

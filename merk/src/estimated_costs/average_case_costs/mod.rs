@@ -1118,7 +1118,7 @@ mod tests {
     /// `AllSumTrees`/`AllCountTrees` etc.
     #[test]
     fn test_estimated_sum_trees_all_provable_variant_arms() {
-        let v = GroveVersion::latest();
+        let v = &GROVE_V5;
         assert_eq!(
             EstimatedSumTrees::AllProvableSumTrees
                 .estimated_size(v)
@@ -1146,8 +1146,9 @@ mod tests {
                 .cost(),
         );
         // The wide tree's nodes carry a count and a 16-byte sum, under
-        // every version of the estimate.
-        for version in grovedb_version::version::GROVE_VERSIONS {
+        // every version of the estimate that sizes a tree by a node of its
+        // own Merk: those of grove versions 1 to 5.
+        for version in crate::cost_model::versions_that_carry() {
             assert_eq!(
                 EstimatedSumTrees::AllProvableCountProvableBigSumTrees
                     .estimated_size(version)
@@ -1179,7 +1180,7 @@ mod tests {
             provable_big_sum_trees_weight: 0,
         };
 
-        let latest = GroveVersion::latest();
+        let latest = &GROVE_V5;
         // One sum tree (8 bytes) alone, then with three wide trees (24).
         assert_eq!(mixed(0).estimated_size(latest).unwrap(), 8);
         assert_eq!(mixed(3).estimated_size(latest).unwrap(), (8 + 3 * 24) / 4);
@@ -2624,7 +2625,7 @@ mod tests {
 
     #[test]
     fn es3_a_grove_version_with_no_finalize_has_no_estimate_of_one_in_a_merk() {
-        for version in grovedb_version::version::GROVE_VERSIONS {
+        for version in crate::cost_model::versions_that_carry() {
             let info = EstimatedLayerInformation {
                 tree_type: TreeType::NormalTree,
                 estimated_layer_count: EstimatedLayerCount::EstimatedLevel(2, false),

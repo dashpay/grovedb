@@ -11,7 +11,7 @@ mod tests {
         proofs::Query as MerkQuery,
         tree_type::TreeType,
     };
-    use grovedb_version::version::{v3::GROVE_V3, GroveVersion};
+    use grovedb_version::version::{v3::GROVE_V3, v5::GROVE_V5, GroveVersion};
 
     use crate::{
         batch::KeyInfoPath,
@@ -270,7 +270,14 @@ mod tests {
     // =================================================================
 
     fn mirror_cost(sizes: EstimatedLayerSizes, axes: &[IndexAxis]) -> OperationCost {
-        let grove_version = GroveVersion::latest();
+        mirror_cost_on(sizes, axes, GroveVersion::latest())
+    }
+
+    fn mirror_cost_on(
+        sizes: EstimatedLayerSizes,
+        axes: &[IndexAxis],
+        grove_version: &GroveVersion,
+    ) -> OperationCost {
         let primary_path = KeyInfoPath::from_known_path([b"primary".as_ref()]);
         let layer = EstimatedLayerInformation {
             tree_type: TreeType::ProvableCountProvableSumIndexedTree,
@@ -323,6 +330,9 @@ mod tests {
     /// cost at that maximum.
     #[test]
     fn indexed_secondary_mirror_mix_layer_uses_widest_key() {
+        // The key of a layer of several kinds is sized here as grove version
+        // 5 sizes it: by its trees, items and references alone.
+        let mirror_cost = |sizes, axes: &[IndexAxis]| mirror_cost_on(sizes, axes, &GROVE_V5);
         let axes = [IndexAxis::Sum];
         let mix = EstimatedLayerSizes::Mix {
             subtrees_size: Some((10, Default::default(), None, 1)),

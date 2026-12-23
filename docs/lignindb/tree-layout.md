@@ -730,7 +730,11 @@ host inside the dropped Merk whose pointer is behind (T3) is written first,
 by a write of its own that names its roots, because the walk of D2 follows
 every pointer it finds. That is at least one page for each such host, and
 it is bounded by what the transaction wrote, not by the size of the
-subtree. On existing GroveVersions no host is behind.
+subtree. On existing GroveVersions no host is behind. The write is the
+caller's to make: the drop cannot see that it was left out. GroveDB's
+engine makes it where it applies the group of batches that drops the Merk
+(`stop-points.md`, section 8, "A host that is behind inside a tree that
+leaves").
 
 As built (`lignin-tree::fragment`), the write that drops a Merk need not be
 the one that writes its host: in a group of batches one batch can drop the

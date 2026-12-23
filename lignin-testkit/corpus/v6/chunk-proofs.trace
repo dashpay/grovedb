@@ -1,0 +1,299 @@
+lignin-golden-trace 1
+name chunk-proofs
+seed 0x1
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload chunk-proofs
+c3268r6676
+  step 0
+  # Write(Insert { path: [], key: [99, 104, 117, 110, 107, 115], element: tree: None })
+  cost seeks=3 loaded=0 added=119 replaced=0 removed=- hashes=3 sinsemilla=0
+  root f63f01f884dbcdacf58d3169a2365c1871c0fd93738527c384e3c40df92c8354
+ca859
+c6a60
+c8a88
+ce553
+cec7e
+c538f
+cc52c
+ca207
+cf684
+c9067
+c8433
+finalize c6ec1r45f4
+cb7ddr45f4
+  step 12
+  # Commit
+  finalize cost seeks=7 loaded=301 added=0 replaced=239 removed=- hashes=15 sinsemilla=0
+  finalize root 0de6b5877c80ff5975fe1705700c2cd6df278ee23965028a345daef202a01b22
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 0de6b5877c80ff5975fe1705700c2cd6df278ee23965028a345daef202a01b22
+ce918
+  step 13
+  # Batch([InsertOrReplace { path: [[99, 104, 117, 110, 107, 115], [112, 108, 97, 105, 110]], key: [28, 124, 72, 101, 216, 202, 230, 90], element: item: [hex: 5b2e03e7..1f5ea64f] }, InsertOrReplace { path: [[99, 104, 117, 110, 107, 115], [112, 108, 97, 105, 110]], key: [226, 81, 77, 166, 34, 190, 83, 140, 209, 161, 168, 167], element: item: [hex: 25bf63ad..f011c729] }, InsertOrReplace { path: [[99, 10… (8166 characters)
+  cost seeks=50 loaded=75 added=8592 replaced=80 removed=- hashes=195 sinsemilla=0
+cc9ca
+cc8a2
+c5c81
+ce049v5a91
+  step 17
+  # Write(Append { path: [[99, 104, 117, 110, 107, 115], [109, 109, 114]], entry: Mmr([80, 84, 227, 67, 108, 118, 235, 218, 20, 140, 123, 177, 181, 53, 6, 94, 43, 135, 239, 204, 189, 70, 157, 88, 55, 120, 228, 160, 50, 233, 139, 87]) })
+  cost seeks=2 loaded=69 added=111 replaced=0 removed=- hashes=2 sinsemilla=0
+  result appended
+  root 0xaf45d33cd39408627eac032650ea581f0fd23c6db39ed55d5b7223d31aa25e63
+  position 0
+c635ev56de
+cba8cva013
+c191b
+c3294v7825
+c55a1v74c4
+ce537v413b
+c6967v794f
+c191b
+c3294v2e38
+c27fev227a
+cf918vbf4d
+cc064v3e78
+c191b
+c3294v4671
+c0330va8e5
+cb17bv2ab4
+c8ac0v8f0f
+c191b
+c3294ve42c
+ce11avbc1f
+c968fve127
+c092bve8f2
+c191b
+c3294vfb14
+finalize cb02dr4cd7
+cb7ddr4cd7
+c8eb8v4c95
+  step 43
+  # Read(Prove(Chunk { path: [], ids: Merk([]) }))
+  cost seeks=2 loaded=82 added=0 replaced=0 removed=- hashes=2 sinsemilla=0
+  result proof
+  proof 0x000000010000003b000000010000003304066368756e6b730009020105706c61696e0046e7abc97d701baefaa031708c337cbc7c2dfb77d767f172f21583b833318283
+cfd30v4c95
+cfd30v014b
+c989fv5d87
+c989fv3bd9
+c989fvdcc0
+c3061v802d
+c3061vf512
+c3061v77f7
+c9c33v978e
+c9c33v0de6
+c9c33ve70b
+c6299v6d87
+c6299v44f3
+c6299vb4b0
+c7b5fvc2a6
+cce40v9270
+c6001v57da
+c5a72vf73b
+c5a72va6ff
+cf742v85cc
+cce40v009f
+c6001v470b
+c5a72v7078
+c5a72vd64e
+cf742v6e9f
+c0ed6vc906
+ca301vb7cf
+c065dv8355
+c1b09vccdd
+c6f67v2753
+cdaa4v72b1
+c011cvf3da
+c844fv393d
+c03d4ve69a
+ccb2dv1838
+c6cedv1864
+cb1ae
+c35ba
+cf9ee
+c9461
+ce343v0901
+c0c47v131d
+ca287v8cee
+c191b
+c3294vad45
+c3605v2c70
+cbb4cve704
+cd499v8535
+c191b
+c3294v6b2c
+cfe92v38d9
+cbb4cv5a60
+c8f85v2ccb
+c191b
+c3294vda90
+c6ee5v966f
+c3615v59ba
+c6967v8615
+c191b
+c3294v7951
+c4f4dvec28
+c5e85vb753
+c9732v4c34
+c191b
+c3294vf0ad
+finalize cd25ereb64
+cb7ddreb64
+c8eb8va588
+cfd30va588
+cfd30v3d69
+c989fv3b03
+c989fvd13f
+c989fv5bd3
+c3061va550
+c3061vc5dd
+c3061v0c59
+c9c33v3960
+c9c33v568c
+c9c33v24c0
+c6299vabb5
+c6299v87e0
+c6299v2cee
+c7b5fvc2a6
+cce40v06e7
+c6001v5263
+c5a72v491f
+c5a72v8cd7
+cf742vf430
+cce40vc674
+c6001v72b2
+c5a72vff1c
+c5a72v8218
+cf742v18a4
+c2f16v3b48
+c7427vfcb1
+c69e0ve1fe
+c3786vb913
+cb1a2v4c98
+c181dv5f81
+c2ab6v6117
+c304fv2f39
+cafcfv2a58
+c65c9v277f
+c518bv2757
+c6745
+cd373
+c7c2c
+ce069
+cf4d2va08a
+c968fv6288
+c8ac0v8544
+c191b
+c3294vbeac
+c0f39v2fb2
+cd8f1v9ad1
+c8ac0vd07c
+c191b
+c3294v1be0
+c64cdv2540
+cfc9bv27c7
+cd499v8438
+c191b
+c3294v223c
+c4478vcb18
+ce8edvcef7
+ca4b9v57da
+c191b
+c3294vb0f9
+c32edv027b
+c6320v5095
+c466av242a
+c191b
+c3294v3fa9
+finalize cd25erd086
+cb7ddrd086
+c8eb8vadd2
+cfd30vadd2
+cfd30vcfc5
+c989fv5931
+c989fv5663
+c989fvee02
+c3061v88d0
+c3061v6e66
+c3061v19a9
+c9c33v5a95
+c9c33v07cd
+c9c33v7e9b
+c6299v586d
+c6299v9a90
+c6299v7c2f
+c9886vc2a6
+cce40ve2e6
+c6001vd199
+c5a72vf050
+c5a72v5853
+cf742v8230
+cce40v7d26
+c6001v460a
+c5a72v36f1
+c5a72vab9a
+cf742v7d1e
+c76ceve12f
+c9eabv67b0
+c9a7fv8355
+c226av3832
+c3786vd201
+c05c7vcf98
+c0e11v459f
+c48bdvc997
+cc42dv1961
+c3772v8357
+c33f2vfe46
+c0e98vb533
+c3786vb913
+c27b8vd8ef
+c83e6v946d
+c6cedv7715
+c734cv7547
+cd3cavb399
+c05c7vb2ba
+c39a7vb22f
+c1a0fvca15
+cbe27vcce7
+cb964v84dc
+cfafevf61f
+c3772va9e0
+c618cvf560
+ce6edvfb81
+c9741v013f
+ceef7v662b
+c4e46v3ade
+cd282v7127
+c9b41v3c2c
+ca43evcb07
+c287avce42
+cf42evaab5
+ca258v9ef7
+c42d6vecef
+caa86v91f9
+cfafevff12
+c5c1evfada
+c9a7fvdfd4
+cd3cav80ef
+caad7v897f
+ca365v7842
+c7503v1d76
+c9cfcvb717
+c9eabveaaf
+c75a9v5427
+c1a0fv3de6
+c9741v460c
+ca258vaf5b
+c7967v1d2d
+c0e98v215e
+c992fvc3b6
+c3eabv42b8
+ca859va469
+cadb8vb477
+cdbccve9f9
+c7852ve2e0
+stream 262 f341f5745226be883674d89660944dd66b7294ec7da07d658743a24d325df0a6
+tally failed=0 unproved=0 unverified=0
+end 262 b9cff20dfa076abf4a772d1bf28b8616a6d8867c806f96e435f7b8866b1946e6

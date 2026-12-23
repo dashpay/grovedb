@@ -14,7 +14,7 @@ use grovedb_merk::{
     TreeType,
 };
 use grovedb_storage::{prefix::build_prefix, Error as StorageError, FlatStore};
-use grovedb_version::version::GroveVersion;
+use grovedb_version::version::{v5::GROVE_V5, GroveVersion};
 use lignindb::{Db, Options};
 
 use super::{apart, batches::insert, check, version, Lignin, ROOT};
@@ -150,7 +150,9 @@ fn a_tree_that_a_commit_writes_into_after_the_look_keeps_its_merks_under_an_empt
         Emptied,
         EmptiedWithMoreAxes,
     }
-    let v = version();
+    // What the checker finds is told of the pages that writes which
+    // carry to the root of the grove leave: `GROVE_V5`, by name.
+    let v = &GROVE_V5;
     for old in [Old::NothingEntered, Old::Emptied, Old::EmptiedWithMoreAxes] {
         let dir = tempfile::tempdir().expect("a directory");
         let db = Arc::new(Lignin::open_with_engine(dir.path()).expect("a database"));

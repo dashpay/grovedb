@@ -43,7 +43,10 @@ use crate::{
         estimated_costs::EstimatedCostsType::{AverageCaseCostsType, WorstCaseCostsType},
         KeyInfoPath, QualifiedGroveDbOp,
     },
-    tests::{common::EMPTY_PATH, make_empty_grovedb, TempGroveDb},
+    tests::{
+        common::{average_case_of_the_finalize_after, EMPTY_PATH},
+        make_empty_grovedb, TempGroveDb,
+    },
     Element, GroveDb,
 };
 
@@ -59,6 +62,24 @@ fn average_case_estimate(
     value_size: u32,
     grove_version: &GroveVersion,
 ) -> OperationCost {
+    GroveDb::estimated_case_operations_for_batch(
+        AverageCaseCostsType(average_case_layers(key, tree_type, value_size)),
+        ops,
+        None,
+        |_cost, _old_flags, _new_flags| Ok(false),
+        |_flags, _removed_key_bytes, _removed_value_bytes| Ok((NoStorageRemoval, NoStorageRemoval)),
+        grove_version,
+    )
+    .cost_as_result()
+    .expect("average case estimate")
+}
+
+/// The layers [`average_case_estimate`] is made with.
+fn average_case_layers(
+    key: &[u8],
+    tree_type: TreeType,
+    value_size: u32,
+) -> HashMap<KeyInfoPath, EstimatedLayerInformation> {
     let mut paths = HashMap::new();
     paths.insert(
         KeyInfoPath(vec![]),
@@ -76,16 +97,42 @@ fn average_case_estimate(
             estimated_layer_sizes: AllItems(8, value_size, None),
         },
     );
-    GroveDb::estimated_case_operations_for_batch(
-        AverageCaseCostsType(paths),
-        ops,
-        None,
-        |_cost, _old_flags, _new_flags| Ok(false),
-        |_flags, _removed_key_bytes, _removed_value_bytes| Ok((NoStorageRemoval, NoStorageRemoval)),
+    paths
+}
+
+/// [`average_case_estimate`] for a batch that is given no transaction.
+///
+/// Such a batch finalizes itself before it commits. On a grove version whose
+/// writes stop it is charged its write and the finalize after it, where the
+/// estimate of a batch is of the write alone, so the estimate of the
+/// finalize is added: the append stopped at the tree, and the finalize
+/// carries the tree into the root Merk. On grove versions 1 to 5 the batch
+/// carries to the root of the grove itself and its estimate has every
+/// level, so nothing is added.
+///
+/// The worst case of these tests is told no tree type, and has every level
+/// up to the root of the grove on every grove version: it is held over the
+/// write and its finalize as it is.
+fn average_case_estimate_with_its_finalize(
+    ops: Vec<QualifiedGroveDbOp>,
+    key: &[u8],
+    tree_type: TreeType,
+    value_size: u32,
+    grove_version: &GroveVersion,
+) -> OperationCost {
+    let mut average = average_case_estimate(ops, key, tree_type, value_size, grove_version);
+    average += average_case_of_the_finalize_after(
+        &[key],
+        &average_case_layers(key, tree_type, value_size),
         grove_version,
-    )
-    .cost_as_result()
-    .expect("average case estimate")
+    );
+    average
+}
+
+/// The grove versions an estimate is held over an append on: grove version
+/// 5 by name, whose writes carry to the root of the grove, and the latest.
+fn versions_of_a_sweep() -> [&'static GroveVersion; 2] {
+    [&GROVE_V5, GroveVersion::latest()]
 }
 
 /// Worst-case estimate against a small root layer.
@@ -226,8 +273,7 @@ mod commitment_tree {
     /// first V4 append catches the buffer's records up from the values —
     /// the walk the V4 estimate keeps its hash bound for — and every
     /// append, catch-up included, must be dominated by the V4 estimates.
-    fn catch_up_sweep(chunk_power: u8, legacy_fill: u64, v4_appends: u64) {
-        let v4 = GroveVersion::latest();
+    fn catch_up_sweep(chunk_power: u8, legacy_fill: u64, v4_appends: u64, v4: &GroveVersion) {
         let db = ct_db(chunk_power, &GROVE_V3);
         let seed_ops: Vec<_> = (0..legacy_fill).map(ct_op).collect();
         db.apply_batch(seed_ops, None, None, &GROVE_V3)
@@ -258,7 +304,7 @@ mod commitment_tree {
                 &ct_op,
                 &|op| {
                     (
-                        average_case_estimate(
+                        average_case_estimate_with_its_finalize(
                             vec![op.clone()],
                             b"pool",
                             TreeType::CommitmentTree(chunk_power),
@@ -293,7 +339,9 @@ mod commitment_tree {
     /// compaction at 15 and into the next epoch (whose buffer is V4-born).
     #[test]
     fn test_commitment_tree_v4_estimates_cover_the_catch_up_insert_chunk_power_4() {
-        catch_up_sweep(4, 10, 12);
+        for grove_version in versions_of_a_sweep() {
+            catch_up_sweep(4, 10, 12, grove_version);
+        }
     }
 
     /// chunk_power 11 — the shielded pool's value: a V3 buffer two short of
@@ -301,7 +349,9 @@ mod commitment_tree {
     /// next compacts the epoch, and the one after starts a V4-born buffer.
     #[test]
     fn test_commitment_tree_v4_estimates_cover_the_catch_up_insert_chunk_power_11() {
-        catch_up_sweep(11, (1 << 11) - 2, 3);
+        for grove_version in versions_of_a_sweep() {
+            catch_up_sweep(11, (1 << 11) - 2, 3, grove_version);
+        }
     }
 
     /// The catch-up is physical work, not a charge: the first V4 append
@@ -381,12 +431,37 @@ mod private_document_store {
         )
     }
 
+    /// The estimates of an insert that is given no transaction, on
+    /// `grove_version`.
+    fn estimate_with_its_finalize(
+        op: QualifiedGroveDbOp,
+        chunk_power: u8,
+        grove_version: &GroveVersion,
+    ) -> (OperationCost, OperationCost) {
+        (
+            average_case_estimate_with_its_finalize(
+                vec![op.clone()],
+                b"docs",
+                TreeType::PrivateDocumentStore(chunk_power),
+                ENTRY_SIZE,
+                grove_version,
+            ),
+            worst_case_estimate(vec![op], grove_version),
+        )
+    }
+
     /// Every position of the first epoch and a half at chunk_power 4, plus
     /// deeper compaction boundaries.
     #[test]
     fn test_private_document_store_insert_estimated_covers_actual_positions_chunk_power_4() {
+        for grove_version in versions_of_a_sweep() {
+            every_position_is_covered(grove_version);
+        }
+    }
+
+    /// The sweep of chunk_power 4 on one grove version.
+    fn every_position_is_covered(v4: &GroveVersion) {
         const CHUNK_POWER: u8 = 4;
-        let v4 = GroveVersion::latest();
         let db = pds_db(CHUNK_POWER, v4);
         let mut next = 0u64;
         for target in sweep_targets() {
@@ -395,7 +470,7 @@ mod private_document_store {
                 &mut next,
                 target,
                 &pds_op,
-                &|op| estimate(op, CHUNK_POWER),
+                &|op| estimate_with_its_finalize(op, CHUNK_POWER, v4),
                 v4,
             );
             assert_estimates_dominate(
@@ -413,9 +488,15 @@ mod private_document_store {
     /// whole epoch read back), and the first insert of the next epoch.
     #[test]
     fn test_private_document_store_insert_estimated_covers_actual_epoch_boundary_chunk_power_11() {
+        for grove_version in versions_of_a_sweep() {
+            the_epoch_boundary_is_covered(grove_version);
+        }
+    }
+
+    /// The epoch boundary of chunk_power 11 on one grove version.
+    fn the_epoch_boundary_is_covered(v4: &GroveVersion) {
         const CHUNK_POWER: u8 = 11;
         const EPOCH: u64 = 1 << CHUNK_POWER;
-        let v4 = GroveVersion::latest();
         let db = pds_db(CHUNK_POWER, v4);
         let mut next = 0u64;
         for target in [EPOCH - 2, EPOCH - 1, EPOCH] {
@@ -424,7 +505,7 @@ mod private_document_store {
                 &mut next,
                 target,
                 &pds_op,
-                &|op| estimate(op, CHUNK_POWER),
+                &|op| estimate_with_its_finalize(op, CHUNK_POWER, v4),
                 v4,
             );
             assert_estimates_dominate(
@@ -596,8 +677,14 @@ mod bulk_append {
     /// average-case arm models the epoch.
     #[test]
     fn test_bulk_append_estimated_covers_actual_positions_chunk_power_4() {
+        for grove_version in versions_of_a_sweep() {
+            every_position_is_covered(grove_version);
+        }
+    }
+
+    /// The sweep of chunk_power 4 on one grove version.
+    fn every_position_is_covered(v4: &GroveVersion) {
         const CHUNK_POWER: u8 = 4;
-        let v4 = GroveVersion::latest();
         let db = make_empty_grovedb();
         db.insert(
             EMPTY_PATH,
@@ -618,7 +705,7 @@ mod bulk_append {
                 &bulk_op,
                 &|op| {
                     (
-                        average_case_estimate(
+                        average_case_estimate_with_its_finalize(
                             vec![op.clone()],
                             b"bulk",
                             TreeType::BulkAppendTree(CHUNK_POWER),
@@ -661,9 +748,15 @@ mod dense_tree {
     /// it, as well as the O(height) inserts that follow.
     #[test]
     fn test_dense_tree_v4_estimates_cover_the_catch_up_insert() {
+        for grove_version in versions_of_a_sweep() {
+            the_catch_up_insert_is_covered(grove_version);
+        }
+    }
+
+    /// The catch-up insert and those after it on one grove version.
+    fn the_catch_up_insert_is_covered(v4: &GroveVersion) {
         const HEIGHT: u8 = 10;
         const LEGACY_FILL: u64 = 600;
-        let v4 = GroveVersion::latest();
         let db = make_empty_grovedb();
         db.insert(
             EMPTY_PATH,
@@ -683,7 +776,7 @@ mod dense_tree {
         let mut first = None;
         for position in LEGACY_FILL..LEGACY_FILL + 4 {
             let op = dense_op(position);
-            let average = average_case_estimate(
+            let average = average_case_estimate_with_its_finalize(
                 vec![op.clone()],
                 b"dense",
                 TreeType::DenseAppendOnlyFixedSizeTree(HEIGHT),
@@ -731,8 +824,14 @@ mod dense_tree {
     /// at every depth.
     #[test]
     fn test_dense_tree_insert_estimated_covers_actual_every_position() {
+        for grove_version in versions_of_a_sweep() {
+            every_position_is_covered(grove_version);
+        }
+    }
+
+    /// Every position of a height-5 tree on one grove version.
+    fn every_position_is_covered(v4: &GroveVersion) {
         const HEIGHT: u8 = 5;
-        let v4 = GroveVersion::latest();
         let db = make_empty_grovedb();
         db.insert(
             EMPTY_PATH,
@@ -746,7 +845,7 @@ mod dense_tree {
         .expect("insert dense tree");
         for position in 0..((1u64 << HEIGHT) - 1) {
             let op = dense_op(position);
-            let average = average_case_estimate(
+            let average = average_case_estimate_with_its_finalize(
                 vec![op.clone()],
                 b"dense",
                 TreeType::DenseAppendOnlyFixedSizeTree(HEIGHT),

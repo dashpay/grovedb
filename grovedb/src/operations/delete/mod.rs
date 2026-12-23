@@ -537,7 +537,7 @@ mod tests {
         storage_cost::{removal::StorageRemovedBytes::BasicStorageRemoval, StorageCost},
         OperationCost,
     };
-    use grovedb_version::version::{v3::GROVE_V3, GroveVersion};
+    use grovedb_version::version::{v3::GROVE_V3, v5::GROVE_V5, GroveVersion};
     use pretty_assertions::assert_eq;
 
     use grovedb_path::SubtreePath;
@@ -1134,6 +1134,9 @@ mod tests {
             .unwrap(),
             Err(Error::PathParentLayerNotFound(_))
         ));
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(transaction)
             .unwrap()
             .expect("cannot commit transaction");
@@ -1209,6 +1212,9 @@ mod tests {
         .unwrap()
         .expect("successful subtree insert B on level 1");
 
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(transaction)
             .unwrap()
             .expect("cannot commit changes");
@@ -1473,6 +1479,9 @@ mod tests {
             .unwrap(),
             Err(Error::PathParentLayerNotFound(_))
         ));
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(transaction)
             .unwrap()
             .expect("cannot commit transaction");
@@ -1675,7 +1684,7 @@ mod tests {
 
     #[test]
     fn test_delete_one_sum_item_cost() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -1762,7 +1771,7 @@ mod tests {
 
     #[test]
     fn test_delete_one_item_in_sum_tree_cost() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -2169,6 +2178,9 @@ mod tests {
         // survive the transaction boundary, the whole graph must verify,
         // and proofs over surviving data must check out against the new
         // root hash.
+        db.finalize(&transaction, version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(transaction).unwrap().unwrap();
 
         assert!(matches!(

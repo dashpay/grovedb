@@ -8,7 +8,7 @@ use grovedb_costs::OperationCost;
 use grovedb_merk::{
     estimated_costs::worst_case_costs::WorstCaseLayerInformation, tree_type::TreeType,
 };
-use grovedb_version::version::{v4::GROVE_V4, GroveVersion};
+use grovedb_version::version::{v4::GROVE_V4, v5::GROVE_V5, GroveVersion};
 
 use crate::{
     batch::{key_info::KeyInfo::KnownKey, KeyInfoPath},
@@ -422,7 +422,7 @@ fn test_worst_case_merk_delete_element_with_propagate() {
 
 #[test]
 fn test_add_worst_case_get_merk_at_path() {
-    let grove_version = GroveVersion::latest();
+    let grove_version = &GROVE_V5;
     let path = KeyInfoPath::from_vec(vec![
         KnownKey(b"root".to_vec()),
         KnownKey(b"child".to_vec()),

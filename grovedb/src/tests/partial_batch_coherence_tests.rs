@@ -812,6 +812,9 @@ mod tests {
             .key_pairs(),
             vec![(3, b"q".to_vec()), (3, b"p".to_vec())]
         );
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("commit");
         assert_eq!(
             top_k(&db, b"cidx", grove_version),

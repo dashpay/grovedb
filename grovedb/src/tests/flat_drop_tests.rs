@@ -129,6 +129,9 @@ mod tests {
         )
         .unwrap()
         .expect("drop in tx");
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("commit");
     }
 
@@ -351,6 +354,9 @@ mod tests {
         assert_eq!(report.skipped_live, 0);
         assert!(data_namespace_key_count(&db, prefix) > 0);
 
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("commit");
 
         // Committed but not yet flushed: the grove is consistent, the
@@ -428,6 +434,9 @@ mod tests {
         )
         .unwrap()
         .expect("drop in tx");
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("commit");
 
         // Simulate a crash after the tombstones were written but before
@@ -462,6 +471,9 @@ mod tests {
         )
         .unwrap()
         .expect("drop in tx");
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("commit");
 
         // Contract violation: re-create the dropped path before flushing.
@@ -1188,6 +1200,9 @@ mod tests {
         db.apply_batch(ops, None, Some(&tx), grove_version)
             .unwrap()
             .expect("apply batch in tx");
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("commit");
 
         assert_eq!(

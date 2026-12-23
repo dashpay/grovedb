@@ -96,13 +96,14 @@
 //! are served from this version on: they refuse a version whose
 //! `propagation` slot is 0, where no finalize exists.
 //!
-//! **This version is not in [`GROVE_VERSIONS`](super::GROVE_VERSIONS) yet**,
-//! so `GroveVersion::latest()` is still version 5. The slots above decide
-//! what is charged and estimated, and what a write does follows
-//! `cost_model.propagation`: on this version a write stops at its stop
-//! points, a finalize carries from there, and a batch is estimated as one
-//! that stops (`docs/lignindb/stop-points.md`). It is listed by the change
-//! that moves the tests which name no version and records its corpus.
+//! **This version is the last of [`GROVE_VERSIONS`](super::GROVE_VERSIONS)**,
+//! so it is `GroveVersion::latest()`. The slots above decide what is charged
+//! and estimated, and what a write does follows `cost_model.propagation`:
+//! on this version a write stops at its stop points, a finalize carries
+//! from there, and a batch is estimated as one that stops
+//! (`docs/lignindb/stop-points.md`, with what changes for a caller in its
+//! section 10). It is listed and not yet in force anywhere: grove version 5
+//! is what a node runs until this one is activated.
 
 use super::{
     grovedb_versions::{

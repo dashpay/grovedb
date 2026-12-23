@@ -118,6 +118,7 @@ mod chosen_at_the_open {
             assert!(made.join("CURRENT").exists());
             let transaction: Transaction = db.start_transaction();
             tree_with_an_item(&db, Some(&transaction), v);
+            (db.finalize(&transaction, v).unwrap()).expect("the finalize");
             db.commit_transaction(transaction)
                 .unwrap()
                 .expect("a commit");

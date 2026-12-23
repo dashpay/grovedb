@@ -8,6 +8,14 @@
 //! stored for a sample of steps and for every step of a full dump.
 //! [`TraceDigest`] chains the canonical bytes of every step into the one
 //! digest that decides whether two traces are the same.
+//!
+//! On a grove version whose writes stop at a stop point the runner does
+//! things of its own before some operations: a finalize, a commit, a first
+//! application that was refused. Each is a [`Before`] of the step of that
+//! operation, with a short line and long lines of its own, and is part of
+//! the step's canonical bytes. A step with none, which is every step of a
+//! grove version whose writes carry to the root, has the bytes and the
+//! lines it had before there were any.
 
 use std::fmt::Write as _;
 
@@ -16,14 +24,206 @@ use grovedb_costs::{storage_cost::removal::StorageRemovedBytes, OperationCost};
 /// What one operation of a trace produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
+    /// What the runner did before it applied the operation, in the order
+    /// it did it. Empty on a grove version whose writes carry to the root
+    /// of the grove.
+    pub before: Vec<Before>,
     /// The cost the operation reported, whether or not it succeeded.
     pub cost: OperationCost,
     /// What the operation returned.
     pub outcome: Outcome,
-    /// The root hash after the operation, for everything but a read.
+    /// The root hash after the operation, for everything but a read. On a
+    /// grove version whose writes stop, none either where the transaction
+    /// is not finalized after the operation: a root hash is refused there.
     pub root_hash: Option<[u8; 32]>,
     /// The proof of the operation, for a query.
     pub proof: Option<Proof>,
+}
+
+/// Something the runner did before it applied the operation of a step, on
+/// a grove version whose writes stop at a stop point. It is what an
+/// application does there, and it is recorded because the engine answers
+/// for it: with a cost, and with a root hash or an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Before {
+    /// What it was.
+    pub kind: BeforeKind,
+    /// The cost the engine reported for it.
+    pub cost: OperationCost,
+    /// The name of the error it failed with. A first application that was
+    /// refused always has one.
+    pub failed: Option<String>,
+    /// The root hash after it: in the block's transaction after a
+    /// finalize, of the committed state after a commit. None after a
+    /// first application that was refused, and after a finalize that
+    /// failed.
+    pub root_hash: Option<[u8; 32]>,
+}
+
+/// What the runner did before an operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BeforeKind {
+    /// It applied the operation, and the operation was refused because it
+    /// needs a finalized tree. The operation is applied again after a
+    /// finalize, and what that returns is the step.
+    Refused,
+    /// It finalized the block's transaction.
+    Finalize,
+    /// It committed the block's transaction, where the stream has no
+    /// commit: before an operation that moves a subtree.
+    Commit,
+}
+
+impl BeforeKind {
+    const ALL: [BeforeKind; 3] = [
+        BeforeKind::Refused,
+        BeforeKind::Finalize,
+        BeforeKind::Commit,
+    ];
+
+    /// The word that introduces it in a trace file.
+    pub fn word(self) -> &'static str {
+        match self {
+            BeforeKind::Refused => "refused",
+            BeforeKind::Finalize => "finalize",
+            BeforeKind::Commit => "commit",
+        }
+    }
+
+    fn of_word(word: &str) -> Option<BeforeKind> {
+        BeforeKind::ALL.into_iter().find(|kind| kind.word() == word)
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            BeforeKind::Refused => 0,
+            BeforeKind::Finalize => 1,
+            BeforeKind::Commit => 2,
+        }
+    }
+}
+
+impl Before {
+    /// Its canonical bytes, in the conventions of [`Step::encode`].
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.kind.code());
+        put_cost(out, &self.cost);
+        match &self.failed {
+            Some(error) => {
+                out.push(1);
+                put_bytes(out, error.as_bytes());
+            }
+            None => out.push(0),
+        }
+        match &self.root_hash {
+            Some(root_hash) => {
+                out.push(1);
+                out.extend_from_slice(root_hash);
+            }
+            None => out.push(0),
+        }
+    }
+
+    /// Its parts, each with the bytes its digest is taken over: the ones a
+    /// step has for its cost, its error and its root hash.
+    fn parts(&self) -> Vec<(Part, Vec<u8>)> {
+        let mut cost = Vec::new();
+        put_cost(&mut cost, &self.cost);
+        let mut parts = vec![(Part::Cost, cost)];
+        if let Some(error) = &self.failed {
+            parts.push((Part::Error, error.clone().into_bytes()));
+        }
+        if let Some(root_hash) = &self.root_hash {
+            parts.push((Part::RootHash, root_hash.to_vec()));
+        }
+        parts
+    }
+
+    /// Its short form: its word, then the letters and digests a step line
+    /// has for a cost, an error and a root hash, as in
+    /// `finalize c8a41r62cf`.
+    pub fn line(&self) -> String {
+        format!("{} {}", self.kind.word(), digests(&self.parts()))
+    }
+
+    /// Its long form, one line per value, each under its word.
+    pub fn detail(&self) -> Vec<String> {
+        let word = self.kind.word();
+        let mut lines = vec![format!("{word} cost {}", cost_text(&self.cost))];
+        if let Some(error) = &self.failed {
+            lines.push(format!("{word} failed {error}"));
+        }
+        if let Some(root_hash) = &self.root_hash {
+            lines.push(format!("{word} root {}", hex::encode(root_hash)));
+        }
+        lines
+    }
+
+    /// Whether it is a failure of the trace: a finalize or a commit that
+    /// failed. A first application that was refused is none: the operation
+    /// is applied again, and its step says what that returned.
+    pub fn failed(&self) -> bool {
+        self.kind != BeforeKind::Refused && self.failed.is_some()
+    }
+}
+
+/// The letters and digests of `parts`, as a step line has them.
+fn digests(parts: &[(Part, Vec<u8>)]) -> String {
+    let mut line = String::new();
+    for (part, bytes) in parts {
+        let digest = blake3::hash(bytes);
+        line.push(part.tag());
+        line.push_str(&hex::encode(&digest.as_bytes()[..2]));
+    }
+    line
+}
+
+/// The kind and the parts of a line [`Before::line`] writes, or `None` for
+/// any other line.
+fn parse_before_line(line: &str) -> Option<(BeforeKind, Vec<(Part, String)>)> {
+    let (word, rest) = line.split_once(' ')?;
+    let kind = BeforeKind::of_word(word)?;
+    let fields = parse_line(rest)?;
+    let has = |part: Part| fields.iter().any(|(field, _)| *field == part);
+    let known = fields
+        .iter()
+        .all(|(part, _)| matches!(part, Part::Cost | Part::Error | Part::RootHash));
+    (known && has(Part::Cost)).then_some((kind, fields))
+}
+
+/// Whether `line` has the form [`Before::line`] writes.
+pub fn is_before_line(line: &str) -> bool {
+    parse_before_line(line).is_some()
+}
+
+/// The kind of thing a line of [`Before::line`] stands for, and the digest
+/// it holds of the root hash after it, if it holds one. `None` for any
+/// other line.
+pub fn before_line_root(line: &str) -> Option<(BeforeKind, Option<String>)> {
+    let (kind, fields) = parse_before_line(line)?;
+    let root = fields
+        .into_iter()
+        .find_map(|(part, digest)| (part == Part::RootHash).then_some(digest));
+    Some((kind, root))
+}
+
+/// The digest a step line holds of the root hash of its step, if it holds
+/// one. `None` also for a line that is no step line.
+pub fn step_line_root(line: &str) -> Option<String> {
+    parse_line(line)?
+        .into_iter()
+        .find_map(|(part, digest)| (part == Part::RootHash).then_some(digest))
+}
+
+/// How two lines of [`Before::line`] differ, for a report: the parts, or
+/// that they are of another kind. `None` when either is no such line.
+pub fn before_lines_differ_in(expected: &str, actual: &str) -> Option<Vec<Part>> {
+    let (expected_kind, _) = parse_before_line(expected)?;
+    let (actual_kind, _) = parse_before_line(actual)?;
+    if expected_kind != actual_kind {
+        return Some(Vec::new());
+    }
+    differing_parts(expected.split_once(' ')?.1, actual.split_once(' ')?.1)
 }
 
 /// What an operation returned.
@@ -359,6 +559,12 @@ impl Step {
     /// Integers are fixed-width little-endian and byte strings carry a `u32`
     /// length. Every optional part is introduced by a presence byte, so no
     /// two steps share an encoding.
+    ///
+    /// What the runner did before the operation comes last, and only where
+    /// it did something: how many things, then each. The bytes before it
+    /// say where they end, so a step with such an ending shares its
+    /// encoding with no step without one, and a step with none has the
+    /// encoding it had before a step could have any.
     pub fn encode(&self, out: &mut Vec<u8>) {
         put_cost(out, &self.cost);
         match &self.outcome {
@@ -385,6 +591,12 @@ impl Step {
                 put_proved(out, &proof.proved);
             }
             None => out.push(0),
+        }
+        if !self.before.is_empty() {
+            put_len(out, self.before.len());
+            for before in &self.before {
+                before.encode(out);
+            }
         }
     }
 
@@ -423,20 +635,19 @@ impl Step {
     /// Sixteen bits are enough to point at the part that differs. Whether
     /// two traces are the same is decided by [`TraceDigest`], never by
     /// these.
+    ///
+    /// What the runner did before the operation is not in this line: each
+    /// has a line of its own, [`Before::line`], written before this one.
     pub fn line(&self) -> String {
-        let mut line = String::new();
-        for (part, bytes) in self.parts() {
-            let digest = blake3::hash(&bytes);
-            line.push(part.tag());
-            line.push_str(&hex::encode(&digest.as_bytes()[..2]));
-        }
-        line
+        digests(&self.parts())
     }
 
     /// The long form of the step, one line per value, without the leading
-    /// indentation a trace file gives it.
+    /// indentation a trace file gives it. What the runner did before the
+    /// operation comes first.
     pub fn detail(&self) -> Vec<String> {
-        let mut lines = vec![format!("cost {}", cost_text(&self.cost))];
+        let mut lines: Vec<String> = self.before.iter().flat_map(Before::detail).collect();
+        lines.push(format!("cost {}", cost_text(&self.cost)));
         match &self.outcome {
             Outcome::Returned(value) => value.detail(&mut lines),
             Outcome::Failed(error) => lines.push(format!("failed {error}")),
@@ -464,6 +675,14 @@ impl Step {
     /// Whether the operation failed.
     pub fn failed(&self) -> bool {
         matches!(self.outcome, Outcome::Failed(_))
+    }
+
+    /// How many failures the step is in the tally of its trace: its
+    /// operation, if it failed, and each finalize and commit of the runner
+    /// before it that did.
+    pub fn failures(&self) -> u64 {
+        let before = self.before.iter().filter(|before| before.failed()).count();
+        u64::from(self.failed()) + before as u64
     }
 
     /// Whether the step is a query GroveDB could not prove.
@@ -732,6 +951,7 @@ mod tests {
 
     fn write_step() -> Step {
         Step {
+            before: Vec::new(),
             cost: cost(1, StorageRemovedBytes::NoStorageRemoval),
             outcome: Outcome::Returned(Value::Nothing),
             root_hash: Some([9; 32]),
@@ -741,6 +961,7 @@ mod tests {
 
     fn query_step() -> Step {
         Step {
+            before: Vec::new(),
             cost: cost(2, StorageRemovedBytes::BasicStorageRemoval(5)),
             outcome: Outcome::Returned(Value::Element(vec![1, 2, 3])),
             root_hash: None,
@@ -1142,6 +1363,259 @@ mod tests {
             assert_eq!(Part::of_tag(part.tag()), Some(part));
             assert!(!part.name().is_empty());
         }
+    }
+
+    fn finalize(root: u8) -> Before {
+        Before {
+            kind: BeforeKind::Finalize,
+            cost: cost(7, StorageRemovedBytes::NoStorageRemoval),
+            failed: None,
+            root_hash: Some([root; 32]),
+        }
+    }
+
+    fn refused() -> Before {
+        Before {
+            kind: BeforeKind::Refused,
+            cost: cost(0, StorageRemovedBytes::NoStorageRemoval),
+            failed: Some("NotSupported".to_string()),
+            root_hash: None,
+        }
+    }
+
+    fn commit(root: u8) -> Before {
+        Before {
+            kind: BeforeKind::Commit,
+            ..finalize(root)
+        }
+    }
+
+    /// A step with nothing before it has the bytes a step had before one
+    /// could say what came before it: they are written out here field by
+    /// field, and end with the proof.
+    #[test]
+    fn a_step_with_nothing_before_it_has_the_bytes_it_had() {
+        let (write, query) = (write_step(), query_step());
+        let mut expected = Vec::new();
+        put_cost(&mut expected, &write.cost);
+        expected.extend([0, 0, 1]);
+        expected.extend([9; 32]);
+        expected.push(0);
+        assert_eq!(encoded(&write), expected);
+        assert_eq!(write.line().len(), 10);
+
+        let mut expected = Vec::new();
+        put_cost(&mut expected, &query.cost);
+        expected.extend([0, 1]);
+        put_bytes(&mut expected, &[1, 2, 3]);
+        expected.extend([0, 1]);
+        let proof = query.proof.as_ref().expect("a proof");
+        put_cost(&mut expected, &proof.cost);
+        expected.push(0);
+        put_bytes(&mut expected, &[4, 5]);
+        expected.push(0);
+        assert_eq!(encoded(&query), expected);
+    }
+
+    #[test]
+    fn what_came_before_a_step_changes_its_encoding_and_not_its_line() {
+        let base = write_step();
+        let with = |before: Vec<Before>| Step {
+            before,
+            ..write_step()
+        };
+        let mut failed = finalize(1);
+        failed.failed = Some("MerkError::Overflow".to_string());
+        failed.root_hash = None;
+        let mut dearer = finalize(1);
+        dearer.cost.seek_count += 1;
+        let variants = vec![
+            vec![finalize(1)],
+            vec![finalize(2)],
+            vec![dearer],
+            vec![failed],
+            vec![commit(1)],
+            vec![refused()],
+            vec![refused(), finalize(1)],
+            vec![finalize(1), refused()],
+            vec![finalize(1), commit(1)],
+            vec![finalize(1), finalize(1)],
+        ];
+        let mut encodings = std::collections::BTreeSet::new();
+        let base_bytes = encoded(&base);
+        encodings.insert(base_bytes.clone());
+        for before in variants {
+            let step = with(before);
+            let bytes = encoded(&step);
+            assert!(
+                bytes.starts_with(&base_bytes),
+                "what came before comes last"
+            );
+            assert!(encodings.insert(bytes), "{step:?} shares an encoding");
+            assert_eq!(step.line(), base.line());
+        }
+        // The steps of a trace are framed by their length, so a step with
+        // something before it is not the step without it and another step.
+        let (mut one, mut two) = (TraceDigest::new(), TraceDigest::new());
+        one.update(&with(vec![finalize(1)]));
+        two.update(&base);
+        assert_ne!(one.hex(), two.hex());
+        assert_eq!(one.steps(), 1);
+    }
+
+    #[test]
+    fn what_came_before_a_step_is_written_under_its_word() {
+        let (finalized, committed, first) = (finalize(9), commit(9), refused());
+        let root = &write_step().line()[5..];
+        assert_eq!(root.len(), 5);
+        let cost_of = |before: &Before| {
+            let mut bytes = Vec::new();
+            put_cost(&mut bytes, &before.cost);
+            format!("c{}", hex::encode(&blake3::hash(&bytes).as_bytes()[..2]))
+        };
+        assert_eq!(
+            finalized.line(),
+            format!("finalize {}{root}", cost_of(&finalized)),
+            "the root hash after a finalize has the digest a step gives the same root hash"
+        );
+        assert_eq!(
+            committed.line(),
+            format!("commit {}{root}", cost_of(&committed))
+        );
+        let tags: String = first.line()["refused ".len()..]
+            .chars()
+            .step_by(5)
+            .collect();
+        assert_eq!(tags, "ce");
+        let mut failed = finalize(9);
+        failed.failed = Some("MerkError::Overflow".to_string());
+        failed.root_hash = None;
+        let tags: String = failed.line()["finalize ".len()..]
+            .chars()
+            .step_by(5)
+            .collect();
+        assert_eq!(tags, "ce");
+
+        let cost = "seeks=7 loaded=33 added=11 replaced=22 removed=- hashes=44 sinsemilla=55";
+        assert_eq!(
+            finalized.detail(),
+            [
+                format!("finalize cost {cost}"),
+                format!("finalize root {}", "09".repeat(32)),
+            ]
+        );
+        assert_eq!(
+            committed.detail(),
+            [
+                format!("commit cost {cost}"),
+                format!("commit root {}", "09".repeat(32)),
+            ]
+        );
+        assert_eq!(
+            first.detail(),
+            [
+                "refused cost seeks=0 loaded=33 added=11 replaced=22 removed=- hashes=44 \
+                 sinsemilla=55",
+                "refused failed NotSupported",
+            ]
+        );
+        assert_eq!(
+            failed.detail(),
+            [
+                format!("finalize cost {cost}"),
+                "finalize failed MerkError::Overflow".to_string(),
+            ]
+        );
+
+        // In a step they come first, in the order they were made.
+        let step = Step {
+            before: vec![first.clone(), finalized.clone()],
+            root_hash: None,
+            ..write_step()
+        };
+        let mut expected = first.detail();
+        expected.extend(finalized.detail());
+        expected.push(write_step().detail()[0].clone());
+        assert_eq!(step.detail(), expected);
+        let tags: String = step.line().chars().step_by(5).collect();
+        assert_eq!(
+            tags, "c",
+            "a write after which a mark stands has a cost alone"
+        );
+
+        // A first application that was refused is no failure of the trace.
+        // A finalize or a commit that fails is one.
+        assert_eq!((first.failed(), finalized.failed()), (false, false));
+        assert!(failed.failed());
+        assert_eq!(step.failures(), 0);
+        let mut twice = Step {
+            before: vec![failed.clone(), failed],
+            ..write_step()
+        };
+        assert_eq!(twice.failures(), 2);
+        twice.outcome = Outcome::Failed("NotFinalized".to_string());
+        assert_eq!(twice.failures(), 3);
+        assert_eq!(write_step().failures(), 0);
+    }
+
+    #[test]
+    fn only_the_lines_of_what_came_before_a_step_are_such_lines() {
+        for before in [finalize(1), commit(2), refused()] {
+            let line = before.line();
+            assert!(is_before_line(&line), "{line}");
+            assert!(!is_step_line(&line), "{line}");
+            let root = before_line_root(&line).expect("such a line");
+            assert_eq!(root.0, before.kind);
+            assert_eq!(root.1.is_some(), before.root_hash.is_some());
+        }
+        assert_eq!(
+            before_line_root(&finalize(9).line())
+                .expect("such a line")
+                .1,
+            step_line_root(&write_step().line()),
+            "the same root hash has the same digest in both kinds of line"
+        );
+        assert_eq!(step_line_root(&query_step().line()), None);
+        assert_eq!(step_line_root("finalize c0000r1111"), None);
+        for line in [
+            "",
+            "finalize",
+            "finalize ",
+            "finalize r1111",
+            "finalize c0000v1111",
+            "finalize c0000q1111p2222",
+            "finalize c0000 r1111",
+            "finalized c0000r1111",
+            "Finalize c0000r1111",
+            " finalize c0000r1111",
+            "c0000r1111",
+            "stream c0000r1111",
+        ] {
+            assert!(!is_before_line(line), "{line:?}");
+            assert_eq!(before_line_root(line), None, "{line:?}");
+        }
+        for kind in BeforeKind::ALL {
+            assert_eq!(BeforeKind::of_word(kind.word()), Some(kind));
+            assert!(is_before_line(&format!("{} c0000", kind.word())));
+        }
+        let codes: std::collections::BTreeSet<u8> =
+            BeforeKind::ALL.into_iter().map(BeforeKind::code).collect();
+        assert_eq!(codes.len(), BeforeKind::ALL.len());
+
+        assert_eq!(
+            before_lines_differ_in("finalize c0000r1111", "finalize c0000r2222"),
+            Some(vec![Part::RootHash])
+        );
+        assert_eq!(
+            before_lines_differ_in("finalize c0000r1111", "finalize c9999e2222"),
+            Some(vec![Part::Cost, Part::Error, Part::RootHash])
+        );
+        assert_eq!(
+            before_lines_differ_in("finalize c0000r1111", "commit c0000r1111"),
+            Some(Vec::new()),
+            "of another kind"
+        );
+        assert_eq!(before_lines_differ_in("c0000r1111", "commit c0000"), None);
     }
 
     #[test]

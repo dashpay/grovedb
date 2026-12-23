@@ -888,6 +888,10 @@ mod tests {
             .unwrap()
             .expect("batch in transaction should succeed");
 
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
+
         // Commit the transaction
         db.commit_transaction(tx)
             .unwrap()

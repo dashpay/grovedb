@@ -735,9 +735,11 @@ mod tests {
         assert_eq!(
             report.to_string(),
             format!(
-                "golden corpus: 5 traces replayed on {}, 5 as recorded ({} steps), 0 not\n",
+                "golden corpus: {versions} traces replayed on {}, {versions} as recorded ({} \
+                 steps), 0 not\n",
                 Engine::RocksDb,
-                report.steps()
+                report.steps(),
+                versions = GROVE_VERSIONS.len()
             )
         );
     }

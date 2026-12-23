@@ -341,6 +341,9 @@ fn overwriting_bidi_reference_retargets_backward_bookkeeping() {
     .unwrap();
     assert_ne!(ref_hash(&tx), before);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // The whole graph still verifies.
     assert!(db
         .verify_grovedb(Some(&tx), true, true, grove_version)
@@ -1098,6 +1101,9 @@ fn retargeting_onto_a_chained_reference_propagates_the_end_hash() {
             .unwrap(),
         Element::new_item_allowing_bidirectional_references(b"two".to_vec())
     );
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     assert!(db
         .verify_grovedb(Some(&tx), true, true, grove_version)
         .unwrap()
@@ -1403,6 +1409,9 @@ fn registering_a_referrer_leaves_existing_referrer_nodes_untouched() {
         .unwrap();
     assert_eq!(public.backward_references().unwrap().len(), 0);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     assert!(db
         .verify_grovedb(Some(&tx), true, true, grove_version)
         .unwrap()
@@ -2017,6 +2026,9 @@ fn propagation_cleans_dangling_referrers_on_chained_references() {
     );
     drop(merk);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     assert!(db
         .verify_grovedb(Some(&tx), true, true, grove_version)
         .unwrap()
@@ -2798,6 +2810,9 @@ fn option_only_edge_updates_keep_exactly_one_registration() {
     )
     .unwrap()
     .unwrap();
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     assert!(db
         .verify_grovedb(Some(&tx), true, true, grove_version)
         .unwrap()
@@ -2880,6 +2895,9 @@ fn same_target_retarget_with_different_encoding_keeps_the_registration() {
     )
     .unwrap()
     .unwrap();
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     assert!(db
         .verify_grovedb(Some(&tx), true, true, grove_version)
         .unwrap()
@@ -3564,6 +3582,9 @@ fn item_with_sum_item_twin_works_end_to_end() {
     assert_eq!(node_hash(&tx, b"twin"), twin_before);
     assert_eq!(node_hash(&tx, b"plain"), plain_before);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // The parent sum totals all three contributions (9 + 5 + 0 for the ref).
     let sums_element = db
         .get(&[TEST_LEAF], b"sums", Some(&tx), grove_version)
@@ -3860,6 +3881,9 @@ fn verify_grovedb_reports_missing_forward_registration_and_empty_inverse() {
     )
     .unwrap()
     .unwrap();
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     assert!(db
         .verify_grovedb(Some(&tx), true, true, grove_version)
         .unwrap()

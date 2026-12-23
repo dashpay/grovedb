@@ -2,8 +2,9 @@
 //! (`engine.md`, "Write scopes").
 
 use grovedb_storage::Error as StorageError;
+use grovedb_version::version::v5::GROVE_V5;
 
-use super::{check, version, Lignin, LigninEngine};
+use super::{check, Lignin, LigninEngine};
 use crate::{engine::Engine, Element, Error};
 
 const ROOT: &[&[u8]] = &[];
@@ -17,7 +18,9 @@ const ROOT: &[&[u8]] = &[];
 /// or by that error, and not as a key that is not there.
 #[test]
 fn a_read_through_a_scope_beside_another_is_refused_and_never_answered_as_absent() {
-    let v = version();
+    // The scope comes to hold the Merk `top` by a write into the tree
+    // `g` that carries into the element of `g`: `GROVE_V5`, by name.
+    let v = &GROVE_V5;
     let dir = tempfile::tempdir().expect("a directory");
     {
         let db = Lignin::open_with_engine(dir.path()).expect("a database is made");

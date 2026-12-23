@@ -1704,6 +1704,9 @@ mod tests {
         .unwrap()
         .expect("should insert in transaction");
 
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         // Commit
         db.commit_transaction(transaction)
             .unwrap()
@@ -2554,6 +2557,9 @@ mod tests {
         .unwrap()
         .expect("should delete in transaction");
 
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         // Commit the transaction
         db.commit_transaction(transaction)
             .unwrap()
@@ -4408,6 +4414,10 @@ mod tests {
         )
         .unwrap()
         .expect("should delete in transaction with sectional storage");
+
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
 
         // Commit
         db.commit_transaction(transaction)

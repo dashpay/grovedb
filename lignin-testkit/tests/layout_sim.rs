@@ -12,11 +12,19 @@
 //! workload, check the observer against what RocksDB stores, and recount
 //! every layout from the mirror. Every run, the large ones included, ends
 //! with both checks.
+//!
+//! The model is of the nodes a transition changes where every write
+//! carries to the root of the grove, and its numbers are those of grove
+//! version 5 ([`CARRIED`]): each transition there changes the nodes on the
+//! way to the root, and the observer finds them from the root hash after
+//! it. On a grove version whose writes stop at a stop point a transition
+//! changes the nodes of its own subtree and the rest arrive with the
+//! finalize of the block, which the model does not describe.
 
 use std::thread;
 
 use grovedb::{Element, GroveDb};
-use grovedb_version::version::GroveVersion;
+use grovedb_version::version::{v5::GROVE_V5, GroveVersion};
 use lignin_testkit::{
     layout_sim::{simulate, CellCosts, ChangeSet, Config, Model, Observer, Report, Run},
     workload::{
@@ -28,6 +36,10 @@ use lignin_testkit::{
 };
 
 const SEED: u64 = 1;
+
+/// The grove version the model is of: the last one whose writes carry to
+/// the root of the grove.
+const CARRIED: &GroveVersion = &GROVE_V5;
 
 /// Deep nesting recurses once per level inside GroveDB.
 const STACK_BYTES: usize = 64 << 20;
@@ -75,7 +87,7 @@ fn run_checked(
             name,
             &db,
             ops,
-            GroveVersion::latest(),
+            CARRIED,
             configs,
             Run {
                 sample_every: 50,
@@ -94,7 +106,7 @@ fn write(
     observer: &mut Observer,
     write: Write,
 ) -> ChangeSet {
-    let grove_version = GroveVersion::latest();
+    let grove_version = CARRIED;
     apply(db, &Op::Write(write), Some(transaction), grove_version)
         .unwrap()
         .expect("the write is accepted");
@@ -113,7 +125,7 @@ fn insert(path: &[&[u8]], key: &[u8], element: Element) -> Write {
 fn a_tree_page_cell_holds_counts_and_sums_at_their_full_width() {
     let (_dir, db) = open();
     let transaction = db.start_transaction();
-    let mut observer = Observer::new(GroveVersion::latest());
+    let mut observer = Observer::new(CARRIED);
     // The bytes of a feature or an aggregate in each tree: Merk's tag, then
     // nothing, one sum, or a count and a sum, of eight bytes each.
     let trees: [(&[u8], Element, u32); 3] = [
@@ -176,8 +188,8 @@ fn a_tree_page_cell_holds_counts_and_sums_at_their_full_width() {
 fn the_mirror_check_finds_a_write_the_observer_did_not_see() {
     let (_dir, db) = open();
     let transaction = db.start_transaction();
-    let mut observer = Observer::new(GroveVersion::latest());
-    let grove_version = GroveVersion::latest();
+    let mut observer = Observer::new(CARRIED);
+    let grove_version = CARRIED;
     write(
         &db,
         &transaction,
@@ -266,7 +278,7 @@ fn the_mirror_check_finds_a_write_the_observer_did_not_see() {
 fn an_emptied_merk_is_a_delete_or_a_clear_and_a_deleted_tree_one_drop() {
     let (_dir, db) = open();
     let transaction = db.start_transaction();
-    let mut observer = Observer::new(GroveVersion::latest());
+    let mut observer = Observer::new(CARRIED);
     let mut step = |write_op: Write| write(&db, &transaction, &mut observer, write_op);
     let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
         segments.iter().map(|segment| segment.to_vec()).collect()
@@ -335,7 +347,7 @@ fn a_small_documents_workload_is_laid_out_consistently() {
 #[test]
 fn every_workload_is_laid_out_consistently() {
     let only = std::env::var("WORKLOAD_ONLY").ok();
-    for workload in Workload::suite(Features::for_grove_version(GroveVersion::latest())) {
+    for workload in Workload::suite(Features::for_grove_version(CARRIED)) {
         let name = workload.name();
         if only.as_deref().is_some_and(|only| only != name) {
             continue;
@@ -366,7 +378,7 @@ fn a_run_that_ends_without_a_commit_still_ends_its_block() {
         "no commit",
         &db,
         ops.into_iter(),
-        GroveVersion::latest(),
+        CARRIED,
         &[Config::proposed()],
         Run {
             sample_every: 0,
@@ -398,7 +410,7 @@ fn a_run_that_ends_without_a_commit_still_ends_its_block() {
             "aux only",
             &db,
             ops.into_iter(),
-            GroveVersion::latest(),
+            CARRIED,
             &[Config::proposed()],
             Run {
                 sample_every: 0,
@@ -437,7 +449,7 @@ fn a_block_that_is_taken_back_is_still_a_block() {
             "taken back",
             &db,
             ops.into_iter(),
-            GroveVersion::latest(),
+            CARRIED,
             &[Config::proposed()],
             Run {
                 sample_every: 0,
@@ -641,7 +653,7 @@ fn run_big(
             name,
             &db,
             ops,
-            GroveVersion::latest(),
+            CARRIED,
             configs,
             Run {
                 sample_every,
@@ -693,7 +705,7 @@ fn sweep_documents() {
 #[test]
 #[ignore = "larger adversarial workloads"]
 fn sweep_adversarial() {
-    let features = Features::for_grove_version(GroveVersion::latest());
+    let features = Features::for_grove_version(CARRIED);
     let workloads = [
         Workload::DeepNesting(DeepNesting {
             depth: 127,
@@ -767,7 +779,7 @@ fn sweep_adversarial() {
 #[test]
 #[ignore = "isolates the moves of the rekey workload"]
 fn sweep_moves() {
-    let features = Features::for_grove_version(GroveVersion::latest());
+    let features = Features::for_grove_version(CARRIED);
     let workload = |move_element| IndexRekey {
         documents: 20_000,
         values: 400,

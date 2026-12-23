@@ -28,7 +28,7 @@ mod tests {
     use grovedb_merk::tree_type::TreeType;
     use grovedb_path::SubtreePath;
 
-    use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
+    use grovedb_version::version::{v5::GROVE_V5, GroveVersion, GROVE_VERSIONS};
 
     use crate::{
         batch::{BatchApplyOptions, QualifiedGroveDbOp, SubelementsDeletionBehavior},
@@ -49,7 +49,12 @@ mod tests {
     /// trees must retain their released costs on V1..V3. Direct deletion
     /// already swept secondaries and must keep doing so on every version.
     fn assert_plain_tree_delete_costs(route: DeleteRoute) {
-        for gv in GROVE_VERSIONS {
+        // The costs below are of a write that carries to the root of the
+        // grove: those of the listed versions up to grove version 5.
+        for gv in GROVE_VERSIONS
+            .iter()
+            .filter(|gv| gv.protocol_version <= GROVE_V5.protocol_version)
+        {
             let db = make_empty_grovedb();
             let root: &[&[u8]] = &[];
             db.insert(root, b"parent", Element::empty_tree(), None, None, gv)

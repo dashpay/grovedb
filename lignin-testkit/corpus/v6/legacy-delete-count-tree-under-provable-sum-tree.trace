@@ -1,0 +1,105 @@
+lignin-golden-trace 1
+name legacy-delete-count-tree-under-provable-sum-tree
+seed 0x0
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload legacy-delete-count-tree-under-provable-sum-tree
+cff5creb64
+  step 0
+  # Write(Insert { path: [], key: [116, 111, 112], element: tree: None })
+  cost seeks=3 loaded=0 added=113 replaced=0 removed=- hashes=3 sinsemilla=0
+  root bc7e7e6ba01aa5da8673cb316923855d015ac4198ef19223380b58a72def3171
+cf33a
+  step 1
+  # Write(Insert { path: [[116, 111, 112]], key: [112, 97, 114, 101, 110, 116], element: provable_sum_tree: None 0 })
+  cost seeks=1 loaded=0 added=128 replaced=0 removed=- hashes=6 sinsemilla=0
+cf7f0
+  step 2
+  # Write(Insert { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116]], key: [115, 105, 98, 108, 105, 110, 103], element: sum_item: 5 })
+  cost seeks=1 loaded=0 added=176 replaced=0 removed=- hashes=5 sinsemilla=0
+c219d
+  step 3
+  # Write(Insert { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116]], key: [99, 104, 105, 108, 100], element: count_tree: None 0 })
+  cost seeks=3 loaded=71 added=142 replaced=136 removed=- hashes=8 sinsemilla=0
+cd740
+  step 4
+  # Write(Insert { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116], [99, 104, 105, 108, 100]], key: [108, 101, 97, 102], element: item: [hex: 76616c7565, str: value] })
+  cost seeks=1 loaded=0 added=167 replaced=0 removed=- hashes=5 sinsemilla=0
+finalize cfaddr650d
+cb7ddr650d
+  step 5
+  # Commit
+  finalize cost seeks=10 loaded=401 added=0 replaced=406 removed=- hashes=17 sinsemilla=0
+  finalize root 0bc5c46519ed86467c83dae19b7377fac92d53f293bd3c1866149da0f156e071
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 0bc5c46519ed86467c83dae19b7377fac92d53f293bd3c1866149da0f156e071
+c3ef7v05b0qa85dp7441
+  step 6
+  # Read(Query(Query { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116]], items: [RangeFull], subquery_path: None, subquery_all: false, limit: None, left_to_right: true, raw: true }))
+  cost seeks=5 loaded=782 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  rows 2
+  row 746f70/706172656e74 6368696c64 0601046c6561660100
+  row 746f70/706172656e74 7369626c696e67 030a00
+  prove-cost seeks=6 loaded=425 added=0 replaced=0 removed=- hashes=5 sinsemilla=0
+  proof 231 0100310403746f70000a020106706172656e7400559bcd014eda576f4617b1eae94a510c752343cd6ec3a89db50581eabd78af440103746f7000360406706172656e74000c1301077369626c696e670a0099e7d391bec8cac12c137c54acff5c1daad82118b018bc49f859618cb1cabc200106706172656e74006b1c056368696c6400090601046c65616601007b19ada9ae83fabb11fb61cae0b43b361c114d3c4998124b74ef80369eeda1fe07000c5f113c6cabbf4c29ac6739a9ce67bb309ab271d75716ddd88f380dda71397b30077369626c696e670003030a0000000000000000051000
+  verification verified
+cd8f6
+  step 7
+  # Write(Delete { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116]], key: [99, 104, 105, 108, 100] })
+  cost seeks=17 loaded=2546 added=0 replaced=136 removed=256 hashes=11 sinsemilla=0
+finalize ced99rb206
+cb7ddrb206
+  step 8
+  # Commit
+  finalize cost seeks=5 loaded=159 added=0 replaced=166 removed=- hashes=9 sinsemilla=0
+  finalize root 0a70927451cb57ff0ee59061261b999969cfe9a1101136d33dc1e4365687a430
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 0a70927451cb57ff0ee59061261b999969cfe9a1101136d33dc1e4365687a430
+c3d1fv42adq2b14pf12e
+  step 9
+  # Read(Query(Query { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116]], items: [RangeFull], subquery_path: None, subquery_all: false, limit: None, left_to_right: true, raw: true }))
+  cost seeks=3 loaded=515 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  rows 1
+  row 746f70/706172656e74 7369626c696e67 030a00
+  prove-cost seeks=4 loaded=230 added=0 replaced=0 removed=- hashes=2 sinsemilla=0
+  proof 146 0100310403746f70000a020106706172656e7400c677cf3c350bab8ad36b3006837834af733dcdc5f95fb3f00f57849a7fd55d150103746f7000360406706172656e74000c1301077369626c696e670a002665854e7d8b0fa2141d5696e2eeaf60bf69e9c9660d75ba0edfeba8b820008d0106706172656e74001630077369626c696e670003030a00000000000000000500
+  verification verified
+c2604vd71bqa5ddp3bac
+  step 10
+  # Read(Query(Query { path: [[116, 111, 112]], items: [Key([112, 97, 114, 101, 110, 116])], subquery_path: None, subquery_all: false, limit: None, left_to_right: true, raw: true }))
+  cost seeks=1 loaded=79 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  rows 1
+  row 746f70 706172656e74 1301077369626c696e670a00
+  prove-cost seeks=4 loaded=230 added=0 replaced=0 removed=- hashes=4 sinsemilla=0
+  proof 147 0100310403746f70000a020106706172656e7400c677cf3c350bab8ad36b3006837834af733dcdc5f95fb3f00f57849a7fd55d150103746f7000571c06706172656e74000c1301077369626c696e670a002665854e7d8b0fa2141d5696e2eeaf60bf69e9c9660d75ba0edfeba8b820008d00a57eae871292ca1ba0451c205ea82f2f7b2ba60a1402e0b27deb3127bb734f9d00
+  verification verified
+ccdc7v4577
+  step 11
+  # Read(Get { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116]], key: [115, 105, 98, 108, 105, 110, 103] })
+  cost seeks=1 loaded=71 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 030a00
+c8588
+  step 12
+  # Write(Insert { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116]], key: [108, 97, 116, 101, 114], element: sum_item: 5 })
+  cost seeks=3 loaded=71 added=172 replaced=136 removed=- hashes=7 sinsemilla=0
+finalize ced99rc8ce
+cb7ddrc8ce
+  step 13
+  # Commit
+  finalize cost seeks=5 loaded=159 added=0 replaced=166 removed=- hashes=9 sinsemilla=0
+  finalize root 8b2c0edc39432ad63be4c652303873b1b53fd0976c7445133a8ffd1a94fbe303
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 8b2c0edc39432ad63be4c652303873b1b53fd0976c7445133a8ffd1a94fbe303
+c83fbv9104q2254p8ee6
+  step 14
+  # Read(Query(Query { path: [[116, 111, 112], [112, 97, 114, 101, 110, 116]], items: [RangeFull], subquery_path: None, subquery_all: false, limit: None, left_to_right: true, raw: true }))
+  cost seeks=5 loaded=776 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  rows 2
+  row 746f70/706172656e74 6c61746572 030a00
+  row 746f70/706172656e74 7369626c696e67 030a00
+  prove-cost seeks=5 loaded=343 added=0 replaced=0 removed=- hashes=2 sinsemilla=0
+  proof 167 0100310403746f70000a020106706172656e740048b439237ec25af44a06093b13fd978891e32a1e290b585fb0321502aee8dcf00103746f7000360406706172656e74000c1301077369626c696e671400e34395969f55a8efeeacffdfcd02921f4f2efb9d13b0e1af14fd032782fd818f0106706172656e74002b30056c617465720003030a00000000000000000530077369626c696e670003030a00000000000000000a1000
+  verification verified
+stream 15 be010b236199cf80beb1630cde53b18ecc02cf81e8b978eb51430bb234e829fa
+tally failed=0 unproved=0 unverified=0
+end 15 75c62679f74fe61ebd7d6de7d1e7e75a36d8198b90883c72281bc0005568900f

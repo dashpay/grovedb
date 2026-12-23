@@ -58,6 +58,13 @@ fn error_version_not_active_debug() {
     assert!(debug.contains("my_method"));
 }
 
+/// The grove versions that are listed before the sixth: those whose writes
+/// carry to the root of the grove.
+fn before_v6() -> &'static [GroveVersion] {
+    let listed = GROVE_VERSIONS.len();
+    &GROVE_VERSIONS[..listed - 1]
+}
+
 // ── GroveVersion::first() and latest() ───────────────────────────────
 
 #[test]
@@ -67,14 +74,14 @@ fn grove_version_first_returns_v1() {
 }
 
 #[test]
-fn grove_version_latest_returns_v5() {
+fn grove_version_latest_returns_v6() {
     let latest = GroveVersion::latest();
-    assert_eq!(latest.protocol_version, GROVE_V5.protocol_version);
+    assert_eq!(latest.protocol_version, GROVE_V6.protocol_version);
 }
 
 #[test]
 fn grove_versions_count() {
-    assert_eq!(GROVE_VERSIONS.len(), 5);
+    assert_eq!(GROVE_VERSIONS.len(), 6);
 }
 
 #[test]
@@ -137,37 +144,33 @@ fn v6_matches_v5_apart_from_its_gates() {
 }
 
 #[test]
-fn no_lookup_by_protocol_version_returns_v6() {
-    // A grove version is looked up through the list of those in force: its
-    // first, its last, and the one of a given protocol version. GROVE_V6 is
-    // none of them, whatever protocol version is asked for.
+fn v6_is_looked_up_by_its_protocol_version_alone() {
+    // A grove version is looked up through the list: its first, its last,
+    // and the one of a given protocol version. GROVE_V6 is the last, and
+    // the one of protocol version 6 and of no other.
     let v6 = format!("{GROVE_V6:?}");
     for protocol_version in 0..=GROVE_V6.protocol_version + 10 {
         let found = GROVE_VERSIONS
             .iter()
             .find(|v| v.protocol_version == protocol_version);
-        if protocol_version == GROVE_V6.protocol_version {
-            assert!(found.is_none());
-        }
-        if let Some(found) = found {
-            assert_ne!(format!("{found:?}"), v6, "{protocol_version}");
+        match found {
+            Some(found) if protocol_version == GROVE_V6.protocol_version => {
+                assert_eq!(format!("{found:?}"), v6);
+            }
+            Some(found) => assert_ne!(format!("{found:?}"), v6, "{protocol_version}"),
+            None => assert_ne!(protocol_version, GROVE_V6.protocol_version),
         }
     }
-    for found in GROVE_VERSIONS
-        .iter()
-        .chain([GroveVersion::first(), GroveVersion::latest()])
-    {
-        assert_ne!(found.protocol_version, GROVE_V6.protocol_version);
-        assert_ne!(format!("{found:?}"), v6);
-    }
+    assert_eq!(format!("{:?}", GroveVersion::latest()), v6);
+    assert_ne!(format!("{:?}", GroveVersion::first()), v6);
 }
 
 #[test]
 fn stop_point_cost_rules_are_gated_to_v6() {
-    // Every grove version that is in force charges a write every level up to
-    // the root of the grove: a change of this slot there changes a tracked
-    // cost of a released version.
-    for v in GROVE_VERSIONS {
+    // Every grove version before the sixth charges a write every level up
+    // to the root of the grove: a change of this slot there changes a
+    // tracked cost of a released version.
+    for v in before_v6() {
         assert_eq!(
             v.merk_versions.cost_model.propagation, 0,
             "{}",
@@ -190,7 +193,7 @@ fn the_estimates_of_one_level_are_gated_to_v6() {
         assert_eq!(average.value_with_feature_and_flags_size, 1);
         assert_eq!(average.subtree_with_feature_and_flags_size, 0);
     }
-    for v in GROVE_VERSIONS {
+    for v in before_v6() {
         assert_eq!(
             v.merk_versions
                 .worst_case_costs
@@ -220,14 +223,17 @@ fn the_estimates_of_one_level_are_gated_to_v6() {
 }
 
 #[test]
-fn v6_is_defined_and_not_listed() {
+fn v6_is_listed_last() {
     // Listing it makes it `GroveVersion::latest()`, which every caller that
-    // names no version runs on. It is listed when a write stops where this
-    // version charges it.
-    assert!(GROVE_VERSIONS
-        .iter()
-        .all(|v| v.protocol_version != GROVE_V6.protocol_version));
-    assert!(GroveVersion::latest().protocol_version < GROVE_V6.protocol_version);
+    // names no version runs on: a write of it stops at a stop point, and a
+    // root hash, a proof and a commit are of a finalized transaction.
+    let listed: Vec<u32> = GROVE_VERSIONS.iter().map(|v| v.protocol_version).collect();
+    assert_eq!(listed, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        GroveVersion::latest().protocol_version,
+        GROVE_V6.protocol_version
+    );
+    assert_eq!(before_v6().len(), 5);
 }
 
 #[test]
@@ -1264,7 +1270,7 @@ fn the_estimates_of_an_operation_are_gated_to_v6() {
     // a tree and of the rows of an indexed tree are the slots of the
     // operations that grove version 6 changes, and no other. The released
     // versions keep the estimates they were admitted with.
-    for v in GROVE_VERSIONS {
+    for v in before_v6() {
         let operations = &v.grovedb_versions.operations;
         assert!(operations.average_case.average_case_merk_insert_element <= 1);
         assert_eq!(operations.average_case.average_case_merk_replace_element, 0);

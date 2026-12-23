@@ -941,6 +941,23 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Holds what a case tallied on each grove version, in their order, to
+    /// what the tables have for grove versions 1 to 5. A grove version
+    /// after the fifth changes how a write is carried to the root of the
+    /// grove, which the runner sees to, and nothing a case is there for: it
+    /// tallies what the fifth does.
+    fn tallied(on_each: &[usize], on_the_first_five: [usize; 5], what: &str) {
+        assert!(on_each.len() >= 5, "{what}");
+        assert_eq!(on_each[..5], on_the_first_five, "{what}");
+        for (after, tally) in on_each[5..].iter().enumerate() {
+            let version = after + 6;
+            assert_eq!(
+                *tally, on_the_first_five[4],
+                "{what}, on grove version {version}"
+            );
+        }
+    }
+
     /// The hand-written cases apply on every grove version, and show the
     /// behaviour they are there for on the versions that have it.
     #[test]
@@ -998,12 +1015,12 @@ mod tests {
                     .iter()
                     .find(|(case, _)| *case == name)
                     .map_or([0; 5], |(_, proofs)| *proofs);
-                assert_eq!(failed, operations, "{name}");
-                assert_eq!(unproved, proofs, "{name}");
-                assert_eq!(refused, unverified, "{name}");
+                tallied(&failed, *operations, name);
+                tallied(&unproved, *proofs, name);
+                tallied(&refused, unverified, name);
                 continue;
             }
-            assert_eq!(failed, [0; 5], "{name}: an operation failed");
+            tallied(&failed, [0; 5], &format!("{name}: an operation failed"));
             assert_eq!(
                 unproved, not_supported,
                 "{name}: a proof is refused for another reason"
@@ -1015,29 +1032,29 @@ mod tests {
                 "delete-mmr-tree-under-provable-count-tree",
             ];
             if wrong_link.contains(&name) {
-                assert_eq!(refused, [1, 1, 2, 0, 0], "{name}");
-                assert_eq!(unproved, [0; 5], "{name}");
+                tallied(&refused, [1, 1, 2, 0, 0], name);
+                tallied(&unproved, [0; 5], name);
                 assert_eq!(roots_after_delete[0], roots_after_delete[2], "{name}");
                 assert_ne!(roots_after_delete[2], roots_after_delete[3], "{name}");
                 assert_eq!(roots_after_delete[3], roots_after_delete[4], "{name}");
             } else if name == "delete-tree-under-provable-count-provable-sum-tree" {
-                assert_eq!(refused, [0, 0, 2, 0, 0], "{name}");
-                assert_eq!(unproved, [3, 3, 0, 0, 0], "{name}");
+                tallied(&refused, [0, 0, 2, 0, 0], name);
+                tallied(&unproved, [3, 3, 0, 0, 0], name);
                 assert_ne!(roots_after_delete[2], roots_after_delete[3], "{name}");
             } else if name.ends_with("-under-provable-count-provable-sum-tree") {
-                assert_eq!(refused, [0; 5], "{name}");
-                assert_eq!(unproved, [3, 3, 0, 0, 0], "{name}");
+                tallied(&refused, [0; 5], name);
+                tallied(&unproved, [3, 3, 0, 0, 0], name);
                 assert_eq!(roots_after_delete[2], roots_after_delete[3], "{name}");
             } else if name.starts_with("delete-") {
-                assert_eq!(refused, [0; 5], "{name}");
-                assert_eq!(unproved, [0; 5], "{name}");
+                tallied(&refused, [0; 5], name);
+                tallied(&unproved, [0; 5], name);
             } else if name.starts_with("query-in-") {
-                assert_eq!(refused, [0; 5], "{name}");
-                assert_eq!(unproved, [3, 3, 0, 0, 0], "{name}");
+                tallied(&refused, [0; 5], name);
+                tallied(&unproved, [3, 3, 0, 0, 0], name);
             } else {
                 assert_eq!(name, "reference-in-provable-count-sum-tree");
-                assert_eq!(refused, [4, 4, 0, 0, 0], "{name}");
-                assert_eq!(unproved, [0; 5], "{name}");
+                tallied(&refused, [4, 4, 0, 0, 0], name);
+                tallied(&unproved, [0; 5], name);
             }
         }
     }

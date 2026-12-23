@@ -1,0 +1,165 @@
+lignin-golden-trace 1
+name legacy-convert-what-is-not-there
+seed 0x0
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload legacy-convert-what-is-not-there
+cff5creb64
+  step 0
+  # Write(Insert { path: [], key: [116, 111, 112], element: tree: None })
+  cost seeks=3 loaded=0 added=113 replaced=0 removed=- hashes=3 sinsemilla=0
+  root bc7e7e6ba01aa5da8673cb316923855d015ac4198ef19223380b58a72def3171
+c814f
+  step 1
+  # Write(Insert { path: [[116, 111, 112]], key: [115, 117, 109, 115], element: sum_tree: None 0 })
+  cost seeks=1 loaded=0 added=124 replaced=0 removed=- hashes=6 sinsemilla=0
+c19b2
+  step 2
+  # Write(Insert { path: [[116, 111, 112], [115, 117, 109, 115]], key: [97], element: sum_item: 5 })
+  cost seeks=1 loaded=0 added=164 replaced=0 removed=- hashes=5 sinsemilla=0
+cd2a2
+  step 3
+  # Write(Insert { path: [[116, 111, 112]], key: [105, 116, 101, 109], element: item: [hex: 6e6f2074726565, str: no tree] })
+  cost seeks=3 loaded=71 added=153 replaced=87 removed=- hashes=7 sinsemilla=0
+c2c28
+  step 4
+  # Write(Insert { path: [], key: [114, 111, 111, 116, 101, 100], element: sum_tree: None 0 })
+  cost seeks=5 loaded=73 added=128 replaced=77 removed=- hashes=5 sinsemilla=0
+c19b2
+  step 5
+  # Write(Insert { path: [[114, 111, 111, 116, 101, 100]], key: [97], element: sum_item: -5 })
+  cost seeks=1 loaded=0 added=164 replaced=0 removed=- hashes=5 sinsemilla=0
+finalize c4167r3f1b
+cb7ddr3f1b
+  step 6
+  # Commit
+  finalize cost seeks=8 loaded=368 added=0 replaced=253 removed=- hashes=14 sinsemilla=0
+  finalize root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+cea1ae4013r3f1b
+  step 7
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [97, 98, 115, 101, 110, 116], own_transaction: false })
+  # failed: merk error: path key not found: get: key 0x616273656e74 not found in Merk that has a root key [73756d73] and is of type LayeredMerk
+  cost seeks=2 loaded=113 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed MerkError::PathKeyNotFound
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+c4c1de4013r3f1b
+  step 8
+  # Write(ConvertToBigSumTree { path: [], key: [97, 98, 115, 101, 110, 116], own_transaction: false })
+  # failed: merk error: path key not found: get: key 0x616273656e74 not found in Merk that has a root key [746f70] and is of type BaseMerk
+  cost seeks=3 loaded=120 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  failed MerkError::PathKeyNotFound
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+c2673e7a6cr3f1b
+  step 9
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112], [97, 98, 115, 101, 110, 116]], key: [115, 117, 109, 115], own_transaction: false })
+  # failed: invalid parent layer path: could not get key 616273656e74 for parent [ [hex: 746f70, str: top],  ] of subtree: path key not found: key not found in Merk for get from storage: 616273656e74
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidParentLayerPath
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+c2673e7a6cr3f1b
+  step 10
+  # Write(ConvertToBigSumTree { path: [[97, 98, 115, 101, 110, 116]], key: [115, 117, 109, 115], own_transaction: false })
+  # failed: invalid parent layer path: could not get key 616273656e74 for parent [  ] of subtree: path key not found: key not found in Merk for get from storage: 616273656e74
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidParentLayerPath
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+c2673e0a49r3f1b
+  step 11
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112], [105, 116, 101, 109]], key: [115, 117, 109, 115], own_transaction: false })
+  # failed: corrupted path: cannot open a subtree as parent exists but is not a tree
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed CorruptedPath
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+c2673e0a49r3f1b
+  step 12
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112], [115, 117, 109, 115], [97]], key: [115, 117, 109, 115], own_transaction: false })
+  # failed: corrupted path: cannot open a subtree as parent exists but is not a tree
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed CorruptedPath
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+cb7dde72a5r3f1b
+  step 13
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 1… (1365 characters)
+  # failed: invalid input: key length must be at most 255 bytes
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  failed InvalidInput
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+cb7dde72a5r3f1b
+  step 14
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112], [107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 107, 10… (1387 characters)
+  # failed: invalid input: path segment length must be at most 255 bytes
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  failed InvalidInput
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+finalize cb7ddr3f1b
+cb7ddr3f1b
+  step 15
+  # Commit
+  finalize cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  finalize root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+cea1ae4013r3f1b
+  step 16
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [97, 98, 115, 101, 110, 116], own_transaction: true })
+  # failed: merk error: path key not found: get: key 0x616273656e74 not found in Merk that has a root key [73756d73] and is of type LayeredMerk
+  cost seeks=2 loaded=113 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed MerkError::PathKeyNotFound
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+c2673e7a6cr3f1b
+  step 17
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112], [97, 98, 115, 101, 110, 116]], key: [115, 117, 109, 115], own_transaction: true })
+  # failed: invalid parent layer path: could not get key 616273656e74 for parent [ [hex: 746f70, str: top],  ] of subtree: path key not found: key not found in Merk for get from storage: 616273656e74
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  failed InvalidParentLayerPath
+  root e9be66659e08a49143a7a70a7b3e6716caa249e576348f343b5aff6b7d5d0bd1
+cb9cdv2053
+  step 18
+  # Read(Get { path: [[116, 111, 112]], key: [115, 117, 109, 115] })
+  cost seeks=1 loaded=113 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 040101610a00
+c9001r15dd
+  step 19
+  # Write(ConvertToBigSumTree { path: [], key: [114, 111, 111, 116, 101, 100], own_transaction: false })
+  cost seeks=9 loaded=337 added=23 replaced=296 removed=- hashes=10 sinsemilla=0
+  root db3e91d7631e294153a597ace594189924009417ad752e7c262c53895745d680
+finalize cb7ddr15dd
+cb7ddr15dd
+  step 20
+  # Commit
+  finalize cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  finalize root db3e91d7631e294153a597ace594189924009417ad752e7c262c53895745d680
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root db3e91d7631e294153a597ace594189924009417ad752e7c262c53895745d680
+ca6f1r50f4
+  step 21
+  # Write(ConvertToBigSumTree { path: [[116, 111, 112]], key: [115, 117, 109, 115], own_transaction: true })
+  cost seeks=7 loaded=304 added=23 replaced=294 removed=- hashes=14 sinsemilla=0
+  root 356e8408e8807832e0cfbdb1b7b7f5a9672f6248837b7bd6e4681d5cb9f1ca51
+c941dv71b8
+  step 22
+  # Read(Get { path: [], key: [114, 111, 111, 116, 101, 100] })
+  cost seeks=3 loaded=193 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  element 050101610900
+cb9cdv49db
+  step 23
+  # Read(Get { path: [[116, 111, 112]], key: [115, 117, 109, 115] })
+  cost seeks=1 loaded=113 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  element 050101610a00
+cab11v299fq43d2pecec
+  step 24
+  # Read(PathQuery { query: PathQuery { path: [[116, 111, 112]], query: SizedQuery { query: Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, conditional_subquery_branches: None, left_to_right: true, add_parent_tree_on_subquery: false, read_mode: None, limit: None, offset: None }, limit: None, offset: None } }, proven: true })
+  cost seeks=5 loaded=766 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  result elements
+  rows 2
+  row 746f70 6974656d 00076e6f207472656500
+  row 746f70 73756d73 050101610a00
+  skipped 0
+  prove-cost seeks=5 loaded=396 added=0 replaced=0 removed=- hashes=4 sinsemilla=0
+  proof 190 010051018be15fb044c34a609d664a31c0a3a7b96feb4765d74df371adda0392d5f646d60403746f70000802010473756d7300100ebdb0fe2639f1cd56aa80bf55804cb23ee3dc996ab051adcdd05110c65778100103746f70006203046974656d000a00076e6f2074726565001c0473756d730006050101610a000a942d55aaad2b9e952688a1998906c60957439ff46749d7110b7dfcee9c047200b3fc6965e2d4a905ff1923fc3d4e128b1a696f8db6c4186beae543bf98cfd25c1000
+  verification verified
+stream 25 11d6349cc626082485910da95e5deecc4a501e848129b094e92f9aca5973c98b
+tally failed=10 unproved=0 unverified=0
+end 25 9096f5d82486a124ab9dd03a4ff54c8d478a302f9d352c6a58c9cca66d9295ca

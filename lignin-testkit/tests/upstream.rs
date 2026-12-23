@@ -1891,6 +1891,8 @@ fn a_limit_over_keys_without_documents_is_proven_as_it_is_read_from_grove_versio
             vec![Some(true), Some(false)],
             vec![Some(true), Some(true)],
             vec![Some(true), Some(true)],
+            // Grove version 6 reads and proves as grove version 5 does.
+            vec![Some(true), Some(true)],
         ]
     );
 }

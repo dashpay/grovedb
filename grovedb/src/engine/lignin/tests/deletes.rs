@@ -30,7 +30,7 @@
 
 use grovedb_costs::{storage_cost::removal::StorageRemovedBytes::BasicStorageRemoval, CostResult};
 use grovedb_merk::store::lignin::hash::MerkHashRules;
-use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
+use grovedb_version::version::{v5::GROVE_V5, GroveVersion, GROVE_VERSIONS};
 
 use super::{
     append_only::{check, on_both_engines, taken, verified, Answer, History},
@@ -1288,6 +1288,7 @@ fn what_a_deleted_tree_left_is_reclaimed_and_its_pages_are_given_back() {
                 insert(&[b"top", &name], &[n], item, Some(&tx));
             }
         }
+        (db.finalize(&tx, v).unwrap()).expect("the finalize");
         (db.commit_transaction(tx).unwrap()).expect("a commit");
         let full = census(&db, v);
         // The tree, its 2,000 items and twenty trees, and their items.
@@ -1477,7 +1478,9 @@ fn a_tree_that_another_commit_takes_after_the_look_is_not_dropped_again() {
 
     use super::super::{AFTER_A_LOOK, REFUSED};
 
-    let v = GroveVersion::latest();
+    // The delete is one that carries to the root of the grove: what its
+    // commit meets is told below by the nodes it wrote above the tree.
+    let v = &GROVE_V5;
     // The tree that both delete holds a tree with elements, and then a
     // tree that holds such a tree: the writes that the first delete
     // staged two trees below the one that left are not handed over
@@ -1595,6 +1598,7 @@ fn a_record_of_an_entered_tree_is_written_beside_a_scope_that_holds_the_merk_abo
         );
         engine.merge_write_scope(writer).expect("a merge");
         engine.merge_write_scope(holder).expect("a merge");
+        (db.finalize(&tx, v).unwrap()).expect("the finalize");
         (db.commit_transaction(tx).unwrap()).expect("a commit");
         let reader = engine.start_read_transaction();
         let handle = engine.subtree(entered.into(), None, &reader).unwrap();

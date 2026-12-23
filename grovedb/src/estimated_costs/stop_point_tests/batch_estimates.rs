@@ -11,7 +11,10 @@ use grovedb_merk::{
     },
     tree_type::TreeType,
 };
-use grovedb_version::version::{v4::GROVE_V4, v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
+use grovedb_version::{
+    error::GroveVersionError,
+    version::{v4::GROVE_V4, v5::GROVE_V5, v6::GROVE_V6, GroveVersion},
+};
 
 use super::{
     chain, child, element,
@@ -126,6 +129,20 @@ fn applied(
     let applied = db.apply_batch(ops, None, Some(&tx), version);
     applied.value.expect("the batch is applied");
     applied.cost
+}
+
+/// Holds that `refused` is the refusal of a version that `method` does not
+/// know, and of no other: a refusal that is taken for any version error
+/// would pass where another function refused first.
+fn refused_by(method: &str, refused: Error) {
+    match &refused {
+        Error::VersionError(GroveVersionError::UnknownVersionMismatch {
+            method: named, ..
+        }) => {
+            assert_eq!(named, method, "{refused:?}")
+        }
+        _ => panic!("{refused:?}, where {method} refuses a version it does not know"),
+    }
 }
 
 #[test]
@@ -1027,27 +1044,30 @@ fn es2_the_upkeep_of_backward_references_has_no_level_above_the_merks_it_writes(
     let (shape, leaf) = chain(&tree, 1, 0, 9);
     let op =
         QualifiedGroveDbOp::insert_or_replace_op(leaf, key(200), element(TreeType::NormalTree, 3));
-    assert!(matches!(
-        average_of(vec![op.clone()], layers(&shape), &unknown),
-        Err(Error::VersionError(_))
-    ));
+    let fan_out = "average_case_backward_references_fan_out";
+    refused_by(
+        fan_out,
+        average_of(vec![op.clone()], layers(&shape), &unknown).expect_err("an unknown model"),
+    );
     // Also for a batch whose one operation is an append that stops, which
     // is estimated with no look at an operation of a Merk.
     let (_db, flat_layers) = grove_of_a_flat_tree(b"mmr", &Element::empty_mmr_tree());
-    assert!(matches!(
-        average_of(vec![append(&[], b"mmr", 1)], flat_layers, &unknown),
-        Err(Error::VersionError(_))
-    ));
+    refused_by(
+        fan_out,
+        average_of(vec![append(&[], b"mmr", 1)], flat_layers, &unknown)
+            .expect_err("an unknown model"),
+    );
     // Also for an operation that owes no upkeep, and so never asks the
     // model.
-    assert!(matches!(
+    refused_by(
+        fan_out,
         average_of(
             vec![op.dont_check_for_backwards_references()],
             layers(&shape),
-            &unknown
-        ),
-        Err(Error::VersionError(_))
-    ));
+            &unknown,
+        )
+        .expect_err("an unknown model"),
+    );
 }
 
 #[test]
@@ -1192,32 +1212,76 @@ fn es2_an_append_in_a_level_that_the_batch_carries_has_the_rows_of_its_entry() {
     )
     .cost_as_result()
     .expect("the rows are estimated");
-    assert!(rows.seek_count > 0 && worst_rows.seek_count > 0);
+    // The rows are seeks, loaded bytes, hash calls and bytes that are
+    // written: each is held, and none is nothing.
+    let fields = |cost: &OperationCost| {
+        [
+            u64::from(cost.seek_count),
+            cost.storage_loaded_bytes,
+            u64::from(cost.hash_node_calls),
+            u64::from(cost.storage_cost.added_bytes) + u64::from(cost.storage_cost.replaced_bytes),
+        ]
+    };
+    let names = ["seeks", "loaded bytes", "hash calls", "bytes written"];
+    for rows in [&rows, &worst_rows] {
+        assert!(fields(rows).iter().all(|field| *field > 0), "{rows:?}");
+    }
     let mut beyond = Vec::new();
     for appends in [1u8, 3] {
         let average =
             average_of(ops(appends), layers.clone(), &GROVE_V6).expect("the batch is estimated");
         let plain = average_of(ops(appends), with_no_rows.clone(), &GROVE_V6)
             .expect("the batch is estimated");
-        assert!(
-            average.seek_count >= plain.seek_count + rows.seek_count,
-            "{appends} appends: {average:?} against {plain:?} and the rows {rows:?}"
-        );
         let worst = worst_with_tree_types_of(ops(appends), &layers, 7, &GROVE_V6)
             .expect("the batch is estimated");
         let worst_plain = worst_with_tree_types_of(ops(appends), &with_no_rows, 7, &GROVE_V6)
             .expect("the batch is estimated");
-        assert!(
-            worst.seek_count >= worst_plain.seek_count + worst_rows.seek_count,
-            "{appends} appends: {worst:?} against {worst_plain:?} and the rows {worst_rows:?}"
-        );
-        beyond.push((
-            average.seek_count - plain.seek_count,
-            worst.seek_count - worst_plain.seek_count,
-        ));
+        let mut over = Vec::new();
+        for (case, with_rows, without, rows) in [
+            ("the average case", &average, &plain, &rows),
+            ("the worst case", &worst, &worst_plain, &worst_rows),
+        ] {
+            let (with_rows, without, rows) = (fields(with_rows), fields(without), fields(rows));
+            for field in 0..names.len() {
+                assert!(
+                    with_rows[field] >= without[field] + rows[field],
+                    "{appends} appends, {case}, {}: {} against {} and the rows' {}",
+                    names[field],
+                    with_rows[field],
+                    without[field],
+                    rows[field]
+                );
+                over.push(with_rows[field] - without[field]);
+            }
+        }
+        beyond.push(over);
     }
-    // The rows are those of one entry however many appends the tree has.
-    assert_eq!(beyond[0], beyond[1]);
+    // The rows are those of one entry however many appends the tree has:
+    // the seeks, the loaded bytes and the hash calls beyond the level with
+    // no rows are the same for one append and for three. The bytes written
+    // beyond it are not the rows' alone. Each append in a level the batch
+    // carries is estimated with the replacement of the element of its
+    // tree, as grove version 5 estimates it, and a node of a primary that
+    // counts is longer than a node of a plain tree, in its feature and in
+    // the link to it: that much for each of the two further appends.
+    let node = |tree_type: TreeType| {
+        grovedb_merk::tree::kv::KV::layered_node_byte_cost_size_for_key_and_value_lengths(
+            3,
+            3,
+            tree_type.inner_node_type(),
+        )
+    };
+    let primary_type = layers
+        .get(&known(&path(&primary)))
+        .expect("the layer of the primary")
+        .tree_type;
+    let longer = u64::from(node(primary_type) - node(TreeType::NormalTree));
+    assert_eq!(longer, 16);
+    for case in [0, names.len()] {
+        let (one, three) = (&beyond[0][case..case + 4], &beyond[1][case..case + 4]);
+        assert_eq!(one[..3], three[..3]);
+        assert_eq!(three[3], one[3] + 2 * longer);
+    }
     // No batch that an apply takes was found to have an append in a level
     // it carries itself, so the estimate is compared with no charge. This
     // one is refused, as each of these is, by grove version 5 too: the
@@ -1600,10 +1664,10 @@ fn es2_the_reads_of_a_touched_entry_are_sized_by_the_keys_of_any_kind_its_layer_
         .operations
         .average_case
         .average_case_layer_key_size = 2;
-    assert!(matches!(
-        average_of(ops(), layers, &unknown),
-        Err(Error::VersionError(_))
-    ));
+    refused_by(
+        "average_case_layer_key_size",
+        average_of(ops(), layers, &unknown).expect_err("an unknown rule"),
+    );
 }
 
 #[test]
@@ -2289,9 +2353,6 @@ fn es2_an_append_whose_tree_is_given_no_epoch_is_refused_or_taken_at_the_smalles
 
 #[test]
 fn es2_a_version_of_a_model_that_is_not_known_is_refused_where_an_estimate_stops() {
-    let unknown = |refused: Error| {
-        assert!(matches!(refused, Error::VersionError(_)), "{refused:?}");
-    };
     // The model of an append to a commitment tree, in both estimates.
     let (key, tree) = flat_trees()
         .into_iter()
@@ -2305,14 +2366,18 @@ fn es2_a_version_of_a_model_that_is_not_known_is_refused_where_an_estimate_stops
         .operations
         .average_case
         .average_case_commitment_tree_insert = 9;
-    unknown(average_of(ops(), flat_layers.clone(), &version).expect_err("an unknown model"));
+    refused_by(
+        "average_case_commitment_tree_insert",
+        average_of(ops(), flat_layers.clone(), &version).expect_err("an unknown model"),
+    );
     let mut version = GROVE_V6.clone();
     version
         .grovedb_versions
         .operations
         .worst_case
         .worst_case_commitment_tree_insert = 9;
-    unknown(
+    refused_by(
+        "worst_case_commitment_tree_insert",
         worst_with_tree_types_of(ops(), &flat_layers, 7, &version).expect_err("an unknown model"),
     );
     // The keys the rows of an entry are sized by, and the worst case of
@@ -2329,21 +2394,30 @@ fn es2_a_version_of_a_model_that_is_not_known_is_refused_where_an_estimate_stops
     };
     let mut version = GROVE_V6.clone();
     version.grovedb_versions.apply_batch.indexed_mirror_row_key = 9;
-    unknown(average_of(entry(), layers.clone(), &version).expect_err("an unknown rule"));
+    refused_by(
+        "indexed_mirror_row_key",
+        average_of(entry(), layers.clone(), &version).expect_err("an unknown rule"),
+    );
     let mut version = GROVE_V6.clone();
     version
         .grovedb_versions
         .operations
         .worst_case
         .worst_case_indexed_secondary_mirror = 9;
-    unknown(worst_with_tree_types_of(entry(), &layers, 7, &version).expect_err("unknown rows"));
+    refused_by(
+        "worst_case_indexed_secondary_mirror",
+        worst_with_tree_types_of(entry(), &layers, 7, &version).expect_err("unknown rows"),
+    );
     let rows = GroveDb::worst_case_indexed_secondary_mirror(
         &known(&path(&[b"x", kind.key()])),
         tree_type_of(&kind.empty()),
         &WorstCaseLayerInformation::MaxElementsNumber(7),
         &version,
     );
-    unknown(rows.cost_as_result().expect_err("unknown rows"));
+    refused_by(
+        "worst_case_indexed_secondary_mirror",
+        rows.cost_as_result().expect_err("unknown rows"),
+    );
 }
 
 #[test]
@@ -2560,5 +2634,5 @@ fn es2_the_worst_case_that_is_told_no_tree_type_has_the_models_of_its_grove_vers
     worst_of_typed(ops(), typed_layers.clone(), &GROVE_V6).expect("the put is estimated");
     let refused =
         worst_of_typed(ops(), typed_layers, &another).expect_err("another count of nodes");
-    assert!(matches!(refused, Error::VersionError(_)), "{refused:?}");
+    refused_by("worst_case_propagate_of_operations", refused);
 }

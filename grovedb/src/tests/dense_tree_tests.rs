@@ -1653,6 +1653,9 @@ fn test_dense_tree_transaction_commit() {
         .expect("count inside tx");
     assert_eq!(count_inside, 1);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit
     db.commit_transaction(tx).unwrap().expect("commit");
 
@@ -1744,6 +1747,9 @@ fn test_dense_tree_batch_with_transaction() {
         .expect("count outside tx");
     assert_eq!(count_outside, 0);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit
     db.commit_transaction(tx).unwrap().expect("commit");
 
@@ -2514,6 +2520,9 @@ fn test_dense_successful_batch_after_failed_batch() {
         .unwrap()
         .expect("second batch should succeed");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit the transaction
     db.commit_transaction(tx)
         .unwrap()

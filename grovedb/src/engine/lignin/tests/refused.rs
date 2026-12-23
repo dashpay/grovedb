@@ -44,7 +44,7 @@ use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::{
     append_only::{check, verified, Answer, Appended, Bulk, Commitment, Dense, History, Mmr},
-    Lignin, LigninEngine,
+    carrying, Lignin, LigninEngine,
 };
 use crate::{
     engine::Engine,
@@ -454,9 +454,13 @@ fn an_engine_says_whether_it_rolls_a_write_scope_back() {
 /// both engines. Where it is refused, LigninDB holds the same either way,
 /// and RocksDB holds what LigninDB does where the call had no transaction,
 /// which it gave up.
+///
+/// The charges of upstream were taken for the grove versions whose
+/// writes carry to the root of the grove, and the test runs on those
+/// ([`carrying`]).
 #[test]
 fn the_scope_of_the_insert_changes_no_answer_and_no_cost() {
-    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, v) in carrying().enumerate() {
         let number = number + 1;
         for (key, made) in [(CHILD, false), (b"z".as_slice(), true)] {
             let on_lignin = [true, false].map(|in_a_transaction| {

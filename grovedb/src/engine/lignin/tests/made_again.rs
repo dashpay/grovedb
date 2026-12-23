@@ -133,6 +133,9 @@ impl<'db, E: Engine> Run<'db, E> {
     /// Takes in a write of elements and the root hash that `through` reads
     /// after it. A write that the history does not make leaves
     /// [`NOT_MADE`] in its place, and the root hash is read all the same.
+    /// A transaction is finalized before its root hash is read, which a
+    /// grove version whose writes stop asks for and which does nothing on
+    /// one whose writes carry to the root of the grove.
     fn write<T: Whole>(
         &mut self,
         name: &str,
@@ -156,6 +159,9 @@ impl<'db, E: Engine> Run<'db, E> {
                     return;
                 }
             }
+        }
+        if let Some(transaction) = through {
+            (self.h.db.finalize(transaction, self.h.v).unwrap()).expect("the finalize");
         }
         let root = self.h.db.root_hash(through, self.h.v);
         self.h.read("root", root);

@@ -10,7 +10,7 @@ mod tests {
         OperationCost,
     };
     use grovedb_epoch_based_storage_flags::StorageFlags;
-    use grovedb_version::version::GroveVersion;
+    use grovedb_version::version::{v5::GROVE_V5, GroveVersion};
     use intmap::IntMap;
 
     use crate::{
@@ -82,9 +82,21 @@ mod tests {
         assert_eq!(storage_flags, expected_storage_flags);
     }
 
-    fn verify_references<'db>(grove_db: &'db TempGroveDb, tx: &Transaction<'db>) {
+    /// Finalizes the transaction and verifies the grove, references included,
+    /// on the grove version it is given. On a grove version whose writes
+    /// stop, the hosts above a write are behind until a finalize; on one
+    /// whose writes carry to the root, the finalize does nothing.
+    fn verify_references<'db>(
+        grove_db: &'db TempGroveDb,
+        tx: &Transaction<'db>,
+        grove_version: &GroveVersion,
+    ) {
+        grove_db
+            .finalize(tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         let issues = grove_db
-            .visualize_verify_grovedb(Some(tx), true, false, &Default::default())
+            .visualize_verify_grovedb(Some(tx), true, false, grove_version)
             .unwrap();
         assert_eq!(
             issues.len(),
@@ -168,6 +180,9 @@ mod tests {
             .cost_as_result()
             .expect("expected to apply batch");
 
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         let apply_root_hash = db
             .root_hash(Some(&tx), grove_version)
             .unwrap()
@@ -213,6 +228,9 @@ mod tests {
             .cost_as_result()
             .expect("expected to apply batch");
 
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         let apply_partial_root_hash = db
             .root_hash(Some(&tx), grove_version)
             .unwrap()
@@ -252,7 +270,7 @@ mod tests {
 
     #[test]
     fn test_partial_costs_with_add_balance_operations() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -489,7 +507,7 @@ mod tests {
             grove_version,
         );
 
-        verify_references(&db, &tx);
+        verify_references(&db, &tx, grove_version);
     }
 
     #[test]
@@ -584,7 +602,7 @@ mod tests {
                 grove_version,
             );
 
-            verify_references(&db, &tx);
+            verify_references(&db, &tx, grove_version);
         }
     }
 
@@ -683,7 +701,7 @@ mod tests {
                 grove_version,
             );
 
-            verify_references(&db, &tx);
+            verify_references(&db, &tx, grove_version);
         }
     }
 
@@ -783,13 +801,13 @@ mod tests {
                 grove_version,
             );
 
-            verify_references(&db, &tx);
+            verify_references(&db, &tx, grove_version);
         }
     }
 
     #[test]
     fn test_one_update_smaller_item_same_base_epoch_with_reference() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
 
         let owner_id = [1; 32];
@@ -888,7 +906,7 @@ mod tests {
                 grove_version,
             );
 
-            verify_references(&db, &tx);
+            verify_references(&db, &tx, &Default::default());
         }
     }
 
@@ -975,7 +993,7 @@ mod tests {
                 grove_version,
             );
 
-            verify_references(&db, &tx);
+            verify_references(&db, &tx, grove_version);
         }
     }
 
@@ -1058,7 +1076,7 @@ mod tests {
             grove_version,
         );
 
-        verify_references(&db, &tx);
+        verify_references(&db, &tx, grove_version);
     }
 
     #[test]
@@ -1140,7 +1158,7 @@ mod tests {
             grove_version,
         );
 
-        verify_references(&db, &tx);
+        verify_references(&db, &tx, grove_version);
     }
 
     #[test]
@@ -1218,7 +1236,7 @@ mod tests {
             grove_version,
         );
 
-        verify_references(&db, &tx);
+        verify_references(&db, &tx, grove_version);
     }
 
     #[test]
@@ -1297,7 +1315,7 @@ mod tests {
             grove_version,
         );
 
-        verify_references(&db, &tx);
+        verify_references(&db, &tx, grove_version);
     }
 
     #[test]
@@ -1385,12 +1403,12 @@ mod tests {
                 grove_version,
             );
 
-            verify_references(&db, &tx);
+            verify_references(&db, &tx, grove_version);
         }
     }
     #[test]
     fn test_one_update_smaller_item_add_flags() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
 
         let owner_id = [1; 32];
@@ -1488,7 +1506,7 @@ mod tests {
                 grove_version,
             );
 
-            verify_references(&db, &tx);
+            verify_references(&db, &tx, &Default::default());
         }
     }
 }

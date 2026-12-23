@@ -8,6 +8,7 @@
 mod batch_estimates;
 mod estimates;
 mod grove;
+mod predicates;
 
 use grovedb_costs::{
     storage_cost::removal::StorageRemovedBytes::{
@@ -21,13 +22,24 @@ use grovedb_merk::{
     tree_type::TreeType,
 };
 use grovedb_path::SubtreePath;
-use grovedb_version::version::{v5::GROVE_V5, v6::GROVE_V6, GroveVersion};
+use grovedb_version::version::{
+    v1::GROVE_V1, v2::GROVE_V2, v3::GROVE_V3, v4::GROVE_V4, v5::GROVE_V5, v6::GROVE_V6,
+    GroveVersion,
+};
 
 use self::grove::{Change, Grove, Path, WriteCost};
 use crate::{
     tests::{make_empty_grovedb, TempGroveDb},
     Element,
 };
+
+/// The grove versions whose writes carry what they changed to the root of
+/// the grove themselves, by name: 1 to 5. They keep the estimates they
+/// were admitted with, which the tests of these rules hold beside those of
+/// grove version 6.
+fn versions_that_carry() -> [&'static GroveVersion; 5] {
+    [&GROVE_V1, &GROVE_V2, &GROVE_V3, &GROVE_V4, &GROVE_V5]
+}
 
 /// Every tree that keeps its elements in a Merk of its own and is no
 /// indexed tree: the trees a write can stop at.

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use grovedb_costs::{storage_cost::removal::StorageRemovedBytes::NoStorageRemoval, OperationCost};
 use grovedb_element::indexed::IndexAxis;
 use grovedb_merk::estimated_costs::worst_case_costs::WorstCaseLayerInformation;
-use grovedb_version::version::{v4::GROVE_V4, GroveVersion};
+use grovedb_version::version::{v4::GROVE_V4, v5::GROVE_V5, GroveVersion};
 
 use crate::{
     batch::{
@@ -1047,7 +1047,7 @@ fn an_add_on_over_a_filled_tree_is_held_to_its_parent() {
         non_counted(Element::new_tree(Some(CHILD.to_vec())))
     );
 
-    let v = GroveVersion::latest();
+    let v = &GROVE_V5;
     let db = make_test_grovedb(v);
     let before = root_hash(&db, v);
     let alone = apply(&db, vec![insert_op(&[], b"other", wrapped.clone())], v).expect_err("alone");

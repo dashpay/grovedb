@@ -116,10 +116,13 @@ const SUBTREE_DUMP: Status = Status::LeftOut(
      other",
 );
 
-const STOP_POINTS: Status = Status::LeftOut(
+const STOP_POINTS: Status = Status::Consumer(
     "of a transaction with a write that stopped at a stop point, which a write does from grove \
-     version 6 on; that grove version is defined and not listed, and a stream is of a grove \
-     version that is listed. `grovedb::propagation::tests` runs it on both engines",
+     version 6 on: whoever applies a stream on such a grove version finalizes the transaction \
+     of a block before it commits it, and where an operation asks for a finalized tree, and \
+     asks whether the transaction is finalized before it reads its root hash \
+     (`workload::stop_points`, behind `Transactions` and the runner of the golden corpus, \
+     which records each finalize with its cost and the root hash after it)",
 );
 
 const AGGREGATE_READER: Status = inside("run_path_query");

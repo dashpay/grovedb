@@ -3566,7 +3566,7 @@ fn written_over<Old: Indexed, New: Indexed, E: Engine>(
 /// the next write into the tree, are RocksDB's. The new tree is of the
 /// kind of the old one, of a kind with fewer axes, whose secondaries
 /// change places, and of another kind with another axis. This is on the
-/// grove versions that remove the records of the old tree, 4 and 5.
+/// grove versions that remove the records of the old tree, 4 to 6.
 #[test]
 fn an_empty_indexed_tree_is_written_over_a_filled_one_in_one_batch_and_in_parts() {
     #[cfg_attr(not(feature = "rocksdb_storage"), allow(unused_variables))]
@@ -3648,7 +3648,7 @@ fn an_empty_indexed_tree_is_written_over_a_filled_one_in_one_batch_and_in_parts(
         batch.overwrite_indexed_cleanup_inspection > 0
     };
     let versions: Vec<usize> = (1..=GROVE_VERSIONS.len()).filter(swept).collect();
-    assert_eq!(versions, [4, 5]);
+    assert_eq!(versions, [4, 5, 6]);
     for number in versions {
         for in_parts in [false, true] {
             case::<Count, Count>(number, in_parts);
@@ -4227,17 +4227,17 @@ fn an_element_is_written_over_a_tree_of_every_kind_on_every_grove_version() {
             }
         }
     }
-    // Five grove versions, four old trees filled and emptied, six
+    // Six grove versions, four old trees filled and emptied, six
     // elements, a batch whole and in parts.
-    assert_eq!(cases, 5 * 4 * 2 * 6 * 2);
+    assert_eq!(cases, 6 * 4 * 2 * 6 * 2);
     // Refused: the tree of the count axis under one of its own kind, and
     // the tree of three axes under each of the three, on three grove
     // versions, whole and in parts.
     assert_eq!(refused.len(), 3 * (1 + 3) * 2);
     assert!(refused.iter().all(|(number, ..)| *number <= 3));
     // Left behind: three kinds of indexed tree over a filled sum tree on
-    // five grove versions, and the two that share no axis with the tree
+    // six grove versions, and the two that share no axis with the tree
     // of the count axis over that tree on three, whole and in parts.
     #[cfg(feature = "rocksdb_storage")]
-    assert_eq!(left_behind.len(), (5 * 3 + 3 * 2) * 2);
+    assert_eq!(left_behind.len(), (6 * 3 + 3 * 2) * 2);
 }

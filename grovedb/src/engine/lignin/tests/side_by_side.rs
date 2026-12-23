@@ -26,7 +26,7 @@ use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::{
     append_only::{check, on_both_engines, sound, taken, verified, Answer, History},
-    Lignin,
+    carrying, Lignin,
 };
 use crate::{
     batch::QualifiedGroveDbOp,
@@ -413,9 +413,13 @@ fn cleared_and_deleted<E: Engine>(db: &GroveDb<E>, v: &GroveVersion) -> Vec<Answ
 /// RocksDB refuses at the commit. LigninDB may refuse at the write, with
 /// the transaction as it was: the history takes both in as the conflict
 /// of the transaction.
+///
+/// The two writers meet in the Merks above the trees they write, which
+/// both rewrite where a write carries to the root of the grove: the
+/// history runs on the grove versions that do ([`carrying`]).
 #[test]
 fn a_clear_and_a_delete_in_a_transaction_that_a_commit_met_end_as_on_rocksdb() {
-    on_both_engines!(cleared_and_deleted, |answers: &[Answer], number: usize| {
+    let told = |answers: &[Answer], number: usize| {
         assert!(sound(answers), "grove version {number}");
         for (case, met) in MET.iter().enumerate() {
             let ended = answer_of(answers, &format!("the transaction, met {met}"));
@@ -446,7 +450,8 @@ fn a_clear_and_a_delete_in_a_transaction_that_a_commit_met_end_as_on_rocksdb() {
                 assert_eq!(tree, "Ok(true)", "{met}");
             }
         }
-    });
+    };
+    on_both_engines!(cleared_and_deleted, told, carrying());
 }
 
 fn move_op(at: &[u8], key: &[u8], to: &[u8]) -> QualifiedGroveDbOp {

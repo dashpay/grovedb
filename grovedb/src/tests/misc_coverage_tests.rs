@@ -122,6 +122,9 @@ fn root_hash_with_transaction() {
     .unwrap()
     .expect("should insert within transaction");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Root hash within the transaction should reflect the insert
     let root_hash_in_tx = db
         .root_hash(Some(&tx), grove_version)
@@ -425,6 +428,9 @@ fn transaction_commit() {
         .unwrap();
     assert!(result.is_err(), "item should not be visible before commit");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit
     db.commit_transaction(tx)
         .unwrap()
@@ -960,6 +966,9 @@ fn batch_operations_exercise_merk_cache() {
         .expect("should get k3");
     assert_eq!(elem, Element::new_item(b"v3".to_vec()));
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Verify grovedb is consistent after batch
     db.commit_transaction(tx).unwrap().expect("should commit");
 
@@ -1379,6 +1388,9 @@ fn verify_grovedb_with_transaction() {
     .unwrap()
     .expect("should insert in transaction");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Verify within transaction
     let issues = db
         .verify_grovedb(Some(&tx), false, true, grove_version)
@@ -2516,8 +2528,9 @@ fn batch_average_case_delete_sum_tree_cost() {
 fn average_case_get_merk_at_path_non_empty() {
     use grovedb_costs::OperationCost;
     use grovedb_storage::rocksdb_storage::RocksDbStorage;
+    use grovedb_version::version::v5::GROVE_V5;
 
-    let grove_version = GroveVersion::latest();
+    let grove_version = &GROVE_V5;
     let path = KeyInfoPath(vec![KeyInfo::KnownKey(b"tree1".to_vec())]);
     let mut cost = OperationCost::default();
 
@@ -2576,8 +2589,9 @@ fn average_case_get_merk_at_path_empty_root() {
 fn average_case_get_merk_at_path_sum_tree_type() {
     use grovedb_costs::OperationCost;
     use grovedb_storage::rocksdb_storage::RocksDbStorage;
+    use grovedb_version::version::v5::GROVE_V5;
 
-    let grove_version = GroveVersion::latest();
+    let grove_version = &GROVE_V5;
     let path = KeyInfoPath(vec![KeyInfo::KnownKey(b"sum_path".to_vec())]);
     let mut cost = OperationCost::default();
 
@@ -2734,8 +2748,9 @@ fn average_case_get_cost_with_references() {
 fn worst_case_get_merk_at_path_non_root() {
     use grovedb_costs::OperationCost;
     use grovedb_storage::rocksdb_storage::RocksDbStorage;
+    use grovedb_version::version::v5::GROVE_V5;
 
-    let grove_version = GroveVersion::latest();
+    let grove_version = &GROVE_V5;
     let path = KeyInfoPath(vec![KeyInfo::KnownKey(b"tree1".to_vec())]);
     let mut cost = OperationCost::default();
 

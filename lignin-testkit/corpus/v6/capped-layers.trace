@@ -1,0 +1,192 @@
+lignin-golden-trace 1
+name capped-layers
+seed 0x1
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload capped-layers
+cffd0r86a8
+  step 0
+  # Write(Insert { path: [], key: [99, 97, 112, 112, 101, 100, 45, 108, 97, 121, 101, 114, 115], element: tree: None })
+  cost seeks=3 loaded=0 added=133 replaced=0 removed=- hashes=3 sinsemilla=0
+  root 7a0e2ffd2e09b0ae847ebd534771a9436a5338acc2642feb0ffb1acc12db4e8a
+ca859
+c68d6
+c6c83
+cb077
+c3d90
+c5b68
+c6322
+c0071
+cc83c
+cc7ec
+c6e17
+c4e34
+c019a
+c46e1
+c1f7b
+c3da5
+c0afc
+cff72
+cf28f
+c2c2b
+c8c6a
+c9829
+c0817
+c6202
+cebad
+c23d9
+cf2eb
+c33bf
+c5fad
+cb077
+ca88c
+cc2df
+c8c93
+cc8da
+c7346
+c206b
+cb8dd
+cb062
+c84d0
+cd740
+c4bd0
+cb5f7
+c8f33
+c7caa
+cfa3e
+ccd0a
+cfe60
+c7fd6
+c9056
+cfc77
+c6b2b
+c114a
+c9f51
+c9f51
+c1f7b
+c1641
+c19b2
+cf431
+c24af
+c1262
+cddaf
+c1e66
+c1641
+c9f51
+c1641
+c24af
+c6b2b
+c53a0
+cddaf
+c24af
+c9f51
+cd72c
+c1641
+c7fd6
+c054d
+c3429
+c24af
+c0817
+cbe8e
+cddaf
+c1f7b
+c95ce
+finalize c725cre99b
+cb7ddre99b
+  step 83
+  # Commit
+  finalize cost seeks=87 loaded=5510 added=0 replaced=2676 removed=- hashes=148 sinsemilla=0
+  finalize root 602dff206d5cb54b92eb249ba119596f87d1a9d023ef93913bbd8afc716caa0c
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 602dff206d5cb54b92eb249ba119596f87d1a9d023ef93913bbd8afc716caa0c
+ce264
+ca29f
+cd288
+c2cbb
+cd914
+c80ae
+c2304
+  step 90
+  # Write(Delete { path: [[99, 97, 112, 112, 101, 100, 45, 108, 97, 121, 101, 114, 115], [105, 110, 100, 101, 120], [0, 0, 0, 48]], key: [100, 49] })
+  cost seeks=4 loaded=222 added=0 replaced=134 removed=159 hashes=3 sinsemilla=0
+ce576
+c6136
+finalize c4794r933c
+cb7ddr933c
+c41a5v9547qe8cbp2bab
+  step 94
+  # Read(PathQuery { query: PathQuery { path: [[99, 97, 112, 112, 101, 100, 45, 108, 97, 121, 101, 114, 115], [105, 110, 100, 101, 120]], query: SizedQuery { query: Query { items: [RangeFrom([0, 0, 0, 1]..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: Some(Query { items: [RangeFull(..)], default_subquery_branch: SubqueryBranch { subquery_path: None, subquery: None }, cond… (729 characters)
+  cost seeks=17 loaded=2095 added=0 replaced=0 removed=- hashes=3 sinsemilla=0
+  result elements
+  rows 5
+  row 6361707065642d6c6179657273/696e646578/0000004b 6430 001e5e0d37f92e373deaa61fb4c40109a7987375612a16355e157126d241ab6200
+  row 6361707065642d6c6179657273/696e646578/0000004b 6431 00185d7878c516423dbe58ad6a61978fa811857f041163a062a200
+  row 6361707065642d6c6179657273/696e646578/0000004b 6432 000ed72374eca704371a53a00fefc65600
+  row 6361707065642d6c6179657273/696e646578 00000048 0100030d6361707065642d6c6179657273066c6f6f6b7570026c320000
+  row 6361707065642d6c6179657273/696e646578/00000045 6430 0007a8533be8c0738a00
+  skipped 0
+  prove-cost seeks=35 loaded=3955 added=0 replaced=0 removed=- hashes=6 sinsemilla=0
+  proof 701 01003b040d6361707065642d6c6179657273000a0201066c6f6f6b757000082efa61af99c153a942c89578df18b66ac56516dfc8d00e4546bd486b08ca6c010d6361707065642d6c617965727300750405696e64657800080201040000002d009df7f50c7221b30a72018b96e662ada8ff33263e54d549044fd8ad7d39da63700213630a18323cce2d227688b69074bbdfd804e120f33c3be63df41a7b46ff5cd81001c43b9206b0bea6a1ec11f9805fa73b254b4b3612c3d1d6901a1c1ffe557013ef110105696e64657800fb014a0b040000004b0006020102643100f38a1756849fd5e7b3ae32e7ab3f7e792fa822c5e3c5e5ae77e45f217f806da00d0400000048001a00172b739940b5f62905b6c048eb55348dffd7de4959aad709007545636e14a311ad1d585d3dbb47d1291dd82eca920cd6a81c6e0c8d00c477f9120b0400000045000602010264300022095ff3bb9cd85bd8d0f07fb230a354cdd77ba5ceb989967201cf60544c8b12120875d68c14fac94a38ea8e10b648566de6802520c661c86804f21028c9dbf5902813095392029a0d6a2d0a61ded474fbeb0bd464b05098fe12e1852713c43544ad5da9120840bd3416e25c89fc653a0a6f96553a1c854f04021df33267592cca9413ee78ec1309e6353ea183b40884ee1d54bdf4b2f6ac8ae08cce509c851ae06f72af88b3ffc51208e1d6be84f945a8a1ee8baca4362cb74e6862e3260163e3078db7a0979778707813020400000045003203026430000a0007a8533be8c0738a00014e0ee00b740a1e6ebd7e03c6f26ffc70b9466ee19786b8964bbadf57e7fdaec11100040000004b0061030264300021001e5e0d37f92e373deaa61fb4c40109a7987375612a16355e157126d241ab620003026431001b00185d7878c516423dbe58ad6a61978fa811857f041163a062a20010030264320011000ed72374eca704371a53a00fefc656001100
+  verification verified
+c15a2v7d07q51c2p958c
+c76afvbec2q6682p97eb
+cf689v0532q5e76p764e
+cbd7av80c9qadf1p5b22
+c3cb7v2cf4qc5b4p87f2
+cac12v4761q7aecp030f
+c5ad2
+c8579
+cafc2
+cd104
+cf2ac
+c206b
+c5efa
+c66e6
+c4469
+cd970
+c00da
+c06d3
+finalize c8538ra644
+cb7ddra644
+c6806vaa3eq8b83pb5c1
+ceeb6vfad9q75a4pdf46
+c3bd2vf747q80b3pbebe
+c2b8fv7a54qc0fcp1cfe
+cc07dvbc4aqe37bpe765
+c348fve734qdd33p0aec
+c45f0v31beq637fp8f91
+c9f50
+c803d
+c80ae
+c11c7
+c2c30
+c959e
+cc2e8
+finalize cbfc3r7fda
+cb7ddr7fda
+c6514v35aeq95afpab54
+cb338v1798qa1dap6f40
+c9270vc91fq1a49p83f3
+ca885v99deqc6a5p3f0c
+c0d2dvff00qc24dp4429
+cf605v65b3qc847p507f
+cec7dv87beqb5f1pc128
+c1015
+c3a59
+c14e5
+c0acf
+ccdff
+c1974
+c5859
+finalize c35ffr5ec0
+cb7ddr5ec0
+c522cv181fq1d83p3ea4
+c5d4ev6a19qcafep3fec
+ca5a5v704dqbae1pd669
+c737fvd336qfb3cp77cc
+c0d2dvff00qc24dp6ab9
+cc7edvbd37q70fcpd29e
+cbde6v6f65qeee9pf505
+stream 151 f411b3ffbaa4bf1259444b8d22749f1aeb58e8330d124c6d2c9815f5b816be4d
+tally failed=0 unproved=0 unverified=0
+end 151 25e1dfc477096087facc01d15ae55d72eab1384a22d218a28c8e389339e8e212

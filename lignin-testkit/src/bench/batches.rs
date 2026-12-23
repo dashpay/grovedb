@@ -162,7 +162,10 @@ fn one<E: Engine>(
     let op = Op::Batch(ops);
     let mut block = engine.begin_block();
     let start = Instant::now();
-    let cost = block.apply(&op, grove_version)?;
+    let mut cost = block.apply(&op, grove_version)?;
+    // The finalize of the block is work of the batch, and not of the
+    // commit.
+    cost += block.finalize(grove_version)?;
     let apply = start.elapsed();
     let start = Instant::now();
     block.commit()?;

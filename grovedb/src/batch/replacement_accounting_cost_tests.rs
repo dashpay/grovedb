@@ -14,7 +14,7 @@ mod tests {
     use grovedb_merk::{
         element::tree_type::ElementTreeTypeExtensions, tree::kv::KV, tree_type::TreeType,
     };
-    use grovedb_version::version::{v3::GROVE_V3, v4::GROVE_V4, GroveVersion};
+    use grovedb_version::version::{v3::GROVE_V3, v4::GROVE_V4, v5::GROVE_V5, GroveVersion};
     use intmap::IntMap;
 
     use crate::batch::replacement_test_support::{
@@ -522,7 +522,7 @@ mod tests {
     fn a_write_that_keeps_the_stored_flags_cannot_be_a_replacement() {
         use grovedb_costs::storage_cost::transition::ElementFlagsUpdate;
 
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let assert_refused = |error: Error| {
             assert!(
                 matches!(error, Error::InvalidBatchOperation(reason) if reason.contains("are the stored flags")),

@@ -25,8 +25,13 @@
 //! [`StreamDigest`](crate::workload::StreamDigest). Inside a segment:
 //!
 //! - a step line, [`Step::line`](super::step::Step::line), for every step;
+//! - before the line of a step, on a grove version whose writes stop at a
+//!   stop point, a line for each thing the runner did before the operation,
+//!   [`Before::line`](super::step::Before::line): a word and the letters of
+//!   a step line, as `finalize c8a41r62cf`;
 //! - or, for a segment too long for that, `@steps digest` checkpoints: the
-//!   first 32 bits of the trace digest after that many steps of the trace;
+//!   first 32 bits of the trace digest after that many steps of the trace,
+//!   in place of both kinds of line;
 //! - indented blocks, a `step` line with the step's number in the trace and
 //!   then [`Step::detail`](super::step::Step::detail), for the steps written
 //!   out in full. Indented lines starting with `#` are remarks: the
@@ -39,7 +44,9 @@
 
 use std::fmt::{self, Write as _};
 
-use super::step::{differing_parts, is_lower_hex, is_step_line, Part};
+use super::step::{
+    before_lines_differ_in, differing_parts, is_before_line, is_lower_hex, is_step_line, Part,
+};
 
 const MAGIC: &str = "lignin-golden-trace 1";
 
@@ -115,6 +122,10 @@ pub struct Segment {
 pub enum Entry {
     /// The short form of the next step.
     Step(String),
+    /// The short form of something the runner did before the operation of
+    /// the next step. The lines of one step follow each other, and the
+    /// line of the step follows them.
+    Before(String),
     /// The first 32 bits of the trace digest after this many steps.
     Checkpoint(u64, String),
     /// A step in full.
@@ -146,7 +157,7 @@ impl Trace {
             let _ = writeln!(out, "workload {}", segment.workload);
             for entry in &segment.entries {
                 match entry {
-                    Entry::Step(line) => {
+                    Entry::Step(line) | Entry::Before(line) => {
                         let _ = writeln!(out, "{line}");
                     }
                     Entry::Checkpoint(steps, digest) => {
@@ -225,6 +236,23 @@ impl Trace {
             if tally.is_some() && !line.starts_with("end ") {
                 return Err(error(format!("`{line}` follows the tally")));
             }
+            // What the runner did before a step is followed by more of it
+            // or by the line of the step.
+            let before_a_step = open
+                .as_ref()
+                .and_then(|segment| segment.entries.last())
+                .and_then(|entry| match entry {
+                    Entry::Before(before) => Some(before),
+                    _ => None,
+                });
+            if let Some(before) = before_a_step
+                && !is_before_line(line)
+                && !is_step_line(line)
+            {
+                return Err(error(format!(
+                    "`{before}` is before a step, and `{line}` is no step"
+                )));
+            }
             if let Some(indented) = line.strip_prefix("  ") {
                 let segment = open
                     .as_mut()
@@ -286,6 +314,11 @@ impl Trace {
                     .as_mut()
                     .ok_or_else(|| error("a step is written outside a workload".into()))?;
                 segment.entries.push(Entry::Step(line.to_string()));
+            } else if is_before_line(line) {
+                let segment = open
+                    .as_mut()
+                    .ok_or_else(|| error("a step is written outside a workload".into()))?;
+                segment.entries.push(Entry::Before(line.to_string()));
             } else {
                 return Err(error(format!("`{line}` is not a line of a trace")));
             }
@@ -316,7 +349,7 @@ impl Trace {
             .flat_map(|segment| &segment.entries)
             .filter_map(|entry| match entry {
                 Entry::Detail(detail) => Some(detail),
-                Entry::Step(_) | Entry::Checkpoint(..) => None,
+                Entry::Step(_) | Entry::Before(_) | Entry::Checkpoint(..) => None,
             })
     }
 
@@ -381,19 +414,48 @@ impl Trace {
                 );
                 return differences;
             }
-            if actual.entries.len() != expected.entries.len() {
-                differ(
-                    None,
-                    format!(
-                        "{workload} is laid out in {} entries, recorded in {}",
-                        actual.entries.len(),
-                        expected.entries.len()
-                    ),
-                );
-                return differences;
-            }
+            let entries = (actual.entries.len(), expected.entries.len());
             for (actual, expected) in actual.entries.iter().zip(&expected.entries) {
                 match (actual, expected) {
+                    (Entry::Before(actual), Entry::Before(expected)) => {
+                        if actual != expected {
+                            let parts = before_lines_differ_in(expected, actual);
+                            let parts: Vec<&str> = (parts.unwrap_or_default().into_iter())
+                                .map(Part::name)
+                                .collect();
+                            let what = match parts.is_empty() {
+                                true => "something else was made".to_string(),
+                                false => format!("{} differ", parts.join(" and ")),
+                            };
+                            differ(
+                                Some(step),
+                                format!(
+                                    "{workload}: before the step, {what}: {actual}, recorded \
+                                     {expected}"
+                                ),
+                            );
+                        }
+                    }
+                    (Entry::Before(actual), _) => {
+                        differ(
+                            Some(step),
+                            format!(
+                                "{workload}: `{actual}` was made before the step, and the \
+                                 recording has no such line there"
+                            ),
+                        );
+                        return differences;
+                    }
+                    (_, Entry::Before(expected)) => {
+                        differ(
+                            Some(step),
+                            format!(
+                                "{workload}: the recording has `{expected}` before the step, and \
+                                 nothing of the kind was made there"
+                            ),
+                        );
+                        return differences;
+                    }
                     (Entry::Step(actual), Entry::Step(expected)) => {
                         if actual != expected {
                             let parts = differing_parts(expected, actual).unwrap_or_default();
@@ -445,6 +507,16 @@ impl Trace {
                         return differences;
                     }
                 }
+            }
+            if entries.0 != entries.1 {
+                differ(
+                    None,
+                    format!(
+                        "{workload} is laid out in {} entries, recorded in {}",
+                        entries.0, entries.1
+                    ),
+                );
+                return differences;
             }
         }
         if self.tally != expected.tally {
@@ -980,6 +1052,182 @@ mod tests {
         );
         assert!(!recorded.tally.is_clean());
         assert!(Tally::default().is_clean());
+    }
+
+    /// A trace of a grove version whose writes stop: a write after which
+    /// a mark stands, a commit with its finalize, an operation that was
+    /// first refused, and a move with the commit before it.
+    fn stopping() -> Trace {
+        let step = |line: &str| Entry::Step(line.to_string());
+        let before = |line: &str| Entry::Before(line.to_string());
+        Trace {
+            name: "moves".to_string(),
+            seed: 1,
+            grove_version: 6,
+            engine: "abc123".to_string(),
+            segments: vec![Segment {
+                workload: "moves".to_string(),
+                entries: vec![
+                    step("c0001"),
+                    before("finalize c0002r0003"),
+                    step("c0004r0003"),
+                    Entry::Detail(Detail {
+                        step: 1,
+                        lines: vec![
+                            "finalize cost seeks=2".to_string(),
+                            "finalize root 00".to_string(),
+                            "cost seeks=0".to_string(),
+                            "root 00".to_string(),
+                        ],
+                        remarks: vec!["Commit".to_string()],
+                    }),
+                    before("refused c0005e0006"),
+                    before("finalize c0007r0008"),
+                    step("c0009"),
+                    before("finalize c000ar000b"),
+                    before("commit c000cr000b"),
+                    step("c000d"),
+                ],
+                ops: 4,
+                stream: DIGEST.to_string(),
+            }],
+            tally: Tally::default(),
+            steps: 4,
+            digest: DIGEST.to_string(),
+        }
+    }
+
+    #[test]
+    fn what_came_before_a_step_is_a_line_before_the_line_of_the_step() {
+        let trace = stopping();
+        let text = trace.render();
+        assert_eq!(
+            text,
+            format!(
+                "lignin-golden-trace 1\nname moves\nseed 0x1\ngrove-version 6\nengine \
+                 abc123\nworkload moves\nc0001\nfinalize c0002r0003\nc0004r0003\n  step 1\n  # \
+                 Commit\n  finalize cost seeks=2\n  finalize root 00\n  cost seeks=0\n  root \
+                 00\nrefused c0005e0006\nfinalize c0007r0008\nc0009\nfinalize \
+                 c000ar000b\ncommit c000cr000b\nc000d\nstream 4 {DIGEST}\ntally failed=0 \
+                 unproved=0 unverified=0\nend 4 {DIGEST}\n"
+            )
+        );
+        assert_eq!(Trace::parse(&text), Ok(trace.clone()));
+        assert!(trace.differences_from(&trace).is_empty());
+        assert_eq!(trace.details().count(), 1);
+
+        // Such a line is followed by more of them or by the line of its
+        // step, inside a workload.
+        let lines: Vec<&str> = text.lines().collect();
+        let with = |index: usize, replacement: &str| {
+            let mut lines = lines.clone();
+            lines[index] = replacement;
+            lines.join("\n")
+        };
+        assert_eq!(lines[7], "finalize c0002r0003");
+        for (text, line, message) in [
+            (
+                with(8, "  step 1"),
+                9,
+                "`finalize c0002r0003` is before a step, and `  step 1` is no step",
+            ),
+            (
+                with(8, "@4 0a0b0c0d"),
+                9,
+                "is before a step, and `@4 0a0b0c0d` is no step",
+            ),
+            (
+                with(20, &format!("stream 3 {DIGEST}")),
+                21,
+                "`commit c000cr000b` is before a step",
+            ),
+            (
+                with(5, "finalize c0002r0003"),
+                6,
+                "a step is written outside a workload",
+            ),
+            (
+                with(7, "finalize c0002v0003"),
+                8,
+                "`finalize c0002v0003` is not a line of a trace",
+            ),
+            (
+                with(7, "finalized c0002r0003"),
+                8,
+                "`finalized c0002r0003` is not a line of a trace",
+            ),
+        ] {
+            let error = Trace::parse(&text).expect_err(&text);
+            assert_eq!(error.line, line, "{error}");
+            assert!(error.message.contains(message), "{error} lacks {message:?}");
+        }
+    }
+
+    #[test]
+    fn what_came_before_a_step_is_compared() {
+        let recorded = stopping();
+        let differences = |change: &dyn Fn(&mut Vec<Entry>)| {
+            let mut replayed = recorded.clone();
+            change(&mut replayed.segments[0].entries);
+            replayed
+                .differences_from(&recorded)
+                .iter()
+                .map(Difference::to_string)
+                .collect::<Vec<_>>()
+        };
+        let before = |line: &str| Entry::Before(line.to_string());
+        assert_eq!(
+            differences(&|entries| entries[1] = before("finalize c0002rffff")),
+            [
+                "step 1: moves: before the step, root hash differ: finalize c0002rffff, recorded \
+                 finalize c0002r0003"
+            ]
+        );
+        assert_eq!(
+            differences(&|entries| entries[5] = before("finalize cffffe0008")),
+            [
+                "step 2: moves: before the step, cost and error and root hash differ: finalize \
+                 cffffe0008, recorded finalize c0007r0008"
+            ]
+        );
+        assert_eq!(
+            differences(&|entries| entries[8] = before("finalize c000cr000b")),
+            [
+                "step 3: moves: before the step, something else was made: finalize c000cr000b, \
+                 recorded commit c000cr000b"
+            ]
+        );
+        // A replay that made something where the recording has nothing,
+        // and one that made nothing where the recording has something,
+        // name the step.
+        assert_eq!(
+            differences(&|entries| entries.insert(0, before("finalize c0002r0003"))),
+            [
+                "step 0: moves: `finalize c0002r0003` was made before the step, and the \
+                 recording has no such line there"
+            ]
+        );
+        assert_eq!(
+            differences(&|entries| {
+                entries.remove(7);
+                entries.remove(7);
+            }),
+            [
+                "step 3: moves: the recording has `finalize c000ar000b` before the step, and \
+                 nothing of the kind was made there"
+            ]
+        );
+        // A step that differs is named before the layout is.
+        assert_eq!(
+            differences(&|entries| {
+                entries[0] = Entry::Step("cffff".to_string());
+                entries.pop();
+            }),
+            [
+                "step 0: moves: cost differ: cffff, recorded c0001",
+                "moves is laid out in 9 entries, recorded in 10",
+            ]
+        );
     }
 
     #[test]

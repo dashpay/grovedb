@@ -243,6 +243,15 @@ fn run(
         let outcome = result
             .value
             .unwrap_or_else(|error| panic!("{context}\nrefused: {error:?}"));
+        // On a grove version whose writes stop at a stop point, what this
+        // run reads of the block next is behind until a finalize: the root
+        // hash is refused, and the element of a tree that a write stopped
+        // at answers as the last finalize left it. The run holds every
+        // operation to the state after it, so it finalizes after each one,
+        // as an application does before it reads such a thing. On a grove
+        // version whose writes carry to the root this does nothing.
+        (transactions.finalize(grove_version).unwrap())
+            .unwrap_or_else(|error| panic!("{context}\nthe finalize after it: {error:?}"));
         let seen = histories.record(&op);
         if let Some(model) = flags_model {
             model.check(
@@ -2630,6 +2639,8 @@ const PINNED_SUITES: &[(u32, u64, &str)] = &[
     (3, 22608, "4f19e079e5eecf7be31434834a2ed42e8101bbde94a9ca01cb0e45a89809991a"),
     (4, 23219, "143a5586ab7b9e4f5cb40c9fe289e8311fe8da83f8349dbe0d91c36d1f4be68e"),
     (5, 24181, "f3683ac821255766ceb8066970bf115f69bec63d98088281913d98450d1f9360"),
+    // Grove version 6 has the features of grove version 5, and its streams.
+    (6, 24181, "f3683ac821255766ceb8066970bf115f69bec63d98088281913d98450d1f9360"),
 ];
 
 #[test]

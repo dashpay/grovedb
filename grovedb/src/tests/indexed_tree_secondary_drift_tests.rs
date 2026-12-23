@@ -224,6 +224,10 @@ mod tests {
             .commit_multi_context_batch(batch, Some(&tx))
             .unwrap()
             .expect("commit secondary drift");
+        // The walk above stops on a grove version whose writes stop, and the
+        // commit of the storage transaction is refused by nothing: without
+        // the finalize the committed state would keep a mark.
+        db.finalize(&tx, gv).unwrap().expect("the finalize");
         tx.commit().expect("tx commit");
     }
 
@@ -1225,6 +1229,7 @@ mod tests {
             .apply_batch(batch, &tx)
             .unwrap()
             .expect("commit axis drift");
+        db.finalize(&tx, gv).unwrap().expect("the finalize");
         db.commit_transaction(tx).unwrap().expect("tx commit");
     }
 
@@ -1314,6 +1319,10 @@ mod tests {
             .commit_multi_context_batch(batch, Some(&tx))
             .unwrap()
             .expect("commit rebind");
+        // The walk above stops on a grove version whose writes stop, and the
+        // commit of the storage transaction is refused by nothing: without
+        // the finalize the committed state would keep a mark.
+        db.finalize(&tx, gv).unwrap().expect("the finalize");
         tx.commit().expect("tx commit");
     }
 

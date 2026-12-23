@@ -890,6 +890,9 @@ fn test_mmr_tree_transaction_commit() {
         .expect("leaf count inside tx");
     assert_eq!(count_inside, 1);
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit
     db.commit_transaction(tx).unwrap().expect("commit");
 
@@ -1478,6 +1481,9 @@ fn test_mmr_tree_batch_with_transaction() {
         .expect("leaf count inside tx");
     assert_eq!(count_inside, 2, "data should be visible inside tx");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit the transaction
     db.commit_transaction(tx).unwrap().expect("commit tx");
 
@@ -1983,6 +1989,9 @@ fn test_mmr_successful_batch_after_failed_batch() {
         .unwrap()
         .expect("second batch should succeed");
 
+    db.finalize(&tx, grove_version)
+        .unwrap()
+        .expect("the finalize");
     // Commit the transaction
     db.commit_transaction(tx)
         .unwrap()

@@ -1,0 +1,239 @@
+lignin-golden-trace 1
+name flat-drops
+seed 0x1
+grove-version 6
+engine 8f26fabf7f0ff064ce28fa6421318ee832258d9f
+workload flat-drops
+cfb3br794e
+  step 0
+  # Write(Insert { path: [], key: [100, 114, 111, 112, 115], element: tree: None })
+  cost seeks=3 loaded=0 added=117 replaced=0 removed=- hashes=3 sinsemilla=0
+  root 8f245f67ebe1468ad13dc0bf98c18b4e03875bab5673d706597b2e5e22146c20
+c0071
+finalize c62bcrc1e6
+cb7ddrc1e6
+  step 2
+  # Commit
+  finalize cost seeks=3 loaded=75 added=0 replaced=79 removed=- hashes=3 sinsemilla=0
+  finalize root 113d779716f29ea8e79d7affabef3455d53e16a8ddd68b73258849ab19bf669e
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  root 113d779716f29ea8e79d7affabef3455d53e16a8ddd68b73258849ab19bf669e
+cd25f
+  step 3
+  # Batch([InsertOnly { path: [[100, 114, 111, 112, 115]], key: [114, 111, 117, 110, 100, 45, 48, 58, 116, 114, 101, 101], element: tree: None }, InsertOnly { path: [[100, 114, 111, 112, 115]], key: [114, 111, 117, 110, 100, 45, 48, 58, 115, 117, 109], element: sum_tree: None 0 }, InsertOnly { path: [[100, 114, 111, 112, 115]], key: [114, 111, 117, 110, 100, 45, 48, 58, 98, 105, 103, 45, 115, 117, 109… (3649 characters)
+  cost seeks=21 loaded=70 added=2853 replaced=78 removed=- hashes=120 sinsemilla=0
+finalize c2380r4257
+cb7ddr4257
+c1afd
+c105d
+c2e7f
+c8730
+c2e7f
+c1554
+c2e7f
+c105d
+c2e7f
+c46c3
+c161f
+cf2b3
+cdead
+c8355v5214
+  step 18
+  # Write(Append { path: [[100, 114, 111, 112, 115], [114, 111, 117, 110, 100, 45, 48, 58, 109, 109, 114]], entry: Mmr([157, 65, 232, 177, 247]) })
+  cost seeks=2 loaded=42 added=84 replaced=0 removed=- hashes=2 sinsemilla=0
+  result appended
+  root 0x1475aaf8812e0ea3ab6539f37b92d0811644edfb7bb388e7eefe191596969173
+  position 0
+c8699v5cfa
+c86dbvd829
+cfc9bvb8d9
+cbd08v9ba9
+c5c1dv24e0
+cd74cv100b
+c5ec4v02ff
+c3140vd225
+c191b
+c191b
+c191b
+cd50bva559
+cd50bv9951
+cd50bv194f
+finalize cd237rc0ef
+cb7ddrc0ef
+c1ab9
+cf8fc
+c81ed
+ce45d
+  step 37
+  # Write(DropFlat { path: [[100, 114, 111, 112, 115]], key: [114, 111, 117, 110, 100, 45, 48, 58, 112, 114, 111, 118, 97, 98, 108, 101, 45, 99, 111, 117, 110, 116, 45, 112, 114, 111, 118, 97, 98, 108, 101, 45, 98, 105, 103, 45, 115, 117, 109] })
+  cost seeks=13 loaded=1036 added=147 replaced=461 removed=210 hashes=11 sinsemilla=0
+ccd92
+c9161
+c2dd1
+c2cbb
+c4321
+ce52d
+cf749
+c8c17
+c84e7
+c1c61
+finalize c3240re63a
+cb7ddre63a
+cb7ddv608bre63a
+  step 49
+  # FlushPendingDrops
+  cost seeks=0 loaded=0 added=0 replaced=0 removed=- hashes=0 sinsemilla=0
+  result reclaimed
+  reclaimed 18
+  skipped-live 0
+  unresolved 0
+  root 40d8ba4bd55cdb97ccf08b5e8664c9e259b0bf14939c6ce09b678a1c15a95cd7
+cf524v41b3q2759pb7b6
+  step 50
+  # Read(Query(Query { path: [[100, 114, 111, 112, 115]], items: [RangeFull], subquery_path: None, subquery_all: false, limit: Some(8), left_to_right: true, raw: true }))
+  cost seeks=3 loaded=507 added=0 replaced=0 removed=- hashes=1 sinsemilla=0
+  rows 1
+  row 64726f7073 6b657074 0201040000000600
+  prove-cost seeks=4 loaded=332 added=0 replaced=0 removed=- hashes=4 sinsemilla=0
+  proof 143 010031040564726f707300080201046b657074007484260969fc6a42532decf562d591b242699a3b9d4f3c90ef9048afff321307010564726f707300511c046b65707400080201040000000600f5273edcd1b133314c9bb63a51a1e950a68a6f39d18336797164defef0e6ef480071c219bcf68c81c7997994b71fcccd7df45d3ba2e73cf102bf59c47e86177b4100
+  verification verified
+c3a3d
+c1e66
+c3337
+c8579
+cf52e
+c6b2b
+finalize c7595r7be2
+cb7ddr7be2
+c33f5vcabcq7e0ep65d1
+c0f94vfb6cq4a92p2e31
+cf524v2220q37f2p93f9
+ccd25
+finalize c1596r2356
+cb7ddr2356
+c1f77
+c105d
+c2e7f
+c46e9
+c2e7f
+c797e
+c2e7f
+c105d
+c2e7f
+c46c3
+c161f
+ce56e
+cdead
+c476fv3dd9
+c8191v05e0
+c52d5v7f25
+cbc47v8dfc
+c0104vc248
+c2e13vdfec
+cfc99v9fb2
+c1656vecef
+c5441vf82d
+c191b
+c191b
+c191b
+cd50bv81dd
+cd50bveb3d
+cd50bv21e5
+finalize c84afr990b
+cb7ddr990b
+c2de6
+c6bfe
+c79cd
+cbb5b
+c7091
+c90c0
+c0a79
+c62dc
+c5036
+cd9ec
+c45ff
+cd91d
+c749b
+cdd33
+ccb96
+finalize c932draf74
+cb7ddraf74
+cb7ddv608braf74
+cbab7vebc6q3e66p9c75
+cb9a1
+cd72c
+c01fd
+cc2e8
+c3f92
+c1f7b
+finalize c756ar0a1f
+cb7ddr0a1f
+c7ccbv5115qb710p9562
+cd482v8dfaq180ap9d36
+ca008v7bedq229fp4420
+ced16
+finalize c1596rbadd
+cb7ddrbadd
+c5bca
+c105d
+c2e7f
+ced4b
+c2e7f
+c4b0d
+c2e7f
+c105d
+c2e7f
+c46c3
+c161f
+c9711
+c7bd0
+c3891v7e57
+caacfv374f
+cfbf4va778
+c4d94v3013
+c3615v0d4a
+cbc47v6e5d
+c0581v7f59
+c8bfavac58
+c5f49v36ea
+c191b
+c191b
+c191b
+cd50bv2f91
+cd50bvf354
+cd50bv5db2
+finalize c1cddrf7d6
+cb7ddrf7d6
+c5abd
+cc928
+c7e60
+ce22c
+c4384
+cfd68
+cf1e2
+cc8ac
+c553f
+cf3c6
+ca2b8
+c225a
+cf26d
+c29f9
+cb257
+finalize c9fc4r739d
+cb7ddr739d
+cb7ddv608br739d
+c6273v611bq1a53p3843
+c0da6
+c19b2
+cc9e0
+cbc54
+c8295
+c1262
+finalize c776fred75
+cb7ddred75
+ca819va0b5q2310p0a4d
+ca12eved36q2d6cp9128
+c5fddv2405q3424p3289
+stream 179 b080d17288c227df6bd39f7db4eaaf76036ff8b4a3eafff029c66812c8a56d0b
+tally failed=0 unproved=0 unverified=0
+end 179 28e6cb585a8a0528df332beb3db6133fcb67ddc52981215d79ac81ea22f46f4a

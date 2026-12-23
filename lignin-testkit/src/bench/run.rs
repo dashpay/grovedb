@@ -542,6 +542,11 @@ fn write_phase<E: Engine>(
             apply_time += elapsed;
             writes += u64::from(is_transition(op));
         }
+        // The finalize of the block is work of the block and not of its
+        // commit: it is timed and charged with the operations.
+        let (result, elapsed) = timed(|| transaction.finalize(grove_version));
+        cost += result?;
+        apply_time += elapsed;
         apply_meter.stop(mark);
         let mark = commit_meter.start();
         let (committed, commit_time) = timed(|| transaction.commit());
@@ -1640,6 +1645,7 @@ fn measure<E: Engine>(
     for op in setup.iter().filter(|op| !matches!(op, Op::Commit)) {
         transaction.apply(op, grove_version)?;
     }
+    transaction.finalize(grove_version)?;
     transaction.commit()?;
     engine.settle()?;
 

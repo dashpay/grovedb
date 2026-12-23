@@ -203,8 +203,14 @@ impl<'db, 'a, 'l, E: Engine> Recorder<'db, 'a, 'l, E> {
         }
     }
 
-    /// The root hash as the history's transaction reads it.
+    /// The root hash as the history's transaction reads it. A transaction
+    /// is finalized before its root hash is read, which a grove version
+    /// whose writes stop asks for and which does nothing on one whose
+    /// writes carry to the root of the grove.
     fn root(&mut self) {
+        if let Some(transaction) = self.through {
+            (self.db.finalize(transaction, self.version).unwrap()).expect("the finalize");
+        }
         let root = self.db.root_hash(self.through, self.version);
         self.log.answer("root".to_owned(), root);
     }
@@ -837,7 +843,10 @@ fn the_merk_cache_drops_a_merk_whose_write_failed_on_lignindb() {
 #[test]
 fn the_grove_versions_make_nine_kinds_of_tree_and_the_latest_twelve() {
     let made: Vec<usize> = GROVE_VERSIONS.iter().map(made_by).collect();
-    assert_eq!(made, [NARROW, NARROW, NARROW, NARROW, KINDS.len()]);
+    assert_eq!(
+        made,
+        [NARROW, NARROW, NARROW, NARROW, KINDS.len(), KINDS.len()]
+    );
     let names: BTreeSet<&str> = KINDS.iter().map(|kind| kind.name).collect();
     assert_eq!(names.len(), KINDS.len());
     // Each is a tree of a type of its own that keeps its data in one Merk,

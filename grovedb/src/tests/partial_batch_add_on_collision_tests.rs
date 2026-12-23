@@ -30,7 +30,7 @@
 #[cfg(test)]
 mod tests {
     use grovedb_merk::tree_type::TreeType;
-    use grovedb_version::version::{v3::GROVE_V3, GroveVersion};
+    use grovedb_version::version::{v3::GROVE_V3, v5::GROVE_V5, GroveVersion};
 
     use crate::{
         batch::{BatchApplyOptions, GroveOp, QualifiedGroveDbOp, SubelementsDeletionBehavior},
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn add_on_conditional_insert_errors_for_existing_and_just_created_trees() {
-        let version = GroveVersion::latest();
+        let version = &GROVE_V5;
         for created_in_batch in [false, true] {
             let db = seed(version);
             let tree_key = if created_in_batch {
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn add_on_conditional_skip_preserves_flags_and_child_state() {
-        let version = GroveVersion::latest();
+        let version = &GROVE_V5;
         for created_in_batch in [false, true] {
             // Even an incompatible replacement must be ignored in skip mode.
             for replacement in [
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn add_on_replace_of_modified_tree_keeps_its_children() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = seed(grove_version);
 
         db.apply_partial_batch(
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn add_on_replace_of_modified_sum_tree_keeps_its_aggregate() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_test_grovedb(grove_version);
         let sum_tree = b"sum_tree";
         db.insert(
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn add_on_delete_of_tree_emptied_by_batch_is_accepted() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = seed(grove_version);
 
         db.apply_partial_batch(
@@ -545,7 +545,7 @@ mod tests {
     /// callback collides with is still composed, never overwritten.
     #[test]
     fn consistency_check_disabled_keeps_last_wins_but_still_merges_root_state() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = seed(grove_version);
         let root_item = b"root_item";
         let options = BatchApplyOptions {
@@ -609,7 +609,7 @@ mod tests {
     /// primary must inherit both its root state and its per-axis state.
     #[test]
     fn add_on_replace_of_modified_indexed_primary_keeps_axes() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_test_grovedb(grove_version);
         let cidx = b"cidx";
         db.insert(

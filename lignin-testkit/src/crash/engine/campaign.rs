@@ -1616,6 +1616,21 @@ impl Run {
     fn commit_block(&mut self, lineage: &mut Lineage, session: &mut Session<'_>) -> Flow {
         trail(lineage, "commit");
         let version = self.plan.grove_version;
+        // On a grove version whose writes stop at a stop point a block is
+        // finalized before its root hash is read and before it is
+        // committed, as an application finalizes it: in the database that
+        // is not crashed, and in the one that is. The commits below
+        // finalize a block that is finalized, for nothing.
+        if let Err(error) = session.shadow.finalize(version).unwrap() {
+            return self.fatal(lineage, format!("before a commit: the finalize: {error}"));
+        }
+        if let Err(error) = session.live.finalize(version).unwrap() {
+            if let Some(flow) = self.failed(lineage, "the finalize of a block", error) {
+                return flow;
+            }
+            self.give_up(lineage, session);
+            return Flow::On;
+        }
         let before = grove::version_of(session.db);
         let previewed = grove::read(
             session.twin,

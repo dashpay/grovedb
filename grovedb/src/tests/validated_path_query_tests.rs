@@ -7,7 +7,7 @@ use grovedb_merk::proofs::{
 };
 use grovedb_version::{
     error::GroveVersionError,
-    version::{v4::GROVE_V4, GroveVersion, GROVE_VERSIONS},
+    version::{v4::GROVE_V4, v5::GROVE_V5, GroveVersion, GROVE_VERSIONS},
 };
 
 use crate::{
@@ -589,7 +589,12 @@ fn fixture_row_checked(
 #[test]
 fn query_proof_bytes_and_costs_match_compatibility_fixtures() {
     let mut fixtures = Vec::new();
-    for version in GROVE_VERSIONS {
+    // The fixture has the rows of the listed versions up to grove version 5:
+    // its costs are of an open of a Merk that is charged the read of its host.
+    for version in GROVE_VERSIONS
+        .iter()
+        .filter(|version| version.protocol_version <= GROVE_V5.protocol_version)
+    {
         let db = make_test_grovedb(version);
         for (key, value) in [(b"a", 7), (b"b", 2), (b"c", 5)] {
             insert(
@@ -692,10 +697,12 @@ fn query_proof_bytes_and_costs_match_compatibility_fixtures() {
 #[test]
 fn should_pin_count_page_reference_rows() {
     let mut fixtures = Vec::new();
-    for version in GROVE_VERSIONS
-        .iter()
-        .filter(|version| version.protocol_version >= GROVE_V4.protocol_version)
-    {
+    // The fixture has the rows of grove versions 4 and 5: its costs are of an
+    // open of a Merk that is charged the read of its host.
+    for version in GROVE_VERSIONS.iter().filter(|version| {
+        version.protocol_version >= GROVE_V4.protocol_version
+            && version.protocol_version <= GROVE_V5.protocol_version
+    }) {
         let db = make_test_grovedb(version);
         insert(
             &db,
@@ -834,12 +841,15 @@ fn should_pin_local_page_proof_bytes_and_costs() {
         PathQuery::new_unsized(vec![TEST_LEAF.to_vec()], outer)
     };
     let mut fixtures = Vec::new();
+    // The fixture has the rows of the listed versions up to grove version 5:
+    // its costs are of an open of a Merk that is charged the read of its host.
     for version in GROVE_VERSIONS.iter().filter(|version| {
         version
             .grovedb_versions
             .path_query_methods
             .per_instance_query_offsets
             == 1
+            && version.protocol_version <= GROVE_V5.protocol_version
     }) {
         let db = make_test_grovedb(version);
         for host in [b"count", b"empty"] {

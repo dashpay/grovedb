@@ -969,7 +969,7 @@ mod tests {
         TreeType,
     };
     use grovedb_path::{SubtreePath, SubtreePathBuilder};
-    use grovedb_version::version::GroveVersion;
+    use grovedb_version::version::{v5::GROVE_V5, GroveVersion};
 
     use super::MerkCache;
     use crate::{
@@ -1123,7 +1123,7 @@ mod tests {
 
     #[test]
     fn subtrees_are_propagated() {
-        let version = GroveVersion::latest();
+        let version = &GROVE_V5;
         let db = make_deep_tree(version);
         let tx = db.start_transaction();
 
@@ -1253,7 +1253,7 @@ mod tests {
 
     #[test]
     fn open_subtree_checks_on_parent() {
-        let version = GroveVersion::latest();
+        let version = &GROVE_V5;
         let db = make_deep_tree(version);
         let tx = db.start_transaction();
 

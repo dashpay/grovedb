@@ -6,7 +6,7 @@ mod tests {
         storage_cost::{removal::StorageRemovedBytes::NoStorageRemoval, StorageCost},
         OperationCost,
     };
-    use grovedb_version::version::GroveVersion;
+    use grovedb_version::version::{v5::GROVE_V5, GroveVersion};
 
     use crate::{
         batch::QualifiedGroveDbOp,
@@ -53,7 +53,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_insert_sum_tree_cost() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_insert_sum_tree_under_parent_tree_in_same_merk_cost() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_insert_sum_tree_under_parent_sum_tree_in_same_merk_cost() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_insert_sum_tree_under_parent_tree_in_different_merk_cost() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_insert_sum_tree_under_parent_sum_tree_in_different_merk_cost() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_insert_sum_item_cost_right_below_value_required_cost_of_2() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_insert_sum_item_cost_right_above_value_required_cost_of_2() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
 
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_update_sum_item_bigger_no_flags() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
         db.insert(
@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_update_sum_item_bigger_with_flags() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
         db.insert(
@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_update_sum_item_smaller_no_flags() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
         db.insert(
@@ -830,7 +830,7 @@ mod tests {
 
     #[test]
     fn test_batch_one_update_sum_item_smaller_with_flags() {
-        let grove_version = GroveVersion::latest();
+        let grove_version = &GROVE_V5;
         let db = make_empty_grovedb();
         let tx = db.start_transaction();
         db.insert(

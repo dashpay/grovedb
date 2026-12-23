@@ -1,11 +1,12 @@
 //! What lets [`super::apply()`] build against the engine the golden corpus
 //! is pinned to.
 //!
-//! The corpus is recorded from upstream's engine at a pinned commit (see
-//! `corpus/README.md`), with this crate taken from the branch that adds to
-//! the corpus. Two things differ there, and this file is the only place that
-//! knows either. The build script says which of the two this build is: the
-//! cfg `grovedb_engine_seam` is set where GroveDB has the `Engine` seam.
+//! The corpus of grove versions 1 to 5 is recorded from upstream's engine
+//! at a pinned commit (see `corpus/README.md`), with this crate taken from
+//! the branch that adds to the corpus. Three things differ there, and this
+//! file is the only place that knows any of them. The build script says
+//! which of the two this build is: the cfg `grovedb_engine_seam` is set
+//! where GroveDB has the `Engine` seam.
 //!
 //! # Savepoints
 //!
@@ -29,6 +30,18 @@
 //! and its transactions through [`Db`], [`Tx`] and [`TxArg`]. Against
 //! upstream's engine the parameter is gone and `E` is [`Upstream`], the
 //! one engine there is, for which the three are upstream's own types.
+//!
+//! # Stop points
+//!
+//! From grove version 6 a write stops at a stop point, and
+//! `GroveDb::finalize` carries what stopped to the root of the grove
+//! (`docs/lignindb/stop-points.md`). Upstream's engine has no grove version
+//! whose writes stop: no `GroveDb::finalize`, no `GroveDb::is_finalized`,
+//! no `Error::NotFinalized`, and no rules in Merk to ask whether a write
+//! stops. [`stop_points`] is what a consumer of a stream asks instead of
+//! GroveDB: with the seam it answers from the engine, and without it it
+//! answers that no write stops, that a finalize does nothing and costs
+//! nothing, and that every transaction is finalized.
 
 use grovedb::{Error, GroveDb, Transaction};
 
@@ -123,3 +136,115 @@ mod engine {
 }
 
 pub use engine::*;
+
+/// What whoever applies a stream asks about stop points, on either engine
+/// this crate builds against.
+#[cfg(grovedb_engine_seam)]
+pub mod stop_points {
+    use grovedb::Error;
+    use grovedb_costs::CostResult;
+    use grovedb_merk::cost_model::{propagation_cost_model, Carrier};
+    use grovedb_version::version::GroveVersion;
+
+    use super::{Db, StreamEngine, Tx};
+
+    /// Whether a write of `grove_version` stops at a stop point and leaves
+    /// what is above it to a finalize. The answer is the engine's: the
+    /// rules of the grove version say who carries a changed Merk into the
+    /// element that hosts it, and no number of a version is named here.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the rules fail with GroveDB's own error, whatever its size"
+    )]
+    pub fn writes_stop(grove_version: &GroveVersion) -> Result<bool, Error> {
+        propagation_cost_model(grove_version)
+            .map(|rules| rules.carrier() == Carrier::Finalize)
+            .map_err(Error::MerkError)
+    }
+
+    /// `GroveDb::finalize` of `transaction`: every subtree that a write of
+    /// it stopped at is carried to the root of the grove. Its cost is the
+    /// cost of that call, and nothing on a grove version whose writes
+    /// carry to the root themselves.
+    pub fn finalize<'db, E: StreamEngine>(
+        db: &'db Db<E>,
+        transaction: &Tx<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        db.finalize(transaction, grove_version)
+    }
+
+    /// `GroveDb::is_finalized` of `transaction`: whether no write of it
+    /// stopped at a stop point since its last finalize. A root hash, a
+    /// proof and a commit are refused of a transaction that is not.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the read fails with GroveDB's own error, whatever its size"
+    )]
+    pub fn is_finalized<E: StreamEngine>(
+        db: &Db<E>,
+        transaction: &Tx<'_, E>,
+    ) -> Result<bool, Error> {
+        db.is_finalized(Some(transaction))
+    }
+
+    /// Whether `refused` is the refusal of an operation that needs a
+    /// finalized tree: what was asked is refused of a transaction that is
+    /// not finalized, or the operation names a subtree that a write
+    /// stopped at or under and says that a finalize comes first.
+    pub fn asks_for_a_finalize(refused: &Error) -> bool {
+        match refused {
+            Error::NotFinalized(_) => true,
+            Error::NotSupported(why) => why.contains("finalize"),
+            _ => false,
+        }
+    }
+}
+
+/// What whoever applies a stream asks about stop points, on the engine the
+/// golden corpus of grove versions 1 to 5 is pinned to: it has no grove
+/// version whose writes stop.
+#[cfg(not(grovedb_engine_seam))]
+pub mod stop_points {
+    use grovedb::Error;
+    use grovedb_costs::{CostResult, CostsExt, OperationCost};
+    use grovedb_version::version::GroveVersion;
+
+    // The one engine there is: a function that is generic over an engine
+    // where GroveDB has the seam names none here, as in `apply`.
+    use super::{Db, Tx, Upstream as E};
+
+    /// Whether a write of `grove_version` stops at a stop point: none
+    /// does.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the form it has where the rules of the engine are asked"
+    )]
+    pub fn writes_stop(_grove_version: &GroveVersion) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// A finalize of `transaction`: nothing, for nothing.
+    pub fn finalize<'db>(
+        _db: &'db Db<E>,
+        _transaction: &Tx<'db, E>,
+        _grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        Ok(()).wrap_with_cost(OperationCost::default())
+    }
+
+    /// Whether `transaction` is finalized: every one is.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the form it has where the engine is asked"
+    )]
+    pub fn is_finalized(_db: &Db<E>, _transaction: &Tx<'_, E>) -> Result<bool, Error> {
+        Ok(true)
+    }
+
+    /// Whether `refused` is the refusal of an operation that needs a
+    /// finalized tree: no operation is refused for that.
+    pub fn asks_for_a_finalize(_refused: &Error) -> bool {
+        false
+    }
+}

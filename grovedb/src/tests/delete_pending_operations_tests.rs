@@ -3,7 +3,7 @@
 //!
 //! The costs pinned here are those the builders charged before they borrowed
 //! the pending operations: reading them differently must not change what is
-//! built or what it costs, on the released version or the latest. The one
+//! built or what it costs, on the released version or grove version 5. The one
 //! version-gated difference is a pending `DeleteTree` with
 //! `SubelementsDeletionBehavior::Skip`, which counts as removing its child
 //! before `GROVE_V4` and not from it.
@@ -18,7 +18,7 @@ mod tests {
     use grovedb_costs::OperationCost;
     use grovedb_merk::{tree_type::TreeType, MaybeTree};
     use grovedb_path::SubtreePath;
-    use grovedb_version::version::{v3::GROVE_V3, GroveVersion};
+    use grovedb_version::version::{v3::GROVE_V3, v5::GROVE_V5, GroveVersion};
 
     use crate::{
         batch::{GroveOp, QualifiedGroveDbOp, SubelementsDeletionBehavior},
@@ -27,9 +27,11 @@ mod tests {
         Element, Error,
     };
 
-    /// The latest released version and the latest version.
+    /// The latest released version and grove version 5, the last on which
+    /// the open of a Merk is charged the read of its host: the costs pinned
+    /// here have that read.
     fn versions() -> [&'static GroveVersion; 2] {
-        [&GROVE_V3, GroveVersion::latest()]
+        [&GROVE_V3, &GROVE_V5]
     }
 
     /// An operation type of a caller building a batch, holding grove
@@ -418,7 +420,7 @@ mod tests {
 
     #[test]
     fn should_count_a_pending_skip_delete_as_removing_its_child_only_before_v4() {
-        for (grove_version, counts_skip) in [(&GROVE_V3, true), (GroveVersion::latest(), false)] {
+        for (grove_version, counts_skip) in [(&GROVE_V3, true), (&GROVE_V5, false)] {
             // `parent` holds only `child`, which is not empty.
             let db = make_test_grovedb(grove_version);
             insert_all(

@@ -141,7 +141,7 @@ use super::{
     engine::{Block, Counters, Detail, Engine, EngineSettings, Space},
     BenchError,
 };
-use crate::workload::{apply, Op, Outcome, TransactionOp};
+use crate::workload::{apply, apply_finalized, stop_points, Op, Outcome, TransactionOp};
 
 /// GroveDB on LigninDB, as `GroveDb::open_with_engine` sets it up, or as
 /// the run's settings ask.
@@ -807,7 +807,14 @@ impl Block for LigninDbBlock<'_> {
             }
             _ => &self.transaction,
         };
-        let CostContext { value, cost } = apply(self.db, op, Some(transaction), grove_version);
+        // A snapshot reads committed state, which is finalized: only the
+        // block's transaction can be asked for a finalize.
+        let CostContext { value, cost } = match op {
+            Op::Transaction(TransactionOp::SnapshotRead(_)) => {
+                apply(self.db, op, Some(transaction), grove_version)
+            }
+            _ => apply_finalized(self.db, op, transaction, grove_version),
+        };
         match value? {
             Outcome::Abandoned => self.transaction = self.db.start_transaction(),
             Outcome::SnapshotOpens => {
@@ -816,6 +823,13 @@ impl Block for LigninDbBlock<'_> {
             Outcome::SnapshotCloses => self.snapshot = None,
             _ => {}
         }
+        Ok(cost)
+    }
+
+    fn finalize(&mut self, grove_version: &GroveVersion) -> Result<OperationCost, BenchError> {
+        let CostContext { value, cost } =
+            stop_points::finalize(self.db, &self.transaction, grove_version);
+        value?;
         Ok(cost)
     }
 
@@ -871,6 +885,7 @@ mod tests {
                 grove_version,
             )
             .unwrap();
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
         engine.flush().unwrap();
         engine.wait_for_background().unwrap();
@@ -1150,6 +1165,7 @@ mod settings_tests {
                 grove_version,
             )
             .unwrap();
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
         let begun = engine.stats().store.watch.turns_begun;
         engine.settle().unwrap();
@@ -1187,6 +1203,7 @@ mod settings_tests {
                 grove_version,
             )
             .unwrap();
+        block.finalize(grove_version).unwrap();
         block.commit().unwrap();
         engine.settle().unwrap();
         let details = engine.details().unwrap();

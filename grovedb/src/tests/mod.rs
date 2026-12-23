@@ -4561,6 +4561,9 @@ mod general_tests {
                 .expect("unable to get aux value"),
             None
         );
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         // And should be able to get data when committed
         db.commit_transaction(transaction)
             .unwrap()
@@ -4607,6 +4610,9 @@ mod general_tests {
         )
         .unwrap()
         .expect("unable to insert an item");
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         let root_hash_outside = db.root_hash(None, grove_version).unwrap().unwrap();
         assert_ne!(
             db.root_hash(Some(&transaction), grove_version)
@@ -4790,6 +4796,9 @@ mod general_tests {
             .unwrap()
             .unwrap());
 
+        db.finalize(&tx, grove_version)
+            .unwrap()
+            .expect("the finalize");
         db.commit_transaction(tx)
             .unwrap()
             .expect("cannot commit transaction");
@@ -5157,6 +5166,9 @@ mod general_tests {
         .unwrap()
         .unwrap();
 
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         assert!(db
             .verify_grovedb(Some(&transaction), true, true, grove_version)
             .unwrap()
@@ -5177,6 +5189,9 @@ mod general_tests {
         .unwrap()
         .unwrap();
 
+        db.finalize(&transaction, grove_version)
+            .unwrap()
+            .expect("the finalize");
         // But they're not broken!
         assert!(db
             .verify_grovedb(Some(&transaction), true, true, grove_version)

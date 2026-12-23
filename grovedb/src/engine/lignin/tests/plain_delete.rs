@@ -31,11 +31,11 @@ use grovedb_costs::{
     storage_cost::{removal::StorageRemovedBytes::BasicStorageRemoval, StorageCost},
     OperationCost,
 };
-use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
+use grovedb_version::version::GroveVersion;
 
 use super::{
     append_only::{check, taken, Answer, History},
-    Lignin,
+    carrying, Lignin,
 };
 use crate::{
     batch::{BatchApplyOptions, QualifiedGroveDbOp as Op, SubelementsDeletionBehavior},
@@ -371,10 +371,14 @@ fn answer_of<'a>(answers: &'a [Answer], call: &str) -> &'a Answer {
 /// The engines answer alike where a tree that holds an element is
 /// removed by a batch's plain delete and made again at its key, but for
 /// the reads that are written out, which are the stated difference.
+///
+/// What those reads are charged ([`differing`]) is written out for the
+/// grove versions whose writes carry to the root of the grove, and whose
+/// reads are charged the host at the open of a Merk ([`carrying`]).
 #[test]
 fn a_tree_removed_with_an_element_in_it_and_made_again_answers_as_on_rocksdb_but_for_stated_reads()
 {
-    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, v) in carrying().enumerate() {
         let number = number + 1;
         let dir = tempfile::tempdir().expect("a directory");
         let on_lignin = {
@@ -520,13 +524,17 @@ fn the_old_key_with_no_cleanup() -> (Said, Said) {
 /// record stays on RocksDB. Both engines take every batch and end on
 /// the same root hash, and every other call is answered and charged
 /// alike.
+///
+/// The charges ([`charged_with_its_children`]) are those of a batch that
+/// carries to the root of the grove, written out for the grove versions
+/// that do ([`carrying`]).
 #[test]
 fn a_tree_made_again_over_kept_records_is_charged_otherwise_where_it_is_deleted_as_a_tree() {
     let behaviors = [
         SubelementsDeletionBehavior::DeleteChildren,
         SubelementsDeletionBehavior::DontCheckWithNoCleanup,
     ];
-    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, v) in carrying().enumerate() {
         let number = number + 1;
         for behavior in behaviors {
             let said = format!("{behavior:?} on grove version {number}");

@@ -685,3 +685,106 @@ fn a_boundary_is_given_to_no_subtree_that_is_not_there() {
     }
     assert!(marks(&db, &tx).is_empty());
 }
+
+/// Whether the engine keeps the records of a tree that a plain delete took
+/// the element of, and opens the subtree by them. RocksDB does. LigninDB
+/// has no such subtree once its element is gone.
+const KEEPS_RECORDS_BELOW_A_PLAIN_DELETE: bool = !cfg!(any(
+    grovedb_test_engine = "lignin",
+    grovedb_test_engine = "either-lignin"
+));
+
+#[test]
+fn a_write_below_a_plain_delete_of_a_tree_is_finalized_at_the_second_asking() {
+    // A history that a caller is told not to make: a tree `t` that holds a
+    // sum tree under `01` is removed by a plain delete, which removes
+    // nothing below the key, and made again without `01`. RocksDB keeps
+    // the record of `01`, linked by no node of the new `t`, and opens the
+    // subtree under it by that record. LigninDB has no such subtree, and
+    // refuses a write into it on every grove version.
+    //
+    // On grove version 5 RocksDB takes the write and carries it: the
+    // element under `01` is put into `t` as a new node. On grove version 6
+    // the write stops, and the finalize puts that node. A finalize adds no
+    // bytes (FZ4) and refuses an event that does, so it answers with that
+    // refusal, after its batch is applied: the element is in `t`, the
+    // boundary says it was carried, and the mark stands. Asked again it
+    // carries nothing, takes the mark away, and the transaction commits to
+    // the grove of grove version 5. The bytes of the new node are in no
+    // cost. This is held to be what grove version 6 does, and not held to
+    // be right.
+    let below: &[&[u8]] = &[b"p", b"t", &[1]];
+    let mut roots = Vec::new();
+    for version in [&GROVE_V5, &GROVE_V6] {
+        let db = make_empty_grovedb();
+        put(&db, ROOT, b"p", Element::empty_tree(), version);
+        put(&db, &[b"p"], b"t", Element::empty_tree(), version);
+        put(&db, &[b"p", b"t"], &[1], Element::empty_sum_tree(), version);
+        db.apply_batch(
+            vec![QualifiedGroveDbOp::delete_op(path(&[b"p"]), b"t".to_vec())],
+            None,
+            None,
+            version,
+        )
+        .unwrap()
+        .expect("a plain delete of a tree that holds an element");
+        put(&db, &[b"p"], b"t", Element::empty_tree(), version);
+        put(&db, &[b"p", b"t"], &[0], item(7), version);
+        put(&db, &[b"p", b"t"], &[2], item(7), version);
+
+        let tx = db.start_transaction();
+        let written = db
+            .apply_batch(
+                vec![insert(below, b"k", Element::new_sum_item(4))],
+                None,
+                Some(&tx),
+                version,
+            )
+            .unwrap();
+        if !KEEPS_RECORDS_BELOW_A_PLAIN_DELETE {
+            assert!(matches!(written, Err(Error::InvalidPath(_))), "{written:?}");
+            assert!(db.is_finalized(Some(&tx)).unwrap());
+            continue;
+        }
+        written.expect("the write is taken");
+        if crate::propagation::writes_stop(version).expect("a known grove version") {
+            assert_eq!(marks(&db, &tx), vec![path(below)]);
+            let first = db.finalize(&tx, version);
+            let refused = first.value.expect_err("the finalize adds bytes");
+            assert!(
+                matches!(
+                    &refused,
+                    Error::MerkError(grovedb_merk::Error::CorruptedCodeExecution(why))
+                        if why.contains("a finalize added or removed bytes")
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(first.cost.storage_cost.added_bytes, 0);
+            // The mark stands, and a commit would be refused.
+            assert_eq!(marks(&db, &tx), vec![path(below)]);
+            assert!(!db.is_finalized(Some(&tx)).unwrap());
+            let again = db.finalize(&tx, version);
+            again.value.expect("the finalize, asked again");
+            assert_eq!(again.cost.storage_cost.added_bytes, 0);
+            assert!(db.is_finalized(Some(&tx)).unwrap());
+        } else {
+            assert!(db.is_finalized(Some(&tx)).unwrap());
+        }
+        let host = db
+            .get_raw(SubtreePath::from(&below[..2]), &[1], Some(&tx), version)
+            .unwrap()
+            .expect("the element under the old key");
+        assert!(
+            matches!(&host, Element::SumTree(Some(root), 4, _) if root == b"k"),
+            "{host:?}"
+        );
+        db.commit_transaction(tx).unwrap().expect("the commit");
+        let issues = db.verify_grovedb(None, true, false, version).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        roots.push(db.root_hash(None, version).unwrap().expect("a root hash"));
+    }
+    if KEEPS_RECORDS_BELOW_A_PLAIN_DELETE {
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0], roots[1]);
+    }
+}

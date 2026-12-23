@@ -64,6 +64,7 @@ use lignindb::{Db, Options};
 use super::{
     super::{found_no_room, holding_from_the_start, holds_from_the_start},
     append_only::{check, sound, verified, Answer, History},
+    carrying,
     nested::{made_by, number, segments, KINDS},
     sync::{begin, open, Requests, Side, PARTS},
     LigninEngine,
@@ -580,9 +581,12 @@ fn same(on_lignin: &[Answer], on_rocksdb: &[Answer], what: &str) {
 }
 
 /// Runs the history of each of `shapes` on LigninDB and on RocksDB on
-/// every grove version that makes the kinds of its trees.
+/// every grove version that makes the kinds of its trees and whose
+/// writes carry to the root of the grove ([`carrying`]): a history fills
+/// the page of the elements, where such a write keeps the root of a
+/// small Merk. [`alike_stopping`] has the writes that stop.
 fn alike(shapes: &[Shape]) {
-    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, v) in carrying().enumerate() {
         let number = number + 1;
         for shape in shapes {
             if shape.parent.max(shape.child) >= made_by(v) {
@@ -801,9 +805,10 @@ fn grown_beside<E: Engine>(
 }
 
 /// Runs [`grown_beside`] with `others` on LigninDB and on RocksDB on
-/// every grove version, for trees and for count trees under a tree.
+/// every grove version whose writes carry to the root of the grove
+/// ([`carrying`]), for trees and for count trees under a tree.
 fn alike_beside(others: Others) {
-    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, v) in carrying().enumerate() {
         for child in [0, 3] {
             let shape = Shape {
                 grows: Grows::Values,
@@ -897,8 +902,11 @@ fn reclaimed(db: &GroveDb<LigninEngine>) {
 /// item has to be, the snapshot, the checker, the rounds of the
 /// reclaiming and their commits of a record of no tree are made on
 /// LigninDB alone.
+///
+/// On the grove versions whose writes carry to the root of the grove
+/// ([`carrying`]), as [`alike`].
 fn alike_beside_full(others: Others, full_first: &[u8]) {
-    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, v) in carrying().enumerate() {
         for child in [0, 3] {
             let shape = Shape {
                 grows: Grows::Values,
@@ -1349,15 +1357,16 @@ fn through<E: Engine>(
 }
 
 /// Runs [`through`] with `beside` on both engines on every grove
-/// version, and gives `told` the transaction of each step on LigninDB
-/// and, at the end of each history there, its answers.
+/// version whose writes carry to the root of the grove ([`carrying`]),
+/// and gives `told` the transaction of each step on LigninDB and, at the
+/// end of each history there, its answers.
 fn alike_through(
     beside: Beside,
     mut seen: impl FnMut(&Transaction<'_, LigninEngine>),
     told: impl Fn(&[Answer], usize, &str),
 ) {
     let shape = Shape::of(0, 3);
-    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+    for (number, v) in carrying().enumerate() {
         let what = format!("{beside:?} on grove version {}", number + 1);
         let fill = Fill::found(v, shape);
         let (on_lignin, full) =

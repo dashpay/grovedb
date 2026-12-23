@@ -232,9 +232,11 @@ fn history<E: Engine>(db: &GroveDb<E>, v: &GroveVersion) -> Vec<Answer> {
     let tx = db.start_transaction();
     let through = Some(&tx);
     let put = db.insert(TREE, b"t1", item(101), None, through, v);
+    take(a, "finalize", db.finalize(&tx, v));
     wrote!("insert in a transaction", put, through);
     plain(a, "set a savepoint", db.set_savepoint(&tx));
     let put = db.insert(TREE, b"t2", item(102), None, through, v);
+    take(a, "finalize", db.finalize(&tx, v));
     wrote!("insert after the savepoint", put, through);
     plain(
         a,
@@ -251,6 +253,7 @@ fn history<E: Engine>(db: &GroveDb<E>, v: &GroveVersion) -> Vec<Answer> {
     let tx = db.start_transaction();
     let through = Some(&tx);
     let put = db.insert(TREE, b"t3", item(103), None, through, v);
+    take(a, "finalize", db.finalize(&tx, v));
     wrote!("insert to roll back", put, through);
     plain(a, "roll back", db.rollback_transaction(&tx));
     take(a, "root after the rollback", db.root_hash(through, v));
@@ -1176,6 +1179,7 @@ fn a_write_scope_of_lignindb_is_lignindbs() {
         Err(StorageError::WriteScope(WriteScopeError::ScopesOpen))
     ));
     engine.merge_write_scope(scope).expect("a merge");
+    db.finalize(&tx, v).unwrap().expect("the finalize");
     db.commit_transaction(tx).unwrap().expect("a commit");
     assert!(db.get(TREE, b"merged", None, v).unwrap().is_ok());
     assert!(db.get(TREE, b"dropped", None, v).unwrap().is_err());
@@ -1432,6 +1436,7 @@ fn what_is_of_the_other_engine_is_refused_in_words() {
         let in_it = beside.get(TREE, b"theirs", Some(&tx), v).unwrap().ok();
         let committed = || beside.get(TREE, b"theirs", None, v).unwrap().ok();
         assert_eq!((in_it, committed()), (Some(item(3)), None));
+        beside.finalize(&tx, v).unwrap().expect("the finalize");
         of_other.commit_transaction(tx).unwrap().expect("a commit");
         assert_eq!(committed(), Some(item(3)));
 
@@ -1759,7 +1764,14 @@ fn rocksdb_opens_for_the_caller_and_checkpoint_creation_refuse_reserved_names() 
 
 /// The names of the entries of `dir` with each run of digits as one `#`:
 /// the numbers RocksDB gives its files, and the time in the name of a log
-/// it has put aside.
+/// it has put aside. Its table files are one entry however many there
+/// are: RocksDB merges them in the background once a directory holds a
+/// few, and how many it holds when it is listed is how far that had come.
+/// Two directories that were given the same writes hold the same number
+/// only where each was listed before or after its merge, which is so
+/// while the writes stay under the count that starts one. The writes of
+/// grove version 6 with no transaction, each with its marks put and taken
+/// away, pass that count.
 fn shapes(dir: &Path) -> Vec<String> {
     let shape = |name: String| {
         let mut shape = String::new();
@@ -1774,6 +1786,7 @@ fn shapes(dir: &Path) -> Vec<String> {
     };
     let mut shapes: Vec<_> = names(dir).into_iter().map(shape).collect();
     shapes.sort();
+    shapes.dedup_by(|later, earlier| later == earlier && later.ends_with(".sst"));
     shapes
 }
 
