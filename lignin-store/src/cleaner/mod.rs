@@ -282,6 +282,10 @@
 //! together. Kept apart from the copies of chains that have most of their
 //! life before them, they leave a segment that is nearly all dead instead
 //! of a share of every copy segment, which the cleaner would copy again.
+//! A block behind a newer base image that a pinned version is given is
+//! copied there too, and does not die soon: it is trimmed when its pin
+//! goes, and until then it is live in that segment and is copied again
+//! when the segment is cleaned.
 //! Which segment a copy goes to changes nothing a reader is given.
 //!
 //! # Deleting
