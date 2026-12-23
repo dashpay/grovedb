@@ -1178,7 +1178,7 @@ fn a_sitting_takes_both_engines_in_turns() {
     let line = format!("pair-table --pool --measures cycles,instructions {path} {path}");
     let pooled = cli::main_with(&args(line)).unwrap();
     assert!(
-        pooled.contains("pooled\n") && !pooled.contains("wall, median"),
+        pooled.contains("pooled\n") && !pooled.contains("wall median"),
         "{pooled}"
     );
     for (line, message) in [

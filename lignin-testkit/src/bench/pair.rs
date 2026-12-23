@@ -745,20 +745,20 @@ fn a_block(turn: &Turn, count: Option<u64>) -> Option<f64> {
 /// What a turn is read for. The whole block is the sum of its applies and
 /// its commit, block by block.
 pub const MEASURES: &[Measure] = &[
-    paired("wall, median", |turn| middle(&turn.unit_us)),
-    paired("wall, mean", |turn| mean(&turn.unit_us)),
+    paired("wall median", |turn| middle(&turn.unit_us)),
+    paired("wall mean", |turn| mean(&turn.unit_us)),
     paired("cycles", |turn| {
         Some(turn.cycles? as f64 / turn.units as f64)
     }),
     paired("instructions", |turn| {
         Some(turn.instructions? as f64 / turn.units as f64)
     }),
-    paired("commit wall, median", |turn| middle(&turn.commit_us)),
+    paired("commit wall median", |turn| middle(&turn.commit_us)),
     paired("commit cycles", |turn| a_block(turn, turn.commit_cycles)),
     paired("commit instructions", |turn| {
         a_block(turn, turn.commit_instructions)
     }),
-    paired("whole block wall, median", |turn| {
+    paired("whole block wall median", |turn| {
         (turn.blocks > 0).then_some(())?;
         let applied = turn.units as f64 / turn.blocks as f64;
         let blocks = turn.unit_us.iter().zip(&turn.commit_us);
@@ -771,7 +771,7 @@ pub const MEASURES: &[Measure] = &[
     paired("whole block cycles", |turn| {
         a_block(turn, Some(turn.cycles? + turn.commit_cycles?))
     }),
-    total("CPU, every thread", |turn| {
+    total("CPU of every thread", |turn| {
         Some(turn.thread_cpu_us? + turn.background_cpu_us + turn.cpu_between_us)
     }),
     total("bytes logged", |turn| {
@@ -1247,6 +1247,12 @@ mod tests {
 
     /// Two sittings of six groups are read as one of twelve, each group
     /// with its own turns, and only where they were asked for the same.
+    /// `--measures` takes names with commas between them.
+    #[test]
+    fn no_name_of_a_measure_has_a_comma() {
+        assert!(MEASURES.iter().all(|measure| !measure.name.contains(',')));
+    }
+
     #[test]
     fn two_sittings_of_one_plan_are_pooled() {
         let (first, second) = (sitting(6, 0.5, |_| 1.0), sitting(6, 0.7, |_| 1.0));
@@ -1273,7 +1279,7 @@ mod tests {
         );
         assert!(text.contains("0.250 pages read a unit"), "{text}");
         assert!(
-            text.contains(" cycles ") && !text.contains("wall, median"),
+            text.contains(" cycles ") && !text.contains("wall median"),
             "{text}"
         );
     }
@@ -1284,7 +1290,7 @@ mod tests {
             let measure = MEASURES.iter().find(|one| one.name == name).unwrap();
             (measure.value)(&sitting(1, 1.0, |_| 1.0).turns[0])
         };
-        assert_eq!(row("whole block wall, median"), Some(100.0 * 20.0 + 500.0));
+        assert_eq!(row("whole block wall median"), Some(100.0 * 20.0 + 500.0));
         assert_eq!(row("cycles"), Some(5_000.0));
         // Counts that were not taken are no row, not a 0.
         assert_eq!(row("instructions"), None);

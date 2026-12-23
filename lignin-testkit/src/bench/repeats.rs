@@ -1,6 +1,6 @@
 //! The rows of whole runs of both engines, made several times
-//! (`lignin-bench repeats REPORT...`): the load, its bytes, the size, the
-//! checkpoint, the reopen and the cold reads, which a sitting of short turns
+//! (`lignin-bench repeats REPORT...`): the load, its bytes and those of long
+//! write phases, the size, the checkpoint, the reopen and the cold reads, which a sitting of short turns
 //! cannot take in turns.
 //!
 //! Each run measures both engines and gives one ratio of a row. The row is
@@ -88,6 +88,69 @@ pub const ROWS: &[CardRow] = &[
         false,
     ),
     ("load: wall", "bulk_load", "load", Part::Value, true),
+    (
+        "create: bytes logged",
+        "bytes_logged_per_transition",
+        "create",
+        Part::Value,
+        false,
+    ),
+    (
+        "create: physical bytes",
+        "physical_bytes_per_transition",
+        "create",
+        Part::Value,
+        false,
+    ),
+    (
+        "create: size at its end",
+        "size_on_disk_at_end",
+        "create",
+        Part::Value,
+        false,
+    ),
+    (
+        "update: bytes logged",
+        "bytes_logged_per_transition",
+        "update",
+        Part::Value,
+        false,
+    ),
+    (
+        "update: physical bytes",
+        "physical_bytes_per_transition",
+        "update",
+        Part::Value,
+        false,
+    ),
+    (
+        "update: size at its end",
+        "size_on_disk_at_end",
+        "update",
+        Part::Value,
+        false,
+    ),
+    (
+        "delete: bytes logged",
+        "bytes_logged_per_transition",
+        "delete",
+        Part::Value,
+        false,
+    ),
+    (
+        "delete: physical bytes",
+        "physical_bytes_per_transition",
+        "delete",
+        Part::Value,
+        false,
+    ),
+    (
+        "delete: size at its end",
+        "size_on_disk_at_end",
+        "delete",
+        Part::Value,
+        false,
+    ),
     (
         "size, right after the load",
         "size_on_disk",
@@ -278,8 +341,13 @@ pub fn table(reports: &[Report], times: bool) -> Result<String, BenchError> {
                 part.of(lignindb.row(id, phase)?)?,
             ))
         };
-        let values: Option<Vec<_>> = runs.iter().map(of_run).collect();
-        let Some(row) = values.as_deref().and_then(Repeated::of) else {
+        let values: Vec<_> = runs.iter().filter_map(of_run).collect();
+        // What no run measured is no row of these runs.
+        if values.is_empty() {
+            continue;
+        }
+        let row = Repeated::of(&values).filter(|_| values.len() == runs.len());
+        let Some(row) = row else {
             let _ = writeln!(out, "{name:<32} no row: too few runs, or a run without it");
             continue;
         };
@@ -349,7 +417,16 @@ mod tests {
             line(&quick, "load: whole block cycles").ends_with(" loss"),
             "{quick}"
         );
-        assert!(line(&quick, "size, flushed").contains("no row"), "{quick}");
+        // Of rows that no run has nothing is said, and of one that only some
+        // have, that it is none.
+        assert!(!quick.contains("size, flushed"), "{quick}");
+        let mut lacking = run(100.0, 20.0);
+        lacking.engines[1].rows.remove(0);
+        let some = table(&[run(100.0, 20.0), run(100.0, 20.0), lacking], false).unwrap();
+        assert!(
+            line(&some, "load: bytes logged").contains("no row"),
+            "{some}"
+        );
         assert!(!quick.contains("load: wall"), "{quick}");
         assert!(line(&table(&runs, true).unwrap(), "load: wall").ends_with(" loss"));
 
