@@ -391,7 +391,7 @@ impl Db {
             let mut group = GroupWriter::new(version, address, &mut log).expect("a group");
             flat.log_values(&mut group).expect("the flat values");
             values
-                .log_values(&mut tree, &source, &mut group)
+                .log_values(&mut tree, &source, &mut group, None)
                 .expect("the values");
             let mut ids: BTreeMap<PageId, u8> = BTreeMap::new();
             ids.extend(tree.copies.keys().map(|page| (*page, 0)));

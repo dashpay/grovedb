@@ -171,9 +171,10 @@ pub enum RecoveryError {
         at: LogPlace,
     },
     /// A pending value of a rebuilt page is named by the log, not carried
-    /// in it (`log-format.md` LG23). No session of this version writes
-    /// such a group, because nothing keeps the file a named value is in
-    /// (LG24).
+    /// in it (`log-format.md` LG23), and the value log does not give the
+    /// value it names: the manifest names no such file, or the record at
+    /// the pointer is not of that value. The file is held for as long as a
+    /// recovery can read through the name (LG24).
     NamedValue {
         /// The page whose cell holds the pending value.
         page: PageId,
@@ -287,7 +288,8 @@ impl fmt::Display for RecoveryError {
             ),
             Self::NamedValue { page } => write!(
                 f,
-                "a pending value of page {page} is named by the log and not carried in it"
+                "a pending value of page {page} is named by the log, and the value log \
+                 does not have the value it names"
             ),
         }
     }

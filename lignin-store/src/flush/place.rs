@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use lignin_format::{value_log::PendingValue, CommitVersion, FormatVersion, PageId};
+use lignin_format::{
+    value_log::PendingValue, wal::LoggedValue, CommitVersion, FormatVersion, PageId,
+};
 
 use super::{
     config::count,
@@ -222,13 +224,20 @@ impl<'s> WriteBack<'s> {
                 // The frame does not have the bytes, so the log does: the
                 // pending value names where (`log-format.md` LG21).
                 let mut record = Vec::new();
-                let logged = log.read_pending(&cell.pending, page, &mut record)?;
-                let Some(bytes) = logged.bytes() else {
-                    return Err(FlushError::PendingValue { page, born });
-                };
-                bytes
-                    .parts()
-                    .for_each(|part| files.value.extend_from_slice(part));
+                match log.read_pending(&cell.pending, page, &mut record)? {
+                    LoggedValue::Bytes(bytes) => bytes
+                        .parts()
+                        .for_each(|part| files.value.extend_from_slice(part)),
+                    LoggedValue::Carried(carried) => {
+                        let mut buf = Vec::new();
+                        let value = (self.stores.values)
+                            .read(carried.source(), carried.source_owner(), &mut buf)
+                            .map_err(|_| FlushError::PendingValue { page, born })?;
+                        value
+                            .parts()
+                            .for_each(|part| files.value.extend_from_slice(part));
+                    }
+                }
             }
         }
         if files.value.len() != len {
@@ -451,6 +460,7 @@ impl<'s> WriteBack<'s> {
         // The change is applied whatever this returns: an error says that
         // a count was found wrong, and the file is then kept.
         let _ = counts.apply(&acquired, versions.latest());
+        values.placed_named(pending);
         Ok(Step::Placed)
     }
 

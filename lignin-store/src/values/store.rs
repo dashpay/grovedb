@@ -26,7 +26,10 @@ use super::{
     walk::ValueWalk,
     writer::{ValueHold, ValueWriter},
 };
-use crate::segment::{create_file, list_or_create_dir, DirSync, FileNames, ManifestStore};
+use crate::{
+    cache::ValueId,
+    segment::{create_file, list_or_create_dir, DirSync, FileNames, ManifestStore},
+};
 
 /// The length at which a writer's file is full, unless
 /// [`ValueStore::with_target_file_len`] sets another.
@@ -147,9 +150,48 @@ pub struct ValueRecovery {
     files: BTreeMap<FileId, Arc<ValueFile>>,
     accounts: BTreeMap<FileId, Account>,
     last_id: Option<FileId>,
+    /// The holds on the files that the carried values of replayed cells
+    /// name, by the names of the pending values, and the version up to
+    /// which replay took the log ([`Self::hold_named`]).
+    named: Vec<(ValueId, CommitVersion, ValueHold)>,
 }
 
 impl ValueRecovery {
+    /// The value at `pointer`, in a record that names `owner`, read from
+    /// the files the manifest names.
+    pub fn read<'a>(
+        &self,
+        pointer: ValuePointer,
+        owner: PageId,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<Value<'a>, ValueStoreError> {
+        let file = (self.files.get(&pointer.file())).ok_or(ValueStoreError::UnknownFile {
+            file: pointer.file(),
+        })?;
+        file.read(pointer, owner, buf)
+    }
+
+    /// Holds the file `file`, which the carried value of a cell that replay
+    /// left pending under the name `name` names: the hold of
+    /// `log-format.md` LG24, put back at the end of replay, which the store
+    /// keeps as [`ValueStore::keep_named`] does, with `through`, the version
+    /// replay took the log up to. Fails if the manifest names no such file.
+    pub fn hold_named(
+        &mut self,
+        file: FileId,
+        name: ValueId,
+        through: CommitVersion,
+    ) -> Result<(), ValueStoreError> {
+        let held = self
+            .files
+            .get(&file)
+            .ok_or(ValueStoreError::UnknownFile { file })?;
+        let mut hold = ValueHold::new();
+        hold.add(held);
+        self.named.push((name, through, hold));
+        Ok(())
+    }
+
     /// Applies one replayed change to the counts.
     ///
     /// A change may name a file the manifest no longer names: a file is
@@ -239,6 +281,7 @@ impl ValueRecovery {
         remove_unnamed(&*self.vfs, &self.dir, &entries, &named, self.last_id)?;
 
         let mut accounts = self.accounts;
+        let named = self.named;
         let counted = self
             .files
             .iter()
@@ -251,7 +294,7 @@ impl ValueRecovery {
                 (id, counted)
             })
             .collect();
-        Ok(ValueStore::new(
+        let store = ValueStore::new(
             self.vfs,
             self.dir,
             false,
@@ -259,7 +302,11 @@ impl ValueRecovery {
             counted,
             self.last_id,
             RECOVERED,
-        ))
+        );
+        for (name, through, hold) in named {
+            store.keep_named(through, name, hold);
+        }
+        Ok(store)
     }
 }
 
@@ -464,8 +511,21 @@ pub struct ValueStore {
     live: RwLock<BTreeMap<FileId, Arc<ValueFile>>>,
     set: Mutex<FileSet>,
     counts: Mutex<Counts>,
+    /// The holds on the files that carried values name
+    /// ([`Self::keep_named`]).
+    named: Mutex<NamedHolds>,
     /// The values [`Self::read`] read, and their bytes.
     reads: ValueReads,
+}
+
+/// The holds on the files that carried values name, by the names of their
+/// pending values ([`ValueStore::keep_named`]).
+#[derive(Debug, Default)]
+struct NamedHolds {
+    /// The version of the commit that named each value, and the hold.
+    held: HashMap<ValueId, (CommitVersion, ValueHold)>,
+    /// The values that a page step placed, with the change it counted.
+    placed: Vec<(u64, ValueId)>,
 }
 
 /// The values read by their pointers from the files of a value log
@@ -533,6 +593,7 @@ impl ValueStore {
                 .map(|count| (count.file, Account::from_count(count)))
                 .collect(),
             last_id: current.last_file_ids().value_log,
+            named: Vec::new(),
         })
     }
 
@@ -586,6 +647,7 @@ impl ValueStore {
                 durable: 0,
                 latest: CommitVersion::EMPTY,
             }),
+            named: Mutex::default(),
             reads: ValueReads::default(),
         }
     }
@@ -879,8 +941,20 @@ impl ValueStore {
     /// store or of an earlier session.
     pub fn mark_durable(&self, mark: ChangeMark) -> Result<(), ValueStoreError> {
         self.check_own(mark.session)?;
-        let mut counts = self.counts_mut();
-        counts.durable = counts.durable.max(mark.change.min(counts.applied));
+        let durable = {
+            let mut counts = self.counts_mut();
+            counts.durable = counts.durable.max(mark.change.min(counts.applied));
+            counts.durable
+        };
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        let NamedHolds { held, placed } = &mut *named;
+        placed.retain(|&(change, name)| {
+            let ended = change <= durable;
+            if ended {
+                held.remove(&name);
+            }
+            !ended
+        });
         Ok(())
     }
 
@@ -994,6 +1068,59 @@ impl ValueStore {
             hold.add(file);
         }
         hold
+    }
+
+    /// A hold on the file `file`, or `None` if the store has no such file
+    /// that it reads. While the hold lives the file is neither dropped nor
+    /// deleted.
+    pub fn hold_file(&self, file: FileId) -> Option<ValueHold> {
+        let live = self.live();
+        let file = live.get(&file)?;
+        let mut hold = ValueHold::new();
+        hold.add(file);
+        Some(hold)
+    }
+
+    /// Keeps `hold`, a hold on the file that the carried value of the
+    /// commit of `version` names under the pending value `name`
+    /// (`log-format.md` LG23), for as long as LG24 asks: until the record
+    /// of the page step that places the value is durable
+    /// ([`Self::placed_named`], [`Self::mark_durable`]), or until
+    /// [`Self::release_named`] is told of a table checkpoint in force that
+    /// covers `version`. After either, no recovery reads through the name.
+    pub fn keep_named(&self, version: CommitVersion, name: ValueId, hold: ValueHold) {
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = named.held.insert(name, (version, hold));
+        debug_assert!(kept.is_none(), "two named values under one name");
+    }
+
+    /// Says that a page step has given the pending value `name` its place,
+    /// and has counted it: its hold ends once that change is durable.
+    pub fn placed_named(&self, name: ValueId) {
+        let lock = || self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        if !lock().held.contains_key(&name) {
+            return;
+        }
+        let change = self.applied_so_far();
+        let mut named = lock();
+        if named.held.contains_key(&name) {
+            named.placed.push((change, name));
+        }
+    }
+
+    /// Gives up the holds of [`Self::keep_named`] of every version up to
+    /// `covers`, the version that the table checkpoint now in force covers.
+    pub fn release_named(&self, covers: CommitVersion) {
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        let NamedHolds { held, placed } = &mut *named;
+        held.retain(|_, (version, _)| *version > covers);
+        placed.retain(|(_, name)| held.contains_key(name));
+    }
+
+    /// How many values' holds [`Self::keep_named`] keeps now.
+    pub fn named_held(&self) -> usize {
+        let named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        named.held.len()
     }
 
     /// Says what [`Self::drop_empty`] may take later: the files that are

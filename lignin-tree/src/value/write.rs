@@ -8,13 +8,13 @@ use std::{
 use lignin_format::{
     tree_page::{CellValue, TreePage},
     value_log::{checked_value_len, PendingValue, ValuePlace, ValuePointer},
-    wal::GroupWriter,
+    wal::{CarriedValue, GroupWriter},
     CellAddress, PageId, SlotId,
 };
 use lignin_store::{
     cache::{ExclusiveLatch, PageRef, ValueId},
     load::FRAME_FORMAT,
-    values::ValueChange,
+    values::{ValueChange, ValueHold},
 };
 
 use super::{
@@ -331,6 +331,16 @@ impl TreeValues {
     /// held a value pointer, and from the frame of the committed page it
     /// left if the value was pending there.
     ///
+    /// With `named`, a value whose cell held a value pointer is named
+    /// instead, by that pointer and the page its record names, where the
+    /// value log has its file: the hold on the file is pushed to `named`
+    /// with the name of the pending value, and the caller keeps it for as
+    /// long as LG24 asks
+    /// ([`ValueStore::keep_named`](lignin_store::values::ValueStore::keep_named)),
+    /// or drops it if the group is not appended. The bytes are read all
+    /// the same, and are with the frame under the name, as those of every
+    /// other pending value of the commit.
+    ///
     /// The cells are changed through `pages`, so each new name is told to
     /// its page's sink as the record that puts it there (record 21 of
     /// `page-delta.md`, PD16).
@@ -345,6 +355,7 @@ impl TreeValues {
         pages: &mut P,
         source: &ValueSource<'_>,
         group: &mut GroupWriter<'_>,
+        mut named: Option<&mut Vec<(ValueId, ValueHold)>>,
     ) -> Result<(), ValueError> {
         self.check()?;
         let mut buf = ValueBuf::new();
@@ -354,15 +365,31 @@ impl TreeValues {
             })?;
             let mut logged = Vec::with_capacity(held.len());
             for (slot, _, value) in own_values(page, &cells, held)? {
-                let bytes = match value {
-                    Source::Bytes(bytes) => Arc::clone(bytes),
+                let (bytes, carried) = match value {
+                    Source::Bytes(bytes) => (Arc::clone(bytes), None),
                     carried => {
                         let bytes: Arc<[u8]> = Arc::from(carried.read(source, &mut buf)?);
-                        self.carried.add(bytes.len());
-                        bytes
+                        let hold = match (carried, named.as_deref_mut()) {
+                            (&Source::Stored { pointer, owner }, Some(holds)) => source
+                                .hold_file(pointer.file())
+                                .map(|hold| (holds, hold, CarriedValue::new(page, owner, pointer))),
+                            _ => None,
+                        };
+                        if hold.is_none() {
+                            self.carried.add(bytes.len());
+                        }
+                        (bytes, hold)
                     }
                 };
-                logged.push((slot, group.value(page, &bytes)?, bytes));
+                let pending = match carried {
+                    Some((holds, hold, carried)) => {
+                        let pending = group.carried(&carried)?;
+                        holds.push((pending.id(), hold));
+                        pending
+                    }
+                    None => group.value(page, &bytes)?,
+                };
+                logged.push((slot, pending, bytes));
             }
             held.clear();
             pages.write(page, |nodes| {
