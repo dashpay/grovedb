@@ -71,6 +71,7 @@ impl Header {
         }
     }
 
+    #[inline]
     pub(super) fn read(bytes: &[u8], version: FormatVersion) -> Result<Self, FormatError> {
         match version {
             FormatVersion::V1 => {}
@@ -240,11 +241,13 @@ impl<'a> TreePage<'a> {
     ///
     /// Only the header is checked. On other bytes the accessors stay in
     /// bounds and do not panic, but what they return is not meaningful.
+    #[inline]
     pub fn from_validated(bytes: &'a [u8], version: FormatVersion) -> Result<Self, FormatError> {
         let header = Header::read(bytes, version)?;
         Ok(Self::with_header(bytes, header, version))
     }
 
+    #[inline]
     pub(super) fn with_header(bytes: &'a [u8], header: Header, version: FormatVersion) -> Self {
         Self {
             bytes: bytes.get(..header.len).unwrap_or(bytes),
