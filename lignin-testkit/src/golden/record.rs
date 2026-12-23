@@ -417,6 +417,7 @@ mod tests {
             owners: 3,
             document_size: 40,
             sizes: Default::default(),
+            index: Default::default(),
             transitions_per_block: 5,
             updates: 5,
             deletes: 10,

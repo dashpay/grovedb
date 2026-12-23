@@ -271,6 +271,16 @@ impl Engine for RocksDbEngine {
         Ok(cost)
     }
 
+    fn query(
+        &self,
+        query: &PathQuery,
+        grove_version: &GroveVersion,
+    ) -> Result<(Vec<Vec<u8>>, OperationCost), BenchError> {
+        let CostContext { value, cost } =
+            (self.db).query_item_value(query, false, true, true, None, grove_version);
+        Ok((value?.0, cost))
+    }
+
     fn prove(
         &self,
         query: &PathQuery,

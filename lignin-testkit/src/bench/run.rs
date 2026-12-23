@@ -32,10 +32,12 @@ use std::{
 use grovedb::{Element, GroveDb, PathQuery};
 use grovedb_costs::OperationCost;
 use grovedb_version::version::GroveVersion;
+use serde::{Deserialize, Serialize};
 
 use super::{
     engine::{timed, Block, Counters, Detail, Engine, EngineSettings, NodeAnatomy, Space},
     machine::{self, ColdMethod, CpuClocks, Perf, PerfCounts, StorageReads},
+    queries::Shape,
     report::{
         ratio, recorded, DiskUsage, EngineReport, Method, PhaseTotals, Row, RowKind, Summary,
         WorkloadSpec,
@@ -43,7 +45,7 @@ use super::{
     BenchError,
 };
 use crate::workload::{
-    drive::{Documents, Sizes},
+    drive::{Documents, Index, Sizes},
     op::BatchOp,
     Op, Read, Rng, Stream, Workload, Write,
 };
@@ -62,6 +64,11 @@ pub struct Settings {
     pub owners: u64,
     /// The sizes of the documents' bodies.
     pub sizes: Sizes,
+    /// The index that holds a reference to each document.
+    pub index: Index,
+    /// The seed that the documents and owners of the timed reads are drawn
+    /// from; the workload's where none is given.
+    pub read_seed: Option<u64>,
     /// Documents created after the load and before the measured creates,
     /// as a write phase of its own (`churn`), so that the phases after it
     /// begin on a state that writes have already churned.
@@ -113,6 +120,8 @@ impl Settings {
             documents: reference.documents,
             owners: reference.owners,
             sizes: Sizes::Fixed,
+            index: Index::Owner,
+            read_seed: None,
             churn: 0,
             measured_creates: 20_000,
             updates: 20_000,
@@ -147,6 +156,7 @@ impl Settings {
             documents: self.created(),
             owners: self.owners,
             sizes: self.sizes,
+            index: self.index,
             updates: self.updates,
             deletes: self.deletes,
             ..Documents::reference()
@@ -163,6 +173,7 @@ impl Settings {
             owners: self.owners,
             document_size: workload.document_size,
             mixed_sizes: workload.sizes == Sizes::Mixed,
+            index_by_time: workload.index == Index::OwnerCreated,
             transitions_per_block: workload.transitions_per_block,
             churn: self.churn,
             measured_creates: self.measured_creates,
@@ -220,6 +231,11 @@ impl Settings {
             return Err(BenchError::Check(
                 "the documents, the churn and the measured creates add up to more than a u64"
                     .to_string(),
+            ));
+        }
+        if self.index == Index::OwnerCreated && self.updates.saturating_add(self.deletes) > 0 {
+            return Err(BenchError::Check(
+                "--index owner-created: only creates are made over it".to_string(),
             ));
         }
         if self.deletes > self.created() {
@@ -1124,8 +1140,21 @@ impl Reads {
     /// are measured, by a whole run and by `reads` over what it kept.
     pub(super) fn settled(settings: &Settings) -> Result<Reads, BenchError> {
         let mut reads = Self::new(settings)?;
-        reads.rng = Rng::derive(settings.seed, DOMAIN_BENCH_READS, 1);
+        reads.rng = Self::stream(settings, 1);
         Ok(reads)
+    }
+
+    /// The reads whose answers two engines are held to each other by, which
+    /// no row times.
+    fn answered(settings: &Settings) -> Result<Reads, BenchError> {
+        let mut reads = Self::new(settings)?;
+        reads.rng = Self::stream(settings, 2);
+        Ok(reads)
+    }
+
+    fn stream(settings: &Settings, stream: u64) -> Rng {
+        let seed = settings.read_seed.unwrap_or(settings.seed);
+        Rng::derive(seed, DOMAIN_BENCH_READS, stream)
     }
 
     fn new(settings: &Settings) -> Result<Reads, BenchError> {
@@ -1145,7 +1174,7 @@ impl Reads {
         Ok(Reads {
             documents,
             seed: settings.seed,
-            rng: Rng::derive(settings.seed, DOMAIN_BENCH_READS, 0),
+            rng: Self::stream(settings, 0),
             full_owners,
         })
     }
@@ -1165,6 +1194,11 @@ impl Reads {
     fn point_query(&mut self, loaded: u64) -> PathQuery {
         let index = self.document(loaded);
         self.documents.point_query(self.seed, index).to_path_query()
+    }
+
+    fn drive_query(&mut self, shape: Shape, loaded: u64) -> PathQuery {
+        let (documents, owners) = (&self.documents, &self.full_owners);
+        shape.draw(documents, self.seed, &mut self.rng, loaded, owners)
     }
 
     fn references_query(&mut self) -> PathQuery {
@@ -1201,15 +1235,20 @@ fn check_proof(
 /// A read prepared outside the timed region.
 pub(super) enum Request {
     Get(Op),
+    Query(PathQuery),
     Prove(PathQuery),
 }
 
-/// What kind of read a cold sample makes.
-#[derive(Clone, Copy)]
+/// What kind of read a cold sample or a turn makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadKind {
     Get,
     PointProof,
     ReferencesProof,
+    /// A query of Drive's without a proof.
+    Query(Shape),
+    /// The same with one.
+    Proof(Shape),
 }
 
 impl ReadKind {
@@ -1218,6 +1257,38 @@ impl ReadKind {
             ReadKind::Get => "point_get",
             ReadKind::PointProof => "point_query_proof",
             ReadKind::ReferencesProof => "references_proof",
+            ReadKind::Query(shape) => shape.ids()[0],
+            ReadKind::Proof(shape) => shape.ids()[1],
+        }
+    }
+
+    /// The kind with the name `id`, if there is one.
+    pub(super) fn named(id: &str) -> Option<ReadKind> {
+        let of_shape = |shape| [ReadKind::Query(shape), ReadKind::Proof(shape)];
+        [
+            ReadKind::Get,
+            ReadKind::PointProof,
+            ReadKind::ReferencesProof,
+        ]
+        .into_iter()
+        .chain(Shape::ALL.into_iter().flat_map(of_shape))
+        .find(|kind| kind.id() == id)
+    }
+
+    /// Refuses a kind that needs another index than the state has.
+    pub(super) fn check(self, settings: &Settings) -> Result<(), BenchError> {
+        match self {
+            ReadKind::Query(shape) | ReadKind::Proof(shape) => shape.check(settings.index),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a read of this kind can have found `results` documents.
+    fn finds(self, results: usize) -> bool {
+        match self {
+            ReadKind::Get | ReadKind::PointProof => results == 1,
+            ReadKind::ReferencesProof => results == usize::from(REFERENCES_PER_PROOF),
+            ReadKind::Query(shape) | ReadKind::Proof(shape) => shape.finds(results),
         }
     }
 
@@ -1243,8 +1314,82 @@ impl ReadKind {
             ReadKind::Get => Request::Get(reads.get(loaded)),
             ReadKind::PointProof => Request::Prove(reads.point_query(loaded)),
             ReadKind::ReferencesProof => Request::Prove(reads.references_query()),
+            ReadKind::Query(shape) => Request::Query(reads.drive_query(shape, loaded)),
+            ReadKind::Proof(shape) => Request::Prove(reads.drive_query(shape, loaded)),
         }
     }
+}
+
+/// What an engine answered to a set of reads and what GroveDB charged for
+/// them, which two engines with one state have to agree on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answers {
+    /// The reads.
+    pub reads: u64,
+    /// The documents they found.
+    pub results: u64,
+    /// The bytes of their proofs.
+    pub proof_bytes: u64,
+    /// The root hash that every proof was verified to.
+    pub root_hash: String,
+    /// The hash of every value and every proof.
+    pub answers: String,
+    /// The hash of every `OperationCost`.
+    pub costs: String,
+}
+
+/// Makes `count` reads of `kind`, each both without a proof and with one,
+/// verifies the proof against the root hash, and holds what it shows to
+/// what the read without it found.
+pub(super) fn answers<E: Engine>(
+    engine: &E,
+    kind: ReadKind,
+    count: u64,
+    settings: &Settings,
+    grove_version: &GroveVersion,
+) -> Result<Answers, BenchError> {
+    let refused = |what: &str| Err(BenchError::Check(format!("{}: {what}", kind.id())));
+    let mut reads = Reads::answered(settings)?;
+    let root_hash = engine.root_hash(grove_version)?;
+    let (mut answers, mut costs) = (blake3::Hasher::new(), blake3::Hasher::new());
+    let mut seen = Answers {
+        reads: count,
+        root_hash: hex::encode(root_hash),
+        ..Answers::default()
+    };
+    for _ in 0..count {
+        let query = match kind.request(&mut reads, settings.documents) {
+            Request::Get(Op::Read(Read::Get { path, key })) => PathQuery::new_single_key(path, key),
+            Request::Query(query) | Request::Prove(query) => query,
+            Request::Get(other) => return refused(&format!("no get: {other:?}")),
+        };
+        let (found, asked) = engine.query(&query, grove_version)?;
+        let (proof, proved) = engine.prove(&query, grove_version)?;
+        if !kind.finds(found.len()) {
+            return refused(&format!("a query found {} documents", found.len()));
+        }
+        let (proved_root, shown) = GroveDb::verify_query(&proof, &query, grove_version)?;
+        if proved_root != root_hash {
+            return refused("a proof verified to another root hash");
+        }
+        let shown = shown.into_iter().map(|(_, _, element)| match element {
+            Some(Element::Item(value, _)) => Some(value),
+            _ => None,
+        });
+        if !shown.eq(found.iter().cloned().map(Some)) {
+            return refused("a proof shows other documents than the query found");
+        }
+        for value in found.iter().chain([&proof]) {
+            answers.update(&(value.len() as u64).to_le_bytes());
+            answers.update(value);
+        }
+        costs.update(format!("{asked:?}{proved:?}").as_bytes());
+        seen.results += found.len() as u64;
+        seen.proof_bytes += proof.len() as u64;
+    }
+    seen.answers = answers.finalize().to_hex().to_string();
+    seen.costs = costs.finalize().to_hex().to_string();
+    Ok(seen)
 }
 
 impl Request {
@@ -1257,6 +1402,10 @@ impl Request {
         let (result, elapsed) = match self {
             Request::Get(op) => {
                 let (result, elapsed) = timed(|| engine.read(op, grove_version));
+                (result.map(|_| None), elapsed)
+            }
+            Request::Query(query) => {
+                let (result, elapsed) = timed(|| engine.query(query, grove_version));
                 (result.map(|_| None), elapsed)
             }
             Request::Prove(query) => {
@@ -2600,6 +2749,14 @@ mod tests {
 
         fn read(&self, _op: &Op, _: &GroveVersion) -> Result<OperationCost, BenchError> {
             Ok(OperationCost::default())
+        }
+
+        fn query(
+            &self,
+            _query: &PathQuery,
+            _: &GroveVersion,
+        ) -> Result<(Vec<Vec<u8>>, OperationCost), BenchError> {
+            Ok(Default::default())
         }
 
         fn prove(

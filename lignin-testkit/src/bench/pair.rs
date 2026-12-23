@@ -43,7 +43,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     engine::Engine,
     machine::{self, CgroupMemory, CpuClocks, StorageReads},
-    run::{self, Meter, OpenPhase, ReadKind, Reads, Settings},
+    queries::Shape,
+    run::{self, Answers, Meter, OpenPhase, ReadKind, Reads, Settings},
     BenchError,
 };
 use crate::workload::Rng;
@@ -208,13 +209,7 @@ impl Machine {
 
 /// The kind of read a phase name names, if it names one.
 fn read_kind(phase: &str) -> Option<ReadKind> {
-    [
-        ReadKind::Get,
-        ReadKind::PointProof,
-        ReadKind::ReferencesProof,
-    ]
-    .into_iter()
-    .find(|kind| kind.id() == phase)
+    ReadKind::named(phase)
 }
 
 /// Whether a phase of this name is a kind of read.
@@ -222,13 +217,26 @@ pub fn is_read(phase: &str) -> bool {
     read_kind(phase).is_some()
 }
 
+/// Refuses a phase that asks for another index than the state has.
+pub fn check_phase(phase: &str, settings: &Settings) -> Result<(), BenchError> {
+    read_kind(phase).map_or(Ok(()), |kind| kind.check(settings))
+}
+
+/// The first word of the command that asks a worker for its [`Answers`].
+const ANSWERS: &str = "answers";
+
+/// The reads of a kind whose answers the two engines are held to.
+const ANSWERED: u64 = 16;
+
 /// Serves turns of the engine `E` over a copy of its kept database: reads a
 /// line `PHASE UNITS` from `commands`, takes the turn, and writes its
 /// [`Turn`] as a line of JSON to `answers`, until `commands` ends. A line
 /// `ready` comes first. A phase that names a read makes that many reads;
 /// any other applies the next blocks of the stream until it has that many
 /// transitions, so the caller asks for the creates, the updates and the
-/// deletes in the numbers and the order of `settings`.
+/// deletes in the numbers and the order of `settings`. A line
+/// `answers PHASE COUNT` is no turn: the worker makes that many reads both
+/// without a proof and with one, checks them, and writes its [`Answers`].
 pub fn worker<E: Engine>(
     settings: &Settings,
     grove_version: &GroveVersion,
@@ -246,6 +254,21 @@ pub fn worker<E: Engine>(
         let mut left = (CpuClocks::now(), Instant::now());
         for line in commands.lines() {
             let line = line.map_err(|error| BenchError::io("reading a turn", error))?;
+            let mut said = |json: serde_json::Result<String>| {
+                let json =
+                    json.map_err(|error| BenchError::Check(format!("writing an answer: {error}")))?;
+                writeln!(answers, "{json}")
+                    .and_then(|()| answers.flush())
+                    .map_err(io)
+            };
+            if let [ANSWERS, phase, count] = line.split(' ').collect::<Vec<_>>()[..] {
+                let (kind, count) = (read_kind(phase).zip(count.parse().ok()))
+                    .ok_or_else(|| BenchError::Check(format!("no reads to answer: {line:?}")))?;
+                kind.check(settings)?;
+                let seen = run::answers(engine, kind, count, settings, grove_version)?;
+                said(serde_json::to_string(&seen))?;
+                continue;
+            }
             let (phase, units) = (line.split_once(' '))
                 .and_then(|(phase, units)| Some((phase, units.trim().parse::<u64>().ok()?)))
                 .ok_or_else(|| BenchError::Check(format!("no turn: {line:?}")))?;
@@ -262,6 +285,7 @@ pub fn worker<E: Engine>(
             let mut commit_meter = Meter::new(settings, &format!("{}-commits", E::NAME));
             let mut open = OpenPhase::begin(engine, phase)?;
             if let Some(kind) = read_kind(phase) {
+                kind.check(settings)?;
                 let requests: Vec<_> = (0..units)
                     .map(|_| kind.request(&mut reads, settings.documents))
                     .collect();
@@ -304,11 +328,7 @@ pub fn worker<E: Engine>(
             turn.strain = Machine::now().since(&before);
             left = (CpuClocks::now(), Instant::now());
             turn.process_cpu_us = left.0.process.saturating_sub(cpu.process) as f64 / 1e3;
-            let json = serde_json::to_string(&turn)
-                .map_err(|error| BenchError::Check(format!("writing a turn: {error}")))?;
-            writeln!(answers, "{json}")
-                .and_then(|()| answers.flush())
-                .map_err(io)?;
+            said(serde_json::to_string(&turn))?;
         }
         Ok(())
     })
@@ -349,6 +369,9 @@ pub fn storage_reads_allowed(phase: &str) -> f64 {
         Some(ReadKind::Get) => 0.001,
         Some(ReadKind::PointProof) => 0.01,
         Some(ReadKind::ReferencesProof) => 0.3,
+        Some(ReadKind::Query(Shape::Document | Shape::Absent)) => 0.001,
+        Some(ReadKind::Proof(Shape::Document | Shape::Absent)) => 0.01,
+        Some(ReadKind::Query(_) | ReadKind::Proof(_)) => 0.05,
         None => 0.05,
     }
 }
@@ -397,6 +420,11 @@ pub struct Sitting {
     pub plan: Vec<Plan>,
     /// The rule fixed before the first turn.
     pub drop_rule: DropRule,
+    /// What both engines answered, alike, to the first reads of each kind
+    /// of the plan, which are in no turn. A sitting from before that check
+    /// has none.
+    #[serde(default)]
+    pub answers: Vec<(String, Answers)>,
     /// Every turn, in the order taken.
     pub turns: Vec<Turn>,
 }
@@ -455,10 +483,13 @@ impl Server {
     }
 
     fn turn(&mut self, phase: &str, units: u64) -> Result<Turn, BenchError> {
+        self.ask(&format!("{phase} {units}"))
+    }
+
+    fn ask<T: serde::de::DeserializeOwned>(&mut self, command: &str) -> Result<T, BenchError> {
         let turns = (self.turns.as_mut())
             .ok_or_else(|| BenchError::Check("the worker was told to end".to_string()))?;
-        writeln!(turns, "{phase} {units}")
-            .map_err(|error| BenchError::io("asking for a turn", error))?;
+        writeln!(turns, "{command}").map_err(|error| BenchError::io("asking for a turn", error))?;
         let line = self.line()?;
         serde_json::from_str(&line)
             .map_err(|error| BenchError::Check(format!("a worker's answer {line:?}: {error}")))
@@ -498,8 +529,20 @@ pub fn drive(
             return Err(BenchError::Check(format!("a worker began with {line:?}")));
         }
     }
-    let mut turns = Vec::new();
+    let (mut turns, mut answers) = (Vec::new(), Vec::new());
     for phase in &plan {
+        if is_read(&phase.phase) {
+            let asked = format!("{ANSWERS} {} {ANSWERED}", phase.phase);
+            let [first, second] = &mut servers;
+            let (first, second) = (first.ask::<Answers>(&asked)?, second.ask(&asked)?);
+            if first != second {
+                return Err(BenchError::Check(format!(
+                    "{}: the engines answer differently: {first:?} and {second:?}",
+                    phase.phase
+                )));
+            }
+            answers.push((phase.phase.clone(), first));
+        }
         for group in 0..phase.groups {
             for (place, engine) in order(group).into_iter().enumerate() {
                 let mut turn = servers[engine].turn(&phase.phase, phase.units)?;
@@ -523,6 +566,7 @@ pub fn drive(
         engines,
         plan,
         drop_rule,
+        answers,
         turns,
     })
 }
@@ -1070,6 +1114,7 @@ mod tests {
                 groups,
             }],
             drop_rule: DropRule::default(),
+            answers: Vec::new(),
             turns,
         }
     }
@@ -1245,8 +1290,14 @@ mod tests {
             "point_query_proof",
             "references_proof",
             "update",
+            "absent_query",
+            "document_proof",
+            "keys_proof",
         ];
-        assert_eq!(allowed.map(storage_reads_allowed), [0.001, 0.01, 0.3, 0.05]);
+        assert_eq!(
+            allowed.map(storage_reads_allowed),
+            [0.001, 0.01, 0.3, 0.05, 0.001, 0.01, 0.05]
+        );
     }
 
     /// Two sittings of six groups are read as one of twelve, each group
@@ -1380,6 +1431,29 @@ mod tests {
         let other = format!("echo ready; read a; echo '{other}'; cat > /dev/null");
         assert_eq!(run(&other, idle), "the worker of rocksdb is of ");
         assert!(Server::start(&[]).is_err());
+        // Two engines that answer one read differently are not compared.
+        let answers = |results: u64| {
+            let one = serde_json::to_string(&Answers {
+                results,
+                ..Answers::default()
+            });
+            shell(&format!(
+                "echo ready; read a; echo '{}'; cat > /dev/null",
+                one.unwrap()
+            ))
+        };
+        let refused = drive(
+            ["rocksdb".to_string(), "lignindb".to_string()],
+            [answers(1), answers(2)],
+            vec![parse("owner_query", 1, 1)],
+            DropRule::default(),
+            |_| Ok(()),
+        );
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.starts_with("owner_query: the engines answer differently"),
+            "{refused}"
+        );
     }
 
     fn parse(phase: &str, units: u64, groups: usize) -> Plan {

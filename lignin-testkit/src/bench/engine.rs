@@ -86,6 +86,15 @@ pub trait Engine: Sized {
     /// [`crate::workload::apply()`].
     fn read(&self, op: &Op, grove_version: &GroveVersion) -> Result<OperationCost, BenchError>;
 
+    /// The values that `query` finds in the committed state, references
+    /// followed: `GroveDb::query_item_value` as Drive calls it for a query
+    /// without a proof.
+    fn query(
+        &self,
+        query: &PathQuery,
+        grove_version: &GroveVersion,
+    ) -> Result<(Vec<Vec<u8>>, OperationCost), BenchError>;
+
     /// Proves `query` against the committed state.
     fn prove(
         &self,

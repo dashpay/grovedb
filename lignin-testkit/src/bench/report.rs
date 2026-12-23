@@ -60,6 +60,11 @@ pub struct WorkloadSpec {
     /// `document_size` says nothing. A report from before the mix has none.
     #[serde(default)]
     pub mixed_sizes: bool,
+    /// Whether the index is that of the owner and the time of creation
+    /// ([`crate::workload::drive::Index::OwnerCreated`]). A report from
+    /// before that index has none.
+    #[serde(default)]
+    pub index_by_time: bool,
     /// State transitions per block.
     pub transitions_per_block: u32,
     /// Documents created after the load as the phase `churn`, before the
@@ -700,6 +705,7 @@ pub(crate) mod tests {
                 owners: 1,
                 document_size: 1,
                 mixed_sizes: false,
+                index_by_time: false,
                 transitions_per_block: 1,
                 churn: 0,
                 measured_creates: 0,

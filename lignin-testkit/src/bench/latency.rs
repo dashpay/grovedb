@@ -2432,6 +2432,14 @@ mod tests {
             Ok(Default::default())
         }
 
+        fn query(
+            &self,
+            _query: &grovedb::PathQuery,
+            _grove_version: &GroveVersion,
+        ) -> Result<(Vec<Vec<u8>>, grovedb_costs::OperationCost), BenchError> {
+            Ok(Default::default())
+        }
+
         fn prove(
             &self,
             _query: &grovedb::PathQuery,

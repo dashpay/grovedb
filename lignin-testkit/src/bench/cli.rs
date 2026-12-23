@@ -24,7 +24,10 @@
 //! sizes of [`Settings`]: `--seed`, `--documents`, `--owners`, `--churn`, `--creates`,
 //! `--updates`, `--deletes`, `--point-reads`, `--reference-reads`,
 //! `--warmup-reads`, `--cold-reads`, `--checkpoints`, `--reopens`.
-//! `--sizes mixed` gives the documents bodies of a mix of sizes, and
+//! `--sizes mixed` gives the documents bodies of a mix of sizes,
+//! `--index owner-created` an index of the owner and the time of creation in
+//! place of the owner's alone, `--read-seed N` draws what the timed reads
+//! ask for from another seed than the workload's, and
 //! `--copies DIR` makes the copy that `writes` or a sitting measures there;
 //! `--pause-ms N` lets that much time pass after every commit of a write
 //! phase, on every engine alike.
@@ -65,7 +68,7 @@ use super::{
     run, score, writes, BenchError, EngineChoice, Report, RowKind, RunOptions, Settings,
 };
 
-use crate::workload::drive::Sizes;
+use crate::workload::drive::{Index, Sizes};
 
 const USAGE: &str = "usage: lignin-bench run [options] | reads [options] | writes [options] | \
                      table REPORT | compare FIRST SECOND [--tolerance F] | latency [options] | \
@@ -371,7 +374,10 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
     };
     // What a worker would refuse is refused before any is started.
     for command in &request.commands {
-        parse_run(&command[wrap.len() + 2..])?;
+        let (options, _) = parse_run(&command[wrap.len() + 2..])?;
+        for phase in &request.plan {
+            pair::check_phase(&phase.phase, &options.settings)?;
+        }
     }
     Ok((request, out))
 }
@@ -450,6 +456,16 @@ pub fn parse_run(args: &[String]) -> Result<(RunOptions, Option<PathBuf>), Bench
                     "--documents" => settings.documents = parse_number(flag, value)?,
                     "--owners" => settings.owners = parse_number(flag, value)?,
                     "--pause-ms" => settings.pause_ms = parse_number(flag, value)?,
+                    "--read-seed" => settings.read_seed = Some(parse_number(flag, value)?),
+                    "--index" => {
+                        settings.index = (Index::ALL.into_iter())
+                            .find(|index| index.name() == value)
+                            .ok_or_else(|| {
+                                BenchError::Check(format!(
+                                    "--index takes owner or owner-created, not {value:?}"
+                                ))
+                            })?
+                    }
                     "--sizes" => {
                         settings.sizes = match value.as_str() {
                             "fixed" => Sizes::Fixed,
@@ -756,6 +772,14 @@ mod tests {
             ("--seed x", "--seed takes a number, not \"x\""),
             ("--engine sled", "no engine \"sled\""),
             ("--sizes odd", "--sizes takes fixed or mixed, not \"odd\""),
+            (
+                "--index odd",
+                "--index takes owner or owner-created, not \"odd\"",
+            ),
+            (
+                "--index owner-created",
+                "--index owner-created: only creates are made over it",
+            ),
             ("--frobnicate 1", "unknown option --frobnicate"),
             (
                 "--documents 30",
@@ -878,6 +902,14 @@ mod tests {
             (
                 "--out s --plan delete:20:1 --plan point_get:1:1",
                 "a plan reads before it deletes",
+            ),
+            (
+                "--out s --plan dated_proof:1:1",
+                "dated_query: the state has no such index (--index owner-created)",
+            ),
+            (
+                "--out s --index owner-created --plan owner_query:1:1",
+                "owner_query: the state has no such index (--index owner)",
             ),
             ("--drop-group odd", "--drop-group takes cold, not \"odd\""),
             ("--engine rocksdb", "`pair` is of both engines"),

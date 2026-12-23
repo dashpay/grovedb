@@ -4884,3 +4884,52 @@ fn documents_of_mixed_sizes_differ_in_their_bodies_alone() {
     assert_eq!(bodies(mixed, 5).1, sizes);
     assert_ne!(bodies(mixed, 6).1, sizes);
 }
+
+/// With the index by time each create makes two trees more, for its time
+/// and for the references below it, and its reference leads to its
+/// document; the documents are those of the index by owner.
+#[test]
+fn documents_by_time_have_a_tree_of_their_own_each() {
+    use lignin_testkit::workload::drive::{created_key, Index};
+
+    let by_owner = Documents {
+        documents: 200,
+        owners: 5,
+        updates: 0,
+        deletes: 0,
+        reads_per_block: 0,
+        ..Documents::default()
+    };
+    let by_time = Documents {
+        index: Index::OwnerCreated,
+        ..by_owner
+    };
+    let creates = |config: Documents| -> Vec<Vec<BatchOp>> {
+        (config.stream(5))
+            .filter_map(|op| match op {
+                Op::Batch(ops) => Some(ops),
+                _ => None,
+            })
+            .collect()
+    };
+    let (owners, times) = (creates(by_owner), creates(by_time));
+    assert_eq!((owners.len(), times.len()), (200, 200));
+    for (index, (owner, time)) in owners.iter().zip(&times).enumerate() {
+        assert_eq!(time.len(), owner.len() + 2);
+        assert_eq!(time[0], owner[0]);
+        let (
+            Some(BatchOp::InsertOnly { path, key, element }),
+            Some(BatchOp::InsertOnly {
+                key: by_owner_key,
+                element: by_owner_element,
+                ..
+            }),
+        ) = (time.last(), owner.last())
+        else {
+            panic!("a create ends with its reference");
+        };
+        assert_eq!((key, element), (by_owner_key, by_owner_element));
+        let created = created_key(Some(index as u64));
+        assert_eq!(path[path.len() - 2..], [created, vec![0]]);
+    }
+}

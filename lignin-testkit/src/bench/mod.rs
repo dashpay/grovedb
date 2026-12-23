@@ -87,6 +87,7 @@ pub mod latency;
 pub mod lignindb;
 pub mod machine;
 pub mod pair;
+pub mod queries;
 pub mod repeats;
 pub mod report;
 pub mod rocksdb;

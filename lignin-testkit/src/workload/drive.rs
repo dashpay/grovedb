@@ -86,6 +86,7 @@ const CONTRACT_DOCUMENTS_KEY: &[u8] = &[1];
 const DOCUMENT_TYPE: &[u8] = b"note";
 const PRIMARY_KEY: &[u8] = &[0];
 const OWNER_INDEX: &[u8] = b"$ownerId";
+const CREATED_AT: &[u8] = b"$createdAt";
 const IDENTITY_NONCE_KEY: &[u8] = &[64];
 const TOKEN_BALANCES_KEY: &[u8] = &[128];
 const TOKEN_STATUS_KEY: &[u8] = &[64];
@@ -187,6 +188,8 @@ pub struct Documents {
     pub document_size: u32,
     /// How the sizes of the bodies are spread.
     pub sizes: Sizes,
+    /// The index that holds a reference to each document.
+    pub index: Index,
     /// How many state transitions make a block.
     pub transitions_per_block: u32,
     /// How many document replacements follow the creates.
@@ -210,6 +213,47 @@ pub enum Sizes {
     Mixed,
 }
 
+/// The index of [`Documents`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Index {
+    /// `$ownerId`: one tree of references for an owner.
+    #[default]
+    Owner,
+    /// `$ownerId`, `$createdAt`, as DashPay's `contactRequest` has it: one
+    /// tree for each time at which an owner created documents, and the
+    /// references of that time in a tree below it. No two documents have
+    /// one time. Only creates are made over it.
+    OwnerCreated,
+}
+
+impl Index {
+    /// Every index.
+    pub const ALL: [Index; 2] = [Index::Owner, Index::OwnerCreated];
+
+    /// The name an option gives it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Index::Owner => "owner",
+            Index::OwnerCreated => "owner-created",
+        }
+    }
+}
+
+/// The time at which the first document of an index by time was created, ms,
+/// and the time between two.
+const CREATED_FROM: u64 = 1_700_000_000_000;
+const CREATED_EVERY: u64 = 150;
+
+/// The key of the time at which the document `index` was created, or for
+/// none that of a time before every document, as Drive writes a time: big
+/// endian, with the sign bit turned.
+pub fn created_key(index: Option<u64>) -> Vec<u8> {
+    let at = index.map_or(CREATED_FROM - 1, |index| {
+        CREATED_FROM + index * CREATED_EVERY
+    });
+    (at ^ (1 << 63)).to_be_bytes().to_vec()
+}
+
 impl Default for Documents {
     fn default() -> Self {
         Self {
@@ -217,6 +261,7 @@ impl Default for Documents {
             owners: 12,
             document_size: 400,
             sizes: Sizes::Fixed,
+            index: Index::Owner,
             transitions_per_block: 20,
             updates: 120,
             deletes: 240,
@@ -226,6 +271,9 @@ impl Default for Documents {
 }
 
 impl Documents {
+    /// The name of the second property of [`Index::OwnerCreated`].
+    pub const CREATED_AT: &'static [u8] = CREATED_AT;
+
     /// One million 400-byte documents over ten thousand owners, one document
     /// and one reference per state transition, twenty transitions per block,
     /// writes only.
@@ -235,6 +283,7 @@ impl Documents {
             owners: 10_000,
             document_size: 400,
             sizes: Sizes::Fixed,
+            index: Index::Owner,
             transitions_per_block: 20,
             updates: 0,
             deletes: 0,
@@ -249,6 +298,10 @@ impl Documents {
         assert!(
             self.deletes <= self.documents,
             "more deletes than documents"
+        );
+        assert!(
+            self.index == Index::Owner || self.updates + self.deletes == 0,
+            "only creates are made over an index by time"
         );
         let mut rng = Rng::derive(seed, DOMAIN_DOCUMENTS, 0);
         let stride = coprime_stride(&mut rng, self.documents);
@@ -301,11 +354,15 @@ impl Documents {
         child(&self.document_type_path(seed), PRIMARY_KEY)
     }
 
+    /// The path of the tree of the index's first property, keyed by owner.
+    pub fn owner_index_path(&self, seed: u64) -> Path {
+        child(&self.document_type_path(seed), OWNER_INDEX)
+    }
+
     /// The path of the tree holding one owner's references, keyed by
-    /// document id.
+    /// document id, in [`Index::Owner`].
     pub fn owner_references_path(&self, seed: u64, owner: u64) -> Path {
-        let mut path = self.document_type_path(seed);
-        path.push(OWNER_INDEX.to_vec());
+        let mut path = self.owner_index_path(seed);
         path.push(identity_id(seed, owner).to_vec());
         path.push(PRIMARY_KEY.to_vec());
         path
@@ -321,8 +378,19 @@ impl Documents {
     }
 
     /// The query for up to `limit` documents of one owner, read through the
-    /// index references.
+    /// index references: with [`Index::Owner`] the first of the one tree
+    /// that holds them, by document id, and with [`Index::OwnerCreated`] the
+    /// first of all times.
     pub fn owner_query(&self, seed: u64, owner: u64, limit: u16) -> Query {
+        if self.index == Index::OwnerCreated {
+            let mut times = child(&self.owner_index_path(seed), &identity_id(seed, owner));
+            times.push(CREATED_AT.to_vec());
+            return Query {
+                subquery_path: Some(vec![PRIMARY_KEY.to_vec()]),
+                subquery_all: true,
+                ..build::select(&times, vec![QueryItem::RangeFull], Some(limit))
+            };
+        }
         build::select(
             &self.owner_references_path(seed, owner),
             vec![QueryItem::RangeFull],
@@ -524,24 +592,28 @@ impl DocumentsSource {
             &id,
             Element::new_item_with_flags(body, storage_flags(epoch, Some(&owner))),
         )];
-        let references = config.owner_references_path(seed, owner_index);
+        let index_tree = config.owner_index_path(seed);
+        let owner_tree = child(&index_tree, &owner);
+        // What an owner's tree holds: its references, or the tree of times.
+        let below = match config.index {
+            Index::Owner => PRIMARY_KEY,
+            Index::OwnerCreated => CREATED_AT,
+        };
+        let mut references = child(&owner_tree, below);
         let live = self.live_per_owner.entry(owner_index).or_insert(0);
+        let tree = Element::empty_tree_with_flags(storage_flags(epoch, None));
         if *live == 0 {
-            let owner_tree = &references[..references.len() - 1];
-            let index_tree = &owner_tree[..owner_tree.len() - 1];
-            let flags = storage_flags(epoch, None);
-            ops.push(batch::insert_only(
-                index_tree,
-                &owner,
-                Element::empty_tree_with_flags(flags.clone()),
-            ));
-            ops.push(batch::insert_only(
-                owner_tree,
-                PRIMARY_KEY,
-                Element::empty_tree_with_flags(flags),
-            ));
+            ops.push(batch::insert_only(&index_tree, &owner, tree.clone()));
+            ops.push(batch::insert_only(&owner_tree, below, tree.clone()));
         }
         *live += 1;
+        if config.index == Index::OwnerCreated {
+            let time = created_key(Some(index));
+            ops.push(batch::insert_only(&references, &time, tree.clone()));
+            references.push(time);
+            ops.push(batch::insert_only(&references, PRIMARY_KEY, tree));
+            references.push(PRIMARY_KEY.to_vec());
+        }
         let (reference, max_hop, flags) = config.index_reference(seed, index);
         ops.push(batch::insert_only(
             &references,

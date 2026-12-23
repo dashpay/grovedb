@@ -50,6 +50,8 @@ fn small(scratch: std::path::PathBuf) -> Settings {
         seed: 3,
         documents: 2_000,
         owners: 10,
+        index: Default::default(),
+        read_seed: None,
         sizes: Default::default(),
         churn: 0,
         measured_creates: 200,
@@ -1200,4 +1202,104 @@ fn a_sitting_takes_both_engines_in_turns() {
         !scratch.join("rocksdb-writes").exists(),
         "each copy is removed"
     );
+}
+
+/// Loads a small state with the index `index` on both engines and sits
+/// `phases` over it, two reads a turn.
+#[cfg(grovedb_engine_seam)]
+fn sitting_of_queries(index: &str, phases: &[&str]) -> lignin_testkit::bench::pair::Sitting {
+    let dir = tempfile::tempdir().unwrap();
+    let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
+    let args =
+        |line: String| -> Vec<String> { line.split_whitespace().map(str::to_string).collect() };
+    let sizes = format!(
+        "--seed 3 --documents 1000 --owners 5 --warmup-reads 3 --index {index} --scratch {}",
+        scratch.display()
+    );
+    cli::main_with(&args(format!(
+        "run --engine rocksdb --engine lignindb --keep --creates 0 --updates 0 --deletes 0 \
+         --point-reads 1 --reference-reads 1 --cold-reads 1 --checkpoints 0 --reopens 0 \
+         {sizes} --out {}",
+        dir.path().join("load.json").display(),
+    )))
+    .unwrap();
+    let plan: String = (phases.iter())
+        .map(|phase| format!(" --plan {phase}:2:1"))
+        .collect();
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
+        .args(args(format!(
+            "pair {sizes} --read-seed 9 {plan} --plan create:20:1 --out {}",
+            out.display()
+        )))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{said}");
+    serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap()
+}
+
+/// Both engines answered every kind of read of `phases` alike, and each
+/// kind found what it asks for.
+#[cfg(grovedb_engine_seam)]
+fn answered(sitting: &lignin_testkit::bench::pair::Sitting, phases: &[&str]) {
+    let named: Vec<&str> = (sitting.answers.iter())
+        .map(|(phase, _)| phase.as_str())
+        .collect();
+    assert_eq!(named, phases);
+    for (phase, answers) in &sitting.answers {
+        let least = match phase.split('_').next().unwrap() {
+            "point" | "document" => 16,
+            "absent" => 0,
+            // A range that begins at one of the last ids finds fewer.
+            "range" => 800,
+            _ => 1_600,
+        };
+        assert_eq!(answers.reads, 16);
+        assert!(answers.results >= least, "{phase}: {answers:?}");
+        assert!(answers.results <= least * 2, "{phase}: {answers:?}");
+        assert!(answers.proof_bytes > 0);
+        let turns = sitting.turns.iter().filter(|turn| turn.phase == *phase);
+        assert!(turns.clone().all(|turn| turn.unit_us.len() == 2));
+        assert_eq!(turns.count(), 4);
+    }
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn both_engines_answer_reads_of_one_document_alike() {
+    let phases = [
+        "point_get",
+        "point_query_proof",
+        "document_query",
+        "document_proof",
+        "absent_query",
+        "absent_proof",
+    ];
+    answered(&sitting_of_queries("owner", &phases), &phases);
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn both_engines_answer_queries_for_many_ids_alike() {
+    let phases = ["keys_query", "keys_proof", "range_query", "range_proof"];
+    answered(&sitting_of_queries("owner", &phases), &phases);
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn both_engines_answer_queries_through_the_owners_index_alike() {
+    let phases = ["references_proof", "owner_query", "owner_proof"];
+    answered(&sitting_of_queries("owner", &phases), &phases);
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn both_engines_answer_queries_through_an_index_by_time_alike() {
+    let phases = [
+        "document_query",
+        "references_proof",
+        "dated_query",
+        "dated_proof",
+    ];
+    answered(&sitting_of_queries("owner-created", &phases), &phases);
 }
