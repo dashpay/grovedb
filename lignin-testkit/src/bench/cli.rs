@@ -45,7 +45,9 @@
 //! `--drop-group cold` where the state is claimed to be in memory),
 //! `--wrap "COMMAND ARGS"`, which each engine's process is started under
 //! (a memory limit, a list of CPUs), and `--binary ENGINE=PATH`, another
-//! build for one engine. See [`pair`].
+//! build for one engine. See [`pair`]. `pair-table` takes `--pool`, which
+//! adds the table of two sittings of one plan as one, and `--measures`, the
+//! names, with commas between them, of the measures it shows.
 //! `compare` takes `--tolerance FRACTION` (default 0.10). The options of
 //! `latency` are those of [`latency`].
 
@@ -117,17 +119,7 @@ pub fn main_with(args: &[String]) -> Result<String, BenchError> {
             let (request, out) = parse_pair(rest)?;
             paired(&request, &out)
         }
-        "pair-table" if !rest.is_empty() => {
-            let mut out = String::new();
-            for path in rest {
-                let text = std::fs::read_to_string(path)
-                    .map_err(|error| BenchError::io(format!("reading {path}"), error))?;
-                let sitting: Sitting = serde_json::from_str(&text)
-                    .map_err(|error| BenchError::Check(format!("{path}: {error}")))?;
-                let _ = writeln!(out, "{path}\n{}", pair::table(&sitting));
-            }
-            Ok(out)
-        }
+        "pair-table" if !rest.is_empty() => pair_tables(rest),
         "turns" => {
             let (options, _) = parse_run(rest)?;
             turns(&options)?;
@@ -172,6 +164,46 @@ pub fn main_with(args: &[String]) -> Result<String, BenchError> {
         }
         _ => Err(usage()),
     }
+}
+
+/// The tables of sittings: of each, and with `--pool` of all of them as one
+/// behind it. `--measures` names, with commas, the measures that are shown.
+fn pair_tables(args: &[String]) -> Result<String, BenchError> {
+    let (mut pool, mut measures, mut paths) = (false, None, Vec::new());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--pool" => pool = true,
+            "--measures" => {
+                let named = (args.next())
+                    .ok_or_else(|| BenchError::Check("--measures needs a value".to_string()))?;
+                let named: Vec<&str> = named.split(',').collect();
+                let known = |name: &&str| pair::MEASURES.iter().any(|one| one.name == *name);
+                if let Some(other) = named.iter().find(|name| !known(name)) {
+                    return Err(BenchError::Check(format!("no measure {other:?}")));
+                }
+                measures = Some(named);
+            }
+            _ => paths.push(arg),
+        }
+    }
+    let shown = |name: &str| measures.as_ref().is_none_or(|named| named.contains(&name));
+    let (mut out, mut all) = (String::new(), None::<Sitting>);
+    for path in paths {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| BenchError::io(format!("reading {path}"), error))?;
+        let sitting: Sitting = serde_json::from_str(&text)
+            .map_err(|error| BenchError::Check(format!("{path}: {error}")))?;
+        let _ = writeln!(out, "{path}\n{}", pair::table_of(&sitting, &shown));
+        all = Some(match all {
+            Some(before) if pool => before.pooled(sitting)?,
+            _ => sitting,
+        });
+    }
+    if let Some(all) = all.filter(|_| pool) {
+        let _ = writeln!(out, "pooled\n{}", pair::table_of(&all, &shown));
+    }
+    Ok(out)
 }
 
 /// Serves one engine's turns over the standard streams.

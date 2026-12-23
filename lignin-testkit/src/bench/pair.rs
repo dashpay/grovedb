@@ -122,6 +122,10 @@ pub struct Turn {
     pub logged_bytes: u64,
     /// Bytes the engine wrote: log, flush and compaction.
     pub physical_bytes: u64,
+    /// The page versions the engine read from storage or its files, where it
+    /// counts them.
+    #[serde(default)]
+    pub page_reads: Option<u64>,
     /// The database directory at the turn's end.
     pub size_bytes: u64,
     /// What the system counted of the process's reads.
@@ -292,6 +296,7 @@ pub fn worker<E: Engine>(
             turn.background_cpu_us = done.other_threads_cpu_ns as f64 / 1e3;
             turn.logged_bytes = done.totals.counters.log_bytes;
             turn.physical_bytes = done.totals.counters.physical_bytes();
+            turn.page_reads = done.totals.counters.page_reads;
             turn.size_bytes = done.size_at_end;
             turn.reads = done.totals.storage_reads;
             turn.memory = CgroupMemory::now();
@@ -768,6 +773,45 @@ pub const MEASURES: &[Measure] = &[
 ];
 
 impl Sitting {
+    /// `self` with the groups of `other` behind its own: a row that was not
+    /// resolved is sat once more at the same size, and the two are read
+    /// together. Refused where the two were not asked for the same.
+    pub fn pooled(mut self, other: Sitting) -> Result<Sitting, BenchError> {
+        let same = self.engines == other.engines
+            && self.plan == other.plan
+            && self.drop_rule == other.drop_rule;
+        if !same {
+            return Err(BenchError::Check(
+                "two sittings are pooled only of one plan and one drop rule".to_string(),
+            ));
+        }
+        for mut turn in other.turns {
+            let plan = self.plan.iter_mut().find(|phase| phase.phase == turn.phase);
+            turn.group += plan.map_or(0, |phase| phase.groups);
+            self.turns.push(turn);
+        }
+        for phase in &mut self.plan {
+            phase.groups *= 2;
+        }
+        Ok(self)
+    }
+
+    /// The most bytes the database of `engine` had at the end of a turn of
+    /// `phase`, and the bytes at the end of the last.
+    fn sizes(&self, phase: &str, engine: &str) -> Option<(u64, u64)> {
+        let sizes = || self.of_engine(phase, engine).map(|turn| turn.size_bytes);
+        Some((sizes().max()?, sizes().last()?))
+    }
+
+    /// The pages `engine` read in for one unit of `phase`, where it counts.
+    fn page_reads(&self, phase: &str, engine: &str) -> Option<f64> {
+        let pages: Option<u64> = (self.of_engine(phase, engine))
+            .map(|turn| turn.page_reads)
+            .sum();
+        let units: u64 = self.of_engine(phase, engine).map(|turn| turn.units).sum();
+        (units > 0).then(|| pages.map(|pages| pages as f64 / units as f64))?
+    }
+
     /// The groups of `phase` in which a turn of `engine` was past the rule.
     /// A group in which both were counts for both.
     pub fn dropped_for(&self, phase: &str, engine: &str) -> usize {
@@ -863,6 +907,12 @@ impl Sitting {
 
 /// The rows of `sitting`, a line each, with what the machine was doing.
 pub fn table(sitting: &Sitting) -> String {
+    table_of(sitting, &|_| true)
+}
+
+/// [`table`] with the rows of the measures that `shown` holds for: a
+/// sitting that is not scored on a measure does not print it.
+pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     use std::fmt::Write as _;
     let [first, second] = &sitting.engines;
     let mut out = format!(
@@ -881,6 +931,17 @@ pub fn table(sitting: &Sitting) -> String {
                 reads.map_or("no count of".to_string(), |reads| format!("{reads:.3}")),
                 sitting.dropped_for(&phase.phase, engine),
             );
+            if let Some((most, last)) = sitting.sizes(&phase.phase, engine) {
+                let pages = sitting.page_reads(&phase.phase, engine);
+                let _ = writeln!(
+                    out,
+                    "{:<18} {engine:<9} {:.1} MB at the end, {:.1} MB at most; {} pages read a unit",
+                    "",
+                    last as f64 / 1e6,
+                    most as f64 / 1e6,
+                    pages.map_or("no count of".to_string(), |pages| format!("{pages:.3}")),
+                );
+            }
         }
     }
     for engine in &sitting.engines {
@@ -940,7 +1001,7 @@ pub fn table(sitting: &Sitting) -> String {
             );
         }
     }
-    for row in sitting.rows() {
+    for row in sitting.rows().into_iter().filter(|row| shown(row.measure)) {
         let _ = writeln!(
             out,
             "{:<18} {:<25} {:>6.3} {:>15} {:>15} {:>15} {:>6.3} {:>3} -{:<2} {}",
@@ -1172,6 +1233,39 @@ mod tests {
             "update",
         ];
         assert_eq!(allowed.map(storage_reads_allowed), [0.001, 0.01, 0.3, 0.05]);
+    }
+
+    /// Two sittings of six groups are read as one of twelve, each group
+    /// with its own turns, and only where they were asked for the same.
+    #[test]
+    fn two_sittings_of_one_plan_are_pooled() {
+        let (first, second) = (sitting(6, 0.5, |_| 1.0), sitting(6, 0.7, |_| 1.0));
+        let both = first.clone().pooled(second).unwrap();
+        let row = wall(&both);
+        assert_eq!(row.groups, 12);
+        assert!((row.ratio.ratio - 0.6).abs() < 1e-9, "{row:?}");
+        assert_eq!(both.plan[0].groups, 12);
+        let refused = first.pooled(sitting(5, 0.5, |_| 1.0)).unwrap_err();
+        assert!(refused.to_string().contains("pooled only of one plan"));
+    }
+
+    #[test]
+    fn a_table_gives_sizes_pages_and_the_measures_that_are_asked_for() {
+        let mut all = sitting(6, 0.5, |_| 1.0);
+        for (at, turn) in all.turns.iter_mut().enumerate() {
+            turn.size_bytes = 1_000_000 * (30 - at as u64);
+            turn.page_reads = (turn.engine == "lignindb").then_some(5);
+        }
+        let text = table_of(&all, &|measure| measure == "cycles");
+        assert!(
+            text.contains("8.0 MB at the end, 30.0 MB at most; no count of pages"),
+            "{text}"
+        );
+        assert!(text.contains("0.250 pages read a unit"), "{text}");
+        assert!(
+            text.contains(" cycles ") && !text.contains("wall, median"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -1174,6 +1174,28 @@ fn a_sitting_takes_both_engines_in_turns() {
     let again = cli::main_with(&args(format!("pair-table {}", out.display()))).unwrap();
     assert!(again.contains(&printed), "{again}\n{printed}");
     assert!(printed.contains("not resolved"), "{printed}");
+    let path = out.display();
+    let line = format!("pair-table --pool --measures cycles,instructions {path} {path}");
+    let pooled = cli::main_with(&args(line)).unwrap();
+    assert!(
+        pooled.contains("pooled\n") && !pooled.contains("wall, median"),
+        "{pooled}"
+    );
+    for (line, message) in [
+        (
+            format!("pair-table --measures speed {path}"),
+            "no measure \"speed\"",
+        ),
+        (
+            "pair-table --measures".to_string(),
+            "--measures needs a value",
+        ),
+    ] {
+        assert_eq!(
+            cli::main_with(&args(line)).unwrap_err().to_string(),
+            message
+        );
+    }
     assert!(
         !scratch.join("rocksdb-writes").exists(),
         "each copy is removed"
