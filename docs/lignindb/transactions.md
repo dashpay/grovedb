@@ -3710,9 +3710,10 @@ TREE-09, VER-05)**
   can ask for them any more. A crash at any point lands on a version at
   which every page in use is whole.
 - T-PN8: what a pin keeps, and what it does not (PN7, with PV3 by the
-  exact test and FL5), owed by VER-09-F3. Each is held by two runs of the
-  same commits, one with a snapshot held and one with none, compared
-  commit by commit or round by round:
+  exact test and FL5), owed by VER-09-F3. Each is held by runs of the same
+  commits that are compared commit by commit or round by round: one with a
+  snapshot held and one with none, and for the file that names point into
+  a third, with a snapshot from before the file's first value:
   - no commit waits for what the snapshot keeps: the waits for room are
     the same in both runs, and none is in vain (FL5);
   - a page that is made and freed after the snapshot keeps no frame for
@@ -3723,12 +3724,13 @@ TREE-09, VER-05)**
     (`page-table.md` T11);
   - a value-log file that is filled and emptied after the snapshot is
     deleted while the snapshot is held (CL5);
-  - a value-log file that carried values name (`log-format.md` LG24) and
-    that no snapshot can read is kept by the holds of the names alone,
-    and is deleted when they end, with a snapshot from before the file's
-    first value still held; a snapshot that reads the file keeps it past
-    the end of the holds, with the values that were released since, and
-    keeps nothing else of the value log (three runs of the same commits);
+  - a value-log file that the names of carried values point into
+    (`log-format.md` LG24) and that no snapshot can read is kept by the
+    holds of the names alone, and is deleted when they end, with a
+    snapshot from before the file's first value still held; a snapshot
+    that reads the file keeps it past the end of the holds, with the
+    values that were released since, and keeps no other file of the value
+    log;
   - the snapshot reads what it read when it was taken.
 
   With two pins, what lies between them and neither can see goes while

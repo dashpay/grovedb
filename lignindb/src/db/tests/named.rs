@@ -605,7 +605,7 @@ fn a_snapshot_held_across_named_and_released_values_keeps_what_it_reads_and_no_m
     let kept = |dbs: &[Db]| -> Vec<Kept> { dbs.iter().map(Kept::of).collect() };
     // What both snapshots leave to the latest version, and to the value
     // log of the session with none but for `more` bytes of files that
-    // wait.
+    // wait, in one file more where that is not 0.
     let bounded = |kept: &[Kept], more: [u64; 3], step: &str| {
         for which in [BEFORE, ACROSS] {
             assert_eq!(
@@ -622,6 +622,11 @@ fn a_snapshot_held_across_named_and_released_values_keeps_what_it_reads_and_no_m
                 (free_bytes - free_waiting, more[which]),
                 "{step}: the value log of session {which}: {files} files, and {free_files} \
                  with no snapshot"
+            );
+            assert_eq!(
+                files - free_files,
+                u64::from(more[which] > 0),
+                "{step}: the files of session {which}"
             );
         }
         assert_eq!(kept[FREE].blocks.1, 0, "{step}");
