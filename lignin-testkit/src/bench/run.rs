@@ -280,8 +280,10 @@ pub(super) struct Mark {
 impl Meter {
     pub(super) fn new(settings: &Settings, label: &str) -> Meter {
         let perf = if settings.perf {
-            machine::thread_id()
-                .and_then(|tid| Perf::attach(tid, &settings.scratch.join(format!("perf-{label}"))))
+            // Of this process: another that measures over the same scratch
+            // directory has its own.
+            let dir = format!("perf-{label}-{}", std::process::id());
+            machine::thread_id().and_then(|tid| Perf::attach(tid, &settings.scratch.join(dir)))
         } else {
             None
         };

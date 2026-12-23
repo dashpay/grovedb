@@ -50,8 +50,8 @@ them to `perf` after `instructions:u`, and what a `perf` printed is written to
 standard error, after a line `# counter NAME`, where the `perf` is stopped and
 its output is read; a write that fails is not tried again. A run starts one
 `perf` for each part it times under `perf` (`perf-load-apply`,
-`perf-load-commit`, `perf-create-apply`, `perf-warm-get` and so on; the
-applies of the load are among them, whose row carries no count), and one
+`perf-load-commit`, `perf-create-apply`, `perf-warm-get` and so on, each with
+the id of the process behind it; the applies of the load are among them, whose row carries no count), and one
 before those to see whether `perf` counts here (`perf-probe`). A run of two
 engines writes each engine's counters in the order the engines were named.
 No row and no column of the report is of those events. A row's count is read

@@ -703,7 +703,7 @@ fn cycles_beside(more: &str, text: &str) -> Option<u64> {
 
 /// What is written to standard error for a counter that finished while
 /// [`MORE_EVENTS`] names events: a line `# counter NAME`, where `NAME` is
-/// the name of the counter's directory (`perf-load-apply`, `perf-probe`),
+/// the name of the counter's directory (`perf-load-apply-PID`, `perf-probe-PID`),
 /// then `text`, which is what `perf stat -x ,` printed for it, ending in
 /// a line break.
 fn counter_output(dir: &Path, text: &str) -> String {
@@ -786,7 +786,10 @@ impl Perf {
         let Some(tid) = thread_id() else {
             return false;
         };
-        let Some(mut perf) = Perf::attach(tid, &scratch.join("perf-probe")) else {
+        let Some(mut perf) = Perf::attach(
+            tid,
+            &scratch.join(format!("perf-probe-{}", std::process::id())),
+        ) else {
             return false;
         };
         let switched = perf.enable() && perf.disable();
