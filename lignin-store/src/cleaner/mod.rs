@@ -277,15 +277,16 @@
 //! A chain ends whole, base image and runs, when write-back gives its page
 //! a new base image, and it does so once the chain has its most runs
 //! (`FlushConfig::max_chain_deltas`). So the blocks of a chain that has
-//! half of those runs or more, and the blocks behind a newer base image,
-//! which wait only for their trim, die soon after they are copied, and
+//! half of those runs or more, and the blocks behind a newer base image
+//! that wait only for their trim, die soon after they are copied, and
 //! together. Kept apart from the copies of chains that have most of their
 //! life before them, they leave a segment that is nearly all dead instead
 //! of a share of every copy segment, which the cleaner would copy again.
-//! A block behind a newer base image that a pinned version is given is
-//! copied there too, and does not die soon: it is trimmed when its pin
-//! goes, and until then it is live in that segment and is copied again
-//! when the segment is cleaned.
+//! A block behind a newer base image that a pinned version is given waits
+//! for no trim: it lives as long as its pin, and its copy goes with those
+//! of the chains that have their life before them. Which blocks wait for
+//! their trim is what a trim by the pinned versions of the moment would
+//! remove (`page-table.md` T11).
 //! Which segment a copy goes to changes nothing a reader is given.
 //!
 //! # Deleting

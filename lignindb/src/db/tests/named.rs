@@ -572,10 +572,11 @@ fn snapshot_reads(
 ///   and that snapshot reads every long value as it was, the replaced and
 ///   the carried ones too.
 /// - Write-back fills two segments at once in each session, and the pass
-///   of the cleaner that copies what a snapshot is given fills a segment
-///   more than the pass of the session with no snapshot does. At every
-///   step each store with a snapshot holds, beyond what the cleaner
-///   counts as kept for it, the bytes that the store with none holds.
+///   of the cleaner that copies what a snapshot is given fills no segment
+///   more than the pass of the session with no snapshot does: those
+///   copies go with the others. At every step each store with a snapshot
+///   holds, beyond what the cleaner counts as kept for it, the bytes that
+///   the store with none holds.
 /// - With the snapshots gone the three stores hold the same.
 #[test]
 fn a_snapshot_held_across_named_and_released_values_keeps_what_it_reads_and_no_more() {
@@ -729,8 +730,8 @@ fn a_snapshot_held_across_named_and_released_values_keeps_what_it_reads_and_no_m
         let left = u64::from(LONG - REPLACED) - kept.named as u64;
         assert_eq!(kept.moved, left, "session {which}: the values moved");
     }
-    assert_eq!(emptied[BEFORE].segments.0, emptied[FREE].segments.0 + 1);
-    assert_eq!(emptied[ACROSS].segments.0, emptied[FREE].segments.0 + 1);
+    assert_eq!(emptied[BEFORE].segments, emptied[FREE].segments);
+    assert_eq!(emptied[ACROSS].segments, emptied[FREE].segments);
     reads("emptied");
 
     // Write-back places the named values, and begins two segments.

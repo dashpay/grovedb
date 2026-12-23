@@ -60,10 +60,10 @@ pub(super) struct Work {
     /// The segment that takes the moved blocks.
     pub(super) segment: Option<SegmentWriter>,
     /// The segment that takes the moved blocks of chains that are soon
-    /// to end: those behind a newer base image, and those of a chain that
-    /// has half the delta runs it may have or more. They die together,
-    /// but for the blocks behind a newer base image that a pinned version
-    /// is given, which live as long as the pin.
+    /// to end: those of a chain that has half the delta runs it may have
+    /// or more, and those behind a newer base image that a trim by the
+    /// pinned versions removes. They die together. A block behind a newer
+    /// base image that a pinned version is given goes to the other one.
     pub(super) dying: Option<SegmentWriter>,
     /// The writers of segments whose sync failed. They are kept so that
     /// the blocks behind what was synced stay readable in this session.

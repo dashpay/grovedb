@@ -567,6 +567,16 @@ impl<'s> Cleaner<'s> {
             .config()
             .max_chain_deltas
             .div_ceil(2);
+        // Behind the newest base image a block is soon to end where a
+        // trim by the pinned versions of now removes it. One that a pinned
+        // version is given lives as long as its pin. The trim is planned
+        // once for a page that has such a block in a victim, and for no
+        // other: a look through that page's links for each pinned version
+        // that is older than its newest base image.
+        let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+        self.stores().versions.pinned(&mut pinned);
+        let mut chain: Vec<Link> = Vec::new();
+        let mut goes = Vec::new();
         scan_table(table, |links| {
             for of_page in links.chunk_by(|one, other| one.0 == other.0) {
                 let base = of_page
@@ -574,13 +584,26 @@ impl<'s> Cleaner<'s> {
                     .rposition(|(_, link)| !matches!(link.kind, LinkKind::Delta(_)))
                     .unwrap_or(0);
                 let full = full_at > 0 && of_page.len() - base > full_at;
+                let mut planned = false;
                 for (at, (page, link)) in of_page.iter().enumerate() {
                     let found = link
                         .location()
                         .and_then(|location| Some((*order.get(&location.file)?, location)));
-                    if let Some((victim, location)) = found {
-                        blocks.push((victim, location, *page, at < base || full));
-                    }
+                    let Some((victim, location)) = found else {
+                        continue;
+                    };
+                    let dying = if at < base {
+                        if !planned {
+                            chain.clear();
+                            chain.extend(of_page.iter().map(|(_, link)| *link));
+                            trim_plan(&chain, &pinned, &mut goes);
+                            planned = true;
+                        }
+                        goes[at]
+                    } else {
+                        full
+                    };
+                    blocks.push((victim, location, *page, dying));
                 }
             }
         });

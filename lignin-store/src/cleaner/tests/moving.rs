@@ -74,6 +74,132 @@ fn every_reader_reads_what_it_read_before_its_blocks_were_moved() {
     db.check_cold();
 }
 
+/// What a link of a chain is to the cleaner's choice of a segment for
+/// its copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// Behind the newest base image, and given to the pinned version.
+    Pinned,
+    /// Behind the newest base image, and waiting only for its trim.
+    Waits,
+    /// Of a chain that has half the runs it may have, or more.
+    Full,
+    /// Of a chain that has fewer.
+    Young,
+}
+
+/// Behind the newest base image of a page, a block that a pinned version
+/// is given is not copied to the segment of chains soon to end, where the
+/// blocks that wait only for their trim go: it lives as long as its pin,
+/// and its copy goes with those of the chains that have their life before
+/// them. No segment of copies holds a block of each kind.
+#[test]
+fn a_block_that_a_pin_is_given_is_copied_apart_from_those_that_wait_for_their_trim() {
+    let db = churned(13);
+    let pinned = db.latest();
+    db.versions.pin(pinned);
+    for round in 14..=20 {
+        churn(&db, round);
+    }
+    // An operation runs from here on, so no chain is trimmed, and every
+    // link that the next rounds supersede waits for its trim in a
+    // segment that earlier trims left partly dead.
+    db.versions.hold_guard();
+    for round in 21..=26 {
+        churn(&db, round);
+    }
+
+    let is_delta = |link: &Link| matches!(link.kind, crate::table::LinkKind::Delta(_));
+    let full_at = small_segments().max_chain_deltas.div_ceil(2);
+    let mut parts: BTreeMap<(PageId, CommitVersion), Part> = BTreeMap::new();
+    for id in 1..=PAGES {
+        let chain = db.chain(page(id));
+        let base = (chain.iter().rposition(|link| !is_delta(link))).expect("a base image");
+        // What the reader on the pin is given: the newest link at or
+        // below its version, and the links before it back to their base
+        // image.
+        let given = (chain.iter().rposition(|link| link.version <= pinned)).expect("a version");
+        let image = (chain[..=given].iter().rposition(|link| !is_delta(link))).expect("its image");
+        for (at, link) in chain.iter().enumerate() {
+            let part = match at {
+                at if at >= base && chain.len() - base > full_at => Part::Full,
+                at if at >= base => Part::Young,
+                at if (image..=given).contains(&at) => Part::Pinned,
+                _ => Part::Waits,
+            };
+            assert_eq!(parts.insert((page(id), link.version), part), None);
+        }
+    }
+    let places = |db: &Db| -> BTreeMap<(PageId, CommitVersion), BlockLocation> {
+        let links = links_of(db);
+        let place =
+            |(id, link): &(PageId, Link)| ((*id, link.version), link.location().expect("a block"));
+        links.iter().map(place).collect()
+    };
+    let before = places(&db);
+    assert_eq!(before.len(), parts.len());
+
+    // The cleaner's segments take every copy of a kind in one file.
+    let state = CleanerState::new(CleanerConfig {
+        segment_len: 1 << 20,
+        ..moving_only()
+    });
+    let cleaner = Cleaner::new(db.wb(), &state);
+    let done = cleaner.pass().expect("a pass");
+    assert_eq!(done.links_trimmed, 0, "an operation is running: {done:?}");
+    assert_eq!(done.blocks_lost, 0, "{done:?}");
+
+    let mut copies: BTreeMap<FileId, BTreeMap<Part, usize>> = BTreeMap::new();
+    for (link, place) in places(&db) {
+        if before[&link] != place {
+            *(copies.entry(place.file).or_default())
+                .entry(parts[&link])
+                .or_default() += 1;
+        }
+    }
+    let kinds = |parts: &[Part]| -> Vec<&BTreeMap<Part, usize>> {
+        let holds =
+            |held: &&BTreeMap<Part, usize>| parts.iter().any(|part| held.contains_key(part));
+        copies.values().filter(holds).collect()
+    };
+    let stay = kinds(&[Part::Pinned, Part::Young]);
+    let end = kinds(&[Part::Waits, Part::Full]);
+    assert_eq!(
+        (stay.len(), end.len(), copies.len()),
+        (1, 1, 2),
+        "{copies:?}"
+    );
+    assert!(
+        stay[0]
+            .get(&Part::Pinned)
+            .is_some_and(|blocks| *blocks >= 3),
+        "{copies:?}"
+    );
+    assert!(
+        end[0].get(&Part::Waits).is_some_and(|blocks| *blocks >= 3),
+        "{copies:?}"
+    );
+
+    // Every reader reads what it read, the one on the pin among them.
+    db.check_warm();
+    db.check_cold();
+    // With the operation and the pin gone the chains are trimmed, and
+    // nothing is left behind a base image.
+    db.versions.release_guard();
+    db.versions.unpin();
+    let rest = settle(&cleaner);
+    assert!(rest.links_trimmed > 0, "{rest:?}");
+    for id in 1..=PAGES {
+        let chain = db.chain(page(id));
+        assert!(
+            !is_delta(&chain[0]) && chain[1..].iter().all(is_delta),
+            "page {id}: {}",
+            db.shape(page(id))
+        );
+    }
+    db.check_cold();
+}
+
 /// A block keeps its kind and the way it is stored when it is moved, and
 /// its payload byte for byte.
 #[test]
