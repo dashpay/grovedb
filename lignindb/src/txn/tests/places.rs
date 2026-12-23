@@ -112,6 +112,7 @@ fn read_checked(world: &World<'_>, tx: &Tx<'_>, name: u8, key: &[u8]) -> (u64, b
 
 #[test]
 fn a_node_is_searched_for_once_under_a_lease() {
+    let _searched = walked_off::hold();
     let (db, versions) = Db::new(96);
     let mut world = World::new(&db, &versions);
     let mut rng = Rng::new(51);
@@ -148,6 +149,7 @@ fn a_node_is_searched_for_once_under_a_lease() {
 
 #[test]
 fn the_first_write_follows_what_was_read_before_it() {
+    let _searched = walked_off::hold();
     let (db, versions) = Db::new(96);
     let mut world = World::new(&db, &versions);
     let mut rng = Rng::new(52);
@@ -769,15 +771,16 @@ fn a_told_place_ends_with_its_cell_and_with_its_lease() {
 
 #[test]
 fn no_read_is_answered_from_a_told_place() {
-    // The node is told and then read by its key: the read is answered as
-    // it is with nothing told, by the cells the walk to the node showed,
-    // and from then on the node is where the read found it.
+    let _searched = walked_off::hold();
+    // The node is told and then read by its key: the read searches, as it
+    // does with nothing told, and from then on the node is where the read
+    // found it.
     let read_first = told_and_not(true, |world, tx, gone, tell| {
         let handle = walked(world, tx, 1, gone);
         if tell {
             tx.txn.place(merk(1), gone, handle);
         }
-        assert_eq!(read_checked(world, tx, 1, gone), (0, false));
+        assert_eq!(read_checked(world, tx, 1, gone), (1, false));
         assert_eq!(read_checked(world, tx, 1, gone), (0, true));
     });
     assert_eq!(read_first, (0, 0));
@@ -1743,4 +1746,33 @@ fn the_next_transaction_takes_the_places_of_the_commit_before_it() {
     let tx = world.begin();
     assert_eq!(read_checked(&world, &tx, 1, &there), (1, false));
     world.check(&tx);
+}
+
+/// Before the first write, where the committed pages are read, the
+/// committed cells a walk showed under the transaction's lease answer a
+/// read by key as the frames' do, held to the search in this build. A
+/// commit of another gives the transaction a new lease at its next read,
+/// and the cells of the lease before answer nothing: the read searches.
+#[test]
+fn the_committed_cells_a_walk_showed_answer_a_read_by_key_under_their_lease() {
+    let (db, versions) = Db::new(96);
+    let mut world = World::new(&db, &versions);
+    let mut rng = Rng::new(83);
+    fill(&mut world, &mut rng, 1, 60);
+    fill(&mut world, &mut rng, 2, 60);
+    let tx = world.begin();
+    let none = below_no_node(&world, &tx, 1);
+    let way = walk_towards(&world, &tx, 1, &none);
+    assert!(way.len() >= 3, "the key leads {} nodes down", way.len());
+    held::compared();
+    assert_eq!(read_checked(&world, &tx, 1, &none), (0, false));
+    assert_eq!(read_checked(&world, &tx, 1, &way[1]), (0, false));
+    let compared = held::compared();
+    assert_eq!((compared.kept, compared.absent), (1, 1));
+
+    let other = below_the_root(&world, &tx, 2, b"");
+    let outside = world.edit_outside(2, |items| drop(items.remove(&other)), &[&tx]);
+    assert!(matches!(outside, Outcome::Committed(_)));
+    assert_eq!(read_checked(&world, &tx, 1, &way[2]), (1, false));
+    assert_eq!(world.commit(tx, &[]), Outcome::Empty);
 }

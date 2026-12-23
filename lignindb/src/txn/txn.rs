@@ -28,7 +28,7 @@ use super::{
     key::{Column, KeySet, Subtree, Unit},
     load::{cover, is_load, spill, Loaded},
     opened::{Opened, WrittenBelow},
-    pages::{child_keys, find, follow, handle_at, CommittedPages, NodePages},
+    pages::{child_keys, find, follow, handle_at, CommittedPages, NodePages, Walked},
     path::WritePath,
     places::{Place, Places},
     reads::{Reads, Since},
@@ -144,6 +144,10 @@ struct State<'s> {
     /// (`super::places`). Frames that are made under that lease take it
     /// with them.
     seen: Places,
+    /// The committed cells shown under [`Self::lease`] (`pages::Walked`),
+    /// which answer a search by key as the committed pages of its version
+    /// do.
+    walked: Walked,
     /// The subtree directory of the committed version that was read last,
     /// with the subtrees that were opened through it: for the committed
     /// records the transaction reads beside its own.
@@ -289,6 +293,7 @@ impl State<'_> {
     fn renew_lease(&mut self) {
         self.lease = Lease::take();
         self.lease_at = None;
+        self.walked.forget();
     }
 
     /// Ends the transaction's writes: the write set, the savepoints, and
@@ -1178,6 +1183,7 @@ impl<'s> WriteTxn<'s> {
                 lease: Lease::take(),
                 lease_at: None,
                 seen: Places::default(),
+                walked: Walked::default(),
                 directory: None,
                 written: WrittenBelow::default(),
                 stuck: None,
@@ -1602,6 +1608,7 @@ impl<'s> WriteTxn<'s> {
                 true => std::mem::replace(&mut state.lease, Lease::take()),
                 false => Lease::take(),
             };
+            let walked = std::mem::take(&mut state.walked);
             let seen = std::mem::take(&mut state.seen);
             state.lease_at = None;
             let built = Self::build(
@@ -1620,6 +1627,7 @@ impl<'s> WriteTxn<'s> {
                     }
                     if adopted {
                         frames.seen = seen;
+                        frames.tree.adopt_walked(walked);
                     }
                     state.frames = Some(frames);
                     state.base = Some(pin);
@@ -1647,6 +1655,7 @@ impl<'s> WriteTxn<'s> {
         if state.lease_at != Some(at) {
             state.lease = Lease::take();
             state.lease_at = Some(at);
+            state.walked.forget();
         }
         Ok(Op { guard, at })
     }
@@ -3387,7 +3396,14 @@ impl<'s> WriteTxn<'s> {
             }
             (None, None) => {
                 state.keyed += 1;
-                let found = find(&mut pages, root, key)?;
+                let found = match state.walked.find(root, key) {
+                    Some(found) => {
+                        #[cfg(any(test, feature = "held_reads"))]
+                        held::to_the_search(&mut pages, &subtree, root, key, walked_answer(found))?;
+                        found
+                    }
+                    None => find(&mut pages, root, key)?,
+                };
                 match found {
                     Some(at) => {
                         let handle = handle_at(&mut pages, at)?;
@@ -3414,7 +3430,7 @@ impl<'s> WriteTxn<'s> {
             return Ok(read(node.map(NodeView::unlinked)));
         }
         state.reads.note(lease, op.at);
-        show_committed(&mut pages, at, read)
+        show_walked(&mut pages, &mut state.walked, at, read)
     }
 
     /// The read of the node under the key `key` that a cursor of `who`
@@ -3679,7 +3695,9 @@ impl<'s> WriteTxn<'s> {
                 })?;
                 found.ok_or(NodeError::NoNode { address })?;
                 match state.set.own(unit, &key) {
-                    Own::Unwritten => show_committed(&mut pages, Some(address), read),
+                    Own::Unwritten => {
+                        show_walked(&mut pages, &mut state.walked, Some(address), read)
+                    }
                     Own::Node(id) => {
                         let record = NodeView::record(&state.set, id, self.path.values);
                         Ok(read(Some(record)))
@@ -4057,6 +4075,32 @@ fn show_framed<R>(
         read(Some(view))
     })?;
     Ok(shown.ok_or(NodeError::NoNode { address })?)
+}
+
+/// Shows the committed cell at `at`, or no node, and keeps it among the
+/// cells walked under the lease of `pages`.
+fn show_walked<R>(
+    pages: &mut CommittedPages<'_, '_>,
+    walked: &mut Walked,
+    at: Option<CellAddress>,
+    read: impl FnOnce(Option<NodeView<'_>>) -> R,
+) -> Result<R, TxnError> {
+    let Some(address) = at else {
+        return Ok(read(None));
+    };
+    let node = pages.pinned(address)?;
+    walked.note(&node.node());
+    Ok(read(Some(NodeView::committed(&node, pages.values))))
+}
+
+/// What the cells walked answered, as a hold of the table of places names
+/// it.
+#[cfg(any(test, feature = "held_reads"))]
+fn walked_answer(found: Option<CellAddress>) -> held::Answer {
+    match found {
+        Some(at) => held::Answer::Kept(at),
+        None => held::Answer::Absent,
+    }
 }
 
 /// Shows the committed cell at `at`, or no node.
