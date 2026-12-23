@@ -603,6 +603,22 @@ pub enum Verdict {
     Void,
 }
 
+impl Verdict {
+    /// Where an interval from `low` to `high` stands with the noise floor
+    /// `floor` taken off every claim.
+    pub fn of(low: f64, high: f64, floor: f64) -> Verdict {
+        if high + floor <= BAR {
+            Verdict::Win
+        } else if high + floor < 1.0 {
+            Verdict::Ahead
+        } else if low - floor > 1.0 {
+            Verdict::Loss
+        } else {
+            Verdict::NotResolved
+        }
+    }
+}
+
 impl std::fmt::Display for Verdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -668,14 +684,8 @@ impl PairedRow {
             Verdict::NotResolved
         } else if self.controls.iter().any(Estimate::drifted) {
             Verdict::Void
-        } else if high + floor <= BAR {
-            Verdict::Win
-        } else if high + floor < 1.0 {
-            Verdict::Ahead
-        } else if low - floor > 1.0 {
-            Verdict::Loss
         } else {
-            Verdict::NotResolved
+            Verdict::of(low, high, floor)
         }
     }
 }

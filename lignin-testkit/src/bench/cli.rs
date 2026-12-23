@@ -11,6 +11,7 @@
 //! lignin-bench score REPORT...        the rows of reports scored against the plan's table
 //! lignin-bench pair [options]         two engines in turns, for a machine that is shared
 //! lignin-bench pair-table SITTING...  the rows of sittings, from their raw turns
+//! lignin-bench repeats REPORT...      the rows of whole runs of both engines, made several times
 //! lignin-bench turns [options]        one engine's process of a sitting (`pair` starts it)
 //! ```
 //!
@@ -59,7 +60,7 @@ use super::{
     compare,
     latency::{self, LatencyReport},
     pair::{self, DropRule, Plan, Sitting},
-    reads,
+    reads, repeats,
     report::{self, ratio},
     run, score, writes, BenchError, EngineChoice, Report, RowKind, RunOptions, Settings,
 };
@@ -69,7 +70,7 @@ use crate::workload::drive::Sizes;
 const USAGE: &str = "usage: lignin-bench run [options] | reads [options] | writes [options] | \
                      table REPORT | compare FIRST SECOND [--tolerance F] | latency [options] | \
                      latency-table REPORT... | score REPORT... | pair [options] | \
-                     pair-table SITTING... | turns [options]";
+                     pair-table SITTING... | repeats [--times] REPORT... | turns [options]";
 
 /// Runs the command with `args` (the program name excluded) and returns
 /// what it prints.
@@ -120,6 +121,19 @@ pub fn main_with(args: &[String]) -> Result<String, BenchError> {
             paired(&request, &out)
         }
         "pair-table" if !rest.is_empty() => pair_tables(rest),
+        "repeats" => {
+            let (flags, paths): (Vec<_>, Vec<_>) =
+                rest.iter().partition(|arg| arg.starts_with("--"));
+            let times = match flags[..] {
+                [] => false,
+                [flag] if flag == "--times" => true,
+                _ => return Err(usage()),
+            };
+            let reports: Vec<_> = (paths.iter())
+                .map(|path| read_report(path))
+                .collect::<Result<_, _>>()?;
+            repeats::table(&reports, times)
+        }
         "turns" => {
             let (options, _) = parse_run(rest)?;
             turns(&options)?;
@@ -755,6 +769,7 @@ mod tests {
             "fly",
             "table",
             "score",
+            "repeats --wall a",
             "compare a",
             "compare a b --tolerance",
         ] {
