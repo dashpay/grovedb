@@ -19,8 +19,10 @@
 //! database, and proves on that thread. A try is proved where its process
 //! ends well and says so, and has overflowed where the process was aborted
 //! and names that thread as the one whose stack overflowed; any other end
-//! fails the test. The test asserts that the query at which LigninDB
-//! overflows is no shallower than the one at which RocksDB does.
+//! fails the test. The runtime names it, and on aarch64 with glibc, where
+//! it does not know the whole guard of a stack, so does [`guard`]. The test
+//! asserts that the query at which LigninDB overflows is no shallower than
+//! the one at which RocksDB does.
 //!
 //! **How much stack a proof touches.** At each depth of [`COMPARED`] the
 //! proof is made on a new thread with a stack of [`MEASURED`] bytes, and
@@ -183,6 +185,8 @@ where
         let prove = move || {
             waits.recv().expect("the database is opened");
             let db: &GroveDb<E> = db.get().expect("the database");
+            #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+            guard::watch();
             let proof = db.prove_query(query, None, v).unwrap().expect("a proof");
             proof.len()
         };
@@ -191,6 +195,87 @@ where
         opened.send(()).expect("the thread waits");
         thread.join().expect("the thread ends")
     })
+}
+
+/// The guard below the stack of a thread, on aarch64 with glibc.
+///
+/// glibc protects at least 64 KiB there (`ARCH_MIN_GUARD_SIZE`) and reports
+/// the size that was asked for, a page. The runtime calls a fault an
+/// overflow where it is at most the reported size away from the end of the
+/// stack, and lets any other end the process as `SIGSEGV`. C and C++ code
+/// is built for a guard of 64 KiB on this target and touches the stack
+/// only once in that many bytes, so a large frame of it can go past the
+/// reported page and fault further down in the guard.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+mod guard {
+    use std::{
+        mem::MaybeUninit,
+        ptr::{null, null_mut},
+        sync::OnceLock,
+    };
+
+    /// The least that glibc protects below a stack on this target.
+    const LEN: usize = 64 * 1024;
+
+    /// The thread that is watched, and the end of its stack.
+    static WATCHED: OnceLock<(libc::pthread_t, usize)> = OnceLock::new();
+
+    /// The handler of `SIGSEGV` before [`watch`]: the runtime's.
+    static BEFORE: OnceLock<libc::sigaction> = OnceLock::new();
+
+    /// Has a fault of the calling thread in the guard of its stack end the
+    /// process as the runtime ends it for an overflow. Every other fault
+    /// goes to the runtime.
+    pub(super) fn watch() {
+        // SAFETY: each call is given memory of its own of the type it
+        // fills, and its result is checked before the memory is read.
+        // `overflow` has the signature that `SA_SIGINFO` asks for.
+        unsafe {
+            let me = libc::pthread_self();
+            let mut attr = MaybeUninit::uninit();
+            assert_eq!(libc::pthread_getattr_np(me, attr.as_mut_ptr()), 0);
+            let (mut end, mut len) = (null_mut(), 0);
+            let stack = libc::pthread_attr_getstack(attr.as_ptr(), &mut end, &mut len);
+            assert_eq!(stack, 0);
+            libc::pthread_attr_destroy(attr.as_mut_ptr());
+            WATCHED
+                .set((me, end.addr()))
+                .expect("one thread is watched");
+
+            let mut before = MaybeUninit::uninit();
+            assert_eq!(
+                libc::sigaction(libc::SIGSEGV, null(), before.as_mut_ptr()),
+                0
+            );
+            assert!(BEFORE.set(before.assume_init()).is_ok());
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = overflow as *const () as usize;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            assert_eq!(libc::sigaction(libc::SIGSEGV, &action, null_mut()), 0);
+        }
+    }
+
+    extern "C" fn overflow(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        // SAFETY: the kernel gives a handler of `SA_SIGINFO` a valid
+        // `siginfo_t`. Everything that is called may be called in a
+        // handler, and both cells were set before it was installed.
+        unsafe {
+            let at = (*info).si_addr().addr();
+            if let Some(&(thread, end)) = WATCHED.get()
+                && libc::pthread_self() == thread
+                && (end - LEN..end).contains(&at)
+            {
+                let said = "' has overflowed its stack: a fault in its guard\n";
+                for part in ["\nthread '", super::PROVER, said] {
+                    libc::write(libc::STDERR_FILENO, part.as_ptr().cast(), part.len());
+                }
+                libc::abort();
+            }
+            // The instruction runs again, and faults again.
+            let before = BEFORE.get().map_or(null(), std::ptr::from_ref);
+            libc::sigaction(libc::SIGSEGV, before, null_mut());
+        }
+    }
 }
 
 /// Proves what [`ASKED`] names and prints [`PROVED`], in a process that
