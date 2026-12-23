@@ -25,7 +25,8 @@
 //! in a signature and passing a cost on (`wrap_with_cost`) are not charges.
 //!
 //! Two functions of the engine-neutral part add up or drop costs without
-//! working any out, and are left out by name ([`EXEMPT`]).
+//! working any out, and are left out by name ([`EXEMPT`]). What counts
+//! bytes for the undo scopes may add, and may not charge ([`COUNTS`]).
 //!
 //! A check of the source holds the code to the names it lists and cannot
 //! list every way of writing a charge. `model_ledger.rs` is the check that
@@ -135,6 +136,17 @@ const EXEMPT: [(&str, &str); 2] = [
     ("flat.rs", "stage_pending_prefix_drop"),
 ];
 
+/// What counts the bytes of a batch or of a value and reports no cost: the
+/// undo scopes of a transaction check that they saw the whole of a batch,
+/// and bound what they keep of a read. Here `+`, `+=` and `required_space`
+/// are no charge. Every other rule holds.
+const COUNTS: [(&str, &str); 4] = [
+    ("rocksdb_storage/storage/undo.rs", "delete_cf"),
+    ("rocksdb_storage/storage/undo.rs", "put_cf"),
+    ("rocksdb_storage/storage/undo.rs", "HEADER_BYTES"),
+    ("rocksdb_storage/storage/undo.rs", "read_point"),
+];
+
 /// The macro `FlatStore::clear` adds its costs up with.
 const EXEMPT_IMPORTS: [(&str, &str); 1] = [("flat.rs", "cost_return_on_error")];
 
@@ -198,8 +210,15 @@ impl Charges {
         self.item(&signature.ident, carries_a_cost(signature), visit);
     }
 
+    fn counts(&self) -> bool {
+        self.functions
+            .last()
+            .is_some_and(|(name, _)| COUNTS.contains(&(self.file.as_str(), name.as_str())))
+    }
+
     fn may_not_add(&self) -> bool {
-        self.file.starts_with(ENGINE) || self.functions.last().is_some_and(|(_, carries)| *carries)
+        let carries = self.functions.last().is_some_and(|(_, carries)| *carries);
+        carries || (self.file.starts_with(ENGINE) && !self.counts())
     }
 
     fn import(&mut self, tree: &UseTree, path: &mut Vec<String>) {
@@ -398,7 +417,7 @@ impl<'ast> Visit<'ast> for Charges {
             .iter()
             .chain(&COST_CONSTRUCTORS)
             .any(|method| call.method == method);
-        if stated {
+        if stated && !(call.method == "required_space" && self.counts()) {
             self.state(format!("a call of `{}`", call.method));
         }
         visit::visit_expr_method_call(self, call);
@@ -459,9 +478,12 @@ fn relative(root: &Path, path: &Path) -> String {
     relative.to_string_lossy().replace('\\', "/")
 }
 
-/// The one file of the crate that is built for tests only as a whole
+/// The files of the crate that are built for tests only as a whole
 /// (`#[cfg(test)] mod tests;`).
-const TESTS: &str = "rocksdb_storage/tests.rs";
+const TESTS: [&str; 2] = [
+    "rocksdb_storage/storage/undo/tests.rs",
+    "rocksdb_storage/tests.rs",
+];
 
 #[test]
 fn the_storage_crate_charges_only_through_the_cost_model() {
@@ -477,13 +499,16 @@ fn the_storage_crate_charges_only_through_the_cost_model() {
         "flat.rs",
         "storage.rs",
         "worst_case_costs.rs",
-        TESTS,
-    ] {
+    ]
+    .into_iter()
+    .chain(TESTS)
+    .chain(COUNTS.map(|(file, _)| file))
+    {
         assert!(files.contains(&expected), "{expected} was not read");
     }
 
     for (file, source) in &sources {
-        if file == TESTS {
+        if TESTS.contains(&file.as_str()) {
             continue;
         }
         let stated = charges_stated_in(file, source);
@@ -505,6 +530,25 @@ fn stated(body: &str) -> Vec<String> {
         "rocksdb_storage/engine.rs",
         &format!("fn engine() {{ {body} }}"),
     )
+}
+
+#[test]
+fn a_function_that_counts_bytes_may_add_and_not_charge() {
+    let (file, name) = COUNTS[0];
+    let counted = |name: &str, signature: &str, body: &str| {
+        charges_stated_in(file, &format!("fn {name}({signature}) {{ {body} }}"))
+    };
+    let adds = "self.bytes += 1 + len.required_space();";
+    assert_eq!(counted(name, "", adds), Vec::<String>::new());
+    assert_eq!(counted("another", "", adds).len(), 3);
+    assert_eq!(counted(name, "cost: &mut OperationCost", adds).len(), 2);
+    for charge in [
+        "cost.seek_count = 2;",
+        "let zero = OperationCost::default();",
+        "first.add_cost(second);",
+    ] {
+        assert!(!counted(name, "", charge).is_empty(), "{charge}");
+    }
 }
 
 #[test]
