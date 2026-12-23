@@ -268,6 +268,17 @@
 //! copies are durable before anything depends on them, because a segment
 //! is deleted only under a table checkpoint that was named after them.
 //!
+//! **The copies of chains that are soon to end go to a second segment.**
+//! A chain ends whole, base image and runs, when write-back gives its page
+//! a new base image, and it does so once the chain has its most runs
+//! (`FlushConfig::max_chain_deltas`). So the blocks of a chain that has
+//! half of those runs or more, and the blocks behind a newer base image,
+//! which wait only for their trim, die soon after they are copied, and
+//! together. Kept apart from the copies of chains that have most of their
+//! life before them, they leave a segment that is nearly all dead instead
+//! of a share of every copy segment, which the cleaner would copy again.
+//! Which segment a copy goes to changes nothing a reader is given.
+//!
 //! # Deleting
 //!
 //! A segment is deleted in two steps (CL3, PN6).
@@ -313,10 +324,10 @@
 //! until one is taken: meanwhile only a segment that fits beside it is
 //! moved, as while a running operation keeps what waits.
 //!
-//! **A segment is not cleaned while it is written.** The one that
-//! write-back fills holds what the pages it wrote first have left behind
-//! since, and the one that takes the cleaner's copies holds copies that
-//! were superseded. A pass has such a segment sealed
+//! **A segment is not cleaned while it is written.** Each of the two
+//! that write-back fills holds what the pages it wrote first have left
+//! behind since, and each of the two that take the cleaner's copies holds
+//! copies that were superseded. A pass has such a segment sealed
 //! ([`WriteBack::seal_segment`]) once it holds
 //! [`CleanerConfig::min_segment_len`] and either its dead bytes are
 //! [`CleanerConfig::seal_dead_percent`] of the bytes of all blocks, or

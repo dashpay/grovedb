@@ -14,11 +14,11 @@ use lignin_format::{
     CommitVersion, FormatVersion, PageId,
 };
 use lignin_store::{
-    cache::PrivateRef,
+    cache::{PrivateRef, ValueId},
     flush::{FlushError, Room, WriteBack},
     load::FRAME_FORMAT,
     table::{Link, LinkError, PageTable},
-    values::{CountStep, ValueChange},
+    values::{CountStep, ValueChange, ValueHold},
     wal::{GroupPlace, LogError, LogStore, SyncPolicy},
 };
 use lignin_tree::{
@@ -108,6 +108,11 @@ struct Logged {
     /// The values the group repeats for cells and entries that were
     /// carried to another page.
     carried: CarriedValues,
+    /// The holds on the files that the group's carried values name, by
+    /// the names of their pending values: kept once the group is in the log
+    /// for as long as `log-format.md` LG24 asks, and given up with a group
+    /// that is not.
+    named: Vec<(ValueId, ValueHold)>,
 }
 
 /// What the install of a commit did to the pages.
@@ -534,6 +539,7 @@ impl<'s> Committer<'s> {
             dropped,
             mut keys,
             loaded,
+            places: (lease, seen),
         } = parts;
         // The commit lock is held, so the latest version is the one the
         // frames were made over, and stays so until this publishes.
@@ -579,7 +585,7 @@ impl<'s> Committer<'s> {
         // leaves it with the store for the session ([`Held`]).
         let held = Held::new(path.load_files, loaded);
         let mut places = 0;
-        let (appended, logged) = loop {
+        let (appended, mut logged) = loop {
             let at = match self.log.next_group() {
                 Ok(at) => at,
                 Err(error) => {
@@ -629,13 +635,22 @@ impl<'s> Committer<'s> {
                 }
                 Err(error) => {
                     let ended = self.not_appended(counts, version, error);
-                    if !matches!(ended, CommitError::Unsettled { .. }) {
+                    if matches!(ended, CommitError::Unsettled { .. }) {
+                        // The group may be in the log: its names are held
+                        // for the session.
+                        for (name, hold) in logged.named {
+                            path.values.keep_named(CommitVersion::MAX, name, hold);
+                        }
+                    } else {
                         held.release();
                     }
                     return Err(ended);
                 }
             }
         };
+        for (name, hold) in logged.named.drain(..) {
+            path.values.keep_named(version, name, hold);
+        }
         let group_len = lock.scratch.group.len() as u64;
         // Write-back is told before the first page is installed, and the
         // commit goes on whatever it answers: what it was not told costs a
@@ -695,6 +710,10 @@ impl<'s> Committer<'s> {
         if let Err(error) = path.versions.publish(version) {
             return Err(self.halted(version, error.into()));
         }
+        // The frames' pages are the version's now: where the transaction
+        // saw its nodes is where they are at the version, for the next
+        // transaction that reads it first.
+        path.commits.hand_over(version, lease, seen);
         if let Err(error) = &synced {
             // Under the commit lock, so that no commit that waits for it
             // is published behind a sync that failed.
@@ -777,7 +796,8 @@ impl<'s> Committer<'s> {
     ) -> Result<Logged, Failure> {
         out.clear();
         let mut group = GroupWriter::new(at.version(), at.address(), out)?;
-        values.log_values(tree, source, &mut group)?;
+        let mut named = Vec::new();
+        values.log_values(tree, source, &mut group, Some(&mut named))?;
         flat.log_values(&mut group)?;
         let value_bytes = group.encoded_len() as u64;
         let (cells, entries) = (values.values_carried(), flat.values_carried());
@@ -833,6 +853,7 @@ impl<'s> Committer<'s> {
             value_bytes,
             released,
             carried,
+            named,
         })
     }
 

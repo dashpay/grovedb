@@ -646,9 +646,12 @@ the holds are back, no value-log file is deleted.
 A file that several pending values name, of one cell that was carried twice
 or of several cells, is held until the last of them has ended.
 
-A read of a named pending value is not answered from the frame, as FL7
-says of a new value: the frame has the name, and the bytes are read from
-the value log, with the owner the record gives.
+A read through the name goes to the value log, with the owner the record
+gives: the record holds no bytes. A store that keeps the bytes of a named
+value with its frame, as FL7 says of a new value, answers its readers from
+the frame and reads through the name only where a frame has no bytes
+(below: the store keeps them, and only recovery and write-back read
+through a name).
 
 **What is not taken:** keeping the old pointer counted until the placing,
 which would then be a move of the value (section 7). The counts would keep
@@ -657,9 +660,32 @@ name a page that no longer holds its cell, for as long as the value is
 pending, and the cleaner reads a count above the owners it can find as a
 cell that was carried without its value (O6).
 
-**This document defines the record and the condition. It adds nothing to
-`lignin-store`.** Until STORE-06 and STORE-07 keep LG24, a writer repeats
-(section 11).
+**This document defines the record and the condition.** A commit names
+the value of a tree cell that it carries while the cell holds a value
+pointer, where the value log still has the pointer's file, and repeats
+every other carried value: one that was pending when its cell was carried,
+and the values of flat entries (PERF-04, `lignin_tree::value::TreeValues::log_values`).
+The store keeps LG24 so (`lignin_store::values::ValueStore::keep_named`):
+
+- the commit takes a hold on the file while it holds the lock on the
+  counts, before its count change releases the pointer, and keeps it once
+  its group is in the log;
+- the hold ends when the change of the page step that places the value is
+  durable, or when a table checkpoint in force covers the commit; a cell
+  that a later commit takes away before its value is placed keeps the
+  hold until such a checkpoint;
+- the frame keeps the value's bytes, as it keeps those of every pending
+  value (FL7), so no read of this session goes through the name, and
+  readers that pin an older page version read the bytes from its frame.
+  The only reads through a name are recovery's and write-back's for a
+  frame that has no bytes, which is never one of a commit's frames. This
+  is why a hold that ends needs no wait of its own for the operations
+  that run (PN6): none of them can have read the name. A change that
+  takes a named value's bytes off its frame has to keep LG24's reads and
+  their retirement;
+- recovery reads a named value from the file the name gives, with the
+  owner the record names, and holds the file again, as the store keeps a
+  commit's holds, before the value log's recovery ends.
 
 ## 7. Background changes
 
@@ -1025,7 +1051,7 @@ block change is in the group once. PERF-04 measures the whole.
 | Task | Takes from here | Still its own to define |
 | --- | --- | --- |
 | STORE-01 Write-ahead log | The file: header, start record, items (section 2). `write_file_start` for a new file, with `LogStart::next` of the file before it. One item is one append. A commit is told the address its group will begin at, and nothing else is appended before the group (LG22, with the two ways to keep it). A background change and a mark are appended with nothing but their bytes (LG25, D-059). `LogCursor` with `record_len` is the recovery iterator: it stops at the first incomplete group, and `valid_len` is where an open file is cut, never below the manifest's valid length (LG30, LG32). The file that the place of a checkpoint's sample names is kept while the checkpoint is in force (LG29). `LogStart::check_next` across files (LG9). | Rotation, sync policies, the locks, which files it reads, the cut after a failed append. |
-| STORE-06 Delta write-back | A commit's values come out of its group as `Group::values`, each with its address. The placing of a value is `ValueMove` with `from` the pending value, written in the page step (LG25, LG26). The mark when it takes a sample, before it copies the first chain, and a sync of the log after it copied the last, before the checkpoint is named (LG29). **To name carried values it keeps LG24:** a hold on the file a carried value names, until the end of the pending value is durable. Until it does, groups repeat. | Thresholds, the page step. The sample is taken, and the mark written, before `TableCheckpoints::write` copies the chains: see below the table, and K14 of `page-table.md`. |
+| STORE-06 Delta write-back | A commit's values come out of its group as `Group::values`, each with its address. The placing of a value is `ValueMove` with `from` the pending value, written in the page step (LG25, LG26). The mark when it takes a sample, before it copies the first chain, and a sync of the log after it copied the last, before the checkpoint is named (LG29). **To name carried values it keeps LG24:** a hold on the file a carried value names, until the end of the pending value is durable (6.3). | Thresholds, the page step. The sample is taken, and the mark written, before `TableCheckpoints::write` copies the chains: see below the table, and K14 of `page-table.md`. |
 | STORE-07 Recovery | `scan` or `LogCursor` for each file, in order, with LG9 between them. For a group: runs by page, with K3; `Entry::Freed` and the pages of the runs for `alloc::Recovery` (LG15); `Entry::Released` and `Entry::Acquired` for the counts, by the place (DU5). For a change: every one from the sample's place on, wherever the group of *C* + 1 stands; LG28 for the page, and its counts by the place. Before the place: only a change of a page the checkpoint has lost, for the page and not for the counts (LG28). A tail below a file's valid length in the manifest is damage (LG32). The item that ends at the sample's place is a mark that covers what the checkpoint covers (LG29). With named values, the holds of LG24, put back at the end of replay. | Replay. |
 | STORE-03 Page table | `LogPlace` is now `lignin_format::wal::LogPlace`, re-exported by `table`. Its offset is from 45, and a sample's place from 62 (P18). The checkpoint's bytes are as they were. | |
 | STORE-09 Value log, STORE-08 | The record of a moved value is `ValueMove` with `from` the old pointer. The count changes of a value record are `released` and `acquired`. A file that a carried value names is held, and the end of the hold is a retirement (LG24). | |

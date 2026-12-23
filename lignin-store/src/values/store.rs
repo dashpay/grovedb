@@ -26,7 +26,10 @@ use super::{
     walk::ValueWalk,
     writer::{ValueHold, ValueWriter},
 };
-use crate::segment::{create_file, list_or_create_dir, DirSync, FileNames, ManifestStore};
+use crate::{
+    cache::ValueId,
+    segment::{create_file, list_or_create_dir, DirSync, FileNames, ManifestStore},
+};
 
 /// The length at which a writer's file is full, unless
 /// [`ValueStore::with_target_file_len`] sets another.
@@ -147,9 +150,48 @@ pub struct ValueRecovery {
     files: BTreeMap<FileId, Arc<ValueFile>>,
     accounts: BTreeMap<FileId, Account>,
     last_id: Option<FileId>,
+    /// The holds on the files that the carried values of replayed cells
+    /// name, by the names of the pending values, and the version up to
+    /// which replay took the log ([`Self::hold_named`]).
+    named: Vec<(ValueId, CommitVersion, ValueHold)>,
 }
 
 impl ValueRecovery {
+    /// The value at `pointer`, in a record that names `owner`, read from
+    /// the files the manifest names.
+    pub fn read<'a>(
+        &self,
+        pointer: ValuePointer,
+        owner: PageId,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<Value<'a>, ValueStoreError> {
+        let file = (self.files.get(&pointer.file())).ok_or(ValueStoreError::UnknownFile {
+            file: pointer.file(),
+        })?;
+        file.read(pointer, owner, buf)
+    }
+
+    /// Holds the file `file`, which the carried value of a cell that replay
+    /// left pending under the name `name` names: the hold of
+    /// `log-format.md` LG24, put back at the end of replay, which the store
+    /// keeps as [`ValueStore::keep_named`] does, with `through`, the version
+    /// replay took the log up to. Fails if the manifest names no such file.
+    pub fn hold_named(
+        &mut self,
+        file: FileId,
+        name: ValueId,
+        through: CommitVersion,
+    ) -> Result<(), ValueStoreError> {
+        let held = self
+            .files
+            .get(&file)
+            .ok_or(ValueStoreError::UnknownFile { file })?;
+        let mut hold = ValueHold::new();
+        hold.add(held);
+        self.named.push((name, through, hold));
+        Ok(())
+    }
+
     /// Applies one replayed change to the counts.
     ///
     /// A change may name a file the manifest no longer names: a file is
@@ -239,6 +281,7 @@ impl ValueRecovery {
         remove_unnamed(&*self.vfs, &self.dir, &entries, &named, self.last_id)?;
 
         let mut accounts = self.accounts;
+        let named = self.named;
         let counted = self
             .files
             .iter()
@@ -247,11 +290,13 @@ impl ValueRecovery {
                 let counted = Counted {
                     file: file.clone(),
                     account: recovered.handed_over(RECOVERED),
+                    released: Vec::new(),
+                    released_max: 0,
                 };
                 (id, counted)
             })
             .collect();
-        Ok(ValueStore::new(
+        let store = ValueStore::new(
             self.vfs,
             self.dir,
             false,
@@ -259,7 +304,11 @@ impl ValueRecovery {
             counted,
             self.last_id,
             RECOVERED,
-        ))
+        );
+        for (name, through, hold) in named {
+            store.keep_named(through, name, hold);
+        }
+        Ok(store)
     }
 }
 
@@ -295,7 +344,37 @@ struct FileSet {
 struct Counted {
     file: Arc<ValueFile>,
     account: Account,
+    /// The offsets of the file's values that a change of this session
+    /// released and none acquired again, in the order they were released:
+    /// no cell of the current version holds them (a change is applied
+    /// after the pages that stopped holding its pointers are installed or
+    /// freed), so a cleaning pass knows them for dead without a look at
+    /// their owners' pages ([`ValueStore::begin_pass`]). Not listed: a
+    /// release that the counts did not include, an offset past `u32::MAX`,
+    /// and a release past [`MAX_RELEASED`] in the store. Emptied when the
+    /// file's count reaches zero and when the count is found wrong, after
+    /// which no pass of the cleaner takes the file
+    /// ([`ValueStore::cleanable`]).
+    released: Vec<u32>,
+    /// The highest offset `released` has held since it was last emptied:
+    /// an acquired pointer past it is not in the list.
+    released_max: u32,
 }
+
+impl Counted {
+    /// Empties the list of released values, and says how many it held.
+    fn unlist(&mut self) -> usize {
+        let listed = self.released.len();
+        self.released = Vec::new();
+        self.released_max = 0;
+        listed
+    }
+}
+
+/// The most offsets of released values that the counts list, over all the
+/// files of a store: 4 MiB of offsets. A release past it is not listed, and a
+/// cleaning pass asks the owners of that value as it asks for any other.
+const MAX_RELEASED: usize = 1 << 20;
 
 /// The counts. The store's locks are taken in the order: the lock of
 /// [`ValueStore::create`], counts, file set, file map. A file's own locks
@@ -309,6 +388,8 @@ struct Counts {
     durable: u64,
     /// The highest commit version that a change was applied with.
     latest: CommitVersion,
+    /// How many offsets the accounts' lists of released values hold.
+    released: usize,
 }
 
 impl Counts {
@@ -345,6 +426,17 @@ impl Counts {
             };
             let extent = pointer.extent_len(counted.file.version());
             let released = counted.account.release(extent, latest, applied);
+            if counted.account.values == 0 || counted.account.miscounted {
+                self.released -= counted.unlist();
+            } else if let (Ok(()), Ok(offset), true) = (
+                &released,
+                u32::try_from(pointer.offset()),
+                self.released < MAX_RELEASED,
+            ) {
+                counted.released.push(offset);
+                counted.released_max = counted.released_max.max(offset);
+                self.released += 1;
+            }
             first = first.and(released.map_err(|why| miscount(pointer, why)));
         }
         for pointer in acquired {
@@ -354,6 +446,17 @@ impl Counts {
             };
             let extent = pointer.extent_len(counted.file.version());
             counted.account.acquire(extent, applied);
+            // A value is acquired once, after it was appended: no listed
+            // offset is acquired again, and the list is looked through only
+            // for an offset that is not past the highest it has held.
+            let listed = u32::try_from(pointer.offset())
+                .ok()
+                .filter(|&offset| !counted.released.is_empty() && offset <= counted.released_max)
+                .and_then(|offset| counted.released.iter().position(|&at| at == offset));
+            if let Some(at) = listed {
+                counted.released.swap_remove(at);
+                self.released -= 1;
+            }
             if !counted.file.contains(pointer) {
                 first = first.and(miscounted(pointer, Miscount::OutOfBounds));
             } else if !counted.file.covers(pointer) {
@@ -464,8 +567,21 @@ pub struct ValueStore {
     live: RwLock<BTreeMap<FileId, Arc<ValueFile>>>,
     set: Mutex<FileSet>,
     counts: Mutex<Counts>,
+    /// The holds on the files that carried values name
+    /// ([`Self::keep_named`]).
+    named: Mutex<NamedHolds>,
     /// The values [`Self::read`] read, and their bytes.
     reads: ValueReads,
+}
+
+/// The holds on the files that carried values name, by the names of their
+/// pending values ([`ValueStore::keep_named`]).
+#[derive(Debug, Default)]
+struct NamedHolds {
+    /// The version of the commit that named each value, and the hold.
+    held: HashMap<ValueId, (CommitVersion, ValueHold)>,
+    /// The values that a page step placed, with the change it counted.
+    placed: Vec<(u64, ValueId)>,
 }
 
 /// The values read by their pointers from the files of a value log
@@ -533,6 +649,7 @@ impl ValueStore {
                 .map(|count| (count.file, Account::from_count(count)))
                 .collect(),
             last_id: current.last_file_ids().value_log,
+            named: Vec::new(),
         })
     }
 
@@ -585,7 +702,9 @@ impl ValueStore {
                 applied,
                 durable: 0,
                 latest: CommitVersion::EMPTY,
+                released: 0,
             }),
+            named: Mutex::default(),
             reads: ValueReads::default(),
         }
     }
@@ -690,6 +809,8 @@ impl ValueStore {
         let counted = Counted {
             file: file.clone(),
             account: Account::EMPTY,
+            released: Vec::new(),
+            released_max: 0,
         };
         self.counts_mut().accounts.insert(id, counted);
         let mut set = self.set_mut();
@@ -879,9 +1000,27 @@ impl ValueStore {
     /// store or of an earlier session.
     pub fn mark_durable(&self, mark: ChangeMark) -> Result<(), ValueStoreError> {
         self.check_own(mark.session)?;
-        let mut counts = self.counts_mut();
-        counts.durable = counts.durable.max(mark.change.min(counts.applied));
+        let durable = {
+            let mut counts = self.counts_mut();
+            counts.durable = counts.durable.max(mark.change.min(counts.applied));
+            counts.durable
+        };
+        self.end_placed(durable);
         Ok(())
+    }
+
+    /// Ends the holds of the named values whose placing changes are at or
+    /// below `durable`, the changes made durable.
+    fn end_placed(&self, durable: u64) {
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        let NamedHolds { held, placed } = &mut *named;
+        placed.retain(|&(change, name)| {
+            let ended = change <= durable;
+            if ended {
+                held.remove(&name);
+            }
+            !ended
+        });
     }
 
     /// The live values of each file, as of the last change applied. A file
@@ -955,6 +1094,32 @@ impl ValueStore {
         self.counts_mut().applied
     }
 
+    /// Where the changes stand as a cleaning pass over `file` begins, with
+    /// the offsets of the file's values that the changes up to there
+    /// released and none acquired again, in ascending order. They are
+    /// copied under the lock on the counts and sorted after it is given
+    /// back.
+    pub(super) fn begin_pass(&self, file: FileId) -> (u64, Vec<u32>) {
+        let (applied, mut released) = {
+            let counts = self.counts_mut();
+            let released = counts.accounts.get(&file);
+            let released = released.map_or_else(Vec::new, |counted| counted.released.clone());
+            (counts.applied, released)
+        };
+        released.sort_unstable();
+        (applied, released)
+    }
+
+    /// How many offsets of released values the counts list for `file`, and
+    /// in the whole store.
+    #[cfg(test)]
+    pub(super) fn released_listed(&self, file: FileId) -> (usize, usize) {
+        let counts = self.counts_mut();
+        let listed = counts.accounts.get(&file);
+        let listed = listed.map_or(0, |counted| counted.released.len());
+        (listed, counts.released)
+    }
+
     /// Ends a pass over `file` that began when the changes had reached
     /// `began`. Returns the file's count, and whether the pass has found
     /// every owner there is to find: it was refused no rewrite, and no value
@@ -975,9 +1140,12 @@ impl ValueStore {
 
     /// Keeps `file` whatever its count says from now on.
     pub(super) fn mark_miscounted(&self, file: FileId) {
-        if let Some(counted) = self.counts_mut().accounts.get_mut(&file) {
+        let mut counts = self.counts_mut();
+        let unlisted = counts.accounts.get_mut(&file).map_or(0, |counted| {
             counted.account.miscounted = true;
-        }
+            counted.unlist()
+        });
+        counts.released -= unlisted;
     }
 
     /// A hold on every file the store has now, the ones it has dropped and
@@ -994,6 +1162,71 @@ impl ValueStore {
             hold.add(file);
         }
         hold
+    }
+
+    /// A hold on the file `file`, or `None` if the store has no such file
+    /// that it reads. While the hold lives the file is neither dropped nor
+    /// deleted.
+    pub fn hold_file(&self, file: FileId) -> Option<ValueHold> {
+        let live = self.live();
+        let file = live.get(&file)?;
+        let mut hold = ValueHold::new();
+        hold.add(file);
+        Some(hold)
+    }
+
+    /// Keeps `hold`, a hold on the file that the carried value of the
+    /// commit of `version` names under the pending value `name`
+    /// (`log-format.md` LG23), for as long as LG24 asks: until the record
+    /// of the page step that places the value is durable
+    /// ([`Self::placed_named`], [`Self::mark_durable`]), or until
+    /// [`Self::release_named`] is told of a table checkpoint in force that
+    /// covers `version`. After either, no recovery reads through the name.
+    pub fn keep_named(&self, version: CommitVersion, name: ValueId, hold: ValueHold) {
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = named.held.insert(name, (version, hold));
+        debug_assert!(kept.is_none(), "two named values under one name");
+    }
+
+    /// Says that a page step has given the pending value `name` its place,
+    /// and has counted it: its hold ends once that change is durable.
+    ///
+    /// The step's change can be made durable, by a sync on another thread,
+    /// before this is told: the placing is noted first and the durable
+    /// changes are read after, so that either this call or the
+    /// [`Self::mark_durable`] that follows the sync ends the hold.
+    pub fn placed_named(&self, name: ValueId) {
+        let lock = || self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        if !lock().held.contains_key(&name) {
+            return;
+        }
+        let change = self.applied_so_far();
+        {
+            let mut named = lock();
+            if !named.held.contains_key(&name) {
+                return;
+            }
+            named.placed.push((change, name));
+        }
+        let durable = self.counts_mut().durable;
+        if change <= durable {
+            self.end_placed(durable);
+        }
+    }
+
+    /// Gives up the holds of [`Self::keep_named`] of every version up to
+    /// `covers`, the version that the table checkpoint now in force covers.
+    pub fn release_named(&self, covers: CommitVersion) {
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        let NamedHolds { held, placed } = &mut *named;
+        held.retain(|_, (version, _)| *version > covers);
+        placed.retain(|(_, name)| held.contains_key(name));
+    }
+
+    /// How many values' holds [`Self::keep_named`] keeps now.
+    pub fn named_held(&self) -> usize {
+        let named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        named.held.len()
     }
 
     /// Says what [`Self::drop_empty`] may take later: the files that are

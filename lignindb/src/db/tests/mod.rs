@@ -20,6 +20,7 @@ mod kept;
 mod listed;
 mod load;
 mod moves;
+mod named;
 mod open;
 mod open_files;
 mod pacing;

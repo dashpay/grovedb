@@ -2,6 +2,8 @@
 
 use std::io::ErrorKind;
 
+use crate::cache::ValueId;
+
 use lignin_format::{
     value_log::{extent_len, ValueLogError, ValuePointer, MAX_PART_LEN, RECORD_HEADER_LEN},
     CommitVersion, FileHeader, FormatError, PageSize,
@@ -1353,4 +1355,116 @@ fn the_handle_that_appends_is_open_until_the_file_is_closed() {
         assert_eq!(vfs.open_handles(NAME), 1);
     }
     assert_eq!(vfs.open_handles(NAME), 0);
+}
+
+/// A file that holds the value a commit names (`log-format.md` LG23, LG24):
+/// one value, counted at version 1 and released at version 2 by the commit
+/// that names it, whose hold the store then keeps.
+fn named_in_file(store: &mut Store, name: ValueId) -> ValuePointer {
+    let mut writer = store.writer();
+    let mut hold = ValueHold::new();
+    let pointer = writer.append(&mut hold, page(1), b"named").unwrap();
+    writer.finish().unwrap();
+    store.cover();
+    store.apply(&acquired(&[pointer]), 1);
+    drop(hold);
+    let named = store
+        .values
+        .hold_file(file_id(1))
+        .expect("the store has the file");
+    store.values.keep_named(version(2), name, named);
+    store.apply(&released(&[pointer]), 2);
+    store.all_durable();
+    pointer
+}
+
+/// The hold of a named value keeps its file until the change of the page
+/// step that places the value is durable, and no longer.
+#[test]
+fn a_named_value_holds_its_file_until_its_placing_is_durable() {
+    let mut store = Store::new();
+    let name = [7; 8];
+    let pointer = named_in_file(&mut store, name);
+    assert!(
+        store.drop_empty(10).is_empty(),
+        "the file is held by the name"
+    );
+
+    // The page step that places the value counts its copy in another file.
+    let mut writer = store.writer();
+    let mut hold = ValueHold::new();
+    let copy = writer.append(&mut hold, page(3), b"named").unwrap();
+    writer.finish().unwrap();
+    store.cover();
+    let before = store.values.applied();
+    store.apply(&acquired(&[copy]), 3);
+    drop(hold);
+    store.values.placed_named(name);
+    assert_eq!(store.values.named_held(), 1);
+    assert!(
+        store.drop_empty(10).is_empty(),
+        "the placing is not durable"
+    );
+    store
+        .values
+        .mark_durable(before)
+        .expect("the store's own mark");
+    assert_eq!(store.values.named_held(), 1);
+    assert!(
+        store.drop_empty(10).is_empty(),
+        "durable up to before the placing"
+    );
+    assert_eq!(store.read(pointer, 1).unwrap(), b"named");
+
+    store.all_durable();
+    assert_eq!(store.values.named_held(), 0);
+    assert_eq!(store.drop_empty(10), [1]);
+    assert!(!store.exists(1));
+}
+
+/// A table checkpoint in force gives up the holds of the commits it
+/// covers, and only those: a name that a later commit gave keeps the file.
+#[test]
+fn a_checkpoint_in_force_ends_the_holds_of_the_commits_it_covers() {
+    let mut store = Store::new();
+    named_in_file(&mut store, [7; 8]);
+    let later = store
+        .values
+        .hold_file(file_id(1))
+        .expect("the store has the file");
+    store.values.keep_named(version(5), [8; 8], later);
+    assert_eq!(store.values.named_held(), 2);
+
+    store.values.release_named(version(4));
+    assert_eq!(store.values.named_held(), 1);
+    assert!(
+        store.drop_empty(10).is_empty(),
+        "the commit of version 5 holds the file"
+    );
+    store.values.release_named(version(5));
+    assert_eq!(store.values.named_held(), 0);
+    assert_eq!(store.drop_empty(10), [1]);
+}
+
+/// A sync on another thread can make the change of the page step that
+/// places a named value durable before the step says that it placed it:
+/// the hold ends all the same, when the step says so.
+#[test]
+fn a_named_value_placed_after_its_change_is_durable_holds_its_file_no_more() {
+    let mut store = Store::new();
+    let name = [7; 8];
+    named_in_file(&mut store, name);
+
+    let mut writer = store.writer();
+    let mut hold = ValueHold::new();
+    let copy = writer.append(&mut hold, page(3), b"named").unwrap();
+    writer.finish().unwrap();
+    store.cover();
+    store.apply(&acquired(&[copy]), 3);
+    drop(hold);
+    store.all_durable();
+    assert_eq!(store.values.named_held(), 1);
+    store.values.placed_named(name);
+    assert_eq!(store.values.named_held(), 0);
+    assert_eq!(store.drop_empty(10), [1]);
 }

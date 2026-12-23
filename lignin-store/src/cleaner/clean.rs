@@ -20,7 +20,7 @@ use crate::{
     flush::{Checkpointed, Stores, WriteBack},
     segment::{BlockLocation, SegmentStoreError, SegmentWriter},
     stats::Stats,
-    table::{Link, LinkError, PageTable},
+    table::{Link, LinkError, LinkKind, PageTable},
 };
 
 /// What one pass over the segments did ([`Cleaner::pass`]).
@@ -327,7 +327,6 @@ impl<'s> Cleaner<'s> {
         // sealed once too much of it is dead, and once it is so large a
         // part of the store that moving what lives in it would take too
         // much room at once.
-        let own = work.segment.as_ref().map(SegmentWriter::file_id);
         let to_seal: Vec<FileId> = space
             .segments
             .iter()
@@ -340,13 +339,17 @@ impl<'s> Cleaner<'s> {
             .map(|segment| segment.file)
             .collect();
         for file in to_seal {
-            let sealed = match Some(file) == own {
-                true => {
-                    let writer = work.segment.take().expect("the cleaner's segment");
+            let ours = |writer: &mut SegmentWriter| writer.file_id() == file;
+            let sealed = match work
+                .segment
+                .take_if(ours)
+                .or_else(|| work.dying.take_if(ours))
+            {
+                Some(writer) => {
                     self.seal(work, writer)?;
                     true
                 }
-                false => self.write_back.seal_segment(file)?,
+                None => self.write_back.seal_segment(file)?,
             };
             if sealed {
                 pass.sealed.push(file);
@@ -520,7 +523,7 @@ impl<'s> Cleaner<'s> {
         count(&self.state.counters.segments_retired, 1);
     }
 
-    /// Moves the live blocks of `victims` to the cleaner's segment, in the
+    /// Moves the live blocks of `victims` to the cleaner's segments, in the
     /// order of the victims, until the throttle ends the pass. A victim
     /// that is left with no live block is retired. The first damaged block
     /// it meets is put into `failed`, unless `failed` holds an error
@@ -551,18 +554,31 @@ impl<'s> Cleaner<'s> {
         // A second read of the page table, for the links into the victims.
         // Each of them takes no more blocks, so a link that this read does
         // not find is gone for good.
-        let mut blocks: Vec<(usize, BlockLocation, PageId)> = Vec::new();
+        let mut blocks: Vec<(usize, BlockLocation, PageId, bool)> = Vec::new();
+        let full_at = self
+            .write_back
+            .state()
+            .config()
+            .max_chain_deltas
+            .div_ceil(2);
         scan_table(table, |links| {
-            for (page, link) in links {
-                let found = link
-                    .location()
-                    .and_then(|location| Some((*order.get(&location.file)?, location)));
-                if let Some((at, location)) = found {
-                    blocks.push((at, location, *page));
+            for of_page in links.chunk_by(|one, other| one.0 == other.0) {
+                let base = of_page
+                    .iter()
+                    .rposition(|(_, link)| !matches!(link.kind, LinkKind::Delta(_)))
+                    .unwrap_or(0);
+                let full = full_at > 0 && of_page.len() - base > full_at;
+                for (at, (page, link)) in of_page.iter().enumerate() {
+                    let found = link
+                        .location()
+                        .and_then(|location| Some((*order.get(&location.file)?, location)));
+                    if let Some((victim, location)) = found {
+                        blocks.push((victim, location, *page, at < base || full));
+                    }
                 }
             }
         });
-        blocks.sort_unstable_by_key(|(at, location, _)| (*at, location.offset));
+        blocks.sort_unstable_by_key(|(at, location, ..)| (*at, location.offset));
 
         let mut left = vec![0u64; victims.len()];
         for (at, ..) in &blocks {
@@ -592,7 +608,7 @@ impl<'s> Cleaner<'s> {
         };
         let mut buf = Vec::new();
         let mut gone = BTreeSet::new();
-        for (at, from, page) in blocks {
+        for (at, from, page, dying) in blocks {
             if work.unreadable.contains(&from.file) {
                 continue;
             }
@@ -600,7 +616,7 @@ impl<'s> Cleaner<'s> {
                 pass.more = true;
                 break;
             }
-            match self.move_block(work, page, from, &mut buf) {
+            match self.move_block(work, page, from, &mut buf, dying) {
                 Ok(Moved::Linked(to)) => {
                     pass.blocks_moved += 1;
                     pass.bytes_moved += u64::from(to.len);
@@ -661,7 +677,8 @@ impl<'s> Cleaner<'s> {
     }
 
     /// Copies the block at `from`, which a link of `page` points to, to
-    /// the cleaner's segment, and points the link at the copy
+    /// the cleaner's segment of chains soon to end if `dying` and to its
+    /// other one if not, and points the link at the copy
     /// (`transactions.md` CL2). If the link is gone by then, because the
     /// block was superseded and trimmed while it was copied, nothing is
     /// switched and the copy is dead (CL4).
@@ -671,6 +688,7 @@ impl<'s> Cleaner<'s> {
         page: PageId,
         from: BlockLocation,
         buf: &mut Vec<u8>,
+        dying: bool,
     ) -> Result<Moved, CleanerError> {
         let Stores {
             table,
@@ -685,7 +703,7 @@ impl<'s> Cleaner<'s> {
             .map_err(CleanerError::block(page, from))?;
         let (content, compression) = (block.content(), block.compression());
         let payload = block.payload().map_err(CleanerError::payload(page, from))?;
-        let to = self.append(work, page, content, compression, &payload)?;
+        let to = self.append(work, page, content, compression, &payload, dying)?;
         self.wrote(u64::from(to.len));
         #[cfg(test)]
         if let Some(meanwhile) = lock(&self.state.at_switch).as_mut() {
@@ -703,8 +721,9 @@ impl<'s> Cleaner<'s> {
         }
     }
 
-    /// Appends one block to the segment that takes the moved blocks, and
-    /// starts a segment first if there is none or the one there is is
+    /// Appends one block to the segment that takes the moved blocks of
+    /// chains soon to end if `dying`, or to the one that takes the others,
+    /// and starts a segment first if there is none or the one there is is
     /// full.
     fn append(
         &self,
@@ -713,31 +732,38 @@ impl<'s> Cleaner<'s> {
         content: BlockContent,
         compression: Compression,
         payload: &[u8],
+        dying: bool,
     ) -> Result<BlockLocation, CleanerError> {
         let segments = self.stores().segments;
         let segment_len = self.state.config.segment_len;
-        if let Some(full) = work.segment.take_if(|writer| writer.end() >= segment_len) {
+        if let Some(full) = work
+            .writer(dying)
+            .take_if(|writer| writer.end() >= segment_len)
+        {
             self.seal(work, full)?;
         }
-        if work.segment.is_none() {
+        if work.writer(dying).is_none() {
             let writer = segments.create()?;
             segments.commit(&mut *self.write_back.manifest()?)?;
             self.state.writes(writer.sync_record());
-            work.segment = Some(writer);
+            *work.writer(dying) = Some(writer);
         }
-        let writer = work.segment.as_mut().expect("a segment was just made");
+        let writer = work
+            .writer(dying)
+            .as_mut()
+            .expect("a segment was just made");
         match writer.append(page, content, compression, payload) {
             Ok(location) => Ok(location),
             Err(SegmentStoreError::SegmentFull { .. }) => {
-                let full = work.segment.take().expect("the segment that is full");
+                let full = work.writer(dying).take().expect("the segment that is full");
                 self.seal(work, full)?;
-                self.append(work, page, content, compression, payload)
+                self.append(work, page, content, compression, payload, dying)
             }
             Err(error) => {
                 // What was appended stays readable, and a sync of the
                 // store still makes it durable. The next block goes to
                 // another segment.
-                let writer = work.segment.take().expect("the segment that failed");
+                let writer = work.writer(dying).take().expect("the segment that failed");
                 Err(self.segment_failed(work, writer, error))
             }
         }
@@ -880,17 +906,20 @@ impl<'s> Cleaner<'s> {
         failed.map_or(Ok(kept), |error| Err(error.into()))
     }
 
-    /// What a session does with the cleaner before it ends: the segment
+    /// What a session does with the cleaner before it ends: the segments
     /// and the value-log file that took the copies are closed. Call it
     /// once the background loop has returned ([`Self::stop`]) and before
     /// write-back's own [`WriteBack::finish`], whose manifest then names
     /// them as they are.
     pub fn finish(&self) -> Result<(), CleanerError> {
         let mut work = lock(&self.state.work);
-        let sealed = match work.segment.take() {
-            Some(writer) => self.seal(&mut work, writer),
-            None => Ok(()),
-        };
+        let mut sealed = Ok(());
+        for writer in [work.segment.take(), work.dying.take()]
+            .into_iter()
+            .flatten()
+        {
+            sealed = sealed.and(self.seal(&mut work, writer));
+        }
         let finished = match work.values.take() {
             Some(writer) => writer.finish().map(drop).map_err(CleanerError::from),
             None => Ok(()),

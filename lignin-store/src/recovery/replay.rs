@@ -14,8 +14,8 @@ use lignin_format::{
     segment::{BlockContent, Compression},
     tree_page::TreePage,
     wal::{
-        Change, CheckpointMark, Entry, FlatChange, FlatRun, Group, LogItem, LogPlace, Reclaim,
-        Removed, ValueMove, WalError,
+        Change, CheckpointMark, Entry, FlatChange, FlatRun, Group, LogItem, LogPlace, LoggedValue,
+        Reclaim, Removed, ValueMove, WalError,
     },
     CommitVersion, FormatError, PageId, PageSize,
 };
@@ -843,9 +843,29 @@ impl<'s> Replay<'s> {
             for cell in cells {
                 // A reader is answered from the frame, never from the
                 // log (FL7).
-                let value = log.read_pending(&cell.pending, page, &mut record)?;
-                let bytes = value.bytes().ok_or(RecoveryError::NamedValue { page })?;
-                attached.push((cell.pending.id(), Arc::from(bytes.to_vec())));
+                let bytes = match log.read_pending(&cell.pending, page, &mut record)? {
+                    LoggedValue::Bytes(bytes) => bytes.to_vec(),
+                    LoggedValue::Carried(carried) => {
+                        // A carried value is read from the file it names,
+                        // which is held again (`log-format.md` LG24).
+                        let source = carried.source();
+                        let mut buf = Vec::new();
+                        let value = (self.counts.read(source, carried.source_owner(), &mut buf))
+                            .map_err(|error| match error {
+                                ValueStoreError::Io { .. } => RecoveryError::Values(error),
+                                _ => RecoveryError::NamedValue { page },
+                            })?;
+                        let bytes = value.to_vec();
+                        (self.counts.hold_named(
+                            source.file(),
+                            cell.pending.id(),
+                            self.report.landed,
+                        ))
+                        .map_err(|_| RecoveryError::NamedValue { page })?;
+                        bytes
+                    }
+                };
+                attached.push((cell.pending.id(), Arc::from(bytes)));
                 self.report.pending_values += 1;
             }
             self.install(page, &rebuilt, attached)?;

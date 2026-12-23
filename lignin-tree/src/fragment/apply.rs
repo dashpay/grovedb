@@ -15,7 +15,7 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use lignin_format::{
-    tree_page::{CellContent, CellValue, HashField, Side, TreeCell, TreeLink, TreePage},
+    tree_page::{CellContent, CellValue, Hash, HashField, Side, TreeCell, TreeLink, TreePage},
     CellAddress, PageId, SlotId,
 };
 use lignin_store::load::FRAME_FORMAT;
@@ -116,7 +116,8 @@ fn put_value<S: ChangeSink, V: Values>(
     value: CellValue<'_>,
     values: &mut V,
 ) -> Result<(), NodeError> {
-    let (page, old) = (node.node().address().page(), node.node().value());
+    let now = node.node();
+    let (page, old) = (now.address().page(), now.value());
     if old == value {
         return Ok(());
     }
@@ -143,9 +144,25 @@ fn shrink<V: Values>(
     let entry = &plan.cells[cell];
     let write = &plan.write.nodes[entry.node.expect("a node of the write")];
     let mut node = node_mut(page, origin(entry))?;
-    for (side, link) in Side::BOTH.into_iter().zip([write.left, write.right]) {
-        let old = node.node().link(side);
-        let old = old.map(|old| (old.child, old.aggregate.len()));
+    // Each change below is of one field, so the cell as it is now says
+    // what each field was before the changes that come before it.
+    let (links, feature_len, hosted_len, value_len) = {
+        let now = node.node();
+        let links =
+            Side::BOTH.map(|side| now.link(side).map(|old| (old.child, old.aggregate.len())));
+        let value_len = now.value().stored_len();
+        (
+            links,
+            now.feature().len(),
+            now.hosted_roots().len(),
+            value_len,
+        )
+    };
+    for ((side, link), old) in Side::BOTH
+        .into_iter()
+        .zip([write.left, write.right])
+        .zip(links)
+    {
         match (old, link) {
             (Some(_), None) => node.set_link(side, None)?,
             (Some((child, len)), Some(link)) if link.aggregate.len() < len => {
@@ -156,22 +173,29 @@ fn shrink<V: Values>(
             _ => {}
         }
     }
-    if write.feature.len() < node.node().feature().len() {
+    if write.feature.len() < feature_len {
         node.set_feature(write.feature)?;
     }
     if let HostedWrite::Set(roots) = write.hosted
-        && roots.len() < node.node().hosted_roots().len()
+        && roots.len() < hosted_len
     {
         let stored: Vec<Option<CellAddress>> = node.node().hosted_roots().collect();
         let roots = hosted_roots(entry, Some(write), stored.into_iter(), places);
         node.set_hosted_roots(&roots)?;
     }
     if let Some(value) = cell_value(write.value)
-        && value.stored_len() < node.node().value().stored_len()
+        && value.stored_len() < value_len
     {
         put_value(&mut node, value, values)?;
     }
     Ok(())
+}
+
+/// What [`sync`] does to the link on one side of a cell.
+enum LinkStep<'a> {
+    Leave,
+    Set(Option<TreeLink<'a>>),
+    Point(Option<CellAddress>, Option<&'a Hash>),
 }
 
 /// The third pass on a node of the write that stays: every part of its
@@ -186,17 +210,13 @@ fn sync<V: Values>(
     let entry = &plan.cells[cell];
     let write = &plan.write.nodes[entry.node.expect("a node of the write")];
     let mut node = node_mut(page, origin(entry))?;
-    if node.node().feature() != write.feature {
-        node.set_feature(write.feature)?;
-    }
-    if node.node().value_hash() != write.value_hash {
-        node.set_hash(HashField::Value, write.value_hash)?;
-    }
-    if node.node().kv_hash() != write.kv_hash {
-        node.set_hash(HashField::KeyValue, write.kv_hash)?;
-    }
-    for (side, link) in Side::BOTH.into_iter().zip([write.left, write.right]) {
-        let new = link.map(|link| {
+    let mut new = [None, None];
+    for ((side, link), new) in Side::BOTH
+        .into_iter()
+        .zip([write.left, write.right])
+        .zip(&mut new)
+    {
+        *new = link.map(|link| {
             let kid = entry.kid(Via::Link(side));
             let child = kid.and_then(|kid| places[kid]);
             tree_link(
@@ -204,31 +224,60 @@ fn sync<V: Values>(
                 child.expect("the child of a written node has a cell"),
             )
         });
-        let (address, hash) = match (node.node().link(side), new) {
-            (None, None) => continue,
-            (Some(old), Some(new))
-                if old.heights == new.heights
-                    && old.child_key_len == new.child_key_len
-                    && old.aggregate == new.aggregate =>
-            {
-                (
-                    Some(new.child).filter(|child| *child != old.child),
-                    Some(new.hash).filter(|hash| *hash != old.hash),
-                )
+    }
+    // Each change below is of one field, so the cell as it is now says
+    // what each field was before the changes that come before it.
+    let (feature, value_hash, kv_hash, links, stored) = {
+        let now = node.node();
+        let links = [0, 1].map(|at| {
+            let (side, new) = (Side::BOTH[at], new[at]);
+            match (now.link(side), new) {
+                (None, None) => LinkStep::Leave,
+                (Some(old), Some(new))
+                    if old.heights == new.heights
+                        && old.child_key_len == new.child_key_len
+                        && old.aggregate == new.aggregate =>
+                {
+                    LinkStep::Point(
+                        Some(new.child).filter(|child| *child != old.child),
+                        Some(new.hash).filter(|hash| *hash != old.hash),
+                    )
+                }
+                _ => LinkStep::Set(new),
             }
-            _ => {
-                node.set_link(side, new)?;
-                continue;
+        });
+        let stored: Vec<Option<CellAddress>> = now.hosted_roots().collect();
+        (
+            now.feature() != write.feature,
+            now.value_hash() != write.value_hash,
+            now.kv_hash() != write.kv_hash,
+            links,
+            stored,
+        )
+    };
+    if feature {
+        node.set_feature(write.feature)?;
+    }
+    if value_hash {
+        node.set_hash(HashField::Value, write.value_hash)?;
+    }
+    if kv_hash {
+        node.set_hash(HashField::KeyValue, write.kv_hash)?;
+    }
+    for (side, step) in Side::BOTH.into_iter().zip(links) {
+        match step {
+            LinkStep::Leave => {}
+            LinkStep::Set(new) => node.set_link(side, new)?,
+            LinkStep::Point(child, hash) => {
+                if let Some(child) = child {
+                    node.set_child(side, child)?;
+                }
+                if let Some(hash) = hash {
+                    node.set_hash(HashField::Child(side), hash)?;
+                }
             }
-        };
-        if let Some(child) = address {
-            node.set_child(side, child)?;
-        }
-        if let Some(hash) = hash {
-            node.set_hash(HashField::Child(side), hash)?;
         }
     }
-    let stored: Vec<Option<CellAddress>> = node.node().hosted_roots().collect();
     let roots = hosted_roots(entry, Some(write), stored.iter().copied(), places);
     if roots.len() != stored.len() {
         node.set_hosted_roots(&roots)?;

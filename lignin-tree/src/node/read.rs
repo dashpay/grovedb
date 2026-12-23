@@ -3,7 +3,9 @@
 
 use std::fmt;
 
-use lignin_format::{flat_page::FlatPageKind, CellAddress, CommitVersion, PageId, SlotId};
+use lignin_format::{
+    flat_page::FlatPageKind, tree_page::CellShape, CellAddress, CommitVersion, PageId, SlotId,
+};
 use lignin_store::{
     cache::PageRef,
     load::{LoadBuffers, LoadError, PageLoader, FRAME_FORMAT},
@@ -108,6 +110,33 @@ impl<'r, G: OperationGuard + ?Sized> NodeReader<'r, G> {
         PinnedNode::new(page, address.slot()).ok_or(NodeError::NoNode { address })
     }
 
+    /// The key of the node at `address`, put after what `key` holds, and
+    /// the node's handle: what [`Self::node`] reads of them. Where
+    /// `address` is in the page of `near`, a node this reader read, the
+    /// page is the one `near` keeps pinned, which is the version this
+    /// reader reads, and the pool is not asked for it again.
+    pub fn key_near(
+        &self,
+        near: &PinnedNode<'r>,
+        address: CellAddress,
+        buffers: &mut LoadBuffers,
+        key: &mut Vec<u8>,
+    ) -> Result<NodeHandle, NodeError> {
+        let pinned;
+        let page = match address.page() == near.page().id() {
+            true => near.page(),
+            false => {
+                pinned = self.pin(address.page(), buffers)?;
+                &pinned
+            }
+        };
+        let (found, handle) = (page.view())
+            .key_and_handle(address.slot())
+            .ok_or(NodeError::NoNode { address })?;
+        key.extend_from_slice(found);
+        Ok(handle)
+    }
+
     /// The node `handle` names, or `None` if the handle is no longer good:
     /// it is of another lease, its page is no page or a flat page at the
     /// reader's version, or a cell has left the page since the handle was
@@ -167,6 +196,7 @@ pub struct PinnedPage<'r> {
 }
 
 impl<'r> PinnedPage<'r> {
+    #[inline]
     fn new(frame: PageRef<'r>, lease: Lease) -> Result<Self, NodeError> {
         let found = NodePage::open(&frame, lease)?.id();
         let expected = frame.page();
@@ -177,16 +207,19 @@ impl<'r> PinnedPage<'r> {
     }
 
     /// The nodes of the page.
+    #[inline]
     pub fn view(&self) -> NodePage<'_> {
         NodePage::open(&self.frame, self.lease).expect("a tree page, checked when it was pinned")
     }
 
     /// The page's id.
+    #[inline]
     pub fn id(&self) -> PageId {
         self.frame.page()
     }
 
     /// The commit that bore this page version.
+    #[inline]
     pub fn born(&self) -> CommitVersion {
         self.frame.born()
     }
@@ -200,11 +233,14 @@ impl<'r> PinnedPage<'r> {
     /// handle is no longer good here ([`NodePage::resolve`]): for a reader
     /// that went from node to node inside the page and hands on the one it
     /// ended at, without asking the pool again.
+    #[inline]
     pub fn into_node(self, handle: NodeHandle) -> Option<PinnedNode<'r>> {
-        self.view().resolve(handle)?;
+        let (node, shape) = self.view().resolve_shaped(handle)?;
+        let handle = node.handle();
         Some(PinnedNode {
             page: self,
-            slot: handle.slot(),
+            handle,
+            shape,
         })
     }
 }
@@ -212,30 +248,38 @@ impl<'r> PinnedPage<'r> {
 /// One node of a pinned page.
 ///
 /// It keeps its page pinned, so the bytes that [`Self::node`] borrows do not
-/// change while this lives.
+/// change while this lives. It keeps the node's handle and where its cell
+/// is, as the node was found when it was pinned, so a read of the node
+/// parses its cell once.
 #[derive(Debug, Clone)]
 pub struct PinnedNode<'r> {
     page: PinnedPage<'r>,
-    slot: SlotId,
+    handle: NodeHandle,
+    shape: CellShape,
 }
 
 impl<'r> PinnedNode<'r> {
+    #[inline]
     fn new(page: PinnedPage<'r>, slot: SlotId) -> Option<Self> {
-        page.view().node(slot)?;
-        Some(Self { page, slot })
+        let (node, shape) = page.view().shaped_node(slot)?;
+        let handle = node.handle();
+        Some(Self {
+            page,
+            handle,
+            shape,
+        })
     }
 
     /// The node.
+    #[inline]
     pub fn node(&self) -> NodeRef<'_> {
-        self.page
-            .view()
-            .node(self.slot)
-            .expect("the slot held a cell when the node was pinned")
+        NodeRef::of_shape(self.handle, self.page.frame(), self.shape)
     }
 
     /// The node's name, to keep.
-    pub fn handle(&self) -> NodeHandle {
-        self.node().handle()
+    #[inline]
+    pub const fn handle(&self) -> NodeHandle {
+        self.handle
     }
 
     /// The node's page.
@@ -244,6 +288,7 @@ impl<'r> PinnedNode<'r> {
     }
 
     /// The node's page, still pinned, without the node.
+    #[inline]
     pub fn into_page(self) -> PinnedPage<'r> {
         self.page
     }

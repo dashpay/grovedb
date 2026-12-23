@@ -871,12 +871,13 @@ impl Resolver<'_> {
     ) -> Result<Option<CellAddress>, TxnError> {
         let lease = tree.lease();
         let (subtree, root) = (&self.merks[merk].subtree, self.roots[merk]);
-        let place = seen.get(lease, subtree, key);
+        let place = seen.peek(lease, subtree, key);
         match place {
             // What a caller told is followed by a write as a handle that
             // the write names is.
             Some(Place::At(handle) | Place::Told(handle)) => {
                 if let Some(at) = follow(tree, lease, handle, key) {
+                    seen.asked(subtree, key);
                     #[cfg(any(test, feature = "held_reads"))]
                     {
                         let answer = match place {
@@ -889,12 +890,23 @@ impl Resolver<'_> {
                 }
             }
             // A Merk with no root has no cell, whatever was found of it.
+            // Where the cells walked say the same, as they do of a key new
+            // to its Merk that a write puts, the table is not taken to
+            // have answered.
             Some(Place::Absent) if root.is_some() => {
+                if tree.walked().find(root, key) != Some(None) {
+                    seen.asked(subtree, key);
+                }
                 #[cfg(any(test, feature = "held_reads"))]
                 places_held::to_the_search(tree, subtree, root, key, places_held::Answer::Absent)?;
                 return Ok(None);
             }
             _ => {}
+        }
+        if let Some(found) = tree.walked().find(root, key) {
+            #[cfg(any(test, feature = "held_reads"))]
+            places_held::to_the_search(tree, subtree, root, key, walked_answer(found))?;
+            return Ok(found);
         }
         find(tree, root, key)
     }
@@ -1055,6 +1067,31 @@ impl<'s: 'g, 'g, G: lignin_tree::OperationGuard> Frames<'s, 'g, G> {
     /// flat pages. What the module keeps to itself ends here.
     pub(crate) fn into_unbound(self) -> (Unbound<'s>, FlatFrames<'s, 'g, G>) {
         (self.held.lent, self.flat)
+    }
+
+    /// Brings the table of places to the pages as the writes since this
+    /// was last done left them. What it took over from a transaction
+    /// before of the pages these frames made is forgotten
+    /// ([`Places::forget_older_in`]). A place in a page that the writes
+    /// took cells out of, and that was good before they did, names its
+    /// cell under the page's new count of departures where no cell left
+    /// its slot and the cell there has the entry's key
+    /// ([`Places::refresh_in`]): a slot names one cell while the cell stays
+    /// in its page (`tree-page.md` TP7).
+    pub(crate) fn settle_places(&mut self) {
+        let Unbound { tree, seen, .. } = &mut self.held.lent;
+        for page in tree.take_made() {
+            seen.forget_older_in(page);
+        }
+        for (page, departed) in tree.take_departed() {
+            seen.refresh_in(page, departed.before, &departed.slots, |slot, key| {
+                let node = tree.page(page, |cells| {
+                    let node = cells.node(slot)?;
+                    (node.key() == key).then(|| node.handle())
+                });
+                node.ok().flatten()
+            });
+        }
     }
 
     /// The same frames, with all they hold, bound to `guard`.
@@ -1891,6 +1928,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
         if root.is_none() {
             return Ok((None, true));
         }
+        self.settle_places();
         let lease = self.lease();
         match self.seen.get(lease, subtree, key) {
             Some(Place::At(handle)) => {
@@ -1920,7 +1958,20 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             // No read is answered from what a caller told.
             Some(Place::Told(_)) | None => {}
         }
-        let found = find(&mut self.tree, root, key)?;
+        let found = match self.tree.walked().find(root, key) {
+            Some(found) => {
+                #[cfg(any(test, feature = "held_reads"))]
+                places_held::to_the_search(
+                    &mut self.tree,
+                    subtree,
+                    root,
+                    key,
+                    walked_answer(found),
+                )?;
+                found
+            }
+            None => find(&mut self.tree, root, key)?,
+        };
         match found {
             Some(at) => {
                 let handle = handle_at(&mut self.tree, at)?;
@@ -2035,6 +2086,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
         again: Option<Again<'_>>,
         loaded: &mut Loaded,
     ) -> Result<Applied, Refused> {
+        self.settle_places();
         self.held.kept.took.clear();
         let took = again.map(|again| again.took);
         let Some(laid) = self.lay(batch, took).map_err(Refused::clean)? else {
@@ -2536,6 +2588,10 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             };
             let done = self.load(path, batch, &resolver, plan, stored, loaded);
             let done = done.map_err(Refused::dirty)?;
+            // The load made pages, under ids that a commit can have freed,
+            // and what the table took over of those ids goes before the
+            // layout below asks it.
+            self.settle_places();
             if again.is_some() {
                 // The write set has the places of a batch that is applied
                 // again: nobody takes these.
@@ -3718,6 +3774,16 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             probe::lost(|lost| lost.held += 1);
         }
         left_out
+    }
+}
+
+/// What the cells walked answered, as the hold of the table of places
+/// names it.
+#[cfg(any(test, feature = "held_reads"))]
+fn walked_answer(found: Option<CellAddress>) -> places_held::Answer {
+    match found {
+        Some(at) => places_held::Answer::Kept(at),
+        None => places_held::Answer::Absent,
     }
 }
 

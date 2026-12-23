@@ -186,7 +186,7 @@ use grovedb_element::ElementType;
 use grovedb_storage::Error as StorageError;
 use grovedb_version::version::GroveVersion;
 
-use self::access::{Access, Child, Location, NodeKey, StoredLink, StoredNode};
+use self::access::{Access, Child, Location, NodeKey, StoredLink, StoredNode, StoredParts};
 pub use self::feature::{aggregate_bytes, feature_bytes};
 pub use self::{
     access::{LigninEntryRefused, LigninWriter},
@@ -266,6 +266,13 @@ enum Mode<'db> {
     Immediate,
 }
 
+impl Mode<'_> {
+    /// Whether a write through a handle of this mode can be taken.
+    const fn writes(&self) -> bool {
+        !matches!(self, Self::ReadOnly | Self::Deferred(None))
+    }
+}
+
 /// The handle through which a Merk reads and writes the nodes of one
 /// subtree in a LigninDB write transaction.
 ///
@@ -275,6 +282,12 @@ enum Mode<'db> {
 pub struct LigninNodeStore<'db> {
     held: Box<Held<'db>>,
 }
+
+/// The nodes a handle is sized for at its start: about what one batch
+/// reads of a Merk of a million nodes, so that its maps of keys are not
+/// grown and hashed again a few times on the way. A handle that cannot
+/// write keeps no first reads, and has no room for them.
+const NODES_A_HANDLE_READS: usize = 32;
 
 /// What a [`LigninNodeStore`] holds.
 struct Held<'db> {
@@ -407,7 +420,7 @@ impl Loose {
         let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match unlinked {
             true => keys.insert(key.to_vec()),
-            false => keys.remove(key),
+            false => !keys.is_empty() && keys.remove(key),
         };
     }
 }
@@ -436,7 +449,7 @@ pub fn kept_root_key(subtree: &[u8; 32]) -> Vec<u8> {
 /// The record length of a stored node: the bytes Merk's own record of it
 /// takes (`cost-model.md` N1). It is measured from the cell alone: a link
 /// holds the length of its child's key.
-fn record_len(node: &StoredNode) -> Result<usize, Error> {
+fn record_len(node: &StoredParts) -> Result<usize, Error> {
     if let Some(record) = &node.record {
         return Ok(record.len());
     }
@@ -451,15 +464,11 @@ fn record_len(node: &StoredNode) -> Result<usize, Error> {
     )
 }
 
-/// Takes in that the cell of the node under `key` was seen at `location`.
-/// The key is copied only where the handle has seen no cell of the node.
+/// Takes in that the cell of the node under `key` was seen at `location`,
+/// with one lookup of the key. The key is copied each time, which for a
+/// key longer than a `NodeKey` holds in place is a copy on the heap.
 fn seen_at(hints: &mut HashMap<NodeKey, Location>, key: &[u8], location: Location) {
-    match hints.get_mut(key) {
-        Some(at) => *at = location,
-        None => {
-            hints.insert(NodeKey::new(key), location);
-        }
-    }
+    hints.insert(NodeKey::new(key), location);
 }
 
 fn reference(link: Option<StoredLink>) -> Result<Option<Link>, Error> {
@@ -502,13 +511,17 @@ fn node_inner(key: Vec<u8>, node: StoredNode) -> Result<TreeNodeInner, Error> {
 
 impl<'db> LigninNodeStore<'db> {
     fn new(access: &'db (dyn Access + 'db), subtree: LigninSubtree, mode: Mode<'db>) -> Self {
+        let first_reads = match mode.writes() {
+            true => NODES_A_HANDLE_READS,
+            false => 0,
+        };
         Self {
             held: Box::new(Held {
                 access,
                 subtree,
                 mode,
-                hints: RefCell::new(HashMap::new()),
-                reads: RefCell::new(HashMap::new()),
+                hints: RefCell::new(HashMap::with_capacity(NODES_A_HANDLE_READS)),
+                reads: RefCell::new(HashMap::with_capacity(first_reads)),
                 trees: RefCell::new(HashSet::new()),
                 began: Cell::new(None),
                 placed: Cell::new(false),
@@ -735,7 +748,9 @@ impl<'db> LigninNodeStore<'db> {
         let mut hint = self.take_hint(key);
         'node: loop {
             let Some(mut node) = self.held.access.node(prefix, key, hint, with_value)? else {
-                self.held.loose.set(key, false);
+                if self.writes() {
+                    self.held.loose.set(key, false);
+                }
                 return Ok(None);
             };
             if node.record.is_some() {
@@ -795,12 +810,12 @@ impl<'db> LigninNodeStore<'db> {
                     hints.remove(key);
                 }
             };
-            self.held.loose.set(key, node.unlinked);
-            let mut reads = self.held.reads.borrow_mut();
-            if !reads.contains_key(key) {
-                reads.insert(NodeKey::new(key), node.location);
+            if self.writes() {
+                self.held.loose.set(key, node.unlinked);
+                let mut reads = self.held.reads.borrow_mut();
+                reads.entry(NodeKey::new(key)).or_insert(node.location);
+                self.note_tree(key, node.value.as_deref());
             }
-            self.note_tree(key, node.value.as_deref());
             return Ok(Some(node));
         }
     }
@@ -818,6 +833,14 @@ impl<'db> LigninNodeStore<'db> {
         }
         let begins = || change_set.begins_a_merk();
         self.held.began.get().unwrap_or_else(begins)
+    }
+
+    /// Whether a write through the handle can be taken. What a load keeps
+    /// for a write (the first read of a node, the keys of tree elements and
+    /// of unlinked records) is kept only by a handle that can write: every
+    /// write through another is refused, whatever it would have kept.
+    fn writes(&self) -> bool {
+        self.held.mode.writes()
     }
 
     /// Keeps the key of a node that was loaded with the element of a tree
@@ -847,7 +870,7 @@ impl<'db> LigninNodeStore<'db> {
         walked: bool,
     ) -> CostResult<Option<StoredNode>, Error> {
         self.charged(self.load(key, with_value, walked).and_then(|node| {
-            let len = node.as_ref().map(record_len).transpose()?;
+            let len = node.as_deref().map(record_len).transpose()?;
             Ok((node, len))
         }))
     }
@@ -873,7 +896,9 @@ impl<'db> LigninNodeStore<'db> {
         let value = stored
             .value
             .ok_or(Error::CorruptedState("a node was read with no value"))?;
-        self.note_tree(node.key(), Some(&value));
+        if self.writes() {
+            self.note_tree(node.key(), Some(&value));
+        }
         node.put_read_value(value);
         Ok(())
     }
@@ -931,7 +956,7 @@ impl<'db> LigninNodeStore<'db> {
             change_set.hint(&self.held.hints.borrow(), &self.held.reads.borrow());
             change_set.note_trees(&self.held.trees.borrow(), &self.held.reads.borrow());
         }
-        if own && !matches!(self.held.mode, Mode::ReadOnly | Mode::Deferred(None)) {
+        if own && self.writes() {
             // A removed node is named by its key alone where the write is
             // applied. The handle tells where it last saw the node
             // (`Access::place`). A transaction takes that as a hint for
@@ -1056,17 +1081,16 @@ impl<'db> NodeStore<'db> for LigninNodeStore<'db> {
 
     fn get_node_for_read(&self, key: &[u8]) -> CostResult<Option<TreeNodeInner>, Error> {
         self.read(key, true, false)
-            .map_ok(|node| match node {
-                None => Ok(None),
-                Some(StoredNode {
-                    record: Some(record),
-                    ..
-                }) => {
+            .map_ok(|node| {
+                let Some(mut node) = node else {
+                    return Ok(None);
+                };
+                if let Some(record) = node.record.take() {
                     let mut inner = TreeNode::decode_raw_for_read(&record)?;
                     inner.marks.from_flat_record = true;
-                    Ok(Some(inner))
+                    return Ok(Some(inner));
                 }
-                Some(node) => node_inner(Vec::new(), node).map(Some),
+                node_inner(Vec::new(), node).map(Some)
             })
             .flatten()
     }
@@ -1101,7 +1125,7 @@ impl<'db> NodeStore<'db> for LigninNodeStore<'db> {
     fn has_node(&self, key: &[u8]) -> CostResult<bool, Error> {
         let prefix = &self.held.subtree.prefix;
         let node = self.held.access.node(prefix, key, self.hint(key), false);
-        let len = node.and_then(|node| node.as_ref().map(record_len).transpose());
+        let len = node.and_then(|node| node.as_deref().map(record_len).transpose());
         self.charged(len.map(|len| (len.is_some(), len)))
     }
 

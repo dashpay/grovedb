@@ -153,19 +153,26 @@
 //! [`WriteTxn::place`]: super::WriteTxn::place
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     hash::{BuildHasher, Hasher, RandomState},
 };
 
-use lignin_tree::node::{Lease, NodeHandle};
+use lignin_format::{PageId, SlotId};
+use lignin_tree::{
+    mixing::Mixing,
+    node::{Lease, NodeHandle},
+};
 
 use super::key::Subtree;
 
-/// The most keys a table takes before it is emptied. A key that is new
-/// to a table that took this many empties the table first: a transaction
-/// that comes to more keys than this under one lease searches for those
-/// of them that it comes back to. A key that was forgotten counts until
-/// the table is emptied.
+/// The most keys a table takes before it is made smaller. A key that is
+/// new to a table that took this many makes the table keep only what it
+/// answered since it was last made smaller, or empties it where that is
+/// more than half of this (`Places::keep_asked`): a transaction that comes
+/// to more keys than this under one lease searches for those of them that
+/// it comes back to and that were not kept. A key that was forgotten
+/// counts until the table is made smaller.
 pub(crate) const KEPT_PLACES: usize = 1 << 16;
 
 /// The most bytes of keys a table takes before it is emptied. A key that
@@ -201,6 +208,9 @@ struct Entry {
     /// The entry that was put before this one under the same hash, or no
     /// entry of the table.
     before: u32,
+    /// Whether the table answered a read or a write of the key from the
+    /// entry since it was put or the table was last made smaller.
+    asked: Cell<bool>,
 }
 
 /// What one lease has shown of the keys of each subtree.
@@ -218,17 +228,149 @@ pub(crate) struct Places<S = RandomState> {
     keys: Vec<u8>,
     /// How many entries have something of their key.
     len: usize,
+    /// For each page that a handle of an entry named since the table was
+    /// last emptied, the entries that named it: every entry whose handle
+    /// names the page is among them, with others.
+    by_page: HashMap<PageId, Vec<u32>, Mixing>,
+    /// How many entries [`Self::by_page`] holds, with those of entries that
+    /// name another page now.
+    indexed: usize,
     hashes: S,
 }
 
 impl<S: BuildHasher> Places<S> {
     /// What the table has of `key` in `subtree`, if it is of `lease`.
     pub(crate) fn get(&self, lease: Lease, subtree: &Subtree, key: &[u8]) -> Option<Place> {
+        let place = self.peek(lease, subtree, key);
+        if place.is_some() {
+            self.asked(subtree, key);
+        }
+        place
+    }
+
+    /// Notes that the table answered `key` of `subtree` (`Self::keep_asked`).
+    pub(crate) fn asked(&self, subtree: &Subtree, key: &[u8]) {
+        if let Some(entry) = self.entry(self.hash(subtree, key), subtree, key) {
+            self.entries[entry].asked.set(true);
+        }
+    }
+
+    /// What [`Self::get`] answers, without noting that the table answered.
+    pub(crate) fn peek(&self, lease: Lease, subtree: &Subtree, key: &[u8]) -> Option<Place> {
         if self.len == 0 || self.lease != Some(lease) {
             return None;
         }
-        let entry = self.entry(self.hash(subtree, key), subtree, key)?;
-        self.entries[entry].place
+        let entry = &self.entries[self.entry(self.hash(subtree, key), subtree, key)?];
+        let place = entry.place?;
+        // A handle of a lease before the table's names its cell under the
+        // table's ([`Self::relet`]).
+        Some(match place {
+            Place::At(handle) => Place::At(handle.under(lease)),
+            Place::Told(handle) => Place::Told(handle.under(lease)),
+            Place::Absent => Place::Absent,
+        })
+    }
+
+    /// The same table under `lease`, which no handle was issued under yet:
+    /// for a transaction whose first read is of the version that the
+    /// commit of the transaction that kept the table published, with no
+    /// commit after it. What the table says of each key is so of that
+    /// version: a place names the cell there that it named in the frames
+    /// of that transaction, which became the version's pages, and a key
+    /// with no cell has none there.
+    ///
+    /// A page of the version can be made anew under its id by the lease
+    /// that the table is of now, once a commit freed it: what a place
+    /// of a lease before names in such a page is forgotten before the
+    /// table is asked again ([`Self::forget_older_in`]).
+    ///
+    /// `from` is the lease the frames of that transaction were read under
+    /// last. A table of any other lease answers nothing there, and is
+    /// emptied.
+    ///
+    /// A told place is the word of the caller of that transaction, and no
+    /// caller of this one: it is forgotten.
+    pub(crate) fn relet(&mut self, from: Lease, lease: Lease) {
+        if self.lease != Some(from) {
+            self.clear();
+            return;
+        }
+        self.lease = Some(lease);
+        for entry in &mut self.entries {
+            if let Some(Place::Told(_)) = entry.place {
+                entry.place = None;
+                self.len -= 1;
+            }
+        }
+    }
+
+    /// Forgets the places that a lease before the table's issued in
+    /// `page`: one that is made anew under the table's lease.
+    pub(crate) fn forget_older_in(&mut self, page: PageId) {
+        if self.len == 0 {
+            return;
+        }
+        let lease = self.lease;
+        let Some(named) = self.by_page.get(&page) else {
+            return;
+        };
+        let mut forgotten = 0;
+        for &entry in named {
+            let entry = &mut self.entries[entry as usize];
+            if let Some(Place::At(handle) | Place::Told(handle)) = entry.place
+                && handle.page() == page
+                && Some(handle.lease()) != lease
+            {
+                entry.place = None;
+                forgotten += 1;
+            }
+        }
+        self.len -= forgotten;
+    }
+
+    /// Takes the places in `page` that a read or a write kept, that were
+    /// good when its count of departures was `before`, and whose slots are
+    /// not among `left`, the slots that cells left the page from since
+    /// then: each names the cell it named, under the handle `now` gives of
+    /// the cell in its slot with the entry's key, and is forgotten where
+    /// `now` gives none. A told place is left as it is.
+    pub(crate) fn refresh_in(
+        &mut self,
+        page: PageId,
+        before: u64,
+        left: &[SlotId],
+        mut now: impl FnMut(SlotId, &[u8]) -> Option<NodeHandle>,
+    ) {
+        if self.len == 0 {
+            return;
+        }
+        let Some(named) = self.by_page.get_mut(&page) else {
+            return;
+        };
+        let mut forgotten = 0;
+        named.retain(|&at| {
+            let entry = &mut self.entries[at as usize];
+            let handle = match entry.place {
+                Some(Place::At(handle)) => handle,
+                // A told place is the caller's word, and ends with any
+                // cell that leaves its page.
+                Some(Place::Told(handle)) => return handle.page() == page,
+                Some(Place::Absent) | None => return false,
+            };
+            if handle.page() != page {
+                return false;
+            }
+            if handle.departures() != before || left.contains(&handle.slot()) {
+                return true;
+            }
+            let (start, len) = (entry.key.0 as usize, entry.key.1 as usize);
+            entry.place = now(handle.slot(), &self.keys[start..start + len]).map(Place::At);
+            if entry.place.is_none() {
+                forgotten += 1;
+            }
+            true
+        });
+        self.len -= forgotten;
     }
 
     /// Keeps `handle` as the place of the node that a search found under
@@ -246,9 +388,11 @@ impl<S: BuildHasher> Places<S> {
         }
         if let Some(entry) = self.entry(self.hash(subtree, key), subtree, key) {
             let place = &mut self.entries[entry].place;
-            if place.replace(Place::At(handle)).is_none() {
+            let was = place.replace(Place::At(handle));
+            if was.is_none() {
                 self.len += 1;
             }
+            self.named(entry, was, Place::At(handle));
         }
     }
 
@@ -278,6 +422,7 @@ impl<S: BuildHasher> Places<S> {
                 if place.is_none() {
                     *place = Some(Place::Told(handle));
                     self.len += 1;
+                    self.named(entry, None, Place::Told(handle));
                 }
             }
             None if self.room_for(key) => {
@@ -296,12 +441,14 @@ impl<S: BuildHasher> Places<S> {
     /// A new entry, for a key the table has none of.
     fn push(&mut self, hash: u64, subtree: Subtree, key: &[u8], place: Place) {
         let entry = self.entries.len() as u32;
+        self.named(entry as usize, None, place);
         let before = self.newest.insert(hash, entry).unwrap_or(u32::MAX);
         self.entries.push(Entry {
             subtree,
             key: (self.keys.len() as u32, key.len() as u32),
             place: Some(place),
             before,
+            asked: Cell::new(false),
         });
         self.keys.extend_from_slice(key);
         self.len += 1;
@@ -334,17 +481,21 @@ impl<S: BuildHasher> Places<S> {
         }
         let hash = self.hash(&subtree, key);
         if let Some(entry) = self.entry(hash, &subtree, key) {
-            if self.entries[entry].place.replace(place).is_none() {
+            let was = self.entries[entry].place.replace(place);
+            if was.is_none() {
                 self.len += 1;
             }
+            self.named(entry, was, place);
             return;
         }
         if key.len() > KEPT_KEY_BYTES {
             return;
         }
-        let bytes = self.keys.len() + key.len();
-        if self.entries.len() >= KEPT_PLACES || bytes > KEPT_KEY_BYTES {
-            self.clear();
+        if !self.room_for(key) {
+            self.keep_asked();
+            if !self.room_for(key) {
+                self.clear();
+            }
             self.lease = Some(lease);
         }
         self.push(hash, subtree, key, place);
@@ -372,11 +523,79 @@ impl<S: BuildHasher> Places<S> {
         self.len -= forgotten;
     }
 
+    /// Notes that `entry`, which had `was`, names the page of `place`
+    /// now, if that names one.
+    fn named(&mut self, entry: usize, was: Option<Place>, place: Place) {
+        let page = |place: Place| match place {
+            Place::At(handle) | Place::Told(handle) => Some(handle.page()),
+            Place::Absent => None,
+        };
+        let Some(now) = page(place) else {
+            return;
+        };
+        if was.and_then(page) != Some(now) {
+            self.by_page.entry(now).or_default().push(entry as u32);
+            self.indexed += 1;
+            if self.indexed > 2 * self.entries.len() + 1024 {
+                self.index_again();
+            }
+        }
+    }
+
+    /// Makes a full table smaller: it keeps the places and the keys with
+    /// no cell that it answered since they were put or since it was last
+    /// made smaller, where those are at most half of what it takes, and is
+    /// emptied otherwise. What it forgets is forgotten as when it is
+    /// emptied; what it keeps it keeps as any entry it holds.
+    fn keep_asked(&mut self) {
+        let kept = |entry: &Entry| {
+            entry.asked.get() && matches!(entry.place, Some(Place::At(_) | Place::Absent))
+        };
+        let (count, bytes) = (self.entries.iter())
+            .filter(|entry| kept(entry))
+            .fold((0, 0), |(count, bytes), entry| {
+                (count + 1, bytes + entry.key.1 as usize)
+            });
+        if count > KEPT_PLACES / 2 || bytes > KEPT_KEY_BYTES / 2 {
+            self.clear();
+            return;
+        }
+        let lease = self.lease;
+        let entries = std::mem::take(&mut self.entries);
+        let keys = std::mem::take(&mut self.keys);
+        self.clear();
+        self.lease = lease;
+        for entry in entries.into_iter().filter(kept) {
+            let (start, len) = (entry.key.0 as usize, entry.key.1 as usize);
+            let key = &keys[start..start + len];
+            let place = entry.place.expect("a kept entry has something of its key");
+            let hash = self.hash(&entry.subtree, key);
+            self.push(hash, entry.subtree, key, place);
+        }
+    }
+
+    /// Makes [`Self::by_page`] again of the entries as they are.
+    fn index_again(&mut self) {
+        self.by_page.clear();
+        self.indexed = 0;
+        for (at, entry) in self.entries.iter().enumerate() {
+            if let Some(Place::At(handle) | Place::Told(handle)) = entry.place {
+                self.by_page
+                    .entry(handle.page())
+                    .or_default()
+                    .push(at as u32);
+                self.indexed += 1;
+            }
+        }
+    }
+
     /// Forgets everything.
     pub(crate) fn clear(&mut self) {
         self.newest.clear();
         self.entries.clear();
         self.keys.clear();
+        self.by_page.clear();
+        self.indexed = 0;
         self.len = 0;
         self.lease = None;
     }
@@ -390,10 +609,31 @@ impl<S: BuildHasher> Places<S> {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use lignin_format::{
+        delta::Delta,
+        tree_page::{CellContent, CellValue},
+        PageSize,
+    };
+    use lignin_tree::node::{ChangeSink, NodePageMut};
+
     use super::*;
 
     fn subtree(name: u8) -> Subtree {
         Subtree::new([name; 32])
+    }
+
+    #[test]
+    fn a_table_that_is_let_again_answers_under_the_new_lease_alone() {
+        let (lease, next, other) = (Lease::take(), Lease::take(), Lease::take());
+        let mut places = Places::<RandomState>::default();
+        places.put_absent(lease, subtree(1), b"a");
+        places.relet(lease, next);
+        assert_eq!(places.get(lease, &subtree(1), b"a"), None);
+        assert_eq!(places.get(next, &subtree(1), b"a"), Some(Place::Absent));
+
+        // A table of another lease than the one it is let from is emptied.
+        places.relet(other, Lease::take());
+        assert_eq!(places.len(), 0);
     }
 
     #[test]
@@ -417,6 +657,69 @@ mod tests {
         assert_eq!(places.get(lease, &subtree(1), b"a"), None);
         assert_eq!(places.get(other, &subtree(1), b"a"), None);
         assert_eq!(places.get(other, &subtree(2), b"c"), Some(Place::Absent));
+    }
+
+    /// A page's sink that keeps nothing.
+    struct Unwatched;
+
+    impl ChangeSink for Unwatched {
+        fn created(&mut self, _: PageId, _: u64) {}
+
+        fn changed(&mut self, _: PageId, _: &Delta<'_>) {}
+    }
+
+    /// The handle of the one node, under `key`, of a page of its own.
+    fn handle(page: u32, lease: Lease, key: &[u8]) -> NodeHandle {
+        let mut frame = vec![0; PageSize::DEFAULT.get()];
+        let page = PageId::new(page).expect("not zero");
+        let mut nodes = NodePageMut::create(&mut frame, PageSize::DEFAULT, page, lease, Unwatched)
+            .expect("a page");
+        let node = CellContent {
+            key,
+            feature: &[0],
+            value_hash: &[1; 32],
+            kv_hash: &[2; 32],
+            left: None,
+            right: None,
+            hosted_roots: &[],
+            value: CellValue::Inline(b"value"),
+            fragment_root: true,
+        };
+        nodes.insert(&node).expect("room")
+    }
+
+    /// A key whose cell goes to and fro between two pages leaves a row of
+    /// the index of places by page each time. The index is made again
+    /// before the rows of gone places are more than twice the entries and
+    /// 1,024, and has every place that is kept.
+    #[test]
+    fn the_index_by_page_is_made_again_and_keeps_every_place() {
+        let lease = Lease::take();
+        let mut places = Places::<RandomState>::default();
+        let still = handle(3, lease, b"b");
+        places.put(subtree(1), b"b", still);
+        let between = [handle(1, lease, b"a"), handle(2, lease, b"a")];
+        let mut most = 0;
+        for turn in 0..5_000 {
+            places.put(subtree(1), b"a", between[turn % 2]);
+            most = most.max(places.indexed);
+        }
+        assert_eq!(places.len(), 2);
+        assert_eq!(most, 2 * 2 + 1024);
+        assert!(places.indexed <= most);
+
+        // A place is told of what its page went through by the index alone.
+        for (page, key, there) in [(3, b"b", still), (2, b"a", between[1])] {
+            let mut asked = Vec::new();
+            let page = PageId::new(page).expect("not zero");
+            places.refresh_in(page, there.departures(), &[], |slot, key| {
+                asked.push((slot, key.to_vec()));
+                None
+            });
+            assert_eq!(asked, [(there.slot(), key.to_vec())]);
+            assert_eq!(places.get(lease, &subtree(1), key), None);
+        }
+        assert_eq!(places.len(), 0);
     }
 
     #[test]
@@ -498,16 +801,28 @@ mod tests {
             Some(Place::Absent)
         );
 
+        // The full table keeps what it answered, a quarter of its bytes.
         places.put_absent(lease, subtree(1), b"a");
-        assert_eq!(places.len(), 1);
+        assert_eq!(places.len(), 2);
         assert_eq!(places.get(lease, &subtree(1), &long(0)), None);
         assert_eq!(places.get(lease, &subtree(1), b"a"), Some(Place::Absent));
+        let kept = places.get(lease, &subtree(1), &long(3));
+        assert_eq!(kept, Some(Place::Absent));
 
         let longer = vec![7; KEPT_KEY_BYTES + 1];
         places.put_absent(lease, subtree(1), &longer);
-        assert_eq!(places.len(), 1);
+        assert_eq!(places.len(), 2);
         assert_eq!(places.get(lease, &subtree(1), &longer), None);
         assert_eq!(places.get(lease, &subtree(1), b"a"), Some(Place::Absent));
+
+        // What it answered is more than half of its bytes: it is emptied.
+        for first in [4, 5] {
+            places.put_absent(lease, subtree(1), &long(first));
+            assert!(places.get(lease, &subtree(1), &long(first)).is_some());
+        }
+        places.put_absent(lease, subtree(1), &long(6));
+        assert_eq!(places.len(), 1);
+        assert_eq!(places.get(lease, &subtree(1), &long(3)), None);
     }
 
     /// Every key under one hash.

@@ -892,8 +892,15 @@ impl<'s> WriteBack<'s> {
                     }
                 }
             }
-            match self.store(files, page, frame, form)? {
+            let age = chain_age(links, born);
+            let hot = age.is_some_and(|age| files.lifetimes.is_young(age));
+            match self.store(files, page, frame, form, hot)? {
                 Outcome::Written(link) => {
+                    if form != Form::Run
+                        && let Some(age) = age
+                    {
+                        files.lifetimes.ended(age);
+                    }
                     links.push(link);
                     look.gap.clear();
                     let mut kept = lock(&self.state.kept);
@@ -1102,6 +1109,7 @@ impl<'s> WriteBack<'s> {
         page: PageId,
         frame: &PageRef<'s>,
         form: Form,
+        hot: bool,
     ) -> Result<Outcome, FlushError> {
         let Stores { pool, table, .. } = self.stores;
         let born = frame.born();
@@ -1111,12 +1119,12 @@ impl<'s> WriteBack<'s> {
                 _ => Compression::Lz4,
             };
             let run = std::mem::take(&mut files.run);
-            let location = self.append(files, page, BlockContent::Delta, compression, &run);
+            let location = self.append(files, page, BlockContent::Delta, compression, &run, hot);
             files.run = run;
             let location = location?;
             (Link::delta(born, location), location)
         } else {
-            let location = self.append_image(files, page)?;
+            let location = self.append_image(files, page, hot)?;
             (Link::base(born, location), location)
         };
 
@@ -1184,9 +1192,17 @@ impl<'s> WriteBack<'s> {
         &self,
         files: &mut Files,
         page: PageId,
+        hot: bool,
     ) -> Result<BlockLocation, FlushError> {
         let image = std::mem::take(&mut files.image);
-        let location = self.append(files, page, BlockContent::Base, Compression::Lz4, &image);
+        let location = self.append(
+            files,
+            page,
+            BlockContent::Base,
+            Compression::Lz4,
+            &image,
+            hot,
+        );
         files.image = image;
         location
     }
@@ -1351,8 +1367,9 @@ impl<'s> WriteBack<'s> {
         result
     }
 
-    /// Appends one block to the segment write-back is filling, and starts
-    /// a segment first if it has none or the one it has is full.
+    /// Appends one block to the segment write-back is filling with the
+    /// blocks of young chains if `hot`, and with the others if not, and
+    /// starts a segment first if it has none or the one it has is full.
     pub(super) fn append(
         &self,
         files: &mut Files,
@@ -1360,18 +1377,22 @@ impl<'s> WriteBack<'s> {
         content: BlockContent,
         compression: Compression,
         payload: &[u8],
+        hot: bool,
     ) -> Result<BlockLocation, FlushError> {
         let segments = self.stores.segments;
         let segment_len = self.state.config.segment_len;
-        if let Some(full) = files.segment.take_if(|writer| writer.end() >= segment_len) {
+        if let Some(full) = files
+            .writer(hot)
+            .take_if(|writer| writer.end() >= segment_len)
+        {
             self.seal(files, full)?;
         }
-        if files.segment.is_none() {
+        if files.writer(hot).is_none() {
             let writer = segments.create()?;
             segments.commit(&mut *self.manifest()?)?;
-            files.segment = Some(writer);
+            *files.writer(hot) = Some(writer);
         }
-        let writer = files.segment.as_mut().expect("a segment was just made");
+        let writer = files.writer(hot).as_mut().expect("a segment was just made");
         match writer.append(page, content, compression, payload) {
             Ok(location) => {
                 let counters = &self.state.counters;
@@ -1379,15 +1400,15 @@ impl<'s> WriteBack<'s> {
                 Ok(location)
             }
             Err(SegmentStoreError::SegmentFull { .. }) => {
-                let full = files.segment.take().expect("the segment that is full");
+                let full = files.writer(hot).take().expect("the segment that is full");
                 self.seal(files, full)?;
-                self.append(files, page, content, compression, payload)
+                self.append(files, page, content, compression, payload, hot)
             }
             Err(error) => {
                 // What was appended stays readable, and a sync of the
                 // store still makes it durable. The next block goes to
                 // another segment.
-                let writer = files.segment.take().expect("the segment that failed");
+                let writer = files.writer(hot).take().expect("the segment that failed");
                 self.segment_failed(files, writer);
                 Err(error.into())
             }
@@ -1460,9 +1481,9 @@ impl<'s> WriteBack<'s> {
         removed
     }
 
-    /// Seals the segment `file` if it is the one that write-back is
-    /// filling, so that the next block goes to a new segment. Returns
-    /// whether it was.
+    /// Seals the segment `file` if it is one of the two that write-back is
+    /// filling, so that the next block of its kind goes to a new segment.
+    /// Returns whether it was.
     ///
     /// A segment is not cleaned while it is written. Whoever cleans
     /// segments asks for this when the segment that is being filled holds
@@ -1471,7 +1492,12 @@ impl<'s> WriteBack<'s> {
     /// waits for a pass that is under way.
     pub fn seal_segment(&self, file: lignin_format::FileId) -> Result<bool, FlushError> {
         let mut files = lock(&self.state.files);
-        let Some(writer) = files.segment.take_if(|writer| writer.file_id() == file) else {
+        let ours = |writer: &mut SegmentWriter| writer.file_id() == file;
+        let Some(writer) = files
+            .segment
+            .take_if(ours)
+            .or_else(|| files.hot.take_if(ours))
+        else {
             return Ok(false);
         };
         self.seal(&mut files, writer)?;
@@ -1531,4 +1557,15 @@ impl<'s> WriteBack<'s> {
             removed.iter().for_each(|link| kept.died(link));
         }
     }
+}
+
+/// How many versions before `born` the chain `links` of a page began: its
+/// newest base image's version. `None` for a page with no base image, or
+/// one that was freed.
+fn chain_age(links: &[Link], born: CommitVersion) -> Option<u64> {
+    let base = links
+        .iter()
+        .rev()
+        .find(|link| !matches!(link.kind, LinkKind::Delta(_)))?;
+    (base.kind != LinkKind::Free).then(|| born.get().saturating_sub(base.version.get()))
 }

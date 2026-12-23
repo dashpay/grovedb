@@ -354,7 +354,7 @@ impl WriteBack<'_> {
     }
 
     /// What a session does before it ends: writes back what it can, takes
-    /// a table checkpoint, seals the segment and closes the value-log file
+    /// a table checkpoint, seals the segments and closes the value-log file
     /// it was filling, and makes the log durable with a manifest that says
     /// so, so that the next session has no log file to write again.
     ///
@@ -391,10 +391,13 @@ impl WriteBack<'_> {
 
     fn close(&self) -> Result<(), FlushError> {
         let mut files = lock(&self.state.files);
-        let sealed = match files.segment.take() {
-            Some(writer) => self.seal(&mut files, writer),
-            None => Ok(()),
-        };
+        let mut sealed = Ok(());
+        for writer in [files.segment.take(), files.hot.take()]
+            .into_iter()
+            .flatten()
+        {
+            sealed = sealed.and(self.seal(&mut files, writer));
+        }
         let finished = match files.values.take() {
             Some(writer) => self.finish_value_file(writer),
             None => Ok(()),

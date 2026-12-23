@@ -4,10 +4,11 @@
 
 use std::error::Error;
 
-use lignin_format::wal::CarriedValue;
+use lignin_format::{wal::CarriedValue, FileId};
 
 use super::*;
 use crate::{
+    cache::ValueId,
     segment::FileNames,
     table::PageTableError,
     values::{Miscount, ValueStoreError},
@@ -383,15 +384,11 @@ fn a_release_that_no_count_included_is_reported_and_its_file_is_kept() {
     assert_eq!(Some(tree.to_image()), model.image(page(1)));
 }
 
-/// A pending value that the log names and does not carry cannot be given
-/// its bytes: nothing keeps the file the name leads to (LG24), and no
-/// session of this version writes such a group.
-#[test]
-fn a_pending_value_that_the_log_names_is_refused() {
-    let dir = Dir::new();
-    let mut session = Session::begin(&dir, Model::default());
-    session.commit(&[insert((2, 1), b"a", inline(b"one"))]);
-    let source = session.append_value(2, &[9; 500]);
+/// Commits, in a group written by hand, a cell of page 3 whose value the
+/// log names (`log-format.md` LG23) at `source`, in a record that names
+/// page 2, and ends the session with no close. The name of the pending
+/// value.
+fn commit_named(session: &mut Session<'_>, source: ValuePointer) -> ValueId {
     let store = &session.store;
     let at = store.log.next_group().expect("a place");
     let mut bytes = Vec::new();
@@ -420,6 +417,41 @@ fn a_pending_value_that_the_log_names_is_refused() {
         .expect("a run");
     group.finish();
     store.log.append_group(&at, &bytes).expect("appended");
+    pending.id()
+}
+
+/// A pending value that the log names and does not carry is read from the
+/// value log, through the pointer and the owner the name gives, and its
+/// file is held again until the value is placed or a table checkpoint
+/// covers its commit (LG24).
+#[test]
+fn a_pending_value_that_the_log_names_is_read_from_the_file_it_names_and_held() {
+    let dir = Dir::new();
+    let mut session = Session::begin(&dir, Model::default());
+    session.commit(&[insert((2, 1), b"a", inline(b"one"))]);
+    let source = session.append_value(2, &[9; 500]);
+    let name = commit_named(&mut session, source);
+    session.kill();
+
+    let store = dir.recover().expect("the store recovers");
+    let frame = frame_of(&store, page(3)).expect("the page");
+    assert_eq!(frame.attached(name).map(<[u8]>::to_vec), Some(vec![9; 500]));
+    assert_eq!(store.report.pending_values, 1);
+    assert_eq!(store.values.named_held(), 1);
+    store.values.release_named(store.landed());
+    assert_eq!(store.values.named_held(), 0);
+}
+
+/// A pending value that the log names in a file the manifest does not name
+/// cannot be given its bytes.
+#[test]
+fn a_pending_value_that_the_log_names_in_no_file_is_refused() {
+    let dir = Dir::new();
+    let mut session = Session::begin(&dir, Model::default());
+    session.commit(&[insert((2, 1), b"a", inline(b"one"))]);
+    let file = FileId::new(9_999).expect("an id");
+    let source = ValuePointer::new(file, 64, 500).expect("a pointer");
+    commit_named(&mut session, source);
     session.kill();
 
     let error = refused(&dir);
@@ -430,7 +462,8 @@ fn a_pending_value_that_the_log_names_is_refused() {
     assert!(error.is_damage());
     assert_eq!(
         error.to_string(),
-        "a pending value of page 3 is named by the log and not carried in it"
+        "a pending value of page 3 is named by the log, and the value log does not have the \
+         value it names"
     );
 }
 

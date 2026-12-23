@@ -346,7 +346,7 @@ Damage:
 | `the log changes … pages that the table checkpoint has no image of and that no later commit freed or made again, page … among them` | the log changes pages that the store does not have | `lignin-store/src/recovery/error.rs` |
 | `the item at … makes a cell hold a value at offset … of value-log file …: …` | a cell names a value that the value log does not hold | `lignin-store/src/recovery/error.rs` |
 | `the reclaiming step at … frees page …, which is in use and does not hold what the step took out of it` | a logged reclaiming step does not fit its page | `lignin-store/src/recovery/error.rs` |
-| `a pending value of page … is named by the log and not carried in it` | the log names a value it does not hold | `lignin-store/src/recovery/error.rs` |
+| `a pending value of page … is named by the log, and the value log does not have the value it names` | the log names a value by a place in the value log, and the files the manifest names do not hold it there | `lignin-store/src/recovery/error.rs` |
 
 A place in the log is written `offset … of log file …`.
 

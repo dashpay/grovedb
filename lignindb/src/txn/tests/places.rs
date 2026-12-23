@@ -15,7 +15,10 @@ use lignin_format::tree_page::Side;
 use lignin_tree::node::{Lease, NodeHandle};
 
 use super::{
-    super::{frames::probe, pages::held},
+    super::{
+        frames::probe,
+        pages::{held, walked_off},
+    },
     load::whole,
     model::{self, records, value, OwnedSubtree},
     store::{Db, Outcome, Rng},
@@ -109,6 +112,7 @@ fn read_checked(world: &World<'_>, tx: &Tx<'_>, name: u8, key: &[u8]) -> (u64, b
 
 #[test]
 fn a_node_is_searched_for_once_under_a_lease() {
+    let _searched = walked_off::hold();
     let (db, versions) = Db::new(96);
     let mut world = World::new(&db, &versions);
     let mut rng = Rng::new(51);
@@ -145,6 +149,7 @@ fn a_node_is_searched_for_once_under_a_lease() {
 
 #[test]
 fn the_first_write_follows_what_was_read_before_it() {
+    let _searched = walked_off::hold();
     let (db, versions) = Db::new(96);
     let mut world = World::new(&db, &versions);
     let mut rng = Rng::new(52);
@@ -203,6 +208,7 @@ fn the_first_write_follows_what_was_read_before_it() {
 
 #[test]
 fn a_written_node_is_kept_from_the_first_search_for_it() {
+    let _searched = walked_off::hold();
     let (db, versions) = Db::new(96);
     let mut world = World::new(&db, &versions);
     let mut rng = Rng::new(53);
@@ -291,11 +297,14 @@ fn walk(world: &World<'_>, tx: &Tx<'_>, name: u8, key: &[u8]) -> Vec<(Vec<u8>, N
 }
 
 /// A node that was searched for, and whose place has ended since, is
-/// written by its key: a write carried a cell out of its page, as a split
-/// does and as a merge does, and did not put the node. The write that
-/// names it then searches for it, and keeps where it leaves it.
+/// written by its key: a write carried its cell out of its page, as a
+/// split does and as a merge does, and did not put the node. The write
+/// that names it then searches for it, and keeps where it leaves it. (A
+/// node that stayed in a page that another cell left keeps its place:
+/// `Frames::settle_places`.)
 #[test]
 fn a_write_of_a_node_whose_place_has_ended_keeps_the_new_place() {
+    let _searched = walked_off::hold();
     type Change = fn(&mut Items);
     let grow: Change = |items| {
         for index in 500..512 {
@@ -328,8 +337,20 @@ fn a_write_of_a_node_whose_place_has_ended_keeps_the_new_place() {
         // good: the write put them, or their handles are what they were.
         let left = items(&world, &tx, 1);
         let ended = |(key, now): &(Vec<u8>, NodeHandle)| {
-            found.get(key) != Some(now) && !applied.nodes.contains(now)
+            let carried = found.get(key).map(NodeHandle::address) != Some(now.address());
+            carried && !applied.nodes.contains(now)
         };
+        if seed == 57 {
+            // The merges carried no cell that the write did not put, and
+            // every other node stayed in its slot: each is read where its
+            // place says, with no search.
+            for key in left.keys() {
+                assert_eq!(read_checked(&world, &tx, 1, key), (0, true), "{key:?}");
+            }
+            world.check(&tx);
+            assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
+            continue;
+        }
         let way = (left.keys())
             .map(|key| walk(&world, &tx, 1, key))
             .find(|way| {
@@ -574,6 +595,7 @@ fn merk(name: u8) -> Subtree {
 
 #[test]
 fn a_told_place_spares_the_search_for_a_node_that_is_removed() {
+    let _searched = walked_off::hold();
     for framed in [true, false] {
         // The node is where its writer saw it: the removal looks for no
         // key. With no frames yet, the first write takes what was told
@@ -606,6 +628,7 @@ fn a_told_place_spares_the_search_for_a_node_that_is_removed() {
 /// searches once more.
 #[test]
 fn a_write_keeps_the_place_of_a_node_under_a_told_key() {
+    let _searched = walked_off::hold();
     for tell in [true, false] {
         let (db, versions) = Db::new(256);
         let mut world = World::new(&db, &versions);
@@ -639,6 +662,7 @@ fn a_write_keeps_the_place_of_a_node_under_a_told_key() {
 
 #[test]
 fn a_told_place_that_is_wrong_ends_as_the_search_ends() {
+    let _searched = walked_off::hold();
     // The cell of another node of the Merk: its key is another.
     let wrong = told_and_not(true, |world, tx, gone, tell| {
         let other = below_the_root(world, tx, 1, gone);
@@ -685,6 +709,7 @@ fn a_told_place_that_is_wrong_ends_as_the_search_ends() {
 
 #[test]
 fn a_told_place_ends_with_its_cell_and_with_its_lease() {
+    let _searched = walked_off::hold();
     // A cell leaves the page of the told cell before the removal: another
     // node of the page is removed. The place is good no more.
     let left = told_and_not(true, |world, tx, gone, tell| {
@@ -760,6 +785,7 @@ fn a_told_place_ends_with_its_cell_and_with_its_lease() {
 
 #[test]
 fn no_read_is_answered_from_a_told_place() {
+    let _searched = walked_off::hold();
     // The node is told and then read by its key: the read searches, as it
     // does with nothing told, and from then on the node is where the read
     // found it.
@@ -786,6 +812,7 @@ fn no_read_is_answered_from_a_told_place() {
 
 #[test]
 fn a_full_table_takes_no_told_place() {
+    let _searched = walked_off::hold();
     let full = told_and_not(true, |world, tx, gone, tell| {
         let handle = walked(world, tx, 1, gone);
         let mut absent = 0u32;
@@ -919,7 +946,9 @@ fn record(world: &World<'_>, tx: &Tx<'_>, name: u8, key: &[u8]) -> model::NodeRe
 /// A store whose Merk 1 has sixty nodes, with a transaction that has its
 /// frames, the root of the Merk, the node the root links on its left and
 /// a node that this one links: a branch of the tree, and a node of it.
-/// The two are read by their keys, which searches for them, and kept.
+/// The two are read by their keys, and kept. The walk to them showed
+/// every cell from the root to each, and no page changed since: the
+/// cells walked answer the reads with no search (`pages::Walked`).
 /// `test` is given the root's key, the branch's and that of the node
 /// below it.
 fn with_a_branch(seed: u64, test: impl for<'s> FnOnce(&World<'s>, &Tx<'s>, [Vec<u8>; 3])) {
@@ -934,7 +963,7 @@ fn with_a_branch(seed: u64, test: impl for<'s> FnOnce(&World<'s>, &Tx<'s>, [Vec<
     assert!(way.len() >= 3, "the least key is {} nodes down", way.len());
     let [top, branch, below] = [0, 1, 2].map(|at| way[at].0.clone());
     for key in [&branch, &below] {
-        assert_eq!(read_checked(&world, &tx, 1, key), (1, false));
+        assert_eq!(read_checked(&world, &tx, 1, key), (0, false));
         assert_eq!(read_checked(&world, &tx, 1, key), (0, true));
     }
     test(&world, &tx, [top, branch, below]);
@@ -1624,4 +1653,140 @@ fn a_written_node_past_the_last_cell_that_a_search_comes_to_is_in_no_tree() {
         assert_eq!(last.expect("the last node of the chain").lease(), lease);
         assert_eq!(read(tx, 1, &[200]), Some((b"last".to_vec(), None)));
     });
+}
+
+/// The nodes of the Merk `name` that a writer comes to from the root
+/// towards `key` by the links of the nodes, down to the node under the
+/// key or to one with no child on the side of the key.
+fn walk_towards(world: &World<'_>, tx: &Tx<'_>, name: u8, key: &[u8]) -> Vec<Vec<u8>> {
+    let shown = |view: Option<NodeView<'_>>| view.map(|view| (view.key().to_vec(), view.handle()));
+    let top = tx
+        .txn
+        .node(model::subtree(name), &root(world, tx, name), shown);
+    let (mut at, mut handle) = top.expect("a read").expect("the root");
+    let mut way = vec![at.clone()];
+    while at != key {
+        let side = match key < &at[..] {
+            true => Side::Left,
+            false => Side::Right,
+        };
+        let parent = handle.expect("a handle");
+        let child = tx.txn.child(model::subtree(name), parent, side, shown);
+        match child.expect("a read").expect("the handle is good") {
+            Some((key, next)) => (at, handle) = (key, next),
+            None => break,
+        }
+        way.push(at.clone());
+    }
+    way
+}
+
+/// A read by key that the cells a walk showed answer, while no page of
+/// the frames changed since, makes no search (`pages::Walked`): of a key
+/// that has no node and of one that has, each held to the search in this
+/// build. A write changes a page, and a read by key searches again.
+#[test]
+fn the_cells_a_walk_showed_answer_a_read_by_key_until_a_page_changes() {
+    let (db, versions) = Db::new(96);
+    let mut world = World::new(&db, &versions);
+    let mut rng = Rng::new(81);
+    fill(&mut world, &mut rng, 1, 60);
+    let tx = world.begin();
+    world.write(&tx, vec![put(model::unit(Column::Aux, 9), b"k", b"v")]);
+    let none = below_no_node(&world, &tx, 1);
+    let way = walk_towards(&world, &tx, 1, &none);
+    assert!(way.len() >= 3, "the key leads {} nodes down", way.len());
+    held::compared();
+    assert_eq!(read_checked(&world, &tx, 1, &none), (0, false));
+    assert_eq!(read_checked(&world, &tx, 1, &way[1]), (0, false));
+    let compared = held::compared();
+    assert_eq!((compared.kept, compared.absent), (1, 1));
+    let top = way[0].clone();
+    world.edit(&tx, 1, move |items| {
+        items.get_mut(&top).expect("the root").push(7);
+    });
+    assert_eq!(read_checked(&world, &tx, 1, &way[2]), (1, false));
+    world.check(&tx);
+}
+
+/// A transaction whose first read is of the version that the commit of
+/// the transaction before it published takes where that one saw its
+/// nodes by their keys (`Commits::take_handed`): a node that was searched
+/// for is where the place says, and a key that had no cell has none, with
+/// no search, each held to the search in this build. So on along the
+/// transactions that each read first the version the one before them
+/// published, also one that writes with no transaction. A transaction that
+/// wrote before such a version was published keeps its own table, and
+/// what its commit hands over is that.
+#[test]
+fn the_next_transaction_takes_the_places_of_the_commit_before_it() {
+    let (db, versions) = Db::new(96);
+    let mut world = World::new(&db, &versions);
+    let mut rng = Rng::new(91);
+    fill(&mut world, &mut rng, 1, 60);
+    fill(&mut world, &mut rng, 2, 60);
+    let tx = world.begin();
+    let there = below_the_root(&world, &tx, 1, b"");
+    let none = below_no_node(&world, &tx, 1);
+    world.write(&tx, vec![put(model::unit(Column::Aux, 9), b"k", b"v")]);
+    assert_eq!(read_checked(&world, &tx, 1, &there), (1, false));
+    assert_eq!(read_checked(&world, &tx, 1, &none), (1, false));
+    assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
+
+    let tx = world.begin();
+    held::compared();
+    assert_eq!(read_checked(&world, &tx, 1, &there), (0, true));
+    assert_eq!(read_checked(&world, &tx, 1, &none), (0, false));
+    let compared = held::compared();
+    assert_eq!((compared.kept, compared.absent), (1, 1));
+    world.write(&tx, vec![put(model::unit(Column::Aux, 9), b"k", b"w")]);
+    assert_eq!(read_checked(&world, &tx, 1, &there), (0, true));
+    assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
+
+    let other = below_the_root(&world, &world.begin(), 2, b"");
+    let outside = world.edit_outside(2, |items| drop(items.remove(&other)), &[]);
+    assert!(matches!(outside, Outcome::Committed(_)));
+    let tx = world.begin();
+    assert_eq!(read_checked(&world, &tx, 1, &there), (0, true));
+
+    let beside = world.begin();
+    world.write(&beside, vec![put(model::unit(Column::Aux, 8), b"j", b"v")]);
+    world.write(&tx, vec![put(model::unit(Column::Aux, 9), b"k", b"x")]);
+    assert!(matches!(
+        world.commit(tx, &[&beside]),
+        Outcome::Committed(_)
+    ));
+    assert!(matches!(world.commit(beside, &[]), Outcome::Committed(_)));
+    let tx = world.begin();
+    assert_eq!(read_checked(&world, &tx, 1, &there), (1, false));
+    world.check(&tx);
+}
+
+/// Before the first write, where the committed pages are read, the
+/// committed cells a walk showed under the transaction's lease answer a
+/// read by key as the frames' do, held to the search in this build. A
+/// commit of another gives the transaction a new lease at its next read,
+/// and the cells of the lease before answer nothing: the read searches.
+#[test]
+fn the_committed_cells_a_walk_showed_answer_a_read_by_key_under_their_lease() {
+    let (db, versions) = Db::new(96);
+    let mut world = World::new(&db, &versions);
+    let mut rng = Rng::new(83);
+    fill(&mut world, &mut rng, 1, 60);
+    fill(&mut world, &mut rng, 2, 60);
+    let tx = world.begin();
+    let none = below_no_node(&world, &tx, 1);
+    let way = walk_towards(&world, &tx, 1, &none);
+    assert!(way.len() >= 3, "the key leads {} nodes down", way.len());
+    held::compared();
+    assert_eq!(read_checked(&world, &tx, 1, &none), (0, false));
+    assert_eq!(read_checked(&world, &tx, 1, &way[1]), (0, false));
+    let compared = held::compared();
+    assert_eq!((compared.kept, compared.absent), (1, 1));
+
+    let other = below_the_root(&world, &tx, 2, b"");
+    let outside = world.edit_outside(2, |items| drop(items.remove(&other)), &[&tx]);
+    assert!(matches!(outside, Outcome::Committed(_)));
+    assert_eq!(read_checked(&world, &tx, 1, &way[2]), (1, false));
+    assert_eq!(world.commit(tx, &[]), Outcome::Empty);
 }

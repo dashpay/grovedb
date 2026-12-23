@@ -588,6 +588,7 @@ impl<'s> WriteBack<'s> {
         }
         drop(manifest);
         state.in_force = Some(named);
+        self.stores.values.release_named(covers);
         state.turned = false;
         count(&counters.checkpoints, 1);
         self.state.logged.store(0, Ordering::Relaxed);
@@ -617,7 +618,9 @@ impl<'s> WriteBack<'s> {
             .table_checkpoint()
             .is_some_and(|table| table.file() == info.file());
         if is_named {
+            let covers = named.covers;
             state.in_force = Some(named);
+            self.stores.values.release_named(covers);
             state.turned = false;
             count(&self.state.counters.checkpoints, 1);
         } else {
@@ -629,14 +632,13 @@ impl<'s> WriteBack<'s> {
         Ok(())
     }
 
-    /// A sync of the segment that write-back is filling failed. Its writer
-    /// is kept, so that every block of it stays readable, and no
-    /// checkpoint is installed in this session any more.
+    /// A sync of the segments failed. The writers of the two segments that
+    /// write-back is filling are kept, so that every block of them stays
+    /// readable, and no checkpoint is installed in this session any more.
     fn fail_segment(&self) {
         let mut files = lock(&self.state.files);
-        if let Some(writer) = files.segment.take() {
-            files.failed.push(writer);
-        }
+        let writers = [files.segment.take(), files.hot.take()];
+        files.failed.extend(writers.into_iter().flatten());
         count(&self.state.counters.segment_syncs_failed, 1);
         self.state.segments_failed.store(true, Ordering::Release);
     }
@@ -708,7 +710,7 @@ impl<'s> WriteBack<'s> {
                 born: newest.version,
             });
         }
-        let location = self.append_image(files, page)?;
+        let location = self.append_image(files, page, false)?;
         match table.consolidate(page, through, location) {
             Ok(version) => {
                 self.linked_image(files, page, version, location, true);

@@ -3,13 +3,14 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 use lignin_format::{
     delta::{Delta, DeltaRun, DeltaRunWriter},
-    tree_page::Side,
-    CellAddress, CommitVersion, PageId, PageSize,
+    tree_page::{CellValue, HashField, Side, TreeCell},
+    value_log::ValuePointer,
+    CellAddress, CommitVersion, PageId, PageSize, SlotId,
 };
 use lignin_store::{
     alloc::PageAllocator,
@@ -20,8 +21,10 @@ use lignin_store::{
 };
 use lignin_tree::{
     fragment::{FragmentError, PageMut, Pages},
+    mixing::Mixing,
     node::{
-        ChangeSink, Lease, NodeError, NodeHandle, NodePage, NodePageMut, NodeReader, PinnedNode,
+        ChangeSink, Lease, NodeError, NodeHandle, NodePage, NodePageMut, NodeReader, NodeRef,
+        PinnedNode,
     },
 };
 
@@ -144,6 +147,115 @@ fn search<P: NodePages>(
         // of the key: no node is under it.
         None => Ok(None),
         Some(_) => Err(TxnError::Damaged("a Merk deeper than any tree of nodes")),
+    }
+}
+
+/// The most cells [`Walked`] keeps, and the most bytes of their keys.
+const WALKED_CELLS: usize = 1 << 14;
+const WALKED_KEY_BYTES: usize = 1 << 20;
+
+/// The cells that tree pages showed a reader since the pages last changed:
+/// the key of each and the child it links on either side, as its cell had
+/// them. While nothing changed, a search by key from a root over these
+/// cells ([`Walked::find`]) comes to what [`find`] comes to over the
+/// pages, and reads no page.
+#[derive(Debug, Default)]
+pub(crate) struct Walked {
+    cells: HashMap<CellAddress, WalkedCell, Mixing>,
+    keys: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct WalkedCell {
+    key: (u32, u32),
+    links: [Option<CellAddress>; 2],
+}
+
+impl Walked {
+    /// Keeps the key and the links of the cell of `node`.
+    pub(crate) fn note(&mut self, node: &NodeRef<'_>) {
+        let address = node.address();
+        if self.cells.contains_key(&address) {
+            return;
+        }
+        let key = node.key();
+        if self.cells.len() >= WALKED_CELLS || self.keys.len() + key.len() > WALKED_KEY_BYTES {
+            self.forget();
+            if key.len() > WALKED_KEY_BYTES {
+                return;
+            }
+        }
+        let start = self.keys.len() as u32;
+        self.keys.extend_from_slice(key);
+        let links = [Side::Left, Side::Right].map(|side| node.link(side).map(|link| link.child));
+        let cell = WalkedCell {
+            key: (start, key.len() as u32),
+            links,
+        };
+        self.cells.insert(address, cell);
+    }
+
+    /// Forgets every cell.
+    pub(crate) fn forget(&mut self) {
+        if !self.cells.is_empty() {
+            self.cells.clear();
+            self.keys.clear();
+        }
+    }
+
+    /// What [`find`] answers of `key` from `root`, where every cell the
+    /// search comes to is one of these: the cell under the key, or none.
+    /// `None` where the search would come to another cell.
+    pub(crate) fn find(
+        &self,
+        root: Option<CellAddress>,
+        key: &[u8],
+    ) -> Option<Option<CellAddress>> {
+        #[cfg(test)]
+        if walked_off::OFF.get() {
+            return None;
+        }
+        let mut next = root;
+        for _ in 0..MAX_DEPTH {
+            let Some(address) = next else {
+                return Some(None);
+            };
+            let cell = self.cells.get(&address)?;
+            let (start, len) = (cell.key.0 as usize, cell.key.1 as usize);
+            next = match key.cmp(&self.keys[start..start + len]) {
+                Ordering::Equal => return Some(Some(address)),
+                Ordering::Less => cell.links[0],
+                Ordering::Greater => cell.links[1],
+            };
+        }
+        None
+    }
+}
+
+/// A switch for the tests of what the table of places spares
+/// (`txn::tests::places`): while it is held, the cells walked answer no
+/// search on this thread, and every read and write that the table does not
+/// answer searches.
+#[cfg(test)]
+pub(crate) mod walked_off {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static OFF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Holds the switch until the guard is dropped.
+    pub(crate) fn hold() -> Guard {
+        OFF.set(true);
+        Guard(())
+    }
+
+    pub(crate) struct Guard(());
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OFF.set(false);
+        }
     }
 }
 
@@ -372,20 +484,148 @@ pub(crate) fn follow<P: NodePages>(
 /// The sink of one private copy: every change the page took is put into
 /// the run of that page, which the commit writes to the log
 /// (`page-delta.md` PD1).
+///
+/// A record that gives a cell's field what an earlier record of the run
+/// gave it, with nothing in between that the field's bytes depend on, is
+/// written over the bytes of the earlier one instead of after the run: the
+/// run then takes the page to the same bytes with one record fewer. So it
+/// is for a hash ([`Merges::hashes`]) and for the place of a value out of
+/// line ([`Merges::places`]).
 struct RunSink<'r> {
     run: &'r mut Vec<u8>,
+    merges: &'r mut Merges,
+    /// The slots whose cells left the page.
+    removed: &'r mut Vec<SlotId>,
+}
+
+/// Where the fields that a later record of a run may still overwrite are
+/// in it ([`RunSink`]).
+#[derive(Debug, Default)]
+struct Merges {
+    /// The hash of the last hash record of each field of a cell, while no
+    /// later record set the link of that side or put, replaced or removed
+    /// the cell.
+    hashes: HashMap<(SlotId, HashField), usize, Mixing>,
+    /// The place of the value of a cell, in the last record that gave it a
+    /// value out of line, while no later record gave it a value in line or
+    /// removed it.
+    places: HashMap<SlotId, Place, Mixing>,
+}
+
+/// Where a run holds the place of a cell's value out of line.
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    /// In a value record: the 16 bytes of the place.
+    Record(usize),
+    /// In the cell of an insert or a replace record: the value's length and
+    /// the 12 bytes at the end of the cell.
+    Cell { len: usize, place: usize },
+}
+
+/// Bytes of a record before its fields: the kind and the slot
+/// (`page-delta.md` 2.2).
+const RECORD_HEADER_LEN: usize = 1 + SlotId::ENCODED_LEN;
+/// Bytes of a cell record before the cell: the header and the cell's
+/// length, a `u16`.
+const CELL_RECORD_HEADER_LEN: usize = RECORD_HEADER_LEN + 2;
+/// Where a cell holds the length of its value, a `u32` (`tree-page.md`
+/// 2.3). [`RunSink`] checks it against the length the cell decodes to.
+const CELL_VALUE_LEN_AT: usize = 4;
+/// Bytes of the place of a value out of line at the end of its cell, and
+/// in a value record.
+const CELL_PLACE_LEN: usize = TreeCell::VALUE_LOCATION_LEN;
+const RECORD_PLACE_LEN: usize = ValuePointer::ENCODED_LEN;
+
+impl Merges {
+    fn clear(&mut self) {
+        self.hashes.clear();
+        self.places.clear();
+    }
+
+    fn forget(&mut self, slot: SlotId) {
+        if !self.hashes.is_empty() {
+            for field in HashField::ALL {
+                self.hashes.remove(&(slot, field));
+            }
+        }
+        self.places.remove(&slot);
+    }
 }
 
 impl ChangeSink for RunSink<'_> {
     fn created(&mut self, page: PageId, departures: u64) {
         self.run.clear();
+        self.merges.clear();
         DeltaRunWriter::new(page, Some(departures), self.run);
     }
 
     fn changed(&mut self, _: PageId, change: &Delta<'_>) {
+        if let Delta::Remove { slot } = *change {
+            self.removed.push(slot);
+        }
+        let start = self.run.len();
+        match *change {
+            Delta::Hash { slot, field, hash } => {
+                if let Some(&at) = self.merges.hashes.get(&(slot, field)) {
+                    self.run[at..at + hash.len()].copy_from_slice(hash);
+                    return;
+                }
+                let at = start + change.encoded_len() - hash.len();
+                self.merges.hashes.insert((slot, field), at);
+            }
+            Delta::Insert { slot, .. } | Delta::Replace { slot, .. } | Delta::Remove { slot } => {
+                self.merges.forget(slot);
+            }
+            Delta::Link { slot, side, .. } => {
+                self.merges.hashes.remove(&(slot, HashField::Child(side)));
+            }
+            Delta::Value {
+                slot,
+                value: CellValue::Inline(_),
+            } => {
+                self.merges.places.remove(&slot);
+            }
+            _ => {}
+        }
         change
             .encode_into(self.run)
             .expect("a record that a page took is one a run takes");
+        match *change {
+            Delta::Insert { slot, cell } | Delta::Replace { slot, cell } => {
+                if cell.value_place().is_some() {
+                    let len = start + CELL_RECORD_HEADER_LEN + CELL_VALUE_LEN_AT;
+                    debug_assert_eq!(
+                        self.run[len..len + 4],
+                        cell.value_len().to_le_bytes(),
+                        "the length of the value is where the cell's layout has it"
+                    );
+                    let place = self.run.len() - CELL_PLACE_LEN;
+                    self.merges.places.insert(slot, Place::Cell { len, place });
+                }
+            }
+            Delta::Value {
+                slot,
+                value: CellValue::OutOfLine(_) | CellValue::Pending(_),
+            } => {
+                let new = start + RECORD_HEADER_LEN;
+                match self.merges.places.get(&slot) {
+                    Some(&Place::Record(at)) => {
+                        self.run.copy_within(new..new + RECORD_PLACE_LEN, at);
+                        self.run.truncate(start);
+                    }
+                    Some(&Place::Cell { len, place }) => {
+                        self.run.copy_within(new..new + CELL_PLACE_LEN, place);
+                        self.run
+                            .copy_within(new + CELL_PLACE_LEN..new + RECORD_PLACE_LEN, len);
+                        self.run.truncate(start);
+                    }
+                    None => {
+                        self.merges.places.insert(slot, Place::Record(new));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -400,6 +640,8 @@ pub(crate) struct TreeCopy<'s> {
     /// what it is, in the order they were made (`DeltaRun`). A copy that is
     /// as the page was has a run with no record.
     pub(crate) run: Vec<u8>,
+    /// What a later record may still overwrite in the run ([`RunSink`]).
+    merges: Merges,
 }
 
 impl TreeCopy<'_> {
@@ -445,6 +687,22 @@ pub(crate) struct TreePages<'s> {
     buffers: LoadBuffers,
     /// The counts of the store, if the pages were given them.
     stats: Option<&'s Stats>,
+    /// The cells shown since the pages last changed.
+    walked: Walked,
+    /// The pages made since they were last taken ([`Self::take_made`]).
+    made: Vec<PageId>,
+    /// The cells the writes took out of each page since this was last
+    /// taken ([`Self::take_departed`]).
+    departed: HashMap<PageId, Departed, Mixing>,
+}
+
+/// The cells that writes took out of one page: its count of departures
+/// before the first of them (`tree-page.md` TP7), and the slots that the
+/// cells left. Every other cell the page had then is in its slot still.
+#[derive(Debug)]
+pub(crate) struct Departed {
+    pub(crate) before: u64,
+    pub(crate) slots: Vec<SlotId>,
 }
 
 impl<'s> TreePages<'s> {
@@ -472,6 +730,9 @@ impl<'s> TreePages<'s> {
             behind_keys: HashSet::new(),
             buffers: LoadBuffers::new(),
             stats: None,
+            walked: Walked::default(),
+            made: Vec::new(),
+            departed: HashMap::default(),
         }
     }
 
@@ -490,7 +751,38 @@ impl<'s> TreePages<'s> {
     /// Reads and changes the pages under `lease` from here on: every
     /// handle that was issued under another has ended (PN8).
     pub(crate) fn set_lease(&mut self, lease: Lease) {
+        self.walked.forget();
+        self.departed.clear();
         self.lease = lease;
+    }
+
+    /// The cells these pages showed since they last changed.
+    pub(crate) fn walked(&self) -> &Walked {
+        &self.walked
+    }
+
+    /// Takes `walked` as the cells these pages showed: cells of the
+    /// committed pages they are laid over, shown under their lease, while
+    /// the pages have no copy yet.
+    pub(crate) fn adopt_walked(&mut self, walked: Walked) {
+        if self.copies.is_empty() && self.freed.is_empty() {
+            self.walked = walked;
+        }
+    }
+
+    /// The ids of the pages made since this was last asked, each under
+    /// which a page that a commit freed before can be made anew.
+    pub(crate) fn take_made(&mut self) -> std::vec::Drain<'_, PageId> {
+        self.made.drain(..)
+    }
+
+    /// The cells that the writes took out of their pages since this was
+    /// last asked, page by page.
+    pub(crate) fn take_departed(&mut self) -> Vec<(PageId, Departed)> {
+        match self.departed.is_empty() {
+            true => Vec::new(),
+            false => self.departed.drain().collect(),
+        }
     }
 
     /// How many private copies the transaction holds: of pages it changed,
@@ -535,6 +827,7 @@ impl<'s> TreePages<'s> {
                     frame,
                     created,
                     run,
+                    merges: Merges::default(),
                 },
             );
         }
@@ -549,6 +842,8 @@ impl<'s> TreePages<'s> {
     /// them fails: the first error is returned, what could not be given
     /// back stays, and a later call gives it back.
     pub(crate) fn discard(&mut self) -> Result<(), TxnError> {
+        self.walked.forget();
+        self.departed.clear();
         let mut result = Ok(());
         let mut keep = |error: TxnError| {
             if result.is_ok() {
@@ -647,15 +942,39 @@ impl TreePages<'_> {
         page: PageId,
         read: impl for<'p> FnOnce(NodePage<'p>, Option<&'p PageRef<'p>>) -> R,
     ) -> Result<R, TxnError> {
+        self.shown_walked(page, |page, committed, _| read(page, committed))
+    }
+
+    /// The node in the cell at `address`, as [`Self::shown`] shows its
+    /// page, which is kept among the cells walked ([`Walked`]).
+    pub(crate) fn shown_node<R>(
+        &mut self,
+        address: CellAddress,
+        read: impl for<'p> FnOnce(NodeRef<'p>, Option<&'p PageRef<'p>>) -> R,
+    ) -> Result<Option<R>, TxnError> {
+        self.shown_walked(address.page(), |page, committed, walked| {
+            let node = page.node(address.slot())?;
+            walked.note(&node);
+            Some(read(node, committed))
+        })
+    }
+
+    fn shown_walked<R>(
+        &mut self,
+        page: PageId,
+        read: impl for<'p> FnOnce(NodePage<'p>, Option<&'p PageRef<'p>>, &mut Walked) -> R,
+    ) -> Result<R, TxnError> {
         self.check_live(page)?;
         match self.copies.get(&page) {
             Some(copy) => {
                 let latch = copy.frame.read();
-                Ok(read(NodePage::open(&latch, self.lease)?, None))
+                let page = NodePage::open(&latch, self.lease)?;
+                Ok(read(page, None, &mut self.walked))
             }
             None => {
                 let frame = self.loader.get(page, self.at, &mut self.buffers)?;
-                Ok(read(NodePage::open(&frame, self.lease)?, Some(&frame)))
+                let page = NodePage::open(&frame, self.lease)?;
+                Ok(read(page, Some(&frame), &mut self.walked))
             }
         }
     }
@@ -687,8 +1006,12 @@ impl Pages for TreePages<'_> {
         // transaction's own copy: no page step is installed beside a
         // private copy (CL6), where a committed page that is only read can
         // lose the cells of a dropped Merk between the plan and the write.
-        self.copy(page).map_err(TxnError::into_pages)?;
-        self.page(page, read).map_err(TxnError::into_pages)
+        let lease = self.lease;
+        let copy = self.copy(page).map_err(TxnError::into_pages)?;
+        let latch = copy.frame.read();
+        let view =
+            NodePage::open(&latch, lease).map_err(|error| TxnError::from(error).into_pages())?;
+        Ok(read(view))
     }
 
     fn write<R>(
@@ -696,18 +1019,47 @@ impl Pages for TreePages<'_> {
         page: PageId,
         change: impl FnOnce(&mut PageMut<'_, '_>) -> Result<R, NodeError>,
     ) -> Result<R, FragmentError> {
+        self.walked.forget();
         let (size, lease) = (self.size, self.lease);
-        let copy = self.copy(page).map_err(TxnError::into_pages)?;
-        let mut latch = (copy.frame.write()).map_err(|error| TxnError::from(error).into_pages())?;
-        let mut sink = RunSink { run: &mut copy.run };
-        let sink: &mut dyn ChangeSink = &mut sink;
-        let mut open = NodePageMut::open(&mut latch, size, lease, sink)?;
-        Ok(change(&mut open)?)
+        let mut departed = std::mem::take(&mut self.departed);
+        let mut removed = Vec::new();
+        let written = (|| {
+            let copy = self.copy(page).map_err(TxnError::into_pages)?;
+            let mut latch =
+                (copy.frame.write()).map_err(|error| TxnError::from(error).into_pages())?;
+            let mut sink = RunSink {
+                run: &mut copy.run,
+                merges: &mut copy.merges,
+                removed: &mut removed,
+            };
+            let sink: &mut dyn ChangeSink = &mut sink;
+            let mut open = NodePageMut::open(&mut latch, size, lease, sink)?;
+            let before = open.view().departures();
+            Ok((change(&mut open), before))
+        })();
+        let (changed, before) = match written {
+            Ok(written) => written,
+            Err(error) => {
+                self.departed = departed;
+                return Err(error);
+            }
+        };
+        if !removed.is_empty() {
+            let out = departed.entry(page).or_insert_with(|| Departed {
+                before,
+                slots: Vec::new(),
+            });
+            out.slots.extend(removed);
+        }
+        self.departed = departed;
+        Ok(changed?)
     }
 
     fn create(&mut self) -> Result<PageId, FragmentError> {
+        self.walked.forget();
         let pages = |error: TxnError| error.into_pages();
         let page = self.ids.allocate().map_err(|error| pages(error.into()))?;
+        self.made.push(page);
         let frame = match self.pool.new_private(self.owner, page) {
             Ok(frame) => frame,
             Err(error) => {
@@ -723,11 +1075,17 @@ impl Pages for TreePages<'_> {
                 frame,
                 created,
                 run,
+                merges: Merges::default(),
             },
         );
         let copy = self.copies.get_mut(&page).expect("the copy was just made");
         let mut latch = (copy.frame.write()).map_err(|error| pages(error.into()))?;
-        let mut sink = RunSink { run: &mut copy.run };
+        let mut removed = Vec::new();
+        let mut sink = RunSink {
+            run: &mut copy.run,
+            merges: &mut copy.merges,
+            removed: &mut removed,
+        };
         let sink: &mut dyn ChangeSink = &mut sink;
         NodePageMut::create(&mut latch, self.size, page, self.lease, sink)?;
         Ok(page)
@@ -762,6 +1120,7 @@ impl Pages for TreePages<'_> {
     }
 
     fn free(&mut self, page: PageId) -> Result<(), FragmentError> {
+        self.walked.forget();
         let pages = |error: TxnError| error.into_pages();
         let pool = self.pool;
         let copy = self.copy(page).map_err(pages)?;
@@ -778,3 +1137,6 @@ impl Pages for TreePages<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
