@@ -19,7 +19,7 @@ A machine that is short of memory takes file cache back from every process, also
 
 - **The warm reads** (point get, point proof, 100 references) are measured with the state in tmpfs and are labelled **state in memory (tmpfs)**. Each engine's copy is charged to that engine's own memory limit, without swap, so neither can lose it. The limit is the same for both and holds the copy, the process and room to spare, and the table prints the most each engine held.
 - **What tmpfs leaves out.** It is not the file system of a node. A read of a file there passes no file system on disk and no cache that could miss, and a sync costs nothing. So these rows say what the engines do with a state that is in memory, and not how well either keeps it there.
-- **The check against disk.** The same rows are measured once with the state on disk, by the drop rule below, however few groups it leaves. Where the two ratios differ by more than their two floors together, nothing is scored until that is explained. Where no group is left, this document says that the check could not be made.
+- **The check against disk.** The same rows are measured once with the state on disk, by the drop rule below, however few groups it leaves. Where the two ratios differ by more than their two floors together, nothing is scored until that is explained. Where no group is left, this document says that the check could not be made. **It could not be made** on 23 December 2026: of 20 groups of each read none was left, on either engine. RocksDB made 3.6 reads of storage a point get, 12.6 a point proof and 648 a proof of 100 references, LigninDB 0.36, 1.3 and 188. Other runs of this task began just before that sitting and may have added to the shortage; an earlier sitting without them had read storage too, on RocksDB. So nothing here shows that the ratios in tmpfs are those of a warm state on disk.
 - **A transition, the whole block and the load** are measured on both. Their instructions and cycles may be those of tmpfs. A win in wall time has to hold on disk and on tmpfs; where the two verdicts differ, the row is not resolved. tmpfs alone wins none of them, since it hides what write-back and compaction do to a device.
 - **The commit's wall time, the checkpoint, the reopen, the cold reads and the state larger than memory** are measured on disk. For the last the shortage is part of the row: both engines have the same limit, the reads of storage and their bytes are printed, and a control shows what the machine took back by itself, so that the limit is the cause and not the neighbours.
 
@@ -30,6 +30,16 @@ A machine that is short of memory takes file cache back from every process, also
 - had an engine that held more than 0.9 of its memory limit. On tmpfs that is the peak of its cgroup. On disk it is the memory that cannot be taken back, since the peak there has file cache in it, and a loss of that cache shows as reads of storage.
 
 It is a rule of counts, and never of a ratio. The table gives the groups dropped for each engine.
+
+## The rows of whole runs
+
+The load, the bytes of long write phases, the size, the checkpoint, the reopen and the cold reads cannot be taken in short turns: a compaction that comes once in some dozens of turns decides the bytes of the turn it falls in. They are measured in three whole runs of both engines, each a run of `lignin-bench` with one engine behind the other, and read with `lignin-bench repeats`:
+
+- the row is the mean of the three ratios, with Student's 95% interval of that mean;
+- the noise floor is the most that two runs of one engine are apart, as a share of the smaller, the wider engine's;
+- the verdict is that of the rule below. There is no drift to void a row by, since a run is not in turns with another: what drifts between the runs is in the floor.
+
+The runs are refused as repeats where they differ in the workload or the method, or where the two engines of one do not end on the same root hash. Their times are of a loaded machine with the engines one behind the other, so the quick card does not show them.
 
 ## How a row is judged
 
