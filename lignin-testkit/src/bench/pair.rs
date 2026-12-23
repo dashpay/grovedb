@@ -404,6 +404,16 @@ pub fn order(group: usize) -> [usize; 4] {
     }
 }
 
+/// Whether the controls of the group `group` are the earlier turn over the
+/// later, and not the later over the earlier. Of four groups one of each
+/// order ([`order`]) is swapped, so a load that only grows moves a control
+/// to neither side; which one is drawn, so that work of an engine that comes
+/// in a cycle, as RocksDB's flushes do, falls in step with no pattern.
+fn swapped(group: usize) -> bool {
+    let first = Rng::derive(0x5A9, (group / 4) as u64, (group % 2) as u64).below(2) == 0;
+    first == (group % 4 < 2)
+}
+
 /// A process that serves turns.
 struct Server {
     child: Child,
@@ -630,7 +640,8 @@ pub struct PairedRow {
     /// The second engine over the first.
     pub ratio: Estimate,
     /// Each engine's two turns of a group, one over the other: the later
-    /// over the earlier in two groups, then the earlier over the later.
+    /// over the earlier in one half of the groups, the earlier over the
+    /// later in the other.
     pub controls: [Estimate; 2],
     /// Groups read.
     pub groups: usize,
@@ -801,10 +812,7 @@ impl Sitting {
             // The order is a palindrome: each engine's n-th turn stands
             // beside the other's n-th.
             ratios.push(vec![(second[0], first[0]), (second[1], first[1])]);
-            // The later turn over the earlier in two groups, the other way
-            // about in the next two, so that a load that only grows moves a
-            // control to neither side.
-            let swapped = group[0].group / 2 % 2;
+            let swapped = usize::from(swapped(group[0].group));
             controls[0].push(vec![(first[1 - swapped], first[swapped])]);
             controls[1].push(vec![(second[1 - swapped], second[swapped])]);
         }
@@ -1048,6 +1056,28 @@ mod tests {
         let row = wall(&sitting(12, 0.8, drift));
         assert!((row.ratio.ratio - 0.8).abs() < 0.01, "{row:?}");
         assert_eq!(row.verdict(), Verdict::Win);
+    }
+
+    /// The controls are swapped in half of the groups of each order, and in
+    /// no cycle: one of any length up to 24 groups finds as many swapped as
+    /// not, within what a draw gives.
+    #[test]
+    fn the_controls_are_swapped_evenly_and_in_no_cycle() {
+        for four in (0..400).step_by(4) {
+            assert_ne!(swapped(four), swapped(four + 2));
+            assert_ne!(swapped(four + 1), swapped(four + 3));
+        }
+        for cycle in 1..=24 {
+            for start in 0..cycle {
+                let of_cycle: Vec<bool> = (start..2_400).step_by(cycle).map(swapped).collect();
+                let share =
+                    of_cycle.iter().filter(|one| **one).count() as f64 / of_cycle.len() as f64;
+                assert!(
+                    (0.3..=0.7).contains(&share),
+                    "{cycle} from {start}: {share}"
+                );
+            }
+        }
     }
 
     #[test]

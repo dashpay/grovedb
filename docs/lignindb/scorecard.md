@@ -10,7 +10,7 @@ The machines are shared with other work, so no row divides a time of one sitting
 - **The engines take short turns**, one at a time: RocksDB, LigninDB, LigninDB, RocksDB, then the other way about. Four turns are a group.
 - **A turn ends when its own engine's background work is idle**, by what the engine tells of it. That wait is in no time row. The CPU of the engine's other threads in it, and what the process used between its turns, are in the row of the engine's CPU.
 - **A row is the median of the ratios** of turns side by side. Work that comes seldom and much at once (the CPU of every thread, the bytes logged and written) is the ratio of the sums instead. The 95% interval is from drawing whole groups again.
-- **The controls** are each engine against itself in the same rotation: the ratio of its two turns in a group.
+- **The controls** are each engine against itself in the same rotation: the ratio of its two turns in a group, the later over the earlier in half of the groups and the other way about in the rest. Which half is drawn and no pattern: RocksDB flushes about every fifth of its turns of a write phase, and a control that was swapped in a fixed cycle could fall in step with that.
 - **The drop rule** is given before the sitting. It reads the machine's load and steal and never a result, drops a group whole, and the table says how many it dropped.
 
 ## Where the state is
