@@ -192,10 +192,16 @@ impl NodeHandle {
         self.lease
     }
 
-    /// The same name under `lease`: for a holder that vouches that the
-    /// pages read under `lease` are the pages this handle was issued for,
-    /// as a transaction's are those of the commit before it, where no
-    /// commit came between.
+    /// The same name under `lease`.
+    ///
+    /// The lease is what ends a handle that its page no longer bears out
+    /// (`tree-page.md` TP7, section 8 item 9), so this is for the one holder
+    /// that vouches that the pages read under `lease` are, for this
+    /// handle's page, the pages the handle was issued for, with no page
+    /// made since under its id: the write transaction that takes over
+    /// where the commit before it saw its nodes (`lignindb::txn::places`).
+    /// Anyone else keeps the handle as it was issued.
+    #[doc(hidden)]
     pub const fn under(self, lease: Lease) -> Self {
         Self { lease, ..self }
     }
