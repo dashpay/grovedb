@@ -23,9 +23,9 @@
 //! turns in the group: its control, an unchanged build against itself in
 //! the same rotation. A row is the median of the ratios, or for work that
 //! comes seldom the ratio of the sums ([`Reading`]), with a 95% interval
-//! from resampling whole groups ([`Estimate`]). A row whose
-//! controls cannot tell a difference of the size the bar asks for is "not
-//! resolved" ([`Verdict`]).
+//! from resampling whole groups ([`Estimate`]). What
+//! the controls leave open is the row's noise floor, and no claim is made
+//! inside it ([`Verdict`]).
 //!
 //! **What is dropped.** [`DropRule`] is given before the sitting. It reads
 //! the machine and never a result, and a group is dropped whole, so both
@@ -49,7 +49,12 @@ use super::{
 use crate::workload::Rng;
 
 /// The bar of a row: the largest ratio to RocksDB that is clearly better.
+/// The rule that holds a row to it is that of `docs/lignindb/scorecard.md`.
 pub const BAR: f64 = 0.90;
+
+/// How far from 1 the whole interval of a control may lie: past it the row
+/// is void in its sitting.
+pub const DRIFT: f64 = 0.03;
 
 /// The resamplings behind an interval.
 const RESAMPLES: usize = 10_000;
@@ -501,43 +506,44 @@ impl Estimate {
         })
     }
 
-    /// Whether the interval holds 1.
-    fn holds_one(&self) -> bool {
-        self.low <= 1.0 && self.high >= 1.0
-    }
-
     /// The most the interval reaches from 1.
     fn reach(&self) -> f64 {
         (1.0 - self.low).abs().max((self.high - 1.0).abs())
     }
+
+    /// Whether the whole interval lies more than [`DRIFT`] from 1.
+    fn drifted(&self) -> bool {
+        self.low > 1.0 + DRIFT || self.high < 1.0 - DRIFT
+    }
 }
 
-/// Where a paired row stands against the bar.
+/// Where a paired row stands against the bar. The noise floor of the row
+/// ([`PairedRow::floor`]) is taken off every claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// At most [`BAR`], the whole interval below 1.
-    Clear,
-    /// Ahead of RocksDB with the whole interval and by more than the noise
-    /// floor, and over the bar.
+    /// The interval's upper bound and the floor together are at most
+    /// [`BAR`].
+    Win,
+    /// The two together are below 1, and over the bar.
     Ahead,
-    /// The interval holds 1, or the ratio is no further from 1 than the
-    /// noise floor.
-    Level,
-    /// The whole interval above 1, by more than the noise floor.
-    Behind,
-    /// A control's interval leaves 1 out or reaches further from it than the
-    /// bar is, or there are too few groups for an interval.
+    /// The interval's lower bound less the floor is above 1.
+    Loss,
+    /// None of these, or too few groups for an interval. This is no win.
     NotResolved,
+    /// The whole interval of a control lies more than [`DRIFT`] from 1: a
+    /// drift or an effect of the order, and no noise. The row says nothing
+    /// in this sitting, whatever its ratio.
+    Void,
 }
 
 impl std::fmt::Display for Verdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Verdict::Clear => "clear",
-            Verdict::Ahead => "ahead, over the bar",
-            Verdict::Level => "level",
-            Verdict::Behind => "behind",
+            Verdict::Win => "win",
+            Verdict::Ahead => "ahead, not clearly",
+            Verdict::Loss => "loss",
             Verdict::NotResolved => "not resolved",
+            Verdict::Void => "void: a control drifted",
         })
     }
 }
@@ -581,25 +587,27 @@ pub struct PairedRow {
 }
 
 impl PairedRow {
-    /// The noise floor: how far the wider control reaches from 1.
+    /// The noise floor: the largest distance from 1 of a bound of the two
+    /// controls' intervals.
     pub fn floor(&self) -> f64 {
         self.controls[0].reach().max(self.controls[1].reach())
     }
 
     /// The row against the bar.
     pub fn verdict(&self) -> Verdict {
-        let Estimate { ratio, low, .. } = self.ratio;
-        let controlled = self.controls.iter().all(Estimate::holds_one);
-        if self.groups < LEAST_GROUPS || !controlled || self.floor() > 1.0 - BAR {
+        let (Estimate { low, high, .. }, floor) = (self.ratio, self.floor());
+        if self.groups < LEAST_GROUPS {
             Verdict::NotResolved
-        } else if self.ratio.holds_one() || (ratio - 1.0).abs() <= self.floor() {
-            Verdict::Level
-        } else if low > 1.0 {
-            Verdict::Behind
-        } else if ratio <= BAR {
-            Verdict::Clear
-        } else {
+        } else if self.controls.iter().any(Estimate::drifted) {
+            Verdict::Void
+        } else if high + floor <= BAR {
+            Verdict::Win
+        } else if high + floor < 1.0 {
             Verdict::Ahead
+        } else if low - floor > 1.0 {
+            Verdict::Loss
+        } else {
+            Verdict::NotResolved
         }
     }
 }
@@ -907,32 +915,37 @@ mod tests {
         // Up to 2% a turn, in no step with the order of the turns.
         let small = |turn: usize| 1.0 + Rng::new(turn as u64).below(1_000) as f64 / 50_000.0;
         for (ratio, verdict, printed) in [
-            (0.5, Verdict::Clear, "clear"),
-            (0.94, Verdict::Ahead, "ahead, over the bar"),
-            (1.0, Verdict::Level, "level"),
-            (2.0, Verdict::Behind, "behind"),
+            (0.5, Verdict::Win, "win"),
+            (0.94, Verdict::Ahead, "ahead, not clearly"),
+            (1.0, Verdict::NotResolved, "not resolved"),
+            (2.0, Verdict::Loss, "loss"),
         ] {
             let row = wall(&sitting(12, ratio, small));
             assert_eq!(row.verdict(), verdict, "{row:?}");
             assert_eq!(row.verdict().to_string(), printed);
             assert!((row.ratio.ratio / ratio - 1.0).abs() < 0.03, "{row:?}");
-            assert!(row
-                .controls
-                .iter()
-                .all(|one| one.low <= 1.0 && one.high >= 1.0));
         }
-        // A difference inside the noise floor is none, whatever its interval.
-        let mut close = wall(&sitting(12, 1.0, small));
-        (close.ratio.ratio, close.ratio.low, close.ratio.high) = (0.995, 0.991, 0.999);
-        close.controls[0] = Estimate {
-            ratio: 1.0,
-            low: 0.992,
-            high: 1.006,
+        // Every bound of the rule, on each side of it.
+        let of = |low: f64, high: f64, control: (f64, f64)| {
+            let mut row = wall(&sitting(12, 1.0, |_| 1.0));
+            (row.ratio.low, row.ratio.high) = (low, high);
+            (row.controls[1].low, row.controls[1].high) = control;
+            (row.floor(), row.verdict())
         };
-        assert_eq!(close.verdict(), Verdict::Level);
-        // A control that is not 1 says that something else was measured.
-        close.controls[0].low = 1.001;
-        assert_eq!(close.verdict(), Verdict::NotResolved);
+        let wide = (0.984375, 1.125);
+        assert_eq!(of(0.5, 0.75, wide), (0.125, Verdict::Win));
+        assert_eq!(of(0.5, 0.78, wide), (0.125, Verdict::Ahead));
+        assert_eq!(of(0.5, 0.875, wide), (0.125, Verdict::NotResolved));
+        assert_eq!(of(1.125, 1.5, wide), (0.125, Verdict::NotResolved));
+        assert_eq!(of(1.25, 1.5, wide), (0.125, Verdict::Loss));
+        // The bound further from 1 is the floor, on either side.
+        assert_eq!(of(0.5, 0.75, (0.875, 1.0)), (0.125, Verdict::Win));
+        // A quiet control beside 1 is a floor; one that drifted voids a win.
+        assert_eq!(of(0.62, 0.64, (1.001, 1.011)).1, Verdict::Win);
+        assert_eq!(of(0.62, 0.64, (1.029, 1.05)).1, Verdict::Win);
+        assert_eq!(of(0.62, 0.64, (1.031, 1.05)).1, Verdict::Void);
+        assert_eq!(of(0.62, 0.64, (0.9, 0.969)).1, Verdict::Void);
+        assert_eq!(Verdict::Void.to_string(), "void: a control drifted");
         // Half the time, and nothing that can be said: too few groups, and
         // controls as wide as the difference.
         let few = wall(&sitting(LEAST_GROUPS - 1, 0.5, small));
@@ -940,7 +953,6 @@ mod tests {
         let wild = |turn: usize| [1.0, 3.0, 0.4, 1.7, 0.6][turn * 3 % 5];
         let noisy = wall(&sitting(12, 0.5, wild));
         assert_eq!(noisy.verdict(), Verdict::NotResolved, "{noisy:?}");
-        assert_eq!(noisy.verdict().to_string(), "not resolved");
     }
 
     /// A load that comes and goes over the sitting multiplies both engines'
@@ -950,7 +962,7 @@ mod tests {
         let drift = |turn: usize| 1.0 + turn as f64 / 48.0;
         let row = wall(&sitting(12, 0.8, drift));
         assert!((row.ratio.ratio - 0.8).abs() < 0.01, "{row:?}");
-        assert_eq!(row.verdict(), Verdict::Clear);
+        assert_eq!(row.verdict(), Verdict::Win);
     }
 
     #[test]
