@@ -196,6 +196,7 @@ pub struct PinnedPage<'r> {
 }
 
 impl<'r> PinnedPage<'r> {
+    #[inline]
     fn new(frame: PageRef<'r>, lease: Lease) -> Result<Self, NodeError> {
         let found = NodePage::open(&frame, lease)?.id();
         let expected = frame.page();
@@ -206,16 +207,19 @@ impl<'r> PinnedPage<'r> {
     }
 
     /// The nodes of the page.
+    #[inline]
     pub fn view(&self) -> NodePage<'_> {
         NodePage::open(&self.frame, self.lease).expect("a tree page, checked when it was pinned")
     }
 
     /// The page's id.
+    #[inline]
     pub fn id(&self) -> PageId {
         self.frame.page()
     }
 
     /// The commit that bore this page version.
+    #[inline]
     pub fn born(&self) -> CommitVersion {
         self.frame.born()
     }
@@ -229,6 +233,7 @@ impl<'r> PinnedPage<'r> {
     /// handle is no longer good here ([`NodePage::resolve`]): for a reader
     /// that went from node to node inside the page and hands on the one it
     /// ended at, without asking the pool again.
+    #[inline]
     pub fn into_node(self, handle: NodeHandle) -> Option<PinnedNode<'r>> {
         let (node, shape) = self.view().resolve_shaped(handle)?;
         let handle = node.handle();
@@ -254,6 +259,7 @@ pub struct PinnedNode<'r> {
 }
 
 impl<'r> PinnedNode<'r> {
+    #[inline]
     fn new(page: PinnedPage<'r>, slot: SlotId) -> Option<Self> {
         let (node, shape) = page.view().shaped_node(slot)?;
         let handle = node.handle();
@@ -265,6 +271,7 @@ impl<'r> PinnedNode<'r> {
     }
 
     /// The node.
+    #[inline]
     pub fn node(&self) -> NodeRef<'_> {
         NodeRef::of_shape(self.handle, self.page.frame(), self.shape)
     }
@@ -281,6 +288,7 @@ impl<'r> PinnedNode<'r> {
     }
 
     /// The node's page, still pinned, without the node.
+    #[inline]
     pub fn into_page(self) -> PinnedPage<'r> {
         self.page
     }

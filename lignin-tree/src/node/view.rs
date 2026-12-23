@@ -45,12 +45,14 @@ impl<'a> NodePage<'a> {
     }
 
     /// The page's id.
+    #[inline]
     pub const fn id(&self) -> PageId {
         self.page.id()
     }
 
     /// How many cells have left the page. A handle into the page is good
     /// while this is the count it was issued at.
+    #[inline]
     pub const fn departures(&self) -> u64 {
         self.page.departures()
     }
@@ -198,11 +200,13 @@ impl<'a> NodeRef<'a> {
 
     /// The node's name, to keep: good until a cell leaves the node's page or
     /// the lease ends.
+    #[inline]
     pub const fn handle(&self) -> NodeHandle {
         self.handle
     }
 
     /// Where the node's cell is.
+    #[inline]
     pub const fn address(&self) -> CellAddress {
         self.handle.address()
     }
@@ -221,6 +225,7 @@ impl<'a> NodeRef<'a> {
     }
 
     /// The length of the node's value, wherever the value is.
+    #[inline]
     pub const fn value_len(&self) -> u32 {
         self.cell.value_len()
     }
@@ -252,6 +257,7 @@ impl<'a> NodeRef<'a> {
     }
 
     /// Whether the node has a child on `side`.
+    #[inline]
     pub const fn has_link(&self, side: Side) -> bool {
         self.cell.has_link(side)
     }
@@ -278,6 +284,7 @@ impl<'a> NodeRef<'a> {
 
     /// The node's cell: its own bytes, as they go to another page when the
     /// cell is carried.
+    #[inline]
     pub const fn cell(&self) -> TreeCell<'a> {
         self.cell
     }

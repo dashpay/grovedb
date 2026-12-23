@@ -60,6 +60,7 @@ impl Side {
     /// Both sides, left first, which is the order of the links in a cell.
     pub const BOTH: [Self; 2] = [Self::Left, Self::Right];
 
+    #[inline]
     const fn flag(self) -> u8 {
         match self {
             Self::Left => 1 << 0,
@@ -195,6 +196,7 @@ impl<'a> CellValue<'a> {
     }
 
     /// What a cell stores for a value that is at `place`.
+    #[inline]
     pub const fn of_place(place: ValuePlace) -> Self {
         match place {
             ValuePlace::Placed(pointer) => Self::OutOfLine(pointer),
@@ -556,6 +558,7 @@ impl Layout {
         })
     }
 
+    #[inline]
     const fn link(&self, side: Side) -> Option<LinkAt> {
         self.links[side as usize]
     }
@@ -777,6 +780,7 @@ impl<'a> TreeCell<'a> {
     }
 
     /// The length of the node's value, wherever the value is.
+    #[inline]
     pub const fn value_len(&self) -> u32 {
         self.layout.value_len
     }
@@ -793,6 +797,7 @@ impl<'a> TreeCell<'a> {
 
     /// The pointer to the node's value, if the value is in the value log.
     /// `None` for a value in the cell and for a pending one.
+    #[inline]
     pub const fn value_pointer(&self) -> Option<ValuePointer> {
         match self.layout.place {
             Some(place) => place.pointer(),
@@ -810,6 +815,7 @@ impl<'a> TreeCell<'a> {
     }
 
     /// Where the node's value is, if it is not in the cell.
+    #[inline]
     pub const fn value_place(&self) -> Option<ValuePlace> {
         self.layout.place
     }
@@ -854,6 +860,7 @@ impl<'a> TreeCell<'a> {
     }
 
     /// Whether the cell is marked as the root of a fragment.
+    #[inline]
     pub const fn is_fragment_root(&self) -> bool {
         self.layout.flags & FRAGMENT_ROOT != 0
     }
@@ -878,6 +885,7 @@ impl<'a> TreeCell<'a> {
     }
 
     /// Whether the node has a child on a side.
+    #[inline]
     pub const fn has_link(&self, side: Side) -> bool {
         self.layout.link(side).is_some()
     }
