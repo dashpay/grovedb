@@ -97,6 +97,7 @@ impl<'a> NodePage<'a> {
 
     /// The key of the node in `slot` and its handle, as [`Self::node`]
     /// gives them, without reading the rest of the node's cell.
+    #[inline]
     pub(super) fn key_and_handle(&self, slot: SlotId) -> Option<(&'a [u8], NodeHandle)> {
         let key = self.page.cell_key(slot)?;
         let address = CellAddress::new(self.id(), slot);
@@ -104,12 +105,14 @@ impl<'a> NodePage<'a> {
     }
 
     /// As [`Self::node`], with the shape of the node's cell.
+    #[inline]
     pub(super) fn shaped_node(&self, slot: SlotId) -> Option<(NodeRef<'a>, CellShape)> {
         let (cell, shape) = self.page.shaped_cell(slot)?;
         Some((self.view(slot, cell), shape))
     }
 
     /// As [`Self::resolve`], with the shape of the node's cell.
+    #[inline]
     pub(super) fn resolve_shaped(&self, handle: NodeHandle) -> Option<(NodeRef<'a>, CellShape)> {
         let good = handle.lease() == self.lease
             && handle.page() == self.id()
@@ -185,6 +188,7 @@ pub struct NodeRef<'a> {
 impl<'a> NodeRef<'a> {
     /// The node `handle` names, whose cell `shape` was taken of in `page`,
     /// the bytes of the node's page version, which have not changed since.
+    #[inline]
     pub(super) fn of_shape(handle: NodeHandle, page: &'a [u8], shape: CellShape) -> Self {
         Self {
             handle,

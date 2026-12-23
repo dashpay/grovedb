@@ -458,6 +458,7 @@ pub struct CellShape {
 }
 
 impl CellShape {
+    #[inline]
     pub(super) const fn new(start: usize, cell: &TreeCell<'_>) -> Self {
         Self {
             start,
@@ -706,6 +707,7 @@ impl<'a> TreeCell<'a> {
     /// of the cell: the key [`Self::at_start`] gives of a cell that it
     /// takes, as every cell of a page that was decoded, or only changed
     /// through [`TreePageMut`](super::TreePageMut), is.
+    #[inline]
     pub(super) fn key_at_start(bytes: &'a [u8]) -> Option<&'a [u8]> {
         let &[flags, key_len, feature_len, hosted_count, ..] = bytes.first_chunk::<LINKS_AT>()?;
         let mut at = LINKS_AT;
@@ -721,6 +723,7 @@ impl<'a> TreeCell<'a> {
     }
 
     /// The cell `shape` was taken of, from the bytes of its page.
+    #[inline]
     pub(super) fn of_shape(page: &'a [u8], shape: CellShape) -> Self {
         let end = shape.start.saturating_add(shape.layout.end);
         Self {

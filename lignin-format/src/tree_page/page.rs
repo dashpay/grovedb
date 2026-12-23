@@ -414,6 +414,7 @@ impl<'a> TreePage<'a> {
     /// key of [`Self::cell`], read without the rest of the cell, of a page
     /// that was decoded or only changed through
     /// [`TreePageMut`](super::TreePageMut), whose cells all are cells.
+    #[inline]
     pub fn cell_key(&self, slot: SlotId) -> Option<&'a [u8]> {
         let index = slot.index();
         if index >= self.header.slot_count {
@@ -429,6 +430,7 @@ impl<'a> TreePage<'a> {
     }
 
     /// The cell in `slot` and its shape, or `None` if the slot is free.
+    #[inline]
     pub fn shaped_cell(&self, slot: SlotId) -> Option<(TreeCell<'a>, CellShape)> {
         self.shaped_cell_at(slot.index())
     }
@@ -438,10 +440,12 @@ impl<'a> TreePage<'a> {
     /// since. It is the cell that call gave, read without the slot and
     /// without parsing it again. On other bytes the cell's accessors stay
     /// in bounds and do not panic, but what they return is not meaningful.
+    #[inline]
     pub fn cell_of_shape(page: &'a [u8], shape: CellShape) -> TreeCell<'a> {
         TreeCell::of_shape(page, shape)
     }
 
+    #[inline]
     fn shaped_cell_at(&self, index: usize) -> Option<(TreeCell<'a>, CellShape)> {
         if index >= self.header.slot_count {
             return None;

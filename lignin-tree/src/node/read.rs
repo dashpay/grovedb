@@ -270,6 +270,7 @@ impl<'r> PinnedNode<'r> {
     }
 
     /// The node's name, to keep.
+    #[inline]
     pub const fn handle(&self) -> NodeHandle {
         self.handle
     }
