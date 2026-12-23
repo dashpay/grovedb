@@ -2,6 +2,7 @@ mod errors;
 pub(crate) mod grove;
 mod property;
 mod rules;
+mod still;
 mod values;
 
 use std::collections::{BTreeMap, HashMap};
@@ -71,7 +72,7 @@ enum Rec {
 
 /// The sink of the tests. It makes every record it is told on a copy of the
 /// page, so the copies are what the records alone give.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Shadow {
     size: PageSize,
     frames: BTreeMap<PageId, Vec<u8>>,
@@ -121,7 +122,7 @@ impl ChangeSink for Shadow {
 }
 
 /// Tree pages in memory, as one write scope has them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Mem {
     size: PageSize,
     lease: Lease,
@@ -250,7 +251,7 @@ impl Pages for Mem {
 }
 
 /// A value that is in the value log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Logged {
     owner: PageId,
     bytes: Vec<u8>,
@@ -259,7 +260,7 @@ struct Logged {
 
 /// The values of the tests: a value log that records the owner of each
 /// value, and the values a commit has not put there yet.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Log {
     logged: HashMap<ValuePointer, Logged>,
     /// The pending values by their id: the bytes, and the page that owns

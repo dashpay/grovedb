@@ -122,10 +122,44 @@ impl Run {
         }
     }
 
-    /// Writes nodes again as they are, under `layout`. The logical tree
-    /// must stay what it is, whatever the write carries.
+    /// A step of a grove that mostly stays as it is: a key gets a value of
+    /// the length it has, or its hashes are written again, and now and
+    /// then a key comes or goes.
+    fn update(&mut self) {
+        let dice = self.grove.rng.below(100);
+        match dice {
+            0..70 => {
+                if let Some((merk, key)) = self.key() {
+                    let len = self.grove.node(merk, &key).value.len();
+                    let seed = self.grove.rng.next();
+                    let value: Vec<u8> =
+                        (0..len).map(|index| (seed >> (index % 56)) as u8).collect();
+                    self.grove.put(merk, &key, &value);
+                }
+            }
+            70..90 => {
+                if let Some((merk, key)) = self.key() {
+                    self.grove.touch(merk, &key);
+                }
+            }
+            90..95 => self.insert(),
+            95..99 => {
+                if let Some((merk, key)) = self.key() {
+                    self.grove.delete(merk, &key);
+                }
+            }
+            _ => {
+                let Grove { log, mem, .. } = &mut self.grove;
+                log.write_back(mem);
+            }
+        }
+    }
+
+    /// Writes nodes again as they are, under `layout`, each by a plan. The
+    /// logical tree must stay what it is, whatever the write carries.
     fn reorganise(&mut self, layout: Layout, writes: usize) -> u64 {
         self.grove.fragments.set_layout(layout);
+        let planned = std::mem::replace(&mut self.grove.planned, true);
         let before = self.grove.logical();
         let carried = self.carried();
         for _ in 0..writes {
@@ -142,6 +176,7 @@ impl Run {
             before == self.grove.logical(),
             "the logical tree is what it was"
         );
+        self.grove.planned = planned;
         self.carried() - carried
     }
 }
@@ -364,6 +399,104 @@ fn placement(mem: &Mem) -> (usize, usize, usize, String) {
     (mem.frames.len(), cells, hosted, digest)
 }
 
+/// A write that is made in place carries nothing (`still`). Where the
+/// plan of such a write carries a cell, the same nodes written again by a
+/// plan carry one.
+#[test]
+fn a_planned_write_carries_where_a_write_in_place_left_a_carry() {
+    let (mut as_planned, mut put_off) = (0, 0);
+    for seed in 11..=14 {
+        let size = [PageSize::MIN, PageSize::new(16_384).expect("a page size")][seed as usize % 2];
+        let mut run = Run::new(size, seed);
+        for _ in 0..2600 {
+            run.step();
+            let Some((merk, key)) = run.key() else {
+                continue;
+            };
+            let before = run.grove.put_off;
+            let report = run.grove.touch(merk, &key);
+            if run.grove.put_off == before {
+                continue;
+            }
+            assert!(report.carried.is_empty() && report.left.is_empty());
+            run.grove.planned = true;
+            let report = run.grove.touch(merk, &key);
+            run.grove.planned = false;
+            assert!(
+                !report.carried.is_empty(),
+                "the planned write carries what the write in place left"
+            );
+        }
+        run.grove.check();
+        let counters = run.grove.fragments.counters();
+        assert_eq!(
+            counters.in_place as usize,
+            run.grove.as_planned + run.grove.put_off,
+            "every write in place was held to its plan"
+        );
+        as_planned += run.grove.as_planned;
+        put_off += run.grove.put_off;
+    }
+    println!("{as_planned} writes in place were what their plan makes, {put_off} left a carry");
+    assert!(
+        as_planned > 5000,
+        "writes in place were what their plan makes: {as_planned}"
+    );
+    assert!(put_off > 20, "writes in place left a carry: {put_off}");
+}
+
+/// A run of updates, with a key that comes or goes in about one write of
+/// ten, is made twice: with its writes in place where they can be (`still`),
+/// and with every write planned. The run in place ends with at most one
+/// page more, and with pages that are at most two points less full.
+#[test]
+fn a_run_of_updates_in_place_ends_with_at_most_one_page_more() {
+    for (seed, size) in [(31, 8192), (32, 16_384)] {
+        let size = PageSize::new(size).expect("a page size");
+        let mut ends = Vec::new();
+        for planned in [false, true] {
+            let mut run = Run::new(size, seed);
+            run.grove.planned = planned;
+            for _ in 0..2000 {
+                run.step();
+            }
+            for step in 0..8000 {
+                run.update();
+                if step % 2000 == 1999 {
+                    run.grove.check();
+                }
+            }
+            let grove = &run.grove;
+            let counters = *grove.fragments.counters();
+            println!(
+                "seed {seed}, planned {planned}: {} pages, fill {:.4}, largest fragment {}, \
+                 {} of {} writes in place, {} cells carried",
+                grove.mem.frames.len(),
+                grove.fill(),
+                grove.largest_fragment(),
+                counters.in_place,
+                counters.writes,
+                counters.carries.total().cells,
+            );
+            ends.push((grove.mem.frames.len(), grove.fill(), counters));
+        }
+        let [(pages, fill, counters), (planned_pages, planned_fill, planned)] = ends[..] else {
+            unreachable!("two runs");
+        };
+        assert_eq!(planned.in_place, 0);
+        assert!(
+            counters.in_place > 6000,
+            "most writes are made in place: {}",
+            counters.in_place
+        );
+        assert!(
+            pages <= planned_pages + 1 && fill > planned_fill - 0.02,
+            "{pages} pages filled to {fill:.4} in place, {planned_pages} to {planned_fill:.4} \
+             with every write planned"
+        );
+    }
+}
+
 /// The layout is a decision (`tree-layout.md`): seeded runs of writes
 /// under the proposed layout leave every cell in the page and the slot
 /// that are held here, with its links, the roots it hosts and the roots
@@ -371,6 +504,13 @@ fn placement(mem: &Mem) -> (usize, usize, usize, String) {
 /// layout alone passes this unchanged. One that moves a cell of these
 /// runs fails it, and whoever makes it decides the new layout and writes
 /// its digests here.
+///
+/// Each run is held twice. A write that keeps every cell where it is and
+/// as long as it is changes those cells in place and makes no plan
+/// (`still`), so it leaves a fragment that a planned write would have
+/// capped or absorbed for the next planned write: `HELD` is the layout of
+/// a run as a store makes it, and `PLANNED` that of the same run with
+/// every write planned.
 ///
 /// The pages are those of the test, in memory: nothing but a run's own
 /// steps changes them. The runs are of three page sizes, the size of a
@@ -386,6 +526,53 @@ fn seeded_runs_leave_every_cell_where_the_layout_was_decided() {
         (usize, usize, usize, &'static str),
     );
     const HELD: [Held; 5] = [
+        (
+            (20_261_124, 8192, 4000, false),
+            (
+                49,
+                1162,
+                46,
+                "1de2b3f66f56cb8498240b2a9b55a067bcb7a94338951341f2d7149e4b6b9d6e",
+            ),
+        ),
+        (
+            (20_261_125, 16_384, 6000, false),
+            (
+                35,
+                1743,
+                83,
+                "31c7525f56df1da34ceb619a4a658e3d01dc43b8b5d1702856d1fd0488dd4589",
+            ),
+        ),
+        (
+            (20_261_126, 32_768, 9000, false),
+            (
+                25,
+                2523,
+                119,
+                "799de81d7fbbb12d10118d43b522e70201c5d7e018d9b55a38be0faa72174304",
+            ),
+        ),
+        (
+            (20_261_127, 8192, 4000, true),
+            (
+                47,
+                1201,
+                65,
+                "f4bf9c5f1975286b4765d311d4f4ef86ce54d30186e4a4fce8dfe2f684bfaf09",
+            ),
+        ),
+        (
+            (20_261_128, 16_384, 6000, true),
+            (
+                35,
+                1720,
+                62,
+                "a9cefa5990ca6f61c4358683a2409a0da56290fb2388706c1df99221f31014cb",
+            ),
+        ),
+    ];
+    const PLANNED: [Held; 5] = [
         (
             (20_261_124, 8192, 4000, false),
             (
@@ -432,34 +619,40 @@ fn seeded_runs_leave_every_cell_where_the_layout_was_decided() {
             ),
         ),
     ];
-    let mut found = Vec::new();
-    for ((seed, size, steps, restate), _) in HELD {
-        let size = PageSize::new(size).expect("a page size");
-        let mut run = Run::new(size, seed);
-        run.grove.restate = restate;
-        for step in 0..steps {
-            run.step();
-            if step % 1000 == 999 {
-                run.grove.check();
+    for (planned, held) in [(false, HELD), (true, PLANNED)] {
+        let mut found = Vec::new();
+        for ((seed, size, steps, restate), _) in held {
+            let size = PageSize::new(size).expect("a page size");
+            let mut run = Run::new(size, seed);
+            run.grove.restate = restate;
+            run.grove.planned = planned;
+            for step in 0..steps {
+                run.step();
+                if step % 1000 == 999 {
+                    run.grove.check();
+                }
             }
+            run.grove.check();
+            let (pages, cells, hosted, digest) = placement(&run.grove.mem);
+            assert!(
+                pages > 12 && cells > 600 && hosted > 20,
+                "the run of {seed} spans pages and hosts Merks: {pages} pages, {cells} cells, \
+                 {hosted} hosted roots"
+            );
+            found.push((
+                (seed, size.get(), steps, restate),
+                (pages, cells, hosted, digest),
+            ));
         }
-        run.grove.check();
-        let (pages, cells, hosted, digest) = placement(&run.grove.mem);
-        assert!(
-            pages > 12 && cells > 600 && hosted > 20,
-            "the run of {seed} spans pages and hosts Merks: {pages} pages, {cells} cells, \
-             {hosted} hosted roots"
+        let found: Vec<_> = (found.iter())
+            .map(|(run, (pages, cells, hosted, digest))| {
+                (*run, (*pages, *cells, *hosted, &digest[..]))
+            })
+            .collect();
+        assert_eq!(
+            found, held,
+            "the layout of the tree pages is not the one that was decided (every write \
+             planned: {planned})"
         );
-        found.push((
-            (seed, size.get(), steps, restate),
-            (pages, cells, hosted, digest),
-        ));
     }
-    let found: Vec<_> = (found.iter())
-        .map(|(run, (pages, cells, hosted, digest))| (*run, (*pages, *cells, *hosted, &digest[..])))
-        .collect();
-    assert_eq!(
-        found, HELD,
-        "the layout of the tree pages is not the one that was decided"
-    );
 }

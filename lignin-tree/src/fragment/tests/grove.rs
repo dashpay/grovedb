@@ -51,6 +51,13 @@ pub(crate) struct Grove {
     pub mem: Mem,
     pub log: Log,
     pub fragments: Fragments,
+    /// Plans every write, also one that moves nothing.
+    pub planned: bool,
+    /// How many writes were made in place and left what their plan
+    /// leaves.
+    pub as_planned: usize,
+    /// How many writes were made in place whose plan carries a cell.
+    pub put_off: usize,
     pub rng: Rng,
     pub nodes: Vec<Node>,
     pub merks: Vec<Merk>,
@@ -122,6 +129,70 @@ pub(super) fn digest(parts: &[&[u8]]) -> Hash {
     hash
 }
 
+/// What the plan of a write made of copies of the pages, the values and
+/// the hints.
+struct Twin {
+    mem: Mem,
+    log: Log,
+    fragments: Fragments,
+    report: Result<Report, FragmentError>,
+}
+
+impl Twin {
+    /// Holds a write that was made in place, and reported `report`, to its
+    /// plan. Where the plan carries nothing, the write left what the plan
+    /// leaves: the pages, the records since `from`, the values, the hints
+    /// and the report. Returns whether that is so. Where it is not, the
+    /// plan carries a cell by L1 or by M1 and what follows from them
+    /// (`tree-layout.md`, sections 6 and 7), which the write in place
+    /// left to a later write.
+    fn holds(
+        self,
+        mem: &Mem,
+        log: &Log,
+        fragments: &Fragments,
+        from: usize,
+        report: &Report,
+    ) -> bool {
+        let planned = self
+            .report
+            .expect("the plan takes a write that was made in place");
+        if !planned.carried.is_empty() {
+            assert_eq!(
+                planned.carries[Cause::Delete],
+                Moves::default(),
+                "a write in place deletes nothing"
+            );
+            return false;
+        }
+        assert_eq!(*report, planned, "the report is the plan's");
+        assert!(mem.frames == self.mem.frames, "the pages are the plan's");
+        assert!(
+            mem.shadow.frames == self.mem.shadow.frames,
+            "the records give the pages of the plan"
+        );
+        assert_eq!(
+            mem.shadow.records[from..],
+            self.mem.shadow.records[from..],
+            "the records are the plan's"
+        );
+        assert!(
+            log.logged == self.log.logged && log.pending == self.log.pending,
+            "the values are the plan's"
+        );
+        assert_eq!(log.released, self.log.released);
+        assert_eq!(log.carried, self.log.carried);
+        for page in mem.frames.keys() {
+            assert_eq!(
+                fragments.hints().used(*page),
+                self.fragments.hints().used(*page),
+                "the hint of {page} is the plan's"
+            );
+        }
+        true
+    }
+}
+
 /// How a write names `node`: by its address, by its place in the write, or
 /// as what the cell names already.
 fn name(
@@ -149,6 +220,9 @@ impl Grove {
             mem: Mem::new(layout.page_size()),
             log: Log::default(),
             fragments: Fragments::new(layout),
+            planned: false,
+            as_planned: 0,
+            put_off: 0,
             rng: Rng(seed),
             nodes: Vec::new(),
             merks: vec![Merk {
@@ -825,7 +899,31 @@ impl Grove {
         self.mem.behind.extend(self.moved_from.take());
         let from = self.mem.shadow.records.len();
         let pages_before = self.mem.frames.len();
-        let report = match self.fragments.apply(&mut self.mem, &mut self.log, &write) {
+        let made_in_place = self.fragments.counters().in_place;
+        let twin = (!self.planned && self.mem.writes_left.is_none()).then(|| {
+            let (mut mem, mut log) = (self.mem.clone(), self.log.clone());
+            let mut fragments = self.fragments.clone();
+            let report = fragments.apply_planned(&mut mem, &mut log, &write);
+            Twin {
+                mem,
+                log,
+                fragments,
+                report,
+            }
+        });
+        let applied = match self.planned {
+            true => (self.fragments).apply_planned(&mut self.mem, &mut self.log, &write),
+            false => self.fragments.apply(&mut self.mem, &mut self.log, &write),
+        };
+        if let (Some(twin), Ok(report)) = (twin, &applied)
+            && self.fragments.counters().in_place > made_in_place
+        {
+            match twin.holds(&self.mem, &self.log, &self.fragments, from, report) {
+                true => self.as_planned += 1,
+                false => self.put_off += 1,
+            }
+        }
+        let report = match applied {
             Ok(report) => report,
             Err(error) => {
                 // A write that is refused leaves everything as it was.
