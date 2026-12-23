@@ -217,7 +217,9 @@ fn a_pass_asks_no_owner_of_a_value_that_a_change_released() {
     store.apply(&acquired(&pointers), 1);
     drop(hold);
     let dead: Vec<ValuePointer> = pointers.iter().copied().step_by(3).collect();
-    store.apply(&released(&dead), 2);
+    // Released last first, so that the pass finds them out of order.
+    store.apply(&released(&[dead[3], dead[2]]), 2);
+    store.apply(&released(&[dead[1], dead[0]]), 2);
     assert_eq!(live(&store.values, 1), Some(8));
 
     let owners = Asked(RefCell::new(Vec::new()));
@@ -294,15 +296,45 @@ fn a_release_lists_its_value_in_its_own_file_until_the_file_is_empty() {
     drop(hold);
 
     store.apply(&released(&twos[..3]), 2);
-    assert_eq!(store.values.released_listed(file_id(1)), 0);
-    assert_eq!(store.values.released_listed(file_id(2)), 3);
+    store.apply(&released(&ones[..1]), 2);
+    assert_eq!(store.values.released_listed(file_id(1)), (1, 4));
+    assert_eq!(store.values.released_listed(file_id(2)), (3, 4));
     store.apply(&released(&twos[3..]), 3);
     assert_eq!(live(&store.values, 2), Some(0));
     assert_eq!(
         store.values.released_listed(file_id(2)),
-        0,
+        (0, 1),
         "an empty file lists nothing"
     );
+    store.apply(&released(&ones[1..]), 4);
+    assert_eq!(store.values.released_listed(file_id(1)), (0, 0));
+}
+
+#[test]
+fn a_file_whose_count_is_found_wrong_lists_nothing() {
+    let mut store = Store::new();
+    let mut writer = store.writer();
+    let mut hold = ValueHold::new();
+    let pointers: Vec<ValuePointer> = [300, 80, 80, 80]
+        .into_iter()
+        .enumerate()
+        .map(|(at, len)| (writer.append(&mut hold, page(1), &bytes(len, at as u8))).unwrap())
+        .collect();
+    writer.finish().unwrap();
+    store.commit();
+    store.apply(&acquired(&pointers[1..]), 1);
+    drop(hold);
+    store.apply(&released(&pointers[3..]), 2);
+    assert_eq!(store.values.released_listed(file_id(1)), (1, 1));
+    // The first value was never acquired, and is longer than the two that
+    // are counted: its release finds the count wrong, and leaves one.
+    let wrong = store.values.apply(&released(&pointers[..1]), version(3));
+    assert!(
+        matches!(wrong, Err(ValueStoreError::Miscounted { .. })),
+        "{wrong:?}"
+    );
+    assert_eq!(live(&store.values, 1), Some(1));
+    assert_eq!(store.values.released_listed(file_id(1)), (0, 0));
 }
 
 #[test]
