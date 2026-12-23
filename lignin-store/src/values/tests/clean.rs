@@ -258,6 +258,8 @@ fn a_released_value_that_a_change_acquires_again_is_asked_for() {
     store.apply(&acquired(&pointers), 1);
     drop(hold);
     store.apply(&released(&pointers[..2]), 2);
+    // No change acquires a released pointer again: each value is acquired
+    // once, where it was appended. The list is kept right if one did.
     store.apply(&acquired(&pointers[1..2]), 3);
 
     let owners = Asked(RefCell::new(Vec::new()));
@@ -267,6 +269,87 @@ fn a_released_value_that_a_change_acquires_again_is_asked_for() {
         .unwrap();
     assert_eq!(owners.0.into_inner(), pointers[1..].to_vec());
     assert_eq!((cleaned.moved, cleaned.unowned, cleaned.live), (3, 1, 0));
+}
+
+#[test]
+fn a_release_lists_its_value_in_its_own_file_until_the_file_is_empty() {
+    let mut store = Store::new();
+    let mut first = store.writer();
+    let mut second = store.writer();
+    let mut hold = ValueHold::new();
+    let mut append = |writer: &mut ValueWriter, at: u32| {
+        (writer.append(
+            &mut hold,
+            page(1 + at % 2),
+            &bytes(50 + at as usize, at as u8),
+        ))
+        .unwrap()
+    };
+    let ones: Vec<ValuePointer> = (0..4).map(|at| append(&mut first, at)).collect();
+    let twos: Vec<ValuePointer> = (4..8).map(|at| append(&mut second, at)).collect();
+    first.finish().unwrap();
+    second.finish().unwrap();
+    store.commit();
+    store.apply(&acquired(&[ones.clone(), twos.clone()].concat()), 1);
+    drop(hold);
+
+    store.apply(&released(&twos[..3]), 2);
+    assert_eq!(store.values.released_listed(file_id(1)), 0);
+    assert_eq!(store.values.released_listed(file_id(2)), 3);
+    store.apply(&released(&twos[3..]), 3);
+    assert_eq!(live(&store.values, 2), Some(0));
+    assert_eq!(
+        store.values.released_listed(file_id(2)),
+        0,
+        "an empty file lists nothing"
+    );
+}
+
+#[test]
+fn a_value_released_while_a_pass_runs_is_asked_for() {
+    struct Late<'a> {
+        values: &'a ValueStore,
+        late: ValuePointer,
+        asked: RefCell<Vec<ValuePointer>>,
+    }
+    impl ValueOwners for Late<'_> {
+        type Found = ();
+        fn find(&self, _: PageId, pointer: ValuePointer) -> Result<Option<()>, OwnersError> {
+            if self.asked.borrow().is_empty() {
+                (self.values.apply(&released(&[self.late]), version(3))).unwrap();
+            }
+            self.asked.borrow_mut().push(pointer);
+            Ok((pointer != self.late).then_some(()))
+        }
+        fn rewrite(&self, step: PointerRewrite<'_>, (): ()) -> Result<Rewrite, OwnersError> {
+            Ok(Rewrite::Installed(step.install(version(3))))
+        }
+    }
+
+    let mut store = Store::new();
+    let mut writer = store.writer();
+    let mut cleaner = store.writer();
+    let mut hold = ValueHold::new();
+    let pointers: Vec<ValuePointer> = (0..5u32)
+        .map(|at| (writer.append(&mut hold, page(1), &bytes(70, at as u8))).unwrap())
+        .collect();
+    writer.finish().unwrap();
+    store.commit();
+    store.apply(&acquired(&pointers), 1);
+    drop(hold);
+    store.apply(&released(&pointers[..1]), 2);
+
+    let owners = Late {
+        values: &store.values,
+        late: pointers[4],
+        asked: RefCell::new(Vec::new()),
+    };
+    let cleaned = store
+        .values
+        .clean(file_id(1), &mut cleaner, &mut store.manifest, &owners)
+        .unwrap();
+    assert_eq!(owners.asked.into_inner(), pointers[1..].to_vec());
+    assert_eq!((cleaned.moved, cleaned.unowned, cleaned.live), (3, 2, 0));
 }
 
 #[test]

@@ -266,8 +266,9 @@ impl ValueStore {
     /// ([`ValueOwners::find`]). If not, it goes on to the next value. If
     /// so, it appends the value to `to` with the same back pointer. A value
     /// that a change of this session released, and none acquired again
-    /// since, is passed over without asking: no cell holds it, and the look
-    /// would load its owner's page for nothing.
+    /// before the pass began, is passed over without asking: no cell holds
+    /// it, and the look would load its owner's page for nothing, so neither
+    /// is that page read, nor an error of reading it reported, for it.
     ///
     /// `to` must be a writer of this store
     /// ([`ValueStoreError::WrongStore`]).
@@ -309,7 +310,8 @@ impl ValueStore {
         let mut walk = ValueWalk::new(source);
         while let Some(walked) = walk.next_walked()? {
             let (page, from) = (walked.value.owner(), walked.pointer);
-            if released.contains(&from.offset()) {
+            let offset = u32::try_from(from.offset());
+            if offset.is_ok_and(|offset| released.binary_search(&offset).is_ok()) {
                 copies.unowned += 1;
                 continue;
             }
