@@ -4828,3 +4828,59 @@ fn the_ledgers_add_up_to_what_was_written() {
         }
     });
 }
+
+/// The mix of sizes changes the bodies and nothing else of the stream, and
+/// draws the same bodies again for the same seed.
+#[test]
+fn documents_of_mixed_sizes_differ_in_their_bodies_alone() {
+    use lignin_testkit::workload::drive::Sizes;
+
+    let fixed = Documents {
+        documents: 2_000,
+        updates: 100,
+        ..Documents::default()
+    };
+    let mixed = Documents {
+        sizes: Sizes::Mixed,
+        ..fixed
+    };
+    let bodies = |config: Documents, seed: u64| -> (Vec<Vec<u8>>, Vec<usize>) {
+        let mut sizes = Vec::new();
+        let keys = config
+            .stream(seed)
+            .flat_map(|op| match op {
+                Op::Batch(ops) => ops,
+                _ => Vec::new(),
+            })
+            .map(|op| match op {
+                BatchOp::InsertOnly { key, element, .. }
+                | BatchOp::Replace { key, element, .. } => {
+                    if let Element::Item(body, _) = &element {
+                        sizes.push(body.len());
+                    }
+                    key
+                }
+                BatchOp::RefreshReference { key, .. } => key,
+                other => format!("{other:?}").into_bytes(),
+            })
+            .collect();
+        (keys, sizes)
+    };
+    let (keys, sizes) = bodies(mixed, 5);
+    let (fixed_keys, fixed_sizes) = bodies(fixed, 5);
+    assert_eq!(keys, fixed_keys);
+    assert_eq!(sizes.len(), fixed_sizes.len());
+    assert!(fixed_sizes.iter().all(|size| *size == 400));
+    assert!(sizes.iter().all(|size| (32..6_144).contains(size)));
+    // Each of the three classes is there, in about its share of 2,100.
+    let of =
+        |range: std::ops::Range<usize>| sizes.iter().filter(|size| range.contains(size)).count();
+    let classes = [of(32..128), of(128..1_024), of(1_024..6_144)];
+    assert_eq!(classes.iter().sum::<usize>(), sizes.len());
+    assert!(
+        classes[0] > 700 && classes[1] > 800 && classes[2] > 200,
+        "{classes:?}"
+    );
+    assert_eq!(bodies(mixed, 5).1, sizes);
+    assert_ne!(bodies(mixed, 6).1, sizes);
+}

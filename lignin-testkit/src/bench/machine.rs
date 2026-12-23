@@ -607,6 +607,36 @@ fn instructions_beside_more(text: &str) -> Option<u64> {
     (alone && named).then(|| parse_perf_csv(text)).flatten()
 }
 
+/// What a [`Perf`] counted while it was enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerfCounts {
+    /// `instructions:u`.
+    pub instructions: u64,
+    /// `cycles:u` and `cycles:k` together, where [`MORE_EVENTS`] names both.
+    pub cycles: Option<u64>,
+}
+
+/// The two events whose sum is a row's cycles: the thread's own and the
+/// kernel's for it.
+const CYCLES: [&str; 2] = ["cycles:u", "cycles:k"];
+
+/// The cycles of what `perf` printed (`text`) while it counted the events
+/// `more` beside the instructions: the sum of [`CYCLES`], where `more`
+/// names each of them and `text` has exactly one line of each, with a
+/// count. None otherwise, so that a part of the cycles is never taken for
+/// all of them.
+fn cycles_beside(more: &str, text: &str) -> Option<u64> {
+    CYCLES.into_iter().try_fold(0u64, |sum, event| {
+        more.split(',').find(|named| named.trim() == event)?;
+        let mut of_event = (text.lines()).filter(|line| line.split(',').nth(2) == Some(event));
+        let line = of_event.next()?;
+        if of_event.next().is_some() {
+            return None;
+        }
+        sum.checked_add(line.split(',').next()?.trim().parse().ok()?)
+    })
+}
+
 /// What is written to standard error for a counter that finished while
 /// [`MORE_EVENTS`] names events: a line `# counter NAME`, where `NAME` is
 /// the name of the counter's directory (`perf-load-apply`, `perf-probe`),
@@ -720,8 +750,8 @@ impl Perf {
         self.command("disable")
     }
 
-    /// Stops `perf` and returns the instructions counted while enabled.
-    pub fn finish(mut self) -> Option<u64> {
+    /// Stops `perf` and returns what it counted while enabled.
+    pub fn finish(mut self) -> Option<PerfCounts> {
         let stopped = Command::new("kill")
             .args(["-INT", &self.child.id().to_string()])
             .status()
@@ -734,12 +764,18 @@ impl Perf {
         let text = std::fs::read_to_string(&self.output).ok();
         let _ = std::fs::remove_dir_all(&self.dir);
         let text = text?;
-        if more_events().is_none() {
-            return parse_perf_csv(&text);
-        }
+        let Some(more) = more_events() else {
+            return parse_perf_csv(&text).map(|instructions| PerfCounts {
+                instructions,
+                cycles: None,
+            });
+        };
         let shown = counter_output(&self.dir, &text);
         let _ = std::io::stderr().write_all(shown.as_bytes());
-        instructions_beside_more(&text)
+        instructions_beside_more(&text).map(|instructions| PerfCounts {
+            instructions,
+            cycles: cycles_beside(&more, &text),
+        })
     }
 
     fn abandon(&mut self) {
@@ -970,6 +1006,23 @@ mod tests {
         assert_eq!(instructions_beside_more(""), None);
     }
 
+    /// The cycles of a row are the thread's own and the kernel's, or none:
+    /// never one of the two alone.
+    #[test]
+    fn the_cycles_are_both_counts_or_none() {
+        let both = "9,,instructions:u,1,100.00,,\n5,,cycles:u,1,100.00,,\n2,,cycles:k,1,100.00,,\n";
+        assert_eq!(cycles_beside("cycles:u,cycles:k", both), Some(7));
+        assert_eq!(
+            cycles_beside("cycles:k, task-clock ,cycles:u", both),
+            Some(7)
+        );
+        assert_eq!(cycles_beside("cycles:u", both), None);
+        let uncounted = "5,,cycles:u,1,100.00,,\n<not counted>,,cycles:k,0,0.00,,\n";
+        assert_eq!(cycles_beside("cycles:u,cycles:k", uncounted), None);
+        let twice = format!("{both}1,,cycles:u,1,100.00,,\n");
+        assert_eq!(cycles_beside("cycles:u,cycles:k", &twice), None);
+    }
+
     #[test]
     fn what_perf_printed_is_shown_under_the_counters_name() {
         let dir = Path::new("/scratch/perf-load-apply");
@@ -1193,7 +1246,7 @@ mod tests {
             sum = std::hint::black_box(sum.wrapping_add(n * n));
         }
         assert!(perf.disable());
-        let count = perf.finish().expect("perf counted");
+        let count = perf.finish().expect("perf counted").instructions;
         assert!(
             count > 1_000_000,
             "{count} instructions for a million steps"

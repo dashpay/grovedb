@@ -1,0 +1,941 @@
+//! Two engines measured in turns (`lignin-bench pair`), for a machine that
+//! other work shares.
+//!
+//! Each engine runs in a process of its own ([`worker`]), which the driver
+//! ([`drive`]) starts, in a cgroup of its own where the caller wraps the
+//! command, and which holds one database open for the whole sitting. The
+//! driver hands out short turns, one at a time: in the order R L L R, then
+//! L R R L, and so on, so that neither engine is always the first and a
+//! load that drifts falls on both. Four turns are a group.
+//!
+//! **How a turn ends.** A worker ends its turn by waiting until its own
+//! engine's background work is idle, and only then answers, so the other
+//! engine's turn begins with none of it left that the engine tells of. The
+//! wait is in no time row. Its CPU is in the turn's, as is that of every
+//! other thread of the process ([`Turn::process_cpu_us`]), and its length
+//! is [`Turn::drain_seconds`]. What a process ran between its turns is
+//! measured too ([`Turn::cpu_between_us`]): work that escaped the wait.
+//!
+//! **What is compared.** A group gives two ratios of LigninDB to RocksDB,
+//! each of two turns side by side, and for each engine one ratio of its two
+//! turns in the group: its control, an unchanged build against itself in
+//! the same rotation. A row is the median of the ratios, with a 95%
+//! interval from resampling whole groups ([`Estimate`]). A row whose
+//! controls cannot tell a difference of the size the bar asks for is "not
+//! resolved" ([`Verdict`]).
+//!
+//! **What is dropped.** [`DropRule`] is given before the sitting. It reads
+//! the machine and never a result, and a group is dropped whole, so both
+//! engines lose the same turns.
+
+use std::{
+    io::{BufRead, BufReader, Write as _},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::Instant,
+};
+
+use grovedb_version::version::GroveVersion;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    engine::Engine,
+    machine::{self, CpuClocks, StorageReads},
+    run::{self, Meter, OpenPhase, ReadKind, Reads, Settings},
+    BenchError,
+};
+use crate::workload::Rng;
+
+/// The bar of a row: the largest ratio to RocksDB that is clearly better.
+pub const BAR: f64 = 0.90;
+
+/// The resamplings behind an interval.
+const RESAMPLES: usize = 10_000;
+
+/// What the machine was doing over a turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Strain {
+    /// The one-minute load average at the turn's end over the logical CPUs.
+    pub load_per_cpu: Option<f64>,
+    /// The share of the turn in which some task waited for a CPU
+    /// (`/proc/pressure/cpu`, `some`).
+    pub cpu_pressure: Option<f64>,
+    /// The same of storage (`/proc/pressure/io`, `some`).
+    pub io_pressure: Option<f64>,
+    /// The share of the machine's CPU time that was stolen from it.
+    pub steal: Option<f64>,
+}
+
+/// One turn of one engine.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    /// The engine.
+    pub engine: String,
+    /// What the turn did: a write phase or a kind of read.
+    pub phase: String,
+    /// The group it is of, from 0, and its place in the group, 0 to 3.
+    pub group: usize,
+    /// Its place in the group, 0 to 3.
+    pub place: usize,
+    /// State transitions, or reads.
+    pub units: u64,
+    /// Blocks, 0 in a turn of reads.
+    pub blocks: u64,
+    /// Every sample of the applies of a block a transition, or of a read, µs.
+    pub unit_us: Vec<f64>,
+    /// Every commit of a block, µs.
+    pub commit_us: Vec<f64>,
+    /// Instructions and cycles of the measuring thread over the applies, or
+    /// the reads.
+    pub instructions: Option<u64>,
+    /// Its cycles there, the kernel's for it among them.
+    pub cycles: Option<u64>,
+    /// Its instructions over the commits.
+    pub commit_instructions: Option<u64>,
+    /// Its cycles there.
+    pub commit_cycles: Option<u64>,
+    /// CPU of the measuring thread over the applies and commits, or reads.
+    pub thread_cpu_us: Option<f64>,
+    /// CPU of every thread of the process from the turn's start to the end
+    /// of its wait, the harness's own work among them.
+    pub process_cpu_us: f64,
+    /// CPU the process used between the end of its last turn and the start
+    /// of this one, the harness's among it.
+    pub cpu_between_us: f64,
+    /// How long the process stood between those two, µs.
+    pub between_us: f64,
+    /// The wait for the background work at the turn's end.
+    pub drain_seconds: f64,
+    /// Bytes logged, and all bytes written, the wait's among them.
+    pub logged_bytes: u64,
+    /// Bytes the engine wrote: log, flush and compaction.
+    pub physical_bytes: u64,
+    /// The database directory at the turn's end.
+    pub size_bytes: u64,
+    /// What the system counted of the process's reads.
+    pub reads: StorageReads,
+    /// The machine meanwhile.
+    pub strain: Strain,
+}
+
+/// Readings of the machine whose difference over a turn is its [`Strain`].
+struct Machine {
+    at: Instant,
+    cpu_waited: Option<u64>,
+    io_waited: Option<u64>,
+    stat: Option<(u64, u64)>,
+}
+
+/// The `total` of the `some` line of a pressure file, µs.
+fn some_total(text: &str) -> Option<u64> {
+    let line = text.lines().find(|line| line.starts_with("some "))?;
+    line.rsplit_once("total=")?.1.trim().parse().ok()
+}
+
+/// The stolen and all CPU ticks of the first line of `/proc/stat`.
+fn stolen_of_all(text: &str) -> Option<(u64, u64)> {
+    let line = text.lines().next()?.strip_prefix("cpu ")?;
+    // The guest's times, the last two, are in the user's already.
+    let ticks: Vec<u64> = (line.split_whitespace().take(8))
+        .map(|field| field.parse().ok())
+        .collect::<Option<_>>()?;
+    Some((*ticks.get(7)?, ticks.iter().sum()))
+}
+
+impl Machine {
+    fn now() -> Machine {
+        let read = |path: &str| std::fs::read_to_string(path).ok();
+        Machine {
+            at: Instant::now(),
+            cpu_waited: read("/proc/pressure/cpu").and_then(|text| some_total(&text)),
+            io_waited: read("/proc/pressure/io").and_then(|text| some_total(&text)),
+            stat: read("/proc/stat").and_then(|text| stolen_of_all(&text)),
+        }
+    }
+
+    fn since(&self, earlier: &Machine) -> Strain {
+        let elapsed = self.at.duration_since(earlier.at).as_micros().max(1) as f64;
+        let share = |now: Option<u64>, then: Option<u64>| {
+            Some((now?.saturating_sub(then?) as f64 / elapsed).min(1.0))
+        };
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from) as f64;
+        Strain {
+            load_per_cpu: machine::load_average().map(|load| load[0] / cpus),
+            cpu_pressure: share(self.cpu_waited, earlier.cpu_waited),
+            io_pressure: share(self.io_waited, earlier.io_waited),
+            steal: self.stat.zip(earlier.stat).map(|(now, then)| {
+                let all = now.1.saturating_sub(then.1).max(1) as f64;
+                now.0.saturating_sub(then.0) as f64 / all
+            }),
+        }
+    }
+}
+
+/// The kind of read a phase name names, if it names one.
+fn read_kind(phase: &str) -> Option<ReadKind> {
+    [
+        ReadKind::Get,
+        ReadKind::PointProof,
+        ReadKind::ReferencesProof,
+    ]
+    .into_iter()
+    .find(|kind| kind.id() == phase)
+}
+
+/// Whether a phase of this name is a kind of read.
+pub fn is_read(phase: &str) -> bool {
+    read_kind(phase).is_some()
+}
+
+/// Serves turns of the engine `E` over a copy of its kept database: reads a
+/// line `PHASE UNITS` from `commands`, takes the turn, and writes its
+/// [`Turn`] as a line of JSON to `answers`, until `commands` ends. A line
+/// `ready` comes first. A phase that names a read makes that many reads;
+/// any other applies the next blocks of the stream until it has that many
+/// transitions, so the caller asks for the creates, the updates and the
+/// deletes in the numbers and the order of `settings`.
+pub fn worker<E: Engine>(
+    settings: &Settings,
+    grove_version: &GroveVersion,
+    commands: impl BufRead,
+    mut answers: impl std::io::Write,
+) -> Result<(), BenchError> {
+    let io = |error| BenchError::io("answering the driver", error);
+    run::over_a_copy::<E, _>(settings, |engine, stream| {
+        let mut reads = Reads::settled(settings)?;
+        run::warm_up(engine, &mut reads, settings, grove_version)?;
+        engine.wait_for_background()?;
+        writeln!(answers, "ready")
+            .and_then(|()| answers.flush())
+            .map_err(io)?;
+        let mut left = (CpuClocks::now(), Instant::now());
+        for line in commands.lines() {
+            let line = line.map_err(|error| BenchError::io("reading a turn", error))?;
+            let (phase, units) = (line.split_once(' '))
+                .and_then(|(phase, units)| Some((phase, units.trim().parse::<u64>().ok()?)))
+                .ok_or_else(|| BenchError::Check(format!("no turn: {line:?}")))?;
+            let (cpu, before) = (CpuClocks::now(), Machine::now());
+            let mut turn = Turn {
+                engine: E::NAME.to_string(),
+                phase: phase.to_string(),
+                units,
+                cpu_between_us: cpu.process.saturating_sub(left.0.process) as f64 / 1e3,
+                between_us: left.1.elapsed().as_secs_f64() * 1e6,
+                ..Turn::default()
+            };
+            let mut unit_meter = Meter::new(settings, &format!("{}-units", E::NAME));
+            let mut commit_meter = Meter::new(settings, &format!("{}-commits", E::NAME));
+            let mut open = OpenPhase::begin(engine, phase)?;
+            if let Some(kind) = read_kind(phase) {
+                let requests: Vec<_> = (0..units)
+                    .map(|_| kind.request(&mut reads, settings.documents))
+                    .collect();
+                let mark = unit_meter.start();
+                for request in &requests {
+                    let (elapsed, _) = request.make(engine, grove_version)?;
+                    turn.unit_us.push(elapsed.as_secs_f64() * 1e6);
+                }
+                unit_meter.stop(mark);
+            } else {
+                while open.totals.transitions < units {
+                    let meters = (&mut unit_meter, &mut commit_meter);
+                    open.block(engine, stream, meters, settings, grove_version)?;
+                }
+                turn.units = open.totals.transitions;
+            }
+            let (units, commits) = (unit_meter.finish(), commit_meter.finish());
+            let drained = Instant::now();
+            let done = open.finish(engine, units, commits)?;
+            turn.drain_seconds = drained.elapsed().as_secs_f64();
+            turn.blocks = done.totals.blocks;
+            if read_kind(phase).is_none() {
+                turn.unit_us = done.transition_us;
+                turn.commit_us = done.commit_ms.iter().map(|ms| ms * 1e3).collect();
+            }
+            turn.instructions = units.perf.map(|counts| counts.instructions);
+            turn.cycles = units.perf.and_then(|counts| counts.cycles);
+            turn.commit_instructions = commits.perf.map(|counts| counts.instructions);
+            turn.commit_cycles = commits.perf.and_then(|counts| counts.cycles);
+            turn.thread_cpu_us = (units.cpu_ns.zip(commits.cpu_ns))
+                .map(|(units, commits)| (units + commits) as f64 / 1e3);
+            turn.logged_bytes = done.totals.counters.log_bytes;
+            turn.physical_bytes = done.totals.counters.physical_bytes();
+            turn.size_bytes = done.size_at_end;
+            turn.reads = done.totals.storage_reads;
+            turn.strain = Machine::now().since(&before);
+            left = (CpuClocks::now(), Instant::now());
+            turn.process_cpu_us = left.0.process.saturating_sub(cpu.process) as f64 / 1e3;
+            let json = serde_json::to_string(&turn)
+                .map_err(|error| BenchError::Check(format!("writing a turn: {error}")))?;
+            writeln!(answers, "{json}")
+                .and_then(|()| answers.flush())
+                .map_err(io)?;
+        }
+        Ok(())
+    })
+}
+
+/// One phase of a sitting: `groups` groups of turns of `units` each.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    /// A write phase or a kind of read.
+    pub phase: String,
+    /// Transitions or reads a turn.
+    pub units: u64,
+    /// Groups of four turns.
+    pub groups: usize,
+}
+
+/// When a group is dropped, fixed before the sitting: where one of its turns
+/// ran while the machine was past a limit. No limit reads a result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DropRule {
+    /// The most load a CPU.
+    pub load_per_cpu: Option<f64>,
+    /// The most steal, as a share.
+    pub steal: Option<f64>,
+}
+
+impl DropRule {
+    fn drops(&self, turn: &Turn) -> bool {
+        let past = |value: Option<f64>, limit: Option<f64>| {
+            value.zip(limit).is_some_and(|(value, limit)| value > limit)
+        };
+        past(turn.strain.load_per_cpu, self.load_per_cpu) || past(turn.strain.steal, self.steal)
+    }
+}
+
+/// A sitting: what was asked, and every turn, the dropped ones among them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sitting {
+    /// The two engines, the one a ratio divides by first.
+    pub engines: [String; 2],
+    /// The phases in their order.
+    pub plan: Vec<Plan>,
+    /// The rule fixed before the first turn.
+    pub drop_rule: DropRule,
+    /// Every turn, in the order taken.
+    pub turns: Vec<Turn>,
+}
+
+/// Which of the two engines takes each turn of the group `group`.
+pub fn order(group: usize) -> [usize; 4] {
+    match group % 2 {
+        0 => [0, 1, 1, 0],
+        _ => [1, 0, 0, 1],
+    }
+}
+
+/// A process that serves turns.
+struct Server {
+    child: Child,
+    turns: Option<ChildStdin>,
+    answers: BufReader<ChildStdout>,
+}
+
+impl Server {
+    fn start(command: &[String]) -> Result<Server, BenchError> {
+        let (program, args) = (command.split_first())
+            .ok_or_else(|| BenchError::Check("a worker needs a command".to_string()))?;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| BenchError::io(format!("starting {program}"), error))?;
+        let (turns, answers) = (child.stdin.take(), child.stdout.take());
+        let answers = answers.ok_or_else(|| BenchError::Check("no answers".to_string()))?;
+        Ok(Server {
+            child,
+            turns,
+            answers: BufReader::new(answers),
+        })
+    }
+
+    fn line(&mut self) -> Result<String, BenchError> {
+        let mut line = String::new();
+        match self.answers.read_line(&mut line) {
+            Ok(0) => Err(BenchError::Check("a worker ended early".to_string())),
+            Ok(_) => Ok(line.trim_end().to_string()),
+            Err(error) => Err(BenchError::io("reading a worker's answer", error)),
+        }
+    }
+
+    fn turn(&mut self, phase: &str, units: u64) -> Result<Turn, BenchError> {
+        let turns = (self.turns.as_mut())
+            .ok_or_else(|| BenchError::Check("the worker was told to end".to_string()))?;
+        writeln!(turns, "{phase} {units}")
+            .map_err(|error| BenchError::io("asking for a turn", error))?;
+        let line = self.line()?;
+        serde_json::from_str(&line)
+            .map_err(|error| BenchError::Check(format!("a worker's answer {line:?}: {error}")))
+    }
+
+    fn end(mut self) -> Result<(), BenchError> {
+        self.turns = None;
+        let status = (self.child.wait()).map_err(|error| BenchError::io("a worker", error))?;
+        match status.success() {
+            true => Ok(()),
+            false => Err(BenchError::Check(format!("a worker ended with {status}"))),
+        }
+    }
+}
+
+impl Drop for Server {
+    /// A sitting that fails leaves no worker behind: its commands end.
+    fn drop(&mut self) {
+        self.turns = None;
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs a sitting over two workers, started with `commands`, and hands
+/// every turn to `seen` as it ends.
+pub fn drive(
+    engines: [String; 2],
+    commands: [Vec<String>; 2],
+    plan: Vec<Plan>,
+    drop_rule: DropRule,
+    mut seen: impl FnMut(&Turn) -> Result<(), BenchError>,
+) -> Result<Sitting, BenchError> {
+    let mut servers = [Server::start(&commands[0])?, Server::start(&commands[1])?];
+    for server in &mut servers {
+        let line = server.line()?;
+        if line != "ready" {
+            return Err(BenchError::Check(format!("a worker began with {line:?}")));
+        }
+    }
+    let mut turns = Vec::new();
+    for phase in &plan {
+        for group in 0..phase.groups {
+            for (place, engine) in order(group).into_iter().enumerate() {
+                let mut turn = servers[engine].turn(&phase.phase, phase.units)?;
+                if turn.engine != engines[engine] {
+                    let found = turn.engine;
+                    return Err(BenchError::Check(format!(
+                        "the worker of {} is of {found}",
+                        engines[engine]
+                    )));
+                }
+                (turn.group, turn.place) = (group, place);
+                seen(&turn)?;
+                turns.push(turn);
+            }
+        }
+    }
+    for server in servers {
+        server.end()?;
+    }
+    Ok(Sitting {
+        engines,
+        plan,
+        drop_rule,
+        turns,
+    })
+}
+
+/// A median of ratios and its 95% interval.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Estimate {
+    /// The median of the ratios.
+    pub ratio: f64,
+    /// The 2.5th percentile of the resampled medians.
+    pub low: f64,
+    /// The 97.5th.
+    pub high: f64,
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    match values.len() % 2 {
+        0 => (values[middle - 1] + values[middle]) / 2.0,
+        _ => values[middle],
+    }
+}
+
+impl Estimate {
+    /// The estimate of `groups`, the ratios of each group together: whole
+    /// groups are drawn again, since the ratios of one share its moment.
+    /// None for no ratio.
+    pub fn of(groups: &[Vec<f64>]) -> Option<Estimate> {
+        let mut all: Vec<f64> = groups.iter().flatten().copied().collect();
+        if all.is_empty() {
+            return None;
+        }
+        let ratio = median(&mut all);
+        let mut rng = Rng::new(0x9A12);
+        let mut medians: Vec<f64> = (0..RESAMPLES)
+            .map(|_| {
+                let mut drawn: Vec<f64> = (0..groups.len())
+                    .flat_map(|_| &groups[rng.below(groups.len() as u64) as usize])
+                    .copied()
+                    .collect();
+                median(&mut drawn)
+            })
+            .collect();
+        medians.sort_by(f64::total_cmp);
+        let at = |share: f64| medians[(share * (RESAMPLES - 1) as f64).round() as usize];
+        Some(Estimate {
+            ratio,
+            low: at(0.025),
+            high: at(0.975),
+        })
+    }
+
+    /// Whether the interval holds 1.
+    fn holds_one(&self) -> bool {
+        self.low <= 1.0 && self.high >= 1.0
+    }
+
+    /// The most the interval reaches from 1.
+    fn reach(&self) -> f64 {
+        (1.0 - self.low).abs().max((self.high - 1.0).abs())
+    }
+}
+
+/// Where a paired row stands against the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// At most [`BAR`], the whole interval below 1.
+    Clear,
+    /// Ahead of RocksDB with the whole interval and by more than the noise
+    /// floor, and over the bar.
+    Ahead,
+    /// The interval holds 1, or the ratio is no further from 1 than the
+    /// noise floor.
+    Level,
+    /// The whole interval above 1, by more than the noise floor.
+    Behind,
+    /// A control's interval leaves 1 out or reaches further from it than the
+    /// bar is, or there are too few groups for an interval.
+    NotResolved,
+}
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Verdict::Clear => "clear",
+            Verdict::Ahead => "ahead, over the bar",
+            Verdict::Level => "level",
+            Verdict::Behind => "behind",
+            Verdict::NotResolved => "not resolved",
+        })
+    }
+}
+
+/// The fewest groups an interval is read from.
+pub const LEAST_GROUPS: usize = 6;
+
+/// One row of a sitting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairedRow {
+    /// The phase.
+    pub phase: String,
+    /// The measure ([`MEASURES`]).
+    pub measure: &'static str,
+    /// The second engine over the first.
+    pub ratio: Estimate,
+    /// Each engine's two turns of a group, one over the other: the later
+    /// over the earlier in two groups, then the earlier over the later.
+    pub controls: [Estimate; 2],
+    /// Groups read.
+    pub groups: usize,
+    /// Groups the rule dropped.
+    pub dropped: usize,
+}
+
+impl PairedRow {
+    /// The noise floor: how far the wider control reaches from 1.
+    pub fn floor(&self) -> f64 {
+        self.controls[0].reach().max(self.controls[1].reach())
+    }
+
+    /// The row against the bar.
+    pub fn verdict(&self) -> Verdict {
+        let Estimate { ratio, low, .. } = self.ratio;
+        let controlled = self.controls.iter().all(Estimate::holds_one);
+        if self.groups < LEAST_GROUPS || !controlled || self.floor() > 1.0 - BAR {
+            Verdict::NotResolved
+        } else if self.ratio.holds_one() || (ratio - 1.0).abs() <= self.floor() {
+            Verdict::Level
+        } else if low > 1.0 {
+            Verdict::Behind
+        } else if ratio <= BAR {
+            Verdict::Clear
+        } else {
+            Verdict::Ahead
+        }
+    }
+}
+
+fn mean(values: &[f64]) -> Option<f64> {
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+}
+
+fn middle(values: &[f64]) -> Option<f64> {
+    (!values.is_empty()).then(|| median(&mut values.to_vec()))
+}
+
+/// A measure of a turn.
+type Measure = (&'static str, fn(&Turn) -> Option<f64>);
+
+/// What a turn is read for. The whole block is the sum of its applies and
+/// its commit, block by block.
+pub const MEASURES: &[Measure] = &[
+    ("wall, median", |turn| middle(&turn.unit_us)),
+    ("wall, mean", |turn| mean(&turn.unit_us)),
+    ("cycles", |turn| {
+        Some(turn.cycles? as f64 / turn.units as f64)
+    }),
+    ("instructions", |turn| {
+        Some(turn.instructions? as f64 / turn.units as f64)
+    }),
+    ("commit wall, median", |turn| middle(&turn.commit_us)),
+    ("commit cycles", |turn| {
+        (turn.blocks > 0).then_some(())?;
+        Some(turn.commit_cycles? as f64 / turn.blocks as f64)
+    }),
+    ("commit instructions", |turn| {
+        (turn.blocks > 0).then_some(())?;
+        Some(turn.commit_instructions? as f64 / turn.blocks as f64)
+    }),
+    ("whole block wall, median", |turn| {
+        (turn.blocks > 0).then_some(())?;
+        let applied = turn.units as f64 / turn.blocks as f64;
+        let blocks = turn.unit_us.iter().zip(&turn.commit_us);
+        middle(
+            &blocks
+                .map(|(unit, commit)| unit * applied + commit)
+                .collect::<Vec<_>>(),
+        )
+    }),
+    ("whole block cycles", |turn| {
+        (turn.blocks > 0).then_some(())?;
+        Some((turn.cycles? + turn.commit_cycles?) as f64 / turn.blocks as f64)
+    }),
+    ("CPU of all threads", |turn| {
+        Some(turn.process_cpu_us / turn.units as f64)
+    }),
+];
+
+impl Sitting {
+    /// The turns of `phase` by group, the groups the rule drops left out,
+    /// and how many it drops.
+    fn groups(&self, phase: &str) -> (Vec<Vec<&Turn>>, usize) {
+        let mut groups: Vec<Vec<&Turn>> = Vec::new();
+        for turn in self.turns.iter().filter(|turn| turn.phase == phase) {
+            if turn.group >= groups.len() {
+                groups.resize(turn.group + 1, Vec::new());
+            }
+            groups[turn.group].push(turn);
+        }
+        let all = groups.len();
+        groups.retain(|group| !group.iter().any(|turn| self.drop_rule.drops(turn)));
+        let dropped = all - groups.len();
+        (groups, dropped)
+    }
+
+    /// The row of `measure` in `phase`, or none where a turn lacks it.
+    pub fn row(&self, phase: &str, measure: &Measure) -> Option<PairedRow> {
+        let (groups, dropped) = self.groups(phase);
+        let mut ratios = Vec::new();
+        let mut controls = [Vec::new(), Vec::new()];
+        for group in &groups {
+            let mut of_engine = [Vec::new(), Vec::new()];
+            for turn in group {
+                let engine = self.engines.iter().position(|name| *name == turn.engine)?;
+                of_engine[engine].push((measure.1)(turn).filter(|value| *value > 0.0)?);
+            }
+            let [first, second] = of_engine;
+            if first.len() != 2 || second.len() != 2 {
+                return None;
+            }
+            // The order is a palindrome: each engine's n-th turn stands
+            // beside the other's n-th.
+            ratios.push(vec![second[0] / first[0], second[1] / first[1]]);
+            // The later turn over the earlier in two groups, the other way
+            // about in the next two, so that a load that only grows moves a
+            // control to neither side.
+            let swapped = group[0].group / 2 % 2;
+            controls[0].push(vec![first[1 - swapped] / first[swapped]]);
+            controls[1].push(vec![second[1 - swapped] / second[swapped]]);
+        }
+        Some(PairedRow {
+            phase: phase.to_string(),
+            measure: measure.0,
+            ratio: Estimate::of(&ratios)?,
+            controls: [Estimate::of(&controls[0])?, Estimate::of(&controls[1])?],
+            groups: groups.len(),
+            dropped,
+        })
+    }
+
+    /// Every row of every phase.
+    pub fn rows(&self) -> Vec<PairedRow> {
+        let phases = self.plan.iter().map(|phase| phase.phase.as_str());
+        phases
+            .flat_map(|phase| MEASURES.iter().filter_map(move |one| self.row(phase, one)))
+            .collect()
+    }
+
+    /// The CPU an engine's process used between its turns, over the time it
+    /// stood there: what escaped the wait at a turn's end.
+    pub fn leaked(&self, engine: &str) -> f64 {
+        let of_engine = || self.turns.iter().filter(|turn| turn.engine == engine);
+        let stood: f64 = of_engine().map(|turn| turn.between_us).sum();
+        of_engine().map(|turn| turn.cpu_between_us).sum::<f64>() / stood.max(1.0)
+    }
+}
+
+/// The rows of `sitting`, a line each, with what the machine was doing.
+pub fn table(sitting: &Sitting) -> String {
+    use std::fmt::Write as _;
+    let [first, second] = &sitting.engines;
+    let mut out = format!(
+        "{second} over {first}; bar {BAR}, 95% intervals; drop rule {:?}\n",
+        sitting.drop_rule
+    );
+    for engine in &sitting.engines {
+        let share = sitting.leaked(engine) * 100.0;
+        let _ = writeln!(out, "{engine}: {share:.2}% of a CPU between its turns");
+    }
+    let strain = |read: fn(&Strain) -> Option<f64>| {
+        let mut seen: Vec<f64> = (sitting.turns.iter())
+            .filter_map(|turn| read(&turn.strain))
+            .collect();
+        seen.sort_by(f64::total_cmp);
+        match (seen.first(), seen.last()) {
+            (Some(least), Some(most)) => {
+                format!("{least:.3} / {:.3} / {most:.3}", seen[seen.len() / 2])
+            }
+            _ => "not read".to_string(),
+        }
+    };
+    let _ = writeln!(
+        out,
+        "least / middle / most of a turn: load a CPU {}, CPU pressure {}, I/O pressure {}, steal {}",
+        strain(|one| one.load_per_cpu),
+        strain(|one| one.cpu_pressure),
+        strain(|one| one.io_pressure),
+        strain(|one| one.steal),
+    );
+    let _ = writeln!(
+        out,
+        "{:<18} {:<25} {:>6} {:>15} {:>15} {:>15} {:>6} {:>7} verdict",
+        "phase", "measure", "ratio", "interval", first, second, "floor", "groups"
+    );
+    let interval = |one: &Estimate| format!("{:.3} to {:.3}", one.low, one.high);
+    for row in sitting.rows() {
+        let _ = writeln!(
+            out,
+            "{:<18} {:<25} {:>6.3} {:>15} {:>15} {:>15} {:>6.3} {:>3} -{:<2} {}",
+            row.phase,
+            row.measure,
+            row.ratio.ratio,
+            interval(&row.ratio),
+            interval(&row.controls[0]),
+            interval(&row.controls[1]),
+            row.floor(),
+            row.groups,
+            row.dropped,
+            row.verdict(),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sitting of `groups` groups in which a unit takes RocksDB 100 µs and
+    /// LigninDB `ratio` times that, each turn times what `noise` gives for
+    /// its number.
+    fn sitting(groups: usize, ratio: f64, noise: impl Fn(usize) -> f64) -> Sitting {
+        let engines = ["rocksdb".to_string(), "lignindb".to_string()];
+        let mut turns = Vec::new();
+        for group in 0..groups {
+            for (place, engine) in order(group).into_iter().enumerate() {
+                let us = 100.0 * [1.0, ratio][engine] * noise(turns.len());
+                turns.push(Turn {
+                    engine: engines[engine].clone(),
+                    phase: "create".to_string(),
+                    group,
+                    place,
+                    units: 20,
+                    blocks: 1,
+                    unit_us: vec![us],
+                    commit_us: vec![us * 5.0],
+                    cycles: Some(us as u64 * 1_000),
+                    process_cpu_us: us,
+                    ..Turn::default()
+                });
+            }
+        }
+        Sitting {
+            engines,
+            plan: vec![Plan {
+                phase: "create".to_string(),
+                units: 20,
+                groups,
+            }],
+            drop_rule: DropRule::default(),
+            turns,
+        }
+    }
+
+    fn wall(sitting: &Sitting) -> PairedRow {
+        sitting.row("create", &MEASURES[0]).unwrap()
+    }
+
+    #[test]
+    fn a_row_stands_where_its_interval_and_its_controls_put_it() {
+        // Up to 2% a turn, in no step with the order of the turns.
+        let small = |turn: usize| 1.0 + Rng::new(turn as u64).below(1_000) as f64 / 50_000.0;
+        for (ratio, verdict, printed) in [
+            (0.5, Verdict::Clear, "clear"),
+            (0.94, Verdict::Ahead, "ahead, over the bar"),
+            (1.0, Verdict::Level, "level"),
+            (2.0, Verdict::Behind, "behind"),
+        ] {
+            let row = wall(&sitting(12, ratio, small));
+            assert_eq!(row.verdict(), verdict, "{row:?}");
+            assert_eq!(row.verdict().to_string(), printed);
+            assert!((row.ratio.ratio / ratio - 1.0).abs() < 0.03, "{row:?}");
+            assert!(row
+                .controls
+                .iter()
+                .all(|one| one.low <= 1.0 && one.high >= 1.0));
+        }
+        // A difference inside the noise floor is none, whatever its interval.
+        let mut close = wall(&sitting(12, 1.0, small));
+        (close.ratio.ratio, close.ratio.low, close.ratio.high) = (0.995, 0.991, 0.999);
+        close.controls[0] = Estimate {
+            ratio: 1.0,
+            low: 0.992,
+            high: 1.006,
+        };
+        assert_eq!(close.verdict(), Verdict::Level);
+        // A control that is not 1 says that something else was measured.
+        close.controls[0].low = 1.001;
+        assert_eq!(close.verdict(), Verdict::NotResolved);
+        // Half the time, and nothing that can be said: too few groups, and
+        // controls as wide as the difference.
+        let few = wall(&sitting(LEAST_GROUPS - 1, 0.5, small));
+        assert_eq!(few.verdict(), Verdict::NotResolved);
+        let wild = |turn: usize| [1.0, 3.0, 0.4, 1.7, 0.6][turn * 3 % 5];
+        let noisy = wall(&sitting(12, 0.5, wild));
+        assert_eq!(noisy.verdict(), Verdict::NotResolved, "{noisy:?}");
+        assert_eq!(noisy.verdict().to_string(), "not resolved");
+    }
+
+    /// A load that comes and goes over the sitting multiplies both engines'
+    /// turns, and the ratio of turns side by side stays.
+    #[test]
+    fn a_load_that_drifts_moves_no_ratio() {
+        let drift = |turn: usize| 1.0 + turn as f64 / 48.0;
+        let row = wall(&sitting(12, 0.8, drift));
+        assert!((row.ratio.ratio - 0.8).abs() < 0.01, "{row:?}");
+        assert_eq!(row.verdict(), Verdict::Clear);
+    }
+
+    #[test]
+    fn a_group_is_dropped_whole_by_the_machine_and_never_by_its_result() {
+        let mut all = sitting(12, 0.8, |_| 1.0);
+        all.drop_rule = DropRule {
+            load_per_cpu: Some(2.0),
+            steal: Some(0.1),
+        };
+        // A wild result under no strain stays.
+        all.turns[0].unit_us = vec![1e9];
+        all.turns[5].strain.load_per_cpu = Some(2.1);
+        all.turns[9].strain.steal = Some(0.2);
+        all.turns[13].strain.load_per_cpu = Some(2.0);
+        let row = wall(&all);
+        assert_eq!((row.groups, row.dropped), (10, 2));
+        assert!(table(&all).contains(" 10 -2 "), "{}", table(&all));
+    }
+
+    #[test]
+    fn the_whole_block_is_its_applies_and_its_commit() {
+        let row = |name: &str| {
+            let measure = MEASURES.iter().find(|one| one.0 == name).unwrap();
+            (measure.1)(&sitting(1, 1.0, |_| 1.0).turns[0])
+        };
+        assert_eq!(row("whole block wall, median"), Some(100.0 * 20.0 + 500.0));
+        assert_eq!(row("cycles"), Some(5_000.0));
+        // Counts that were not taken are no row, not a 0.
+        assert_eq!(row("instructions"), None);
+        assert_eq!(row("whole block cycles"), None);
+    }
+
+    #[test]
+    fn what_a_process_ran_between_its_turns_is_a_share_of_that_time() {
+        let mut all = sitting(1, 1.0, |_| 1.0);
+        for turn in &mut all.turns {
+            turn.between_us = 1_000.0;
+            turn.cpu_between_us = if turn.engine == "lignindb" {
+                250.0
+            } else {
+                0.0
+            };
+        }
+        assert_eq!((all.leaked("rocksdb"), all.leaked("lignindb")), (0.0, 0.25));
+        assert!(table(&all).contains("lignindb: 25.00% of a CPU between its turns"));
+    }
+
+    #[test]
+    fn the_strain_is_read_from_the_systems_files() {
+        let text = "some avg10=1.00 avg60=2.00 avg300=3.00 total=4567\nfull avg10=0.00 total=1\n";
+        assert_eq!(some_total(text), Some(4_567));
+        assert_eq!(some_total("full total=1"), None);
+        let stat = "cpu  10 1 5 100 4 0 0 30 7 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n";
+        assert_eq!(stolen_of_all(stat), Some((30, 150)));
+        assert_eq!(stolen_of_all("cpu 1 2"), None);
+        let earlier = Machine {
+            at: Instant::now(),
+            cpu_waited: Some(100),
+            io_waited: None,
+            stat: Some((10, 100)),
+        };
+        let later = Machine {
+            at: earlier.at + std::time::Duration::from_micros(1_000),
+            cpu_waited: Some(600),
+            io_waited: Some(5),
+            stat: Some((30, 200)),
+        };
+        let strain = later.since(&earlier);
+        assert_eq!(strain.cpu_pressure, Some(0.5));
+        assert_eq!(strain.io_pressure, None);
+        assert_eq!(strain.steal, Some(0.2));
+    }
+
+    #[test]
+    fn a_worker_that_does_not_serve_is_an_error() {
+        let shell = |script: &str| ["sh", "-c", script].map(str::to_string).to_vec();
+        let run = |first: &str, second: &str| {
+            let plan = vec![parse("create", 20, 1)];
+            let engines = ["rocksdb".to_string(), "lignindb".to_string()];
+            let commands = [shell(first), shell(second)];
+            drive(engines, commands, plan, DropRule::default(), |_| Ok(()))
+                .unwrap_err()
+                .to_string()
+        };
+        let idle = "echo ready; cat > /dev/null";
+        assert_eq!(run("exit 0", idle), "a worker ended early");
+        assert_eq!(run("echo what", idle), "a worker began with \"what\"");
+        assert!(run("echo ready; read a; echo no", idle).contains("a worker's answer \"no\""));
+        let other = serde_json::to_string(&Turn::default()).unwrap();
+        let other = format!("echo ready; read a; echo '{other}'; cat > /dev/null");
+        assert_eq!(run(&other, idle), "the worker of rocksdb is of ");
+        assert!(Server::start(&[]).is_err());
+    }
+
+    fn parse(phase: &str, units: u64, groups: usize) -> Plan {
+        Plan {
+            phase: phase.to_string(),
+            units,
+            groups,
+        }
+    }
+}

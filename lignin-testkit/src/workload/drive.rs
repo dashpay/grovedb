@@ -57,6 +57,8 @@ const DOMAIN_DOCUMENT_OWNER: u64 = 0xD0C3;
 const DOMAIN_DOCUMENT_BODY: u64 = 0xD0C4;
 const DOMAIN_DOCUMENT_UPDATE: u64 = 0xD0C5;
 const DOMAIN_DOCUMENT_READS: u64 = 0xD0C6;
+/// Beside the domain of the body whose size is drawn.
+const DOMAIN_DOCUMENT_SIZE: u64 = 0x512E_0000;
 const DOMAIN_IDENTITY: u64 = 0x1D00;
 const DOMAIN_BALANCES: u64 = 0xBA1A;
 const DOMAIN_BALANCE_READS: u64 = 0xBA1B;
@@ -180,8 +182,11 @@ pub struct Documents {
     pub documents: u64,
     /// How many distinct owners the documents are spread over.
     pub owners: u64,
-    /// The size of a document body in bytes.
+    /// The size of a document body in bytes, where `sizes` is
+    /// [`Sizes::Fixed`].
     pub document_size: u32,
+    /// How the sizes of the bodies are spread.
+    pub sizes: Sizes,
     /// How many state transitions make a block.
     pub transitions_per_block: u32,
     /// How many document replacements follow the creates.
@@ -193,12 +198,25 @@ pub struct Documents {
     pub reads_per_block: u32,
 }
 
+/// The sizes of the bodies of [`Documents`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sizes {
+    /// Every body has [`Documents::document_size`] bytes.
+    #[default]
+    Fixed,
+    /// Of twenty bodies, eight have 32 to 127 bytes, nine 128 to 1,023 and
+    /// three 1,024 to 6,143, drawn for each body of a document from a
+    /// generator of its own, so no other write of the stream changes.
+    Mixed,
+}
+
 impl Default for Documents {
     fn default() -> Self {
         Self {
             documents: 600,
             owners: 12,
             document_size: 400,
+            sizes: Sizes::Fixed,
             transitions_per_block: 20,
             updates: 120,
             deletes: 240,
@@ -216,6 +234,7 @@ impl Documents {
             documents: 1_000_000,
             owners: 10_000,
             document_size: 400,
+            sizes: Sizes::Fixed,
             transitions_per_block: 20,
             updates: 0,
             deletes: 0,
@@ -309,6 +328,23 @@ impl Documents {
             vec![QueryItem::RangeFull],
             Some(limit),
         )
+    }
+
+    /// The bytes of the body that `domain` and `index` name.
+    fn body(&self, seed: u64, domain: u64, index: u64) -> Vec<u8> {
+        let size = match self.sizes {
+            Sizes::Fixed => self.document_size,
+            Sizes::Mixed => {
+                let mut rng = Rng::derive(seed, DOMAIN_DOCUMENT_SIZE ^ domain, index);
+                let (least, span) = match rng.below(20) {
+                    0..8 => (32, 96),
+                    8..17 => (128, 896),
+                    _ => (1_024, 5_120),
+                };
+                least + rng.below(span) as u32
+            }
+        };
+        Rng::derive(seed, domain, index).bytes(size)
     }
 
     fn creation_epoch(&self, index: u64) -> u16 {
@@ -482,7 +518,7 @@ impl DocumentsSource {
         let id = config.document_id(seed, index);
         let owner_index = config.owner_of(seed, index);
         let owner = identity_id(seed, owner_index);
-        let body = Rng::derive(seed, DOMAIN_DOCUMENT_BODY, index).bytes(config.document_size);
+        let body = config.body(seed, DOMAIN_DOCUMENT_BODY, index);
         let mut ops = vec![batch::insert_only(
             &config.primary_path(seed),
             &id,
@@ -526,7 +562,7 @@ impl DocumentsSource {
         let id = config.document_id(seed, index);
         let owner_index = config.owner_of(seed, index);
         let owner = identity_id(seed, owner_index);
-        let body = Rng::derive(seed, DOMAIN_DOCUMENT_UPDATE, update).bytes(config.document_size);
+        let body = config.body(seed, DOMAIN_DOCUMENT_UPDATE, update);
         let (reference, max_hop, flags) = config.index_reference(seed, index);
         Op::Batch(vec![
             batch::replace(

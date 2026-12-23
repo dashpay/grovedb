@@ -9,6 +9,9 @@
 //! lignin-bench latency [options]      the commit of a block at a pace, on each engine
 //! lignin-bench latency-table REPORT.. the rows of latency reports, and their ranges
 //! lignin-bench score REPORT...        the rows of reports scored against the plan's table
+//! lignin-bench pair [options]         two engines in turns, for a machine that is shared
+//! lignin-bench pair-table SITTING...  the rows of sittings, from their raw turns
+//! lignin-bench turns [options]        one engine's process of a sitting (`pair` starts it)
 //! ```
 //!
 //! `run` options: `--out FILE` (default: standard output), `--scratch DIR`
@@ -20,6 +23,9 @@
 //! sizes of [`Settings`]: `--seed`, `--documents`, `--owners`, `--churn`, `--creates`,
 //! `--updates`, `--deletes`, `--point-reads`, `--reference-reads`,
 //! `--warmup-reads`, `--cold-reads`, `--checkpoints`, `--reopens`.
+//! `--sizes mixed` gives the documents bodies of a mix of sizes, and
+//! `--pause-ms N` lets that much time pass after every commit of a write
+//! phase, on every engine alike.
 //! `reads` takes the options of `run` and measures the point gets, the
 //! point proofs and the proofs of 100 references, as rows of the phase
 //! `settled`, over the databases that a
@@ -30,6 +36,14 @@
 //! with its `--set` settings: the rows of the phases `create`, `update`
 //! and `delete`. With `--keep` the copy stays, in `<engine>-writes` beside
 //! the kept database.
+//! `pair` takes the options of `writes` but the numbers of writes, which
+//! its plan gives: `--plan PHASE:UNITS:GROUPS` (repeatable, in order: the
+//! phases `churn`, `create`, `update`, `delete`, or a read, `point_get`,
+//! `point_query_proof`, `references_proof`), the drop rule fixed before
+//! the sitting (`--drop-load`, the most load a CPU, and `--drop-steal`),
+//! `--wrap "COMMAND ARGS"`, which each engine's process is started under
+//! (a memory limit, a list of CPUs), and `--binary ENGINE=PATH`, another
+//! build for one engine. See [`pair`].
 //! `compare` takes `--tolerance FRACTION` (default 0.10). The options of
 //! `latency` are those of [`latency`].
 
@@ -40,14 +54,18 @@ use grovedb_version::version::GroveVersion;
 use super::{
     compare,
     latency::{self, LatencyReport},
+    pair::{self, DropRule, Plan, Sitting},
     reads,
     report::{self, ratio},
     run, score, writes, BenchError, EngineChoice, Report, RowKind, RunOptions, Settings,
 };
 
+use crate::workload::drive::Sizes;
+
 const USAGE: &str = "usage: lignin-bench run [options] | reads [options] | writes [options] | \
                      table REPORT | compare FIRST SECOND [--tolerance F] | latency [options] | \
-                     latency-table REPORT... | score REPORT...";
+                     latency-table REPORT... | score REPORT... | pair [options] | \
+                     pair-table SITTING... | turns [options]";
 
 /// Runs the command with `args` (the program name excluded) and returns
 /// what it prints.
@@ -93,6 +111,26 @@ pub fn main_with(args: &[String]) -> Result<String, BenchError> {
             }
             Ok(out)
         }
+        "pair" => {
+            let (request, out) = parse_pair(rest)?;
+            paired(&request, &out)
+        }
+        "pair-table" if !rest.is_empty() => {
+            let mut out = String::new();
+            for path in rest {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|error| BenchError::io(format!("reading {path}"), error))?;
+                let sitting: Sitting = serde_json::from_str(&text)
+                    .map_err(|error| BenchError::Check(format!("{path}: {error}")))?;
+                let _ = writeln!(out, "{path}\n{}", pair::table(&sitting));
+            }
+            Ok(out)
+        }
+        "turns" => {
+            let (options, _) = parse_run(rest)?;
+            turns(&options)?;
+            Ok(String::new())
+        }
         "compare" => {
             let (paths, tolerance) = match rest {
                 [first, second] => ([first, second], 0.10),
@@ -132,6 +170,179 @@ pub fn main_with(args: &[String]) -> Result<String, BenchError> {
         }
         _ => Err(usage()),
     }
+}
+
+/// Serves one engine's turns over the standard streams.
+fn turns(options: &RunOptions) -> Result<(), BenchError> {
+    let [engine] = options.engines[..] else {
+        return Err(BenchError::Check(
+            "`turns` is of one engine: --engine NAME, once".to_string(),
+        ));
+    };
+    let (settings, version) = (options.settings.clone(), options.grove_version);
+    std::thread::Builder::new()
+        .name("lignin-turns".to_string())
+        .stack_size(super::STACK_BYTES)
+        .spawn(move || {
+            let (commands, answers) = (std::io::stdin().lock(), std::io::stdout().lock());
+            match engine {
+                EngineChoice::RocksDb => {
+                    pair::worker::<super::RocksDbEngine>(&settings, version, commands, answers)
+                }
+                #[cfg(grovedb_engine_seam)]
+                EngineChoice::LigninDb => {
+                    pair::worker::<super::LigninDbEngine>(&settings, version, commands, answers)
+                }
+            }
+        })
+        .map_err(|error| BenchError::io("starting the benchmark thread", error))?
+        .join()
+        .map_err(|_| BenchError::Check("the benchmark thread panicked".to_string()))?
+}
+
+/// What `pair` was asked.
+#[derive(Debug, PartialEq)]
+struct PairRequest {
+    plan: Vec<Plan>,
+    drop_rule: DropRule,
+    /// The command of each engine's process.
+    commands: [Vec<String>; 2],
+}
+
+/// The engines of a sitting: RocksDB, and the one held against it.
+const PAIR: [&str; 2] = ["rocksdb", "lignindb"];
+
+/// The write phases of a plan, in the order the stream has them, and the
+/// option that says how many transitions each has.
+const WRITES: [(&str, &str); 4] = [
+    ("churn", "--churn"),
+    ("create", "--creates"),
+    ("update", "--updates"),
+    ("delete", "--deletes"),
+];
+
+fn parse_plan(text: &str) -> Option<Plan> {
+    let [phase, units, groups] = text.split(':').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let known = WRITES.iter().any(|(name, _)| *name == phase) || pair::is_read(phase);
+    let (units, groups) = (units.parse().ok()?, groups.parse().ok()?);
+    (known && units > 0 && groups > 0).then(|| Plan {
+        phase: phase.to_string(),
+        units,
+        groups,
+    })
+}
+
+fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
+    let refused = |what: String| Err(BenchError::Check(what));
+    let own = std::env::current_exe()
+        .map_err(|error| BenchError::io("finding this program", error))?
+        .display()
+        .to_string();
+    let (mut plan, mut drop_rule) = (Vec::<Plan>::new(), DropRule::default());
+    let (mut binaries, mut wrap, mut out) = ([own.clone(), own], Vec::new(), None);
+    let (mut shared, mut of_lignindb) = (Vec::new(), Vec::new());
+    let mut args = args.iter().cloned();
+    while let Some(flag) = args.next() {
+        if flag == "--perf" || flag == "--keep" {
+            shared.push(flag);
+            continue;
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| BenchError::Check(format!("{flag} needs a value")))?;
+        match flag.as_str() {
+            "--out" => out = Some(PathBuf::from(value)),
+            "--plan" => plan.push(parse_plan(&value).ok_or_else(|| {
+                BenchError::Check(format!("--plan takes PHASE:UNITS:GROUPS, not {value:?}"))
+            })?),
+            "--drop-load" => drop_rule.load_per_cpu = Some(parse_number(&flag, &value)?),
+            "--drop-steal" => drop_rule.steal = Some(parse_number(&flag, &value)?),
+            "--wrap" => wrap = value.split_whitespace().map(str::to_string).collect(),
+            "--binary" => match value.split_once('=') {
+                Some((name, path)) if PAIR.contains(&name) => {
+                    binaries[usize::from(name == PAIR[1])] = path.to_string();
+                }
+                _ => return refused(format!("--binary takes ENGINE=PATH, not {value:?}")),
+            },
+            "--set" => of_lignindb.extend([flag, value]),
+            "--engine" => return refused("`pair` is of both engines".to_string()),
+            _ if WRITES.iter().any(|(_, option)| *option == flag) => {
+                return refused(format!("{flag}: the plan says how much is written"));
+            }
+            _ => shared.extend([flag, value]),
+        }
+    }
+    let Some(out) = out else {
+        return refused("`pair` needs --out FILE".to_string());
+    };
+    if plan.is_empty() {
+        return refused("`pair` needs --plan PHASE:UNITS:GROUPS".to_string());
+    }
+    let mut last = 0;
+    for (at, (name, option)) in WRITES.iter().enumerate() {
+        let mut of_phase = (0..plan.len()).filter(|index| plan[*index].phase == *name);
+        let (first, again) = (of_phase.next(), of_phase.next());
+        // A turn ends at a block's end, so a plan in whole blocks writes
+        // what it says; each engine has two turns of a group.
+        let total = first.map_or(0, |index| plan[index].units * 2 * plan[index].groups as u64);
+        if again.is_some() || first.is_some_and(|index| at > 0 && index < last) {
+            return refused("the write phases are churn, create, update, delete, once".to_string());
+        }
+        if first.is_some_and(|index| plan[index].units % 20 != 0) {
+            return refused(format!(
+                "{name}: a turn writes whole blocks of 20 transitions"
+            ));
+        }
+        last = first.unwrap_or(last);
+        shared.extend([option.to_string(), total.to_string()]);
+    }
+    let command = |engine: usize| {
+        let mut command = wrap.clone();
+        command.extend([&binaries[engine], "turns", "--engine", PAIR[engine]].map(str::to_string));
+        command.extend(shared.iter().cloned());
+        if engine == 1 {
+            command.extend(of_lignindb.iter().cloned());
+        }
+        command
+    };
+    let request = PairRequest {
+        plan,
+        drop_rule,
+        commands: [command(0), command(1)],
+    };
+    // What a worker would refuse is refused before any is started.
+    for command in &request.commands {
+        parse_run(&command[wrap.len() + 2..])?;
+    }
+    Ok((request, out))
+}
+
+/// Runs a sitting, keeping each turn in a file beside `out` as it ends, and
+/// returns its table.
+fn paired(request: &PairRequest, out: &std::path::Path) -> Result<String, BenchError> {
+    let io = |path: &std::path::Path| {
+        let context = format!("writing {}", path.display());
+        move |error| BenchError::io(context.clone(), error)
+    };
+    let raw_path = out.with_extension("turns.jsonl");
+    let mut raw = std::fs::File::create(&raw_path).map_err(io(&raw_path))?;
+    let json = |error| BenchError::Check(format!("writing a sitting: {error}"));
+    let sitting = pair::drive(
+        PAIR.map(str::to_string),
+        request.commands.clone(),
+        request.plan.clone(),
+        request.drop_rule,
+        |turn| {
+            let line = serde_json::to_string(turn).map_err(json)?;
+            std::io::Write::write_all(&mut raw, format!("{line}\n").as_bytes())
+                .map_err(io(&raw_path))
+        },
+    )?;
+    let text = serde_json::to_string(&sitting).map_err(json)?;
+    std::fs::write(out, text).map_err(io(out))?;
+    Ok(pair::table(&sitting))
 }
 
 fn read_report(path: &str) -> Result<Report, BenchError> {
@@ -180,6 +391,18 @@ pub fn parse_run(args: &[String]) -> Result<(RunOptions, Option<PathBuf>), Bench
                     "--seed" => settings.seed = parse_number(flag, value)?,
                     "--documents" => settings.documents = parse_number(flag, value)?,
                     "--owners" => settings.owners = parse_number(flag, value)?,
+                    "--pause-ms" => settings.pause_ms = parse_number(flag, value)?,
+                    "--sizes" => {
+                        settings.sizes = match value.as_str() {
+                            "fixed" => Sizes::Fixed,
+                            "mixed" => Sizes::Mixed,
+                            _ => {
+                                return Err(BenchError::Check(format!(
+                                    "--sizes takes fixed or mixed, not {value:?}"
+                                )))
+                            }
+                        }
+                    }
                     "--churn" => settings.churn = parse_number(flag, value)?,
                     "--creates" => settings.measured_creates = parse_number(flag, value)?,
                     "--updates" => settings.updates = parse_number(flag, value)?,
@@ -474,6 +697,7 @@ mod tests {
             ("--seed", "--seed needs a value"),
             ("--seed x", "--seed takes a number, not \"x\""),
             ("--engine sled", "no engine \"sled\""),
+            ("--sizes odd", "--sizes takes fixed or mixed, not \"odd\""),
             ("--frobnicate 1", "unknown option --frobnicate"),
             (
                 "--documents 30",
@@ -542,6 +766,72 @@ mod tests {
         assert_eq!(table(&[]).unwrap_err().to_string(), USAGE);
         let refused = table(&[&dir.path().join("none.json")]).unwrap_err();
         assert!(refused.to_string().contains("reading"), "{refused}");
+    }
+
+    #[test]
+    fn a_plan_gives_each_worker_the_writes_of_its_turns() {
+        let (request, out) = parse_pair(&args(
+            "--out s.json --scratch /s --plan churn:40:1 --plan create:100:3 --plan point_get:5:2 \
+             --drop-load 2.5 --drop-steal 0.1 --wrap taskset~-c~1 --binary lignindb=/b --perf",
+        ))
+        .unwrap();
+        assert_eq!(out, PathBuf::from("s.json"));
+        assert_eq!(request.plan.len(), 3);
+        assert_eq!(request.drop_rule.load_per_cpu, Some(2.5));
+        assert_eq!(request.drop_rule.steal, Some(0.1));
+        let lignindb = &request.commands[1];
+        assert_eq!(
+            lignindb[..5],
+            ["taskset~-c~1", "/b", "turns", "--engine", "lignindb"]
+        );
+        let (options, _) = parse_run(&lignindb[3..]).unwrap();
+        // Two turns of a group are an engine's.
+        assert_eq!(options.settings.churn, 80);
+        assert_eq!(options.settings.measured_creates, 600);
+        assert_eq!((options.settings.updates, options.settings.deletes), (0, 0));
+        assert!(options.settings.perf);
+        for (line, message) in [
+            ("--plan create:20:1", "`pair` needs --out FILE"),
+            ("--out s", "`pair` needs --plan PHASE:UNITS:GROUPS"),
+            ("--out s --plan", "--plan needs a value"),
+            (
+                "--out s --plan fly:1:1",
+                "--plan takes PHASE:UNITS:GROUPS, not \"fly:1:1\"",
+            ),
+            (
+                "--out s --plan create:20",
+                "--plan takes PHASE:UNITS:GROUPS, not \"create:20\"",
+            ),
+            (
+                "--out s --plan create:30:1",
+                "create: a turn writes whole blocks of 20 transitions",
+            ),
+            (
+                "--out s --plan update:20:1 --plan create:20:1",
+                "the write phases are churn, create, update, delete, once",
+            ),
+            (
+                "--out s --plan create:20:1 --creates 20",
+                "--creates: the plan says how much is written",
+            ),
+            ("--engine rocksdb", "`pair` is of both engines"),
+            (
+                "--binary sled=/b",
+                "--binary takes ENGINE=PATH, not \"sled=/b\"",
+            ),
+            (
+                "--out s --plan create:20:1 --frobnicate 1",
+                "unknown option --frobnicate",
+            ),
+        ] {
+            assert_eq!(parse_pair(&args(line)).unwrap_err().to_string(), message);
+        }
+        assert_eq!(
+            main_with(&args("turns --engine rocksdb --engine rocksdb"))
+                .unwrap_err()
+                .to_string(),
+            "`turns` is of one engine: --engine NAME, once"
+        );
     }
 
     #[test]

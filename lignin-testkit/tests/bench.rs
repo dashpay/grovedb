@@ -50,6 +50,7 @@ fn small(scratch: std::path::PathBuf) -> Settings {
         seed: 3,
         documents: 2_000,
         owners: 10,
+        sizes: Default::default(),
         churn: 0,
         measured_creates: 200,
         updates: 100,
@@ -63,6 +64,7 @@ fn small(scratch: std::path::PathBuf) -> Settings {
         perf,
         scratch,
         keep: false,
+        pause_ms: 0,
         engine: Default::default(),
     }
 }
@@ -1113,4 +1115,66 @@ fn a_run_of_lignindb_with_settings_splits_its_bytes() {
         "{table}"
     );
     assert!(table.contains("\nlignindb  load     segment_bytes_per_transition"));
+}
+
+/// A sitting over a kept database through the program itself: both engines
+/// serve every turn in a process of their own, write the same grove, and
+/// the table is made again from the raw turns.
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn a_sitting_takes_both_engines_in_turns() {
+    use lignin_testkit::bench::pair::{order, Sitting};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
+    let sizes = "--seed 3 --documents 1000 --owners 5 --warmup-reads 3";
+    let args =
+        |line: String| -> Vec<String> { line.split_whitespace().map(str::to_string).collect() };
+    cli::main_with(&args(format!(
+        "run --engine rocksdb --engine lignindb --keep --creates 0 --updates 0 --deletes 0 \
+         --point-reads 1 --reference-reads 1 --cold-reads 0 --checkpoints 0 --reopens 0 \
+         {sizes} --scratch {} --out {}",
+        scratch.display(),
+        dir.path().join("load.json").display(),
+    )))
+    .unwrap();
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
+        .args(args(format!(
+            "pair {sizes} --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
+             --set pace=block --scratch {} --out {}",
+            scratch.display(),
+            out.display()
+        )))
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let printed = String::from_utf8(ran.stdout).unwrap();
+    let sitting: Sitting = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let raw = std::fs::read_to_string(out.with_extension("turns.jsonl")).unwrap();
+    assert_eq!((sitting.turns.len(), raw.lines().count()), (16, 16));
+    for (index, turn) in sitting.turns.iter().enumerate() {
+        assert_eq!(turn.engine, sitting.engines[order(turn.group)[turn.place]]);
+        assert_eq!(turn.place, index % 4);
+        let blocks = turn.units / 20;
+        match turn.phase.as_str() {
+            "point_get" => assert_eq!((turn.unit_us.len(), turn.blocks), (4, 0)),
+            _ => {
+                assert_eq!((turn.unit_us.len() as u64, turn.blocks), (blocks, blocks));
+                assert_eq!(turn.commit_us.len() as u64, blocks);
+                assert!(turn.logged_bytes > 0 && turn.physical_bytes >= turn.logged_bytes);
+            }
+        }
+        assert!(turn.process_cpu_us > 0.0 && turn.size_bytes > 0);
+    }
+    let again = cli::main_with(&args(format!("pair-table {}", out.display()))).unwrap();
+    assert!(again.contains(&printed), "{again}\n{printed}");
+    assert!(printed.contains("not resolved"), "{printed}");
+    assert!(
+        !scratch.join("rocksdb-writes").exists(),
+        "each copy is removed"
+    );
 }

@@ -86,6 +86,7 @@ pub mod latency;
 #[cfg(grovedb_engine_seam)]
 pub mod lignindb;
 pub mod machine;
+pub mod pair;
 pub mod report;
 pub mod rocksdb;
 pub mod run;

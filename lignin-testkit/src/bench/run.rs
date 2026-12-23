@@ -26,7 +26,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use grovedb::{Element, GroveDb, PathQuery};
@@ -34,15 +34,19 @@ use grovedb_costs::OperationCost;
 use grovedb_version::version::GroveVersion;
 
 use super::{
-    engine::{timed, Block, Counters, Detail, Engine, EngineSettings, Space},
-    machine::{self, ColdMethod, CpuClocks, Perf, StorageReads},
+    engine::{timed, Block, Counters, Detail, Engine, EngineSettings, NodeAnatomy, Space},
+    machine::{self, ColdMethod, CpuClocks, Perf, PerfCounts, StorageReads},
     report::{
         ratio, recorded, DiskUsage, EngineReport, Method, PhaseTotals, Row, RowKind, Summary,
         WorkloadSpec,
     },
     BenchError,
 };
-use crate::workload::{drive::Documents, op::BatchOp, Op, Read, Rng, Stream, Workload, Write};
+use crate::workload::{
+    drive::{Documents, Sizes},
+    op::BatchOp,
+    Op, Read, Rng, Stream, Workload, Write,
+};
 
 const DOMAIN_BENCH_READS: u64 = 0xBE7C;
 const REFERENCES_PER_PROOF: u16 = 100;
@@ -56,6 +60,8 @@ pub struct Settings {
     pub documents: u64,
     /// Owners the documents are spread over.
     pub owners: u64,
+    /// The sizes of the documents' bodies.
+    pub sizes: Sizes,
     /// Documents created after the load and before the measured creates,
     /// as a write phase of its own (`churn`), so that the phases after it
     /// begin on a state that writes have already churned.
@@ -86,6 +92,10 @@ pub struct Settings {
     pub scratch: PathBuf,
     /// Keep the databases.
     pub keep: bool,
+    /// The shortest time between the commit of a block and the next block
+    /// of a write phase, in milliseconds, outside every timed region and
+    /// the same for every engine; 0 applies blocks back to back.
+    pub pause_ms: u32,
     /// What the engines are asked beyond their defaults.
     pub engine: EngineSettings,
 }
@@ -99,6 +109,7 @@ impl Settings {
             seed: 1,
             documents: reference.documents,
             owners: reference.owners,
+            sizes: Sizes::Fixed,
             churn: 0,
             measured_creates: 20_000,
             updates: 20_000,
@@ -112,6 +123,7 @@ impl Settings {
             perf: false,
             scratch,
             keep: false,
+            pause_ms: 0,
             engine: EngineSettings::default(),
         }
     }
@@ -130,6 +142,7 @@ impl Settings {
         Documents {
             documents: self.created(),
             owners: self.owners,
+            sizes: self.sizes,
             updates: self.updates,
             deletes: self.deletes,
             ..Documents::reference()
@@ -145,6 +158,7 @@ impl Settings {
             documents: self.documents,
             owners: self.owners,
             document_size: workload.document_size,
+            mixed_sizes: workload.sizes == Sizes::Mixed,
             transitions_per_block: workload.transitions_per_block,
             churn: self.churn,
             measured_creates: self.measured_creates,
@@ -167,6 +181,7 @@ impl Settings {
             perf_instructions,
             thread_cpu_time: machine::thread_cpu_ns().is_some(),
             engine_settings: self.engine.list(),
+            pause_ms: self.pause_ms,
         }
     }
 
@@ -212,18 +227,38 @@ impl Settings {
 
 /// Measures `cpu` time and, where `perf` works, instructions over the
 /// sections a row times.
-struct Meter {
+pub(super) struct Meter {
     perf: Option<Perf>,
     perf_failed: bool,
     cpu_ns: Option<u64>,
 }
 
-struct Mark {
+/// What a [`Meter`] counted.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Metered {
+    pub(super) perf: Option<PerfCounts>,
+    pub(super) cpu_ns: Option<u64>,
+}
+
+impl Metered {
+    /// The two together, where both counted.
+    fn and(self, other: Metered) -> Metered {
+        Metered {
+            perf: self.perf.zip(other.perf).map(|(one, two)| PerfCounts {
+                instructions: one.instructions + two.instructions,
+                cycles: one.cycles.zip(two.cycles).map(|(one, two)| one + two),
+            }),
+            cpu_ns: self.cpu_ns.zip(other.cpu_ns).map(|(one, two)| one + two),
+        }
+    }
+}
+
+pub(super) struct Mark {
     cpu_ns: Option<u64>,
 }
 
 impl Meter {
-    fn new(settings: &Settings, label: &str) -> Meter {
+    pub(super) fn new(settings: &Settings, label: &str) -> Meter {
         let perf = if settings.perf {
             machine::thread_id()
                 .and_then(|tid| Perf::attach(tid, &settings.scratch.join(format!("perf-{label}"))))
@@ -245,7 +280,7 @@ impl Meter {
         }
     }
 
-    fn start(&mut self) -> Mark {
+    pub(super) fn start(&mut self) -> Mark {
         if let Some(perf) = &mut self.perf {
             self.perf_failed |= !perf.enable();
         }
@@ -254,7 +289,7 @@ impl Meter {
         }
     }
 
-    fn stop(&mut self, mark: Mark) {
+    pub(super) fn stop(&mut self, mark: Mark) {
         match (self.cpu_ns.as_mut(), mark.cpu_ns, machine::thread_cpu_ns()) {
             (Some(total), Some(before), Some(after)) => *total += after.saturating_sub(before),
             _ => self.cpu_ns = None,
@@ -264,10 +299,13 @@ impl Meter {
         }
     }
 
-    /// Instructions and CPU nanoseconds over every measured section.
-    fn finish(self) -> (Option<u64>, Option<u64>) {
-        let instructions = self.perf.and_then(Perf::finish);
-        (instructions.filter(|_| !self.perf_failed), self.cpu_ns)
+    /// What was counted over every measured section.
+    pub(super) fn finish(self) -> Metered {
+        let counts = self.perf.and_then(Perf::finish);
+        Metered {
+            perf: counts.filter(|_| !self.perf_failed),
+            cpu_ns: self.cpu_ns,
+        }
     }
 }
 
@@ -312,6 +350,7 @@ fn row(id: &str, phase: &str, unit: &str, kind: RowKind, value: f64, samples: Ve
         summary: Summary::of(&samples),
         samples,
         instructions_per_sample: None,
+        cycles_per_sample: None,
         cpu_per_sample: None,
         storage_read_bytes_per_sample: None,
         ratio_to_recorded: recorded
@@ -330,15 +369,18 @@ fn time_row(
     phase: &str,
     unit: Unit,
     samples: Vec<f64>,
-    meter: (Option<u64>, Option<u64>),
+    meter: Metered,
     per: u64,
     source: &str,
 ) -> Row {
     let median = Summary::of(&samples).map_or(0.0, |summary| summary.median);
     let mut row = row(id, phase, unit.name(), RowKind::Time, median, samples);
     let per = per.max(1) as f64;
-    row.instructions_per_sample = meter.0.map(|count| count as f64 / per);
-    row.cpu_per_sample = meter.1.map(|nanos| unit.of_ns(nanos as f64) / per);
+    row.instructions_per_sample = meter.perf.map(|counts| counts.instructions as f64 / per);
+    row.cycles_per_sample = (meter.perf)
+        .and_then(|counts| counts.cycles)
+        .map(|cycles| cycles as f64 / per);
+    row.cpu_per_sample = meter.cpu_ns.map(|nanos| unit.of_ns(nanos as f64) / per);
     row.source = source.to_string();
     row
 }
@@ -439,14 +481,14 @@ fn batch_bytes<'a>(ops: impl Iterator<Item = &'a BatchOp>, grove_version: &Grove
 }
 
 /// What a write phase measured.
-struct PhaseRun {
-    totals: PhaseTotals,
+pub(super) struct PhaseRun {
+    pub(super) totals: PhaseTotals,
     /// Per block: microseconds per transition, commits excluded.
-    transition_us: Vec<f64>,
+    pub(super) transition_us: Vec<f64>,
     /// Per block: commit milliseconds.
-    commit_ms: Vec<f64>,
-    apply_meter: (Option<u64>, Option<u64>),
-    commit_meter: (Option<u64>, Option<u64>),
+    pub(super) commit_ms: Vec<f64>,
+    apply_meter: Metered,
+    commit_meter: Metered,
     /// The engine's details over the phase.
     details: Vec<Detail>,
     /// The engine's gauges over the phase.
@@ -456,7 +498,7 @@ struct PhaseRun {
     space: Option<(Space, Space)>,
     /// The size of the database directory at the phase's end, once the
     /// background work the phase set off is idle.
-    size_at_end: u64,
+    pub(super) size_at_end: u64,
     /// Nanoseconds the process's threads other than the measuring one ran
     /// from the phase's first block to the end of the background work it
     /// set off.
@@ -506,29 +548,79 @@ fn write_phase<E: Engine>(
     settings: &Settings,
     grove_version: &GroveVersion,
 ) -> Result<PhaseRun, BenchError> {
-    let mut totals = PhaseTotals {
-        phase: phase.to_string(),
-        ..Default::default()
-    };
-    let mut transition_us = Vec::new();
-    let mut commit_ms = Vec::new();
     let mut apply_meter = Meter::new(settings, &format!("{phase}-apply"));
     let mut commit_meter = Meter::new(settings, &format!("{phase}-commit"));
-    let counters_before = engine.counters()?;
-    let details_before = engine.details()?;
-    // What was seen before the phase is not of it.
-    engine.gauges()?;
-    let space_before = engine.space()?;
-    let anatomy_before = engine.node_anatomy();
-    let written_before = machine::process_io("write_bytes");
-    let reads_before = StorageReads::now();
-    let cpu_before = CpuClocks::now();
-    while totals.transitions < transitions {
+    let mut open = OpenPhase::begin(engine, phase)?;
+    while open.totals.transitions < transitions {
+        open.block(
+            engine,
+            stream,
+            (&mut apply_meter, &mut commit_meter),
+            settings,
+            grove_version,
+        )?;
+    }
+    open.finish(engine, apply_meter.finish(), commit_meter.finish())
+}
+
+/// A write phase that has begun: the counts it began at, and what its
+/// blocks have measured so far.
+pub(super) struct OpenPhase {
+    pub(super) totals: PhaseTotals,
+    /// Per block: microseconds per transition, commits excluded.
+    pub(super) transition_us: Vec<f64>,
+    /// Per block: commit milliseconds.
+    pub(super) commit_ms: Vec<f64>,
+    counters: Counters,
+    details: Vec<Detail>,
+    space: Option<Space>,
+    anatomy: Option<NodeAnatomy>,
+    written: Option<u64>,
+    reads: StorageReads,
+    cpu: CpuClocks,
+}
+
+impl OpenPhase {
+    pub(super) fn begin<E: Engine>(engine: &mut E, phase: &str) -> Result<OpenPhase, BenchError> {
+        let counters = engine.counters()?;
+        let details = engine.details()?;
+        // What was seen before the phase is not of it.
+        engine.gauges()?;
+        Ok(OpenPhase {
+            totals: PhaseTotals {
+                phase: phase.to_string(),
+                ..Default::default()
+            },
+            transition_us: Vec::new(),
+            commit_ms: Vec::new(),
+            counters,
+            details,
+            space: engine.space()?,
+            anatomy: engine.node_anatomy(),
+            written: machine::process_io("write_bytes"),
+            reads: StorageReads::now(),
+            cpu: CpuClocks::now(),
+        })
+    }
+
+    /// Applies and commits the next block of `stream`, the applies under
+    /// the first of `meters` and the commit under the second, and then
+    /// waits as the engine and [`Settings::pause_ms`] ask.
+    pub(super) fn block<E: Engine>(
+        &mut self,
+        engine: &mut E,
+        stream: &mut Stream,
+        meters: (&mut Meter, &mut Meter),
+        settings: &Settings,
+        grove_version: &GroveVersion,
+    ) -> Result<(), BenchError> {
+        let (apply_meter, commit_meter) = meters;
+        let totals = &mut self.totals;
         let block = next_block(stream);
         let Some((Op::Commit, ops)) = block.split_last() else {
             return Err(BenchError::Check(format!(
-                "the stream ended {} transitions into the {phase} phase",
-                totals.transitions
+                "the stream ended {} transitions into the {} phase",
+                totals.transitions, totals.phase
             )));
         };
         let mut cost = OperationCost::default();
@@ -546,8 +638,12 @@ fn write_phase<E: Engine>(
         let mark = commit_meter.start();
         let (committed, commit_time) = timed(|| transaction.commit());
         commit_meter.stop(mark);
+        let committed_at = Instant::now();
         committed?;
         engine.settle()?;
+        // The engine's own wait, if it has one, is part of the pause.
+        let pause = Duration::from_millis(settings.pause_ms.into());
+        std::thread::sleep(pause.saturating_sub(committed_at.elapsed()));
 
         totals.logical_bytes += ops
             .iter()
@@ -562,47 +658,59 @@ fn write_phase<E: Engine>(
         totals.hash_node_calls += u64::from(cost.hash_node_calls);
         totals.storage_added_bytes += u64::from(cost.storage_cost.added_bytes);
         totals.storage_replaced_bytes += u64::from(cost.storage_cost.replaced_bytes);
-        transition_us.push(Unit::Micros.of(apply_time) / writes.max(1) as f64);
-        commit_ms.push(Unit::Millis.of(commit_time));
+        self.transition_us
+            .push(Unit::Micros.of(apply_time) / writes.max(1) as f64);
+        self.commit_ms.push(Unit::Millis.of(commit_time));
+        Ok(())
     }
-    // Flushes and compactions the phase set off are counted in it.
-    engine.wait_for_background()?;
-    let other_threads_cpu_ns = CpuClocks::now().others_since(&cpu_before);
-    let ended = engine.counters()?;
-    totals.counters = ended.since(&counters_before);
-    let ended_details = engine.details()?;
-    let details = details_since(ended_details.clone(), &details_before)?;
-    let gauges = engine.gauges()?;
-    let space = space_before.zip(engine.space()?);
-    let size_at_end = disk_usage(engine.dir())?.bytes;
-    totals.node_anatomy = engine
-        .node_anatomy()
-        .zip(anatomy_before)
-        .map(|(now, then)| now.since(&then));
-    totals.process_write_bytes = match (written_before, machine::process_io("write_bytes")) {
-        (Some(before), Some(after)) => Some(after.saturating_sub(before)),
-        _ => None,
-    };
-    totals.storage_reads = StorageReads::now().since(&reads_before);
-    Ok(PhaseRun {
-        totals,
-        transition_us,
-        commit_ms,
-        apply_meter: apply_meter.finish(),
-        commit_meter: commit_meter.finish(),
-        details,
-        gauges,
-        space,
-        size_at_end,
-        other_threads_cpu_ns,
-        ended: (ended, ended_details),
-    })
+
+    /// Ends the phase: waits for the background work it set off, so that
+    /// the flushes and compactions are counted in it, and takes the counts.
+    pub(super) fn finish<E: Engine>(
+        self,
+        engine: &mut E,
+        apply_meter: Metered,
+        commit_meter: Metered,
+    ) -> Result<PhaseRun, BenchError> {
+        let mut totals = self.totals;
+        engine.wait_for_background()?;
+        let other_threads_cpu_ns = CpuClocks::now().others_since(&self.cpu);
+        let ended = engine.counters()?;
+        totals.counters = ended.since(&self.counters);
+        let ended_details = engine.details()?;
+        let details = details_since(ended_details.clone(), &self.details)?;
+        let gauges = engine.gauges()?;
+        let space = self.space.zip(engine.space()?);
+        let size_at_end = disk_usage(engine.dir())?.bytes;
+        totals.node_anatomy = engine
+            .node_anatomy()
+            .zip(self.anatomy)
+            .map(|(now, then)| now.since(&then));
+        totals.process_write_bytes = match (self.written, machine::process_io("write_bytes")) {
+            (Some(before), Some(after)) => Some(after.saturating_sub(before)),
+            _ => None,
+        };
+        totals.storage_reads = StorageReads::now().since(&self.reads);
+        Ok(PhaseRun {
+            totals,
+            transition_us: self.transition_us,
+            commit_ms: self.commit_ms,
+            apply_meter,
+            commit_meter,
+            details,
+            gauges,
+            space,
+            size_at_end,
+            other_threads_cpu_ns,
+            ended: (ended, ended_details),
+        })
+    }
 }
 
 const COST_SOURCE: &str = "GroveDB's OperationCost of every operation, summed";
 
 /// The count and measured rows of a write phase, per state transition.
-fn count_rows(run: &PhaseRun, engine: &str) -> Vec<Row> {
+pub(super) fn count_rows(run: &PhaseRun, engine: &str) -> Vec<Row> {
     let totals = &run.totals;
     let phase = totals.phase.as_str();
     let n = totals.transitions;
@@ -998,7 +1106,7 @@ fn allocated(_metadata: &std::fs::Metadata) -> Option<u64> {
 }
 
 /// The reads measured at size.
-struct Reads {
+pub(super) struct Reads {
     documents: Documents,
     seed: u64,
     rng: Rng,
@@ -1010,7 +1118,7 @@ impl Reads {
     /// The reads of the rows of the settled state ([`SETTLED`]): a
     /// stream of their own, which begins the same wherever those rows
     /// are measured, by a whole run and by `reads` over what it kept.
-    fn settled(settings: &Settings) -> Result<Reads, BenchError> {
+    pub(super) fn settled(settings: &Settings) -> Result<Reads, BenchError> {
         let mut reads = Self::new(settings)?;
         reads.rng = Rng::derive(settings.seed, DOMAIN_BENCH_READS, 1);
         Ok(reads)
@@ -1087,21 +1195,21 @@ fn check_proof(
 }
 
 /// A read prepared outside the timed region.
-enum Request {
+pub(super) enum Request {
     Get(Op),
     Prove(PathQuery),
 }
 
 /// What kind of read a cold sample makes.
 #[derive(Clone, Copy)]
-enum ReadKind {
+pub(super) enum ReadKind {
     Get,
     PointProof,
     ReferencesProof,
 }
 
 impl ReadKind {
-    fn id(self) -> &'static str {
+    pub(super) fn id(self) -> &'static str {
         match self {
             ReadKind::Get => "point_get",
             ReadKind::PointProof => "point_query_proof",
@@ -1118,13 +1226,31 @@ impl ReadKind {
         grove_version: &GroveVersion,
         meter: &mut Meter,
     ) -> Result<(Duration, Option<usize>), BenchError> {
-        let request = match self {
+        let request = self.request(reads, loaded);
+        let mark = meter.start();
+        let read = request.make(engine, grove_version);
+        meter.stop(mark);
+        read
+    }
+
+    /// The next read of this kind, prepared.
+    pub(super) fn request(self, reads: &mut Reads, loaded: u64) -> Request {
+        match self {
             ReadKind::Get => Request::Get(reads.get(loaded)),
             ReadKind::PointProof => Request::Prove(reads.point_query(loaded)),
             ReadKind::ReferencesProof => Request::Prove(reads.references_query()),
-        };
-        let mark = meter.start();
-        let (result, elapsed) = match &request {
+        }
+    }
+}
+
+impl Request {
+    /// Makes the read: how long it took, and the proof's length for a proof.
+    pub(super) fn make<E: Engine>(
+        &self,
+        engine: &E,
+        grove_version: &GroveVersion,
+    ) -> Result<(Duration, Option<usize>), BenchError> {
+        let (result, elapsed) = match self {
             Request::Get(op) => {
                 let (result, elapsed) = timed(|| engine.read(op, grove_version));
                 (result.map(|_| None), elapsed)
@@ -1134,7 +1260,6 @@ impl ReadKind {
                 (result.map(|(proof, _)| Some(proof.len())), elapsed)
             }
         };
-        meter.stop(mark);
         Ok((elapsed, result?))
     }
 }
@@ -1195,7 +1320,7 @@ fn rewarm<E: Engine>(
 }
 
 /// The untimed reads before timed warm ones.
-fn warm_up<E: Engine>(
+pub(super) fn warm_up<E: Engine>(
     engine: &E,
     reads: &mut Reads,
     settings: &Settings,
@@ -1502,6 +1627,17 @@ pub fn write_engine<E: Engine>(
     grove_version: &GroveVersion,
 ) -> Result<EngineReport, BenchError> {
     settings.check()?;
+    with_copy::<E, _>(settings, |dir| {
+        measure_writes::<E>(settings, dir, grove_version)
+    })
+}
+
+/// Calls `work` with a new copy of the kept database, which is locked
+/// meanwhile and removed at the end unless `settings.keep` is set.
+fn with_copy<E: Engine, T>(
+    settings: &Settings,
+    work: impl FnOnce(&Path) -> Result<T, BenchError>,
+) -> Result<T, BenchError> {
     let kept = kept_database::<E>(settings)?;
     let dir = settings.scratch.join(format!("{}-writes", E::NAME));
     // Held until this call's copy is measured and removed.
@@ -1512,7 +1648,7 @@ pub fn write_engine<E: Engine>(
     }
     machine::copy_tree(&kept, &dir)
         .map_err(|error| BenchError::io("copying the kept database", error))?;
-    let result = measure_writes::<E>(settings, &dir, grove_version);
+    let result = work(&dir);
     if settings.keep {
         return result;
     }
@@ -1557,14 +1693,27 @@ fn lock_copy(scratch: &Path, engine: &str) -> Result<std::fs::File, BenchError> 
     }
 }
 
-fn measure_writes<E: Engine>(
+/// Calls `work` with the engine opened on a copy of the kept database, as
+/// [`write_engine`] makes and removes it, and the stream of `settings`
+/// behind the load.
+pub(super) fn over_a_copy<E: Engine, T>(
+    settings: &Settings,
+    work: impl FnOnce(&mut E, &mut Stream) -> Result<T, BenchError>,
+) -> Result<T, BenchError> {
+    settings.check()?;
+    with_copy::<E, T>(settings, |dir| {
+        let (mut engine, mut stream) = open_behind_the_load::<E>(settings, dir)?;
+        work(&mut engine, &mut stream)
+    })
+}
+
+/// Opens the database in `dir`, waits for its background work, and passes
+/// the set-up block and the load, which it holds, over in the stream.
+fn open_behind_the_load<E: Engine>(
     settings: &Settings,
     dir: &Path,
-    grove_version: &GroveVersion,
-) -> Result<EngineReport, BenchError> {
-    let mut reads = Reads::new(settings)?;
+) -> Result<(E, Stream), BenchError> {
     let mut stream = settings.workload().stream(settings.seed);
-    // The set-up block and the load are in the kept database.
     next_block(&mut stream);
     let mut loaded = 0;
     while loaded < settings.documents {
@@ -1577,6 +1726,16 @@ fn measure_writes<E: Engine>(
     let mut engine = E::open_with(dir, &settings.engine)?;
     engine.settle()?;
     engine.wait_for_background()?;
+    Ok((engine, stream))
+}
+
+fn measure_writes<E: Engine>(
+    settings: &Settings,
+    dir: &Path,
+    grove_version: &GroveVersion,
+) -> Result<EngineReport, BenchError> {
+    let mut reads = Reads::new(settings)?;
+    let (mut engine, mut stream) = open_behind_the_load::<E>(settings, dir)?;
     let root_hash_after_load = engine.root_hash(grove_version)?;
     warm_up(&engine, &mut reads, settings, grove_version)?;
     let (mut rows, mut phases) = (Vec::new(), Vec::new());
@@ -1653,17 +1812,12 @@ fn measure<E: Engine>(
     )?;
     rows.extend(count_rows(&load, E::NAME));
     let load_seconds = load.totals.apply_seconds + load.totals.commit_seconds;
-    let both = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| a + b);
-    let load_meter = (
-        both(load.apply_meter.0, load.commit_meter.0),
-        both(load.apply_meter.1, load.commit_meter.1),
-    );
     rows.push(time_row(
         "bulk_load",
         "load",
         Unit::Seconds,
         vec![load_seconds],
-        load_meter,
+        load.apply_meter.and(load.commit_meter),
         1,
         "Instant around every apply and commit of the load, summed; one sample per run",
     ));
@@ -1672,8 +1826,8 @@ fn measure<E: Engine>(
         "load",
         Unit::Micros,
         vec![load.totals.apply_seconds * 1e6 / load.totals.transitions.max(1) as f64],
-        (None, None),
-        1,
+        load.apply_meter,
+        load.totals.transitions,
         "apply time of the whole load over its transitions; one sample per run",
     ));
     rows.push(time_row(
@@ -1971,8 +2125,8 @@ mod tests {
             },
             transition_us: Vec::new(),
             commit_ms: Vec::new(),
-            apply_meter: (None, None),
-            commit_meter: (None, None),
+            apply_meter: Metered::default(),
+            commit_meter: Metered::default(),
             details: vec![Detail {
                 id: "segment_bytes",
                 unit: "B",
