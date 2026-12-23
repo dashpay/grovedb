@@ -1020,7 +1020,7 @@ impl<P: Pages> Planner<'_, '_, P> {
             }
         }
 
-        let mut former = HashSet::new();
+        let mut former = HashSet::with_hasher(Mixing::default());
         for &address in write.removed {
             let old = self.stored(address, None)?;
             let cell = self.cell(Some(address));
