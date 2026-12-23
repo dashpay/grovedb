@@ -38,6 +38,7 @@ use super::{
     write_set::{EntryId, Mark, NodeValue, Own, OwnSubtree, Restated, Said, WriteSet},
 };
 use crate::{
+    savepoint::Undo,
     scope::table::{MarkKey, Scopes, Who},
     snapshot::{OperationGuard, VersionPin},
 };
@@ -207,6 +208,9 @@ struct State<'s> {
     /// The savepoints that are set, oldest first, each the place of the
     /// write set at which it was set (WT8, `crate::savepoint`).
     savepoints: Vec<Mark>,
+    /// The undo scopes that are open, and whether the transaction is
+    /// poisoned (`crate::savepoint`).
+    undo: Undo,
     buffers: LoadBuffers,
     key: Vec<u8>,
     rebuilds: u64,
@@ -311,6 +315,7 @@ impl State<'_> {
     fn end(&mut self) {
         self.set.clear();
         self.savepoints.clear();
+        self.undo = Undo::default();
         self.scopes.clear_marks();
         self.reads.clear();
         self.looks.clear();
@@ -1200,6 +1205,7 @@ impl<'s> WriteTxn<'s> {
                 #[cfg(all(test, not(loom)))]
                 looked: None,
                 savepoints: Vec::new(),
+                undo: Undo::default(),
                 buffers: LoadBuffers::new(),
                 key: Vec::new(),
                 rebuilds: 0,
@@ -1325,8 +1331,10 @@ impl<'s> WriteTxn<'s> {
 
     /// Rolls the transaction back (WT9): its write set, its private frames
     /// and its version pin go, the page ids it allocated return to the
-    /// allocator, and every node handle read through it ends. It stays
-    /// usable, and writes made through it afterwards start fresh.
+    /// allocator, and every node handle read through it ends. Its
+    /// savepoints and its undo scopes go, and so does its poison
+    /// (`crate::savepoint`). It stays usable, and writes made through it
+    /// afterwards start fresh.
     ///
     /// It is refused while a scope is open.
     pub fn rollback(&self) -> Result<(), TxnError> {
@@ -3737,9 +3745,11 @@ impl<'s> WriteTxn<'s> {
     /// its watch on the commits and what it remembers of its reads.
     ///
     /// It is refused while a scope is open or a pending mark stands (CM1),
-    /// as the commit is.
+    /// as the commit is, and while an undo scope is open or the
+    /// transaction is poisoned ([`TxnError::Undo`]).
     pub(crate) fn seal_empty(&self) -> Result<bool, TxnError> {
         let mut state = self.closed()?;
+        state.undo.closed().map_err(TxnError::Undo)?;
         if !state.scopes.finalized() {
             return Err(TxnError::NotFinalized);
         }
@@ -3761,12 +3771,14 @@ impl<'s> WriteTxn<'s> {
     /// version, if they are not (WT7a), and handed over with the key set
     /// of the commit: the transaction is empty afterwards.
     ///
-    /// It is refused while a scope is open (CM1), and for a write set that
-    /// cannot be laid out over the committed state. The transaction is
-    /// then as it was.
+    /// It is refused while a scope is open (CM1), while an undo scope is
+    /// open or the transaction is poisoned ([`TxnError::Undo`]), and for a
+    /// write set that cannot be laid out over the committed state. The
+    /// transaction is then as it was.
     pub(crate) fn seal(&self) -> Result<Sealed<'s>, TxnError> {
         let mut state = self.closed()?;
         let state = &mut *state;
+        state.undo.closed().map_err(TxnError::Undo)?;
         if !state.scopes.finalized() {
             return Err(TxnError::NotFinalized);
         }
@@ -3974,6 +3986,11 @@ impl Held<'_, '_> {
     /// The savepoints that are set, oldest first.
     pub(crate) fn savepoints(&mut self) -> &mut Vec<Mark> {
         &mut self.0.savepoints
+    }
+
+    /// The undo scopes that are open, and the poison.
+    pub(crate) fn undo(&mut self) -> &mut Undo {
+        &mut self.0.undo
     }
 
     /// [`WriteTxn::mark`].

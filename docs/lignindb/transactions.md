@@ -1146,10 +1146,43 @@ stack.
 - A savepoint can be set only while no scope is open (SC8).
 - Savepoints still on the stack at commit or drop are ignored (P-12).
 
+**WT8a. An undo scope is a mark on a second stack** (TXN-04-F1). It is the
+group of writes that a caller of GroveDB opens on its transaction and
+finishes or rolls back, with the rules that the storage of the RocksDB
+engine gives its undo scopes (`engine.md`, "Undo scopes").
+
+- **Open** puts the place after the last write on the stack of undo scopes.
+  **Finish** removes the newest mark and undoes nothing. **Roll back**
+  removes it and takes out every write-set entry and every change of a
+  pending mark that was added after it, exactly as a rollback to a savepoint
+  does: everything WT8 says of that holds of it.
+- Closing is positional: it acts on the newest mark. A close with none on
+  the stack fails with a typed error (`NoUndoScope`) and changes nothing.
+- **The two stacks are nested.** While an undo scope is open no savepoint
+  is set, rolled back to or popped, so every savepoint is older than every
+  open scope and every mark stays a place of the write set. A rollback to
+  a savepoint and a pop are refused (`UndoScopeOpen`). A savepoint that is
+  asked for **poisons** the transaction and is not set (`Poisoned`).
+- **A poisoned transaction is read and no more.** No scope of section 9 is
+  opened on it, and every write goes through one, so it takes no write.
+  The calls on its savepoints and its undo scopes are refused, and so is
+  its commit. Rollback (WT9) clears the poison.
+- **A commit is refused while an undo scope is open,** and the transaction
+  is as it was, as for the two precondition errors of CM1. GroveDB ends a
+  transaction with its commit however that ends (CM6), so there the writes
+  are lost.
+- The three calls that open or close an undo scope need every scope of
+  section 9 closed, as the calls on a savepoint do (SC8), and fail with
+  `ScopesOpen` otherwise, with nothing changed and nothing poisoned.
+
+The engine keeps no value for an undo scope and writes nothing to undo one.
+What was written inside a scope that is rolled back leaves the write set,
+and with it the reads (RD3), the conflict check (CF4) and the commit.
+
 **WT9. Rollback empties the transaction and leaves it usable.** The write
-set, the first-write versions, the pending marks, the savepoints, the private
-frames and the version pin all go, and page ids it allocated return to the
-allocator. No version is taken. Writes made through it afterwards start
+set, the first-write versions, the pending marks, the savepoints, the undo
+scopes with the poison (WT8a), the private frames and the version pin all
+go, and page ids it allocated return to the allocator. No version is taken. Writes made through it afterwards start
 fresh, with new first-write versions (case A14). Dropping a write transaction
 without committing it is a rollback (P-07, P-13).
 
@@ -3201,6 +3234,7 @@ document or of the engine.
 | D12 | The records of a moved subtree that no link of its Merk's tree leads to (GM0), which LigninDB keeps as unlinked records | a move copies the records that GroveDB's walk of the subtree reads. They go with the subtree where the walk reads its Merk. For a Merk whose element names no root, which the walk does not read, the move neither reads nor deletes them: it leaves each under the old prefix, unless the copy of a moved tree lands under that prefix and writes a record under its key | a move takes every flat record of each subtree it gives a prefix to the new prefix (MV1), these among them, whether the Merk has a root or not. A subtree with no node that the move names no prefix for leaves, and its records with it (MV2) | a move of LigninDB finds the Merks it re-keys in the directory and walks no node of them; it reads and copies the flat records of each, these among them (`tree-layout.md` D5, D6). The records are in no hash. After a move of a tree whose element names no root, RocksDB holds such a record under the old prefix, unless the copy of a moved tree landed under that prefix and wrote a record under its key; a read of the prefix made directly finds it there, or a caller that makes the path again, as in D3. LigninDB shows the record under the new prefix where the move named the subtree. Where it did not, LigninDB holds none where the entry of the Merk left the directory, and holds the record under the prefix it was put under where the entry is kept, as where two such trees of one type change places (`engine.md`, "Moving a subtree on LigninDB"). Kept as a known difference (D-263, D-264) |
 | D13 | A batch that is given the tree types which keep flat entries and is refused by key as one that is given none is, with `NotFlat` or `NotMerk` (ST1), after a foreign commit has met a write of *T* | served; the commit is decided by RocksDB's own check of the writes of *T* (A4, A9, A10) | refused as a conflict (`BothByKey`, ST1); the commit fails while the met write is among the writes of *T* | needs two writers at a time. Where GroveDB writes both kinds into one subtree: `engine.md`, "What differs on grove versions 1 to 3 under a tree that keeps flat records". |
 | D14 | A put or a delete of a flat entry under the key of a node of its subtree's Merk, where the batch is laid out and the subtree is of a tree type that keeps flat entries: such a tree has a keyed child under a key that the tree writes an entry of its own under (grove versions 1 to 3) | served; the subtree has one record under the key, which a put replaces and a delete removes | refused (`RecordUnderNode`, ST1), and GroveDB's engine answers `NotSupported`; the batch adds no write. By key, in a transaction that a commit has met, the answer is the conflict of D13 | open (D-311). The caller has to choose the child's key as a key of the tree's own entries (`engine.md`, "What differs on grove versions 1 to 3 under a tree that keeps flat records"). |
+| D15 | A key that the transaction wrote only inside an undo scope that it rolled back, after a foreign commit wrote that key | the scope's write and the write that compensates it stay among the writes of *T*. *T* reads under the key the value the scope found there, which the rollback wrote back, and its commit fails with `Busy` | *T* writes the key no more (WT8a): it reads the committed record, and its commit is decided by the writes that are left, as after a rollback to a savepoint on either engine (cases A4, B6) | RocksDB undoes a scope by writing the old values back, and LigninDB by taking the writes out of the write set (`engine.md`, "Undo scopes"). Needs two writers at a time, which the storage of the RocksDB engine forbids a caller of undo scopes: a commit beside the scope could be overwritten by the value that is written back. |
 
 Three things that might look like differences are not. A second write
 transaction is allowed on both engines and conflicts by the same rule (CF7).
@@ -3220,6 +3254,7 @@ took.
 | TXN-02 | RD1, section 5, PV1 to PV3, LT6. The three questions of PN6 (`Pins`, `page-alloc.md` N1 to N3) and the order of guard and read in PN5 (N4). When the engine asks the allocator to reclaim (ID3). | The pin and epoch mechanism (PN4, PN6). |
 | TXN-03 | RD3 to RD6, RD10, section 7, PN8, PV7. The ids a transaction holds (ID1). A transaction writes to no data file but for a load (WT4, LD2). | Frame and write-set structures; how to rebase (WT7); how a stale location is detected (PN8); how the write set stays self-contained (WT3); how the committed read is answered (RD10); spilling (WT4). |
 | TXN-04 | WT8, SC8. The ids a rolled-back savepoint allocated go back at once (ID1). | The undo marks. |
+| TXN-04-F1 | WT8a: an undo scope is a mark, on a stack inside the savepoints, with the rules of the undo scopes of the RocksDB engine. | The second stack and the poison (`lignindb::savepoint`), and the five methods on the transactions of the engines (`engine.md`, "Undo scopes"). |
 | TXN-05 | Section 8, including the failed commit (CM9). The group carries new values whole, and the log is the only file a commit writes but for the commit of a load (CM3 step 6, CM7, FL7, LD5). Step 7 publishes and frees page ids and counts released value pointers, under the counts lock (CM3, LT7). | The log group; how CF3 is kept. |
 | TXN-06 | Section 11, DU1. Where the sampled log ends (CK2). The count sample comes with the table checkpoint (DU5). | Linking, the copy fallback, the checkpoint manifest. |
 | TXN-07 | Wipe is one commit over the range "everything" (CV3, CF5). `flush()` is DU1a. | The facade. |
@@ -3511,6 +3546,13 @@ same result.
 **Savepoints (TXN-04)**
 
 - T-SP1: cases A4, A4b, A5, A5b, A16, A17, B6, B7. Both engines.
+- T-SP2 (WT8a): a scope that is rolled back restores the exact root hash of
+  its open; scopes nest and a close is positional; the same seeded writes
+  behind savepoints and behind undo scopes leave the same transaction after
+  every step and commit the same grove; a close with no scope, a savepoint
+  from before a scope, a scope left open at the commit, the poison and what
+  clears it; cases B6 and B7 with a scope for the savepoint. Both engines
+  for what GroveDB can ask (`engine.md`, "Undo scopes").
 
 **Scopes (TXN-09, TREE-03, TREE-05, VER-05)**
 

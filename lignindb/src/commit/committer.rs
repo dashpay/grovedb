@@ -257,6 +257,7 @@ impl<'s> Committer<'s> {
             Ok(false) => {}
             Ok(true) => return Ok(self.empty()),
             Err(TxnError::NotFinalized) => return Err(CommitError::NotFinalized),
+            Err(error @ TxnError::Undo(_)) => return Err(CommitError::Refused(error)),
             Err(_) => return Err(CommitError::ScopesOpen),
         }
         if let Some(stopped) = self.state.stopped() {
