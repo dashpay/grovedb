@@ -27,6 +27,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GroveDBOperationsAverageCaseVersions`,
   `GroveDBOperationsWorstCaseVersions` or `GroveDBApplyBatchVersions` by
   hand.
+- Undo scopes on a transaction (`grovedb::Transaction`, `Tx` in
+  `grovedb-storage`): `begin_undo_scope`, `finish_undo_scope` and
+  `rollback_undo_scope` undo a group of writes by restoring the original
+  value of each key it touched, so the time a rewind takes follows the size
+  of the group. `rollback_to_savepoint` rebuilds the index over every earlier
+  write of the transaction instead. Scopes nest. The caller must be the only
+  writer. The undone writes and the writes compensating them stay in the
+  transaction and are committed with it.
+- `undo_scope_depth` and `is_poisoned` on a transaction: how many undo scopes
+  are open, and whether a failed rewind or a native savepoint set inside a
+  scope left it usable only for a full `rollback`.
+
+### Changed
+- Only for a transaction that uses undo scopes: a commit with a scope open is
+  refused and consumes the transaction, `rollback_to_savepoint` is refused
+  while one is open, and `set_savepoint` inside one poisons the transaction.
+  A native savepoint set before the scope can be rolled back to once the
+  scope is closed.
 
 ## [7.0.0] - 2026-11-24
 

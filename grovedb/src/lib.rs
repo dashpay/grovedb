@@ -1060,6 +1060,10 @@ impl<E: Engine> GroveDb<E> {
     /// concurrency conflict) the transaction is consumed and all in-memory
     /// Merk state derived from it must be discarded.
     ///
+    /// A transaction with an undo scope still open, or one that is poisoned,
+    /// is refused and consumed the same way. `undo_scope_depth()` and
+    /// `is_poisoned()` on the transaction tell beforehand.
+    ///
     /// For more details on the transaction usage, please check
     /// [`GroveDb::start_transaction`].
     ///

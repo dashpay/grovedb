@@ -28,9 +28,12 @@
 
 //! Implementation for a storage abstraction over RocksDB.
 
+mod undo;
+
 use std::{
+    cell::RefCell,
     path::Path,
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -144,8 +147,13 @@ const SNAPSHOT_AGE_WARN_THRESHOLD: Duration = Duration::from_secs(1);
 ///   with `Busy`/`TryAgain` where a plain transaction's would have
 ///   committed. Refusing up front turns that timing-dependent trap
 ///   into a deterministic typed error.
+/// - **Undo scopes** ([`Tx::begin_undo_scope`]) track the original value
+///   of each key touched by immediate writes or applied batches. Only the
+///   single writer may use them. Snapshot readers cannot open scopes.
 pub struct Tx<'db> {
     tx: RawTx<'db>,
+    storage: &'db RocksDbStorage,
+    undo: RefCell<undo::State>,
     /// `Some(creation time)` if and only if this transaction was
     /// created via `start_snapshot_read_transaction`. Doubles as the
     /// read-only marker and the age baseline for [`Tx::snapshot_age`].
@@ -158,9 +166,11 @@ pub struct Tx<'db> {
 
 impl<'db> Tx<'db> {
     /// Wrap a plain transaction (reads latest committed state).
-    pub(crate) fn new_plain(tx: RawTx<'db>) -> Self {
+    pub(crate) fn new_plain(storage: &'db RocksDbStorage, tx: RawTx<'db>) -> Self {
         Tx {
             tx,
+            storage,
+            undo: RefCell::default(),
             snapshot_read_since: None,
             age_warned: AtomicBool::new(false),
         }
@@ -168,9 +178,11 @@ impl<'db> Tx<'db> {
 
     /// Wrap a snapshot read transaction (reads pinned to creation-time
     /// committed state; writes and commit refused).
-    pub(crate) fn new_snapshot_read(tx: RawTx<'db>) -> Self {
+    pub(crate) fn new_snapshot_read(storage: &'db RocksDbStorage, tx: RawTx<'db>) -> Self {
         Tx {
             tx,
+            storage,
+            undo: RefCell::default(),
             snapshot_read_since: Some(Instant::now()),
             age_warned: AtomicBool::new(false),
         }
@@ -235,7 +247,7 @@ impl<'db> Tx<'db> {
 
     /// Snapshot-honoring point read from the default column family.
     pub(crate) fn get<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<Vec<u8>>, rocksdb::Error> {
-        self.tx.get_opt(key, &self.read_options())
+        self.read_point(None, key.as_ref())
     }
 
     /// Snapshot-honoring point read from a named column family.
@@ -244,7 +256,7 @@ impl<'db> Tx<'db> {
         cf: &ColumnFamily,
         key: K,
     ) -> Result<Option<Vec<u8>>, rocksdb::Error> {
-        self.tx.get_cf_opt(cf, key, &self.read_options())
+        self.read_point(Some(cf), key.as_ref())
     }
 
     /// Snapshot-honoring raw iterator over the default column family.
@@ -268,6 +280,8 @@ impl<'db> Tx<'db> {
         value: V,
     ) -> Result<(), Error> {
         self.refuse_snapshot_write("put")?;
+        let key = key.as_ref();
+        self.record_before_write(None, key)?;
         self.tx.put(key, value).map_err(RocksDBError)
     }
 
@@ -280,6 +294,8 @@ impl<'db> Tx<'db> {
         value: V,
     ) -> Result<(), Error> {
         self.refuse_snapshot_write("put")?;
+        let key = key.as_ref();
+        self.record_before_write(Some(cf), key)?;
         self.tx.put_cf(cf, key, value).map_err(RocksDBError)
     }
 
@@ -287,6 +303,8 @@ impl<'db> Tx<'db> {
     /// read transaction.
     pub(crate) fn delete<K: AsRef<[u8]>>(&self, key: K) -> Result<(), Error> {
         self.refuse_snapshot_write("delete")?;
+        let key = key.as_ref();
+        self.record_before_write(None, key)?;
         self.tx.delete(key).map_err(RocksDBError)
     }
 
@@ -294,6 +312,8 @@ impl<'db> Tx<'db> {
     /// transaction.
     pub(crate) fn delete_cf<K: AsRef<[u8]>>(&self, cf: &ColumnFamily, key: K) -> Result<(), Error> {
         self.refuse_snapshot_write("delete")?;
+        let key = key.as_ref();
+        self.record_before_write(Some(cf), key)?;
         self.tx.delete_cf(cf, key).map_err(RocksDBError)
     }
 
@@ -305,22 +325,29 @@ impl<'db> Tx<'db> {
         batch: &WriteBatchWithTransaction<true>,
     ) -> Result<(), Error> {
         self.refuse_snapshot_write("batch apply")?;
+        self.record_before_batch(batch)?;
         self.tx.rebuild_from_writebatch(batch).map_err(RocksDBError)
     }
 
     /// Consume and commit the transaction. Refused on a snapshot read
     /// transaction (which by construction has nothing to commit — its
-    /// writes were already refused).
+    /// writes were already refused). Also refuses an open undo scope or a
+    /// poisoned transaction. A refused commit consumes the transaction, so
+    /// check [`Tx::undo_scope_depth`] and [`Tx::is_poisoned`] first where its
+    /// writes must not be lost.
     pub fn commit(self) -> Result<(), Error> {
         self.refuse_snapshot_write("commit")?;
+        self.undo.borrow().require_closed()?;
         self.tx.commit().map_err(RocksDBError)
     }
 
-    /// Roll back the transaction's pending writes. Allowed on a
-    /// snapshot read transaction: it is a harmless no-op there and an
-    /// error would only complicate callers' cleanup paths.
+    /// Roll back the transaction's pending writes. A successful rollback
+    /// drops all undo scopes and clears poison so the transaction can be
+    /// reused. This is a harmless no-op on a snapshot read transaction.
     pub fn rollback(&self) -> Result<(), Error> {
-        self.tx.rollback().map_err(RocksDBError)
+        self.tx.rollback()?;
+        *self.undo.borrow_mut() = undo::State::default();
+        Ok(())
     }
 
     /// Set a savepoint: a later [`Tx::rollback_to_savepoint`] undoes
@@ -332,15 +359,24 @@ impl<'db> Tx<'db> {
     /// [`Tx::rollback`], the savepoint family only ever *unwinds*
     /// writes (which a snapshot read transaction cannot accumulate),
     /// so there is nothing to refuse.
+    ///
+    /// A native savepoint can enclose undo scopes. Calling this infallible
+    /// method inside a scope poisons the transaction instead of pushing a
+    /// savepoint. Only a full [`Tx::rollback`] permits further writes.
     pub fn set_savepoint(&self) {
+        if !self.undo.borrow_mut().allow_savepoint() {
+            return;
+        }
         self.tx.set_savepoint()
     }
 
     /// Undo all operations in this transaction since the most recent
     /// [`Tx::set_savepoint`], popping that savepoint. See
     /// [`Tx::set_savepoint`] for the intended use and the
-    /// snapshot-read policy.
+    /// snapshot-read policy. Refuses open undo scopes and poisoned
+    /// transactions without popping a savepoint.
     pub fn rollback_to_savepoint(&self) -> Result<(), Error> {
+        self.undo.borrow().require_closed()?;
         self.tx.rollback_to_savepoint().map_err(RocksDBError)
     }
 }
@@ -358,6 +394,7 @@ impl<'db> Tx<'db> {
 /// requirement.
 pub struct RocksDbStorage {
     db: OptimisticTransactionDB,
+    cf_ids: OnceLock<[u32; 4]>,
 }
 const DEFAULT_LOG_SIZE_FOR_CHECKPOINT_FLUSH: u64 = u64::MAX; // Never flush
 
@@ -374,7 +411,10 @@ impl RocksDbStorage {
             ],
         )
         .map_err(RocksDBError)?;
-        Ok(RocksDbStorage { db })
+        Ok(RocksDbStorage {
+            cf_ids: OnceLock::new(),
+            db,
+        })
     }
 
     /// Create RocksDb storage with checkpoint parameters using `path` in read
@@ -390,7 +430,10 @@ impl RocksDbStorage {
             ],
         )
         .map_err(RocksDBError)?;
-        Ok(RocksDbStorage { db })
+        Ok(RocksDbStorage {
+            cf_ids: OnceLock::new(),
+            db,
+        })
     }
 
     /// A helper method to build a prefix to rocksdb keys or identify a subtree
@@ -657,6 +700,7 @@ impl RocksDbStorage {
         let mut transaction_options = OptimisticTransactionOptions::default();
         transaction_options.set_snapshot(true);
         Tx::new_snapshot_read(
+            self,
             self.db
                 .transaction_opt(&WriteOptions::default(), &transaction_options),
         )
@@ -825,7 +869,7 @@ impl<'db> Storage<'db> for RocksDbStorage {
     type Transaction = Tx<'db>;
 
     fn start_transaction(&'db self) -> Self::Transaction {
-        Tx::new_plain(self.db.transaction())
+        Tx::new_plain(self, self.db.transaction())
     }
 
     fn commit_transaction(&self, transaction: Self::Transaction) -> CostResult<(), Error> {

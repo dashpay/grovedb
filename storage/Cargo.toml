@@ -15,6 +15,7 @@ grovedb-visualize = { version = "7.0.0", path = "../visualize" }
 
 blake3 = { workspace = true }
 hex = { workspace = true }
+indexmap = { workspace = true, optional = true }
 integer-encoding = { workspace = true, optional = true }
 lazy_static = { version = "1.5.0", optional = true }
 num_cpus = { workspace = true, optional = true }
@@ -31,7 +32,7 @@ syn = { version = "2", features = ["full", "visit"] }
 # `blake3` was an optional dependency, which made this a feature. The crate
 # always depends on it now, and the name stays for a manifest that asks for it.
 blake3 = []
-rocksdb_storage = ["rocksdb", "num_cpus", "lazy_static", "tempfile", "integer-encoding"]
+rocksdb_storage = ["indexmap", "rocksdb", "num_cpus", "lazy_static", "tempfile", "integer-encoding"]
 # See `grovedb`'s `unsafe-dump-load` feature for context. On this crate it
 # gates `RocksDbStorage::ingest_subtree_sst` — the RocksDB IngestExternalFile
 # wrapper used to bulk-load a precomputed subtree SST. It names no engine:
