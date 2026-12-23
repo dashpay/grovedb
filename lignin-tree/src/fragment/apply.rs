@@ -116,7 +116,8 @@ fn put_value<S: ChangeSink, V: Values>(
     value: CellValue<'_>,
     values: &mut V,
 ) -> Result<(), NodeError> {
-    let (page, old) = (node.node().address().page(), node.node().value());
+    let now = node.node();
+    let (page, old) = (now.address().page(), now.value());
     if old == value {
         return Ok(());
     }
@@ -143,9 +144,25 @@ fn shrink<V: Values>(
     let entry = &plan.cells[cell];
     let write = &plan.write.nodes[entry.node.expect("a node of the write")];
     let mut node = node_mut(page, origin(entry))?;
-    for (side, link) in Side::BOTH.into_iter().zip([write.left, write.right]) {
-        let old = node.node().link(side);
-        let old = old.map(|old| (old.child, old.aggregate.len()));
+    // Each change below is of one field, so the cell as it is now says
+    // what each field was before the changes that come before it.
+    let (links, feature_len, hosted_len, value_len) = {
+        let now = node.node();
+        let links =
+            Side::BOTH.map(|side| now.link(side).map(|old| (old.child, old.aggregate.len())));
+        let value_len = now.value().stored_len();
+        (
+            links,
+            now.feature().len(),
+            now.hosted_roots().len(),
+            value_len,
+        )
+    };
+    for ((side, link), old) in Side::BOTH
+        .into_iter()
+        .zip([write.left, write.right])
+        .zip(links)
+    {
         match (old, link) {
             (Some(_), None) => node.set_link(side, None)?,
             (Some((child, len)), Some(link)) if link.aggregate.len() < len => {
@@ -156,18 +173,18 @@ fn shrink<V: Values>(
             _ => {}
         }
     }
-    if write.feature.len() < node.node().feature().len() {
+    if write.feature.len() < feature_len {
         node.set_feature(write.feature)?;
     }
     if let HostedWrite::Set(roots) = write.hosted
-        && roots.len() < node.node().hosted_roots().len()
+        && roots.len() < hosted_len
     {
         let stored: Vec<Option<CellAddress>> = node.node().hosted_roots().collect();
         let roots = hosted_roots(entry, Some(write), stored.into_iter(), places);
         node.set_hosted_roots(&roots)?;
     }
     if let Some(value) = cell_value(write.value)
-        && value.stored_len() < node.node().value().stored_len()
+        && value.stored_len() < value_len
     {
         put_value(&mut node, value, values)?;
     }
