@@ -165,6 +165,11 @@ once one byte in a hundred of it is. It can come to rest well under 18, a cleani
 back whole files. The cleaner's module documentation (`lignin_store::cleaner`,
 "Which files a pass cleans") has the rule whole.
 
+A database that is opened only to be read is not cleaned: the cleaner's
+passes begin with the session's first commit, and what an earlier session
+left dead stays until then. `lignin compact` gives it back on a stopped
+database.
+
 Under commits back to back, as in a resync or a bulk load of large values,
 the value log is not held there: a file whose last live values belong to
 pages that a write transaction holds at nearly every try can stay until
