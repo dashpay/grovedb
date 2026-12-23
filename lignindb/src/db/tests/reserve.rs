@@ -17,7 +17,7 @@ use std::{
 };
 
 use lignin_io::{
-    sim::{Event, Fault, FaultRule, OpKind, OpSet, SimConfig},
+    sim::{Effect, Event, Fault, FaultRule, OpKind, OpSet, Outcome, SimConfig},
     Create, OpenMode, SimVfs, Vfs,
 };
 use lignin_store::{
@@ -2085,6 +2085,46 @@ fn ticks(db: &Db) -> bool {
     false
 }
 
+/// The bytes that the device kept of the operations it refused for room
+/// after its operation number `after`. The sectors that an append or a
+/// write left when it failed are in their file, and the capacity is no
+/// bound on them (`SimVfs::set_capacity`).
+fn kept_of_refused(fs: &SimVfs, after: u64) -> u64 {
+    let kept = |event: &Event| match event {
+        Event::Op(op) if op.op > after => match op.outcome {
+            Outcome::Injected {
+                fault: Fault::Enospc,
+                effect: Effect::AppendTorn(bytes) | Effect::Wrote(bytes),
+            } => Some(bytes),
+            _ => None,
+        },
+        _ => None,
+    };
+    fs.trace().iter().filter_map(kept).sum()
+}
+
+/// The appends and writes that the device was asked for since the reserve
+/// of the database was taken off it, whatever came of them. `None` if no
+/// operation after the one numbered `after` removed the reserve's file.
+fn asked_since_release(fs: &SimVfs, after: u64) -> Option<Vec<(OpKind, String)>> {
+    let reserve = Path::new(DIR).join(Reserve::FILE_NAME);
+    let reserve = reserve.display().to_string();
+    let mut since = None;
+    for event in fs.trace().iter() {
+        let Event::Op(op) = event else { continue };
+        if op.op <= after {
+            continue;
+        }
+        let removed = op.kind == OpKind::RemoveFile && matches!(op.outcome, Outcome::Ok);
+        if removed && op.path == reserve {
+            since = Some(Vec::new());
+        } else if let (Some(asked), OpKind::Append | OpKind::Write) = (&mut since, op.kind) {
+            asked.push((op.kind, op.path.clone()));
+        }
+    }
+    since
+}
+
 /// What a session did whose device filled while its cleaner was behind.
 struct Gave {
     /// What the workload came to after the release.
@@ -2158,6 +2198,9 @@ fn gives_room_back(seed: u64, reserve: u64) -> Gave {
     let mut state = State::new();
     write(&db, &mut state, first).expect("the first commit");
     ticks(&db);
+    // The device has the whole reserve before it has a capacity.
+    assert_eq!(held(&fs), reserve, "{context}");
+    let bounded_from = fs.stats().ops;
     let capacity = fs.used_bytes() + HEADROOM;
     fs.set_capacity(Some(capacity));
     for commits in 0.. {
@@ -2168,15 +2211,30 @@ fn gives_room_back(seed: u64, reserve: u64) -> Gave {
     }
     let full = db.stats().reserve;
     assert_eq!(
-        (full.held, full.releases),
-        (false, 1),
+        (full.held, full.releases, full.bytes_released),
+        (false, 1, reserve),
         "{context}: {full:?}"
     );
+    assert_eq!(held(&fs), 0, "{context}");
+    // The session gave the whole of its reserve back, and at rest it has
+    // asked the device for no room since. So all of the reserve is free,
+    // but for what the device kept of the operations it refused. A
+    // session that held less, or that used what it gave back, fails here.
+    let asked = asked_since_release(&fs, bounded_from);
+    assert_eq!(asked, Some(Vec::new()), "{context}");
+    let free = capacity.saturating_sub(fs.used_bytes());
+    let kept = kept_of_refused(&fs, bounded_from);
+    assert!(
+        free + kept >= reserve,
+        "{context}: {free} bytes are free, and the device kept {kept} of what it refused"
+    );
     // What is free beyond the bytes of the reserve is somebody else's.
-    let free = capacity - fs.used_bytes();
+    // Where the device kept sectors, they are in the room of the reserve,
+    // and nothing is free beyond it.
     let files = fs.used_bytes();
     let other = Reserve::of(options.vfs.clone(), Path::new("/"));
-    other.fill(free - reserve).expect("the rest of the device");
+    let beyond = free.saturating_sub(reserve);
+    other.fill(beyond).expect("the rest of the device");
 
     let shared = &*db.shared;
     // No loop runs yet.

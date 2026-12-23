@@ -303,6 +303,25 @@ page's cells fit in it. Sections 5 to 8 can therefore be changed, or tuned
 (PERF-08), without a format version, and a database written under one setting
 is read under any other.
 
+**F6. A write that keeps every length and every pointer moves nothing.** A
+write that deletes no node and drops no Merk, whose nodes all have a cell,
+that names by no pointer a node it does not have, and that leaves each of
+these cells its length and each link, hosted-root pointer and root pointer
+the cell it names, is made where the cells are. A hash update is such a
+write, and so is an update that gives a node a value of the stored length
+it has. Sections 5 to 8 have nothing of it to place, and are not applied to
+it: the fragments it holds stay as they are. One of them may be above the
+largest size (6.1), or small beside a parent's page that has room by now
+(M1). L1 and M1 apply to it in the next write that holds it and is not such
+a write. A write that holds a host that is behind (T3) is not made in this
+way.
+
+What this saves is the plan, which measures the fragments a write holds to
+apply L1 and M1. A test of `lignin-tree` (`fragment::tests::property`) runs
+updates of this kind with a key added or deleted in about one write of ten,
+once in place and once with every write planned: the run in place ends with
+at most one page more.
+
 ### 4.2 Sizes
 
 Three sizes steer the rules. Section 12 gives their values.
@@ -399,9 +418,9 @@ the pages are 16% full against 74% (section 14.4).
 
 ## 6. A full page
 
-A write first applies its change set by sections 5 and 8. That can leave a
-page above its capacity for the moment, or a fragment above the largest size.
-It then restores both, in this order.
+A write that is not made in place (F6) first applies its change set by
+sections 5 and 8. That can leave a page above its capacity for the moment,
+or a fragment above the largest size. It then restores both, in this order.
 
 ### 6.1 A fragment above the largest size
 
@@ -427,7 +446,7 @@ limited by L1 and may fill its page.
 
 L1 is applied once in a write, before 6.2. A fragment that V1 or M1 then
 takes above the largest size, by less than the small size, is cut by the
-next write that holds it.
+next write that holds it and is not made in place (F6).
 
 ### 6.2 A page above its capacity
 
@@ -494,11 +513,11 @@ matters.
 ## 7. A page a delete has emptied
 
 **M1. A small fragment moves into its parent's page when there is room.**
-After a write, every fragment it holds that is below the small size, and
-whose parent is in another page, is carried to that page if it fits within
-the capacity. This is what brings a subtree back to its host after a split
-separated them, and what removes a fragment that deletes have shrunk to
-nearly nothing.
+After a write that is not made in place (F6), every fragment it holds that
+is below the small size, and whose parent is in another page, is carried to
+that page if it fits within the capacity. This is what brings a subtree
+back to its host after a split separated them, and what removes a fragment
+that deletes have shrunk to nearly nothing.
 
 **M2. A page below the merge threshold gives its fragments away.** When a
 delete leaves a page below the merge threshold, each fragment of that page
@@ -1520,6 +1539,10 @@ owner can overrule one before FMT-02 and TREE-03 build on it.
     `NodeStore`** (section 13). The diff sees no write that changes no byte,
     reports the narrowest kind where Merk reports a wider one, and takes an
     operation as a whole. None of the three changes a page that is counted.
+25. **A write that moves nothing is made in place** (F6). The simulator
+    applies sections 6 and 7 in every transition, also in one that the tree
+    layer makes in place, so the cells it counts as carried by L1 and M1
+    can include cells that the tree layer carries in a later write.
 
 ## 18. Code, tests and reproduction
 

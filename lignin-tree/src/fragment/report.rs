@@ -130,6 +130,8 @@ pub struct Report {
 pub struct Counters {
     /// The writes that were applied.
     pub writes: u64,
+    /// Those of them that moved nothing and were made with no plan.
+    pub in_place: u64,
     /// The cells they put into pages for new nodes.
     pub created: u64,
     /// The cells they took out for deleted nodes.

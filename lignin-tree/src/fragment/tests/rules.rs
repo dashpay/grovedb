@@ -331,6 +331,7 @@ fn the_cells_of_a_fragment_are_counted_in_one_step_on_their_page() {
     // far fewer steps than the walks read cells: a walk reads the cells
     // of its fragment in the step it read the first of them in.
     let mut grove = grown_of(PageSize::DEFAULT, LayoutParams::PROPOSED, 6000, 60);
+    grove.planned = true;
     let before = walks();
     grove.mem.touched.clear();
     for index in 0..200 {

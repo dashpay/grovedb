@@ -70,6 +70,20 @@
 //!    write's scope back, and with it what the sinks of the pages and
 //!    [`Values`] were told.
 //!
+//! # A write that moves nothing
+//!
+//! A write in which every cell keeps its length and every pointer names
+//! what it named can be made in the second step alone: each cell is
+//! brought to what the write says where it is, and nothing is planned
+//! (`tree-layout.md` F6). A hash update is such a write. The module
+//! `still` says which writes are made so.
+//!
+//! The rules that look at every fragment a write holds, whatever the
+//! write changed in it (L1 and M1), are not applied by a write that is
+//! made so: it carries nothing. They are applied to those fragments by
+//! the next write that is planned and holds them.
+//! [`Fragments::apply_planned`] plans a write whatever it changes.
+//!
 //! # Allocation inside a page
 //!
 //! - **Slots.** A cell that arrives takes the lowest free slot of its page
@@ -215,6 +229,7 @@ mod layout;
 mod pages;
 mod plan;
 mod report;
+mod still;
 mod write;
 
 #[cfg(test)]
@@ -278,9 +293,34 @@ impl Fragments {
     /// Applies one write to the pages of `pages`, whose size is the
     /// layout's.
     ///
+    /// A write that moves nothing can be made where its cells are, with
+    /// no plan (module documentation, "A write that moves nothing"). A
+    /// write that is not made so is planned ([`Self::apply_planned`]).
+    ///
     /// On [`FragmentError::Write`] and [`FragmentError::NoRoom`] no page was
     /// changed. On any other error the pages may hold a part of the write.
     pub fn apply<P: Pages, V: Values>(
+        &mut self,
+        pages: &mut P,
+        values: &mut V,
+        write: &Write<'_>,
+    ) -> Result<Report, FragmentError> {
+        if let Some(report) = still::apply(pages, values, &mut self.hints, write)? {
+            self.counters.count(&report, 0, 0);
+            self.counters.in_place += 1;
+            return Ok(report);
+        }
+        self.apply_planned(pages, values, write)
+    }
+
+    /// Applies one write by a plan, whatever it changes: the rules are
+    /// applied to every fragment the write holds, also where the write
+    /// moves nothing. A write that states what its cells hold is how a
+    /// caller has them placed again, as after other parameters were set
+    /// ([`Self::set_layout`]).
+    ///
+    /// The errors are those of [`Self::apply`].
+    pub fn apply_planned<P: Pages, V: Values>(
         &mut self,
         pages: &mut P,
         values: &mut V,

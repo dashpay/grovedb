@@ -56,7 +56,7 @@ fn origin(cell: &Cell) -> CellAddress {
     cell.origin.expect("a cell of the pages has an address")
 }
 
-fn node_mut<'p, 'a, S: ChangeSink>(
+pub(super) fn node_mut<'p, 'a, S: ChangeSink>(
     page: &'p mut crate::node::NodePageMut<'a, S>,
     address: CellAddress,
 ) -> Result<NodeMut<'p, 'a, S>, NodeError> {
@@ -64,7 +64,7 @@ fn node_mut<'p, 'a, S: ChangeSink>(
         .ok_or(NodeError::NoNode { address })
 }
 
-fn tree_link<'a>(link: &LinkWrite<'a>, child: CellAddress) -> TreeLink<'a> {
+pub(super) fn tree_link<'a>(link: &LinkWrite<'a>, child: CellAddress) -> TreeLink<'a> {
     TreeLink {
         child,
         hash: link.hash,
@@ -74,7 +74,7 @@ fn tree_link<'a>(link: &LinkWrite<'a>, child: CellAddress) -> TreeLink<'a> {
     }
 }
 
-fn cell_value(value: ValueWrite<'_>) -> Option<CellValue<'_>> {
+pub(super) fn cell_value(value: ValueWrite<'_>) -> Option<CellValue<'_>> {
     match value {
         ValueWrite::Keep => None,
         ValueWrite::Inline(value) => Some(CellValue::Inline(value)),
@@ -111,7 +111,7 @@ fn hosted_roots(
 
 /// Gives a cell that stays another value, and says what became of the one
 /// it held.
-fn put_value<S: ChangeSink, V: Values>(
+pub(super) fn put_value<S: ChangeSink, V: Values>(
     node: &mut NodeMut<'_, '_, S>,
     value: CellValue<'_>,
     values: &mut V,

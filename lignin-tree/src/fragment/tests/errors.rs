@@ -44,15 +44,15 @@ pub(super) fn root(was: Option<CellAddress>, now: Target) -> RootWrite {
 }
 
 /// Pages with no grove to drive them.
-struct Bare {
-    mem: Mem,
-    log: Log,
-    fragments: Fragments,
+pub(super) struct Bare {
+    pub(super) mem: Mem,
+    pub(super) log: Log,
+    pub(super) fragments: Fragments,
 }
 
 impl Bare {
     /// One page with the node `m`, and `c` and `x` below it.
-    fn new() -> (Self, [CellAddress; 3]) {
+    pub(super) fn new() -> (Self, [CellAddress; 3]) {
         let mut bare = Self {
             mem: Mem::new(SIZE),
             log: Log::default(),
@@ -76,12 +76,12 @@ impl Bare {
         (bare, at)
     }
 
-    fn apply(&mut self, write: &Write<'_>) -> Result<Report, FragmentError> {
+    pub(super) fn apply(&mut self, write: &Write<'_>) -> Result<Report, FragmentError> {
         self.fragments.apply(&mut self.mem, &mut self.log, write)
     }
 
     /// Why `write` is refused. A write that is refused changes no page.
-    fn refused(&mut self, write: &Write<'_>) -> WriteError {
+    pub(super) fn refused(&mut self, write: &Write<'_>) -> WriteError {
         let (frames, records) = (self.mem.frames.clone(), self.mem.shadow.records.len());
         let error = self.apply(write).expect_err("the write is refused");
         assert_eq!(self.mem.frames, frames);
@@ -94,7 +94,7 @@ impl Bare {
         }
     }
 
-    fn refused_nodes(&mut self, nodes: &[NodeWrite<'_>]) -> WriteError {
+    pub(super) fn refused_nodes(&mut self, nodes: &[NodeWrite<'_>]) -> WriteError {
         self.refused(&Write {
             nodes,
             ..Write::default()
@@ -395,7 +395,7 @@ fn a_cell_that_still_points_at_a_removed_cell_is_found_when_it_is_read() {
 }
 
 /// The cell at `at`, read from its page, with the page checked.
-fn stored(bare: &Bare, at: CellAddress) -> lignin_format::tree_page::TreeCell<'_> {
+pub(super) fn stored(bare: &Bare, at: CellAddress) -> lignin_format::tree_page::TreeCell<'_> {
     let view = bare.mem.view(at.page());
     let page = view.tree_page();
     page.check(SIZE).expect("a valid page");
