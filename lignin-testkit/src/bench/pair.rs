@@ -896,14 +896,16 @@ impl Sitting {
         (self.turns.iter()).filter(move |turn| turn.engine == engine && turn.phase == phase)
     }
 
-    /// The storage reads the kernel counted for the cgroup of `engine`, for
-    /// one transition or read of `phase`; none where it counts none.
-    pub fn storage_reads(&self, phase: &str, engine: &str) -> Option<f64> {
-        let reads: Option<u64> = (self.of_engine(phase, engine))
-            .map(|turn| turn.reads.device_reads)
-            .sum();
-        let units: u64 = self.of_engine(phase, engine).map(|turn| turn.units).sum();
-        (units > 0).then(|| reads.map(|reads| reads as f64 / units as f64))?
+    /// The storage reads the kernel counted for the cgroup of `engine`, and
+    /// their bytes, for one transition or read of `phase`; none where it
+    /// counts none.
+    pub fn storage_reads(&self, phase: &str, engine: &str) -> Option<(f64, f64)> {
+        let of_turns = || self.of_engine(phase, engine);
+        let reads: Option<u64> = of_turns().map(|turn| turn.reads.device_reads).sum();
+        let bytes: Option<u64> = of_turns().map(|turn| turn.reads.device_bytes).sum();
+        let units: u64 = of_turns().map(|turn| turn.units).sum();
+        let a_unit = |count: u64| count as f64 / units as f64;
+        (units > 0).then(|| Some((a_unit(reads?), a_unit(bytes?))))?
     }
 
     /// The CPU the process of `engine` used before its turns of `phase`, over
@@ -938,7 +940,9 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
                 "{:<18} {engine:<9} {} storage reads a unit, {share:.2}% of a CPU between turns, \
                  {} groups dropped for it",
                 phase.phase,
-                reads.map_or("no count of".to_string(), |reads| format!("{reads:.3}")),
+                reads.map_or("no count of".to_string(), |(reads, bytes)| {
+                    format!("{:.1} KB in {reads:.3}", bytes / 1e3)
+                }),
                 sitting.dropped_for(&phase.phase, engine),
             );
             if let Some((most, last)) = sitting.sizes(&phase.phase, engine) {
@@ -1303,6 +1307,7 @@ mod tests {
         assert_eq!(all.storage_reads("create", "rocksdb"), None);
         for turn in &mut all.turns {
             turn.reads.device_reads = Some(50);
+            turn.reads.device_bytes = Some(80_000);
             turn.between_us = 1_000.0;
             turn.cpu_between_us = if turn.engine == "lignindb" {
                 250.0
@@ -1312,9 +1317,13 @@ mod tests {
         }
         assert_eq!(all.leaked("create", "rocksdb"), 0.0);
         assert_eq!(all.leaked("create", "lignindb"), 0.25);
-        assert_eq!(all.storage_reads("create", "lignindb"), Some(2.5));
+        assert_eq!(
+            all.storage_reads("create", "lignindb"),
+            Some((2.5, 4_000.0))
+        );
         assert_eq!(all.storage_reads("churn", "lignindb"), None);
-        let said = "2.500 storage reads a unit, 25.00% of a CPU between turns, 0 groups dropped";
+        let said =
+            "4.0 KB in 2.500 storage reads a unit, 25.00% of a CPU between turns, 0 groups dropped";
         assert!(table(&all).contains(said), "{}", table(&all));
     }
 

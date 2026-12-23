@@ -41,6 +41,32 @@ The load, the bytes of long write phases, the size, the checkpoint, the reopen a
 
 The runs are refused as repeats where they differ in the workload or the method, or where the two engines of one do not end on the same root hash. Their times are of a loaded machine with the engines one behind the other, so the quick card does not show them.
 
+## The sittings, and their numbers
+
+`lignin-testkit/bench/card.sh` sits a card: `quick` for the cycles, the instructions, the bytes, the pages, the reads of storage and the CPU of every row with the wall time of the warm reads, `full` for the other times. The numbers below were fixed from sittings that are not scored, before the first that is. A row that is not resolved may be sat once more at the same size; the two are then printed and read as one (`pair-table --pool`), and what is not resolved then stays so.
+
+| Sitting | State | Memory limit | Groups of four turns, and the size of a turn |
+| --- | --- | --- | --- |
+| warm reads, pool of 256 MiB | tmpfs | 4 GiB | point get 48 of 1,000 reads; point proof 48 of 400; 100 references 152 of 40 |
+| warm reads, pool of 162 MiB (counts only) | tmpfs | 4 GiB | the same, with 48 for 100 references |
+| writes paced by the block, and back to back (counts only) | tmpfs | 6 GiB | 100,000 creates an engine first, not scored; then create 96, update 48, delete 48, each of 600 transitions |
+| state larger than memory (counts only) | disk | 384 MiB | create, update and delete 24 each, of 600 transitions |
+| its control | disk | 4 GiB | the same |
+| whole runs back to back: the load, then 100,000 creates of churn and 200,000 of each write | disk | 8 GiB | 3 runs |
+| whole write phases paced by the block, of the same length | tmpfs | 8 GiB | 3 runs |
+| full card: writes paced by the block, their times | tmpfs, and disk | 6 GiB | after the same churn create 96, update 48, delete 48 |
+
+- **Why these numbers.** At them the noise of the pilots left room to tell a ratio of 0.80 from the bar in the cycles, and to show the loss of a transition that takes 1.4 to 2 times as long. They are too few to tell 0.80 from the bar in the wall time of a transition, which matters only once one comes near it.
+- **6 GiB for the writes.** RocksDB keeps the old files of a compaction beside the new ones, on tmpfs in memory, and came to 2.7 GiB in a short pilot.
+- **384 MiB** is the smallest limit that was tried, and both engines ran in it. The state is about 1 GB, so 2.6 to 2.8 times as large. RocksDB held 319 MiB of it in memory that cannot be taken back and LigninDB 269 MiB, which leaves both little for file cache.
+
+## Held out of the tuning
+
+A change can fit the inputs it was made on. So these are named before the tuning begins, and a unit that tunes the engine neither profiles them nor reads their rows; they are run at checkpoints only, on the head a round of work ends on, and a gain that they do not show is not a gain of the card:
+
+- **the workload of seed 7 with bodies of mixed sizes** (`--seed 7 --sizes mixed`): a million documents over 10,000 owners as in the reference, whose bodies have 32 to 127 bytes in eight of twenty, 128 to 1,023 in nine and 1,024 to 6,143 in three. The quick card is sat on it with `WORKLOAD="--seed 7 --sizes mixed" card.sh quick`, over a state that was loaded so;
+- **one stretch of each chain** in the replays: blocks 300,001 to 400,000 of mainnet and 500,001 to 600,000 of testnet. A replay goes through them, and what is held out is profiling them and reading their share of its time.
+
 ## How a row is judged
 
 The rule is the same for every row, and was fixed before the first scored sitting. The sittings before it were made to choose the length of the turns and the number of the groups, and none of them is scored.
