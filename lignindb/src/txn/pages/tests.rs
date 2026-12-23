@@ -99,11 +99,13 @@ fn records(run: &[u8]) -> usize {
 fn a_merged_run_gives_the_page_the_same_bytes_with_fewer_records() {
     let hashes: Vec<Hash> = (1..=12).map(|byte| [byte; 32]).collect();
     let (mut run, mut plain, mut merges) = (Vec::new(), Vec::new(), Merges::default());
+    let mut removed = Vec::new();
     let mut frame = vec![0; SIZE.get()];
     let sink = Both {
         merged: RunSink {
             run: &mut run,
             merges: &mut merges,
+            removed: &mut removed,
         },
         plain: &mut plain,
     };
@@ -173,12 +175,14 @@ fn a_merged_run_gives_the_page_the_same_bytes_with_fewer_records() {
 
     let base = frame.clone();
     let (mut run, mut plain, mut merges) = (Vec::new(), Vec::new(), Merges::default());
+    let mut removed = Vec::new();
     DeltaRunWriter::new(page_id(), None, &mut run);
     DeltaRunWriter::new(page_id(), None, &mut plain);
     let sink = Both {
         merged: RunSink {
             run: &mut run,
             merges: &mut merges,
+            removed: &mut removed,
         },
         plain: &mut plain,
     };
