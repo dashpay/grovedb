@@ -1875,23 +1875,20 @@ fn a_record_that_a_commit_kept_is_known_after_a_rollback_and_one_of_the_block_is
     }
 }
 
-/// A shape of the refused write that no rule of the fuzzer holds, kept
-/// here with what each engine answers. A tree that holds an item is
-/// removed by a batch's plain delete, and a batch then deletes below
-/// the item's key and in a tree beside that was never made. RocksDB
-/// kept the item's record: where it opens the subtree under that key it
-/// reads the record and refuses with `CorruptedPath`, for a parent
-/// that is no tree. LigninDB holds no record there and refuses with
-/// `InvalidPath`, for no element above the subtree. After the refusal
-/// each has the root hash the other has. The run ends there as a
-/// divergence in the cost and the error, on every grove version, with
-/// the delete below the item listed first: the batch writes into a tree that
-/// is neither at the removed tree's path nor the tree above it, so the
-/// refusal is of no family.
+/// A tree that holds an item is removed by a batch's plain delete, and
+/// a batch then deletes below the item's key and in a tree beside that
+/// was never made. RocksDB kept the item's record: where it opens the
+/// subtree under that key it reads the record and refuses with
+/// `CorruptedPath`, for a parent that is no tree. LigninDB holds no
+/// record there and refuses with `InvalidPath`, for no element above
+/// the subtree. After the refusal each has the root hash the other has.
+/// The subtree under the item is the first that LigninDB cannot open,
+/// on every grove version, in either order of opens: the refusal is
+/// passed over for its family, and the case runs to its end.
 #[test]
-fn a_batch_below_a_kept_item_is_refused_with_another_error_by_each_engine_and_ends_the_run() {
+fn a_batch_below_a_kept_item_is_refused_with_another_error_by_each_engine_and_passed_over() {
     use lignin_testkit::{
-        diff::Case,
+        diff::{Case, Family},
         workload::{BatchOp, Op, Write},
     };
 
@@ -1931,18 +1928,34 @@ fn a_batch_below_a_kept_item_is_refused_with_another_error_by_each_engine_and_en
         let number = number + 1;
         let case = Case::of(51, grove_version, ops.clone());
         let run = ran(&case);
-        let divergence = run.divergence.as_ref().expect("a divergence");
-        println!(
-            "grove version {number}: step {} differs in {:?}\n  RocksDB: {:?}\n  LigninDB: {:?}",
-            divergence.step, divergence.parts, divergence.reference, divergence.candidate
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(&case, "RocksDB", "LigninDB");
+            panic!("grove version {number}:\n{}", report.join("\n"));
+        }
+        assert_eq!(run.ended_at, None, "grove version {number}");
+        assert_eq!(run.tally.steps as usize, ops.len(), "{number}");
+        assert!(
+            run.failed_steps.is_empty(),
+            "{number}: {:?}",
+            run.failed_steps
         );
-        assert_eq!(divergence.step, REFUSED, "grove version {number}");
-        assert_eq!(divergence.parts, [Part::Cost, Part::Error], "{number}");
+        let [passed] = run.passed_refusals.as_slice() else {
+            panic!("grove version {number}: {:?}", run.passed_refusals);
+        };
+        assert_eq!(passed.step, REFUSED, "grove version {number}");
+        assert!(
+            passed
+                .parts
+                .iter()
+                .all(|part| [Part::Cost, Part::Error].contains(part)),
+            "{number}: {:?}",
+            passed.parts
+        );
         let line = |lines: &[String], start: &str| {
             let mut found = lines.iter().filter(|line| line.starts_with(start));
             found.next().cloned().unwrap_or_default()
         };
-        let (reference, candidate) = (&divergence.reference, &divergence.candidate);
+        let (reference, candidate) = (&passed.reference, &passed.candidate);
         assert_eq!(line(reference, "failed "), "failed CorruptedPath");
         assert_eq!(line(candidate, "failed "), "failed InvalidPath");
         assert_eq!(
@@ -1956,7 +1969,11 @@ fn a_batch_below_a_kept_item_is_refused_with_another_error_by_each_engine_and_en
         // Each has the root hash the other has.
         assert_eq!(line(reference, "root "), line(candidate, "root "));
         assert!(line(reference, "root ").len() > 5, "{reference:?}");
-        assert_eq!(run.ended_at, None, "grove version {number}");
+        let passed = run
+            .tally
+            .families
+            .answers_of(Family::RefusedBelowPlainDelete);
+        assert_eq!(passed, 1, "grove version {number}");
     }
 }
 
@@ -2557,6 +2574,90 @@ fn a_root_hash_that_differs_after_a_write_at_a_place_of_any_family_ends_the_run(
     }
 }
 
+/// The case of `seed` on grove version `version` as a run of the fuzzer
+/// generates it, keeping the contract of a put or not, run on both
+/// engines with what they store compared every 32 steps. It panics with
+/// the report where the run ends at a divergence.
+fn generated_and_run(
+    seed: u64,
+    version: u32,
+    keeps_the_put_contract: bool,
+) -> (lignin_testkit::diff::Case, lignin_testkit::diff::Run) {
+    use lignin_testkit::{
+        diff::{run, Case, Stored},
+        golden::run::STACK_BYTES,
+    };
+
+    let scratch = scratch();
+    let mut shape = Shape::default()
+        .for_grove_version(version)
+        .expect("a grove version");
+    shape.keeps_the_put_contract = keeps_the_put_contract;
+    let case = Case::generate(seed, &shape);
+    let ran = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || {
+                run(
+                    &case,
+                    &Side::<Reference>::of("RocksDB"),
+                    &Side::<Candidate>::of("LigninDB"),
+                    scratch.path(),
+                    Stored::Every(32),
+                    &|| false,
+                )
+            })
+            .expect("a thread")
+            .join()
+            .expect("the case runs")
+    })
+    .expect("the run");
+    let what = format!("{seed:#x} on grove version {version}");
+    for passed in &ran.passed_refusals {
+        let report = passed.report(&case, "RocksDB", "LigninDB").join("\n");
+        println!("{what}: passed over\n{report}");
+    }
+    if let Some(divergence) = &ran.divergence {
+        let report = divergence.report(&case, "RocksDB", "LigninDB").join("\n");
+        panic!("{what}:\n{report}");
+    }
+    assert_eq!(ran.cut_short, None, "{what}");
+    if let Some(ended) = &ran.ended_with {
+        println!(
+            "{what}: ended at step {} for {:?}",
+            ended.step, ran.ended_at
+        );
+    }
+    (case, ran)
+}
+
+/// The refusals of a batch of plain deletes that `ran` passed over for
+/// their family, each with its step and the error of each engine.
+fn passed_refusals_of_plain_deletes(
+    case: &lignin_testkit::diff::Case,
+    ran: &lignin_testkit::diff::Run,
+) -> Vec<(usize, String, String)> {
+    use lignin_testkit::workload::{BatchOp, Op};
+
+    let only_plain_deletes = |op: &Op| {
+        matches!(op, Op::Batch(_) | Op::FlagsBatch(_))
+            && op
+                .batch_ops()
+                .all(|op| matches!(op, BatchOp::Delete { .. }))
+    };
+    let failed = |lines: &[String]| {
+        let mut failed = lines.iter().filter(|line| line.starts_with("failed "));
+        failed.next().cloned().unwrap_or_default()
+    };
+    (ran.passed_refusals.iter())
+        .filter(|passed| only_plain_deletes(&case.ops[passed.step]))
+        .map(|passed| {
+            let (was, is) = (failed(&passed.reference), failed(&passed.candidate));
+            (passed.step, was, is)
+        })
+        .collect()
+}
+
 /// A batch of plain deletes that LigninDB refuses at a record a plain
 /// delete left, which RocksDB holds as a tree, and that RocksDB refuses
 /// further on, where another subtree of the batch is as deep. On grove
@@ -2564,114 +2665,237 @@ fn a_root_hash_that_differs_after_a_write_at_a_place_of_any_family_ends_the_run(
 /// first, in the order of their paths. In the two cases of those
 /// versions the subtree under the kept record is the first of them whose
 /// element LigninDB does not hold as a tree: the refusal is passed over
-/// for its family and the case goes on. On grove versions 4 and 5 the
-/// batch looks at its operations in the order they are listed, and in
-/// the case of grove version 5 the subtree under the kept record is not
-/// that of the first: no rule holds the refusal, and the run ends there
-/// as a divergence in the cost alone. Each case is generated as it was
+/// for its family, and the case goes on, to its end or to an answer of
+/// a family at which a case ends. Each case is generated as it was
 /// found, without the contract of a put.
 #[test]
 fn a_batch_of_plain_deletes_refused_under_a_kept_record_beside_a_subtree_as_deep() {
+    use lignin_testkit::diff::Family;
+
+    for (version, seed) in [(2, 0xd589_89a4_8ca4_e070_u64), (3, 0x62aa_4864_d9c2_b9d3)] {
+        let what = format!("{seed:#x} on grove version {version}");
+        let (case, ran) = generated_and_run(seed, version, false);
+        let refusals = passed_refusals_of_plain_deletes(&case, &ran);
+        let invalid = "failed InvalidPath".to_string();
+        let both_invalid =
+            |(_, was, is): &(usize, String, String)| *was == invalid && *is == invalid;
+        assert!(refusals.iter().any(both_invalid), "{what}: {refusals:?}");
+        if let Some(ended) = &ran.ended_with {
+            assert!(
+                refusals.iter().all(|(at, _, _)| *at < ended.step),
+                "{what}: {ended:?}"
+            );
+        }
+        let passed = ran
+            .tally
+            .families
+            .answers_of(Family::RefusedBelowPlainDelete);
+        assert!(passed >= 1, "{what}");
+    }
+}
+
+/// The same shape on grove versions 4 and 5, on which a batch of plain
+/// deletes looks at its operations in the order they are listed and
+/// opens the subtree of each: in a case of the fuzzer's on grove version
+/// 5 an operation into a subtree that both engines hold is listed
+/// before the one under the kept record. That one is the first whose
+/// element LigninDB does not hold as a tree, so the refusal is passed
+/// over for its family. The case is generated as it was found, without
+/// the contract of a put.
+#[test]
+fn a_batch_of_plain_deletes_refused_under_a_kept_record_listed_after_another_subtree() {
+    use lignin_testkit::diff::Family;
+
+    {
+        let seed = 0x32fa_dc4d_cfc7_3754_u64;
+        let what = format!("{seed:#x} on grove version 5");
+        let (case, ran) = generated_and_run(seed, 5, false);
+        let refusals = passed_refusals_of_plain_deletes(&case, &ran);
+        let invalid = "failed InvalidPath".to_string();
+        let both_invalid =
+            |(_, was, is): &(usize, String, String)| *was == invalid && *is == invalid;
+        assert!(refusals.iter().any(both_invalid), "{what}: {refusals:?}");
+        let passed = ran
+            .tally
+            .families
+            .answers_of(Family::RefusedBelowPlainDelete);
+        assert!(passed >= 1, "{what}");
+    }
+}
+
+/// A batch of plain deletes whose first subtree that LigninDB cannot
+/// open is under a record that a plain delete left and that RocksDB
+/// holds as an item: RocksDB refuses there with `CorruptedPath`, for a
+/// parent that is no tree, and LigninDB with `InvalidPath`, for no
+/// element above the subtree. In a case of the fuzzer's on grove
+/// version 3 the refusal is passed over for its family. It is generated
+/// as it was found, without the contract of a put.
+#[test]
+fn cases_with_a_batch_below_a_kept_item_pass_its_refusal_over() {
+    use lignin_testkit::diff::Family;
+
+    {
+        let (version, seed) = (3, 0x3552_94dd_7791_eefa_u64);
+        let what = format!("{seed:#x} on grove version {version}");
+        let (case, ran) = generated_and_run(seed, version, false);
+        let refusals = passed_refusals_of_plain_deletes(&case, &ran);
+        let at_the_item = |(_, was, is): &(usize, String, String)| {
+            was == "failed CorruptedPath" && is == "failed InvalidPath"
+        };
+        assert!(refusals.iter().any(at_the_item), "{what}: {refusals:?}");
+        let passed = ran
+            .tally
+            .families
+            .answers_of(Family::RefusedBelowPlainDelete);
+        assert!(passed >= 1, "{what}");
+    }
+}
+
+/// A write that RocksDB takes by a record a plain delete left and that
+/// LigninDB refuses, in cases of the fuzzer's that came to it after a
+/// rollback to a savepoint, which undid neither the delete nor a write
+/// over the record, or after an element that takes part in backward
+/// references, which the write neither carries nor puts over. The case
+/// remembers the record across the savepoint, and the element elsewhere
+/// does not keep the rule off: each case ends at that write, counted for
+/// its family, and no run ends. Two more of the hour's cases end there
+/// too, whose streams were shrunk to another shape. The cases of the
+/// hour keep the contract of a put; the one that was found before it
+/// existed does not.
+#[test]
+fn cases_after_a_savepoint_or_backward_references_end_at_the_write_rocksdb_alone_takes() {
+    use lignin_testkit::diff::Family;
+
+    for (version, seed, keeps) in [
+        (5, 0xe622_2470_5a8c_506e_u64, true),
+        (3, 0xf7b7_33f8_02ee_60fd, true),
+        (4, 0x40a0_14bb_2ad9_d4a5, true),
+        (3, 0xc8d3_6e8f_5747_b69a, true),
+        (4, 0x68c6_2322_5a76_a1c5, true),
+        (5, 0x0f98_6124_4fd7_e26e, true),
+        (5, 0x63c8_7c42_d8bb_5035, false),
+        (4, 0x612a_b9cf_c33c_0a48, true),
+        (5, 0x2a90_1e5a_6dca_2523, true),
+        (5, 0x6751_7b60_5bad_e009, true),
+        (1, 0xba2b_3299_6de4_13b4, true),
+    ] {
+        let what = format!("{seed:#x} on grove version {version}");
+        let (_, ran) = generated_and_run(seed, version, keeps);
+        assert_eq!(ran.ended_at, Some(Family::TakenBelowPlainDelete), "{what}");
+    }
+}
+
+/// A tree `a` with an item is removed by a batch's plain delete, or an
+/// item is put over it, and a tree beside it, `s`, which holds three
+/// items, is then read from right to left by a range that ends past its
+/// last key. The read seeks past that key and steps back, and lands on
+/// it only where a record follows the subtree of `s` in the order of
+/// the prefixes, which are hashes of the paths. RocksDB still holds the
+/// record of `a`'s item there and LigninDB does not, so where that
+/// record comes right after `s` and nothing else does, RocksDB answers
+/// the three rows and LigninDB none. Everything before the read is the
+/// same on both, the root hashes too. The read is of no family, so the
+/// run ends there; with `a` under other names the engines answer alike.
+#[test]
+fn a_descending_read_past_the_last_key_of_a_tree_beside_a_removed_one_differs_by_what_follows() {
     use lignin_testkit::{
-        diff::{run, Case, Family, Part, Stored},
-        golden::run::STACK_BYTES,
-        workload::{BatchOp, Op},
+        diff::{Case, Part},
+        workload::{BatchOp, Op, Query, QueryItem, Read, Write},
     };
 
-    let scratch = scratch();
-    let only_plain_deletes = |op: &Op| {
-        matches!(op, Op::Batch(_) | Op::FlagsBatch(_))
-            && op
-                .batch_ops()
-                .all(|op| matches!(op, BatchOp::Delete { .. }))
-    };
-    let refused_with_invalid_path =
-        |lines: &[String]| lines.iter().any(|line| line == "failed InvalidPath");
-    for (version, seed) in [
-        (2, 0xd589_89a4_8ca4_e070_u64),
-        (3, 0x62aa_4864_d9c2_b9d3),
-        (5, 0x32fa_dc4d_cfc7_3754),
-    ] {
-        let mut shape = Shape::default()
-            .for_grove_version(version)
-            .expect("a grove version");
-        shape.keeps_the_put_contract = false;
-        let case = Case::generate(seed, &shape);
-        let ran = std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .stack_size(STACK_BYTES)
-                .spawn_scoped(scope, || {
-                    run(
-                        &case,
-                        &Side::<Reference>::of("RocksDB"),
-                        &Side::<Candidate>::of("LigninDB"),
-                        scratch.path(),
-                        Stored::Every(32),
-                        &|| false,
-                    )
-                })
-                .expect("a thread")
-                .join()
-                .expect("the case runs")
+    let insert = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: at.iter().map(|segment| segment.to_vec()).collect(),
+            key: key.to_vec(),
+            element,
         })
-        .expect("the run");
-        let what = format!("{seed:#x} on grove version {version}");
-        let shown = |divergence: &lignin_testkit::diff::Divergence| {
-            divergence.report(&case, "RocksDB", "LigninDB").join("\n")
-        };
-        for passed in &ran.passed_refusals {
-            println!("{what}: passed over\n{}", shown(passed));
-        }
-        if version <= 3 {
-            if let Some(divergence) = &ran.divergence {
-                panic!("{what}:\n{}", shown(divergence));
-            }
-            assert_eq!(ran.cut_short, None, "{what}");
-            let refusals: Vec<usize> = (ran.passed_refusals.iter())
-                .filter(|passed| only_plain_deletes(&case.ops[passed.step]))
-                .filter(|passed| {
-                    refused_with_invalid_path(&passed.reference)
-                        && refused_with_invalid_path(&passed.candidate)
-                })
-                .map(|passed| passed.step)
-                .collect();
-            assert!(!refusals.is_empty(), "{what}");
-            // The case goes on after the refusal: to its end, or to an
-            // answer of a family at which a case ends.
-            if let Some(ended) = &ran.ended_with {
+    };
+    let read = Op::Read(Read::Query(Query {
+        path: vec![b"s".to_vec()],
+        items: vec![QueryItem::RangeTo(vec![9])],
+        subquery_path: None,
+        subquery_all: false,
+        limit: None,
+        left_to_right: false,
+        raw: true,
+    }));
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        for overwritten in [false, true] {
+            let mut differ = 0;
+            for name in 0..12 {
+                let a = format!("a{name}").into_bytes();
+                let removed = match overwritten {
+                    false => BatchOp::Delete {
+                        path: Vec::new(),
+                        key: a.clone(),
+                    },
+                    true => BatchOp::InsertOrReplace {
+                        path: Vec::new(),
+                        key: a.clone(),
+                        element: grovedb::Element::new_item(vec![1]),
+                    },
+                };
+                let mut ops = vec![insert(&[], b"s", grovedb::Element::empty_tree())];
+                for key in 1..=3u8 {
+                    ops.push(insert(
+                        &[b"s"],
+                        &[key],
+                        grovedb::Element::new_item(vec![key]),
+                    ));
+                }
+                ops.extend([
+                    insert(&[], &a, grovedb::Element::empty_tree()),
+                    insert(&[&a], b"x", grovedb::Element::new_item(vec![9])),
+                    Op::Commit,
+                    Op::Batch(vec![removed]),
+                    Op::Commit,
+                    read.clone(),
+                ]);
+                let case = Case::of(53, grove_version, ops);
+                let run = ran(&case);
+                let what = format!("a{name}, overwritten {overwritten}, grove version {number}");
+                let Some(divergence) = &run.divergence else {
+                    assert!(
+                        run.failed_steps.is_empty(),
+                        "{what}: {:?}",
+                        run.failed_steps
+                    );
+                    continue;
+                };
+                differ += 1;
+                let report = divergence.report(&case, "RocksDB", "LigninDB").join("\n");
+                assert_eq!(divergence.step, case.ops.len() - 1, "{what}:\n{report}");
+                assert_eq!(divergence.family, None, "{what}:\n{report}");
                 assert!(
-                    refusals.iter().all(|at| *at < ended.step),
-                    "{what}: {ended:?}"
+                    divergence.parts.contains(&Part::Result),
+                    "{what}:\n{report}"
                 );
-                println!(
-                    "{what}: ended at step {} for {:?}",
-                    ended.step, ran.ended_at
+                let not_of_the_read = [Part::RootHash, Part::Proof, Part::Error];
+                let other = divergence
+                    .parts
+                    .iter()
+                    .find(|part| not_of_the_read.contains(part));
+                assert_eq!(other, None, "{what}:\n{report}");
+                // RocksDB answers the three rows of `s`, LigninDB none.
+                let rows =
+                    |lines: &[String]| lines.iter().find(|line| line.starts_with("rows ")).cloned();
+                assert_eq!(
+                    rows(&divergence.reference).as_deref(),
+                    Some("rows 3"),
+                    "{what}:\n{report}"
                 );
+                assert_eq!(
+                    rows(&divergence.candidate).as_deref(),
+                    Some("rows 0"),
+                    "{what}:\n{report}"
+                );
+                println!("{what}:\n{report}");
             }
             assert!(
-                ran.tally
-                    .families
-                    .answers_of(Family::RefusedBelowPlainDelete)
-                    >= 1,
-                "{what}"
+                0 < differ && differ < 12,
+                "{differ} of 12 differ, {overwritten}, {number}"
             );
-        } else {
-            let divergence = ran.divergence.as_ref().expect("a divergence");
-            let report = shown(divergence);
-            assert!(
-                only_plain_deletes(&case.ops[divergence.step]),
-                "{what}:\n{report}"
-            );
-            assert_eq!(divergence.parts, [Part::Cost], "{what}:\n{report}");
-            assert!(
-                refused_with_invalid_path(&divergence.reference),
-                "{what}:\n{report}"
-            );
-            assert!(
-                refused_with_invalid_path(&divergence.candidate),
-                "{what}:\n{report}"
-            );
-            println!("{what}: no rule holds it\n{report}");
         }
     }
 }
