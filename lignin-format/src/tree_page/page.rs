@@ -423,7 +423,9 @@ impl<'a> TreePage<'a> {
         if offset < self.header.cells_at() {
             return None;
         }
-        TreeCell::key_at_start(self.bytes.get(offset..)?)
+        let key = TreeCell::key_at_start(self.bytes.get(offset..)?);
+        debug_assert_eq!(key, self.cell(slot).map(|cell| cell.key()));
+        key
     }
 
     /// The cell in `slot` and its shape, or `None` if the slot is free.
