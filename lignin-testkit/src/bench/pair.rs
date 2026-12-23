@@ -1043,7 +1043,7 @@ mod tests {
         // controls as wide as the difference.
         let few = wall(&sitting(LEAST_GROUPS - 1, 0.5, small));
         assert_eq!(few.verdict(), Verdict::NotResolved);
-        let wild = |turn: usize| [1.0, 3.0, 0.4, 1.7, 0.6][turn * 3 % 5];
+        let wild = |turn: usize| 0.4 + Rng::new(1_000 + turn as u64).below(2_600) as f64 / 1_000.0;
         let noisy = wall(&sitting(12, 0.5, wild));
         assert_eq!(noisy.verdict(), Verdict::NotResolved, "{noisy:?}");
     }
