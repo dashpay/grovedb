@@ -266,6 +266,13 @@ enum Mode<'db> {
     Immediate,
 }
 
+impl Mode<'_> {
+    /// Whether a write through a handle of this mode can be taken.
+    const fn writes(&self) -> bool {
+        !matches!(self, Self::ReadOnly | Self::Deferred(None))
+    }
+}
+
 /// The handle through which a Merk reads and writes the nodes of one
 /// subtree in a LigninDB write transaction.
 ///
@@ -278,7 +285,8 @@ pub struct LigninNodeStore<'db> {
 
 /// The nodes a handle is sized for at its start: about what one batch
 /// reads of a Merk of a million nodes, so that its maps of keys are not
-/// grown and hashed again a few times on the way.
+/// grown and hashed again a few times on the way. A handle that cannot
+/// write keeps no first reads, and has no room for them.
 const NODES_A_HANDLE_READS: usize = 32;
 
 /// What a [`LigninNodeStore`] holds.
@@ -503,13 +511,17 @@ fn node_inner(key: Vec<u8>, node: StoredNode) -> Result<TreeNodeInner, Error> {
 
 impl<'db> LigninNodeStore<'db> {
     fn new(access: &'db (dyn Access + 'db), subtree: LigninSubtree, mode: Mode<'db>) -> Self {
+        let first_reads = match mode.writes() {
+            true => NODES_A_HANDLE_READS,
+            false => 0,
+        };
         Self {
             held: Box::new(Held {
                 access,
                 subtree,
                 mode,
                 hints: RefCell::new(HashMap::with_capacity(NODES_A_HANDLE_READS)),
-                reads: RefCell::new(HashMap::with_capacity(NODES_A_HANDLE_READS)),
+                reads: RefCell::new(HashMap::with_capacity(first_reads)),
                 trees: RefCell::new(HashSet::new()),
                 began: Cell::new(None),
                 placed: Cell::new(false),
@@ -828,7 +840,7 @@ impl<'db> LigninNodeStore<'db> {
     /// of unlinked records) is kept only by a handle that can write: every
     /// write through another is refused, whatever it would have kept.
     fn writes(&self) -> bool {
-        !matches!(self.held.mode, Mode::ReadOnly | Mode::Deferred(None))
+        self.held.mode.writes()
     }
 
     /// Keeps the key of a node that was loaded with the element of a tree
