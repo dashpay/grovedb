@@ -14,8 +14,9 @@
 //! - every unsafe block, `unsafe impl` and `unsafe extern` block has a
 //!   `SAFETY:` comment directly above it, and every `unsafe fn` a
 //!   `# Safety` section
-//! - the unsafe code of the buffer pool and of the direct I/O path's ring
-//!   is, site for site, what the audit's inventories list, and every test
+//! - the unsafe code of the buffer pool, of the direct I/O path's ring and
+//!   of the one test of GroveDB's side of the engine that has some is, site
+//!   for site, what the audit's inventories list, and every test
 //!   an inventory names exists and is not ignored, but for the tests of the
 //!   ring's system calls under Miri: every other row of the ring's
 //!   inventory names first a test of the model that Miri runs
@@ -53,6 +54,12 @@ const RING: &str = "lignin-io/src/linux/ring.rs";
 /// Where the tests of the direct I/O path are.
 const LINUX: &str = "lignin-io/src/linux";
 
+/// The file of GroveDB's side of the engine that has unsafe code: a test.
+const GUARD: &str = "grovedb/src/engine/lignin/tests/proof_stack.rs";
+
+/// Where the tests of GroveDB's side of the engine are.
+const ENGINE: &str = "grovedb/src/engine/lignin/tests";
+
 /// The files with an `allow`, and the module it is on in each.
 const ALLOW: [(&str, &str); 2] = [
     ("lignin-store/src/cache/mod.rs", "frame"),
@@ -61,7 +68,11 @@ const ALLOW: [(&str, &str); 2] = [
 
 /// The inventories of the audit: the file each is of, its table, and where
 /// the tests it names are.
-const INVENTORIES: [(&str, &str, &str); 2] = [(FRAME, "frame", CACHE), (RING, "ring", LINUX)];
+const INVENTORIES: [(&str, &str, &str); 3] = [
+    (FRAME, "frame", CACHE),
+    (RING, "ring", LINUX),
+    (GUARD, "guard", ENGINE),
+];
 
 /// What may be on a test that the ring's inventory names beside `#[test]`
 /// and the build of a model, where [`NOT_UNDER_MIRI`] lets it: that Miri
@@ -883,8 +894,9 @@ fn unsafe_code_is_in_the_files_the_audit_lists_and_nowhere_else() {
     let rows = table(&audit, "allocators");
     let mut listed: BTreeSet<String> = rows.iter().map(|row| names(&row[0])[0].clone()).collect();
     assert_eq!(listed.len(), rows.len());
-    listed.insert(FRAME.to_string());
-    listed.insert(RING.to_string());
+    for (file, ..) in INVENTORIES {
+        assert!(listed.insert(file.to_string()), "{file} is in two tables");
+    }
 
     let sources = sources();
     let found: BTreeSet<String> = sources
@@ -1104,7 +1116,7 @@ fn every_unsafe_block_says_why_it_is_sound() {
 }
 
 #[test]
-fn the_inventories_are_the_unsafe_code_of_the_buffer_pool_and_of_the_ring() {
+fn the_inventories_are_the_unsafe_code_of_their_files() {
     for (file, name, _) in INVENTORIES {
         let source = &sources()[file];
         let found = keys(&sites(source));
@@ -1261,8 +1273,12 @@ fn every_test_the_inventory_names_is_a_test_that_runs() {
             }
             named.extend(tests);
         }
-        let least = if file == FRAME { 10 } else { 5 };
-        assert!(named.len() > least, "{} tests", named.len());
+        let least = match file {
+            FRAME => 11,
+            RING => 6,
+            _ => 1,
+        };
+        assert!(named.len() >= least, "{} tests", named.len());
     }
 
     // A test under a counting allocator is in the file that has the
