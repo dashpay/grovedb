@@ -264,7 +264,10 @@ impl ValueStore {
     /// It walks the file. For each value it asks `owners` whether the page
     /// the value's back pointer names holds the pointer to it
     /// ([`ValueOwners::find`]). If not, it goes on to the next value. If
-    /// so, it appends the value to `to` with the same back pointer.
+    /// so, it appends the value to `to` with the same back pointer. A value
+    /// that a change of this session released, and none acquired again
+    /// since, is passed over without asking: no cell holds it, and the look
+    /// would load its owner's page for nothing.
     ///
     /// `to` must be a writer of this store
     /// ([`ValueStoreError::WrongStore`]).
@@ -293,10 +296,11 @@ impl ValueStore {
             FormatVersion::V1 => {}
         }
 
+        let (began, released) = self.begin_pass(file);
         let mut copies = CopiedValues {
             file,
             session: self.session(),
-            began: self.applied_so_far(),
+            began,
             moves: Vec::new(),
             unowned: 0,
             copied_bytes: 0,
@@ -305,6 +309,10 @@ impl ValueStore {
         let mut walk = ValueWalk::new(source);
         while let Some(walked) = walk.next_walked()? {
             let (page, from) = (walked.value.owner(), walked.pointer);
+            if released.contains(&from.offset()) {
+                copies.unowned += 1;
+                continue;
+            }
             let Some(found) = owners.find(page, from).map_err(ValueStoreError::Owners)? else {
                 copies.unowned += 1;
                 continue;
