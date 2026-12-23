@@ -108,6 +108,24 @@ pub(super) fn linked(db: &Db) -> BTreeMap<FileId, (u64, u64)> {
     live
 }
 
+/// The bytes of the copies that were made out of the segments that wait
+/// to be deleted: what the store holds twice.
+pub(super) fn copies_waiting(state: &CleanerState) -> u64 {
+    let work = crate::cleaner::state::lock(&state.work);
+    work.retired
+        .values()
+        .map(|retired| retired.moved_bytes)
+        .sum()
+}
+
+/// Gives `to`, the state of a cleaner that has made no pass, the segments
+/// that wait to be deleted under `from`: a test that goes on with other
+/// settings goes on with what the first cleaner left waiting.
+pub(super) fn hand_over_waiting(from: &CleanerState, to: &CleanerState) {
+    let waiting = crate::cleaner::state::lock(&from.work).retired.clone();
+    crate::cleaner::state::lock(&to.work).retired = waiting;
+}
+
 /// The segments the store has, in the order of their ids.
 pub(super) fn segment_ids(db: &Db) -> Vec<FileId> {
     db.segments

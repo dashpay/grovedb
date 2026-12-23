@@ -60,14 +60,21 @@ pub struct CleanerConfig {
     /// on. The lower it is, the more bytes the cleaner writes for each
     /// byte it gives back.
     pub target_dead_percent: u8,
-    /// The most that waits for a table checkpoint: the share of the bytes
-    /// of all blocks, in a hundred, that the segments may hold which the
-    /// page table points into no more and which only the table checkpoint
-    /// in force still keeps. A checkpoint is asked for when they hold
-    /// that much, and when the cleaner would move blocks and has no room
-    /// for the copies under it: a copy takes room until its segment is
-    /// deleted. While no checkpoint can be taken, only a segment that
-    /// still fits under it is moved.
+    /// The room for the cleaner's copies, and the share at which the
+    /// cleaner asks for a table checkpoint: both in a hundred of the bytes
+    /// of all blocks as a round of the cleaner reads them.
+    ///
+    /// The room is what a round tests the bytes that live in a segment
+    /// against, with what the cleaner has charged already, where it tests
+    /// a segment before it begins on it. The four rules of the [module's
+    /// section on moving](crate::cleaner#moving) say what is charged, and
+    /// which segments are chosen with the test and which without. A
+    /// segment is charged what lives in it and not its length.
+    ///
+    /// A table checkpoint is asked for when the retired segments that only
+    /// a checkpoint keeps hold this share, and when there are such
+    /// segments and a round passed a segment over for want of room before
+    /// it chose any ([deleting](crate::cleaner#deleting)).
     pub checkpoint_dead_percent: u8,
     /// A segment that is being filled is sealed when its dead blocks are
     /// this share of the bytes of all blocks, in a hundred, and a
@@ -133,11 +140,11 @@ impl CleanerConfig {
     /// The defaults: work towards 14 dead bytes in a hundred in segments;
     /// in the value log, clean files at least 40 in a hundred dead once
     /// more than 18 in a hundred of its bytes are, and the most dead file
-    /// once one byte in a hundred of it is while more than 20 are; let at
-    /// most 4 in a
-    /// hundred wait for a table
-    /// checkpoint; close a file that is being filled when it holds 1 in a
-    /// hundred of the bytes of its kind
+    /// once one byte in a hundred of it is while more than 20 are; give
+    /// the cleaner's copies a room of 4 in a hundred of the blocks, and
+    /// ask for a table checkpoint when as much waits for one; close a
+    /// file that is being filled when it holds 1 in a hundred of the
+    /// bytes of its kind
     /// ([`CleanerConfig::max_segment_percent`]), or when 2 in a hundred of
     /// them are dead in it, and none before it holds 64 KiB; copy 8 MiB
     /// of blocks in a
@@ -145,8 +152,10 @@ impl CleanerConfig {
     ///
     /// With these, the dead space of a store stays below 20 in a hundred
     /// under a steady load of commits, as read after a pass of the
-    /// cleaner: in the segments, 14 that the cleaner leaves, and at most 4
-    /// more in what was emptied and waits to be deleted. In the value log,
+    /// cleaner: in the segments, the 14 that the cleaner works towards in
+    /// those it has not emptied, and the 4 at which it asks for a table
+    /// checkpoint for those it has emptied and that wait for one. In the
+    /// value log,
     /// at most 20, the ceiling, once the cleaner has caught up, but for the
     /// files being filled and those set aside: the worst case, which deaths
     /// spread evenly over the files can reach. That is for a store with no

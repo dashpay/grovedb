@@ -366,17 +366,18 @@ impl<'s> Cleaner<'s> {
         // block go: nothing is moved.
         let durable = work.failed.is_empty() && !self.write_back.state().segments_not_durable();
         let mut chosen = match durable {
-            true => victims(&space, &out, &work.unreadable, config, waiting),
+            true => victims(&space, &out, &work.unreadable, &work.moved, config, waiting),
             false => Chosen::default(),
         };
         if chosen.no_room {
-            // The dead space is above its target, and what waits to be
-            // deleted leaves no room for the segment that is most worth
-            // it: a table checkpoint sets free what waits for one. What
-            // waits for a running operation stays, and a smaller segment
-            // is taken then.
+            // The dead space is above its target, and the segment that is
+            // most worth it was passed over for want of room. A table
+            // checkpoint is asked for by the rule of
+            // `reclaim_with_checkpoint`, which is told that one is wanted,
+            // and what it sets free leaves the charge. Then the choice is
+            // made again.
             waiting = self.reclaim_with_checkpoint(work, pass, all, true)?;
-            chosen = victims(&space, &out, &work.unreadable, config, waiting);
+            chosen = victims(&space, &out, &work.unreadable, &work.moved, config, waiting);
         }
         mark_retired(&mut space, work);
         *lock(&self.state.space) = space.clone();
@@ -398,11 +399,12 @@ impl<'s> Cleaner<'s> {
     /// and one is `wanted`. Once one was put off, none is asked for again
     /// in the pass.
     ///
-    /// Returns the bytes of the blocks of the segments that still wait to
-    /// be deleted, whatever they wait for. One that waits for a running
-    /// operation takes its room as one that waits for a checkpoint does:
-    /// until it is deleted, the store holds twice what was moved out of
-    /// it.
+    /// Returns the bytes that were moved out of the segments that still
+    /// wait to be deleted, whatever they wait for. One that waits for a
+    /// running operation takes its room as one that waits for a
+    /// checkpoint does: until it is deleted, the store holds twice what
+    /// was moved out of it. A segment whose blocks all died where they
+    /// were takes none.
     fn reclaim_with_checkpoint(
         &self,
         work: &mut Work,
@@ -437,7 +439,7 @@ impl<'s> Cleaner<'s> {
         Ok(work
             .retired
             .values()
-            .map(|retired| retired.block_bytes)
+            .map(|retired| retired.moved_bytes)
             .sum())
     }
 
@@ -481,6 +483,8 @@ impl<'s> Cleaner<'s> {
 
         work.blocks_end
             .retain(|file, _| extents.iter().any(|extent| extent.file == *file));
+        work.moved
+            .retain(|file, _| extents.iter().any(|extent| extent.file == *file));
         let mut space = Space {
             segments: Vec::with_capacity(extents.len()),
             oldest_pin: Some(pinned.oldest()),
@@ -523,8 +527,13 @@ impl<'s> Cleaner<'s> {
     /// the segment holds a guard of an earlier epoch.
     fn retire(&self, work: &mut Work, file: FileId, block_bytes: u64, pass: &mut Pass) {
         let epoch = self.stores().versions.next_epoch();
-        work.retired
-            .insert(file, RetiredSegment { epoch, block_bytes });
+        let moved_bytes = work.moved.remove(&file).unwrap_or(0);
+        let retired = RetiredSegment {
+            epoch,
+            block_bytes,
+            moved_bytes,
+        };
+        work.retired.insert(file, retired);
         pass.retired += 1;
         count(&self.state.counters.segments_retired, 1);
     }
@@ -652,6 +661,7 @@ impl<'s> Cleaner<'s> {
                     count(&counters.blocks_moved, 1);
                     count(&counters.bytes_moved, u64::from(to.len));
                     copied(at, to.len);
+                    *work.moved.entry(from.file).or_default() += u64::from(to.len);
                 }
                 Ok(Moved::Lost(to)) => {
                     pass.blocks_lost += 1;
@@ -659,6 +669,7 @@ impl<'s> Cleaner<'s> {
                     count(&counters.blocks_lost, 1);
                     count(&counters.bytes_lost, u64::from(to.len));
                     copied(at, to.len);
+                    *work.moved.entry(from.file).or_default() += u64::from(to.len);
                 }
                 // The store has the segment no more, and no link of the
                 // page points to the block: the block lost its link after
@@ -995,37 +1006,41 @@ fn mark_retired(space: &mut Space, work: &Work) {
 #[derive(Debug, Default)]
 pub(super) struct Chosen {
     pub(super) segments: Vec<FileId>,
-    /// Whether the segment that is most worth it was passed over, because
-    /// what waits to be deleted leaves no room for it.
+    /// Whether a segment was passed over for want of room before any was
+    /// chosen.
     pub(super) no_room: bool,
 }
 
-/// The segments whose live blocks are to be moved, the one with the
-/// largest share of dead bytes first: as many as it takes to bring the
-/// dead bytes of the segments that are not retired down to the target, and
-/// no more than can wait for one table checkpoint.
+/// The segments whose live blocks a round moves: the choice by the four
+/// rules of the module's section on moving, which this function is.
 ///
-/// Moving the live blocks out of a segment and deleting it takes its dead
-/// bytes out of both sums: the copies are as long as what they copy. Until
-/// the segment is deleted, the store holds its blocks twice, and a segment
-/// that the table checkpoint in force points into is deleted only after
-/// the next one. So what is chosen, with the `waiting` bytes of the
-/// segments that wait to be deleted already, is no more than the share at
-/// which a checkpoint is asked for
-/// ([`CleanerConfig::checkpoint_dead_percent`]). With nothing waiting, one
-/// segment is chosen whatever its size. A segment that does not fit is
-/// passed over for one further down that does, and the caller is told if
-/// that was the first one ([`Chosen::no_room`]): a table checkpoint may
-/// make the room for it.
+/// The candidates are the segments of `space` that are in neither `out`
+/// nor `unreadable`, that have no writer, and that hold both live blocks
+/// and dead bytes. They are gone through in the order of their share of
+/// dead bytes, the largest first. The choice stops at the first candidate
+/// it comes to while the dead bytes of the segments that are in neither
+/// set, less those of the candidates chosen, are not over
+/// [`CleanerConfig::target_dead_percent`] of the bytes of the blocks of
+/// those segments, less the same.
 ///
-/// `out` are the segments that are retired, or were when `space` was
-/// read. They are left out of the sums, and so are the segments that
-/// cannot be read: what is dead in them stays, whatever is moved out of
-/// the others.
+/// The charge begins as `waiting`, and for each segment of `begun` that
+/// is in neither set, the bytes that `begun` gives it and the live bytes
+/// that `space` gives it. A candidate of `begun` is chosen, and the charge
+/// stays as it is. Any other candidate is chosen if the charge is nothing,
+/// or if the charge with the candidate's live bytes is not over
+/// [`CleanerConfig::checkpoint_dead_percent`] of the bytes of all blocks
+/// of `space`, and its live bytes are added to the charge. Otherwise it is
+/// passed over, and [`Chosen::no_room`] is set if none was chosen before.
+///
+/// The round gives as `waiting` the bytes of the copies that were made out
+/// of the segments that wait to be deleted, as `begun` those made out of
+/// each segment that is not retired, and as `out` the segments that are
+/// retired, or were when `space` was read.
 pub(super) fn victims(
     space: &Space,
     out: &BTreeSet<FileId>,
     unreadable: &BTreeSet<FileId>,
+    begun: &BTreeMap<FileId, u64>,
     config: &CleanerConfig,
     waiting: u64,
 ) -> Chosen {
@@ -1058,22 +1073,32 @@ pub(super) fn victims(
         other_share.cmp(&one_share).then(one.file.cmp(&other.file))
     });
     let mut chosen = Chosen::default();
-    let mut waits = waiting;
+    // The charge: what waits, and for a segment that was begun, the copies
+    // made out of it and what lives in it.
+    let mut waits = begun
+        .iter()
+        .filter(|(file, _)| !out.contains(file) && !unreadable.contains(file))
+        .fold(waiting, |sum, (file, moved)| {
+            let left = space.segment(*file).map_or(0, |segment| segment.live_bytes);
+            sum.saturating_add(*moved).saturating_add(left)
+        });
     for segment in candidates {
         if !is_over(dead, all, config.target_dead_percent) {
             break;
         }
-        let with_it = waits.saturating_add(segment.block_bytes);
-        if waits != 0 && is_over(with_it, total, config.checkpoint_dead_percent) {
-            // It does not fit beside what waits. A smaller one further
-            // down may.
-            chosen.no_room |= chosen.segments.is_empty();
-            continue;
+        if !begun.contains_key(&segment.file) {
+            let with_it = waits.saturating_add(segment.live_bytes);
+            if waits != 0 && is_over(with_it, total, config.checkpoint_dead_percent) {
+                // What lives in it does not fit beside the charge. Of one
+                // further down, it may.
+                chosen.no_room |= chosen.segments.is_empty();
+                continue;
+            }
+            waits = with_it;
         }
         chosen.segments.push(segment.file);
         dead -= segment.dead_bytes();
         all -= segment.dead_bytes();
-        waits = with_it;
     }
     chosen
 }

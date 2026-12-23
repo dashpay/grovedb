@@ -36,6 +36,10 @@ pub(super) struct RetiredSegment {
     pub(super) epoch: Epoch,
     /// The bytes of its blocks.
     pub(super) block_bytes: u64,
+    /// The bytes of the copies that were made of its blocks: what the
+    /// store holds twice until the segment is deleted. None for a segment
+    /// whose blocks all died where they were.
+    pub(super) moved_bytes: u64,
 }
 
 /// What told the last pass that it had nothing to do.
@@ -72,6 +76,10 @@ pub(super) struct Work {
     pub(super) values: Option<ValueWriter>,
     /// The segments that wait to be deleted.
     pub(super) retired: BTreeMap<FileId, RetiredSegment>,
+    /// The bytes of the copies made out of each segment that is not
+    /// retired: of a victim that a pass left with live blocks, at its
+    /// throttle or at a block it could not read.
+    pub(super) moved: BTreeMap<FileId, u64>,
     /// What the value log may drop, each with the epoch that was started
     /// when it was asked (`ValueStore::retire`).
     pub(super) value_tokens: VecDeque<(Retired, Epoch)>,

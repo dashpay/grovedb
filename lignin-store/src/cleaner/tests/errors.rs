@@ -198,19 +198,20 @@ fn no_segment_is_cleaned_for_the_sake_of_one_that_cannot_be_read() {
     let (none, damaged) = (BTreeSet::new(), BTreeSet::from([file(1)]));
     // 950 bytes of 3000 are dead: the segment that holds most of them is
     // emptied, and that is enough.
-    let chosen = victims(&space, &none, &none, &config, 0);
+    let chosen = victims(&space, &none, &none, &BTreeMap::new(), &config, 0);
     assert_eq!(chosen.segments, [file(1)]);
     // It cannot be read: of the others, 50 bytes of 2000 are dead.
-    let chosen = victims(&space, &none, &damaged, &config, 0);
+    let chosen = victims(&space, &none, &damaged, &BTreeMap::new(), &config, 0);
     assert!(chosen.segments.is_empty() && !chosen.no_room, "{chosen:?}");
     // And it waits to be deleted: the same.
-    let chosen = victims(&space, &damaged, &none, &config, 0);
+    let chosen = victims(&space, &damaged, &none, &BTreeMap::new(), &config, 0);
     assert!(chosen.segments.is_empty() && !chosen.no_room, "{chosen:?}");
 }
 
 /// The segments a round moves the blocks out of: the one with the largest
 /// share of dead bytes first, as many as bring the dead space within its
-/// target, and no more than can wait to be deleted at once.
+/// target, and of those, the ones whose live bytes fit in the room beside
+/// the copies that wait, or one where nothing waits.
 #[test]
 fn a_round_chooses_no_more_than_can_wait_to_be_deleted() {
     use std::collections::BTreeSet;
@@ -254,28 +255,175 @@ fn a_round_chooses_no_more_than_can_wait_to_be_deleted() {
             checkpoint_dead_percent: room,
             ..CleanerConfig::new()
         };
-        let chosen = victims(&space, &none, &none, &config, waiting);
+        let chosen = victims(&space, &none, &none, &BTreeMap::new(), &config, waiting);
         let files: Vec<u32> = chosen.segments.iter().map(|file| file.get()).collect();
         (files, chosen.no_room)
     };
     // With room for everything: the five worst, after which 650 bytes of
     // 7,400 are dead.
     assert_eq!(chosen(10, 100, 0), (vec![1, 2, 3, 4, 5], false));
-    // 2,600 bytes may wait: two of the large ones, and then the small one,
-    // which fits where a third large one does not.
-    assert_eq!(chosen(10, 25, 0), (vec![1, 2, 11], false));
-    // 1,000 wait already: one large one, and the small one.
-    assert_eq!(chosen(10, 25, 1000), (vec![1, 11], false));
-    // 2,000 wait already: no large one fits, and the small one does. The
-    // worst segment was passed over, which the caller is told.
-    assert_eq!(chosen(10, 25, 2000), (vec![11], true));
-    // 2,400 wait already: none fits, and that is why none is chosen.
-    assert_eq!(chosen(10, 25, 2400), (vec![], true));
+    // 1,040 bytes of copies may wait. A segment is charged what lives in
+    // it: 300 and 350 bytes for the two worst, and then the 200 of the
+    // small one, which fit where the 400 of the third do not.
+    assert_eq!(chosen(10, 10, 0), (vec![1, 2, 11], false));
+    // Copies of 500 bytes wait already: the worst one, and the small one.
+    assert_eq!(chosen(10, 10, 500), (vec![1, 11], false));
+    // Copies of 800 bytes wait already: the 300 of the worst do not fit,
+    // and the 200 of the small one do. The worst segment was passed over,
+    // which the caller is told.
+    assert_eq!(chosen(10, 10, 800), (vec![11], true));
+    // Copies of 900 bytes wait already: none fits, and that is why none
+    // is chosen.
+    assert_eq!(chosen(10, 10, 900), (vec![], true));
     // Nothing waits, and no segment fits: one is taken all the same.
-    assert_eq!(chosen(10, 5, 0), (vec![1], false));
+    assert_eq!(chosen(10, 2, 0), (vec![1], false));
     // Within the target nothing is chosen, whatever room there is.
     assert_eq!(chosen(36, 100, 0), (vec![], false));
-    assert_eq!(chosen(36, 25, 2400), (vec![], false));
+    assert_eq!(chosen(36, 10, 900), (vec![], false));
+}
+
+/// **A segment is charged what lives in it, not its length.** Copies wait
+/// to be deleted, and of two segments one is large and nearly all dead and
+/// the other is small and has more live bytes. The large one sorts first
+/// and is chosen: its live bytes fit beside what waits, though its length
+/// is many times the room. The small one is chosen after it where its
+/// live bytes fit as well, and is passed over where they do not.
+#[test]
+fn a_large_segment_that_is_nearly_dead_is_taken_though_copies_wait() {
+    use std::collections::BTreeSet;
+
+    use lignin_format::manifest::FileState;
+
+    use crate::cleaner::clean::victims;
+
+    let file = |raw| FileId::new(raw).expect("an id");
+    let segment = |raw, block_bytes, live_bytes| SegmentSpace {
+        file: file(raw),
+        state: FileState::Sealed,
+        has_writer: false,
+        block_bytes,
+        live_bytes,
+        live_blocks: 1,
+        pinned_bytes: 0,
+        retired: false,
+    };
+    // 100,000 bytes of blocks: one segment of 64,000 with 1,000 live, one
+    // of 5,000 with 1,500 live, and 31,000 bytes in which nothing is dead.
+    let space = Space {
+        segments: vec![
+            segment(1, 31_000, 31_000),
+            segment(2, 64_000, 1000),
+            segment(3, 5000, 1500),
+        ],
+        oldest_pin: None,
+    };
+    assert_eq!((space.block_bytes(), space.dead_bytes()), (100_000, 66_500));
+    let none = BTreeSet::new();
+    let chosen_after = |room, waiting, begun: &[(u32, u64)]| {
+        let config = CleanerConfig {
+            target_dead_percent: 0,
+            checkpoint_dead_percent: room,
+            ..CleanerConfig::new()
+        };
+        let begun: BTreeMap<FileId, u64> =
+            (begun.iter().map(|(raw, moved)| (file(*raw), *moved))).collect();
+        let chosen = victims(&space, &none, &none, &begun, &config, waiting);
+        let files: Vec<u32> = chosen.segments.iter().map(|file| file.get()).collect();
+        (files, chosen.no_room)
+    };
+    let chosen = |room, waiting| chosen_after(room, waiting, &[]);
+    // 4,000 bytes of copies may wait, and 1,000 do. The large segment is
+    // sixteen times the room and costs 1,000: it is taken, and the small
+    // one after it, with 500 bytes to spare.
+    assert_eq!(chosen(4, 1000), (vec![2, 3], false));
+    // 2,000 wait: the large one fits, and the small one does not.
+    assert_eq!(chosen(4, 2000), (vec![2], false));
+    // 3,500 wait: neither fits, the large one first among them.
+    assert_eq!(chosen(4, 3500), (vec![], true));
+
+    // **A segment that was begun is charged what was moved out of it and
+    // what lives in it.** 600 bytes were moved out of the small one, which
+    // held 2,100 live then and holds 1,500 now. With 2,000 waiting, the
+    // 1,000 of the large one fit beside the 2,000, and would beside the
+    // 2,000 and the 600. They do not fit beside those and the 1,500 that
+    // live in the small one. The small one is chosen: it was begun.
+    assert_eq!(chosen(4, 2000), (vec![2], false));
+    assert_eq!(chosen_after(4, 2000, &[(3, 600)]), (vec![3], true));
+    // It is chosen as well where the charge is over the room without it.
+    assert_eq!(chosen_after(4, 3500, &[(3, 600)]), (vec![3], true));
+    // Beside nothing but its 2,100 bytes the large one fits.
+    assert_eq!(chosen_after(4, 0, &[(3, 600)]), (vec![2, 3], false));
+    // The small one held 4,500 live and was begun with nothing charged:
+    // 3,000 were moved out of it and 1,500 live in it, more than the room
+    // together. The large one is passed over, though its 1,000 would fit
+    // beside the 3,000 that were moved.
+    assert_eq!(chosen_after(4, 0, &[(3, 3000)]), (vec![3], true));
+}
+
+/// Two segments were begun, and each is charged what was moved out of it
+/// and what lives in it. A segment that was not begun sorts before both:
+/// it is chosen where its live bytes fit beside the charge of both, and
+/// passed over where they are a byte too many. The begun ones are chosen
+/// either way, in the order of their dead shares, as far as the choice
+/// goes: where the target is met before the second, the second is not
+/// chosen.
+#[test]
+fn every_segment_that_was_begun_is_charged_and_is_chosen_where_the_choice_comes_to_it() {
+    use std::collections::BTreeSet;
+
+    use lignin_format::manifest::FileState;
+
+    use crate::cleaner::clean::victims;
+
+    let file = |raw| FileId::new(raw).expect("an id");
+    let segment = |raw, block_bytes, live_bytes| SegmentSpace {
+        file: file(raw),
+        state: FileState::Sealed,
+        has_writer: false,
+        block_bytes,
+        live_bytes,
+        live_blocks: 1,
+        pinned_bytes: 0,
+        retired: false,
+    };
+    // 100,000 bytes of blocks: 50,000 in which nothing is dead, a segment
+    // of 30,000 with 400 live that was not begun, and two of 10,000 that
+    // were: one with 1,200 live, of which 800 bytes were moved, and one
+    // with 1,000 live, of which 600 were.
+    let space = Space {
+        segments: vec![
+            segment(1, 50_000, 50_000),
+            segment(2, 30_000, 400),
+            segment(3, 10_000, 1200),
+            segment(4, 10_000, 1000),
+        ],
+        oldest_pin: None,
+    };
+    assert_eq!((space.block_bytes(), space.dead_bytes()), (100_000, 47_400));
+    let none = BTreeSet::new();
+    let begun = BTreeMap::from([(file(3), 800), (file(4), 600)]);
+    let chosen = |target, waiting| {
+        let config = CleanerConfig {
+            target_dead_percent: target,
+            checkpoint_dead_percent: 4,
+            ..CleanerConfig::new()
+        };
+        let chosen = victims(&space, &none, &none, &begun, &config, waiting);
+        let files: Vec<u32> = chosen.segments.iter().map(|file| file.get()).collect();
+        (files, chosen.no_room)
+    };
+    // The two that were begun are charged 2,000 and 1,600. The 400 of the
+    // third make 4,000 with those, which is the room.
+    assert_eq!(chosen(0, 0), (vec![2, 4, 3], false));
+    // With one byte waiting they are one too many.
+    assert_eq!(chosen(0, 1), (vec![4, 3], true));
+    // A target of 20 in a hundred: 47,400 bytes of 100,000 are dead, then
+    // 17,800 of 70,400, then 8,800 of 61,400, which is within it. The
+    // segment that was begun and comes last is not chosen.
+    assert_eq!(chosen(20, 0), (vec![2, 4], false));
+    // With the first passed over, 38,400 of 91,000 are dead after the
+    // second, and the last is chosen.
+    assert_eq!(chosen(20, 1), (vec![4, 3], true));
 }
 
 /// A sealed segment whose footer cannot be read is accounted for by the
@@ -427,7 +575,7 @@ fn the_damage_a_pass_found_is_not_replaced_by_a_later_failure() {
     let cleaner = Cleaner::new(db.wb(), &state);
     let space = cleaner.space().expect("the space");
     let none = BTreeSet::new();
-    let chosen = victims(&space, &none, &none, &moving_only(), 0).segments;
+    let chosen = victims(&space, &none, &none, &BTreeMap::new(), &moving_only(), 0).segments;
     let (first, second) = (chosen[0], chosen[1]);
     let (id, location) = links_of(&db)
         .into_iter()
