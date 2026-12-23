@@ -63,6 +63,7 @@ fn small(scratch: std::path::PathBuf) -> Settings {
         reopens: 2,
         perf,
         scratch,
+        copies: None,
         keep: false,
         pause_ms: 0,
         engine: Default::default(),

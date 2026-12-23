@@ -274,12 +274,18 @@ impl StorageReads {
 /// named: a mount that covers a directory above that one gives a file of
 /// the same path that is another's.
 fn cgroup_io_stat() -> Option<String> {
+    cgroup_file("io.stat")
+}
+
+/// The file `name` of the cgroup this process runs in, as
+/// `cgroup_io_stat` says of its own.
+fn cgroup_file(name: &str) -> Option<String> {
     use std::{io::Read, os::fd::AsRawFd};
 
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     let (mount, dir) = cgroup_dir(&mounts, membership(&groups)?)?;
-    let mut file = std::fs::File::open(dir.join("io.stat")).ok()?;
+    let mut file = std::fs::File::open(dir.join(name)).ok()?;
     let opened = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
     if mount_of(&opened)? != mount {
         return None;
@@ -293,6 +299,64 @@ fn cgroup_io_stat() -> Option<String> {
 /// text of `/proc/self/cgroup`: what follows `0::` in its line, to the
 /// line feed and no further, since a group's name can end in a carriage
 /// return.
+/// The memory of the process's cgroup at one moment, in bytes (Linux,
+/// cgroup v2 with the `memory` controller).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupMemory {
+    /// `memory.max`; none where there is no limit.
+    pub limit: Option<u64>,
+    /// `memory.peak`: the most it held since it was made, clean file cache
+    /// among it.
+    pub peak: Option<u64>,
+    /// What cannot be taken back where no swap is allowed: `anon` and
+    /// `shmem` of `memory.stat`.
+    pub held: Option<u64>,
+}
+
+impl CgroupMemory {
+    /// The memory now.
+    pub fn now() -> CgroupMemory {
+        let number = |name| cgroup_file(name)?.trim().parse().ok();
+        CgroupMemory {
+            limit: number("memory.max"),
+            peak: number("memory.peak"),
+            held: cgroup_file("memory.stat").and_then(|text| held_bytes(&text)),
+        }
+    }
+}
+
+/// `anon` and `shmem` of a `memory.stat`, both or none.
+fn held_bytes(stat: &str) -> Option<u64> {
+    let of = |name: &str| -> Option<u64> {
+        let line = stat
+            .lines()
+            .find(|line| line.split(' ').next() == Some(name))?;
+        line.split(' ').nth(1)?.parse().ok()
+    };
+    of("anon")?.checked_add(of("shmem")?)
+}
+
+/// The type of the file system that `path` is on, such as `tmpfs`.
+pub fn file_system(path: &Path) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    file_system_of(&std::fs::read_to_string("/proc/self/mounts").ok()?, &path)
+}
+
+fn file_system_of(mounts: &str, path: &Path) -> Option<String> {
+    let mut found: Option<(usize, &str)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split(' ').skip(1);
+        let (Some(at), Some(kind)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        // A later mount on the same place covers the earlier.
+        if path.starts_with(at) && found.is_none_or(|(length, _)| at.len() >= length) {
+            found = Some((at.len(), kind));
+        }
+    }
+    found.map(|(_, kind)| kind.to_string())
+}
+
 fn membership(groups: &str) -> Option<&str> {
     groups.split('\n').find_map(|line| line.strip_prefix("0::"))
 }
@@ -1004,6 +1068,19 @@ mod tests {
         assert_eq!(instructions_beside_more("instructions\n"), None);
         assert_eq!(instructions_beside_more("9,,cycles:u,5,100.00,,\n"), None);
         assert_eq!(instructions_beside_more(""), None);
+    }
+
+    #[test]
+    fn the_file_system_is_of_the_nearest_mount_and_what_is_held_is_both_counts() {
+        let mounts =
+            "/dev/a / xfs rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n/dev/b /dev/shm ext4 rw 0 0\n";
+        let of = |path: &str| file_system_of(mounts, Path::new(path));
+        assert_eq!(of("/work/x").as_deref(), Some("xfs"));
+        assert_eq!(of("/dev/shmem").as_deref(), Some("xfs"));
+        assert_eq!(of("/dev/shm/x").as_deref(), Some("ext4"));
+        assert_eq!(file_system_of("", Path::new("/")), None);
+        assert_eq!(held_bytes("anon 5\nfile 9\nshmem 7\n"), Some(12));
+        assert_eq!(held_bytes("anon 5\nanon_thp 9\n"), None);
     }
 
     /// The cycles of a row are the thread's own and the kernel's, or none:

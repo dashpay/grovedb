@@ -13,6 +13,24 @@ The machines are shared with other work, so no row divides a time of one sitting
 - **The controls** are each engine against itself in the same rotation: the ratio of its two turns in a group.
 - **The drop rule** is given before the sitting. It reads the machine's load and steal and never a result, drops a group whole, and the table says how many it dropped.
 
+## Where the state is
+
+A machine that is short of memory takes file cache back from every process, also from one far below its own limit. RocksDB reads its files through that cache, and LigninDB has its pool in memory of its own, which cannot be taken where no swap is allowed. So the same shortage slows one engine and hardly the other, and a "warm" row can be won by it: in a sitting that is not scored, a proof of 100 references made 498 reads of storage on RocksDB and 1 on LigninDB. Every sitting therefore prints each engine's reads of storage by phase, and each row says where its state was.
+
+- **The warm reads** (point get, point proof, 100 references) are measured with the state in tmpfs and are labelled **state in memory (tmpfs)**. Each engine's copy is charged to that engine's own memory limit, without swap, so neither can lose it. The limit is the same for both and holds the copy, the process and room to spare, and the table prints the most each engine held.
+- **What tmpfs leaves out.** It is not the file system of a node. A read of a file there passes no file system on disk and no cache that could miss, and a sync costs nothing. So these rows say what the engines do with a state that is in memory, and not how well either keeps it there.
+- **The check against disk.** The same rows are measured once with the state on disk, by the drop rule below, however few groups it leaves. Where the two ratios differ by more than their two floors together, nothing is scored until that is explained. Where no group is left, this document says that the check could not be made.
+- **A transition, the whole block and the load** are measured on both. Their instructions and cycles may be those of tmpfs. A win in wall time has to hold on disk and on tmpfs; where the two verdicts differ, the row is not resolved. tmpfs alone wins none of them, since it hides what write-back and compaction do to a device.
+- **The commit's wall time, the checkpoint, the reopen, the cold reads and the state larger than memory** are measured on disk. For the last the shortage is part of the row: both engines have the same limit, the reads of storage and their bytes are printed, and a control shows what the machine took back by itself, so that the limit is the cause and not the neighbours.
+
+**The drop rule of a warm row.** A group is dropped whole where a turn of either engine
+
+- read storage more often than 0.001 times a point get, 0.01 times a point proof, 0.3 times a proof of 100 references or 0.05 times a transition. A read of storage takes some 0.1 ms, so at these counts it adds about a hundredth to the operation's time; or
+- has no count of its reads; or
+- had an engine that held more than 0.9 of its memory limit. On tmpfs that is the peak of its cgroup. On disk it is the memory that cannot be taken back, since the peak there has file cache in it, and a loss of that cache shows as reads of storage.
+
+It is a rule of counts, and never of a ratio. The table gives the groups dropped for each engine.
+
 ## How a row is judged
 
 The rule is the same for every row, and was fixed before the first scored sitting. The sittings before it were made to choose the length of the turns and the number of the groups, and none of them is scored.

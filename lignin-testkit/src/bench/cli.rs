@@ -24,6 +24,7 @@
 //! `--updates`, `--deletes`, `--point-reads`, `--reference-reads`,
 //! `--warmup-reads`, `--cold-reads`, `--checkpoints`, `--reopens`.
 //! `--sizes mixed` gives the documents bodies of a mix of sizes, and
+//! `--copies DIR` makes the copy that `writes` or a sitting measures there;
 //! `--pause-ms N` lets that much time pass after every commit of a write
 //! phase, on every engine alike.
 //! `reads` takes the options of `run` and measures the point gets, the
@@ -40,7 +41,8 @@
 //! its plan gives: `--plan PHASE:UNITS:GROUPS` (repeatable, in order: the
 //! phases `churn`, `create`, `update`, `delete`, or a read, `point_get`,
 //! `point_query_proof`, `references_proof`), the drop rule fixed before
-//! the sitting (`--drop-load`, the most load a CPU, and `--drop-steal`),
+//! the sitting (`--drop-load`, the most load a CPU, `--drop-steal`, and
+//! `--drop-group cold` where the state is claimed to be in memory),
 //! `--wrap "COMMAND ARGS"`, which each engine's process is started under
 //! (a memory limit, a list of CPUs), and `--binary ENGINE=PATH`, another
 //! build for one engine. See [`pair`].
@@ -257,6 +259,10 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
             "--plan" => plan.push(parse_plan(&value).ok_or_else(|| {
                 BenchError::Check(format!("--plan takes PHASE:UNITS:GROUPS, not {value:?}"))
             })?),
+            "--drop-group" => match value.as_str() {
+                "cold" => drop_rule.warm = true,
+                _ => return refused(format!("--drop-group takes cold, not {value:?}")),
+            },
             "--drop-load" => drop_rule.load_per_cpu = Some(parse_number(&flag, &value)?),
             "--drop-steal" => drop_rule.steal = Some(parse_number(&flag, &value)?),
             "--wrap" => wrap = value.split_whitespace().map(str::to_string).collect(),
@@ -386,6 +392,7 @@ pub fn parse_run(args: &[String]) -> Result<(RunOptions, Option<PathBuf>), Bench
                 match flag.as_str() {
                     "--out" => out = Some(PathBuf::from(value)),
                     "--scratch" => settings.scratch = PathBuf::from(value),
+                    "--copies" => settings.copies = Some(PathBuf::from(value)),
                     "--label" => options.machine_label = Some(value.clone()),
                     "--commit" => options.commit = Some(value.clone()),
                     "--engine" => options.engines.push(
@@ -777,13 +784,14 @@ mod tests {
     fn a_plan_gives_each_worker_the_writes_of_its_turns() {
         let (request, out) = parse_pair(&args(
             "--out s.json --scratch /s --plan churn:40:1 --plan create:100:3 --plan point_get:5:2 \
-             --drop-load 2.5 --drop-steal 0.1 --wrap taskset~-c~1 --binary lignindb=/b --perf",
+             --drop-load 2.5 --drop-steal 0.1 --drop-group cold --copies /c --wrap taskset~-c~1 --binary lignindb=/b --perf",
         ))
         .unwrap();
         assert_eq!(out, PathBuf::from("s.json"));
         assert_eq!(request.plan.len(), 3);
         assert_eq!(request.drop_rule.load_per_cpu, Some(2.5));
         assert_eq!(request.drop_rule.steal, Some(0.1));
+        assert!(request.drop_rule.warm);
         let lignindb = &request.commands[1];
         assert_eq!(
             lignindb[..5],
@@ -792,6 +800,7 @@ mod tests {
         let (options, _) = parse_run(&lignindb[3..]).unwrap();
         // Two turns of a group are an engine's.
         assert_eq!(options.settings.churn, 80);
+        assert_eq!(options.settings.copies, Some(PathBuf::from("/c")));
         assert_eq!(options.settings.measured_creates, 600);
         assert_eq!((options.settings.updates, options.settings.deletes), (0, 0));
         assert!(options.settings.perf);
@@ -823,6 +832,7 @@ mod tests {
                 "--out s --plan delete:20:1 --plan point_get:1:1",
                 "a plan reads before it deletes",
             ),
+            ("--drop-group odd", "--drop-group takes cold, not \"odd\""),
             ("--engine rocksdb", "`pair` is of both engines"),
             (
                 "--binary sled=/b",

@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     engine::Engine,
-    machine::{self, CpuClocks, StorageReads},
+    machine::{self, CgroupMemory, CpuClocks, StorageReads},
     run::{self, Meter, OpenPhase, ReadKind, Reads, Settings},
     BenchError,
 };
@@ -126,6 +126,12 @@ pub struct Turn {
     pub size_bytes: u64,
     /// What the system counted of the process's reads.
     pub reads: StorageReads,
+    /// The memory of the process's cgroup at the turn's end.
+    #[serde(default)]
+    pub memory: CgroupMemory,
+    /// The file system the measured copy is on.
+    #[serde(default)]
+    pub file_system: Option<String>,
     /// The machine meanwhile.
     pub strain: Strain,
 }
@@ -288,6 +294,8 @@ pub fn worker<E: Engine>(
             turn.physical_bytes = done.totals.counters.physical_bytes();
             turn.size_bytes = done.size_at_end;
             turn.reads = done.totals.storage_reads;
+            turn.memory = CgroupMemory::now();
+            turn.file_system = machine::file_system(engine.dir());
             turn.strain = Machine::now().since(&before);
             left = (CpuClocks::now(), Instant::now());
             turn.process_cpu_us = left.0.process.saturating_sub(cpu.process) as f64 / 1e3;
@@ -320,6 +328,48 @@ pub struct DropRule {
     pub load_per_cpu: Option<f64>,
     /// The most steal, as a share.
     pub steal: Option<f64>,
+    /// Whether the state is claimed to be in memory: a turn that read
+    /// storage past [`storage_reads_allowed`], whose reads the system did
+    /// not count, or whose engine came near its memory limit
+    /// ([`MEMORY_ALLOWED`]) is then past it.
+    #[serde(default)]
+    pub warm: bool,
+}
+
+/// The storage reads a unit that a turn of `phase` may make where the state
+/// is claimed to be in memory. A read of storage takes some 0.1 ms, and at
+/// these counts adds about a hundredth to the unit's time.
+pub fn storage_reads_allowed(phase: &str) -> f64 {
+    match read_kind(phase) {
+        Some(ReadKind::Get) => 0.001,
+        Some(ReadKind::PointProof) => 0.01,
+        Some(ReadKind::ReferencesProof) => 0.3,
+        None => 0.05,
+    }
+}
+
+/// The share of its limit an engine may hold where the state is claimed to
+/// be in memory.
+pub const MEMORY_ALLOWED: f64 = 0.9;
+
+impl Turn {
+    /// Whether the turn's state was not in memory, as far as can be told.
+    fn cold(&self) -> bool {
+        let reads = (self.reads.device_reads).map(|reads| reads as f64 / self.units.max(1) as f64);
+        reads.is_none_or(|reads| reads > storage_reads_allowed(&self.phase))
+    }
+
+    /// Whether the engine came near its limit. On tmpfs all it had is held
+    /// and the peak tells; elsewhere the peak has clean file cache in it,
+    /// whose loss shows as reads of storage.
+    fn crowded(&self) -> bool {
+        let held = match self.file_system.as_deref() {
+            Some("tmpfs") => self.memory.peak,
+            _ => self.memory.held,
+        };
+        (held.zip(self.memory.limit))
+            .is_none_or(|(held, limit)| held as f64 > limit as f64 * MEMORY_ALLOWED)
+    }
 }
 
 impl DropRule {
@@ -327,7 +377,9 @@ impl DropRule {
         let past = |value: Option<f64>, limit: Option<f64>| {
             value.zip(limit).is_some_and(|(value, limit)| value > limit)
         };
-        past(turn.strain.load_per_cpu, self.load_per_cpu) || past(turn.strain.steal, self.steal)
+        past(turn.strain.load_per_cpu, self.load_per_cpu)
+            || past(turn.strain.steal, self.steal)
+            || (self.warm && (turn.cold() || turn.crowded()))
     }
 }
 
@@ -705,6 +757,16 @@ pub const MEASURES: &[Measure] = &[
 ];
 
 impl Sitting {
+    /// The groups of `phase` in which a turn of `engine` was past the rule.
+    /// A group in which both were counts for both.
+    pub fn dropped_for(&self, phase: &str, engine: &str) -> usize {
+        let past: std::collections::BTreeSet<usize> = (self.of_engine(phase, engine))
+            .filter(|turn| self.drop_rule.drops(turn))
+            .map(|turn| turn.group)
+            .collect();
+        past.len()
+    }
+
     /// The turns of `phase` by group, the groups the rule drops left out,
     /// and how many it drops.
     fn groups(&self, phase: &str) -> (Vec<Vec<&Turn>>, usize) {
@@ -805,11 +867,34 @@ pub fn table(sitting: &Sitting) -> String {
             let reads = sitting.storage_reads(&phase.phase, engine);
             let _ = writeln!(
                 out,
-                "{:<18} {engine:<9} {} storage reads a unit, {share:.2}% of a CPU between turns",
+                "{:<18} {engine:<9} {} storage reads a unit, {share:.2}% of a CPU between turns, \
+                 {} groups dropped for it",
                 phase.phase,
                 reads.map_or("no count of".to_string(), |reads| format!("{reads:.3}")),
+                sitting.dropped_for(&phase.phase, engine),
             );
         }
+    }
+    for engine in &sitting.engines {
+        let of_engine = || sitting.turns.iter().filter(|turn| turn.engine == *engine);
+        let most = |read: fn(&CgroupMemory) -> Option<u64>| {
+            let most = of_engine().filter_map(|turn| read(&turn.memory)).max();
+            most.map_or("not read".to_string(), |bytes| {
+                format!("{:.0} MiB", bytes as f64 / f64::from(1 << 20))
+            })
+        };
+        let state = match of_engine().find_map(|turn| turn.file_system.as_deref()) {
+            Some("tmpfs") => "state in memory (tmpfs)".to_string(),
+            Some(other) => format!("state on disk ({other})"),
+            None => "file system not read".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "{engine}: {state}; memory: most held {}, peak {}, limit {}",
+            most(|memory| memory.held),
+            most(|memory| memory.peak),
+            most(|memory| memory.limit),
+        );
     }
     let strain = |read: fn(&Strain) -> Option<f64>| {
         let mut seen: Vec<f64> = (sitting.turns.iter())
@@ -971,6 +1056,7 @@ mod tests {
         all.drop_rule = DropRule {
             load_per_cpu: Some(2.0),
             steal: Some(0.1),
+            warm: false,
         };
         // A wild result under no strain stays.
         all.turns[0].unit_us = vec![1e9];
@@ -1008,6 +1094,56 @@ mod tests {
         assert_eq!(row.verdict(), Verdict::NotResolved);
     }
 
+    /// Where the state is claimed to be in memory a turn that read storage,
+    /// or cannot show that it did not, takes its group with it, and the
+    /// table says for which engine.
+    #[test]
+    fn a_claim_of_a_warm_state_drops_the_groups_that_do_not_hold_it() {
+        let mut all = sitting(12, 0.5, |_| 1.0);
+        for turn in &mut all.turns {
+            turn.reads.device_reads = Some(1);
+            turn.file_system = Some("tmpfs".to_string());
+            turn.memory = CgroupMemory {
+                limit: Some(1_000),
+                peak: Some(900),
+                held: Some(500),
+            };
+        }
+        let left = |all: &Sitting| {
+            let of = |engine| all.dropped_for("create", engine);
+            (wall(all).groups, of("rocksdb"), of("lignindb"))
+        };
+        // One read in 20 transitions is what is allowed; without the claim
+        // nothing is asked.
+        all.drop_rule.warm = true;
+        assert_eq!(left(&all), (12, 0, 0));
+        all.turns[0].reads.device_reads = Some(2);
+        all.turns[5].reads.device_reads = None;
+        // Turn 9 is LigninDB's, of the third group.
+        assert_eq!(all.turns[9].engine, "lignindb");
+        all.turns[9].memory.peak = Some(901);
+        assert_eq!(left(&all), (9, 2, 1));
+        all.drop_rule.warm = false;
+        assert_eq!(left(&all), (12, 0, 0));
+        assert!(table(&all).contains("state in memory (tmpfs); memory: most held 0 MiB"));
+        // On disk the peak has file cache in it, and what is held counts.
+        all.drop_rule.warm = true;
+        for turn in &mut all.turns {
+            turn.file_system = Some("xfs".to_string());
+        }
+        assert_eq!(left(&all), (10, 2, 0));
+        all.turns[9].memory.held = None;
+        assert_eq!(left(&all), (9, 2, 1));
+        assert!(table(&all).contains("state on disk (xfs)"));
+        let allowed = [
+            "point_get",
+            "point_query_proof",
+            "references_proof",
+            "update",
+        ];
+        assert_eq!(allowed.map(storage_reads_allowed), [0.001, 0.01, 0.3, 0.05]);
+    }
+
     #[test]
     fn the_whole_block_is_its_applies_and_its_commit() {
         let row = |name: &str| {
@@ -1038,7 +1174,7 @@ mod tests {
         assert_eq!(all.leaked("create", "lignindb"), 0.25);
         assert_eq!(all.storage_reads("create", "lignindb"), Some(2.5));
         assert_eq!(all.storage_reads("churn", "lignindb"), None);
-        let said = "2.500 storage reads a unit, 25.00% of a CPU between turns";
+        let said = "2.500 storage reads a unit, 25.00% of a CPU between turns, 0 groups dropped";
         assert!(table(&all).contains(said), "{}", table(&all));
     }
 

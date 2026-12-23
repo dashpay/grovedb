@@ -90,6 +90,9 @@ pub struct Settings {
     /// Where the databases are created; each engine gets a subdirectory,
     /// removed at the end unless `keep` is set.
     pub scratch: PathBuf,
+    /// Where the copies of kept databases are made that are written or
+    /// read in their place; none makes them beside the kept ones.
+    pub copies: Option<PathBuf>,
     /// Keep the databases.
     pub keep: bool,
     /// The shortest time between the commit of a block and the next block
@@ -122,6 +125,7 @@ impl Settings {
             reopens: 15,
             perf: false,
             scratch,
+            copies: None,
             keep: false,
             pause_ms: 0,
             engine: EngineSettings::default(),
@@ -1645,9 +1649,12 @@ fn with_copy<E: Engine, T>(
     work: impl FnOnce(&Path) -> Result<T, BenchError>,
 ) -> Result<T, BenchError> {
     let kept = kept_database::<E>(settings)?;
-    let dir = settings.scratch.join(format!("{}-writes", E::NAME));
+    let copies = settings.copies.as_ref().unwrap_or(&settings.scratch);
+    std::fs::create_dir_all(copies)
+        .map_err(|error| BenchError::io("creating the directory of the copies", error))?;
+    let dir = copies.join(format!("{}-writes", E::NAME));
     // Held until this call's copy is measured and removed.
-    let _lock = lock_copy(&settings.scratch, E::NAME)?;
+    let _lock = lock_copy(copies, E::NAME)?;
     if dir.exists() {
         std::fs::remove_dir_all(&dir)
             .map_err(|error| BenchError::io("removing an earlier copy", error))?;
