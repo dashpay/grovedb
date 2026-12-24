@@ -1,6 +1,9 @@
 //! The formats of the new store, format version 2: pages of 4 KiB that are
 //! used as they were read.
 //!
+//! The layout of format version 2 is not final: no store is to be kept in
+//! it, and its golden files follow with the freeze.
+//!
 //! Every format here is a pure function over bytes and knows no file, pool,
 //! transaction or Merk. They stand beside the formats of the store before,
 //! which the modules above this one hold and which do not change. The rules

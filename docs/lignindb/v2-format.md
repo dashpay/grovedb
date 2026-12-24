@@ -1,5 +1,9 @@
 # LigninDB on-disk format of the new store: numbers, pages and checksums
 
+**The layout of format version 2 is not final.** No store is to be kept in
+it, and its golden files follow with the freeze. That holds for every
+document of the table below.
+
 This is the first of the documents of the formats of the new store, which
 the section "The redesign" of the LigninDB plan
 ([dashpay/grovedb#1052](https://github.com/dashpay/grovedb/issues/1052))
