@@ -396,9 +396,9 @@ impl Tuning {
 /// do: whether a turn of write-back is under way, the values that wait
 /// for their place, and everything that write-back, the cleaner and the
 /// reclaimer have written, moved and given back. How often the reclaimer
-/// found a page held back is not in it: a page that the latest commit wrote
-/// is freed after the next commit, and until then the reclaimer looks again
-/// and again and does nothing.
+/// found a page that the latest commit wrote is not in it: it frees such a
+/// page after the next commit, and until then it looks again and again and
+/// does nothing. What else held a page back passes without a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Background {
     waiting: (bool, usize),
@@ -444,9 +444,7 @@ impl Background {
 /// What of `reclaimed` was work.
 fn work_of(reclaimed: lignindb::db::ReclaimStats) -> lignindb::db::ReclaimStats {
     lignindb::db::ReclaimStats {
-        blocked_by_copies: 0,
         blocked_by_newborn: 0,
-        blocked_by_contention: 0,
         ..reclaimed
     }
 }
@@ -883,19 +881,24 @@ mod tests {
     }
 
     /// A page that waits for the next commit is looked at again and again,
-    /// which is no work: the wait for the background work ends.
+    /// which is no work: the wait for the background work ends. A page that
+    /// anything else held back is one the reclaimer can still free.
     #[test]
-    fn a_page_that_is_held_back_is_no_work() {
-        let reclaimed = |merks, held_back| lignindb::db::ReclaimStats {
-            merks,
+    fn a_page_that_waits_for_the_next_commit_is_no_work() {
+        let before = lignindb::db::ReclaimStats {
             waiting: 1,
-            blocked_by_copies: held_back,
-            blocked_by_newborn: held_back,
-            blocked_by_contention: held_back,
             ..Default::default()
         };
-        assert_eq!(work_of(reclaimed(5, 1)), work_of(reclaimed(5, 2)));
-        assert_ne!(work_of(reclaimed(5, 1)), work_of(reclaimed(6, 1)));
+        let stands_still = |change: fn(&mut lignindb::db::ReclaimStats)| {
+            let mut stats = before;
+            change(&mut stats);
+            work_of(stats) == work_of(before)
+        };
+        assert!(stands_still(|stats| stats.blocked_by_newborn += 1));
+        assert!(!stands_still(|stats| stats.blocked_by_copies += 1));
+        assert!(!stands_still(|stats| stats.blocked_by_contention += 1));
+        assert!(!stands_still(|stats| stats.merks += 1));
+        assert!(!stands_still(|stats| stats.waiting += 1));
     }
 
     #[test]
