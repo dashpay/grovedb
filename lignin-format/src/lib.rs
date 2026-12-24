@@ -16,6 +16,7 @@ pub mod manifest;
 pub mod segment;
 pub mod table;
 pub mod tree_page;
+pub mod v2;
 pub mod value_log;
 pub mod wal;
 

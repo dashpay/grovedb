@@ -1,5 +1,9 @@
 # LigninDB on-disk format: shared rules
 
+This is a format of today's store. The new store that the plan's section
+"The redesign" describes has formats of its own, which
+[`v2-format.md`](v2-format.md) lists; this one does not change for it.
+
 This is the specification for task FMT-01 of the LigninDB plan
 ([dashpay/grovedb#1052](https://github.com/dashpay/grovedb/issues/1052)). It
 fixes the identifiers and rules that every LigninDB file shares:
