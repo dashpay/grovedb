@@ -6,7 +6,7 @@
 #                                  every row, and the wall time of the warm reads
 #   card.sh full  BIN STATE OUT    the wall time of the other rows, and the same again beside it
 #   card.sh queries BIN STATE OUT  the queries of Drive, each without a proof and with one: warm,
-#                                  right after writes, cold, on a state far larger than memory, and
+#                                  right after writes, cold, on a state larger than memory, and
 #                                  beside commits
 #   card.sh table OUT              the tables of what OUT holds, from the raw turns and reports
 #
@@ -106,9 +106,10 @@ if [ "$mode" != table ]; then
     # Both engines start a block at the same times: where the state is in memory, and where not.
     paced=(--every-ms 250)
     paced_larger=(--every-ms 500)
-    # Before each group of reads both engines age their state by 1,500 steps and flush, so RocksDB is
-    # read at 0, 1, 2 and 3 files in level 0, and make 600 untimed reads.
-    between=(--between 1500 --rewarm 600)
+    # Before each group of reads both engines age their state by 1,500 steps. They flush by themselves,
+    # about every other time, so 48 groups see RocksDB some twelve times each with 0, 1, 2 and 3 files
+    # in level 0. Then they make 600 untimed reads.
+    between=(--between 1500 --unflushed --rewarm 600)
     cold=(--drop-group cold)
     reads=("${between[@]}" --plan point_get:1000:48 --plan point_query_proof:400:48)
     churn=(--plan churn:5000:10)
@@ -155,18 +156,22 @@ case $mode in
         whole writes-paced writes --scratch "$state" --copies "$ram" "${phases[@]}" "${paced[@]}"
         ;;
     queries)
-        # Little is read from storage only to be warm: a cold read finds nothing in memory anyway.
-        small=(--set cache_mb=128 --between 1500)
-        queries warm 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" "${between[@]}"
-        queries after 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" --between 1500 --rewarm 0
+        sizes="1000 1000 40 100 40 20 400 400 20 40 40 20"
+        few="100 100 5 20 5 5 100 100 5 20 5 5"
+        after=(--between 1500 --unflushed --rewarm 0)
+        queries warm 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${between[@]}"
+        queries after 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${after[@]}"
         # The same two with a pool that holds the state: shown beside them, and not scored.
-        queries warm-512 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" "${between[@]}" --set cache_mb=512
-        queries after-512 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" --between 1500 --rewarm 0 --set cache_mb=512
+        queries warm-512 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${between[@]}" --set cache_mb=512
+        queries after-512 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${after[@]}" --set cache_mb=512
+        # A database that was just opened has written nothing yet, so here a flush follows the steps.
         # RocksDB's process grows with every opening, and a cold read finds nothing in memory anyway.
-        queries cold 1G "$out/copies" cold_ 24 "10 10 5 10 5 5 10 10 5 10 5 5" "${small[@]}" --rewarm 0
-        queries larger 256M "$out/copies" "" 24 "100 100 5 20 5 5 100 100 5 20 5 5" "${small[@]}" --rewarm 60
-        queries larger-control 4G "$out/copies" "" 24 "100 100 5 20 5 5 100 100 5 20 5 5" "${small[@]}" --rewarm 60
-        queries beside 6G "$ram" beside_ 48 "8 8 8 8 8 8 8 8 8 8 8 8" "${cold[@]}"
+        queries cold 1G "$out/copies" cold_ 24 "10 10 5 10 5 5 10 10 5 10 5 5" --between 1500 --rewarm 0
+        # RocksDB keeps 128 MiB of what it has flushed for its transactions, and does not run in less.
+        small=(--set cache_mb=192 --between 1500 --unflushed --rewarm 60)
+        queries larger 384M "$out/copies" "" 48 "$few" "${small[@]}"
+        queries larger-control 4G "$out/copies" "" 48 "$few" "${small[@]}"
+        queries beside 6G "$ram" beside_ 48 "8 8 8 8 8 8 8 8 8 8 8 8" "${cold[@]}" "${between[@]}"
         ;;
     full)
         # The times of the writes on both file systems: a win has to hold in both.

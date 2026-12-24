@@ -57,11 +57,10 @@ Two things make a state that was only loaded a poor one to read from. No node ha
 So every row of a read, warm and cold, is measured like this:
 
 - **Both engines are aged by the same run** (`lignin-bench age`): 2,000,000 transitions behind the load, of every five two creates, two deletes and one replacement, so the state keeps its million documents. Both end on one root hash. Nothing is compacted by hand.
-- **RocksDB is read at 0, 1, 2 and 3 files in level 0.** Before each group both engines take 1,500 steps more of that run and flush (`--between 1500`), which adds one file, or empties the level. After the steps each engine makes untimed reads, where the row is of a state in memory.
-- **A row is LigninDB's mean over the four counts by RocksDB's**, each count's value the median of its groups. The interval comes from drawing the groups of each count again. At least six groups are read at each count, so 24 in all. The best and the worst count stand beside the row.
+- **RocksDB is read at 0, 1, 2 and 3 files in level 0.** Before each group both engines take 1,500 steps more of that run (`--between 1500`). Where the row is of a state in memory each engine then makes untimed reads.
+- **Who flushes.** For the rows of an engine that runs, the engines flush by themselves (`--unflushed`), about every other time, and a group counts under the number of files it met. A forced flush would empty RocksDB's memtable, where the nodes near every root lie, since each write makes them anew: with level 0 empty a proof of one document cost it 715,000 instructions right behind a flush, and 623,000 after one block more. A node never reads from an empty memtable. A database that was just opened does, so for the cold rows a flush follows the steps.
+- **A row is LigninDB's mean over the four counts by RocksDB's**, each count's value the median of its groups. The interval comes from drawing the groups of each count again. A row needs at least six groups at each count. The best and the worst count stand beside it.
 - **Every turn's record has the number of files of each level.**
-
-`--unflushed` leaves the flushes to the engines. A sitting that is long enough then sees whole cycles by itself; it is the check on the forced flushes, made for one document before the first scored sitting.
 
 ### The states of a query
 
@@ -69,13 +68,13 @@ So every row of a read, warm and cold, is measured like this:
 | --- | --- | --- |
 | warm | the name alone | the state in tmpfs, as [above](#where-the-state-is) |
 | cold | `cold_` before it | on disk; before every read the database is closed, its files are dropped from the page cache, and it is opened again |
-| far larger than memory | the name alone | on disk, with the same small memory limit for both engines, half of it LigninDB's pool |
+| larger than memory | the name alone | on disk, with a limit of 384 MiB for each engine, half of it LigninDB's pool |
 | right after writes | the name alone | as warm, but the first reads after the creates are timed |
 | beside commits | `beside_` before it | the state in tmpfs; a writer in the same process commits a block of 20 creates every 250 ms while the reads go on |
 
 - **Right after writes** is the warm sitting without the untimed reads behind the ageing steps (`--rewarm 0`), and scored as a row of its own: a node reads like that after every block.
 - **The pool.** Both engines have the same memory limit. RocksDB reads its whole state from memory through its files, about 1 GB of them; LigninDB searches what fits into its pool and loads the rest page by page. The rows in memory are scored with the pool as GroveDB ships it, **256 MiB**, and shown with 512 MiB beside, not scored. The difference is large right after writes: a query for one document then loaded 0.3 to 0.4 pages with 256 MiB, which the writes had evicted, and took twice its instructions; with 512 MiB it loaded none and took what it takes at rest.
-- **What each engine held** is printed beside its rows: the memory of its process that is no file, the most its own cache may take of that (LigninDB's pool, RocksDB's block cache), and how much of its files was in memory. The row that holds both engines to the same memory strictly is that of the state far larger than memory.
+- **What each engine held** is printed beside its rows: the memory of its process that is no file, the most its own cache may take of that (LigninDB's pool, RocksDB's block cache), and how much of its files was in memory. The row that holds both engines to the same memory strictly is that of the state larger than memory. Its limit of 384 MiB is the least RocksDB runs in after writes: as GroveDB opens it, it keeps 128 MiB of what it has flushed for its transactions, and its process comes to about 300 MiB.
 - **Cold.** Both engines have a limit of 1 GiB: a cold read finds nothing in memory whatever the limit is, and RocksDB's process grows by some 0.7 MB with every opening. Only the read is in the rows. What the opening took, in time, bytes and instructions, is printed beside them and scored nowhere. The bytes of the row are those that the reading thread read from storage; what the engine's other threads read meanwhile is printed too. Whole runs count the bytes of the whole process instead, so a cleaner at work is in their cold rows.
 - **Beside commits.** A turn is a number of blocks, and each engine makes as many reads as it can meanwhile, all of the committed state. The rows are the median and the 99th percentile of the reads, their instructions and cycles, and the time of the commits and of whole blocks. An engine that starts more than one block in twenty late did not hold the pace; the table says so, and the phase gives no verdict. The CPU of the whole process is printed and is no row, since the engine that makes more reads uses more.
 
