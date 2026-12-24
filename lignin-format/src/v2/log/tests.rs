@@ -161,7 +161,7 @@ impl OwnedRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct OwnedHashes {
+struct OwnedChange {
     identity: Identity,
     hint: Option<NodePlace>,
     hashes: [Option<Hash>; 3],
@@ -169,9 +169,9 @@ struct OwnedHashes {
     bytes: [Option<Vec<u8>>; 3],
 }
 
-impl OwnedHashes {
-    fn hashes(&self) -> Hashes<'_> {
-        Hashes {
+impl OwnedChange {
+    fn change(&self) -> Change<'_> {
+        Change {
             identity: self.identity,
             hint: self.hint,
             left_hash: self.hashes[0].as_ref(),
@@ -185,7 +185,7 @@ impl OwnedHashes {
         }
     }
 
-    fn of(hashes: &Hashes<'_>) -> Self {
+    fn of(hashes: &Change<'_>) -> Self {
         Self {
             identity: hashes.identity,
             hint: hashes.hint,
@@ -234,8 +234,8 @@ impl OwnedName {
 enum Op {
     Merk(Prefix, Generation),
     Record(OwnedRecord),
-    Hashes(OwnedHashes),
-    Removed(Identity, Option<NodePlace>),
+    Change(OwnedChange),
+    Removed(Identity, Option<NodePlace>, Vec<u8>),
     FlatPut(OwnedName, Vec<u8>),
     FlatRemove(OwnedName),
     Adopted(Adopted),
@@ -246,8 +246,8 @@ impl Op {
         match self {
             Self::Merk(prefix, generation) => writer.merk(prefix, *generation),
             Self::Record(record) => writer.record(&record.record()),
-            Self::Hashes(hashes) => writer.hashes(&hashes.hashes()),
-            Self::Removed(identity, hint) => writer.removed(*identity, *hint),
+            Self::Change(change) => writer.change(&change.change()),
+            Self::Removed(identity, hint, key) => writer.removed(*identity, *hint, key),
             Self::FlatPut(name, value) => writer.flat_put(&name.name(), value),
             Self::FlatRemove(name) => writer.flat_remove(&name.name()),
             Self::Adopted(adopted) => writer.adopted(*adopted),
@@ -283,8 +283,12 @@ fn ops_of(group: &Group<'_>) -> (Vec<Op>, usize) {
         ops.push(match entry {
             Entry::Merk { prefix, generation } => Op::Merk(*prefix, generation),
             Entry::Record(record) => Op::Record(OwnedRecord::of(&record)),
-            Entry::Hashes(hashes) => Op::Hashes(OwnedHashes::of(&hashes)),
-            Entry::Removed { identity, hint } => Op::Removed(identity, hint),
+            Entry::Change(hashes) => Op::Change(OwnedChange::of(&hashes)),
+            Entry::Removed {
+                identity,
+                hint,
+                key,
+            } => Op::Removed(identity, hint, key.to_vec()),
             Entry::FlatPut { name, value } => {
                 let LogValue::Stated { here, .. } = value else {
                     panic!("a flat record that keeps its value");
@@ -391,7 +395,6 @@ fn any_record(rng: &mut SplitMix64, longest: u64) -> OwnedRecord {
                         generation: any_generation(rng),
                         root: (below(rng, 4) != 0).then(|| (any_identity(rng), any_hint(rng))),
                         unlinked: below(rng, 2) == 0,
-                        own_value_pages: below(rng, 2) == 0,
                     })
                     .collect(),
             ),
@@ -415,10 +418,10 @@ fn any_value(rng: &mut SplitMix64, longest: u64) -> Vec<u8> {
     }
 }
 
-fn any_hashes(rng: &mut SplitMix64) -> OwnedHashes {
+fn any_change(rng: &mut SplitMix64) -> OwnedChange {
     let mask = 1 + below(rng, 255);
     let has = |bit: u32| (mask >> bit) & 1 != 0;
-    OwnedHashes {
+    OwnedChange {
         identity: any_identity(rng),
         hint: any_hint(rng),
         hashes: [0, 1, 2].map(|bit| has(bit).then(|| any_hash(rng))),
@@ -444,8 +447,8 @@ fn any_ops(rng: &mut SplitMix64, longest: u64) -> Vec<Op> {
         let op = match below(rng, 12) {
             0 => Op::Merk(any_prefix(rng), any_generation(rng)),
             1..=3 => Op::Record(any_record(rng, longest)),
-            4..=7 => Op::Hashes(any_hashes(rng)),
-            8 => Op::Removed(any_identity(rng), any_hint(rng)),
+            4..=7 => Op::Change(any_change(rng)),
+            8 => Op::Removed(any_identity(rng), any_hint(rng), any_bytes(rng, 40)),
             9 => Op::FlatPut(any_name(rng), any_value(rng, longest)),
             10 => Op::FlatRemove(any_name(rng)),
             _ => Op::Adopted(Adopted {
@@ -453,7 +456,7 @@ fn any_ops(rng: &mut SplitMix64, longest: u64) -> Vec<Op> {
                 place: place(1 + below(rng, 63) as u8, 1 + below(rng, 1 << 20) as u32),
             }),
         };
-        let of_a_node = matches!(op, Op::Record(_) | Op::Hashes(_) | Op::Removed(..));
+        let of_a_node = matches!(op, Op::Record(_) | Op::Change(_) | Op::Removed(..));
         if of_a_node && !in_merk {
             ops.push(Op::Merk(any_prefix(rng), any_generation(rng)));
         }
@@ -569,12 +572,14 @@ fn the_bytes_of_a_small_group() {
     let mut out = vec![0xEE];
     let mut writer = GroupWriter::new(version(9), Counter::at(identity(0x0A0B)), &mut out);
     writer.merk(&[7; 32], generation(3)).expect("an entry");
-    let hashes = Hashes {
+    let hashes = Change {
         left_hash: Some(&[0x11; 32]),
-        ..Hashes::of(identity(5), Some(node_place(0x0102, 6)))
+        ..Change::of(identity(5), Some(node_place(0x0102, 6)))
     };
-    writer.hashes(&hashes).expect("an entry");
-    writer.removed(identity(6), None).expect("an entry");
+    writer.change(&hashes).expect("an entry");
+    writer
+        .removed(identity(6), None, b"gone")
+        .expect("an entry");
     let name = FlatName {
         column: 2,
         prefix: &[8; 32],
@@ -607,10 +612,11 @@ fn the_bytes_of_a_small_group() {
     entries.push(0b1);
     entries.extend([0x11; 32]);
     assert_eq!(entries.len() - hashes_at, 44);
-    // The node that was removed, with no hint.
+    // The node that was removed, with no hint, and its key.
     entries.push(20);
     entries.extend([6, 0, 0, 0, 0]);
     entries.extend([0; 5]);
+    entries.extend([4, b'g', b'o', b'n', b'e']);
     // The flat record that was written.
     entries.extend([22, 0, 2]);
     entries.extend([8; 32]);
@@ -682,14 +688,12 @@ fn full_record() -> OwnedRecord {
                 generation: generation(0x31),
                 root: Some((identity(0x32), Some(node_place(0x33, 4)))),
                 unlinked: false,
-                own_value_pages: true,
             },
             LogMerk {
                 tree_type: 0,
                 generation: generation(0x34),
                 root: None,
                 unlinked: true,
-                own_value_pages: false,
             },
         ]),
         value: OwnedValue::Kept {
@@ -725,12 +729,12 @@ fn the_bytes_of_a_record() {
     // The feature, the value hash.
     bytes.extend([3, 4, 9, 9]);
     bytes.extend([0xA3; 32]);
-    // Two hosted Merks: one with a root and value pages of its own, one
-    // with no root and an unlinked record.
+    // Two hosted Merks: one with a root, one with no root and an unlinked
+    // record.
     bytes.push(2);
-    bytes.extend([0b101, 5, 0x31, 0, 0, 0, 0]);
+    bytes.extend([0b01, 5, 0x31, 0, 0, 0, 0]);
     bytes.extend([0x32, 0, 0, 0, 0, 0x33, 0, 0, 0, 4]);
-    bytes.extend([0b010, 0, 0x34, 0, 0, 0, 0]);
+    bytes.extend([0b10, 0, 0x34, 0, 0, 0, 0]);
     // The value that is kept: its length, 300, and its kind.
     bytes.extend([0xAC, 0x02, 6, 1]);
     assert_eq!(written(&Entry::Record(full.record())), bytes);
@@ -815,10 +819,12 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
             Err(Fault::Hosting)
         );
     }
-    assert_eq!(
-        fault(&changed(&full, hosting + 1, |f| f | 8)),
-        Err(Fault::HostedFlags)
-    );
+    for bit in [4, 8, 0x80] {
+        assert_eq!(
+            fault(&changed(&full, hosting + 1, |f| f | bit)),
+            Err(Fault::HostedFlags)
+        );
+    }
     assert_eq!(
         fault(&changed(&full, hosting + 3, |_| 0)),
         Err(Fault::NoGeneration)
@@ -849,9 +855,9 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
         assert_eq!(fault(&goes_on), Err(Fault::ValueLength), "{here}");
     }
     // What changed of a node, with nothing changed.
-    let hashes = Hashes::of(identity(5), None);
+    let hashes = Change::of(identity(5), None);
     assert_eq!(
-        Entry::Hashes(hashes).write(&mut Vec::new()),
+        Entry::Change(hashes).write(&mut Vec::new()),
         Err(Fault::Empty)
     );
     assert_eq!(
@@ -894,26 +900,27 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
     assert_eq!(fault(&[24, 0, 0, 0, 0, 1, 0, 0, 4]), Err(Fault::NoPage));
     // A node that was removed: no identity.
     assert_eq!(
-        fault(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        fault(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         Err(Fault::NoIdentity)
     );
 
     // Every entry that is cut is refused as cut, wherever the cut is.
-    let hashes = Hashes {
+    let hashes = Change {
         value_hash: Some(&[1; 32]),
         left_heights: Some(Heights { left: 1, right: 2 }),
         feature: Some(&[1, 2, 3]),
-        ..Hashes::of(identity(5), None)
+        ..Change::of(identity(5), None)
     };
     let whole = [
         written(&Entry::Counter(Counter::NONE)),
         written(&Entry::Record(full.record())),
         written(&Entry::Record(leaf.record())),
-        written(&Entry::Hashes(hashes)),
+        written(&Entry::Change(hashes)),
         written(&Entry::ValueBytes(b"bytes")),
         written(&Entry::Removed {
             identity: identity(6),
             hint: None,
+            key: b"gone",
         }),
         put,
         merk_entry(),
@@ -925,6 +932,71 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
             assert_eq!(fault(&entry[..len]), Err(Fault::Cut), "{entry:?} at {len}");
         }
     }
+}
+
+#[test]
+fn an_entry_that_names_more_than_hashes_is_an_edit_of_the_record() {
+    let only = Change {
+        left_hash: Some(&[1; 32]),
+        right_hash: Some(&[2; 32]),
+        value_hash: Some(&[3; 32]),
+        ..Change::of(identity(5), None)
+    };
+    assert!(only.hash_only());
+    // The mask: the three hashes are its bits 0 to 2.
+    assert_eq!(written(&Entry::Change(only))[11], 0b111);
+    assert_eq!(written(&Entry::Change(only)).len(), 12 + 3 * 32);
+    let heights = Heights { left: 2, right: 1 };
+    let edits = [
+        (
+            Change {
+                left_heights: Some(heights),
+                ..only
+            },
+            0b1000,
+        ),
+        (
+            Change {
+                right_heights: Some(heights),
+                ..only
+            },
+            0b1_0000,
+        ),
+        (
+            Change {
+                left_aggregate: Some(&[4, 200, 1]),
+                ..only
+            },
+            0b10_0000,
+        ),
+        (
+            Change {
+                right_aggregate: Some(&[4, 9]),
+                ..only
+            },
+            0b100_0000,
+        ),
+        (
+            Change {
+                feature: Some(&[3, 7]),
+                ..only
+            },
+            0b1000_0000,
+        ),
+    ];
+    for (edit, bit) in edits {
+        assert!(!edit.hash_only());
+        let bytes = written(&Entry::Change(edit));
+        assert_eq!(bytes[11], 0b111 | bit);
+        assert_eq!(entry_of(&bytes), Ok(Entry::Change(edit)));
+    }
+    // An edit with no hash at all.
+    let edit = Change {
+        feature: Some(&[3, 7]),
+        ..Change::of(identity(5), None)
+    };
+    assert!(!edit.hash_only());
+    assert_eq!(written(&Entry::Change(edit))[11..], [0x80, 2, 3, 7]);
 }
 
 fn full_bytes_at(at: usize) -> u8 {
@@ -949,7 +1021,7 @@ fn the_writer_refuses_what_is_no_group() {
         // What comes after a refusal is taken, and the group is refused
         // with the first refusal all the same.
         writer.merk(&[0; 32], generation(1)).expect("an entry");
-        writer.removed(identity(1), None).expect("an entry");
+        writer.removed(identity(1), None, b"k").expect("an entry");
         let finished = writer.finish().map(|_| ());
         assert_eq!(told, finished);
         assert_eq!(out.len() > 3, told.is_ok());
@@ -978,13 +1050,13 @@ fn the_writer_refuses_what_is_no_group() {
         Err(Fault::EntryOrder)
     );
     assert_eq!(
-        refused(&|w| w.removed(identity(1), None)),
+        refused(&|w| w.removed(identity(1), None, b"k")),
         Err(Fault::EntryOrder)
     );
     assert_eq!(
-        refused(&|w| w.hashes(&Hashes {
+        refused(&|w| w.change(&Change {
             feature: Some(&[1]),
-            ..Hashes::of(identity(1), None)
+            ..Change::of(identity(1), None)
         })),
         Err(Fault::EntryOrder)
     );
@@ -1056,14 +1128,14 @@ fn the_writer_refuses_what_is_no_group() {
         Err(Fault::KeyLength)
     );
     assert_eq!(
-        in_merk(&|w| w.hashes(&Hashes {
+        in_merk(&|w| w.change(&Change {
             left_aggregate: Some(&[1; 256]),
-            ..Hashes::of(identity(1), None)
+            ..Change::of(identity(1), None)
         })),
         Err(Fault::Features)
     );
     assert_eq!(
-        in_merk(&|w| w.hashes(&Hashes::of(identity(1), None))),
+        in_merk(&|w| w.change(&Change::of(identity(1), None))),
         Err(Fault::Empty)
     );
     // A flat record: a key of more than 65,535 bytes, a value that is
@@ -1131,7 +1203,7 @@ fn a_value_longer_than_a_part_goes_on_in_the_parts_behind() {
         writer.merk(&[7; 32], generation(3))?;
         writer.record(&leaf.record())?;
         writer.flat_put(&name, &value)?;
-        writer.removed(identity(9), None)?;
+        writer.removed(identity(9), None, b"nine")?;
         writer.finish()?;
         Ok::<_, Error>(out)
     };
@@ -1146,7 +1218,7 @@ fn a_value_longer_than_a_part_goes_on_in_the_parts_behind() {
                 Op::Merk([7; 32], generation(3)),
                 Op::Record(leaf.clone()),
                 Op::FlatPut(OwnedName::of(&name), value.clone()),
-                Op::Removed(identity(9), None),
+                Op::Removed(identity(9), None, b"nine".to_vec()),
             ]
         );
         (parts_of(&group).iter())
@@ -1159,7 +1231,7 @@ fn a_value_longer_than_a_part_goes_on_in_the_parts_behind() {
     assert_eq!(parts(&whole), [16]);
     let record_len = 1 + 5 + 5 + 1 + 2 + 2 + 1000;
     let put_len = 2 + 1 + 32 + 5 + 2 + 3 + 2 + 1000;
-    let all = 6 + 38 + record_len + put_len + 11;
+    let all = 6 + 38 + record_len + put_len + 16;
     assert_eq!(payload(&whole).len(), PART_FIELDS_LEN + all);
     assert_eq!(parts(&group(all).expect("a group")), [16]);
     // One byte less: the last entry is the first of a second part.
@@ -1239,6 +1311,7 @@ fn a_group_keeps_the_rules_of_its_parts_and_entries() {
     let removed = Entry::Removed {
         identity: identity(6),
         hint: None,
+        key: b"gone",
     };
     let leaf = OwnedRecord::leaf(7, b"k", b"value");
     let empty = OwnedRecord::leaf(7, b"k", b"");
@@ -1269,9 +1342,9 @@ fn a_group_keeps_the_rules_of_its_parts_and_entries() {
         fault(&one(&[counter, Entry::Record(leaf.record()), merk])),
         Err(Fault::EntryOrder)
     );
-    let hashes = Entry::Hashes(Hashes {
+    let hashes = Entry::Change(Change {
         feature: Some(&[1]),
-        ..Hashes::of(identity(1), None)
+        ..Change::of(identity(1), None)
     });
     assert_eq!(fault(&one(&[counter, hashes])), Err(Fault::EntryOrder));
     assert_eq!(fault(&one(&[counter, merk, hashes])), Ok(()));

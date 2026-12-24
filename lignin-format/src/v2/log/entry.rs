@@ -11,7 +11,7 @@ use super::super::{
 const COUNTER: u8 = 16;
 const MERK: u8 = 17;
 const RECORD: u8 = 18;
-const HASHES: u8 = 19;
+const CHANGE: u8 = 19;
 const REMOVED: u8 = 20;
 const VALUE_BYTES: u8 = 21;
 const FLAT_PUT: u8 = 22;
@@ -31,8 +31,7 @@ const GOES_ON: u8 = 1 << 6;
 const HANGS: u8 = 1 << 7;
 const MERK_ROOT: u8 = 1;
 const MERK_UNLINKED: u8 = 1 << 1;
-const MERK_OWN_VALUES: u8 = 1 << 2;
-const MERK_BITS: u8 = 0b111;
+const MERK_BITS: u8 = 0b11;
 
 /// The prefix of a Merk: the 32 bytes its storage is named by.
 pub type Prefix = [u8; 32];
@@ -109,15 +108,12 @@ pub struct LogMerk {
     pub root: Option<(Identity, Option<NodePlace>)>,
     /// The Merk holds a record that no node links.
     pub unlinked: bool,
-    /// Every value of the Merk lies in value pages of the Merk's own.
-    pub own_value_pages: bool,
 }
 
 impl LogMerk {
     fn write(&self, out: &mut Vec<u8>) {
-        let flags = (u8::from(self.root.is_some()) * MERK_ROOT)
-            | (u8::from(self.unlinked) * MERK_UNLINKED)
-            | (u8::from(self.own_value_pages) * MERK_OWN_VALUES);
+        let flags =
+            (u8::from(self.root.is_some()) * MERK_ROOT) | (u8::from(self.unlinked) * MERK_UNLINKED);
         out.extend_from_slice(&[flags, self.tree_type]);
         out.extend_from_slice(&self.generation.encode());
         if let Some((root, hint)) = self.root {
@@ -139,7 +135,6 @@ impl LogMerk {
                 _ => Some((read_identity(fields)?, read_hint(fields)?)),
             },
             unlinked: flags & MERK_UNLINKED != 0,
-            own_value_pages: flags & MERK_OWN_VALUES != 0,
         })
     }
 }
@@ -475,10 +470,22 @@ impl<'a> LogRecord<'a> {
     }
 }
 
-/// What changed of a node whose record did not change otherwise: each
-/// field that is `Some` replaces the node's.
+/// What a commit changed of a node whose record it did not write whole:
+/// each field that is `Some` replaces the node's.
+///
+/// An entry that names nothing but hashes is *hash-only*
+/// ([`Self::hash_only`]): the record of the node is as it was but for them.
+/// One that names heights, an aggregate or the feature is an *edit of the
+/// record*: an aggregate is a number of varying length in Merk's record, so
+/// such an entry can change the length that a fetch of the node is charged,
+/// and whoever holds the changes in memory keeps it with the records and
+/// not with the hashes.
+///
+/// The entry states what this commit changed and no more: the newest
+/// state of the node is this entry laid over the older entries of the same
+/// identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Hashes<'a> {
+pub struct Change<'a> {
     /// The node.
     pub identity: Identity,
     /// Where the node's record lay when the entry was written.
@@ -501,7 +508,7 @@ pub struct Hashes<'a> {
     pub feature: Option<&'a [u8]>,
 }
 
-impl<'a> Hashes<'a> {
+impl<'a> Change<'a> {
     /// An entry of the node `identity` that changes nothing yet.
     pub const fn of(identity: Identity, hint: Option<NodePlace>) -> Self {
         Self {
@@ -516,6 +523,16 @@ impl<'a> Hashes<'a> {
             right_aggregate: None,
             feature: None,
         }
+    }
+
+    /// Whether the entry names nothing but hashes: the left child's, the
+    /// right child's, the node's value hash.
+    pub const fn hash_only(&self) -> bool {
+        self.left_heights.is_none()
+            && self.right_heights.is_none()
+            && self.left_aggregate.is_none()
+            && self.right_aggregate.is_none()
+            && self.feature.is_none()
     }
 
     fn mask(&self) -> u8 {
@@ -656,14 +673,18 @@ pub enum Entry<'a> {
     },
     /// The whole record of a node that is new or changed.
     Record(LogRecord<'a>),
-    /// What changed of a node whose record did not change otherwise.
-    Hashes(Hashes<'a>),
+    /// What changed of a node whose record was not written whole: its
+    /// hashes only, or an edit of its record.
+    Change(Change<'a>),
     /// A node was removed.
     Removed {
         /// The node.
         identity: Identity,
         /// Where its record lay when the entry was written.
         hint: Option<NodePlace>,
+        /// The node's key, by which the changed nodes of a Merk are kept
+        /// in order.
+        key: &'a [u8],
     },
     /// The next bytes of the value of the entry before it, which its
     /// entry had no room for.
@@ -712,14 +733,19 @@ impl<'a> Entry<'a> {
                 out.push(RECORD);
                 record.write(out)?;
             }
-            Self::Hashes(hashes) => {
-                out.push(HASHES);
-                hashes.write(out)?;
+            Self::Change(change) => {
+                out.push(CHANGE);
+                change.write(out)?;
             }
-            Self::Removed { identity, hint } => {
+            Self::Removed {
+                identity,
+                hint,
+                key,
+            } => {
                 out.push(REMOVED);
                 out.extend_from_slice(&identity.encode());
                 put_hint(*hint, out);
+                put_short(key, Fault::KeyLength, out)?;
             }
             Self::ValueBytes(bytes) => {
                 let len = u32::try_from(bytes.len()).map_err(|_| Fault::ValueLength)?;
@@ -759,10 +785,11 @@ impl<'a> Entry<'a> {
                 generation: Generation::decode(*fields.array()?).ok_or(Fault::NoGeneration)?,
             },
             RECORD => Self::Record(LogRecord::read(fields)?),
-            HASHES => Self::Hashes(Hashes::read(fields)?),
+            CHANGE => Self::Change(Change::read(fields)?),
             REMOVED => Self::Removed {
                 identity: read_identity(fields)?,
                 hint: read_hint(fields)?,
+                key: short(fields)?,
             },
             VALUE_BYTES => match fields.u32()? {
                 0 => return Err(Fault::Empty),

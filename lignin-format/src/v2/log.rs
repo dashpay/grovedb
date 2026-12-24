@@ -23,8 +23,8 @@
 //!   16  counter      the identity counter (5)
 //!   17  merk         prefix (32), generation (5)
 //!   18  record       identity (5), place (5), flags (1), the record
-//!   19  hashes       identity (5), place (5), mask (1), what it names
-//!   20  removed      identity (5), place (5)
+//!   19  change       identity (5), place (5), mask (1), what it names
+//!   20  removed      identity (5), place (5), key length (1), key
 //!   21  value bytes  length (4), bytes
 //!   22  flat put     flags (1), column (1), prefix (32), generation (5),
 //!                    key length (2), key, the value
@@ -51,7 +51,7 @@ use crate::{
 mod entry;
 
 pub use entry::{
-    Entry, FlatName, Hashes, LogHosting, LogLink, LogMerk, LogMerks, LogRecord, LogValue, Prefix,
+    Change, Entry, FlatName, LogHosting, LogLink, LogMerk, LogMerks, LogRecord, LogValue, Prefix,
 };
 
 const START: u8 = 1;
@@ -332,14 +332,25 @@ impl<'o> GroupWriter<'o> {
         self.guard(written)
     }
 
-    /// What changed of a node of the Merk that was named last.
-    pub fn hashes(&mut self, hashes: &Hashes<'_>) -> Result<(), Error> {
-        self.node(&Entry::Hashes(*hashes))
+    /// What the commit changed of a node of the Merk that was named last,
+    /// whose record it did not write whole: its hashes only, or an edit of
+    /// its record.
+    pub fn change(&mut self, change: &Change<'_>) -> Result<(), Error> {
+        self.node(&Entry::Change(*change))
     }
 
     /// A node of the Merk that was named last was removed.
-    pub fn removed(&mut self, identity: Identity, hint: Option<NodePlace>) -> Result<(), Error> {
-        self.node(&Entry::Removed { identity, hint })
+    pub fn removed(
+        &mut self,
+        identity: Identity,
+        hint: Option<NodePlace>,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        self.node(&Entry::Removed {
+            identity,
+            hint,
+            key,
+        })
     }
 
     /// A flat record was written with the value `value`.
@@ -512,7 +523,7 @@ fn read_group(bytes: &[u8], version: CommitVersion) -> Result<Group<'_>, Error> 
                     in_merk = true;
                     true
                 }
-                Entry::Record(_) | Entry::Hashes(_) | Entry::Removed { .. } => in_merk,
+                Entry::Record(_) | Entry::Change(_) | Entry::Removed { .. } => in_merk,
                 Entry::FlatPut { .. } | Entry::FlatRemove(_) | Entry::Adopted(_) => true,
             };
             if !in_order {
