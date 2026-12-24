@@ -541,6 +541,99 @@ fn the_reader_reads_an_element_as_merk_does_on_every_grove_version() {
     }
 }
 
+/// A grove with a tree at the root under `tree` and an item in it under
+/// `key`.
+fn a_small_grove(v: &GroveVersion) -> (tempfile::TempDir, Lignin) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
+    let root: &[&[u8]] = &[];
+    let tree: &[&[u8]] = &[b"tree"];
+    (db.insert(root, b"tree", Element::empty_tree(), None, None, v)
+        .unwrap())
+    .expect("a tree");
+    let item = Element::new_item(b"an item".to_vec());
+    (db.insert(tree, b"key", item, None, None, v).unwrap()).expect("an item");
+    (dir, db)
+}
+
+/// A point read on a grove version one of whose functions on its way is
+/// another than the reader says is passed on, and is what it is through
+/// Merk.
+#[test]
+fn a_grove_version_that_the_reader_does_not_say_is_read_through_merk() {
+    const VERSION: &str = "a grove version whose read the reader does not say";
+    let (_dir, db) = a_small_grove(GroveVersion::latest());
+    let mut unknown = GroveVersion::latest().clone();
+    unknown.grovedb_versions.element.get_optional_from_storage = 2;
+    let engine = db.engine();
+    let before = engine.reader_counts();
+    let at = vec![b"tree".to_vec()];
+    same_at(&db, &at, b"key", None, &unknown, "on another grove version");
+    let after = engine.reader_counts();
+    assert_eq!(after.served, before.served);
+    let passed = after.passed.get(VERSION).copied().unwrap_or(0);
+    assert!(passed > 0, "{after:?}");
+    assert_eq!(after.passed_on() - before.passed_on(), passed);
+}
+
+/// A subtree that the directory holds under a path which no element
+/// hosts a Merk at. A read on a snapshot whose way down from the root
+/// comes to that path and finds no element is passed on: Merk's path
+/// opens the subtree by the name of its path. A write transaction names
+/// a Merk so too, and is answered by the reader.
+#[test]
+fn a_read_through_a_subtree_that_no_element_hosts_is_passed_on_a_snapshot() {
+    use grovedb_merk::{
+        store::lignin::{LigninNodeStore, LigninSubtree},
+        TreeType,
+    };
+    use grovedb_storage::prefix::build_prefix;
+
+    const NOT_HOSTED: &str = "a subtree that no element on its path hosts";
+    let v = GroveVersion::latest();
+    let (_dir, db) = a_small_grove(v);
+    {
+        let transaction = db.start_transaction();
+        let stray: &[&[u8]] = &[b"stray"];
+        let prefix = build_prefix(stray.into()).value;
+        let handle = LigninNodeStore::immediate(transaction.view(), LigninSubtree::alone(prefix));
+        (handle.enter(TreeType::NormalTree)).expect("the subtree is entered");
+        drop(handle);
+        (db.commit_transaction(transaction).unwrap()).expect("a commit");
+    }
+    let engine = db.engine();
+    let through = vec![b"stray".to_vec(), b"below".to_vec()];
+
+    let before = engine.reader_counts();
+    same_at(
+        &db,
+        &through,
+        b"key",
+        None,
+        v,
+        "through a subtree nothing hosts",
+    );
+    let after = engine.reader_counts();
+    let passed = after.passed.get(NOT_HOSTED).copied().unwrap_or(0);
+    assert!(passed > 0, "{after:?}");
+    assert_eq!(after.passed_on() - before.passed_on(), passed);
+
+    let transaction = db.start_transaction();
+    let before = engine.reader_counts();
+    let own = Some(&transaction);
+    same_at(
+        &db,
+        &through,
+        b"key",
+        own,
+        v,
+        "through it, in a write transaction",
+    );
+    let after = engine.reader_counts();
+    assert_eq!(after.passed_on(), before.passed_on());
+    assert!(after.served > before.served);
+}
+
 /// A read on a thread where a test has a read of Merk's path fail is
 /// passed on, so that it fails there, and is counted under its rule.
 #[test]
