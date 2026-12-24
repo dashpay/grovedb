@@ -164,13 +164,16 @@ case $mode in
         ;;
     queries)
         sizes="2000 2000 40 100 40 20 400 400 20 40 40 20"
+        # Right after writes a read costs less from one to the next, so the number of them is part of
+        # the row: each engine makes two turns behind the steps.
+        first="1000 1000 40 100 40 20 400 400 20 40 40 20"
         few="100 100 5 20 5 5 100 100 5 20 5 5"
         after=(--between 1500 --unflushed --rewarm 0)
         queries warm 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${between[@]}"
-        queries after 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${after[@]}"
+        queries after 6G "$ram" "" 48 "$first" "${cold[@]}" "${after[@]}"
         # The same two with a pool that holds the state: shown beside them, and not scored.
         queries warm-512 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${between[@]}" --set cache_mb=512
-        queries after-512 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${after[@]}" --set cache_mb=512
+        queries after-512 6G "$ram" "" 48 "$first" "${cold[@]}" "${after[@]}" --set cache_mb=512
         # A database that was just opened has written nothing yet, so here a flush follows the steps.
         # RocksDB's process grows with every opening, and a cold read finds nothing in memory anyway.
         queries cold 1G "$out/copies" cold_ 24 "6 6 4 6 4 4 6 6 4 6 4 4" --between 1500 --rewarm 0

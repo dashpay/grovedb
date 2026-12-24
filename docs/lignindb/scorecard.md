@@ -52,6 +52,8 @@ A node answers queries, and a point get is none. So beside the three reads above
 
 **What is asked for is drawn from a seed of its own** (`--read-seed`), so that a scored sitting reads other documents and owners than the sittings a change was made on.
 
+The seed of the scored sittings is held back from the work on the engine, which may use every other. Its decimal digits, without a line break, have the SHA-256 `2778edf9e34c5dcd3944b320daa1c4c7b01a9e3a1385ac33c2c1d59821651b0a`. It was drawn and this line committed before the first of them.
+
 ### An aged state, and the files in level 0
 
 Two things make a state that was only loaded a poor one to read from. No node has it: LigninDB's pages were never split or moved by later writes. And what a read costs RocksDB depends on how many files lie in its level 0. A flush adds one there, and the fourth sets off the compaction that takes them all. GroveDB sets no filter, so a lookup searches each of them. A warm query cost RocksDB about 1.5 times as many instructions just before that compaction as just after it, and a cold point get about twice the bytes. A loaded state stands at one of those counts by chance.
@@ -76,7 +78,7 @@ So every row of a read, warm and cold, is measured like this:
 | right after writes | the name alone | as warm, but the first reads after the creates are timed |
 | beside commits | `beside_` before it | the state in tmpfs; a writer in the same process commits a block of 20 creates every 250 ms while the reads go on |
 
-- **Right after writes** is the warm sitting without the untimed reads behind the ageing steps (`--rewarm 0`), and scored as a row of its own: a node reads like that after every block.
+- **Right after writes** is the warm sitting without the untimed reads behind the ageing steps (`--rewarm 0`), and scored as a row of its own: a node reads like that after every block. A read costs LigninDB less from one to the next there, as its pool fills again, so how many there are is part of the row: the two turns that each engine makes behind the steps, together 2,000 queries for one document, 800 of its proofs, 200 ranges, and 80 or 40 of the others.
 - **The pool.** Both engines have the same memory limit. RocksDB reads its whole state from memory through its files, about 1 GB of them; LigninDB searches what fits into its pool and loads the rest page by page. The rows in memory are scored with the pool as GroveDB ships it, **256 MiB**, and shown with 512 MiB beside, not scored. The difference is large right after writes: a query for one document then loaded 0.3 to 0.4 pages with 256 MiB, which the writes had evicted, and took twice its instructions; with 512 MiB it loaded none and took what it takes at rest.
 - **What each engine held** is printed beside its rows: the memory of its process that is no file, the most its own cache may take of that (LigninDB's pool, RocksDB's block cache), and how much of its files was in memory. The row that holds both engines to the same memory strictly is that of the state larger than memory. Its limit is 384 MiB, so the state is 2.7 times as large. 256 MiB was not possible: as GroveDB opens it, RocksDB keeps 128 MiB of writes it has already flushed, for its transactions, beside the 64 MiB it is filling. Its process comes to about 300 MiB, and it was killed at 256.
 - **Cold.** Both engines have a limit of 1 GiB: a cold read finds nothing in memory whatever the limit is, and RocksDB's process grows by some 0.7 MB with every opening. Only the read is in the rows. What the opening took, in time, bytes and instructions, is printed beside them and scored nowhere. The bytes of the row are those that the reading thread read from storage; what the engine's other threads read meanwhile is printed too. Whole runs count the bytes of the whole process instead, so a cleaner at work is in their cold rows.
@@ -95,6 +97,20 @@ The runs are refused as repeats where they differ in the workload or the method,
 ## The sittings, and their numbers
 
 `lignin-testkit/bench/card.sh` sits a card: `quick` for the cycles, the instructions, the bytes, the pages, the reads of storage and the CPU of every row with the wall time of the warm reads, `full` for the other times. The numbers below were fixed from sittings that are not scored, before the first that is. A row that is not resolved may be sat once more at the same size; the two are then printed and read as one (`pair-table --pool`), and what is not resolved then stays so.
+
+**The numbers of the queries**, fixed from sittings that are not scored, before the first that is. A turn has as many units as the third column gives, in the order document, absent, keys, range, owner, dated, the queries and then their proofs:
+
+| Sitting | Memory limit | Groups, and the units of a turn |
+| --- | --- | --- |
+| warm, and the same with a pool of 512 MiB (not scored) | 6 GiB | 48 of 2,000, 2,000, 40, 100, 40, 20; 400, 400, 20, 40, 40, 20 |
+| right after writes, and the same with 512 MiB (not scored) | 6 GiB | 48 of 1,000, 1,000, 40, 100, 40, 20; 400, 400, 20, 40, 40, 20 |
+| cold | 1 GiB | 24 of 6, 6, 4, 6, 4, 4; the same |
+| larger than memory | 384 MiB | 48 of 100, 100, 5, 20, 5, 5; the same |
+| its control, `document` and `owner` alone | 4 GiB | the same |
+| beside commits | 6 GiB | 48 of 8 blocks |
+
+- **48 groups** gave RocksDB 11 to 13 groups at each count of files, and the instructions of a row an interval of about 1% either way.
+- **What is judged on time.** The warm queries (the median of the wall time) and the reads beside commits (the median, the 99th percentile, the commit and the whole block), which are sat while no other long run of this project is on the machine. Right after writes, cold and larger than memory are judged on instructions, cycles and bytes; their times are printed. A time that does not resolve is reported as that.
 
 **The numbers of the baseline:**
 
