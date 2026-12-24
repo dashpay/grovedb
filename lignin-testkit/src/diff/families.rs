@@ -176,10 +176,12 @@
 //!   what is below them; an operation of a batch with no key, an
 //!   append, every key at or below its path; any other direct write
 //!   every key at or below the subtree it writes); a rollback of the
-//!   block returns it to the records of the last commit, and a
-//!   rollback to a savepoint that the reference took to those it knew
-//!   at that savepoint; and it forgets every record at a commit that
-//!   the reference refused. What the reference's own check answers in its
+//!   block returns it to the records of the last commit, and so does a
+//!   commit that both engines refused for the undo scopes of its
+//!   transaction ([`Answer::RefusedForItsUndo`]); a rollback to a
+//!   savepoint that the reference took returns it to those it knew at
+//!   that savepoint; and it forgets every record at any other commit
+//!   that the reference refused. What the reference's own check answers in its
 //!   block right after the write is kept with the seed and the step,
 //!   and the case is not held to it. A write that one engine takes and
 //!   the other refuses and that is of no family ends the run.
@@ -754,6 +756,23 @@ const REFUSAL_OF_A_ROOT_KEY_LEFT_BEHIND: &str =
      so where it changes the root of the Merk the tree was in \
      (grovedb/src/operations/delete/delete_internal_on_transaction/v0.rs, GroveDB #686 and #1065)";
 
+/// The words of the refusal where `remark` is, whole, the message the
+/// corpus runner records where an engine refuses the commit of a
+/// transaction for its undo scopes: one of them still open, or the
+/// transaction poisoned. The words are those of the storage of the
+/// RocksDB engine, which LigninDB says after its name. None for any
+/// other message.
+fn refusal_of_a_commit_for_its_undo(remark: &str) -> Option<&str> {
+    let words = remark.strip_prefix("commit failed: storage_cost error: storage error: ")?;
+    let words = words.strip_prefix("lignindb: ").unwrap_or(words);
+    matches!(
+        words,
+        "undo scope still open"
+            | "transaction poisoned, roll back the entire transaction or discard it"
+    )
+    .then_some(words)
+}
+
 /// Whether `remark` is, whole, the message the corpus runner records
 /// where LigninDB refuses a write of a node of the root Merk because its
 /// root-key record does not name its root: the record absent or naming
@@ -880,6 +899,62 @@ fn writes_elements(op: &Op) -> bool {
         | Op::FlagsPartialBatch(_)
         | Op::FlagsHandoverBatch(_) => true,
         Op::Read(_) | Op::Commit | Op::FlushPendingDrops | Op::Transaction(_) => false,
+    }
+}
+
+/// How the engines answered an operation, as far as the records that a
+/// plain delete left ask ([`Known::forgets`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The reference took the operation.
+    Taken,
+    /// The reference refused the operation, and it is not a commit that
+    /// is [`Answer::RefusedForItsUndo`].
+    Refused,
+    /// The operation is a commit that both engines refused for the undo
+    /// scopes of its transaction, one of them still open or the
+    /// transaction poisoned: both with the error of one name, and with
+    /// a message that is, whole, that refusal in the same words
+    /// ([`Answer::of`]). Such a commit wrote nothing on either engine,
+    /// and the block is gone as after a rollback of it. A commit that
+    /// one engine alone refused so, or each for another of the two, is
+    /// none: the engines differ in it.
+    RefusedForItsUndo,
+}
+
+impl Answer {
+    /// The answer to an operation of which the reference's answer alone
+    /// is known: taken (`taken`) or refused.
+    pub fn of_the_reference(taken: bool) -> Self {
+        match taken {
+            true => Self::Taken,
+            false => Self::Refused,
+        }
+    }
+
+    /// The answer to `op`, which the reference answered with
+    /// `reference` and the candidate with `candidate`: each the outcome
+    /// of the step and the messages of its errors.
+    pub fn of(op: &Op, reference: (&Outcome, &[String]), candidate: (&Outcome, &[String])) -> Self {
+        let in_the_words = |said: &'_ [String]| -> Option<String> {
+            let mut refusals = said
+                .iter()
+                .filter_map(|remark| refusal_of_a_commit_for_its_undo(remark));
+            refusals.next().map(str::to_string)
+        };
+        let both_for_its_undo = || {
+            let alike = reference.0 == candidate.0;
+            let words = in_the_words(reference.1);
+            matches!(op, Op::Commit)
+                && alike
+                && words.is_some()
+                && words == in_the_words(candidate.1)
+        };
+        match reference.0 {
+            Outcome::Returned(_) => Self::Taken,
+            Outcome::Failed(_) if both_for_its_undo() => Self::RefusedForItsUndo,
+            Outcome::Failed(_) => Self::Refused,
+        }
     }
 }
 
@@ -2232,9 +2307,20 @@ impl Known {
         self.left_records.extend(records.into_iter().filter(left));
     }
 
-    /// The case came to `op`, which the reference took (`taken`) or
-    /// refused, with (`root_changed`) or without another root hash than
-    /// it had: a record that a plain delete left is no longer one where
+    /// The block is gone with what it wrote, and the next begins on the
+    /// committed state: the records are again those of the last commit
+    /// that the reference took, and no savepoint and no undo scope of
+    /// the block is left to return to.
+    fn returns_to_the_last_commit(&mut self) {
+        self.left_records = self.left_at_commit.clone();
+        self.left_at_savepoints.clear();
+        self.left_at_scopes.clear();
+    }
+
+    /// The case came to `op`, which the engines answered with `answer`:
+    /// the reference took it or refused it, with (`root_changed`) or
+    /// without another root hash than it had. A record that a plain
+    /// delete left is no longer one where
     /// the operation can have put an element under its key, so that a
     /// record written since is never taken for one that was left.
     ///
@@ -2266,9 +2352,17 @@ impl Known {
     ///   commit, an operation that commits by itself and a refused
     ///   commit end every savepoint of the block; a later rollback of
     ///   the block still returns the records of the last commit.
-    /// - A commit that the reference refused, after which the runner
-    ///   begins a new block on the committed state, forgets every
-    ///   record, also those of the last commit.
+    /// - A commit that both engines refused for the undo scopes of its
+    ///   transaction, one still open or the transaction poisoned
+    ///   ([`Answer::RefusedForItsUndo`]), returns the case to the
+    ///   records of the last commit, as a rollback of the block does:
+    ///   the engine refuses it before it writes, the transaction is
+    ///   dropped with its writes, and the runner begins a new block on
+    ///   the committed state.
+    /// - Any other commit that the reference refused, also one that it
+    ///   alone refused for its undo scopes, forgets every record, also
+    ///   those of the last commit: the runner begins a new block on a
+    ///   committed state of which the case knows nothing.
     /// - A drain writes beside the block, also into what a rollback
     ///   returns to: whatever it is answered, it forgets, among the
     ///   records and among those of the last commit, every record at or
@@ -2290,7 +2384,8 @@ impl Known {
     ///   path.
     ///
     /// Called before [`Known::left_records`].
-    pub fn forgets(&mut self, op: &Op, taken: bool, root_changed: bool) {
+    pub fn forgets(&mut self, op: &Op, answer: Answer, root_changed: bool) {
+        let taken = answer == Answer::Taken;
         let at_or_below = |records: &mut BTreeSet<NodeKey>, path: &Path| {
             records.retain(|(subtree, key)| !joined(subtree, key).starts_with(path));
         };
@@ -2319,8 +2414,9 @@ impl Known {
                 self.left_at_savepoints.clear();
                 self.left_at_scopes.clear();
             }
-            // A commit that is refused ends its transaction too: with an
-            // undo scope open, or poisoned.
+            // A commit that both engines refused for its undo scopes
+            // ends its transaction as a rollback of the block does.
+            Op::Commit if answer == Answer::RefusedForItsUndo => self.returns_to_the_last_commit(),
             Op::Commit => {
                 self.left_records.clear();
                 self.left_at_commit.clear();
@@ -2328,9 +2424,7 @@ impl Known {
                 self.left_at_scopes.clear();
             }
             Op::Transaction(TransactionOp::Rollback | TransactionOp::Abandon) => {
-                self.left_records = self.left_at_commit.clone();
-                self.left_at_savepoints.clear();
-                self.left_at_scopes.clear();
+                self.returns_to_the_last_commit();
             }
             Op::Transaction(TransactionOp::BeginUndoScope) if taken => {
                 self.left_at_scopes.push(self.left_records.clone());
@@ -4809,7 +4903,7 @@ mod tests {
             key: b"j".to_vec(),
             element: item,
         });
-        met.forgets(&carries, false, false);
+        met.forgets(&carries, Answer::Refused, false);
         assert!(!met.refused_after_the_look(&after, &kept, &never, &never));
         let mut known = Known::default();
         known.passed_an_answer(Family::KeptRecordsCost, 5);
@@ -5428,7 +5522,7 @@ mod tests {
             assert_eq!(under(&known, &kept_first), first);
             let mut met = known.clone();
             let item = Element::new_item_allowing_bidirectional_references(vec![1]);
-            met.forgets(&insert(&[b"p", b"u"], b"j", item), false, false);
+            met.forgets(&insert(&[b"p", b"u"], b"j", item), Answer::Refused, false);
             let with_references = match listed {
                 true => Vec::new(),
                 false => the_subtree.clone(),
@@ -5524,22 +5618,45 @@ mod tests {
             for op in &names_it {
                 for (taken, root_changed) in [(true, true), (true, false), (false, true)] {
                     let mut forgot = known.clone();
-                    forgot.forgets(op, taken, root_changed);
+                    forgot.forgets(op, Answer::of_the_reference(taken), root_changed);
                     assert!(asked_of(&forgot, &below).is_empty(), "{op:?}");
                 }
                 // Refused by the reference, with the root hash it had:
                 // nothing was put under the key. A rollback forgets
                 // whatever it is answered.
                 let mut refused = known.clone();
-                refused.forgets(op, false, false);
+                refused.forgets(op, Answer::Refused, false);
                 let kept = usize::from(*op != rollback);
                 assert_eq!(asked_of(&refused, &below).len(), kept, "{op:?}");
             }
             // A commit that the reference refused: the runner goes on
             // from the committed state, in which the delete may not be.
             let mut lost_its_block = known.clone();
-            lost_its_block.forgets(&Op::Commit, false, false);
+            lost_its_block.forgets(&Op::Commit, Answer::Refused, false);
             assert!(asked_of(&lost_its_block, &below).is_empty());
+            // A commit that both engines refused for its undo scopes
+            // left the committed state as it was. The record of a
+            // delete of the block that went with it is none.
+            let mut undone = known.clone();
+            undone.forgets(&Op::Commit, Answer::RefusedForItsUndo, false);
+            assert!(asked_of(&undone, &below).is_empty());
+            // One that a commit before it kept is known after it, until
+            // an operation names its key: a rollback of the block names
+            // none of the committed state. After a commit refused for
+            // anything else it is not known.
+            let mut durable = known.clone();
+            durable.forgets(&Op::Commit, Answer::Taken, false);
+            let mut refused_otherwise = durable.clone();
+            refused_otherwise.forgets(&Op::Commit, Answer::Refused, false);
+            assert!(asked_of(&refused_otherwise, &below).is_empty());
+            durable.forgets(&Op::Commit, Answer::RefusedForItsUndo, false);
+            assert_eq!(asked_of(&durable, &below).len(), 1);
+            for op in &names_it {
+                let mut written_again = durable.clone();
+                written_again.forgets(op, Answer::Taken, true);
+                let kept = usize::from(*op == rollback);
+                assert_eq!(asked_of(&written_again, &below).len(), kept, "{op:?}");
+            }
             let names_another = [
                 insert(&[b"p", b"t"], b"other", sum_tree()),
                 insert(&[b"p"], b"t", Element::empty_tree()),
@@ -5550,7 +5667,7 @@ mod tests {
             ];
             for op in names_another {
                 let mut still = known.clone();
-                still.forgets(&op, true, true);
+                still.forgets(&op, Answer::Taken, true);
                 assert_eq!(asked_of(&still, &below).len(), 1, "{op:?}");
             }
             // A case that has met an element with backward references,
@@ -5561,7 +5678,11 @@ mod tests {
             // one under the key, for a put over it.
             let mut met = known.clone();
             let item = Element::new_item_allowing_bidirectional_references(vec![1]);
-            met.forgets(&insert(&[b"p", b"u"], b"j", item.clone()), false, false);
+            met.forgets(
+                &insert(&[b"p", b"u"], b"j", item.clone()),
+                Answer::Refused,
+                false,
+            );
             assert!(met.backward_references);
             assert_eq!(asked_of(&met, &below), asked_of(&known, &below));
             assert_eq!(asked_of(&known, &below).len(), 1);
@@ -5688,6 +5809,115 @@ mod tests {
         }
     }
 
+    /// A commit is answered as one refused for its undo scopes where
+    /// both engines failed it with the error of one name and each said,
+    /// whole, the same of the two refusals, LigninDB after its name. It
+    /// is not where one engine alone said so, where each said another
+    /// of the two, where the words are of another refusal or of another
+    /// call, where the names of the errors differ, or for an operation
+    /// that is no commit: then the answer is the reference's alone.
+    #[test]
+    fn a_commit_is_refused_for_its_undo_where_both_engines_say_so_in_the_same_words() {
+        const OPEN: &str = "undo scope still open";
+        const POISONED: &str =
+            "transaction poisoned, roll back the entire transaction or discard it";
+        let commit = |words: &str| {
+            vec![format!(
+                "commit failed: storage_cost error: storage error: {words}"
+            )]
+        };
+        let named = |words: &str| commit(&format!("lignindb: {words}"));
+        let failed = Outcome::Failed("StorageError::StorageError".to_string());
+        let taken = Outcome::Returned(Value::Nothing);
+        let of =
+            |op: &Op, reference: (&Outcome, &Vec<String>), candidate: (&Outcome, &Vec<String>)| {
+                Answer::of(op, (reference.0, reference.1), (candidate.0, candidate.1))
+            };
+        for words in [OPEN, POISONED] {
+            assert_eq!(
+                refusal_of_a_commit_for_its_undo(&commit(words)[0]),
+                Some(words)
+            );
+            assert_eq!(
+                refusal_of_a_commit_for_its_undo(&named(words)[0]),
+                Some(words)
+            );
+            for (reference, candidate) in [
+                (commit(words), named(words)),
+                (named(words), commit(words)),
+                (commit(words), commit(words)),
+            ] {
+                let answer = of(&Op::Commit, (&failed, &reference), (&failed, &candidate));
+                assert_eq!(answer, Answer::RefusedForItsUndo, "{words}");
+                // One engine alone.
+                let none = Vec::new();
+                for (reference, candidate) in [
+                    ((&failed, &reference), (&taken, &none)),
+                    ((&failed, &reference), (&failed, &none)),
+                    ((&failed, &none), (&failed, &candidate)),
+                ] {
+                    let answer = of(&Op::Commit, reference, candidate);
+                    assert_eq!(answer, Answer::Refused, "{words}");
+                }
+                let answer = of(&Op::Commit, (&taken, &none), (&failed, &candidate));
+                assert_eq!(answer, Answer::Taken, "{words}");
+                // The same words, under errors of two names.
+                let conflict = Outcome::Failed("Commit::Conflict".to_string());
+                let answer = of(&Op::Commit, (&failed, &reference), (&conflict, &candidate));
+                assert_eq!(answer, Answer::Refused, "{words}");
+                // No commit.
+                for op in [
+                    Op::Transaction(TransactionOp::Rollback),
+                    Op::Transaction(TransactionOp::FinishUndoScope),
+                    Op::FlushPendingDrops,
+                ] {
+                    let answer = of(&op, (&failed, &reference), (&failed, &candidate));
+                    assert_eq!(answer, Answer::Refused, "{op:?}");
+                }
+            }
+        }
+        // Each engine for another of the two.
+        let answer = of(
+            &Op::Commit,
+            (&failed, &commit(OPEN)),
+            (&failed, &named(POISONED)),
+        );
+        assert_eq!(answer, Answer::Refused);
+        // Other words, and those words in no message of a commit or
+        // not whole.
+        for words in [
+            "no undo scope".to_string(),
+            "the transaction has no savepoint".to_string(),
+            format!("{OPEN} "),
+            format!("{OPEN}: 2"),
+            format!("rocksdb: {OPEN}"),
+            format!("lignindb: lignindb: {OPEN}"),
+            "transaction poisoned".to_string(),
+        ] {
+            assert_eq!(refusal_of_a_commit_for_its_undo(&commit(&words)[0]), None);
+            let answer = of(
+                &Op::Commit,
+                (&failed, &commit(&words)),
+                (&failed, &named(&words)),
+            );
+            assert_eq!(answer, Answer::Refused, "{words}");
+        }
+        for remark in [
+            format!("failed: storage_cost error: storage error: {OPEN}"),
+            format!("commit failed: storage error: {OPEN}"),
+            format!("commit failed: storage_cost error: storage error: {OPEN}\n"),
+            format!(" commit failed: storage_cost error: storage error: {OPEN}"),
+            OPEN.to_string(),
+        ] {
+            assert_eq!(refusal_of_a_commit_for_its_undo(&remark), None, "{remark}");
+            let said = vec![remark];
+            let answer = of(&Op::Commit, (&failed, &said), (&failed, &said));
+            assert_eq!(answer, Answer::Refused, "{said:?}");
+        }
+        assert_eq!(Answer::of_the_reference(true), Answer::Taken);
+        assert_eq!(Answer::of_the_reference(false), Answer::Refused);
+    }
+
     /// A rollback of the block and an abandoned block return the
     /// records that a plain delete left to those the case knew at the
     /// last commit the reference took: a record that a commit made
@@ -5695,7 +5925,9 @@ mod tests {
     /// and one that a delete of the block left is forgotten. A write
     /// that was committed stays forgotten. With no commit taken before,
     /// nothing is remembered. A commit that the reference refused
-    /// forgets every record, also for a rollback after it; a rollback
+    /// forgets every record, also for a rollback after it, but one that
+    /// both engines refused for its undo scopes, which returns those of
+    /// the last commit as a rollback does; a rollback
     /// to a savepoint where the case knows of none forgets every
     /// record, and a rollback of the block after it returns those of
     /// the last commit. A drain forgets,
@@ -5711,6 +5943,8 @@ mod tests {
         let rollback = Op::Transaction(TransactionOp::Rollback);
         let abandon = Op::Transaction(TransactionOp::Abandon);
         let back = Op::Transaction(TransactionOp::RollbackToSavepoint);
+        let set = Op::Transaction(TransactionOp::SetSavepoint);
+        let begin = Op::Transaction(TransactionOp::BeginUndoScope);
         let insert_at = |record: &NodeKey| {
             Op::Write(Write::Insert {
                 path: record.0.clone(),
@@ -5728,7 +5962,7 @@ mod tests {
                 ..Known::default()
             };
             known.left_records(vec![durable.clone()]);
-            known.forgets(&Op::Commit, true, false);
+            known.forgets(&Op::Commit, Answer::Taken, false);
             known
         };
         for (end, taken) in [
@@ -5742,31 +5976,31 @@ mod tests {
             let mut known = committed();
             known.left_records(vec![of_the_block.clone()]);
             assert_eq!(left(&known), both);
-            known.forgets(end, taken, false);
+            known.forgets(end, Answer::of_the_reference(taken), false);
             assert_eq!(left(&known), alone, "{end:?}");
 
             // A write of the block under the key of the durable record
             // goes with the block.
             let mut known = committed();
-            known.forgets(&insert_at(&durable), true, true);
+            known.forgets(&insert_at(&durable), Answer::Taken, true);
             assert!(left(&known).is_empty());
-            known.forgets(end, taken, false);
+            known.forgets(end, Answer::of_the_reference(taken), false);
             assert_eq!(left(&known), alone, "{end:?}");
 
             // A write that was committed stays.
             let mut known = committed();
-            known.forgets(&insert_at(&durable), true, true);
-            known.forgets(&Op::Commit, true, true);
-            known.forgets(end, taken, false);
+            known.forgets(&insert_at(&durable), Answer::Taken, true);
+            known.forgets(&Op::Commit, Answer::Taken, true);
+            known.forgets(end, Answer::of_the_reference(taken), false);
             assert!(left(&known).is_empty(), "{end:?}");
 
             // A record of a block that was committed is durable too.
             let mut known = committed();
             known.left_records(vec![of_the_block.clone()]);
-            known.forgets(&Op::Commit, true, true);
-            known.forgets(&insert_at(&of_the_block), true, true);
+            known.forgets(&Op::Commit, Answer::Taken, true);
+            known.forgets(&insert_at(&of_the_block), Answer::Taken, true);
             assert_eq!(left(&known), alone);
-            known.forgets(end, taken, false);
+            known.forgets(end, Answer::of_the_reference(taken), false);
             assert_eq!(left(&known), both, "{end:?}");
 
             // No commit taken before: nothing is remembered.
@@ -5775,17 +6009,37 @@ mod tests {
                 ..Known::default()
             };
             known.left_records(vec![of_the_block.clone()]);
-            known.forgets(end, taken, false);
+            known.forgets(end, Answer::of_the_reference(taken), false);
             assert!(left(&known).is_empty(), "{end:?}");
 
             // A commit that the reference refused forgets every record,
             // also for a rollback after it.
             let mut known = committed();
             known.left_records(vec![of_the_block.clone()]);
-            known.forgets(&Op::Commit, false, false);
+            known.forgets(&Op::Commit, Answer::Refused, false);
             assert!(left(&known).is_empty());
-            known.forgets(end, taken, false);
+            known.forgets(end, Answer::of_the_reference(taken), false);
             assert!(left(&known).is_empty(), "{end:?}");
+
+            // A commit that both engines refused for its undo scopes
+            // returns the records of the last commit, as a rollback of
+            // the block does: what the block added and what it forgot
+            // went with the block, and so did its savepoints and its
+            // undo scopes. A rollback after it returns the same.
+            let mut known = committed();
+            known.forgets(&set, Answer::Taken, false);
+            known.forgets(&begin, Answer::Taken, false);
+            known.left_records(vec![of_the_block.clone()]);
+            known.forgets(&insert_at(&durable), Answer::Taken, true);
+            assert_eq!(left(&known), std::slice::from_ref(&of_the_block));
+            known.forgets(&Op::Commit, Answer::RefusedForItsUndo, false);
+            assert_eq!(left(&known), alone);
+            assert!(known.left_at_savepoints.is_empty() && known.left_at_scopes.is_empty());
+            let mut then_written = known.clone();
+            then_written.forgets(&insert_at(&durable), Answer::Taken, true);
+            assert!(left(&then_written).is_empty());
+            known.forgets(end, Answer::of_the_reference(taken), false);
+            assert_eq!(left(&known), alone, "{end:?}");
 
             // A rollback to a savepoint where the case knows of none
             // forgets every record; a commit after it keeps none, and a
@@ -5793,13 +6047,13 @@ mod tests {
             // commit.
             let mut known = committed();
             known.left_records(vec![of_the_block.clone()]);
-            known.forgets(&back, true, false);
+            known.forgets(&back, Answer::Taken, false);
             assert!(left(&known).is_empty());
             let mut then_committed = known.clone();
-            then_committed.forgets(&Op::Commit, true, false);
-            then_committed.forgets(end, taken, false);
+            then_committed.forgets(&Op::Commit, Answer::Taken, false);
+            then_committed.forgets(end, Answer::of_the_reference(taken), false);
             assert!(left(&then_committed).is_empty(), "{end:?}");
-            known.forgets(end, taken, false);
+            known.forgets(end, Answer::of_the_reference(taken), false);
             assert_eq!(left(&known), alone, "{end:?}");
         }
 
@@ -5815,20 +6069,28 @@ mod tests {
         for (taken, root_changed) in [(true, true), (true, false), (false, false)] {
             let mut known = committed();
             known.left_records(vec![of_the_block.clone()]);
-            known.forgets(&by_itself(true), taken, root_changed);
+            known.forgets(
+                &by_itself(true),
+                Answer::of_the_reference(taken),
+                root_changed,
+            );
             assert!(left(&known).is_empty());
             for end in [&rollback, &abandon, &Op::Commit] {
                 let mut ended = known.clone();
-                ended.forgets(end, true, false);
+                ended.forgets(end, Answer::Taken, false);
                 assert!(left(&ended).is_empty(), "{end:?}");
             }
             // The same conversion in the block's transaction is a write
             // of the block, and forgets what is at or below its subtree.
             let mut known = committed();
             known.left_records(vec![of_the_block.clone()]);
-            known.forgets(&by_itself(false), taken, root_changed);
+            known.forgets(
+                &by_itself(false),
+                Answer::of_the_reference(taken),
+                root_changed,
+            );
             assert_eq!(left(&known), both);
-            known.forgets(&rollback, true, false);
+            known.forgets(&rollback, Answer::Taken, false);
             assert_eq!(left(&known), alone);
         }
 
@@ -5871,20 +6133,20 @@ mod tests {
             for drained in [true, false] {
                 let mut known = committed();
                 known.left_records(vec![of_the_block.clone()]);
-                known.forgets(&Op::Commit, true, false);
-                known.forgets(drop, taken, false);
+                known.forgets(&Op::Commit, Answer::Taken, false);
+                known.forgets(drop, Answer::of_the_reference(taken), false);
                 assert_eq!(left(&known), both, "{drop:?}");
-                known.forgets(&drain, drained, false);
+                known.forgets(&drain, Answer::of_the_reference(drained), false);
                 assert_eq!(left(&known), kept, "{drop:?}");
-                known.forgets(&rollback, true, false);
+                known.forgets(&rollback, Answer::Taken, false);
                 assert_eq!(left(&known), kept, "{drop:?}");
             }
         }
         // A drain in a case with no flat drop forgets nothing.
         let mut known = committed();
-        known.forgets(&drain, true, false);
+        known.forgets(&drain, Answer::Taken, false);
         assert_eq!(left(&known), alone);
-        known.forgets(&rollback, true, false);
+        known.forgets(&rollback, Answer::Taken, false);
         assert_eq!(left(&known), alone);
     }
 
@@ -5928,50 +6190,50 @@ mod tests {
         // forgot `first`: the rollback returns to `first` alone, and
         // takes the savepoint off.
         let mut known = known_with(vec![first.clone()]);
-        known.forgets(&set, true, false);
+        known.forgets(&set, Answer::Taken, false);
         known.left_records(vec![second.clone()]);
-        known.forgets(&insert_at(&first), true, true);
+        known.forgets(&insert_at(&first), Answer::Taken, true);
         assert_eq!(left(&known), std::slice::from_ref(&second));
-        known.forgets(&back, true, false);
+        known.forgets(&back, Answer::Taken, false);
         assert_eq!(left(&known), std::slice::from_ref(&first));
-        known.forgets(&back, true, false);
+        known.forgets(&back, Answer::Taken, false);
         assert!(left(&known).is_empty());
 
         // Two savepoints: each rollback returns to the newest.
         let mut known = known_with(vec![first.clone()]);
-        known.forgets(&set, true, false);
+        known.forgets(&set, Answer::Taken, false);
         known.left_records(vec![second.clone()]);
-        known.forgets(&set, true, false);
-        known.forgets(&insert_at(&second), true, true);
-        known.forgets(&insert_at(&first), true, true);
+        known.forgets(&set, Answer::Taken, false);
+        known.forgets(&insert_at(&second), Answer::Taken, true);
+        known.forgets(&insert_at(&first), Answer::Taken, true);
         assert!(left(&known).is_empty());
-        known.forgets(&back, true, false);
+        known.forgets(&back, Answer::Taken, false);
         assert_eq!(left(&known), [first.clone(), second.clone()]);
-        known.forgets(&insert_at(&second), true, true);
-        known.forgets(&back, true, false);
+        known.forgets(&insert_at(&second), Answer::Taken, true);
+        known.forgets(&back, Answer::Taken, false);
         assert_eq!(left(&known), std::slice::from_ref(&first));
 
         // A refused rollback changes nothing and forgets no record, but
         // every savepoint; a refused savepoint is none.
         let mut known = known_with(vec![first.clone()]);
-        known.forgets(&set, true, false);
+        known.forgets(&set, Answer::Taken, false);
         known.left_records(vec![second.clone()]);
-        known.forgets(&back, false, false);
+        known.forgets(&back, Answer::Refused, false);
         assert_eq!(left(&known), [first.clone(), second.clone()]);
-        known.forgets(&back, true, false);
+        known.forgets(&back, Answer::Taken, false);
         assert!(left(&known).is_empty());
         let mut known = known_with(vec![first.clone()]);
-        known.forgets(&set, false, false);
-        known.forgets(&back, true, false);
+        known.forgets(&set, Answer::Refused, false);
+        known.forgets(&back, Answer::Taken, false);
         assert!(left(&known).is_empty());
         // A refused savepoint above one that was set leaves that one as
         // the newest.
         let mut known = known_with(vec![first.clone()]);
-        known.forgets(&set, true, false);
+        known.forgets(&set, Answer::Taken, false);
         known.left_records(vec![second.clone()]);
-        known.forgets(&set, false, false);
-        known.forgets(&insert_at(&first), true, true);
-        known.forgets(&back, true, false);
+        known.forgets(&set, Answer::Refused, false);
+        known.forgets(&insert_at(&first), Answer::Taken, true);
+        known.forgets(&back, Answer::Taken, false);
         assert_eq!(left(&known), std::slice::from_ref(&first));
 
         // Every end of the block ends its savepoints.
@@ -5988,25 +6250,25 @@ mod tests {
             (by_itself, true),
         ] {
             let mut known = known_with(vec![first.clone()]);
-            known.forgets(&set, true, false);
-            known.forgets(&end, taken, false);
+            known.forgets(&set, Answer::Taken, false);
+            known.forgets(&end, Answer::of_the_reference(taken), false);
             known.left_records(vec![second.clone()]);
-            known.forgets(&back, true, false);
+            known.forgets(&back, Answer::Taken, false);
             assert!(left(&known).is_empty(), "{end:?}");
         }
 
         // A drain forgets the records of a flat drop's path at each
         // savepoint too.
         let mut known = known_with(vec![first.clone(), second.clone()]);
-        known.forgets(&set, true, false);
+        known.forgets(&set, Answer::Taken, false);
         let drop = Op::Write(Write::DropFlat {
             path: path(&[b"p"]),
             key: b"t".to_vec(),
         });
-        known.forgets(&drop, false, false);
-        known.forgets(&Op::FlushPendingDrops, true, false);
+        known.forgets(&drop, Answer::Refused, false);
+        known.forgets(&Op::FlushPendingDrops, Answer::Taken, false);
         assert_eq!(left(&known), std::slice::from_ref(&second));
-        known.forgets(&back, true, false);
+        known.forgets(&back, Answer::Taken, false);
         assert_eq!(left(&known), std::slice::from_ref(&second));
     }
 

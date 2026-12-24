@@ -29,7 +29,7 @@ use grovedb::GroveDb;
 use super::{
     case::Case,
     close::{self, Closes},
-    families::{breaks_the_put_contract, AtALeftRecord, Counts, Family, Known},
+    families::{breaks_the_put_contract, Answer, AtALeftRecord, Counts, Family, Known},
     state::{first_difference, pending_drop_paths, stored, Listing, Place, Record},
 };
 use crate::{
@@ -1019,7 +1019,12 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         // operation names its key, unless the reference refused the
         // operation and has the root hash it had.
         let root_changed = was.step.root_hash.is_some() && roots.0 != before.0;
-        known.forgets(op, !was.step.failed(), root_changed);
+        let answer = Answer::of(
+            op,
+            (&was.step.outcome, &was.remarks),
+            (&is.step.outcome, &is.remarks),
+        );
+        known.forgets(op, answer, root_changed);
         if !was.step.failed() {
             known.wrote(op, root_changed);
             // The trees a plain delete of the batch removed of which the
