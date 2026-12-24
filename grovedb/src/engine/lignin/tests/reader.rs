@@ -973,8 +973,10 @@ fn the_upper_half_names_nothing_of_a_store() {
     );
 }
 
+/// The reader of a new engine is on, but in a test run that has it off,
+/// and the switch of the engine turns it either way.
 #[test]
-fn the_reader_of_a_new_engine_is_off_but_where_a_test_run_asks_for_it() {
+fn the_reader_of_a_new_engine_is_on_but_where_a_test_run_has_it_off() {
     let dir = tempfile::tempdir().expect("a directory");
     let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
     let v = GroveVersion::latest();
@@ -983,14 +985,14 @@ fn the_reader_of_a_new_engine_is_off_but_where_a_test_run_asks_for_it() {
     db.insert(root, b"key", item.clone(), None, None, v)
         .unwrap()
         .expect("an insert");
-    let asked_for = std::env::var_os("GROVEDB_TEST_READER").is_some();
+    let off = std::env::var_os("GROVEDB_TEST_READER").is_some_and(|reader| reader == "off");
     let read = |db: &Lignin| {
         let before = db.engine().reader_counts().served;
         assert_eq!(db.get(root, b"key", None, v).unwrap().expect("a get"), item);
         db.engine().reader_counts().served - before
     };
-    println!("the reader of a new engine is on: {asked_for}");
-    assert_eq!(read(&db), u64::from(asked_for));
+    println!("the reader of a new engine is on: {}", !off);
+    assert_eq!(read(&db), u64::from(!off));
     db.engine().read_with_the_reader(true);
     assert_eq!(read(&db), 1);
     db.engine().read_with_the_reader(false);

@@ -12,10 +12,11 @@
 //! counted when they were closed is kept in one sum
 //! ([`counts_of_closed_engines`]).
 //!
-//! With the reader off every read goes through Merk, as it did before
-//! the reader. It is off on a new engine, but in the tests of this crate
-//! where the environment asks for it (`GROVEDB_TEST_READER`), and
-//! [`LigninEngine::read_with_the_reader`] switches it.
+//! The reader is on on a new engine, and
+//! [`LigninEngine::read_with_the_reader`] switches it. With it off every
+//! read goes through Merk, as it did before the reader. In the tests of
+//! this crate the environment can have the reader of a new engine off
+//! (`GROVEDB_TEST_READER=off`).
 //!
 //! # The two halves here
 //!
@@ -87,13 +88,14 @@ pub(super) struct Reader {
 }
 
 impl Default for Reader {
-    /// The reader of a new engine: off, but in the tests of this crate
-    /// where the environment asks for it (`GROVEDB_TEST_READER`), so that
-    /// the suites that were written for Merk's path can be run on the
-    /// reader as they stand.
+    /// The reader of a new engine: on, but in the tests of this crate
+    /// where the environment has it off (`GROVEDB_TEST_READER=off`), so
+    /// that the suites can be run on Merk's path as they stand.
     fn default() -> Self {
+        let off = cfg!(test)
+            && std::env::var_os("GROVEDB_TEST_READER").is_some_and(|reader| reader == "off");
         Self {
-            on: AtomicBool::new(cfg!(test) && std::env::var_os("GROVEDB_TEST_READER").is_some()),
+            on: AtomicBool::new(!off),
             served: AtomicU64::default(),
             queries: AtomicU64::default(),
             proofs: AtomicU64::default(),
