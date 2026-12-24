@@ -36,6 +36,8 @@
 mod charge;
 mod prove;
 mod query;
+#[cfg(test)]
+mod tests;
 mod walk;
 
 use std::{

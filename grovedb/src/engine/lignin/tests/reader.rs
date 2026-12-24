@@ -40,6 +40,9 @@ use crate::{
     Element, TransactionArg,
 };
 
+mod proofs;
+mod queries;
+
 /// Numbers that a seed fixes (xorshift64*).
 struct Random(u64);
 
@@ -419,6 +422,8 @@ fn same_at(
 
 fn add(total: &mut ReaderCounts, counts: ReaderCounts) {
     total.served += counts.served;
+    total.queries += counts.queries;
+    total.proofs += counts.proofs;
     for (rule, passed) in counts.passed {
         *total.passed.entry(rule).or_default() += passed;
     }
@@ -595,19 +600,56 @@ fn a_small_grove(v: &GroveVersion) -> (tempfile::TempDir, Lignin) {
     (dir, db)
 }
 
-/// A point read on a grove version one of whose functions on its way is
-/// another than the reader says is passed on, and is what it is through
-/// Merk.
+/// A read on a grove version one of whose functions on its way is another
+/// than the reader says is passed on, and is what it is through Merk: a
+/// point read, a path query and its proof where an element is read
+/// otherwise, and a path query where a row is pushed otherwise.
 #[test]
 fn a_grove_version_that_the_reader_does_not_say_is_read_through_merk() {
+    use grovedb_merk::proofs::Query;
+
+    use crate::{query_result_type::QueryResultType, PathQuery, SizedQuery};
+
     const VERSION: &str = "a grove version whose read the reader does not say";
     let (_dir, db) = a_small_grove(GroveVersion::latest());
     let mut unknown = GroveVersion::latest().clone();
     unknown.grovedb_versions.element.get_optional_from_storage = 2;
+    let mut pushed_otherwise = GroveVersion::latest().clone();
+    pushed_otherwise.grovedb_versions.element.path_query_push = 3;
     let engine = db.engine();
     let before = engine.reader_counts();
     let at = vec![b"tree".to_vec()];
     same_at(&db, &at, b"key", None, &unknown, "on another grove version");
+
+    let mut all = Query::new();
+    all.insert_all();
+    let path_query = PathQuery::new(at, SizedQuery::new(all, None, None));
+    let pairs = QueryResultType::QueryKeyElementPairResultType;
+    let rows = |v: &GroveVersion| {
+        let rows = db.query_raw(&path_query, true, true, true, pairs, None, v);
+        (format!("{:?}", rows.value), rows.cost)
+    };
+    let proof = |v: &GroveVersion| {
+        let proof = db.prove_query(&path_query, None, v);
+        (format!("{:?}", proof.value), proof.cost)
+    };
+    type Ask<'a> = &'a dyn Fn(&GroveVersion) -> (String, OperationCost);
+    let asked: [(Ask<'_>, &GroveVersion); 3] = [
+        (&rows, &unknown),
+        (&proof, &unknown),
+        (&rows, &pushed_otherwise),
+    ];
+    for (n, (ask, v)) in asked.into_iter().enumerate() {
+        engine.read_with_the_reader(false);
+        let through_merk = ask(v);
+        engine.read_with_the_reader(true);
+        let through_the_reader = ask(v);
+        engine.read_with_the_reader(false);
+        assert_eq!(through_the_reader, through_merk, "read {n}");
+        let passed = engine.reader_counts().passed.get(VERSION).copied();
+        assert!(passed > Some(n as u64), "read {n}: {passed:?}");
+    }
+
     let after = engine.reader_counts();
     assert_eq!(after.served, before.served);
     let passed = after.passed.get(VERSION).copied().unwrap_or(0);
@@ -894,15 +936,18 @@ fn a_grove_with_the_mark_of_a_restore_is_read_through_merk_on_a_snapshot() {
 
 /// The source files of the reader's upper half, and the seam they are
 /// written against, from the root of the workspace.
-const UPPER_HALF: [&str; 3] = [
+const UPPER_HALF: [&str; 6] = [
     "grovedb/src/engine/lignin/reader/walk.rs",
     "grovedb/src/engine/lignin/reader/charge.rs",
+    "grovedb/src/engine/lignin/reader/query.rs",
+    "grovedb/src/engine/lignin/reader/prove.rs",
     "merk/src/store/lignin/reader/seam.rs",
+    "merk/src/store/lignin/reader/prove.rs",
 ];
 
 /// What no file of the upper half names: the crates of the store, and
 /// what a lower half is made of.
-const OF_A_STORE: [&str; 30] = [
+const OF_A_STORE: [&str; 32] = [
     "lignin_format",
     "lignin_tree",
     "lignin_store",
@@ -922,7 +967,9 @@ const OF_A_STORE: [&str; 30] = [
     "Pages",
     "PageMerk",
     "PageRecord",
+    "PageKeys",
     "Keyed",
+    "KeyedKeys",
     "KeyedMerk",
     "KeyedLink",
     "KeyedRecord",
