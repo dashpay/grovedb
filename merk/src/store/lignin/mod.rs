@@ -179,7 +179,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fmt,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError,
+    },
 };
 
 use grovedb_costs::{CostResult, CostsExt, OperationCost};
@@ -337,6 +340,9 @@ struct Held<'db> {
     /// found, where the handle writes at once and the record does not
     /// name the root of the handle's Merk ([`RootLeftBehind`]).
     root_left_behind: RefCell<Option<RootLeftBehind>>,
+    /// Where the handle says that it wrote at once, if it was told a
+    /// place ([`LigninNodeStore::telling_that_it_wrote`]).
+    wrote: Option<&'db AtomicBool>,
 }
 
 /// A root-key record that does not name the root of its Merk: the record
@@ -532,8 +538,21 @@ impl<'db> LigninNodeStore<'db> {
                 left_behind: None,
                 told: RefCell::new([None, None]),
                 root_left_behind: RefCell::new(None),
+                wrote: None,
             }),
         }
+    }
+
+    /// The handle, told where to say that it wrote at once: `wrote` is
+    /// set before each write that the handle hands the transaction by
+    /// itself, which are those of an immediate handle: an enter, a
+    /// conversion, a change set, and the Merks of a host named. It is set
+    /// whether the transaction takes the write or refuses it. A handle
+    /// that stages its writes in a batch sets nothing, and neither does
+    /// a read.
+    pub fn telling_that_it_wrote(mut self, wrote: &'db AtomicBool) -> Self {
+        self.held.wrote = Some(wrote);
+        self
     }
 
     /// The handle, with its root-key record kept outside its subtree: in
@@ -1011,11 +1030,20 @@ impl<'db> LigninNodeStore<'db> {
         }
     }
 
+    /// Says that the handle writes at once, to whoever asked to be told
+    /// ([`LigninNodeStore::telling_that_it_wrote`]).
+    fn says_that_it_writes(&self) {
+        if let Some(wrote) = self.held.wrote {
+            wrote.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Applies a write to the transaction and takes in where the nodes of
     /// this subtree are now. Of a Merk of another subtree it takes in
     /// nothing: the handle names its locations by key, for its own
     /// subtree.
     fn apply(&self, write: &access::Write) -> Result<(), Error> {
+        self.says_that_it_writes();
         let written = self.held.access.apply(write)?;
         for (merk, locations) in write.merks.iter().zip(&written.locations) {
             if merk.subtree != self.held.subtree.prefix {

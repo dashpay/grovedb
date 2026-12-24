@@ -40,6 +40,7 @@ mod many_trees;
 #[cfg(target_os = "linux")]
 mod measured;
 mod moves;
+mod named;
 mod nested;
 mod over;
 mod plain_delete;

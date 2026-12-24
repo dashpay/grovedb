@@ -172,6 +172,13 @@ pub(super) struct Moved {
     pub(super) drops: Vec<(usize, [u8; 32], [u8; 32], Vec<u8>)>,
 }
 
+impl Moved {
+    /// Whether the look says nothing: the group moves no subtree.
+    pub(super) fn says_nothing(&self) -> bool {
+        self.moves.is_empty() && self.hosts.is_empty() && self.drops.is_empty()
+    }
+}
+
 /// A pair that a batch was told of, with the entry of its subtree.
 struct Pair {
     from: [u8; 32],

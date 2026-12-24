@@ -492,6 +492,14 @@ pub(super) struct Owed {
 }
 
 impl Owed {
+    /// Whether the look owes the directory nothing but enters.
+    pub(super) fn owes_enters_alone(&self) -> bool {
+        self.hosts.is_empty()
+            && self.apart.is_empty()
+            && self.restated.is_empty()
+            && self.strays.is_empty()
+    }
+
     /// Whether `refused` is of a subtree whose entry this look found
     /// otherwise: no entry, for a subtree that no enter is stated for
     /// here, and that the look found entered or that holds the element
@@ -871,11 +879,18 @@ pub(super) fn owed(
         .collect();
     owed.enters
         .retain(|(subtree, _)| !owed.found.contains(&subtree.prefix));
-    // A subtree is entered once: as its element names it, where a write
-    // through a handle that names no element owed it an enter too.
-    let mut once: Vec<(LigninSubtree, Vec<u8>)> = Vec::with_capacity(owed.enters.len());
-    let mut place: HashMap<[u8; 32], usize> = HashMap::with_capacity(owed.enters.len());
-    for enter in std::mem::take(&mut owed.enters) {
+    owed.enters = in_order(std::mem::take(&mut owed.enters));
+    Ok(owed)
+}
+
+/// The enters of a group in the order they are made in. A subtree is
+/// entered once: as its element names it, where a write through a handle
+/// that names no element owed it an enter too. And a subtree whose host
+/// is in a subtree that is entered here too comes after it.
+pub(super) fn in_order(enters: Vec<(LigninSubtree, Vec<u8>)>) -> Vec<(LigninSubtree, Vec<u8>)> {
+    let mut once: Vec<(LigninSubtree, Vec<u8>)> = Vec::with_capacity(enters.len());
+    let mut place: HashMap<[u8; 32], usize> = HashMap::with_capacity(enters.len());
+    for enter in enters {
         match place.get(&enter.0.prefix).map(|at| &mut once[*at]) {
             Some(known) if known.0.host.is_none() => *known = enter,
             Some(_) => {}
@@ -885,23 +900,18 @@ pub(super) fn owed(
             }
         }
     }
-    owed.enters = once;
-    // A subtree whose host is in a subtree that is entered here too comes
-    // after it: by how many of its hosts' subtrees are entered here.
+    // By how many of its hosts' subtrees are entered here.
     let depth = |subtree: &LigninSubtree| {
         // Each subtree is entered once here: it is found by its prefix.
         let host = |subtree: &&LigninSubtree| {
             let host = subtree.host.as_ref()?.subtree;
-            place.get(&host).map(|at| &owed.enters[*at].0)
+            place.get(&host).map(|at| &once[*at].0)
         };
         let hosts = std::iter::successors(Some(subtree), host);
-        hosts.take(owed.enters.len()).count()
+        hosts.take(once.len()).count()
     };
-    let depths: Vec<usize> = (owed.enters.iter())
-        .map(|(subtree, _)| depth(subtree))
-        .collect();
-    let mut ordered: Vec<_> = depths.into_iter().zip(owed.enters).collect();
+    let depths: Vec<usize> = once.iter().map(|(subtree, _)| depth(subtree)).collect();
+    let mut ordered: Vec<_> = depths.into_iter().zip(once).collect();
     ordered.sort_by_key(|(depth, _)| *depth);
-    owed.enters = ordered.into_iter().map(|(_, enter)| enter).collect();
-    Ok(owed)
+    ordered.into_iter().map(|(_, enter)| enter).collect()
 }

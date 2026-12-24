@@ -262,6 +262,7 @@ impl LigninNodeStore<'_> {
         let hosts: Vec<LigninHost> = std::iter::once(element)
             .chain(above.iter().cloned())
             .collect();
+        self.says_that_it_writes();
         self.held.access.name_hosted(&hosts)
     }
 }

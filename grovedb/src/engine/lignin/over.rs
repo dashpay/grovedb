@@ -251,6 +251,17 @@ pub(super) struct Left {
 }
 
 impl Left {
+    /// Whether the look says nothing: no subtree leaves, none is entered
+    /// again or stated anew, and nothing is said of a node.
+    pub(super) fn says_nothing(&self) -> bool {
+        self.drops.is_empty()
+            && self.under.is_empty()
+            && self.hosts.is_empty()
+            && self.enters.is_empty()
+            && self.restated.is_empty()
+            && self.bare.is_empty()
+    }
+
     /// Whether `refused` is of a subtree whose entry this look found
     /// otherwise: no entry, or an entry under another node or under
     /// none, for a subtree that the look found entered under the node of
