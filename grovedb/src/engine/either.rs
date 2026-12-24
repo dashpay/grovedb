@@ -1623,4 +1623,36 @@ impl Engine for EitherEngine {
             _ => self.no_handle_on(),
         }
     }
+
+    fn read_element<B: AsRef<[u8]>>(
+        &self,
+        path: &SubtreePath<'_, B>,
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &EitherTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<crate::Element, crate::Error>> {
+        with_its_own!(
+            self,
+            transaction,
+            |engine, own| engine.read_element(path, key, allow_cache, own, grove_version),
+            None
+        )
+    }
+
+    fn read_optional_element<B: AsRef<[u8]>>(
+        &self,
+        path: &SubtreePath<'_, B>,
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &EitherTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<Option<crate::Element>, crate::Error>> {
+        with_its_own!(
+            self,
+            transaction,
+            |engine, own| engine.read_optional_element(path, key, allow_cache, own, grove_version),
+            None
+        )
+    }
 }

@@ -1,0 +1,29 @@
+//! The reader: reads of a grove that build no node of Merk.
+//!
+//! A read of GroveDB on LigninDB that goes through Merk opens a Merk for
+//! every tree on its way, builds a node for every record it reads, and
+//! finds each subtree by the prefix of its path. The reader answers the
+//! same reads, with the same bytes and the same `OperationCost`, from the
+//! records as the store keeps them.
+//!
+//! It has two halves and a seam between them ([`seam`]):
+//!
+//! - **The upper half** knows what a read answers and what it is charged.
+//!   Its part for one Merk is in this module, and its part for a grove in
+//!   `grovedb::engine::lignin`. It is written against [`Lower`] and names
+//!   nothing of a store.
+//! - **The lower half** knows where a record is. There is one for each
+//!   kind of view of today's store: [`Pages`], for a snapshot, whose
+//!   operation pins the pages it reads, and [`Keyed`], for a write
+//!   transaction and a write scope, which read a node by its key.
+//!
+//! A read that a half does not answer as Merk's path does is passed on
+//! ([`Stop::Passed`]) and made through Merk.
+
+mod keyed;
+mod pages;
+pub mod seam;
+
+pub use keyed::{Keyed, SECONDARY};
+pub use pages::{Pages, FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED};
+pub use seam::{Answer, HashOf, Lower, Record, Rule, Span, Stop, Visit};

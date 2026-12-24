@@ -1,0 +1,281 @@
+//! Where `GroveDb` on LigninDB calls the reader
+//! (`grovedb_merk::store::lignin::reader`), and the reader's upper half for
+//! a grove.
+//!
+//! A read of `GroveDb` asks its engine first ([`Engine::read_element`] and
+//! the calls beside it). This engine answers a read that the reader
+//! covers, with the bytes and the `OperationCost` that the read has
+//! through Merk, and says `None` for every other, which `GroveDb` then
+//! makes through Merk. Which reads are passed on is a rule of the code
+//! ([`Rule`]), and the engine counts them by rule
+//! ([`LigninEngine::reader_counts`]).
+//!
+//! With the reader off every read goes through Merk, as it did before
+//! the reader. It is off on a new engine, but in the tests of this crate
+//! where the environment asks for it (`GROVEDB_TEST_READER`), and
+//! [`LigninEngine::read_with_the_reader`] switches it.
+//!
+//! # The two halves here
+//!
+//! This file is on the lower side of the seam: it makes the lower half
+//! for the kind of transaction the read is in, the pages of a snapshot's
+//! operation or the view of a write transaction or scope. [`walk`] and
+//! the modules beside it are the upper half. Of a store they name the
+//! seam and nothing else, which a test of the engine holds them to
+//! (`the_upper_half_names_nothing_of_a_store`).
+//!
+//! # What this file passes on
+//!
+//! A read on a snapshot of a grove that holds the mark of a restore
+//! which did not finish (`GroveDb::has_incomplete_restore`). Such a grove
+//! is to be discarded, and the reader makes no read of it its own.
+//!
+//! In the tests of this crate, also a read on a thread where a test has
+//! a read of Merk's path fail: the fault is made in that path.
+
+mod charge;
+mod walk;
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex, PoisonError,
+    },
+};
+
+use grovedb_costs::{CostResult, CostsExt, OperationCost};
+use grovedb_merk::store::lignin::{
+    reader::{Keyed, Lower, Pages, Rule},
+    LigninNodeStore, LigninSnapshot, LigninSubtree,
+};
+use grovedb_path::SubtreePath;
+use grovedb_version::version::GroveVersion;
+
+use self::walk::{Halt, Walk};
+use super::{Kind, LigninEngine, LigninTransaction, ROOT};
+use crate::{replication::INCOMPLETE_RESTORE_AUX_KEY, Element, Error};
+
+/// A grove whose restore has not finished.
+const RESTORING: Rule = Rule("a grove whose restore has not finished");
+/// A read on a thread where a test has a read of Merk's path fail
+/// (`crate::tests::faultable_reads`). The fault is made in that path, so
+/// the read is made there.
+#[cfg(test)]
+const FAULT_ARMED: Rule = Rule("a read while a test has a read of Merk's path fail");
+
+/// What an engine keeps of its reader: whether it is on, and how many
+/// reads it answered and passed on.
+#[derive(Debug)]
+pub(super) struct Reader {
+    on: AtomicBool,
+    served: AtomicU64,
+    passed: Mutex<BTreeMap<&'static str, u64>>,
+}
+
+impl Default for Reader {
+    /// The reader of a new engine: off, but in the tests of this crate
+    /// where the environment asks for it (`GROVEDB_TEST_READER`), so that
+    /// the suites that were written for Merk's path can be run on the
+    /// reader as they stand.
+    fn default() -> Self {
+        Self {
+            on: AtomicBool::new(cfg!(test) && std::env::var_os("GROVEDB_TEST_READER").is_some()),
+            served: AtomicU64::default(),
+            passed: Mutex::default(),
+        }
+    }
+}
+
+/// How many reads the reader of an engine answered, and how many it
+/// passed on to Merk's path, by the rule that passed them on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReaderCounts {
+    /// The reads the reader answered, with an element, rows, a proof or
+    /// the error of the read.
+    pub served: u64,
+    /// The reads the reader passed on, by the words of the rule.
+    pub passed: BTreeMap<&'static str, u64>,
+}
+
+impl ReaderCounts {
+    /// How many reads the reader passed on.
+    pub fn passed_on(&self) -> u64 {
+        self.passed.values().sum()
+    }
+}
+
+/// One read of `GroveDb` as the upper half makes it, on whichever lower
+/// half its transaction has.
+trait Read {
+    /// What the read answers.
+    type Answer;
+
+    fn run<L: Lower>(
+        self,
+        walk: &mut Walk<'_, L>,
+        cost: &mut OperationCost,
+    ) -> Result<Self::Answer, Halt>;
+}
+
+/// The segments of `path`, from the root.
+fn segments<'p, B: AsRef<[u8]>>(path: &'p SubtreePath<'_, B>) -> Vec<&'p [u8]> {
+    let mut segments: Vec<&[u8]> = path.clone().into_reverse_iter().collect();
+    segments.reverse();
+    segments
+}
+
+/// Whether the version of `snapshot` holds the mark of a restore that
+/// did not finish (`LigninEngine::incomplete_restore_mark`).
+fn restoring(snapshot: &LigninSnapshot<'_>) -> Result<bool, Rule> {
+    let handle = LigninNodeStore::read_only(snapshot, LigninSubtree::alone(ROOT));
+    let aux = handle.aux();
+    let mark = grovedb_storage::FlatStore::get(&aux, INCOMPLETE_RESTORE_AUX_KEY).value;
+    mark.map(|mark| mark.is_some()).map_err(|_| walk::FAILED)
+}
+
+impl LigninEngine {
+    /// Switches the reader on or off for the reads of this engine. With
+    /// it off, every read goes through Merk.
+    pub fn read_with_the_reader(&self, on: bool) {
+        self.reader.on.store(on, Ordering::Relaxed);
+    }
+
+    /// How many reads the reader of this engine answered and how many it
+    /// passed on, since the engine was made.
+    pub fn reader_counts(&self) -> ReaderCounts {
+        let passed = self.reader.passed.lock();
+        ReaderCounts {
+            served: self.reader.served.load(Ordering::Relaxed),
+            passed: passed.unwrap_or_else(PoisonError::into_inner).clone(),
+        }
+    }
+
+    /// Counts a read that is passed on by `rule`, and answers for it that
+    /// the engine does not serve it.
+    fn pass_on<T>(&self, rule: Rule) -> Option<T> {
+        let mut passed = self.reader.passed.lock();
+        let passed = passed
+            .as_mut()
+            .unwrap_or_else(|poisoned| poisoned.get_mut());
+        *passed.entry(rule.0).or_default() += 1;
+        None
+    }
+
+    /// Makes `read` with the reader, in `transaction`, and answers what
+    /// the read answers through Merk, or `None` where the reader is off
+    /// or passes the read on.
+    fn serve<R: Read>(
+        &self,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+        read: R,
+    ) -> Option<CostResult<R::Answer, Error>> {
+        if !self.reader.on.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(test)]
+        if crate::tests::faultable_reads::a_read_is_armed() {
+            return self.pass_on(FAULT_ARMED);
+        }
+        let mut cost = OperationCost::default();
+        let answer = match &transaction.kind {
+            Kind::Snapshot(snapshot, _) => match restoring(snapshot) {
+                Ok(false) => {
+                    let operation = snapshot.snapshot().operation();
+                    match Pages::new(snapshot, &operation) {
+                        Ok(lower) => read.run(&mut Walk::new(lower, grove_version), &mut cost),
+                        Err(stop) => Err(stop.into()),
+                    }
+                }
+                Ok(true) => Err(Halt::Passed(RESTORING)),
+                Err(rule) => Err(Halt::Passed(rule)),
+            },
+            Kind::Write(_) | Kind::Scope(_) => {
+                let lower = Keyed::new(transaction.view());
+                read.run(&mut Walk::new(lower, grove_version), &mut cost)
+            }
+        };
+        let answer = match answer {
+            Ok(answer) => Ok(answer),
+            Err(Halt::Failed(error)) => Err(error),
+            Err(Halt::Passed(rule)) => return self.pass_on(rule),
+        };
+        self.reader.served.fetch_add(1, Ordering::Relaxed);
+        Some(answer.wrap_with_cost(cost))
+    }
+
+    /// [`Engine::read_element`](crate::Engine::read_element) of this
+    /// engine.
+    pub(super) fn element_read<B: AsRef<[u8]>>(
+        &self,
+        path: &SubtreePath<'_, B>,
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<Element, Error>> {
+        struct Get<'r, P> {
+            path: &'r P,
+            segments: Vec<&'r [u8]>,
+            key: &'r [u8],
+            allow_cache: bool,
+        }
+
+        impl<P: std::fmt::Display> Read for Get<'_, P> {
+            type Answer = Element;
+
+            fn run<L: Lower>(
+                self,
+                walk: &mut Walk<'_, L>,
+                cost: &mut OperationCost,
+            ) -> Result<Element, Halt> {
+                walk.get(&self.segments, self.path, self.key, self.allow_cache, cost)
+            }
+        }
+
+        let read = Get {
+            path,
+            segments: segments(path),
+            key,
+            allow_cache,
+        };
+        self.serve(transaction, grove_version, read)
+    }
+
+    /// [`Engine::read_optional_element`](crate::Engine::read_optional_element)
+    /// of this engine.
+    pub(super) fn optional_element_read<B: AsRef<[u8]>>(
+        &self,
+        path: &SubtreePath<'_, B>,
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<Option<Element>, Error>> {
+        struct GetOptional<'r> {
+            segments: Vec<&'r [u8]>,
+            key: &'r [u8],
+            allow_cache: bool,
+        }
+
+        impl Read for GetOptional<'_> {
+            type Answer = Option<Element>;
+
+            fn run<L: Lower>(
+                self,
+                walk: &mut Walk<'_, L>,
+                cost: &mut OperationCost,
+            ) -> Result<Option<Element>, Halt> {
+                walk.get_optional(&self.segments, self.key, self.allow_cache, cost)
+            }
+        }
+
+        let read = GetOptional {
+            segments: segments(path),
+            key,
+            allow_cache,
+        };
+        self.serve(transaction, grove_version, read)
+    }
+}

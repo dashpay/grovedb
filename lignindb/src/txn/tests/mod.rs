@@ -613,6 +613,73 @@ impl<'s> World<'s> {
         }
     }
 
+    /// Walks each Merk of the latest version from its root by the links
+    /// of its cells, as a reader does that builds no node, and holds each
+    /// node it reaches against the model as that reader is shown it
+    /// ([`Opened::view_of`](crate::snapshot::Opened::view_of)), and the
+    /// nodes it reaches against those the model links. For each subtree
+    /// it holds what the reader is told of records in its data that no
+    /// node of its tree is
+    /// ([`Opened::holds_unlinked`](crate::snapshot::Opened::holds_unlinked))
+    /// against the model: a flat record, or a node under a key that
+    /// `unlinked` names.
+    fn check_walk_for_a_reader(&self, unlinked: &impl Fn(&[u8]) -> bool) {
+        use lignin_format::tree_page::Side;
+
+        let reads = self.db.reads(self.versions);
+        let snapshot = reads.snapshot();
+        let operation = snapshot.operation();
+        let reader = operation.nodes();
+        let mut buffers = lignin_store::load::LoadBuffers::new();
+        let mut subtrees: BTreeMap<Subtree, (BTreeMap<&[u8], &model::NodeRec>, bool)> =
+            BTreeMap::new();
+        for ((unit, key), value) in &self.model.records {
+            if unit.column != Column::Data {
+                continue;
+            }
+            let (linked, other) = subtrees.entry(unit.subtree).or_default();
+            match value {
+                Val::Node(node) if !unlinked(key) => drop(linked.insert(key, node)),
+                _ => *other = true,
+            }
+        }
+        for (subtree, (linked, other)) in subtrees {
+            let opened = operation.open(subtree).expect("a lookup of a subtree");
+            let Some(opened) = opened else {
+                assert!(linked.is_empty(), "{subtree} has nodes and is not entered");
+                continue;
+            };
+            let told = opened
+                .holds_unlinked()
+                .expect("a look for unlinked records");
+            assert_eq!(
+                told, other,
+                "whether {subtree} holds a record that is no node"
+            );
+            let mut reached = 0;
+            let mut ahead: Vec<_> = opened.root().into_iter().collect();
+            while let Some(address) = ahead.pop() {
+                let page = reader.pin(address.page(), &mut buffers).expect("a page");
+                let cell = page.view().node(address.slot()).expect("a cell at a link");
+                let handle = cell.handle();
+                let node = page.into_node(handle).expect("a node in its page");
+                let key = node.node().key();
+                let expected = linked.get(key);
+                let expected = expected.unwrap_or_else(|| panic!("{key:?} of {subtree}"));
+                expected.check(key, &opened.view_of(&node));
+                for side in [Side::Left, Side::Right] {
+                    ahead.extend(node.node().link(side).map(|link| link.child));
+                }
+                reached += 1;
+            }
+            assert_eq!(
+                reached,
+                linked.len(),
+                "the nodes of {subtree} that are reached"
+            );
+        }
+    }
+
     /// Checks the committed state against the model: every record as a
     /// transaction that has written nothing reads it, and the tree pages.
     pub(crate) fn check_committed(&self) {
@@ -626,6 +693,7 @@ impl<'s> World<'s> {
         let reader = self.begin();
         self.check(&reader);
         self.check_beside_for_a_reader();
+        self.check_walk_for_a_reader(&unlinked);
         let keys = self.db.check_trees(self.versions, self.latest());
         let mut expected: BTreeMap<Subtree, Vec<Vec<u8>>> = BTreeMap::new();
         for ((unit, key), value) in &self.model.records {

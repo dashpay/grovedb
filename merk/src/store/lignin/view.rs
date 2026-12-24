@@ -190,6 +190,17 @@ impl<'s> LigninSnapshot<'s> {
         &self.snapshot
     }
 
+    /// Opens `subtree` in `operation`, an operation of this snapshot, as
+    /// every read through the snapshot does ([`Self::open`]), for the
+    /// reader that walks the snapshot's pages itself.
+    pub(super) fn opened<'a, 'o>(
+        &self,
+        operation: &'a Operation<'o>,
+        subtree: &Prefix,
+    ) -> Result<Option<Opened<'a, 'o>>, Error> {
+        self.open(operation, subtree)
+    }
+
     /// Opens `subtree` in `operation`, an operation of this snapshot:
     /// from its kept entry, from the entry the thread last kept of the
     /// subtree at this version, or by one lookup in the directory.

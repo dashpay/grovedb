@@ -47,6 +47,46 @@ const NO_COST: Option<fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>> 
 
 type Either = GroveDb<EitherEngine>;
 
+/// A read of one element asks the engine that is held. RocksDB answers no
+/// read itself, and LigninDB answers where its reader is on, with the
+/// element that `GroveDb` reads there.
+#[test]
+fn a_read_of_an_element_asks_the_engine_that_is_held() {
+    let v = GroveVersion::latest();
+    for kind in KINDS {
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = open(dir.path(), kind);
+        (db.insert(ROOT, b"tree", Element::empty_tree(), None, None, v)
+            .unwrap())
+        .expect("a tree");
+        let item = Element::new_item(b"an item".to_vec());
+        (db.insert(TREE, b"key", item.clone(), None, None, v)
+            .unwrap())
+        .expect("an item");
+        let engine = db.engine();
+        let transaction = engine.start_snapshot_read_transaction();
+        let path = grovedb_path::SubtreePath::from(TREE);
+        let asked = || {
+            let one = engine.read_element(&path, b"key", true, &transaction, v);
+            let optional = engine.read_optional_element(&path, b"key", true, &transaction, v);
+            (
+                one.map(|read| read.unwrap().expect("an element")),
+                optional.map(|read| read.unwrap().expect("an element")),
+            )
+        };
+        if let Some(lignin) = engine.lignin() {
+            lignin.read_with_the_reader(false);
+        }
+        assert_eq!(asked(), (None, None), "{kind:?}");
+        if let Some(lignin) = engine.lignin() {
+            lignin.read_with_the_reader(true);
+            assert_eq!(asked(), (Some(item.clone()), Some(Some(item.clone()))));
+            lignin.read_with_the_reader(false);
+        }
+        assert_eq!(db.get(TREE, b"key", None, v).unwrap().expect("a get"), item);
+    }
+}
+
 fn choice(kind: EngineKind) -> EngineChoice {
     match kind {
         EngineKind::RocksDb => EngineChoice::RocksDb,
