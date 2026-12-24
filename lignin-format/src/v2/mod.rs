@@ -1,0 +1,20 @@
+//! The formats of the new store, format version 2: pages of 4 KiB that are
+//! used as they were read.
+//!
+//! Every format here is a pure function over bytes and knows no file, pool,
+//! transaction or Merk. They stand beside the formats of the store before,
+//! which the modules above this one hold and which do not change. The rules
+//! they share are in `docs/lignindb/v2-format.md`.
+
+pub mod error;
+pub mod ids;
+pub mod page;
+pub mod spine;
+
+pub use error::{Error, Fault};
+pub use ids::{Epoch, Generation, Identity, NodePlace, PageNumber, Place, Slot};
+pub use page::{kind_at, Hash, Image, PageKind, PAGE_SIZE};
+pub use spine::{
+    Found, Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpineBuilder, SpinePage, Value,
+    ValueKind,
+};
