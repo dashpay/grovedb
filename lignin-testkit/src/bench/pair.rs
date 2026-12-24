@@ -342,8 +342,9 @@ const ANSWERED: u64 = 16;
 /// deletes in the numbers and the order of `settings`. A line
 /// `answers PHASE COUNT` is no turn: the worker makes that many reads both
 /// without a proof and with one, checks them, and writes its [`Answers`]. Nor
-/// is a line `between COUNT`: the worker commits that many creates, waits
-/// until its background work is idle, and writes the number.
+/// is a line `between COUNT READS`: the worker commits that many creates,
+/// waits until its background work is idle, makes that many untimed warm-up
+/// reads, since the writes took pages from memory, and writes the number.
 pub fn worker<E: Engine + Sync>(
     settings: &Settings,
     grove_version: &GroveVersion,
@@ -378,9 +379,9 @@ pub fn worker<E: Engine + Sync>(
                 said(serde_json::to_string(&seen))?;
                 continue;
             }
-            if let [BETWEEN, count] = line.split(' ').collect::<Vec<_>>()[..] {
-                let count: u64 = (count.parse())
-                    .map_err(|_| BenchError::Check(format!("no creates to commit: {line:?}")))?;
+            if let [BETWEEN, count, rewarm] = line.split(' ').collect::<Vec<_>>()[..] {
+                let (count, rewarm) = (count.parse::<u64>().ok().zip(rewarm.parse().ok()))
+                    .ok_or_else(|| BenchError::Check(format!("no creates to commit: {line:?}")))?;
                 let mut open = OpenPhase::begin(&mut engine, BETWEEN)?;
                 let (mut units, mut commits) = (Meter::idle(), Meter::idle());
                 while open.totals.transitions < count {
@@ -389,6 +390,11 @@ pub fn worker<E: Engine + Sync>(
                 }
                 let written = open.totals.transitions;
                 engine.wait_for_background()?;
+                let settings = &Settings {
+                    warmup_reads: rewarm,
+                    ..settings.clone()
+                };
+                run::warm_up(&engine, &mut reads, settings, grove_version)?;
                 said(serde_json::to_string(&written))?;
                 continue;
             }
@@ -511,6 +517,16 @@ pub struct Plan {
     pub groups: usize,
 }
 
+/// What each engine does before each group of reads, outside every turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Between {
+    /// The creates it commits.
+    pub creates: u64,
+    /// The warm-up reads it makes after them, 0 to time the first reads
+    /// after the writes.
+    pub reads: u32,
+}
+
 /// When a group is dropped, fixed before the sitting: where one of its turns
 /// ran while the machine was past a limit. No limit reads a result.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -586,9 +602,9 @@ pub struct Sitting {
     pub plan: Vec<Plan>,
     /// The rule fixed before the first turn.
     pub drop_rule: DropRule,
-    /// The creates that each engine committed before each group of reads.
+    /// What each engine did before each group of reads.
     #[serde(default)]
-    pub between: u64,
+    pub between: Between,
     /// What both engines answered, alike, to the first reads of each kind
     /// of the plan, which are in no turn. A sitting from before that check
     /// has none.
@@ -684,7 +700,7 @@ impl Drop for Server {
 
 /// Runs a sitting over two workers, started with `commands`, and hands
 /// every turn to `seen` as it ends. Before each group of reads both engines
-/// commit `between` creates: what a read costs depends on the files that the
+/// commit the creates of `between`: what a read costs depends on the files that the
 /// last writes left, which RocksDB has more of from flush to flush until it
 /// compacts them, so reads of a state that nothing writes to are of one
 /// moment of that cycle.
@@ -693,7 +709,7 @@ pub fn drive(
     commands: [Vec<String>; 2],
     plan: Vec<Plan>,
     drop_rule: DropRule,
-    between: u64,
+    between: Between,
     mut seen: impl FnMut(&Turn) -> Result<(), BenchError>,
 ) -> Result<Sitting, BenchError> {
     let mut servers = [Server::start(&commands[0])?, Server::start(&commands[1])?];
@@ -718,9 +734,10 @@ pub fn drive(
             answers.push((phase.phase.clone(), first));
         }
         for group in 0..phase.groups {
-            if between > 0 && is_read(&phase.phase) {
+            if between.creates > 0 && is_read(&phase.phase) {
                 for server in &mut servers {
-                    server.ask::<u64>(&format!("{BETWEEN} {between}"))?;
+                    let Between { creates, reads } = between;
+                    server.ask::<u64>(&format!("{BETWEEN} {creates} {reads}"))?;
                 }
             }
             for (place, engine) in order(group).into_iter().enumerate() {
@@ -1226,9 +1243,9 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     use std::fmt::Write as _;
     let [first, second] = &sitting.engines;
     let mut out = format!(
-        "{second} over {first}; 95% intervals; {} creates before each group of reads; \
-         drop rule {:?}\n",
-        sitting.between, sitting.drop_rule
+        "{second} over {first}; 95% intervals; before each group of reads {} creates and {} \
+         warm-up reads; drop rule {:?}\n",
+        sitting.between.creates, sitting.between.reads, sitting.drop_rule
     );
     for phase in &sitting.plan {
         for engine in &sitting.engines {
@@ -1383,7 +1400,7 @@ mod tests {
                 groups,
             }],
             drop_rule: DropRule::default(),
-            between: 0,
+            between: Between::default(),
             answers: Vec::new(),
             turns,
         }
@@ -1732,9 +1749,16 @@ mod tests {
             let plan = vec![parse("create", 20, 1)];
             let engines = ["rocksdb".to_string(), "lignindb".to_string()];
             let commands = [shell(first), shell(second)];
-            drive(engines, commands, plan, DropRule::default(), 0, |_| Ok(()))
-                .unwrap_err()
-                .to_string()
+            drive(
+                engines,
+                commands,
+                plan,
+                DropRule::default(),
+                Between::default(),
+                |_| Ok(()),
+            )
+            .unwrap_err()
+            .to_string()
         };
         let idle = "echo ready; cat > /dev/null";
         assert_eq!(run("exit 0", idle), "a worker ended early");
@@ -1760,7 +1784,7 @@ mod tests {
             [answers(1), answers(2)],
             vec![parse("owner_query", 1, 1)],
             DropRule::default(),
-            0,
+            Between::default(),
             |_| Ok(()),
         );
         let refused = refused.unwrap_err().to_string();

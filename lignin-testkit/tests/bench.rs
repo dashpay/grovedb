@@ -1143,7 +1143,7 @@ fn a_sitting_takes_both_engines_in_turns() {
     .unwrap();
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
         .args(args(format!(
-            "pair {sizes} --between 20 --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
+            "pair {sizes} --between 20 --rewarm 3 --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
              --every-ms 30 --scratch {} --out {}",
             scratch.display(),
             out.display()
