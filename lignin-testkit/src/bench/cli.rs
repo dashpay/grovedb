@@ -45,8 +45,10 @@
 //! the kept database.
 //! `pair` takes the options of `writes` but the numbers of writes, which
 //! its plan gives: `--plan PHASE:UNITS:GROUPS` (repeatable, in order: the
-//! phases `churn`, `create`, `update`, `delete`, or a read, `point_get`,
-//! `point_query_proof`, `references_proof`), the drop rule fixed before
+//! phases `churn`, `create`, `update`, `delete`, or `step`, the next steps
+//! of the run that aged the state, or a read, `point_get`,
+//! `point_query_proof`, `references_proof` and the queries of
+//! `bench/queries.rs`), the drop rule fixed before
 //! the sitting (`--drop-load`, the most load a CPU, `--drop-steal`, and
 //! `--drop-group cold` where the state is claimed to be in memory),
 //! `--between N`, the steps by which each engine ages its state before every

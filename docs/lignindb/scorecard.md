@@ -191,7 +191,7 @@ The quick card of 23 December 2026, 11:32 to 23:25 UTC, on a shared Linux machin
 
 **Its paced phases do not treat the engines alike.** `pace=block` holds the next block back until LigninDB's write-back has had a turn, and does nothing of the kind for RocksDB. So in the paced phases and in those of the state larger than memory, the cycles and the CPU of the writes are no verdict; their instructions are, and stand beside those of the phases back to back. The card was left on that rule because the measurements of November were made by it.
 
-**Its CPU of every thread counts too little for RocksDB**, by an amount that nobody measured. The harness then ended a phase's CPU at the last look, one in 20 ms, that found a flush or a compaction at work, and left out what such a job still did up to the next look. For LigninDB a look that found work done moved that end. So these ratios are too high, and the rows are marked with †; the harness counts both alike since.
+**Its CPU of every thread counts too little for RocksDB**, by an amount that nobody measured. The harness then ended a phase's CPU at the last look, one in 20 ms, that found a flush or a compaction at work, and left out what such a job still did up to the next look. For LigninDB a look that found work done moved that end. So these ratios are too high, and the rows are marked with †. Since then a look also moves that end on RocksDB where the number of flushes or compactions that began or ended has grown since the look before, so also where one began and ended between the two.
 
 ### Reads of the baseline
 
