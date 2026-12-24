@@ -948,9 +948,8 @@ impl<'a> SpineRecord<'a> {
         let link = (self.body.get(at + place_bytes(form)..end)).ok_or(Fault::Cut)?;
         let (heights, rest) = link.split_at_checked(shape.heights_len).ok_or(Fault::Cut)?;
         let heights = match *heights {
-            [byte] => Heights::of_short(byte).ok_or(Fault::Heights)?,
             [left, right] => Heights { left, right },
-            _ => return Err(Fault::Heights),
+            _ => Heights::of_short(heights[0]).ok_or(Fault::Heights)?,
         };
         let (&key_len, rest) = rest.split_first().ok_or(Fault::Cut)?;
         let (hash, rest) = rest.split_first_chunk().ok_or(Fault::Cut)?;
@@ -1051,17 +1050,23 @@ impl<'a> SpineRecord<'a> {
         .map_err(|fault| self.fail(fault))
     }
 
+    /// The hosting byte of a record that has one, and the bytes of the
+    /// Merks behind it.
+    fn hosting_bytes(&self, shape: &Shape) -> Result<(u8, &'a [u8]), Fault> {
+        let (at, end) = (self.hosting_at(shape)?, self.value_at(shape)?);
+        let (&first, bytes) = (self.body.get(at..end))
+            .and_then(|hosting| hosting.split_first())
+            .ok_or(Fault::Cut)?;
+        Ok((first, bytes))
+    }
+
     /// What hangs under the node.
     pub fn hosting(&self) -> Result<Hosting<'a>, Error> {
         (|| {
             if self.flags() & HOSTING == 0 {
                 return Ok(Hosting::Nothing);
             }
-            let shape = self.shape()?;
-            let (at, end) = (self.hosting_at(&shape)?, self.value_at(&shape)?);
-            let (&first, bytes) = (self.body.get(at..end))
-                .and_then(|hosting| hosting.split_first())
-                .ok_or(Fault::Cut)?;
+            let (first, bytes) = self.hosting_bytes(&self.shape()?)?;
             if first == HANGS {
                 return Ok(Hosting::Under);
             }
@@ -1264,10 +1269,8 @@ impl<'a> SpineRecord<'a> {
             return Err(Fault::Features);
         }
         if let Hosting::Merks(merks) = node.hosting {
-            let Hosted::Read { first, bytes, .. } = merks.0 else {
-                return Ok(());
-            };
             // A root in the form for another page names another page.
+            let (first, bytes) = self.hosting_bytes(&shape)?;
             let mut fields = Fields::new(bytes);
             for position in 0..merks.len() {
                 let flags = match position {

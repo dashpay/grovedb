@@ -1063,6 +1063,26 @@ fn a_hosting_byte_that_is_not_in_its_form_is_refused_by_name() {
         with(&|b| b[hosting_at] = 2 | (MERK_AWAY << FIRST_SHIFT)),
         Err(Fault::HostedFlags)
     );
+    // A root in the form for another page that names the page it is in: the
+    // page number stands behind the hosting byte, the tree type and the
+    // generation.
+    let root_at = hosting_at + 1 + 1 + 5;
+    assert_eq!(good[root_at..root_at + 5], at(8, 2).encode());
+    assert_eq!(
+        with(&|b| b[root_at..root_at + 4].copy_from_slice(&own.encode())),
+        Err(Fault::OwnPage)
+    );
+    // A record that does not read says so where it is printed.
+    let image = raw_page(own, place(1, 1), &[Some(&good[..hosting_at + 3])]);
+    let page = SpinePage::open(&image, own, place(1, 1)).expect("the page opens");
+    let cut = page
+        .record(slot(0))
+        .expect("a record")
+        .expect("in its slot");
+    assert_eq!(
+        format!("{cut:?}"),
+        format!("{:?}", cut.node().expect_err("a cut record"))
+    );
     // No generation.
     assert_eq!(
         with(&|b| b[hosting_at + 2..hosting_at + 7].fill(0)),

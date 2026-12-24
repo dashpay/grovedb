@@ -209,3 +209,140 @@ impl fmt::Display for Fault {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Fault};
+    use crate::v2::PageKind;
+
+    const FAULTS: [Fault; 30] = [
+        Fault::Empty,
+        Fault::TooMany,
+        Fault::Reserved,
+        Fault::Offset,
+        Fault::FreeLastSlot,
+        Fault::Padding,
+        Fault::Order,
+        Fault::Cut,
+        Fault::Trailing,
+        Fault::LinkForm,
+        Fault::OwnPage,
+        Fault::NoPage,
+        Fault::NoSlot,
+        Fault::NoRecord,
+        Fault::NoIdentity,
+        Fault::NoGeneration,
+        Fault::Heights,
+        Fault::Features,
+        Fault::ValueHash,
+        Fault::Hosting,
+        Fault::HostedFlags,
+        Fault::ValueLength,
+        Fault::Varint,
+        Fault::KeyLength,
+        Fault::LongList,
+        Fault::Level,
+        Fault::Place,
+        Fault::SelfLink,
+        Fault::Cycle,
+        Fault::Duplicate,
+    ];
+
+    /// The position of a fault in [`FAULTS`]: a fault that is added has to
+    /// be given one here, and so in the list.
+    fn position(fault: Fault) -> usize {
+        match fault {
+            Fault::Empty => 0,
+            Fault::TooMany => 1,
+            Fault::Reserved => 2,
+            Fault::Offset => 3,
+            Fault::FreeLastSlot => 4,
+            Fault::Padding => 5,
+            Fault::Order => 6,
+            Fault::Cut => 7,
+            Fault::Trailing => 8,
+            Fault::LinkForm => 9,
+            Fault::OwnPage => 10,
+            Fault::NoPage => 11,
+            Fault::NoSlot => 12,
+            Fault::NoRecord => 13,
+            Fault::NoIdentity => 14,
+            Fault::NoGeneration => 15,
+            Fault::Heights => 16,
+            Fault::Features => 17,
+            Fault::ValueHash => 18,
+            Fault::Hosting => 19,
+            Fault::HostedFlags => 20,
+            Fault::ValueLength => 21,
+            Fault::Varint => 22,
+            Fault::KeyLength => 23,
+            Fault::LongList => 24,
+            Fault::Level => 25,
+            Fault::Place => 26,
+            Fault::SelfLink => 27,
+            Fault::Cycle => 28,
+            Fault::Duplicate => 29,
+        }
+    }
+
+    fn one_line(text: &str) {
+        assert!(!text.is_empty() && !text.contains('\n'), "{text:?}");
+    }
+
+    #[test]
+    fn every_error_says_in_one_line_what_it_is() {
+        let mut texts = std::collections::BTreeSet::new();
+        for (index, fault) in FAULTS.into_iter().enumerate() {
+            assert_eq!(position(fault), index);
+            let text = fault.to_string();
+            one_line(&text);
+            assert!(texts.insert(text), "{fault:?} says what another fault says");
+            // A fault of a page and a fault of a record say which it is.
+            let of_page = Error::Page(fault).to_string();
+            let of_record = Error::Record { at: 9, fault }.to_string();
+            one_line(&of_page);
+            one_line(&of_record);
+            assert!(of_page.contains(&fault.to_string()));
+            assert!(of_record.contains(&fault.to_string()) && of_record.contains('9'));
+            assert_ne!(of_page, of_record);
+        }
+        let errors = [
+            Error::PageLength { len: 4095 },
+            Error::Checksum {
+                stored: 0xAABB_CCDD,
+                computed: 0x1122_3344,
+            },
+            Error::OldPageKind { code: 2 },
+            Error::UnknownPageKind { code: 200 },
+            Error::WrongPageKind {
+                found: PageKind::Spine,
+                expected: PageKind::Table,
+            },
+            Error::WrongNumber {
+                found: 71,
+                expected: 72,
+            },
+            Error::PageFull,
+        ];
+        let mut texts = std::collections::BTreeSet::new();
+        for error in errors {
+            let text = error.to_string();
+            one_line(&text);
+            assert!(texts.insert(text), "{error:?} says what another error says");
+            let boxed: Box<dyn std::error::Error> = Box::new(error);
+            assert_eq!(boxed.to_string(), error.to_string());
+        }
+        // An error names what it found.
+        assert!(Error::PageLength { len: 4095 }.to_string().contains("4095"));
+        assert!(Error::OldPageKind { code: 2 }.to_string().contains('2'));
+        assert!(Error::UnknownPageKind { code: 200 }
+            .to_string()
+            .contains("200"));
+        let number = Error::WrongNumber {
+            found: 71,
+            expected: 72,
+        }
+        .to_string();
+        assert!(number.contains("71") && number.contains("72"));
+    }
+}

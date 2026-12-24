@@ -633,6 +633,14 @@ fn a_directory_that_lies_is_refused() {
         assert!(page.check().is_err());
         assert!(page.entries().any(|entry| entry.is_err()));
     };
+    // An entry that is not in its form is not answered with by its
+    // identity either: the form of the second entry says that a value which
+    // is whole is long.
+    let image = with(&|image| image[entry(1) + 1] |= 1 << (12 - 8));
+    let page = ValuePage::open(&image, own, here).expect("the page opens");
+    let found = page.find(Identity::new(2).expect("an identity"));
+    assert_eq!(found.map(|_| ()), page.entry(1).map(|_| ()));
+    assert!(found.is_err());
     // A reserved bit of a directory entry.
     for bit in [14, 15] {
         let image = with(&|image| image[entry(1) + 1] |= 1 << (bit - 8));
