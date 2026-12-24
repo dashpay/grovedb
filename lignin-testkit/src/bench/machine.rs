@@ -837,6 +837,8 @@ impl Perf {
             .write(true)
             .open(&ack_path)
             .ok()?;
+        // Whatever can fail is done before there is a process to leave behind.
+        let end_of_acks = ack.try_clone().ok()?;
         let child = Command::new("perf")
             // Else a thread that the measured one starts is counted with it.
             .args(["stat", "--no-inherit", "-x", ",", "-e"])
@@ -855,7 +857,6 @@ impl Perf {
             .spawn()
             .ok()?;
         let (sender, acks) = mpsc::channel();
-        let end_of_acks = ack.try_clone().ok()?;
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(ack).lines().map_while(Result::ok) {
                 if line == END_OF_ACKS {

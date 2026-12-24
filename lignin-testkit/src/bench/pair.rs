@@ -818,7 +818,7 @@ pub fn drive(
             }
         }
         // The state its last group was read in is not that of the first.
-        if between.steps > 0 && is_read(&phase.phase) {
+        if is_beside(&phase.phase) || between.steps > 0 && is_read(&phase.phase) {
             answers_of_both(&mut servers, &phase.phase)?;
         }
         // Both engines wrote the same, in the turns or between them.

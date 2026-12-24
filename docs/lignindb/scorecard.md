@@ -48,7 +48,7 @@ A node answers queries, and a point get is none. So beside the three reads above
 
 100 is Drive's limit where a client names none. `dated` has a state of its own (`--index owner-created`), modelled on DashPay's contact requests: every time has a tree of its own with another for its references, so 100 results open 200 small trees more. "100 references", one of the three older reads, asks one tree of references for everything; it leaves out a level and the conditional subquery, so `owner` is what a client of a node sends.
 
-**Both engines have to answer alike.** Before a kind of read is timed, each engine answers the same 16 reads of it, every proof is verified against the root hash and has to show what the query without a proof found, and a sitting is refused where the two differ in a value, a proof, the root hash or an `OperationCost`. Where the state is aged between the groups they answer 16 again after the last one. A point get is checked as the query for its key. The timed reads themselves are drawn from another part of the same seed and only have to succeed. After the last turn of every phase, of writes too, both have to be on one root hash again.
+**Both engines have to answer alike.** Before a kind of read is timed, each engine answers the same 16 reads of it, every proof is verified against the root hash and has to show what the query without a proof found, and a sitting is refused where the two differ in a value, a proof, the root hash or an `OperationCost`. Where the state is aged between the groups, or written beside the reads, they answer 16 again after the last one. A point get is checked as the query for its key. The timed reads themselves are drawn from another part of the same seed and only have to succeed. After the last turn of every phase, of writes too, both have to be on one root hash again.
 
 **What is asked for is drawn from a seed of its own** (`--read-seed`), so that a scored sitting reads other documents and owners than the sittings a change was made on.
 
@@ -171,7 +171,7 @@ A change can fit the inputs it was made on. So these are named before the tuning
    | --- | --- | --- |
    | a point query with proof (point proof, `document_proof`) | 0.272 | 0.326 |
    | every other read and query, and the bytes a cold read reads | 0.50 | 0.60 |
-   | everything else: a transition, a whole block, a commit, the load, the bytes, the size, and the CPU of every thread over a transition; over a read that CPU is a row of the read | 1.10 | 1.10 |
+   | everything else: a transition, a whole block, a commit, the load, the bytes, the size, and the CPU of every thread over a transition; over a warm read that CPU is a row of the read, and over cold ones it is not measured | 1.10 | 1.10 |
 
    **Met:** the ratio is at most the bar, and the upper end of its interval plus the floor at most the upper bound. **Missed:** the lower end less the floor is above the bar. **Everything else is not resolved**; so is a row of fewer than six groups. Only a row that is met counts for the engine.
 3. **A row is void in a sitting** where the whole interval of a control lies more than 0.03 from 1.0. That is a drift or an effect of the order, not noise: its cause is looked for and the row is measured again, and nothing is widened for it.
