@@ -21,12 +21,24 @@ bytes back (B8), and the readers of one format agree with each other.
 | `flat_run` | `FlatRun::decode` with `changes`; `FlatRun::apply` on valid pages |
 | `wal` | `wal::{read_file_start, scan}`, the group readers, and `LogCursor::step` driven by `record_len`, which must end the valid part where `scan` does |
 | `wal_record` | `wal::Record::decode`, `wal::record_len`, `read_logged_value`, `read_pending_value`, and a background change on the page it names |
+| `v2_spine` | `v2::SpinePage::{open, from_opened, record, node, find, find_with, nodes, check}`, every accessor of a `SpineRecord`, and `SpineBuilder` on pages that pass the check |
+| `v2_value` | `v2::ValuePage::{open, from_opened, entry, find, entries, check}` on a Merk's own pages and on shared ones, and `ValueBuilder` on pages that pass the check |
+| `v2_long` | `v2::LongPage` and `v2::LongIndexPage` with `{open, from_opened, check}`, `PageList`, `LongShape`, and `long_page` and `long_index_page` on pages that pass the check |
+| `v2_table` | `v2::TablePage` and `v2::TableDirectoryPage` with `{open, from_opened, place, check}`, `TablePosition`, `kind_at`, the numbers of `v2-format.md`, and `table_page` and `table_directory_page` on pages that pass the check |
 
 Every input is a control byte and the bytes under test. Bit 0 of the control
 byte keeps the checksums as they are. When it is clear, the target writes the
 right checksum into every frame it finds before it decodes, so the fuzzer
 reaches the decoders behind the checksums. The other bits are each target's
 own: a page size, a limit, or which reader runs.
+
+An input of a target of the new store (`v2_*`) is the control byte, one page
+of 4,096 bytes, filled with zeros where the input is shorter, and the bytes
+the target searches the page with. With bit 0 clear the page gets the
+checksum of the place it lies at. Bit 1 reads it from another place and bit 2
+asks for it under another number than it names: the target holds the readers
+to refusing both. A page that passes its whole check must come out of its
+writer again as the same bytes.
 
 ## Running
 

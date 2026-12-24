@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod tree;
+pub mod v2;
 
 use std::fmt::Write as _;
 
