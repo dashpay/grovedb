@@ -1744,6 +1744,64 @@ that covers the values of one, wait
 Where a commit of a load waits for either lock under the commit lock
 (LD5), the commits behind it wait with it.
 
+### 7.7 What is checked of a batch
+
+A batch that an operation applies to *T* is checked in three places, and
+each check guards something that the pages or the conflict rule rest on.
+None of them is made needless by a caller that says which subtrees its
+batch makes (`engine.md`, "A group that names its subtrees"): what such a
+caller saves is its own reads of the subtree directory before the
+application, and nothing of what is checked here.
+
+**BC1. The shape of the batch, with no page read** (`txn::check`). The
+batch writes each record key once and holds one change set for a Merk; a
+root that it sets is a node that it leaves; no flat record is among the
+nodes of a Merk; no key, value, tree type or list of hosted Merks is longer
+than a cell holds; a subtree is entered, dropped, cleared, moved or stated
+anew once; and what is stated of a subtree if it is entered, or of a
+move, is stated as 7.5 and CV9 have it. This guards the layout: the
+frames hold one cell or one record for a key, and two writes of one key
+in one batch have no order between them (GM0 gives a batch one outcome
+for a key before it is handed over). A batch that fails it is refused
+whole (WT10).
+
+**BC2. That each key is written once is held by the order of the keys,
+where they are in order.** No set of the keys is built for a batch of
+which all of these hold:
+
+- its change sets are of different Merks, in the order of their subtrees
+- in each change set the keys of the nodes it puts are in order, each
+  greater than the one before, and so are the keys it removes, and no key
+  is among both
+- its puts and removals of records are in the order of their columns
+  (meta, aux, roots, data), in a column in the order of their subtrees,
+  and in a subtree in the order of their keys, each greater than the one
+  before; a removal of a range writes no key and stands anywhere
+- no such record is in the data column of a subtree that the batch holds
+  a change set of
+
+A staged batch (TXN-08) hands its batch over so. Every other batch is
+held to a set of its keys. The refusal is the same either way, and so is
+which refusal is found first: a batch that writes a key twice does not
+have its keys in order, and is held to the set.
+
+**BC3. The Merks that a subtree is below, once for each subtree that *T*
+writes under** (CF5, CV9). They are read from the committed version of
+the operation, by their ids, when *T* first writes under the subtree. A
+commit beside *T* that drops or clears one of them meets what *T* wrote
+below it. The ids are what tells a subtree from one that is entered under
+the same prefix after a Merk above it left, so the name of its host, as a
+caller could give it, does not stand for them.
+
+**BC4. The node under each key that the batch puts with a stated value,
+or with a hash left stale** (`node-store.md`, "A value is written only
+when it changed"). The store that hands the batch over reads it: a value
+of which *T* holds the same bytes is kept where it is, and its write
+names the read it is kept from; a hash that is left stale keeps the bytes
+its cell has. This guards the pointer to a kept value and the bytes of a
+hash that is not made yet. A node of a Merk that the batch enters as new,
+drops or clears, or hands over whole, is not read.
+
 ## 8. Commit
 
 ### 8.1 Sequence
@@ -3344,6 +3402,10 @@ same result.
   and `merge_overwriting` join batches as GM0 says. In each case the
   transaction reads back the survivor, holds one write-set entry for the
   key, and is charged for the survivor only. Both engines.
+- T-BC2: a batch is refused with the same error, or taken, whether its
+  keys are held by their order or by a set (BC2): batches as a staged
+  batch hands them over, with two writes exchanged, and with a write made
+  twice. The order holds a batch only where its keys are in order.
 - T-CM1: every write and every fsync of step 6 of a commit is made to fail
   or to tear at every boundary (IO-02), under the default policy and under
   one that fsyncs each commit, and the outcome is checked against a model
@@ -4239,3 +4301,13 @@ On existing GroveVersions no hash is left stale and nothing calls it
 before.
 
 New tests: T-EV1 to T-EV3.
+
+### 18.11 From PERF-12, the checks of a batch
+
+Unit U2 of PERF-12 wrote out what is checked of a batch where it is applied
+(7.7). BC1, BC3 and BC4 state what the engine and the Merk store on it did
+before. BC2 is new: a batch whose keys are in order is not held to a set of
+them. No batch is refused that was taken before, none is taken that was
+refused, and a refused batch is refused with the error it was refused with.
+
+New test: T-BC2.
