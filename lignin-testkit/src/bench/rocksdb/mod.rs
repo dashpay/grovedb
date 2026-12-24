@@ -303,6 +303,31 @@ impl Engine for RocksDbEngine {
         Ok(self.db.flush()?)
     }
 
+    fn levels(&mut self) -> Result<Option<Vec<u64>>, BenchError> {
+        self.read_info_log()?;
+        if let Some(levels) = self.info_log.levels() {
+            return Ok(Some(levels.to_vec()));
+        }
+        // Nothing was flushed since the database was opened, which put the
+        // log of the last opening aside.
+        let mut logs: Vec<PathBuf> = (std::fs::read_dir(&self.dir))
+            .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect())
+            .map_err(|error| BenchError::io("listing the database", error))?;
+        logs.retain(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("LOG.old.")
+        });
+        logs.sort();
+        for path in logs.iter().rev() {
+            let mut tail = InfoLogTail::default();
+            tail.read(&read_from(path, 0)?, &mut EventTotals::default());
+            if let Some(levels) = tail.levels() {
+                return Ok(Some(levels.to_vec()));
+            }
+        }
+        Ok(None)
+    }
+
     fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError> {
         let mut ended = CpuClocks::now();
         let deadline = std::time::Instant::now() + BACKGROUND_TIMEOUT;

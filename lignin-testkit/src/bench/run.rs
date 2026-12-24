@@ -35,6 +35,7 @@ use grovedb_version::version::GroveVersion;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    age,
     engine::{timed, Block, Counters, Detail, Engine, EngineSettings, NodeAnatomy, Space},
     machine::{self, ColdMethod, CpuClocks, Perf, PerfCounts, StorageReads},
     queries::Shape,
@@ -45,6 +46,7 @@ use super::{
     BenchError,
 };
 use crate::workload::{
+    aging::Aging,
     drive::{Documents, Index, Sizes},
     op::BatchOp,
     Op, Read, Rng, Stream, Workload, Write,
@@ -1168,7 +1170,9 @@ pub(super) struct Reads {
     documents: Documents,
     seed: u64,
     rng: Rng,
-    /// Owners with at least 100 documents.
+    /// The documents that live, which the reads ask for.
+    aging: Aging,
+    /// Owners with at least 100 of them.
     full_owners: Vec<u64>,
 }
 
@@ -1176,18 +1180,29 @@ impl Reads {
     /// The reads of the rows of the settled state ([`SETTLED`]): a
     /// stream of their own, which begins the same wherever those rows
     /// are measured, by a whole run and by `reads` over what it kept.
-    pub(super) fn settled(settings: &Settings) -> Result<Reads, BenchError> {
-        let mut reads = Self::new(settings)?;
+    pub(super) fn settled(settings: &Settings, aged: u64) -> Result<Reads, BenchError> {
+        let mut reads = Self::new(settings, aged)?;
         reads.rng = Self::stream(settings, 1);
         Ok(reads)
     }
 
     /// The reads whose answers two engines are held to each other by, which
-    /// no row times.
-    fn answered(settings: &Settings) -> Result<Reads, BenchError> {
-        let mut reads = Self::new(settings)?;
-        reads.rng = Self::stream(settings, 2);
-        Ok(reads)
+    /// no row times, of the documents that live now.
+    fn answered(&self, settings: &Settings) -> Reads {
+        Reads {
+            rng: Self::stream(settings, 2),
+            aging: self.aging.clone(),
+            full_owners: self.full_owners.clone(),
+            ..*self
+        }
+    }
+
+    /// Takes the next `steps` steps of the run that ages the state, and
+    /// gives the writes of each block of them.
+    pub(super) fn age(&mut self, steps: u64) -> Vec<Vec<Op>> {
+        let blocks = self.aging.blocks(steps).collect();
+        self.full_owners = (self.aging).owners_with(u32::from(REFERENCES_PER_PROOF));
+        blocks
     }
 
     fn stream(settings: &Settings, stream: u64) -> Rng {
@@ -1195,15 +1210,15 @@ impl Reads {
         Rng::derive(seed, DOMAIN_BENCH_READS, stream)
     }
 
-    fn new(settings: &Settings) -> Result<Reads, BenchError> {
+    /// The reads over a state that `aged` steps have aged since its load.
+    fn new(settings: &Settings, aged: u64) -> Result<Reads, BenchError> {
         let documents = settings.workload();
-        let mut per_owner = vec![0u32; settings.owners as usize];
-        for index in 0..settings.documents {
-            per_owner[documents.owner_of(settings.seed, index) as usize] += 1;
-        }
-        let full_owners: Vec<u64> = (0..settings.owners)
-            .filter(|owner| per_owner[*owner as usize] >= u32::from(REFERENCES_PER_PROOF))
-            .collect();
+        let loaded = Documents {
+            documents: settings.documents,
+            ..documents
+        };
+        let aging = Aging::new(loaded, settings.seed, aged);
+        let full_owners = aging.owners_with(u32::from(REFERENCES_PER_PROOF));
         if full_owners.is_empty() {
             return Err(BenchError::Check(format!(
                 "no owner has {REFERENCES_PER_PROOF} documents to read through references"
@@ -1213,30 +1228,33 @@ impl Reads {
             documents,
             seed: settings.seed,
             rng: Self::stream(settings, 0),
+            aging,
             full_owners,
         })
     }
 
-    fn document(&mut self, loaded: u64) -> u64 {
-        self.rng.below(loaded)
+    /// The id of a document that lives.
+    fn document(&mut self) -> Vec<u8> {
+        let live = self.aging.live();
+        let doc = live[self.rng.below(live.len() as u64) as usize];
+        self.aging.id(doc).to_vec()
     }
 
-    fn get(&mut self, loaded: u64) -> Op {
-        let index = self.document(loaded);
+    fn get(&mut self) -> Op {
         Op::Read(Read::Get {
             path: self.documents.primary_path(self.seed),
-            key: self.documents.document_id(self.seed, index).to_vec(),
+            key: self.document(),
         })
     }
 
-    fn point_query(&mut self, loaded: u64) -> PathQuery {
-        let index = self.document(loaded);
-        self.documents.point_query(self.seed, index).to_path_query()
+    fn point_query(&mut self) -> PathQuery {
+        let id = self.document();
+        (self.documents.id_query(self.seed, id)).to_path_query()
     }
 
-    fn drive_query(&mut self, shape: Shape, loaded: u64) -> PathQuery {
+    fn drive_query(&mut self, shape: Shape) -> PathQuery {
         let (documents, owners) = (&self.documents, &self.full_owners);
-        shape.draw(documents, self.seed, &mut self.rng, loaded, owners)
+        shape.draw(documents, self.seed, &mut self.rng, &self.aging, owners)
     }
 
     fn references_query(&mut self) -> PathQuery {
@@ -1335,11 +1353,10 @@ impl ReadKind {
         self,
         engine: &E,
         reads: &mut Reads,
-        loaded: u64,
         grove_version: &GroveVersion,
         meter: &mut Meter,
     ) -> Result<(Duration, Option<usize>), BenchError> {
-        let request = self.request(reads, loaded);
+        let request = self.request(reads);
         let mark = meter.start();
         let read = request.make(engine, grove_version);
         meter.stop(mark);
@@ -1347,13 +1364,13 @@ impl ReadKind {
     }
 
     /// The next read of this kind, prepared.
-    pub(super) fn request(self, reads: &mut Reads, loaded: u64) -> Request {
+    pub(super) fn request(self, reads: &mut Reads) -> Request {
         match self {
-            ReadKind::Get => Request::Get(reads.get(loaded)),
-            ReadKind::PointProof => Request::Prove(reads.point_query(loaded)),
+            ReadKind::Get => Request::Get(reads.get()),
+            ReadKind::PointProof => Request::Prove(reads.point_query()),
             ReadKind::ReferencesProof => Request::Prove(reads.references_query()),
-            ReadKind::Query(shape) => Request::Query(reads.drive_query(shape, loaded)),
-            ReadKind::Proof(shape) => Request::Prove(reads.drive_query(shape, loaded)),
+            ReadKind::Query(shape) => Request::Query(reads.drive_query(shape)),
+            ReadKind::Proof(shape) => Request::Prove(reads.drive_query(shape)),
         }
     }
 }
@@ -1383,11 +1400,12 @@ pub(super) fn answers<E: Engine>(
     engine: &E,
     kind: ReadKind,
     count: u64,
+    reads: &Reads,
     settings: &Settings,
     grove_version: &GroveVersion,
 ) -> Result<Answers, BenchError> {
     let refused = |what: &str| Err(BenchError::Check(format!("{}: {what}", kind.id())));
-    let mut reads = Reads::answered(settings)?;
+    let mut reads = reads.answered(settings);
     let root_hash = engine.root_hash(grove_version)?;
     let (mut answers, mut costs) = (blake3::Hasher::new(), blake3::Hasher::new());
     let mut seen = Answers {
@@ -1396,7 +1414,7 @@ pub(super) fn answers<E: Engine>(
         ..Answers::default()
     };
     for _ in 0..count {
-        let query = match kind.request(&mut reads, settings.documents) {
+        let query = match kind.request(&mut reads) {
             Request::Get(Op::Read(Read::Get { path, key })) => PathQuery::new_single_key(path, key),
             Request::Query(query) | Request::Prove(query) => query,
             Request::Get(other) => return refused(&format!("no get: {other:?}")),
@@ -1530,13 +1548,7 @@ pub(super) fn warm_up<E: Engine>(
         ReadKind::ReferencesProof,
     ];
     for n in 0..settings.warmup_reads {
-        kinds[n as usize % kinds.len()].read(
-            engine,
-            reads,
-            settings.documents,
-            grove_version,
-            &mut idle,
-        )?;
+        kinds[n as usize % kinds.len()].read(engine, reads, grove_version, &mut idle)?;
     }
     Ok(())
 }
@@ -1607,7 +1619,6 @@ fn warm_rows<E: Engine>(
     phase: &str,
     rows: &mut Vec<Row>,
 ) -> Result<(), BenchError> {
-    let loaded = settings.documents;
     warm_up(engine, reads, settings, grove_version)?;
 
     let mut get_meter = Meter::new(settings, &format!("{phase}-get"));
@@ -1615,8 +1626,7 @@ fn warm_rows<E: Engine>(
     let before = engine.counters()?;
     let reads_before = StorageReads::now();
     for _ in 0..settings.point_reads {
-        let (elapsed, _) =
-            ReadKind::Get.read(engine, reads, loaded, grove_version, &mut get_meter)?;
+        let (elapsed, _) = ReadKind::Get.read(engine, reads, grove_version, &mut get_meter)?;
         get_us.push(Unit::Micros.of(elapsed));
     }
     let storage_reads = StorageReads::now().since(&reads_before);
@@ -1654,7 +1664,7 @@ fn warm_rows<E: Engine>(
             ),
         };
         let first_query = match kind {
-            ReadKind::PointProof => reads.point_query(loaded),
+            ReadKind::PointProof => reads.point_query(),
             _ => reads.references_query(),
         };
         let (proof, _) = engine.prove(&first_query, grove_version)?;
@@ -1671,7 +1681,7 @@ fn warm_rows<E: Engine>(
         let before = engine.counters()?;
         let reads_before = StorageReads::now();
         for _ in 0..count {
-            let (elapsed, size) = kind.read(engine, reads, loaded, grove_version, &mut meter)?;
+            let (elapsed, size) = kind.read(engine, reads, grove_version, &mut meter)?;
             times.push(Unit::Micros.of(elapsed));
             sizes.push(size.unwrap_or(0) as f64);
         }
@@ -1731,7 +1741,7 @@ pub fn read_engine<E: Engine>(
     grove_version: &GroveVersion,
 ) -> Result<EngineReport, BenchError> {
     let dir = kept_database::<E>(settings)?;
-    let mut reads = Reads::settled(settings)?;
+    let mut reads = Reads::settled(settings, age::steps_of::<E>(settings)?)?;
     let mut engine = E::open_with(&dir, &settings.engine)?;
     engine.settle()?;
     engine.wait_for_background()?;
@@ -1759,7 +1769,7 @@ pub fn read_engine<E: Engine>(
 
 /// The database of `E` that an earlier run kept in
 /// `settings.scratch/<engine>` (`run --keep`).
-fn kept_database<E: Engine>(settings: &Settings) -> Result<PathBuf, BenchError> {
+pub(super) fn kept_database<E: Engine>(settings: &Settings) -> Result<PathBuf, BenchError> {
     let dir = settings.scratch.join(E::NAME);
     if !dir.is_dir() {
         return Err(BenchError::Check(format!(
@@ -1937,7 +1947,7 @@ fn measure_writes<E: Engine>(
     dir: &Path,
     grove_version: &GroveVersion,
 ) -> Result<EngineReport, BenchError> {
-    let mut reads = Reads::new(settings)?;
+    let mut reads = Reads::new(settings, 0)?;
     let (mut engine, mut stream) = open_behind_the_load::<E>(settings, dir)?;
     let root_hash_after_load = engine.root_hash(grove_version)?;
     warm_up(&engine, &mut reads, settings, grove_version)?;
@@ -1990,7 +2000,7 @@ fn measure<E: Engine>(
     cold_method: ColdMethod,
     grove_version: &GroveVersion,
 ) -> Result<EngineReport, BenchError> {
-    let mut reads = Reads::new(settings)?;
+    let mut reads = Reads::new(settings, 0)?;
     let mut stream = settings.workload().stream(settings.seed);
     let mut engine = E::open_with(dir, &settings.engine)?;
     engine.settle()?;
@@ -2056,7 +2066,6 @@ fn measure<E: Engine>(
         "lengths of the files in the database directory right after the load",
     ));
 
-    let loaded = settings.documents;
     warm_rows(
         &mut engine,
         &mut reads,
@@ -2135,7 +2144,7 @@ fn measure<E: Engine>(
     engine = E::open_with(dir, &settings.engine)?;
     engine.settle()?;
     engine.wait_for_background()?;
-    let mut settled_reads = Reads::settled(settings)?;
+    let mut settled_reads = Reads::settled(settings, 0)?;
     warm_rows(
         &mut engine,
         &mut settled_reads,
@@ -2170,7 +2179,7 @@ fn measure<E: Engine>(
             engine.settle()?;
             cold_open_ms.push(Unit::Millis.of(elapsed));
             let before = machine::process_io("read_bytes");
-            let (elapsed, _) = kind.read(&engine, &mut reads, loaded, grove_version, &mut meter)?;
+            let (elapsed, _) = kind.read(&engine, &mut reads, grove_version, &mut meter)?;
             read_bytes = match (read_bytes, before, machine::process_io("read_bytes")) {
                 (Some(sum), Some(before), Some(after)) => Some(sum + after.saturating_sub(before)),
                 _ => None,

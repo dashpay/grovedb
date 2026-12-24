@@ -41,6 +41,13 @@
 //! is a number of blocks. An engine that starts too many of them late did
 //! not hold the pace ([`LATE_ALLOWED`]), and the phase gives no verdict.
 //!
+//! **Files in level 0.** What a read costs RocksDB depends on how many files
+//! its flushes have left in level 0: a lookup searches each of them. A
+//! sitting that is asked to ([`Between`]) ages the state a little and flushes
+//! before every group of reads, so that the groups see 0, 1, 2 and 3 files in
+//! turn. A row is then LigninDB's mean over the four counts by RocksDB's
+//! ([`AtLevel`] has each), and both engines take the same steps.
+//!
 //! **What is dropped.** [`DropRule`] is given before the sitting. It reads
 //! the machine and never a result, and a group is dropped whole, so both
 //! engines lose the same turns.
@@ -55,6 +62,7 @@ use grovedb_version::version::GroveVersion;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    age,
     engine::Engine,
     machine::{self, CgroupMemory, ColdMethod, CpuClocks, StorageReads},
     queries::Shape,
@@ -195,6 +203,10 @@ pub struct Turn {
     /// counts them.
     #[serde(default)]
     pub page_reads: Option<u64>,
+    /// The files of each level at the turn's end, for an engine that has
+    /// levels ([`Engine::levels`]).
+    #[serde(default)]
+    pub levels: Option<Vec<u64>>,
     /// The database directory at the turn's end.
     pub size_bytes: u64,
     /// What the system counted of the process's reads; in a turn of cold
@@ -323,8 +335,7 @@ pub fn check_phase(phase: &str, settings: &Settings) -> Result<(), BenchError> {
 /// The first word of the command that asks a worker for its [`Answers`].
 const ANSWERS: &str = "answers";
 
-/// The first word of the command that has a worker commit creates which no
-/// turn has.
+/// The first word of the command that has a worker age its state, in no turn.
 const BETWEEN: &str = "between";
 
 /// The reads of a kind whose answers the two engines are held to.
@@ -342,9 +353,10 @@ const ANSWERED: u64 = 16;
 /// deletes in the numbers and the order of `settings`. A line
 /// `answers PHASE COUNT` is no turn: the worker makes that many reads both
 /// without a proof and with one, checks them, and writes its [`Answers`]. Nor
-/// is a line `between COUNT READS`: the worker commits that many creates,
-/// waits until its background work is idle, makes that many untimed warm-up
-/// reads, since the writes took pages from memory, and writes the number.
+/// is a line `between STEPS READS`: the worker takes that many steps of the
+/// run that ages the state, flushes, waits until its background work is
+/// idle, makes that many untimed warm-up reads, since the writes took pages
+/// from memory, and writes the number of steps.
 pub fn worker<E: Engine + Sync>(
     settings: &Settings,
     grove_version: &GroveVersion,
@@ -355,7 +367,7 @@ pub fn worker<E: Engine + Sync>(
     run::over_a_copy::<E, _>(settings, |mut engine, stream| {
         let dir = engine.dir().to_path_buf();
         let mut method = None;
-        let mut reads = Reads::settled(settings)?;
+        let mut reads = Reads::settled(settings, age::steps_of::<E>(settings)?)?;
         run::warm_up(&engine, &mut reads, settings, grove_version)?;
         engine.wait_for_background()?;
         writeln!(answers, "ready")
@@ -375,27 +387,22 @@ pub fn worker<E: Engine + Sync>(
                 let (kind, count) = (read_kind(phase).zip(count.parse().ok()))
                     .ok_or_else(|| BenchError::Check(format!("no reads to answer: {line:?}")))?;
                 kind.check(settings)?;
-                let seen = run::answers(&engine, kind, count, settings, grove_version)?;
+                let seen = run::answers(&engine, kind, count, &reads, settings, grove_version)?;
                 said(serde_json::to_string(&seen))?;
                 continue;
             }
             if let [BETWEEN, count, rewarm] = line.split(' ').collect::<Vec<_>>()[..] {
                 let (count, rewarm) = (count.parse::<u64>().ok().zip(rewarm.parse().ok()))
-                    .ok_or_else(|| BenchError::Check(format!("no creates to commit: {line:?}")))?;
-                let mut open = OpenPhase::begin(&mut engine, BETWEEN)?;
-                let (mut units, mut commits) = (Meter::idle(), Meter::idle());
-                while open.totals.transitions < count {
-                    let meters = (&mut units, &mut commits);
-                    open.block(&mut engine, stream, meters, settings, grove_version)?;
-                }
-                let written = open.totals.transitions;
+                    .ok_or_else(|| BenchError::Check(format!("no steps to take: {line:?}")))?;
+                age::commit_blocks(&mut engine, reads.age(count), grove_version)?;
+                engine.flush()?;
                 engine.wait_for_background()?;
                 let settings = &Settings {
                     warmup_reads: rewarm,
                     ..settings.clone()
                 };
                 run::warm_up(&engine, &mut reads, settings, grove_version)?;
-                said(serde_json::to_string(&written))?;
+                said(serde_json::to_string(&count))?;
                 continue;
             }
             let (phase, units) = (line.split_once(' '))
@@ -429,9 +436,7 @@ pub fn worker<E: Engine + Sync>(
                     )));
                 }
                 let prepared = if is_beside(phase) { PREPARED } else { units };
-                let requests: Vec<_> = (0..prepared)
-                    .map(|_| kind.request(&mut reads, settings.documents))
-                    .collect();
+                let requests: Vec<_> = (0..prepared).map(|_| kind.request(&mut reads)).collect();
                 let meter = &mut unit_meter;
                 let made = if is_cold(phase) {
                     let (opened, made, cold, seen, read_in) =
@@ -495,6 +500,7 @@ pub fn worker<E: Engine + Sync>(
             if turn.cold.is_none() {
                 turn.reads = done.totals.storage_reads;
             }
+            turn.levels = engine.levels()?;
             turn.memory = CgroupMemory::now();
             turn.file_system = machine::file_system(engine.dir());
             turn.strain = Machine::now().since(&before);
@@ -517,11 +523,14 @@ pub struct Plan {
     pub groups: usize,
 }
 
-/// What each engine does before each group of reads, outside every turn.
+/// What each engine does before each group of reads, outside every turn: it
+/// ages the state a little further and flushes, which gives RocksDB one file
+/// more in level 0, until the fourth sets off its compaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Between {
-    /// The creates it commits.
-    pub creates: u64,
+    /// The steps it takes of the run that ages the state
+    /// ([`Aging`](crate::workload::aging::Aging)).
+    pub steps: u64,
     /// The warm-up reads it makes after them, 0 to time the first reads
     /// after the writes.
     pub reads: u32,
@@ -700,10 +709,8 @@ impl Drop for Server {
 
 /// Runs a sitting over two workers, started with `commands`, and hands
 /// every turn to `seen` as it ends. Before each group of reads both engines
-/// commit the creates of `between`: what a read costs depends on the files that the
-/// last writes left, which RocksDB has more of from flush to flush until it
-/// compacts them, so reads of a state that nothing writes to are of one
-/// moment of that cycle.
+/// do what `between` says: what a read costs RocksDB depends on how many
+/// files lie in level 0, and the groups are to see each number of them.
 pub fn drive(
     engines: [String; 2],
     commands: [Vec<String>; 2],
@@ -734,10 +741,10 @@ pub fn drive(
             answers.push((phase.phase.clone(), first));
         }
         for group in 0..phase.groups {
-            if between.creates > 0 && is_read(&phase.phase) {
+            if between.steps > 0 && is_read(&phase.phase) {
                 for server in &mut servers {
-                    let Between { creates, reads } = between;
-                    server.ask::<u64>(&format!("{BETWEEN} {creates} {reads}"))?;
+                    let Between { steps, reads } = between;
+                    server.ask::<u64>(&format!("{BETWEEN} {steps} {reads}"))?;
                 }
             }
             for (place, engine) in order(group).into_iter().enumerate() {
@@ -884,8 +891,71 @@ fn ratio_of(reading: Reading, groups: &[&Shares]) -> f64 {
     }
 }
 
-/// The fewest groups an interval is read from.
+/// The fewest groups an interval is read from, and of a row over the counts
+/// of files in level 0 the fewest at each count.
 pub const LEAST_GROUPS: usize = 6;
+
+/// The counts of files in level 0 that RocksDB goes through: a flush adds
+/// one, and the fourth sets off the compaction that takes them all.
+pub const LEVEL_0: std::ops::Range<u64> = 0..4;
+
+/// A row of reads at one count of files in RocksDB's level 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtLevel {
+    /// The files in level 0.
+    pub files: u64,
+    /// The groups that were read at that count.
+    pub groups: usize,
+    /// The medians of the two engines.
+    pub values: [f64; 2],
+}
+
+impl AtLevel {
+    /// The second engine over the first.
+    pub fn ratio(&self) -> f64 {
+        self.values[1] / self.values[0]
+    }
+}
+
+/// The groups of one count of files, each with the values of both engines.
+type OfLevel = Vec<[f64; 2]>;
+
+/// The medians of both engines over the drawn groups of a count.
+fn medians(groups: &[[f64; 2]]) -> [f64; 2] {
+    [0, 1].map(|engine| median(&mut groups.iter().map(|group| group[engine]).collect::<Vec<_>>()))
+}
+
+/// The mean of the second engine's medians at the four counts over the mean
+/// of the first's.
+fn over_levels(medians: &[[f64; 2]]) -> f64 {
+    let sum = |engine: usize| medians.iter().map(|one| one[engine]).sum::<f64>();
+    sum(1) / sum(0)
+}
+
+/// The ratio over the mean of the counts, with its interval from drawing the
+/// groups of each count again.
+fn estimate_over_levels(levels: &[OfLevel]) -> Estimate {
+    let mut rng = Rng::new(0x9A13);
+    let mut drawn: Vec<f64> = (0..RESAMPLES)
+        .map(|_| {
+            let of_level = |groups: &OfLevel| {
+                let again: OfLevel = (0..groups.len())
+                    .map(|_| groups[rng.below(groups.len() as u64) as usize])
+                    .collect();
+                medians(&again)
+            };
+            over_levels(&levels.iter().map(of_level).collect::<Vec<_>>())
+        })
+        .collect();
+    drawn.sort_by(f64::total_cmp);
+    let at = |share: f64| drawn[(share * (RESAMPLES - 1) as f64).round() as usize];
+    let of_all: Vec<_> = levels.iter().map(|groups| medians(groups)).collect();
+    Estimate {
+        ratio: over_levels(&of_all),
+        low: at(0.025),
+        high: at(0.975),
+    }
+}
 
 /// One row of a sitting.
 #[derive(Clone, Debug, PartialEq)]
@@ -900,6 +970,9 @@ pub struct PairedRow {
     /// over the earlier in one half of the groups, the earlier over the
     /// later in the other.
     pub controls: [Estimate; 2],
+    /// The row at each count of files in RocksDB's level 0, for the reads
+    /// of a sitting that steps through them; empty for every other row.
+    pub levels: Vec<AtLevel>,
     /// Groups read.
     pub groups: usize,
     /// Groups the rule dropped.
@@ -921,7 +994,8 @@ impl PairedRow {
     /// The row against its bar.
     pub fn verdict(&self) -> Verdict {
         let (Estimate { ratio, low, high }, floor) = (self.ratio, self.floor());
-        if self.groups < LEAST_GROUPS {
+        let few = |level: &AtLevel| level.groups < LEAST_GROUPS;
+        if self.groups < LEAST_GROUPS || self.levels.iter().any(few) {
             Verdict::NotResolved
         } else if self.controls.iter().any(Estimate::drifted) {
             Verdict::Void
@@ -1168,6 +1242,7 @@ impl Sitting {
         let (groups, dropped) = self.groups(phase);
         let mut ratios = Vec::new();
         let mut controls = [Vec::new(), Vec::new()];
+        let mut by_level: Vec<OfLevel> = LEVEL_0.map(|_| Vec::new()).collect();
         for group in &groups {
             let mut of_engine = [Vec::new(), Vec::new()];
             for turn in group {
@@ -1184,11 +1259,35 @@ impl Sitting {
             let swapped = usize::from(swapped(group[0].group));
             controls[0].push(vec![(first[1 - swapped], first[swapped])]);
             controls[1].push(vec![(second[1 - swapped], second[swapped])]);
+            let files = (group.iter()).find_map(|turn| turn.levels.as_ref()?.first().copied());
+            if let Some(of_level) = files.and_then(|files| by_level.get_mut(files as usize)) {
+                of_level.push([first[0] + first[1], second[0] + second[1]].map(|sum| sum / 2.0));
+            }
         }
+        // The verdict of such a sitting is against the mean of the counts,
+        // so without a group at one of them there is no row.
+        let stepped = self.between.steps > 0 && is_read(phase);
+        if stepped && by_level.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let ratio = match stepped {
+            true => estimate_over_levels(&by_level),
+            false => Estimate::of(measure.reading, &ratios)?,
+        };
+        let levels = LEVEL_0
+            .zip(&by_level)
+            .filter(|_| stepped)
+            .map(|(files, of_level)| AtLevel {
+                files,
+                groups: of_level.len(),
+                values: medians(of_level),
+            })
+            .collect();
         Some(PairedRow {
             phase: phase.to_string(),
             measure: measure.name,
-            ratio: Estimate::of(measure.reading, &ratios)?,
+            ratio,
+            levels,
             controls: [
                 Estimate::of(measure.reading, &controls[0])?,
                 Estimate::of(measure.reading, &controls[1])?,
@@ -1243,9 +1342,9 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     use std::fmt::Write as _;
     let [first, second] = &sitting.engines;
     let mut out = format!(
-        "{second} over {first}; 95% intervals; before each group of reads {} creates and {} \
+        "{second} over {first}; 95% intervals; before each group of reads {} steps, a flush and {} \
          warm-up reads; drop rule {:?}\n",
-        sitting.between.creates, sitting.between.reads, sitting.drop_rule
+        sitting.between.steps, sitting.between.reads, sitting.drop_rule
     );
     for phase in &sitting.plan {
         for engine in &sitting.engines {
@@ -1333,6 +1432,29 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     let interval = |one: &Estimate| format!("{:.3} to {:.3}", one.low, one.high);
     for phase in &sitting.plan {
         let (groups, dropped) = sitting.groups(&phase.phase);
+        let files: std::collections::BTreeSet<u64> = (groups.iter().flatten())
+            .filter_map(|turn| turn.levels.as_ref()?.first().copied())
+            .collect();
+        let stepped = sitting.between.steps > 0 && is_read(&phase.phase);
+        if !files.is_empty() {
+            let _ = writeln!(
+                out,
+                "{:<18} files in level 0 of {first}: {files:?}",
+                phase.phase
+            );
+        }
+        if stepped
+            && !groups.is_empty()
+            && LEVEL_0
+                .map(|count| files.contains(&count))
+                .any(|seen| !seen)
+        {
+            let _ = writeln!(
+                out,
+                "{:<18} no row: not read at every count of files in level 0",
+                phase.phase
+            );
+        }
         if groups.is_empty() {
             let _ = writeln!(
                 out,
@@ -1360,6 +1482,22 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
             row.bar().ratio,
             late.unwrap_or_else(|| row.verdict().to_string()),
         );
+        if !row.levels.is_empty() {
+            let at = |level: &AtLevel| {
+                let [first, second] = level.values;
+                format!(
+                    "{} files {:.3} ({first:.1} / {second:.1})",
+                    level.files,
+                    level.ratio()
+                )
+            };
+            let _ = writeln!(
+                out,
+                "{:<18} level 0 of {first}: {}",
+                "",
+                row.levels.iter().map(at).collect::<Vec<_>>().join(", ")
+            );
+        }
     }
     out
 }
@@ -1454,6 +1592,72 @@ mod tests {
         let wild = |turn: usize| 0.4 + Rng::new(1_000 + turn as u64).below(2_600) as f64 / 1_000.0;
         let noisy = wall(&sitting(12, 0.5, wild));
         assert_eq!(noisy.verdict(), Verdict::NotResolved, "{noisy:?}");
+    }
+
+    /// A sitting of reads that steps through 0, 1, 2 and 3 files in level 0,
+    /// where a read costs RocksDB 100, 120, 140 and 160 and LigninDB 65.
+    fn stepped(groups: usize) -> Sitting {
+        let mut all = sitting(groups, 1.0, |_| 1.0);
+        all.between = Between {
+            steps: 1_500,
+            reads: 10,
+        };
+        all.plan[0].phase = "owner_query".to_string();
+        for turn in &mut all.turns {
+            let files = (turn.group % 4) as u64;
+            turn.phase = "owner_query".to_string();
+            turn.units = 10;
+            let of_rocksdb = turn.engine == "rocksdb";
+            turn.levels = of_rocksdb.then(|| vec![files, 0, 4]);
+            let each = if of_rocksdb { 100 + 20 * files } else { 65 };
+            turn.instructions = Some(each * 10);
+        }
+        all
+    }
+
+    /// The row is against the mean of the four counts, however many groups
+    /// each has, and gives each of them.
+    #[test]
+    fn a_read_is_held_to_the_mean_over_the_files_in_level_0() {
+        let instructions = MEASURES.iter().find(|one| one.name == "instructions");
+        let row = |all: &Sitting| all.row("owner_query", instructions.unwrap());
+        let mut all = stepped(24);
+        let even = row(&all).unwrap();
+        assert_eq!(
+            (even.ratio.ratio, even.ratio.low, even.ratio.high),
+            (0.5, 0.5, 0.5)
+        );
+        assert_eq!(even.verdict(), Verdict::Met);
+        let ratios: Vec<f64> = even.levels.iter().map(AtLevel::ratio).collect();
+        assert_eq!(
+            ratios,
+            [65.0 / 100.0, 65.0 / 120.0, 65.0 / 140.0, 65.0 / 160.0]
+        );
+        assert!(even.levels.iter().all(|level| level.groups == 6));
+        let text = table(&all);
+        assert!(
+            text.contains("files in level 0 of rocksdb: {0, 1, 2, 3}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("0 files 0.650 (100.0 / 65.0), 1 files 0.542"),
+            "{text}"
+        );
+        // Groups that were dropped at one count leave the mean where it is,
+        // and too few of them to say anything.
+        for turn in all.turns.iter_mut().filter(|turn| turn.group == 7) {
+            turn.strain.load_per_cpu = Some(9.0);
+        }
+        all.drop_rule.load_per_cpu = Some(8.0);
+        let fewer = row(&all).unwrap();
+        assert_eq!((fewer.ratio.ratio, fewer.levels[3].groups), (0.5, 5));
+        assert_eq!(fewer.verdict(), Verdict::NotResolved);
+        // A count that was never read at leaves no row, and is said.
+        for turn in all.turns.iter_mut().filter(|turn| turn.group % 4 == 3) {
+            turn.strain.load_per_cpu = Some(9.0);
+        }
+        assert_eq!(row(&all), None);
+        assert!(table(&all).contains("no row: not read at every count of files"));
     }
 
     /// A phase whose blocks have a time each says how many started late, and

@@ -29,6 +29,7 @@ use grovedb::{PathQuery, Query, QueryItem, SizedQuery};
 
 use super::BenchError;
 use crate::workload::{
+    aging::Aging,
     drive::{created_key, Documents, Index},
     Rng,
 };
@@ -106,21 +107,23 @@ impl Shape {
         }
     }
 
-    /// The next query of this shape, drawn from `rng`, over the first
-    /// `loaded` documents of `documents`. `owners` are those with
+    /// The next query of this shape, drawn from `rng`, over the documents
+    /// that live in `aging`, a state of `documents`. `owners` are those with
     /// [`RESULTS`] documents or more.
     pub fn draw(
         self,
         documents: &Documents,
         seed: u64,
         rng: &mut Rng,
-        loaded: u64,
+        aging: &Aging,
         owners: &[u64],
     ) -> PathQuery {
+        let live = aging.live();
+        let loaded = live.len() as u64;
         let mut query = Query::new();
         let mut path = documents.primary_path(seed);
         let mut limit = RESULTS;
-        let id = |index: u64| documents.document_id(seed, index).to_vec();
+        let id = |at: u64| aging.id(live[at as usize]).to_vec();
         match self {
             Shape::Document => {
                 query.insert_key(id(rng.below(loaded)));
@@ -172,7 +175,13 @@ mod tests {
     use super::*;
 
     fn drawn(shape: Shape, documents: &Documents, seed: u64) -> PathQuery {
-        shape.draw(documents, 1, &mut Rng::new(seed), 1_000, &[4, 7])
+        let documents = Documents {
+            documents: 1_000,
+            owners: 10,
+            ..*documents
+        };
+        let aging = Aging::new(documents, 1, 0);
+        shape.draw(&documents, 1, &mut Rng::new(seed), &aging, &[4, 7])
     }
 
     /// A draw is the same for the same seed and another for another, and

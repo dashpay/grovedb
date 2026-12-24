@@ -79,6 +79,7 @@
 //! events and show what it printed ([`machine::MORE_EVENTS`]); nothing of
 //! them goes into a report.
 
+pub mod age;
 pub mod batches;
 pub mod cli;
 pub mod engine;
@@ -270,6 +271,30 @@ pub fn reads(options: &RunOptions) -> Result<Report, BenchError> {
 pub fn writes(options: &RunOptions) -> Result<Report, BenchError> {
     options.check_engine_settings()?;
     on_the_benchmark_thread(options, Rows::Writes)
+}
+
+/// Ages the databases that a run with `keep` left in the scratch directory by
+/// `steps` steps more ([`mod@age`]), those of every engine of `options`, and
+/// says what each was left as.
+pub fn age(options: &RunOptions, steps: u64) -> Result<String, BenchError> {
+    options.check_engine_settings()?;
+    let options = options.clone();
+    std::thread::Builder::new()
+        .name("lignin-bench".to_string())
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            let (settings, version) = (&options.settings, options.grove_version);
+            (options.engines.iter())
+                .map(|engine| match engine {
+                    EngineChoice::RocksDb => age::age::<RocksDbEngine>(settings, steps, version),
+                    #[cfg(grovedb_engine_seam)]
+                    EngineChoice::LigninDb => age::age::<LigninDbEngine>(settings, steps, version),
+                })
+                .collect()
+        })
+        .map_err(|error| BenchError::io("starting the benchmark thread", error))?
+        .join()
+        .map_err(|_| BenchError::Check("the benchmark thread panicked".to_string()))?
 }
 
 /// Which rows a call measures.

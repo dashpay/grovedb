@@ -48,12 +48,19 @@ impl EventTotals {
 #[derive(Clone, Debug, Default)]
 pub struct InfoLogTail {
     offset: u64,
+    levels: Option<Vec<u64>>,
 }
 
 impl InfoLogTail {
     /// Where the next read starts.
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// The files of each level of the default column family, which holds the
+    /// nodes, after the last flush or compaction that was read of.
+    pub fn levels(&self) -> Option<&[u64]> {
+        self.levels.as_deref()
     }
 
     /// Reads the complete lines of `data`, the file's bytes from
@@ -65,9 +72,25 @@ impl InfoLogTail {
         };
         for line in data[..last_newline].split(|byte| *byte == b'\n') {
             read_line(line, totals);
+            self.levels = levels_of(line).or(self.levels.take());
         }
         self.offset += last_newline as u64 + 1;
     }
+}
+
+/// The files by level that a line gives of the default column family, as
+/// `files[3 0 0 0 0 4 14]`, behind a flush or a compaction.
+fn levels_of(line: &[u8]) -> Option<Vec<u64>> {
+    let line = std::str::from_utf8(line).ok()?;
+    let summed = line.contains("Level summary: ") || line.contains("compacted to: ");
+    if !summed || !line.contains("[default]") {
+        return None;
+    }
+    let (_, files) = line.split_once("files[")?;
+    let (files, _) = files.split_once(']')?;
+    (files.split_whitespace())
+        .map(|count| count.parse().ok())
+        .collect()
 }
 
 fn read_line(line: &[u8], totals: &mut EventTotals) {
@@ -137,6 +160,23 @@ mod tests {
             ..totals
         };
         assert!(!busy.idle());
+    }
+
+    #[test]
+    fn the_files_of_each_level_are_those_of_the_last_line_of_the_nodes() {
+        let (mut totals, mut tail) = (EventTotals::default(), InfoLogTail::default());
+        tail.read(LOG.as_bytes(), &mut totals);
+        assert_eq!(tail.levels(), None);
+        let lines = "\
+            1 [db_impl.cc:1031] [default] Level summary: base level 5 files[3 0 0 0 0 4 14] max score 0.83\n\
+            2 [db_impl.cc:1031] [roots] Level summary: base level 6 files[4 0 0 0 0 0 1] max score 1.00\n\
+            3 [db_impl.cc:1031] [default] Level summary: no files\n";
+        tail.read(lines.as_bytes(), &mut totals);
+        assert_eq!(tail.levels(), Some(&[3, 0, 0, 0, 0, 4, 14][..]));
+        let line = "4 [compaction_job.cc:1238] [default] compacted to: base level 5 \
+                    files[0 0 0 0 0 4 14] max score 0.08, MB/sec: 1.0\n";
+        tail.read(line.as_bytes(), &mut totals);
+        assert_eq!(tail.levels(), Some(&[0, 0, 0, 0, 0, 4, 14][..]));
     }
 
     #[test]

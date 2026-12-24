@@ -9,6 +9,7 @@
 //! lignin-bench latency [options]      the commit of a block at a pace, on each engine
 //! lignin-bench latency-table REPORT.. the rows of latency reports, and their ranges
 //! lignin-bench score REPORT...        the rows of reports scored against the plan's table
+//! lignin-bench age --steps N [options] age a kept database of each engine named
 //! lignin-bench pair [options]         two engines in turns, for a machine that is shared
 //! lignin-bench pair-table SITTING...  the rows of sittings, from their raw turns
 //! lignin-bench repeats REPORT...      the rows of whole runs of both engines, made several times
@@ -48,9 +49,10 @@
 //! `point_query_proof`, `references_proof`), the drop rule fixed before
 //! the sitting (`--drop-load`, the most load a CPU, `--drop-steal`, and
 //! `--drop-group cold` where the state is claimed to be in memory),
-//! `--between N`, the creates that each engine commits before every group of
-//! reads, so that the reads see the files of more than one moment, with
-//! `--rewarm N`, the warm-up reads after them (default 2,000),
+//! `--between N`, the steps by which each engine ages its state before every
+//! group of reads, a flush behind them, so that the reads see every number of
+//! files in RocksDB's level 0, with `--rewarm N`, the warm-up reads after
+//! them (default 2,000),
 //! `--wrap "COMMAND ARGS"`, which each engine's process is started under
 //! (a memory limit, a list of CPUs), and `--binary ENGINE=PATH`, another
 //! build for one engine. See [`pair`]. `pair-table` takes `--pool`, which
@@ -76,7 +78,7 @@ use crate::workload::drive::{Index, Sizes};
 
 const USAGE: &str = "usage: lignin-bench run [options] | reads [options] | writes [options] | \
                      table REPORT | compare FIRST SECOND [--tolerance F] | latency [options] | \
-                     latency-table REPORT... | score REPORT... | pair [options] | \
+                     latency-table REPORT... | score REPORT... | age --steps N [options] | pair [options] | \
                      pair-table SITTING... | repeats [--times] REPORT... | turns [options]";
 
 /// Runs the command with `args` (the program name excluded) and returns
@@ -122,6 +124,18 @@ pub fn main_with(args: &[String]) -> Result<String, BenchError> {
                 out.push('\n');
             }
             Ok(out)
+        }
+        "age" => {
+            let at = rest.iter().position(|arg| arg == "--steps");
+            let steps = at.and_then(|at| rest.get(at + 1)).ok_or_else(usage)?;
+            let steps = parse_number("--steps", steps)?;
+            // It makes no writes but those of the run.
+            let none = ["--creates", "0", "--updates", "0", "--deletes", "0"].map(str::to_string);
+            let given = (rest.iter().enumerate())
+                .filter(|(index, _)| at.is_none_or(|at| *index != at && *index != at + 1))
+                .map(|(_, arg)| arg.clone());
+            let options: Vec<String> = none.into_iter().chain(given).collect();
+            super::age(&parse_run(&options)?.0, steps)
         }
         "pair" => {
             let (request, out) = parse_pair(rest)?;
@@ -299,7 +313,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         .to_string();
     let (mut plan, mut drop_rule) = (Vec::<Plan>::new(), DropRule::default());
     let mut between = Between {
-        creates: 0,
+        steps: 0,
         reads: 2_000,
     };
     let (mut binaries, mut wrap, mut out) = ([own.clone(), own], Vec::new(), None);
@@ -322,7 +336,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
                 "cold" => drop_rule.warm = true,
                 _ => return refused(format!("--drop-group takes cold, not {value:?}")),
             },
-            "--between" => between.creates = parse_number(&flag, &value)?,
+            "--between" => between.steps = parse_number(&flag, &value)?,
             "--rewarm" => between.reads = parse_number(&flag, &value)?,
             "--drop-load" => drop_rule.load_per_cpu = Some(parse_number(&flag, &value)?),
             "--drop-steal" => drop_rule.steal = Some(parse_number(&flag, &value)?),
@@ -355,31 +369,22 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         // The reads ask for any document of the load.
         return refused("a plan reads before it deletes".to_string());
     }
-    if !between.creates.is_multiple_of(20) {
-        return refused("--between: a whole number of blocks of 20 creates".to_string());
-    }
-    let writes = |phase: &Plan| {
-        pair::is_beside(&phase.phase) || (between.creates > 0 && pair::is_read(&phase.phase))
-    };
+    let beside = |phase: &Plan| pair::is_beside(&phase.phase);
     let changed = plan.iter().position(|phase| phase.phase == "update");
     if changed
         .or(deletes)
-        .is_some_and(|at| plan[at..].iter().any(writes))
+        .is_some_and(|at| plan[at..].iter().any(beside))
     {
-        // A writer beside them or between their groups makes the stream's
-        // next creates.
-        return refused("reads with creates come before the updates and deletes".to_string());
+        // The writer beside them makes the stream's next creates.
+        return refused("reads beside commits come before the updates and deletes".to_string());
     }
-    let creates_beside: u64 = (plan.iter())
-        .filter(|phase| writes(phase))
-        .map(|phase| {
-            let beside = if pair::is_beside(&phase.phase) {
-                phase.units * 20 * 2
-            } else {
-                0
-            };
-            (beside + between.creates) * phase.groups as u64
-        })
+    let changes = |phase: &Plan| matches!(phase.phase.as_str(), "update" | "delete");
+    if between.steps > 0 && plan.iter().any(changes) {
+        // They ask for documents of the load, some of which the steps delete.
+        return refused("a plan with --between has no updates and no deletes".to_string());
+    }
+    let creates_beside: u64 = (plan.iter().filter(|phase| beside(phase)))
+        .map(|phase| phase.units * 20 * 2 * phase.groups as u64)
         .sum();
     let mut last = 0;
     for (at, (name, option)) in WRITES.iter().enumerate() {
@@ -918,12 +923,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            (with_creates.between.creates, with_creates.between.reads),
+            (with_creates.between.steps, with_creates.between.reads),
             (40, 7)
         );
-        // Four times 40 between the groups, 80 beside, and 40 of the phase.
+        // 80 beside the reads, and 40 of the phase.
         let (creating, _) = parse_run(&with_creates.commands[0][2..]).unwrap();
-        assert_eq!(creating.settings.measured_creates, 160 + 80 + 40);
+        assert_eq!(creating.settings.measured_creates, 80 + 40);
         // Two turns of a group are an engine's.
         assert_eq!(options.settings.churn, 80);
         assert_eq!(options.settings.copies, Some(PathBuf::from("/c")));
@@ -968,15 +973,11 @@ mod tests {
             ),
             (
                 "--out s --plan update:20:1 --plan beside_point_get:1:1",
-                "reads with creates come before the updates and deletes",
+                "reads beside commits come before the updates and deletes",
             ),
             (
-                "--out s --between 20 --plan update:20:1 --plan point_get:1:1",
-                "reads with creates come before the updates and deletes",
-            ),
-            (
-                "--out s --between 30 --plan point_get:1:1",
-                "--between: a whole number of blocks of 20 creates",
+                "--out s --between 20 --plan point_get:1:1 --plan update:20:1",
+                "a plan with --between has no updates and no deletes",
             ),
             (
                 "--out s --drop-group cold --plan cold_point_get:1:1",

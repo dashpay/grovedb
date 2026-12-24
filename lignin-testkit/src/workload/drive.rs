@@ -370,11 +370,12 @@ impl Documents {
 
     /// The query for one document by id.
     pub fn point_query(&self, seed: u64, index: u64) -> Query {
-        build::select(
-            &self.primary_path(seed),
-            vec![QueryItem::Key(self.document_id(seed, index).to_vec())],
-            None,
-        )
+        self.id_query(seed, self.document_id(seed, index).to_vec())
+    }
+
+    /// The query for the document with the id `id`.
+    pub fn id_query(&self, seed: u64, id: Vec<u8>) -> Query {
+        build::select(&self.primary_path(seed), vec![QueryItem::Key(id)], None)
     }
 
     /// The query for up to `limit` documents of one owner, read through the
@@ -417,6 +418,19 @@ impl Documents {
 
     fn creation_epoch(&self, index: u64) -> u16 {
         epoch_of_block(1 + index / u64::from(self.transitions_per_block))
+    }
+
+    /// The elements that the create of the `index`-th document stores: the
+    /// document's and its reference's.
+    pub fn elements(&self, seed: u64, index: u64) -> (Element, Element) {
+        let owner = identity_id(seed, self.owner_of(seed, index));
+        let flags = storage_flags(self.creation_epoch(index), Some(&owner));
+        let body = self.body(seed, DOMAIN_DOCUMENT_BODY, index);
+        let (reference, max_hop, reference_flags) = self.index_reference(seed, index);
+        (
+            Element::new_item_with_flags(body, flags),
+            Element::Reference(reference, max_hop, reference_flags),
+        )
     }
 
     fn index_reference(

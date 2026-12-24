@@ -144,6 +144,13 @@ pub trait Engine: Sized {
         Ok(Vec::new())
     }
 
+    /// How many files each level of the engine holds of the nodes of every
+    /// Merk, for an engine that has levels: what a read costs it depends on
+    /// how many files lie in the first.
+    fn levels(&mut self) -> Result<Option<Vec<u64>>, BenchError> {
+        Ok(None)
+    }
+
     /// What the engine's files hold now, live and in all, for an engine
     /// that counts it: read at the start and at the end of a write phase,
     /// outside every timed region.

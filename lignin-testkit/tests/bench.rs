@@ -1143,7 +1143,7 @@ fn a_sitting_takes_both_engines_in_turns() {
     .unwrap();
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
         .args(args(format!(
-            "pair {sizes} --between 20 --rewarm 3 --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
+            "pair {sizes} --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
              --every-ms 30 --scratch {} --out {}",
             scratch.display(),
             out.display()
@@ -1203,6 +1203,96 @@ fn a_sitting_takes_both_engines_in_turns() {
         !scratch.join("rocksdb-writes").exists(),
         "each copy is removed"
     );
+}
+
+/// Ages a small kept state with either index on both engines and sits reads
+/// over it that step through the files in RocksDB's level 0. The reads ask
+/// for what lives after the steps, which the check of the answers holds
+/// both engines to.
+#[cfg(grovedb_engine_seam)]
+fn an_aged_state_is_read_at_every_count_of_files(index: &str, phase: &str) {
+    use lignin_testkit::bench::pair::Sitting;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
+    let args =
+        |line: String| -> Vec<String> { line.split_whitespace().map(str::to_string).collect() };
+    let state = format!(
+        "--seed 3 --documents 1000 --owners 5 --index {index} --scratch {}",
+        scratch.display()
+    );
+    cli::main_with(&args(format!(
+        "run --engine rocksdb --engine lignindb --keep --creates 0 --updates 0 --deletes 0 \
+         --point-reads 1 --reference-reads 1 --warmup-reads 3 --cold-reads 0 --checkpoints 0 \
+         --reopens 0 {state} --out {}",
+        dir.path().join("load.json").display(),
+    )))
+    .unwrap();
+    // In two parts, the second of which goes on from the note of the first.
+    let age = |steps: u64| {
+        let line = format!("age --engine rocksdb --engine lignindb --steps {steps} {state}");
+        let said = cli::main_with(&args(line)).unwrap();
+        let roots: Vec<String> = (said.lines())
+            .map(|line| line.split("root hash ").nth(1).unwrap()[..64].to_string())
+            .collect();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0], roots[1], "{said}");
+        said
+    };
+    age(150);
+    let said = age(250);
+    assert!(
+        said.contains("rocksdb: 400 steps since the load, 1000 documents live"),
+        "{said}"
+    );
+    assert!(said.contains("files by level ["), "{said}");
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
+        .args(args(format!(
+            "pair {state} --warmup-reads 3 --between 40 --rewarm 3 --plan {phase}:2:5 --out {}",
+            out.display()
+        )))
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let sitting: Sitting = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let files: Vec<u64> = (sitting.turns.iter())
+        .filter(|turn| turn.engine == "rocksdb" && turn.place < 2)
+        .map(|turn| turn.levels.as_ref().unwrap()[0])
+        .collect();
+    assert_eq!(files.len(), 5);
+    assert!(
+        files.windows(2).all(|two| two[1] == (two[0] + 1) % 4),
+        "{files:?}"
+    );
+    let printed = String::from_utf8(ran.stdout).unwrap();
+    assert!(
+        printed.contains("files in level 0 of rocksdb: {0, 1, 2, 3}"),
+        "{printed}"
+    );
+    assert!(printed.contains("wall median"), "{printed}");
+    // A database that an ageing left in its middle is not read.
+    std::fs::write(scratch.join("rocksdb.aged"), "aging from 400 by 20\n").unwrap();
+    let again = args(format!(
+        "reads --engine rocksdb --creates 0 --updates 0 --deletes 0 {state}"
+    ));
+    let refused = cli::main_with(&again).unwrap_err().to_string();
+    assert!(refused.contains("in the middle of an ageing"), "{refused}");
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn an_aged_state_by_owner_is_read_at_every_count_of_files() {
+    an_aged_state_is_read_at_every_count_of_files("owner", "owner_query");
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn an_aged_state_by_time_is_read_at_every_count_of_files() {
+    an_aged_state_is_read_at_every_count_of_files("owner-created", "dated_query");
 }
 
 /// Loads a small state with the index `index` on both engines and sits

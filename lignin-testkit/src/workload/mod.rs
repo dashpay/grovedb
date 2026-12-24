@@ -55,6 +55,7 @@
 //! operation of GroveDB as produced or as left out, with the reason.
 
 pub mod adversarial;
+pub mod aging;
 pub mod apply;
 pub mod coverage;
 pub mod drive;
