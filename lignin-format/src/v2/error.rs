@@ -66,6 +66,9 @@ pub enum Error {
     /// The page has no room for what was given to its builder. Nothing was
     /// added.
     PageFull,
+    /// A record of the journal or of the manifest, or an entry of a group
+    /// of the log, is not valid or cannot be written.
+    Body(Fault),
     /// The bytes are not the file header or the framed record they were
     /// read as: they are cut, begin with another magic, fail their
     /// checksum, or state a length that no record has.
@@ -177,6 +180,11 @@ pub enum Fault {
     Cycle,
     /// Two entries of one value page have the same identity.
     Duplicate,
+    /// The first byte of a record or of an entry is no kind that its file
+    /// has.
+    RecordKind,
+    /// A field that holds a commit version holds none.
+    NoVersion,
 }
 
 impl fmt::Display for Error {
@@ -202,6 +210,7 @@ impl fmt::Display for Error {
             Self::Page(fault) => write!(f, "page: {fault}"),
             Self::Record { at, fault } => write!(f, "record {at}: {fault}"),
             Self::PageFull => write!(f, "the page has no room for it"),
+            Self::Body(fault) => write!(f, "record: {fault}"),
             Self::Frame(error) => write!(f, "{error}"),
             Self::OldStore => write!(
                 f,
@@ -252,6 +261,8 @@ impl fmt::Display for Fault {
             Self::SelfLink => "a page names itself as its neighbour",
             Self::Cycle => "the links of the page lead back to a record already passed",
             Self::Duplicate => "two entries of the page have one identity",
+            Self::RecordKind => "the first byte is no kind of record or entry of the file",
+            Self::NoVersion => "a field holds no commit version",
         })
     }
 }
@@ -266,7 +277,7 @@ mod tests {
         FormatError,
     };
 
-    const FAULTS: [Fault; 30] = [
+    const FAULTS: [Fault; 32] = [
         Fault::Empty,
         Fault::TooMany,
         Fault::Reserved,
@@ -297,6 +308,8 @@ mod tests {
         Fault::SelfLink,
         Fault::Cycle,
         Fault::Duplicate,
+        Fault::RecordKind,
+        Fault::NoVersion,
     ];
 
     /// The position of a fault in [`FAULTS`]: a fault that is added has to
@@ -333,6 +346,8 @@ mod tests {
             Fault::SelfLink => 27,
             Fault::Cycle => 28,
             Fault::Duplicate => 29,
+            Fault::RecordKind => 30,
+            Fault::NoVersion => 31,
         }
     }
 
@@ -351,11 +366,15 @@ mod tests {
             // A fault of a page and a fault of a record say which it is.
             let of_page = Error::Page(fault).to_string();
             let of_record = Error::Record { at: 9, fault }.to_string();
+            let of_body = Error::Body(fault).to_string();
             one_line(&of_page);
             one_line(&of_record);
+            one_line(&of_body);
             assert!(of_page.contains(&fault.to_string()));
             assert!(of_record.contains(&fault.to_string()) && of_record.contains('9'));
+            assert!(of_body.contains(&fault.to_string()));
             assert_ne!(of_page, of_record);
+            assert_ne!(of_page, of_body);
         }
         let errors = [
             Error::PageLength { len: 4095 },

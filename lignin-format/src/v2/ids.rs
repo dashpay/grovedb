@@ -350,6 +350,54 @@ forty_bits!(
     "generation#"
 );
 
+/// The identity counter: the largest identity that was given to a node,
+/// or zero where none was given.
+///
+/// Five bytes. It is in every group of the log and in every write-back
+/// record, so that no identity which a durable record or image names is
+/// given again.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Counter(u64);
+
+impl Counter {
+    /// Bytes the counter takes on disk.
+    pub const ENCODED_LEN: usize = Identity::ENCODED_LEN;
+    /// The counter of a store in which no node was given an identity.
+    pub const NONE: Self = Self(0);
+
+    /// The counter that stands at `identity`.
+    pub const fn at(identity: Identity) -> Self {
+        Self(identity.get())
+    }
+
+    /// The largest identity that was given, or `None` where none was.
+    pub const fn last(self) -> Option<Identity> {
+        Identity::new(self.0)
+    }
+
+    /// The identity the next node is given, with the counter that stands
+    /// at it, or `None` once the last identity was given.
+    pub const fn next(self) -> Option<(Identity, Self)> {
+        match Identity::new(self.0 + 1) {
+            Some(identity) => Some((identity, Self(self.0 + 1))),
+            None => None,
+        }
+    }
+
+    /// The bytes written to disk.
+    pub const fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let wide = self.0.to_le_bytes();
+        [wide[0], wide[1], wide[2], wide[3], wide[4]]
+    }
+
+    /// Reads a counter. Every bit pattern is one.
+    pub const fn decode(bytes: [u8; Self::ENCODED_LEN]) -> Self {
+        Self(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], 0, 0, 0,
+        ]))
+    }
+}
+
 /// The number of a hand-over: each write-back that is made durable makes
 /// the next epoch.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -561,6 +609,28 @@ mod tests {
         assert_eq!(format!("{identity:?} {identity}"), "node#12 12");
         assert_eq!(format!("{generation:?} {generation}"), "generation#34 34");
         assert!(Identity::MIN < identity);
+    }
+
+    #[test]
+    fn the_counter_gives_each_identity_once_and_ends_at_the_last() {
+        assert_eq!(Counter::NONE.last(), None);
+        assert_eq!(Counter::NONE.encode(), [0; 5]);
+        let (first, counter) = Counter::NONE.next().expect("an identity");
+        assert_eq!(
+            (first, counter),
+            (Identity::MIN, Counter::at(Identity::MIN))
+        );
+        assert_eq!(counter.last(), Some(Identity::MIN));
+        let (second, later) = counter.next().expect("an identity");
+        assert_eq!(second.get(), 2);
+        assert!(later > counter);
+        assert_eq!(Counter::decode(later.encode()), later);
+        // The last identity is given, and none after it.
+        let before_last = Counter::decode([0xFE, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let (last, full) = before_last.next().expect("the last identity");
+        assert_eq!((last, full), (Identity::MAX, Counter::at(Identity::MAX)));
+        assert_eq!(full.next(), None);
+        assert_eq!(Counter::decode([0xFF; 5]), full);
     }
 
     #[test]
