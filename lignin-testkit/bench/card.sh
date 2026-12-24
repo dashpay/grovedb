@@ -87,7 +87,7 @@ tables() {
     for name in warm after warm-512 after-512 cold larger larger-control beside; do
         for shape in 0 1 2 3 4 5; do
             [ -s "$out/$name-$shape.json" ] || continue
-            [ "$name-$shape" = larger-0 ] && echo "limit 384 MiB, the state 2.7 times that; at 256 RocksDB is killed: it keeps 128 MiB of flushed writes beside the 64 it fills"
+            [ "$name-$shape" = larger-0 ] && echo "limit 512 MiB, the state about twice that; at 384 RocksDB is killed: it keeps 128 MiB of flushed writes beside the 64 it fills"
             case $name in
                 warm) "$bin" pair-table --scored "wall median,$counts" "$out/$name-$shape.json" ;;
                 after) "$bin" pair-table --scored "$counts" "$out/$name-$shape.json" ;;
@@ -179,9 +179,9 @@ case $mode in
         # A database that was just opened has written nothing yet, so here a flush follows the steps.
         # RocksDB's process grows with every opening, and a cold read finds nothing in memory anyway.
         queries cold 1G "$out/copies" cold_ 24 "6 6 4 6 4 4 6 6 4 6 4 4" --between 1500 --rewarm 0
-        # RocksDB keeps 128 MiB of what it has flushed for its transactions, and does not run in less.
-        small=(--set cache_mb=192 --between 1500 --unflushed --rewarm 60)
-        queries larger 384M "$out/copies" "" 48 "$few" "${small[@]}"
+        # RocksDB keeps 128 MiB of what it has flushed for its transactions, and was killed at 384.
+        small=(--between 1500 --unflushed --rewarm 60)
+        queries larger 512M "$out/copies" "" 48 "$few" "${small[@]}"
         # What the machine takes back by itself: of two shapes, one document and an owner's.
         shapes="0 4" queries larger-control 4G "$out/copies" "" 48 "$few" "${small[@]}"
         # The size of the state by time after its load, three times; aged, it is in every sitting above.
