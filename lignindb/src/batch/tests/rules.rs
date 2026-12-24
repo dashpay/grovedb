@@ -1312,6 +1312,13 @@ fn the_outcomes_are_in_the_order_a_storage_batch_is_charged_in() {
     units.dedup();
     assert_eq!(units.len(), 8);
     assert_eq!(resolved.units().collect::<Vec<_>>(), units);
+    // And the batch is handed to a transaction with its keys in the
+    // order that holds each of them to be written once.
+    resolved.with_batch(|batch| {
+        assert_eq!(batch.records.len(), 12);
+        assert_eq!(batch.merks.len(), 2);
+        assert!(crate::txn::once_by_order(batch));
+    });
 
     // What each call attached is reached in the same order.
     let tags: Vec<i32> = resolved.outcomes().map(|outcome| *outcome.tag).collect();

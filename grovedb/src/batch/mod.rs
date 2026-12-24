@@ -8070,8 +8070,8 @@ impl<E: Engine> GroveDb<E> {
         // namespaces are no-ops, so the sweep is safe.)
         for primary_path in &cidx_primary_delete_paths {
             let cidx_subtree_path: SubtreePath<Vec<u8>> = primary_path.as_slice().into();
-            let primary_prefix =
-                grovedb_storage::prefix::build_prefix(cidx_subtree_path).unwrap_add_cost(&mut cost);
+            let primary_prefix = grovedb_storage::prefix::build_prefix(cidx_subtree_path.clone())
+                .unwrap_add_cost(&mut cost);
             for axis in [
                 grovedb_element::indexed::IndexAxis::Count,
                 grovedb_element::indexed::IndexAxis::Sum,
@@ -8082,7 +8082,12 @@ impl<E: Engine> GroveDb<E> {
                         .unwrap_add_cost(&mut cost);
                 let secondary_storage = self
                     .db
-                    .subtree_by_prefix(secondary_prefix, Some(&storage_batch), tx.as_ref())
+                    .subtree_by_prefix_under(
+                        cidx_subtree_path.clone(),
+                        secondary_prefix,
+                        Some(&storage_batch),
+                        tx.as_ref(),
+                    )
                     .unwrap_add_cost(&mut cost);
                 cost_return_on_error!(
                     &mut cost,
@@ -8940,8 +8945,8 @@ impl<E: Engine> GroveDb<E> {
         // three axes.
         for primary_path in &cidx_primary_delete_paths {
             let cidx_subtree_path: SubtreePath<Vec<u8>> = primary_path.as_slice().into();
-            let primary_prefix =
-                grovedb_storage::prefix::build_prefix(cidx_subtree_path).unwrap_add_cost(&mut cost);
+            let primary_prefix = grovedb_storage::prefix::build_prefix(cidx_subtree_path.clone())
+                .unwrap_add_cost(&mut cost);
             for axis in [
                 grovedb_element::indexed::IndexAxis::Count,
                 grovedb_element::indexed::IndexAxis::Sum,
@@ -8952,7 +8957,12 @@ impl<E: Engine> GroveDb<E> {
                         .unwrap_add_cost(&mut cost);
                 let secondary_storage = self
                     .db
-                    .subtree_by_prefix(secondary_prefix, Some(&storage_batch), tx.as_ref())
+                    .subtree_by_prefix_under(
+                        cidx_subtree_path.clone(),
+                        secondary_prefix,
+                        Some(&storage_batch),
+                        tx.as_ref(),
+                    )
                     .unwrap_add_cost(&mut cost);
                 cost_return_on_error!(
                     &mut cost,

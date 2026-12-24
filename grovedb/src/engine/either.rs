@@ -1485,6 +1485,57 @@ impl Engine for EitherEngine {
         }
     }
 
+    fn subtree_by_prefix_under<'a, 'b, B>(
+        &'a self,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+        batch: Option<&'a EitherBatch>,
+        transaction: &'a EitherTransaction<'_>,
+    ) -> CostContext<Self::Subtree<'a>>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        match (&self.held, transaction) {
+            (OneOf::RocksDb(engine), OneOf::RocksDb(own)) => engine
+                .subtree_by_prefix_under(
+                    path,
+                    prefix,
+                    batch.map(|batch| &self.its_batch(batch).rocksdb),
+                    own,
+                )
+                .map(OneOf::RocksDb),
+            (OneOf::Lignin(engine), OneOf::Lignin(own)) => engine
+                .subtree_by_prefix_under(
+                    path,
+                    prefix,
+                    batch.map(|batch| &self.its_batch(batch).lignin),
+                    own,
+                )
+                .map(OneOf::Lignin),
+            _ => self.no_handle_on(),
+        }
+    }
+
+    fn immediate_subtree_by_prefix_under<'a, 'b, B>(
+        &'a self,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+        transaction: &'a EitherTransaction<'_>,
+    ) -> CostContext<Self::ImmediateSubtree<'a>>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        match (&self.held, transaction) {
+            (OneOf::RocksDb(engine), OneOf::RocksDb(own)) => engine
+                .immediate_subtree_by_prefix_under(path, prefix, own)
+                .map(OneOf::RocksDb),
+            (OneOf::Lignin(engine), OneOf::Lignin(own)) => engine
+                .immediate_subtree_by_prefix_under(path, prefix, own)
+                .map(OneOf::Lignin),
+            _ => self.no_handle_on(),
+        }
+    }
+
     fn immediate_subtree_by_prefix<'a>(
         &'a self,
         prefix: SubtreePrefix,
@@ -1603,6 +1654,24 @@ impl Engine for EitherEngine {
                 OneOf::RocksDb(RocksDbEngine::retarget_cursor(cursor, prefix))
             }
             OneOf::Lignin(cursor) => OneOf::Lignin(LigninEngine::retarget_cursor(cursor, prefix)),
+        }
+    }
+
+    fn retarget_cursor_under<'db, 'b, B>(
+        cursor: SubtreeCursor<'db, Self>,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+    ) -> SubtreeCursor<'db, Self>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        match cursor {
+            OneOf::RocksDb(cursor) => {
+                OneOf::RocksDb(RocksDbEngine::retarget_cursor_under(cursor, path, prefix))
+            }
+            OneOf::Lignin(cursor) => {
+                OneOf::Lignin(LigninEngine::retarget_cursor_under(cursor, path, prefix))
+            }
         }
     }
 

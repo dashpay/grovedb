@@ -76,6 +76,16 @@ pub(super) struct Stops {
     caught_up: Vec<Host>,
 }
 
+impl Stops {
+    /// Whether the group says nothing of stop points.
+    pub(super) fn says_nothing(&self) -> bool {
+        self.stopping.is_empty()
+            && self.behind.is_empty()
+            && self.carried.is_empty()
+            && self.caught_up.is_empty()
+    }
+}
+
 /// The prefix of the subtree at `path`.
 fn prefix_of(path: &[Vec<u8>]) -> [u8; 32] {
     let segments: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();

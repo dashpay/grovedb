@@ -67,7 +67,7 @@ fn walk_offset_path<E: Engine>(
     let mut cost = Default::default();
     for depth in from..path.len() {
         let prefix = build_prefix(path[..depth].into()).unwrap_add_cost(&mut cost);
-        view = E::retarget_cursor(view, prefix);
+        view = E::retarget_cursor_under(view, path[..depth].into(), prefix);
         let value = cost_return_on_error!(
             &mut cost,
             read_value_from_view(&mut view, path[depth]).map_err(Error::MerkError)
@@ -187,8 +187,8 @@ pub(super) fn read_local_count_page<'db, E: Engine>(
     if let Some(hook) = test_hooks::AFTER_HOST_ELEMENT.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
-    let host_prefix = build_prefix(subtree_path).unwrap_add_cost(&mut cost);
-    let view = E::retarget_cursor(view, host_prefix);
+    let host_prefix = build_prefix(subtree_path.clone()).unwrap_add_cost(&mut cost);
+    let view = E::retarget_cursor_under(view, subtree_path, host_prefix);
     // A cursor that could not be pointed at the host shows no record, as
     // the cursor of an empty host does.
     cost_return_on_error_no_add!(cost, view.status().map_err(Error::StorageError));

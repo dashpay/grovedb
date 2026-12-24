@@ -12,7 +12,10 @@ use super::{
     store::{Db, Outcome, Rng},
     *,
 };
-use crate::txn::txn::Sealed;
+use crate::txn::{
+    check::{check, check_by_set, once_by_order},
+    txn::Sealed,
+};
 
 const HASH: Hash = [7; 32];
 
@@ -888,6 +891,269 @@ fn a_scope_holds_what_it_wrote_until_it_ends() {
     world.check(&tx);
     assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
     world.check_committed();
+}
+
+/// The keys of a batch are held to be written once each by their order
+/// where they are in order, and by a set of them otherwise
+/// (`transactions.md`, "What is checked of a batch"). Which of the two
+/// holds them is told here batch by batch: the order holds a batch as a
+/// staged batch hands it over, and no batch that changes that order or
+/// writes a key twice.
+#[test]
+fn the_order_of_its_keys_holds_a_batch_only_where_they_are_in_order() {
+    let nodes = |keys: &[&'static [u8]]| -> Vec<NodePut<'static>> {
+        let put = |key: &&'static [u8]| node(key, ValuePut::Value(b"v"));
+        keys.iter().map(put).collect()
+    };
+    let (a_c, c_a, a_a) = (
+        nodes(&[b"a", b"c"]),
+        nodes(&[b"c", b"a"]),
+        nodes(&[b"a", b"a"]),
+    );
+    fn removed<'a>(merk: MerkWrite<'a>, removed: &'a [&'a [u8]]) -> MerkWrite<'a> {
+        MerkWrite { removed, ..merk }
+    }
+    let record = |column: Column, name: u8, key: &'static [u8]| {
+        RecordWrite::put(column, model::subtree(name), key, b"v")
+    };
+    let gone = |column: Column, name: u8, key: &'static [u8]| {
+        RecordWrite::delete(column, model::subtree(name), key)
+    };
+    // As a staged batch hands its records over: by column in the order
+    // meta, aux, roots, data, by subtree, and by key.
+    let in_order = [
+        record(Column::Meta, 1, b"b"),
+        gone(Column::Meta, 1, b"c"),
+        record(Column::Meta, 2, b"a"),
+        record(Column::Aux, 1, b"a"),
+        gone(Column::Roots, 1, b"a"),
+        record(Column::Data, 3, b"a"),
+        record(Column::Data, 3, b"b"),
+    ];
+    let merks_in_order = [
+        removed(merk(1, &a_c, RootPut::Keep), &[b"b", b"d"]),
+        merk(2, &a_c, RootPut::Keep),
+    ];
+    let whole = Batch {
+        records: &in_order,
+        merks: &merks_in_order,
+        ..Batch::default()
+    };
+    assert!(once_by_order(&whole));
+    assert!(once_by_order(&Batch::default()));
+    // A removal of a range writes no key, wherever it stands.
+    let range = RecordWrite::DeleteRange {
+        unit: model::unit(Column::Meta, 1),
+        start: b"a",
+        end: None,
+    };
+    assert!(once_by_order(&records(&[in_order[3], range, in_order[4]])));
+
+    let held_to_the_set: Vec<(&str, Vec<MerkWrite<'_>>, Vec<RecordWrite<'_>>)> = vec![
+        (
+            "nodes that are not in order",
+            vec![merk(1, &c_a, RootPut::Keep)],
+            vec![],
+        ),
+        ("a node twice", vec![merk(1, &a_a, RootPut::Keep)], vec![]),
+        (
+            "removed keys that are not in order",
+            vec![removed(merk(1, &[], RootPut::Keep), &[b"d", b"b"])],
+            vec![],
+        ),
+        (
+            "a removed key twice",
+            vec![removed(merk(1, &[], RootPut::Keep), &[b"b", b"b"])],
+            vec![],
+        ),
+        (
+            "a key that is put and removed",
+            vec![removed(merk(1, &a_c, RootPut::Keep), &[b"b", b"c"])],
+            vec![],
+        ),
+        (
+            "Merks that are not in order",
+            vec![merk(2, &a_c, RootPut::Keep), merk(1, &a_c, RootPut::Keep)],
+            vec![],
+        ),
+        (
+            "a Merk twice",
+            vec![merk(1, &a_c, RootPut::Keep), merk(1, &[], RootPut::Keep)],
+            vec![],
+        ),
+        ("a record twice", vec![], vec![in_order[0], in_order[0]]),
+        (
+            "a record put and removed",
+            vec![],
+            vec![in_order[1], record(Column::Meta, 1, b"c")],
+        ),
+        (
+            "keys that are not in order",
+            vec![],
+            vec![in_order[1], in_order[0]],
+        ),
+        (
+            "subtrees that are not in order",
+            vec![],
+            vec![in_order[2], in_order[0]],
+        ),
+        (
+            "columns that are not in order",
+            vec![],
+            vec![in_order[3], in_order[0]],
+        ),
+        (
+            "the data column before another",
+            vec![],
+            vec![in_order[5], in_order[4]],
+        ),
+        (
+            "a record among the nodes of a Merk of the batch",
+            vec![merk(3, &a_c, RootPut::Keep)],
+            vec![record(Column::Data, 3, b"b")],
+        ),
+    ];
+    for (told, merks, records) in &held_to_the_set {
+        let batch = Batch {
+            records,
+            merks,
+            ..Batch::default()
+        };
+        assert!(!once_by_order(&batch), "{told}");
+        // Held to the set, it is refused or taken as it was.
+        assert_eq!(check(&batch, true), check_by_set(&batch, true), "{told}");
+        assert_eq!(check(&batch, false), check_by_set(&batch, false), "{told}");
+    }
+    // A record of a subtree that the batch holds no change set of stands
+    // beside the Merks in the order of the records.
+    let beside = Batch {
+        records: &[record(Column::Data, 3, b"b")],
+        merks: &merks_in_order,
+        ..Batch::default()
+    };
+    assert!(once_by_order(&beside));
+}
+
+/// A batch is refused with the same error, or taken, whether its keys
+/// are held by their order or by the set: batches of a few Merks and
+/// records over a few keys, as a staged batch hands them over, with two
+/// of their writes exchanged, and with a write made twice.
+#[test]
+fn a_batch_is_checked_alike_by_the_order_of_its_keys_and_by_the_set() {
+    const KEYS: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", &[b'k'; 300]];
+    type Keys = Vec<&'static [u8]>;
+    let columns = [Column::Meta, Column::Aux, Column::Roots, Column::Data];
+    let mut rng = Rng::new(0x0de5);
+    let (mut by_order, mut by_set, mut twice, mut refused_otherwise) = (0, 0, 0, 0);
+    for round in 0..20_000 {
+        // The keys of each list, in order and each once.
+        let some = |rng: &mut Rng, most: usize| -> Vec<&'static [u8]> {
+            let mut keys: Vec<&'static [u8]> = (KEYS.iter().copied())
+                .filter(|_| rng.below(6) < most)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        // Three Merks at most, of the subtrees 1 to 3, each with the keys
+        // it puts and those it removes, no key among both.
+        let mut lists: Vec<(u8, Keys, Keys)> = Vec::new();
+        for name in 1..=3u8 {
+            if rng.below(2) == 0 {
+                continue;
+            }
+            let put = some(&mut rng, 3);
+            let mut removed = some(&mut rng, 2);
+            removed.retain(|key| !put.contains(key));
+            lists.push((name, put, removed));
+        }
+        // Records of the subtrees 4 to 6 in every column, and of the
+        // subtrees 1 to 3 in every column but the data column.
+        let mut written: Vec<RecordWrite<'static>> = Vec::new();
+        for column in columns {
+            for name in 1..=6u8 {
+                if column == Column::Data && name <= 3 {
+                    continue;
+                }
+                for key in some(&mut rng, 1) {
+                    let subtree = model::subtree(name);
+                    written.push(match rng.below(2) {
+                        0 => RecordWrite::put(column, subtree, key, b"v"),
+                        _ => RecordWrite::delete(column, subtree, key),
+                    });
+                }
+            }
+        }
+        // One round in three is left as it is; in one, two writes of a
+        // list change places; and in one, a write is made twice, or a
+        // record is put among the nodes of a Merk.
+        let change = round % 3;
+        let pick = rng.next() as usize;
+        match change {
+            1 => {
+                if written.len() > 1 {
+                    let at = pick % (written.len() - 1);
+                    written.swap(at, at + 1);
+                } else if let Some((_, put, _)) = lists.iter_mut().find(|(_, put, _)| put.len() > 1)
+                {
+                    put.swap(0, 1);
+                } else if lists.len() > 1 {
+                    lists.swap(0, 1);
+                }
+            }
+            2 => match (pick % 4, lists.first_mut()) {
+                (0, Some((_, put, removed))) if !put.is_empty() => removed.push(put[0]),
+                (1, Some((_, put, _))) if !put.is_empty() => put.push(put[0]),
+                (2, Some((name, put, _))) if !put.is_empty() => {
+                    let among = RecordWrite::put(Column::Data, model::subtree(*name), put[0], b"v");
+                    written.push(among);
+                }
+                _ => {
+                    if let Some(again) = written.first().copied() {
+                        written.push(again);
+                    }
+                }
+            },
+            _ => {}
+        }
+        let puts: Vec<Vec<NodePut<'_>>> = (lists.iter())
+            .map(|(_, put, _)| {
+                let put = put.iter().map(|key| node(key, ValuePut::Value(b"v")));
+                put.collect()
+            })
+            .collect();
+        let merks: Vec<MerkWrite<'_>> = (lists.iter().zip(&puts))
+            .map(|((name, _, removed), puts)| MerkWrite {
+                removed,
+                ..merk(*name, puts, RootPut::Keep)
+            })
+            .collect();
+        let batch = Batch {
+            records: &written,
+            merks: &merks,
+            ..Batch::default()
+        };
+        for laid_out in [false, true] {
+            let checked = check(&batch, laid_out);
+            assert_eq!(checked, check_by_set(&batch, laid_out), "round {round}");
+            match (once_by_order(&batch), &checked) {
+                (true, checked) => {
+                    assert!(
+                        !matches!(checked, Err(BatchError::KeyTwice { .. })),
+                        "round {round}"
+                    );
+                    by_order += 1;
+                }
+                (false, Err(BatchError::KeyTwice { .. })) => twice += 1,
+                (false, Err(_)) => refused_otherwise += 1,
+                (false, Ok(())) => by_set += 1,
+            }
+        }
+        // A batch that is left as it was made is held by its order.
+        assert!(change != 0 || once_by_order(&batch), "round {round}");
+    }
+    // Each kind was made, many times over.
+    let met = [by_order, by_set, twice, refused_otherwise];
+    assert!(met.iter().all(|met| *met > 1_000), "{met:?}");
 }
 
 #[test]

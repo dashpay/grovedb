@@ -1146,6 +1146,8 @@
 mod arena;
 mod below;
 mod check;
+#[cfg(test)]
+pub(crate) use check::once_by_order;
 mod commits;
 mod cursor;
 mod error;

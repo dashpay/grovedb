@@ -72,6 +72,7 @@ mod error;
 mod gone;
 mod hosted;
 mod moved;
+mod named;
 mod over;
 pub mod reader;
 mod restore;
@@ -82,8 +83,8 @@ mod tests;
 use std::{
     path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
     },
 };
 
@@ -124,6 +125,7 @@ use lignindb::{
 
 use self::error::{failed, merk_error, not_supported, txn_error, write_error};
 pub use self::hosted::{hosted_by_element, HostedSubtree};
+pub use self::named::{Looked, LookedFor, NamesTaken};
 use super::{
     move_record, Engine, EngineBatch, SubtreeCursor, SubtreeHandle, SubtreeMove, WriteGroup,
 };
@@ -142,6 +144,9 @@ pub struct LigninEngine {
     vfs: Option<Arc<dyn Vfs>>,
     /// The switch and the counts of the reader ([`reader`]).
     reader: reader::Reader,
+    /// How many groups were applied as planned, and how many took the
+    /// looks ([`Self::names_taken`]).
+    taken: named::Taken,
 }
 
 impl LigninEngine {
@@ -180,6 +185,7 @@ impl LigninEngine {
             db,
             vfs: None,
             reader: reader::Reader::default(),
+            taken: named::Taken::default(),
         };
         engine.enter_hostless()?;
         Ok(engine)
@@ -207,6 +213,55 @@ impl LigninEngine {
         let mut engine = Self::new(Db::open(path, options).map_err(failed)?)?;
         engine.vfs = Some(options.vfs.clone());
         Ok(engine)
+    }
+
+    /// How many groups of batches this engine applied on what the
+    /// batches said of their subtrees, and how many it looked for in the
+    /// subtree directory, by the reason, since it was made
+    /// ([`NamesTaken`]; `docs/lignindb/engine.md`, "A group that names
+    /// its subtrees").
+    pub fn names_taken(&self) -> NamesTaken {
+        self.taken.counts()
+    }
+
+    /// What the one batch of a group owes the directory by what it says
+    /// of its subtrees, or why the group takes the looks ([`named`]).
+    /// With the plan, the version of the database that it was made at:
+    /// the one that was the latest when the transaction began.
+    fn plan(
+        &self,
+        transaction: &LigninTransaction<'_>,
+        parts: &[LigninSettled],
+        stops: &stopped::Stops,
+    ) -> Result<(named::Planned, u64), Looked> {
+        let mut known = transaction.known();
+        if transaction.wrote_at_once.load(Ordering::SeqCst) {
+            known.turn_off(Looked::WrittenPast);
+        }
+        known.may_plan(self.db.version().get())?;
+        #[cfg(test)]
+        if a_look_is_waited_for() {
+            return Err(Looked::Waited);
+        }
+        let [part] = parts else {
+            return Err(Looked::SeveralBatches);
+        };
+        if !stops.says_nothing() {
+            return Err(Looked::Stops);
+        }
+        #[cfg(test)]
+        if let Some(due) = IN_A_PLAN.take() {
+            beside_the_group(due);
+        }
+        let planned = named::plan(transaction.view(), part, &known)?;
+        // The plan read the directory after the version was read. A
+        // commit that was published in between is one that its reads can
+        // have met and the handles of the batch have not: the plan is
+        // given up, and the looks are made for this group and for every
+        // group of the transaction after it.
+        let made_at = self.db.version().get();
+        known.may_plan(made_at)?;
+        Ok((planned, made_at))
     }
 
     /// The file system the database is on ([`Options::vfs`]), where this
@@ -372,12 +427,24 @@ thread_local! {
     /// move begins, before the entry of its subtree is read, once.
     static BEFORE_A_WALK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// What a test has happen on its own thread while the next group is
+    /// planned for, once: after the version of the database was read for
+    /// the plan and before the plan reads the directory.
+    static IN_A_PLAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// What a test has happen on its own thread once the next group is
+    /// planned for, before the group is applied or looked for, once.
+    static AFTER_A_PLAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// A test's word that the next read of the mark of a restore that did
     /// not finish fails, on this thread.
     static MARK_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The steps that the looks of a group made on this thread, for a
     /// test that bounds them ([`look_step`]).
     static LOOK_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times the looks of a group were made on this thread, for
+    /// a test that holds a group to none ([`looks_made`]).
+    static LOOKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts a step of a look, for a test: a pair, a node or a named element
@@ -396,6 +463,14 @@ fn look_step() {
 #[cfg(test)]
 fn look_steps_taken() -> u64 {
     LOOK_STEPS.replace(0)
+}
+
+/// How many times the looks of a group were made on this thread since
+/// this was last asked: once for each application of a group that was
+/// looked for.
+#[cfg(test)]
+fn looks_made() -> u64 {
+    LOOKS_MADE.replace(0)
 }
 
 /// Whether a group that stops below an element holds that element from
@@ -483,6 +558,19 @@ fn happen(waiting: &'static std::thread::LocalKey<Waiting>, transaction: &Lignin
     if let Some(next) = next {
         beside_the_group(|| next(transaction));
     }
+}
+
+/// Whether a test of this thread has something happen inside the looks
+/// of a group, or after an application that is refused: the group it
+/// waits for takes the looks.
+#[cfg(test)]
+fn a_look_is_waited_for() -> bool {
+    let waits = |waiting: &'static std::thread::LocalKey<Waiting>| {
+        waiting.with_borrow(|waiting| !waiting.is_empty())
+    };
+    waits(&AFTER_A_LOOK)
+        || waits(&AFTER_A_REFUSAL)
+        || AFTER_ENTRY_READS.with_borrow(Option::is_some)
 }
 
 /// Counts a read of an entry by a look, and has what waits for that
@@ -665,6 +753,14 @@ pub struct LigninTransaction<'db> {
     /// scope is of, by which a callback that runs on that transaction is
     /// found (`propagation::in_flight`). Zero for any other.
     scope_of: usize,
+    /// What the engine keeps of the subtrees it found entered through
+    /// the transaction, and whether a group of batches may be applied to
+    /// it on what its batch says ([`named`]).
+    known: Mutex<named::Known>,
+    /// Whether a handle that writes at once wrote to the transaction
+    /// since it began or was last rolled back as a whole: the handle
+    /// says so itself (`LigninNodeStore::telling_that_it_wrote`).
+    wrote_at_once: AtomicBool,
 }
 
 impl std::fmt::Debug for LigninTransaction<'_> {
@@ -702,7 +798,21 @@ impl<'db> LigninTransaction<'db> {
             kind,
             db,
             scope_of: 0,
+            known: Mutex::new(named::Known::never(Looked::Scope)),
+            wrote_at_once: AtomicBool::new(false),
         }
+    }
+
+    /// What the engine keeps of the transaction's subtrees.
+    fn known(&self) -> MutexGuard<'_, named::Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes in that the transaction is written past the batches of the
+    /// seam: what the engine found of its subtrees holds no more, and
+    /// its groups take the looks from here on.
+    fn written_past(&self) {
+        self.known().turn_off(Looked::WrittenPast);
     }
 
     fn view(&self) -> LigninView<'_> {
@@ -766,6 +876,9 @@ impl<'db> LigninTransaction<'db> {
     /// (`propagation::in_flight`).
     pub fn rollback_undo_scope(&self) -> Result<(), Error> {
         self.not_inside_a_callback()?;
+        // What the engine found of the subtrees can be of a write that
+        // the rollback takes out.
+        self.known().forget();
         match &self.kind {
             Kind::Write(transaction) => transaction.rollback_undo_scope(),
             Kind::Snapshot(..) => Err(error::savepoint_error(SavepointError::NoUndoScope)),
@@ -813,6 +926,7 @@ impl<'db> LigninTransaction<'db> {
         let Kind::Write(transaction) = &self.kind else {
             return None;
         };
+        self.written_past();
         let mut with = Some(with);
         let mut answer = None;
         transaction.lend(&mut |transaction| {
@@ -840,13 +954,19 @@ impl LigninEngine {
             ));
         }
         let db = transaction.db;
+        let of = transaction;
         match &transaction.kind {
             Kind::Write(transaction) => {
                 let writer: Box<dyn ScopeView + '_> = transaction.scope()?;
+                // What is written through the scope is written past the
+                // batches of the transaction.
+                of.written_past();
                 let view = Box::new(LigninTransaction {
                     kind: Kind::Scope(writer),
                     db,
                     scope_of: noted_at,
+                    known: Mutex::new(named::Known::never(Looked::Scope)),
+                    wrote_at_once: AtomicBool::new(false),
                 });
                 let view_of = crate::propagation::in_flight::view_of(&*view, noted_at);
                 Ok(LigninWriteScope {
@@ -1312,10 +1432,15 @@ impl Engine for LigninEngine {
     }
 
     fn start_transaction(&self) -> LigninTransaction<'_> {
+        // The version is read before the transaction begins: what a
+        // handle of the transaction reads is read after it.
+        let began_at = self.db.version().get();
         LigninTransaction {
             kind: Kind::Write(Box::new(self.db.begin())),
             db: &self.db,
             scope_of: 0,
+            known: Mutex::new(named::Known::beginning_at(began_at)),
+            wrote_at_once: AtomicBool::new(false),
         }
     }
 
@@ -1352,7 +1477,15 @@ impl Engine for LigninEngine {
     fn rollback_transaction(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
         transaction.not_inside_a_callback()?;
         match &transaction.kind {
-            Kind::Write(transaction) => transaction.rollback(&self.db),
+            Kind::Write(written) => {
+                let rolled_back = written.rollback(&self.db);
+                // The transaction holds no write: it is as one that
+                // begins here.
+                let began_at = self.db.version().get();
+                *transaction.known() = named::Known::beginning_at(began_at);
+                transaction.wrote_at_once.store(false, Ordering::SeqCst);
+                rolled_back
+            }
             Kind::Snapshot(..) => Ok(()),
             Kind::Scope(_) => Err(Error::WriteScope(WriteScopeError::ScopesOpen)),
         }
@@ -1371,6 +1504,9 @@ impl Engine for LigninEngine {
 
     fn rollback_to_savepoint(&self, transaction: &LigninTransaction<'_>) -> Result<(), Error> {
         transaction.not_inside_a_callback()?;
+        // What the engine found of the subtrees can be of a write that
+        // the rollback takes out.
+        transaction.known().forget();
         match &transaction.kind {
             Kind::Write(transaction) => transaction.rollback_to_savepoint(),
             Kind::Snapshot(_, savepoints) => savepoints
@@ -1504,7 +1640,8 @@ impl Engine for LigninEngine {
         B: AsRef<[u8]> + 'b,
     {
         named(path, true).map(|subtree| {
-            let handle = LigninNodeStore::immediate(transaction.view(), subtree);
+            let handle = LigninNodeStore::immediate(transaction.view(), subtree)
+                .telling_that_it_wrote(&transaction.wrote_at_once);
             counting_what_is_left(keeping_its_root_key(handle))
         })
     }
@@ -1516,7 +1653,9 @@ impl Engine for LigninEngine {
     ) -> CostContext<LigninNodeStore<'a>> {
         let view = transaction.view();
         let subtree = named_by_prefix(prefix, Some(view));
-        let handle = keeping_its_root_key(LigninNodeStore::immediate(view, subtree));
+        let handle = LigninNodeStore::immediate(view, subtree)
+            .telling_that_it_wrote(&transaction.wrote_at_once);
+        let handle = keeping_its_root_key(handle);
         counting_what_is_left(handle).wrap_with_cost(OperationCost::default())
     }
 
@@ -1529,6 +1668,7 @@ impl Engine for LigninEngine {
         B: AsRef<[u8]> + 'b,
     {
         transaction.not_inside_a_callback()?;
+        transaction.written_past();
         restore::adopt(transaction.view(), path)
     }
 
@@ -1624,7 +1764,55 @@ impl Engine for LigninEngine {
                 part.hold_hosts();
             }
         }
+        // A group that says enough of its subtrees is applied on its
+        // word, with no look at the directory ([`named`]). In a build
+        // with debug assertions the looks are made all the same, the
+        // group is applied as they say, and the plan is held to them.
+        let mut held_to = None;
+        let mut agreed = None;
+        let planned = self.plan(transaction, &parts, &stops);
+        #[cfg(test)]
+        if planned.is_ok()
+            && let Some(due) = AFTER_A_PLAN.take()
+        {
+            beside_the_group(due);
+        }
+        let mut why = match planned {
+            Ok((planned, _)) if named::applies_plans() => {
+                // What is entered under a removed node when the group is
+                // laid out leaves with the one batch of the group.
+                if let Some(part) = parts.first_mut() {
+                    for (prefix, above, key) in &planned.drops {
+                        part.drop_if_entered(prefix, above, key);
+                    }
+                }
+                let applied = LigninSettled::apply_kept(&mut parts, view, &planned.enters);
+                if applied.value.is_ok() {
+                    transaction.known().learn(&planned);
+                    self.taken.plan();
+                    return applied.map_err(|refused| merk_error(refused.error));
+                }
+                // The transaction took nothing of the group: the looks
+                // say what it owes, and what the caller is answered.
+                transaction.known().forget();
+                Some(Looked::Refused)
+            }
+            // The looks are held to the plan at the version the plan
+            // was made at, which is read no second time here: a commit
+            // that is published from the plan's last read on is one the
+            // looks can have read and the plan has not.
+            Ok((planned, made_at)) => {
+                held_to = Some((planned, made_at));
+                None
+            }
+            Err(why) => Some(why),
+        };
+        if let Some(why) = why {
+            self.taken.look(why);
+        }
         loop {
+            #[cfg(test)]
+            LOOKS_MADE.set(LOOKS_MADE.get() + 1);
             // A commit that is published from here on is one the look may
             // not have read.
             let before = self.db.version();
@@ -1756,9 +1944,11 @@ impl Engine for LigninEngine {
                 .chain(moved.drops.iter().map(|(_, dropped, ..)| *dropped))
                 .chain(left.drops.iter().copied())
                 .collect();
+            let mut marked = false;
             match behind::left_behind(view, &parts, &dropped) {
                 Ok(marks) => {
                     for (part, keyspace, prefix) in marks {
+                        marked = true;
                         let namespace = pending_prefix_drops_namespace();
                         parts[part].leave_behind(namespace, keyspace, &prefix);
                     }
@@ -1810,6 +2000,33 @@ impl Engine for LigninEngine {
             let owed_enters = (owed.enters.iter())
                 .filter(|(subtree, _)| !again(&subtree.prefix) && !since(subtree));
             let enters: Vec<_> = entered_again.chain(owed_enters).cloned().collect();
+            let stated = named::Stated {
+                owed: &owed,
+                left: &left,
+                gone: &gone,
+                moved: &moved,
+                enters: &enters,
+            };
+            // Whether the looks state enters and nothing else.
+            let enters_alone = stated.enters_alone() && !marked && above.is_empty();
+            // The plan of the group is held to what the looks state,
+            // unless a commit was published since it was made: the looks
+            // can have read what the plan did not.
+            if let Some((planned, at)) = held_to.take() {
+                if self.db.version().get() != at {
+                    why = Some(Looked::CommitBeside);
+                    self.taken.look(Looked::CommitBeside);
+                } else if let Some(differs) = named::differs(&planned, &stated) {
+                    panic!(
+                        "a batch names its subtrees otherwise than the subtree directory holds \
+                         them: {differs}"
+                    );
+                } else if !enters_alone {
+                    panic!("a batch that is planned for, and looks that state more than enters");
+                } else {
+                    agreed = Some(planned);
+                }
+            }
             if let Err(error) = stops.fall_behind(view) {
                 return Err(error).wrap_with_cost(OperationCost::default());
             }
@@ -1818,8 +2035,33 @@ impl Engine for LigninEngine {
                 if let Err(error) = stops.applied(view) {
                     return Err(error).wrap_with_cost(applied.cost);
                 }
+                match (agreed.take(), why) {
+                    (Some(planned), _) => {
+                        transaction.known().learn(&planned);
+                        self.taken.plan();
+                    }
+                    (None, why) => {
+                        // What the engine found of the subtrees is as
+                        // the group leaves them where the looks stated
+                        // enters alone, and no batch wrote the directory
+                        // itself.
+                        if !enters_alone || own {
+                            transaction.known().forget();
+                        }
+                        if let (Some(why), true) = (why, enters_alone) {
+                            self.taken.looked_for_nothing(why);
+                        }
+                    }
+                }
                 return applied.map_err(|refused| merk_error(refused.error));
             };
+            transaction.known().forget();
+            // A group that was planned and is refused as the looks state
+            // it is counted as one that took them.
+            if agreed.take().is_some() {
+                why = Some(Looked::Refused);
+                self.taken.look(Looked::Refused);
+            }
             if let Err(error) = stops.refused(view) {
                 return Err(error).wrap_with_cost(applied.cost);
             }

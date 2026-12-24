@@ -165,6 +165,18 @@ pub(super) struct Gone {
 }
 
 impl Gone {
+    /// Whether the look found nothing: no subtree under a node that the
+    /// group removes, and no write of the group that is left out or made
+    /// only if its subtree is entered. The drops that are stated for a
+    /// removed node whatever the look found under it do not count.
+    pub(super) fn found_nothing(&self) -> bool {
+        self.found.is_empty()
+            && self.left_out.is_empty()
+            && self.removing.is_empty()
+            && self.covered.is_empty()
+            && self.beside.is_empty()
+    }
+
     /// Whether `refused` is of a subtree whose writes the group leaves
     /// out.
     pub(super) fn leaves_out(&self, refused: LigninEntryRefused) -> bool {

@@ -1954,7 +1954,7 @@ impl<E: Engine> GroveDb<E> {
             .unwrap_add_cost(&mut cost);
         let parent_ctx = self
             .db
-            .subtree_by_prefix(parent_prefix, None, tx_ref)
+            .subtree_by_prefix_under(parent_path, parent_prefix, None, tx_ref)
             .unwrap_add_cost(&mut cost);
 
         // The pinned view. Created under the parent merk's prefix to read
@@ -1999,7 +1999,7 @@ impl<E: Engine> GroveDb<E> {
             )
         )
         .unwrap_or(secondary_root_key);
-        let view = E::retarget_cursor(view, secondary_prefix);
+        let view = E::retarget_cursor_under(view, primary_path.as_slice().into(), secondary_prefix);
         // A cursor that could not be pointed at the secondary shows no
         // record, as the cursor of an empty secondary does.
         cost_return_on_error_no_add!(cost, view.status().map_err(Error::StorageError));

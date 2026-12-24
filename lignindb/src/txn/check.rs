@@ -56,12 +56,118 @@ const MAX_TREE_TYPE: usize = u8::MAX as usize;
 /// column of a subtree that the batch holds a change set of is not
 /// refused here then: the pages say it. Every other batch is refused it
 /// here, where this rule stands among the others.
+///
+/// That each record key is written once is held by the order of the
+/// keys where they are in order ([`once_by_order`]), and by a set of
+/// them otherwise. The refusal is the same either way: a batch that
+/// writes a key twice does not have its keys in order, and is held to
+/// the set.
 pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError> {
-    let written = (batch.merks.iter())
-        .map(|merk| merk.nodes.len() + merk.removed.len())
-        .sum::<usize>()
-        + batch.records.len();
+    check_with(batch, laid_out, once_by_order(batch))
+}
+
+/// [`check`] with every key held to the set, whatever their order.
+#[cfg(test)]
+pub(crate) fn check_by_set(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError> {
+    check_with(batch, laid_out, false)
+}
+
+/// Whether the order of the keys of `batch` alone says that each record
+/// key is written once: `true` only where it is so. A batch that a
+/// staged batch hands over has its keys so (`crate::batch::Resolved`);
+/// `false` says nothing of the batch, whose keys are then held to a set.
+///
+/// It is so where all of these hold:
+///
+/// - The change sets are of different Merks, in the order of their
+///   subtrees.
+/// - In each, the keys of the nodes it puts are in order, each greater
+///   than the one before, and so are the keys it removes; and no key is
+///   among both.
+/// - The puts and removals of records, in the order they are given, are
+///   in the order of their columns (meta, aux, roots, data), in a column
+///   of their subtrees, and in a subtree of their keys, each greater
+///   than the one before. A removal of a range writes no key.
+/// - No such record is in the data column of a subtree that the batch
+///   holds a change set of: its key is one of the keyspace of that
+///   Merk's nodes.
+pub(crate) fn once_by_order(batch: &Batch<'_>) -> bool {
+    fn ascending<T: Ord>(mut all: impl Iterator<Item = T>) -> bool {
+        let Some(mut last) = all.next() else {
+            return true;
+        };
+        for next in all {
+            if next <= last {
+                return false;
+            }
+            last = next;
+        }
+        true
+    }
+    if !ascending(batch.merks.iter().map(|merk| merk.subtree)) {
+        return false;
+    }
+    for merk in batch.merks {
+        let put = || merk.nodes.iter().map(|node| node.key);
+        let removed = || merk.removed.iter().copied();
+        if !ascending(put()) || !ascending(removed()) {
+            return false;
+        }
+        // Both are in order: a key of both is met where the two are
+        // walked together.
+        let (mut put, mut removed) = (put().peekable(), removed().peekable());
+        while let (Some(one), Some(other)) = (put.peek(), removed.peek()) {
+            match one.cmp(other) {
+                std::cmp::Ordering::Less => drop(put.next()),
+                std::cmp::Ordering::Greater => drop(removed.next()),
+                std::cmp::Ordering::Equal => return false,
+            }
+        }
+    }
+    let place = |column: Column| match column {
+        Column::Meta => 0u8,
+        Column::Aux => 1,
+        Column::Roots => 2,
+        Column::Data => 3,
+    };
+    let among_nodes = |unit: Unit| {
+        let of = |merk: &MerkWrite<'_>| merk.subtree.cmp(&unit.subtree);
+        unit.column == Column::Data && batch.merks.binary_search_by(of).is_ok()
+    };
+    let mut last = None;
+    for record in batch.records {
+        let (unit, key) = match *record {
+            RecordWrite::Put { unit, key, .. } | RecordWrite::Delete { unit, key } => (unit, key),
+            RecordWrite::DeleteRange { .. } => continue,
+        };
+        let at = (place(unit.column), unit.subtree, key);
+        if among_nodes(unit) || last.is_some_and(|last| last >= at) {
+            return false;
+        }
+        last = Some(at);
+    }
+    true
+}
+
+/// [`check`], where `in_order` says that the order of the keys holds
+/// each of them to be written once ([`once_by_order`]).
+fn check_with(batch: &Batch<'_>, laid_out: bool, in_order: bool) -> Result<(), BatchError> {
+    let written = match in_order {
+        true => 0,
+        false => {
+            (batch.merks.iter())
+                .map(|merk| merk.nodes.len() + merk.removed.len())
+                .sum::<usize>()
+                + batch.records.len()
+        }
+    };
     let mut keys: HashSet<(Unit, &[u8])> = HashSet::with_capacity(written);
+    // A key is held to the set where the order of the keys does not
+    // hold it.
+    let mut once = |unit: Unit, key| match in_order {
+        true => Ok(()),
+        false => once(&mut keys, unit, key),
+    };
     let mut merks = HashSet::new();
     let (mut entered, mut left) = (HashSet::new(), HashSet::new());
     let (mut stated, mut removing) = (HashSet::new(), HashSet::new());
@@ -216,11 +322,11 @@ pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError>
             if let ValuePut::Value(value) = node.value {
                 value_len(value.len())?;
             }
-            once(&mut keys, unit, node.key)?;
+            once(unit, node.key)?;
         }
         for key in merk.removed {
             key_len(key)?;
-            once(&mut keys, unit, key)?;
+            once(unit, key)?;
         }
         if let RootPut::Set(root) = merk.root {
             if merk.nodes.is_empty() && merk.removed.is_empty() {
@@ -253,9 +359,9 @@ pub(crate) fn check(batch: &Batch<'_>, laid_out: bool) -> Result<(), BatchError>
         match *record {
             RecordWrite::Put { unit, key, value } => {
                 value_len(value.len())?;
-                once(&mut keys, unit, key)?;
+                once(unit, key)?;
             }
-            RecordWrite::Delete { unit, key } => once(&mut keys, unit, key)?,
+            RecordWrite::Delete { unit, key } => once(unit, key)?,
             RecordWrite::DeleteRange { .. } => {}
         }
     }

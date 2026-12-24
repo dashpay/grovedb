@@ -346,7 +346,8 @@ enum IntermediateCommitDecision {
 /// parent-bound hashes to verify against, the configured axes, and the
 /// actual root hashes of members restored so far.
 struct IndexedSyncGroup {
-    /// Path of the primary subtree (for error reporting).
+    /// Path of the primary subtree: for error reporting, and said where a
+    /// secondary is opened by its prefix.
     path: Vec<Vec<u8>>,
     /// The indexed element as decoded from the restored parent.
     element: Element,
@@ -1064,6 +1065,7 @@ impl<'db, E: Engine> MultiStateSyncSession<'db, E> {
             .ok_or_else(|| {
                 Error::InternalError("group axes are missing the requested axis".to_string())
             })?;
+        let primary_path = group.path.clone();
         let axis = IndexAxis::try_from_tag(axis_tag)
             .map_err(|e| Error::CorruptedData(format!("invalid axis tag in indexed group: {e}")))?;
         let tree_type = axis_secondary_tree_type(axis);
@@ -1075,7 +1077,11 @@ impl<'db, E: Engine> MultiStateSyncSession<'db, E> {
         let storage = self
             .db
             .db
-            .immediate_subtree_by_prefix(secondary_prefix, transaction_ref)
+            .immediate_subtree_by_prefix_under(
+                primary_path.as_slice().into(),
+                secondary_prefix,
+                transaction_ref,
+            )
             .unwrap();
         let merk = if root_key.is_some() {
             Merk::open_layered_with_root_key(
