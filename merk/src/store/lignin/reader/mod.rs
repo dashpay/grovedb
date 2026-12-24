@@ -22,6 +22,7 @@
 
 mod keyed;
 mod pages;
+pub mod prove;
 pub mod seam;
 
 pub use super::{
@@ -30,4 +31,5 @@ pub use super::{
 };
 pub use keyed::{Keyed, SECONDARY};
 pub use pages::{Pages, FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED};
+pub use prove::{prove, root_hash, Paid, Proof, GONE};
 pub use seam::{Answer, HashOf, Lower, Record, Rule, Span, Stop, Visit};
