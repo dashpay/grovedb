@@ -25,7 +25,7 @@ A machine that is short of memory takes file cache back from every process, also
 
 **The drop rule of a warm row.** A group is dropped whole where a turn of either engine
 
-- read storage more often than 0.001 times a point get, 0.01 times a point proof, 0.3 times a proof of 100 references or 0.05 times a transition. A read of storage takes some 0.1 ms, so at these counts it adds about a hundredth to the operation's time; or
+- read storage more often than 0.001 times a point get, 0.01 times a point proof, 0.3 times a proof of 100 references or 0.05 times a transition; of the queries, 0.001 times one for a single id, 0.01 times its proof, 0.05 times a range with or without a proof, 0.1 times 100 ids or an owner's documents, 0.2 times the proof of either, and 0.4 times an owner's documents by time. A read of storage takes some 0.1 ms, so at these counts it adds about a hundredth to the operation's time; or
 - has no count of its reads; or
 - had an engine that held more than 0.9 of its memory limit. On tmpfs that is the peak of its cgroup. On disk it is the memory that cannot be taken back, since the peak there has file cache in it, and a loss of that cache shows as reads of storage.
 

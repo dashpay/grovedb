@@ -576,7 +576,10 @@ pub fn storage_reads_allowed(phase: &str) -> f64 {
         Some(ReadKind::ReferencesProof) => 0.3,
         Some(ReadKind::Query(Shape::Document | Shape::Absent)) => 0.001,
         Some(ReadKind::Proof(Shape::Document | Shape::Absent)) => 0.01,
-        Some(ReadKind::Query(_) | ReadKind::Proof(_)) => 0.05,
+        Some(ReadKind::Query(Shape::Range) | ReadKind::Proof(Shape::Range)) => 0.05,
+        Some(ReadKind::Query(Shape::Dated) | ReadKind::Proof(Shape::Dated)) => 0.4,
+        Some(ReadKind::Query(_)) => 0.1,
+        Some(ReadKind::Proof(_)) => 0.2,
         None => 0.05,
     }
 }
@@ -1883,10 +1886,13 @@ mod tests {
             "absent_query",
             "document_proof",
             "keys_proof",
+            "owner_query",
+            "range_proof",
+            "dated_query",
         ];
         assert_eq!(
             allowed.map(storage_reads_allowed),
-            [0.001, 0.01, 0.3, 0.05, 0.001, 0.01, 0.05]
+            [0.001, 0.01, 0.3, 0.05, 0.001, 0.01, 0.2, 0.1, 0.05, 0.4]
         );
     }
 

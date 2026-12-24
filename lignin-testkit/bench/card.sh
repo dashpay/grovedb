@@ -130,9 +130,11 @@ queries() {
         done
     done
     local seed=(--read-seed "${READ_SEED:?names no seed}")
-    for shape in 0 1 2 3 4; do
+    for shape in ${shapes:-0 1 2 3 4 5}; do
+        [ "$shape" = 5 ] && continue
         state=$aged sit "$name-$shape" "$limit" "$copies" "$@" "${seed[@]}" --plan "${plan[shape]}" --plan "${plan[shape + 6]}"
     done
+    [[ " ${shapes:-5} " == *" 5 "* ]] || return 0
     state=$by_time sit "$name-5" "$limit" "$copies" "$@" "${seed[@]}" --index owner-created --plan "${plan[5]}" --plan "${plan[11]}"
 }
 
@@ -171,7 +173,8 @@ case $mode in
         # RocksDB keeps 128 MiB of what it has flushed for its transactions, and does not run in less.
         small=(--set cache_mb=192 --between 1500 --unflushed --rewarm 60)
         queries larger 384M "$out/copies" "" 48 "$few" "${small[@]}"
-        queries larger-control 4G "$out/copies" "" 48 "$few" "${small[@]}"
+        # What the machine takes back by itself: of two shapes, one document and an owner's.
+        shapes="0 4" queries larger-control 4G "$out/copies" "" 48 "$few" "${small[@]}"
         queries beside 6G "$ram" beside_ 48 "8 8 8 8 8 8 8 8 8 8 8 8" "${cold[@]}" "${between[@]}"
         ;;
     full)
