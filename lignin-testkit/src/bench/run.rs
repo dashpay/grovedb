@@ -569,6 +569,26 @@ pub(super) fn next_block(stream: &mut Stream) -> Vec<Op> {
     block
 }
 
+/// The writes of a block without its commit, and the state transitions they
+/// are of.
+pub(super) struct BlockOfWrites {
+    pub(super) ops: Vec<Op>,
+    pub(super) transitions: u64,
+}
+
+impl BlockOfWrites {
+    /// The next block of `stream`, without a write at the end of it.
+    pub(super) fn of(stream: &mut Stream) -> Self {
+        let mut ops = next_block(stream);
+        match ops.last() {
+            Some(Op::Commit) => drop(ops.pop()),
+            _ => ops.clear(),
+        }
+        let transitions = ops.iter().filter(|op| is_transition(op)).count() as u64;
+        Self { ops, transitions }
+    }
+}
+
 /// Applies blocks of `stream` until `transitions` state transitions have
 /// been applied.
 fn write_phase<E: Engine>(
@@ -585,7 +605,7 @@ fn write_phase<E: Engine>(
     while open.totals.transitions < transitions {
         open.block(
             engine,
-            stream,
+            BlockOfWrites::of(stream),
             (&mut apply_meter, &mut commit_meter),
             settings,
             grove_version,
@@ -644,7 +664,7 @@ impl OpenPhase {
         })
     }
 
-    /// Applies and commits the next block of `stream`, the applies under
+    /// Applies and commits `block`, the next one, the applies under
     /// the first of `meters` and the commit under the second, and then
     /// waits if the engine does. The block starts at its time by
     /// [`Settings::every_ms`], counted from the first of the phase, or where
@@ -652,20 +672,20 @@ impl OpenPhase {
     pub(super) fn block<E: Engine>(
         &mut self,
         engine: &mut E,
-        stream: &mut Stream,
+        block: BlockOfWrites,
         meters: (&mut Meter, &mut Meter),
         settings: &Settings,
         grove_version: &GroveVersion,
     ) -> Result<(), BenchError> {
         let (apply_meter, commit_meter) = meters;
         let totals = &mut self.totals;
-        let block = next_block(stream);
-        let Some((Op::Commit, ops)) = block.split_last() else {
+        let BlockOfWrites { ops, transitions } = block;
+        if ops.is_empty() {
             return Err(BenchError::Check(format!(
                 "the stream ended {} transitions into the {} phase",
                 totals.transitions, totals.phase
             )));
-        };
+        }
         let every = Duration::from_millis(settings.every_ms.into());
         self.every_ms = settings.every_ms;
         let begun = *self.begun.get_or_insert_with(Instant::now);
@@ -676,14 +696,12 @@ impl OpenPhase {
         }
         let mut cost = OperationCost::default();
         let mut apply_time = Duration::ZERO;
-        let mut writes = 0u64;
         let mut transaction = engine.begin_block();
         let mark = apply_meter.start();
-        for op in ops {
+        for op in &ops {
             let (result, elapsed) = timed(|| transaction.apply(op, grove_version));
             cost += result?;
             apply_time += elapsed;
-            writes += u64::from(is_transition(op));
         }
         apply_meter.stop(mark);
         let mark = commit_meter.start();
@@ -697,7 +715,7 @@ impl OpenPhase {
             .iter()
             .map(|op| logical_bytes(op, grove_version))
             .sum::<u64>();
-        totals.transitions += writes;
+        totals.transitions += transitions;
         totals.blocks += 1;
         totals.apply_seconds += apply_time.as_secs_f64();
         totals.commit_seconds += commit_time.as_secs_f64();
@@ -707,7 +725,7 @@ impl OpenPhase {
         totals.storage_added_bytes += u64::from(cost.storage_cost.added_bytes);
         totals.storage_replaced_bytes += u64::from(cost.storage_cost.replaced_bytes);
         self.transition_us
-            .push(Unit::Micros.of(apply_time) / writes.max(1) as f64);
+            .push(Unit::Micros.of(apply_time) / transitions.max(1) as f64);
         self.commit_ms.push(Unit::Millis.of(commit_time));
         Ok(())
     }

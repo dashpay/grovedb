@@ -35,7 +35,7 @@ cores=${CORES:-0-3}
 ram=${TMPFS:-/dev/shm}/lignin-card
 read -r -a workload <<< "${WORKLOAD:-}"
 # What the quick card is judged on. Its sittings time every turn too, and those times are not shown.
-counts='cycles,instructions,bytes read,size on disk,commit cycles,commit instructions,whole block cycles,CPU of every thread,bytes logged'
+counts='cycles,instructions,bytes read,size on disk,commit cycles,commit instructions,whole block cycles,whole block instructions,CPU of every thread,bytes logged'
 # And the queries beside commits, whose times are rows of their own.
 beside='wall median,wall 99th percentile,cycles,instructions,commit wall median,whole block wall median'
 export LIGNIN_BENCH_PERF_EVENTS=cycles:u,cycles:k
@@ -77,10 +77,11 @@ whole() {
 tables() {
     local name shape
     echo "# lignin-bench $(sha256sum < "$bin" | cut -c1-16)"
-    for name in reads-256 reads-162 paced back-to-back larger-than-memory larger-control full-paced full-disk; do
+    for name in reads-256 reads-162 paced back-to-back larger-than-memory larger-control paced-by-time back-to-back-by-time full-paced full-disk; do
         [ -s "$out/$name.json" ] || continue
         case $name in
             reads-256 | full-*) "$bin" pair-table "$out/$name.json" ;;
+            *-by-time) "$bin" pair-table --measures "$counts,physical bytes" "$out/$name.json" ;;
             *) "$bin" pair-table --measures "$counts" "$out/$name.json" ;;
         esac
     done
@@ -157,6 +158,11 @@ case $mode in
         larger=(--plan create:600:24 --plan update:600:24 --plan delete:600:24)
         sit larger-than-memory 384M "$out/copies" "${paced_larger[@]}" "${larger[@]}"
         sit larger-control 4G "$out/copies" "${paced_larger[@]}" "${larger[@]}"
+        # The state by time, whose writes are the next steps of its ageing: creates, deletes and
+        # replaces of documents that live, two, two and one of five.
+        by_steps=(--index owner-created --plan step:600:96)
+        state=$by_time sit paced-by-time 6G "$ram" "${cold[@]}" "${paced[@]}" "${by_steps[@]}"
+        state=$by_time sit back-to-back-by-time 6G "$ram" "${cold[@]}" "${by_steps[@]}"
         # Whole runs: the load and long phases back to back with the size, the checkpoint, the reopen
         # and the cold reads, and long phases on the schedule.
         phases=(--churn 100000 --creates 200000 --updates 200000 --deletes 200000)

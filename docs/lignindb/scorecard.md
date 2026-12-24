@@ -136,6 +136,8 @@ The writes are measured twice, and both are scored:
 - **Back to back:** the next block begins as soon as the last has committed, on both engines. A node that syncs runs so.
 - **On a schedule:** both engines start each block at the same fixed times (`--every-ms`), whatever their background work is doing. Neither waits for it, as an engine under `pace=block` did. The interval is **250 ms** where the state is in memory and **500 ms** where it is larger than memory. They were chosen from the blocks of the baseline: put on such a schedule, at most 2.5% of either engine's blocks in memory and 1.0% of those of the larger state would have begun late, on a machine that was loaded.
 
+**The writes on the state by time** are the next steps of the run that aged it: of five, two create a document, two delete one and one replaces one, in blocks of 20 as before. Each is a few direct writes, where a transition of the reference state is a batch. So these rows are held against RocksDB's and not against the reference state's. They are sat on the same schedule and back to back, 96 groups of 600 steps, and their physical bytes are counted to the end of each engine's background work.
+
 A block is late where its time came before the block before it had ended. An engine that is late with more than one block in twenty did not hold the pace. The table says so, and gives the phase no verdict.
 
 A thread that sleeps between its blocks finds its caches cold, so a schedule costs cycles on both engines and hardly an instruction. So no row on a schedule is held against one back to back.
@@ -189,29 +191,31 @@ The quick card of 23 December 2026, 11:32 to 23:25 UTC, on a shared Linux machin
 
 **Its paced phases do not treat the engines alike.** `pace=block` holds the next block back until LigninDB's write-back has had a turn, and does nothing of the kind for RocksDB. So in the paced phases and in those of the state larger than memory, the cycles and the CPU of the writes are no verdict; their instructions are, and stand beside those of the phases back to back. The card was left on that rule because the measurements of November were made by it.
 
+**Its CPU of every thread counts too little for RocksDB**, by an amount that nobody measured. The harness then ended a phase's CPU at the last look, one in 20 ms, that found a flush or a compaction at work, and left out what such a job still did up to the next look. For LigninDB a look that found work done moved that end. So these ratios are too high, and the rows are marked with †; the harness counts both alike since.
+
 ### Reads of the baseline
 
 | Row | Sitting | Ratio [interval] | Floor | Read from | New bar | First rule |
 | --- | --- | --- | --- | --- | --- | --- |
 | cold point get: bytes read (52,497 / 179,371) | whole runs | 3.417 [3.222, 3.612] | 0.035 | 3 runs | missed | loss |
 | cold 100 references: bytes read (3,160,815 / 8,027,921) | whole runs | 2.540 [2.421, 2.659] | 0.024 | 3 runs | missed | loss |
-| point proof: CPU of every thread | pool 162 MiB | 0.736 [0.722, 0.749] | 0.029 | 48 groups | missed | win |
+| point proof: CPU of every thread † | pool 162 MiB | 0.736 [0.722, 0.749] | 0.029 | 48 groups | missed | win |
 | point proof: instructions | pool 162 MiB | 0.717 [0.716, 0.721] | 0.007 | 48 groups | missed | win |
 | point proof: cycles | pool 162 MiB | 0.714 [0.705, 0.725] | 0.027 | 48 groups | missed | win |
 | point get: instructions | pool 162 MiB | 1.198 [1.190, 1.207] | 0.022 | 48 groups | missed | loss |
 | point proof: instructions | pool 256 MiB | 0.635 [0.635, 0.636] | 0.005 | 45 groups, 3 dropped | missed | win |
-| point get: CPU of every thread | pool 162 MiB | 1.159 [1.130, 1.189] | 0.046 | 48 groups | missed | loss |
-| point proof: CPU of every thread | pool 256 MiB | 0.626 [0.610, 0.644] | 0.056 | 45 groups, 3 dropped | missed | win |
+| point get: CPU of every thread † | pool 162 MiB | 1.159 [1.130, 1.189] | 0.046 | 48 groups | missed | loss |
+| point proof: CPU of every thread † | pool 256 MiB | 0.626 [0.610, 0.644] | 0.056 | 45 groups, 3 dropped | missed | win |
 | point get: cycles | pool 162 MiB | 1.106 [1.087, 1.121] | 0.039 | 48 groups | missed | loss |
 | point proof: wall median | pool 256 MiB | 0.592 [0.579, 0.606] | 0.035 | 45 groups, 3 dropped | missed | win |
 | point proof: cycles | pool 256 MiB | 0.592 [0.582, 0.612] | 0.047 | 45 groups, 3 dropped | missed | win |
 | 100 references: instructions | pool 162 MiB | 1.005 [0.999, 1.006] | 0.008 | 46 groups, 2 dropped | missed | not resolved |
-| 100 references: CPU of every thread | pool 162 MiB | 0.931 [0.913, 0.949] | 0.037 | 46 groups, 2 dropped | missed | ahead, not clearly |
+| 100 references: CPU of every thread † | pool 162 MiB | 0.931 [0.913, 0.949] | 0.037 | 46 groups, 2 dropped | missed | ahead, not clearly |
 | 100 references: cycles | pool 162 MiB | 0.912 [0.899, 0.940] | 0.060 | 46 groups, 2 dropped | missed | not resolved |
-| point get: CPU of every thread | pool 256 MiB | 0.730 [0.715, 0.745] | 0.047 | 44 groups, 4 dropped | missed | win |
+| point get: CPU of every thread † | pool 256 MiB | 0.730 [0.715, 0.745] | 0.047 | 44 groups, 4 dropped | missed | win |
 | point get: cycles | pool 256 MiB | 0.680 [0.661, 0.696] | 0.042 | 44 groups, 4 dropped | missed | win |
 | 100 references: instructions | pool 256 MiB | 0.659 [0.658, 0.660] | 0.002 | 151 groups, 1 dropped | missed | win |
-| 100 references: CPU of every thread | pool 256 MiB | 0.651 [0.641, 0.661] | 0.030 | 151 groups, 1 dropped | missed | win |
+| 100 references: CPU of every thread † | pool 256 MiB | 0.651 [0.641, 0.661] | 0.030 | 151 groups, 1 dropped | missed | win |
 | point get: wall median | pool 256 MiB | 0.648 [0.634, 0.659] | 0.032 | 44 groups, 4 dropped | missed | win |
 | 100 references: cycles | pool 256 MiB | 0.637 [0.627, 0.650] | 0.034 | 151 groups, 1 dropped | missed | win |
 | point get: instructions | pool 256 MiB | 0.631 [0.626, 0.643] | 0.004 | 44 groups, 4 dropped | missed | win |
@@ -222,9 +226,9 @@ The quick card of 23 December 2026, 11:32 to 23:25 UTC, on a shared Linux machin
 
 | Row | Sitting | Ratio [interval] | Floor | Read from | New bar | First rule |
 | --- | --- | --- | --- | --- | --- | --- |
-| update: CPU of every thread | back to back | 3.516 [3.040, 4.015] | 0.294 | 47 groups, 1 dropped | missed | loss |
-| create: CPU of every thread | back to back | 3.196 [2.883, 3.528] | 0.318 | 96 groups | missed | loss |
-| delete: CPU of every thread | back to back | 3.181 [2.674, 3.747] | 0.342 | 48 groups | missed | loss |
+| update: CPU of every thread † | back to back | 3.516 [3.040, 4.015] | 0.294 | 47 groups, 1 dropped | missed | loss |
+| create: CPU of every thread † | back to back | 3.196 [2.883, 3.528] | 0.318 | 96 groups | missed | loss |
+| delete: CPU of every thread † | back to back | 3.181 [2.674, 3.747] | 0.342 | 48 groups | missed | loss |
 | load: cycles (1,937,409 / 4,574,670) | whole runs | 2.370 [1.853, 2.887] | 0.210 | 3 runs | missed | loss |
 | delete: cycles | back to back | 2.113 [2.036, 2.243] | 0.048 | 48 groups | missed | loss |
 | update: cycles | back to back | 2.034 [1.936, 2.081] | 0.088 | 47 groups, 1 dropped | missed | loss |
@@ -251,12 +255,12 @@ The quick card of 23 December 2026, 11:32 to 23:25 UTC, on a shared Linux machin
 | load: commit cycles (11,833,335 / 8,449,207) | whole runs | 0.719 [0.540, 0.898] | 0.266 | 3 runs | not resolved | not resolved |
 | update: physical bytes (57,840 / 29,198) | whole runs | 0.504 [0.059, 0.948] | 0.938 | 3 runs | not resolved | not resolved |
 | create: physical bytes (67,069 / 32,793) | whole runs | 0.491 [0.003, 0.978] | 1.026 | 3 runs | not resolved | not resolved |
-| update: CPU of every thread | paced | 4.022 [3.500, 4.552] | 0.283 | 46 groups, 2 dropped | no verdict | loss |
-| delete: CPU of every thread | paced | 3.809 [3.319, 4.310] | 0.270 | 47 groups, 1 dropped | no verdict | loss |
-| create: CPU of every thread | paced | 3.607 [3.257, 3.972] | 0.298 | 92 groups, 4 dropped | no verdict | loss |
-| update: CPU of every thread | larger than memory | 3.079 [2.667, 3.520] | 0.412 | 24 groups | no verdict | loss |
-| delete: CPU of every thread | larger than memory | 2.709 [2.321, 3.139] | 0.366 | 24 groups | no verdict | loss |
-| create: CPU of every thread | larger than memory | 2.490 [2.138, 2.902] | 0.471 | 24 groups | no verdict | loss |
+| update: CPU of every thread † | paced | 4.022 [3.500, 4.552] | 0.283 | 46 groups, 2 dropped | no verdict | loss |
+| delete: CPU of every thread † | paced | 3.809 [3.319, 4.310] | 0.270 | 47 groups, 1 dropped | no verdict | loss |
+| create: CPU of every thread † | paced | 3.607 [3.257, 3.972] | 0.298 | 92 groups, 4 dropped | no verdict | loss |
+| update: CPU of every thread † | larger than memory | 3.079 [2.667, 3.520] | 0.412 | 24 groups | no verdict | loss |
+| delete: CPU of every thread † | larger than memory | 2.709 [2.321, 3.139] | 0.366 | 24 groups | no verdict | loss |
+| create: CPU of every thread † | larger than memory | 2.490 [2.138, 2.902] | 0.471 | 24 groups | no verdict | loss |
 | delete: cycles | paced | 2.170 [2.066, 2.247] | 0.042 | 47 groups, 1 dropped | no verdict | loss |
 | update: cycles | paced | 2.098 [2.031, 2.138] | 0.073 | 46 groups, 2 dropped | no verdict | loss |
 | create: cycles | paced | 2.074 [2.032, 2.138] | 0.041 | 92 groups, 4 dropped | no verdict | loss |

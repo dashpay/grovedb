@@ -1266,7 +1266,8 @@ fn an_aged_state_is_read_at_every_count_of_files(index: &str, phase: &str) {
     assert!(said.contains("files by level ["), "{said}");
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
         .args(args(format!(
-            "pair {state} --warmup-reads 3 --between 40 --rewarm 3 --plan {phase}:2:5 --out {}",
+            "pair {state} --warmup-reads 3 --between 40 --rewarm 3 --plan {phase}:2:5 \
+             --plan step:40:1 --out {}",
             out.display()
         )))
         .output()
@@ -1278,10 +1279,20 @@ fn an_aged_state_is_read_at_every_count_of_files(index: &str, phase: &str) {
     );
     let sitting: Sitting = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     let files: Vec<u64> = (sitting.turns.iter())
-        .filter(|turn| turn.engine == "rocksdb" && turn.place < 2)
+        .filter(|turn| turn.engine == "rocksdb" && turn.place < 2 && turn.phase == phase)
         .map(|turn| turn.levels.as_ref().unwrap()[0])
         .collect();
     assert_eq!(files.len(), 5);
+    // The steps are written on from where the reads left the state, and the
+    // two engines end on one root.
+    let steps: Vec<_> = (sitting.turns.iter())
+        .filter(|turn| turn.phase == "step")
+        .collect();
+    assert_eq!(steps.len(), 4);
+    for turn in steps {
+        assert_eq!((turn.units, turn.blocks), (40, 2));
+        assert!(turn.logged_bytes > 0 && turn.physical_bytes >= turn.logged_bytes);
+    }
     assert!(
         files.windows(2).all(|two| two[1] == (two[0] + 1) % 4),
         "{files:?}"

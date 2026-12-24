@@ -312,7 +312,9 @@ fn parse_plan(text: &str) -> Option<Plan> {
     let [phase, units, groups] = text.split(':').collect::<Vec<_>>()[..] else {
         return None;
     };
-    let known = WRITES.iter().any(|(name, _)| *name == phase) || pair::is_read(phase);
+    let known = WRITES.iter().any(|(name, _)| *name == phase)
+        || phase == pair::STEP
+        || pair::is_read(phase);
     let (units, groups) = (units.parse().ok()?, groups.parse().ok()?);
     (known && units > 0 && groups > 0).then(|| Plan {
         phase: phase.to_string(),
@@ -400,9 +402,13 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         return refused("reads beside commits come before the updates and deletes".to_string());
     }
     let changes = |phase: &Plan| matches!(phase.phase.as_str(), "update" | "delete");
-    if between.steps > 0 && plan.iter().any(changes) {
+    let steps = |phase: &Plan| phase.phase == pair::STEP;
+    if (between.steps > 0 || plan.iter().any(steps)) && plan.iter().any(changes) {
         // They ask for documents of the load, some of which the steps delete.
-        return refused("a plan with --between has no updates and no deletes".to_string());
+        return refused("a plan with --between or steps has no updates and no deletes".to_string());
+    }
+    if (plan.iter().filter(|phase| steps(phase))).any(|phase| phase.units % 20 != 0) {
+        return refused("step: a turn writes whole blocks of 20 transitions".to_string());
     }
     let creates_beside: u64 = (plan.iter().filter(|phase| beside(phase)))
         .map(|phase| phase.units * 20 * 2 * phase.groups as u64)
@@ -1031,7 +1037,15 @@ mod tests {
             ),
             (
                 "--out s --between 20 --plan point_get:1:1 --plan update:20:1",
-                "a plan with --between has no updates and no deletes",
+                "a plan with --between or steps has no updates and no deletes",
+            ),
+            (
+                "--out s --plan step:20:1 --plan delete:20:1",
+                "a plan with --between or steps has no updates and no deletes",
+            ),
+            (
+                "--out s --plan step:30:1",
+                "step: a turn writes whole blocks of 20 transitions",
             ),
             (
                 "--out s --drop-group cold --plan cold_point_get:1:1",

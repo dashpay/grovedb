@@ -67,10 +67,10 @@ use super::{
     machine::{self, CgroupMemory, ColdMethod, CpuClocks, InMemory, StorageReads},
     queries::Shape,
     reading::{self, Beside, Cold, PREPARED},
-    run::{self, Answers, Meter, OpenPhase, ReadKind, Reads, Settings},
+    run::{self, Answers, BlockOfWrites, Meter, OpenPhase, ReadKind, Reads, Settings},
     BenchError,
 };
-use crate::workload::Rng;
+use crate::workload::{aging::BLOCK, Rng};
 
 /// What a row is held to, by the rule of `docs/lignindb/scorecard.md`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -335,6 +335,11 @@ pub fn check_phase(phase: &str, settings: &Settings) -> Result<(), BenchError> {
     read_kind(phase).map_or(Ok(()), |kind| kind.check(settings))
 }
 
+/// The write phase whose transitions are the next steps of the run that ages
+/// the state, instead of the stream's: on every index, and of documents that
+/// live.
+pub const STEP: &str = "step";
+
 /// The first word of the command that asks a worker for its [`Answers`].
 const ANSWERS: &str = "answers";
 
@@ -357,8 +362,9 @@ const ANSWERED: u64 = 16;
 /// and with `cold_` before the name each on a database just opened; with
 /// `beside_` before it the number is of blocks, and the reads are made for as
 /// long as the blocks are committed beside them ([`reading::beside`]);
-/// any other applies the next blocks of the stream until it has that many
-/// transitions, so the caller asks for the creates, the updates and the
+/// [`STEP`] takes that many steps of the run that ages the state, in
+/// whole blocks; any other applies the next blocks of the stream until it has
+/// that many transitions, so the caller asks for the creates, the updates and the
 /// deletes in the numbers and the order of `settings`. A line
 /// `answers PHASE COUNT` is no turn: the worker makes that many reads both
 /// without a proof and with one, checks them, and writes its [`Answers`]. Nor
@@ -486,7 +492,14 @@ pub fn worker<E: Engine + Sync>(
             } else {
                 while open.totals.transitions < units {
                     let meters = (&mut unit_meter, &mut commit_meter);
-                    open.block(&mut engine, stream, meters, settings, grove_version)?;
+                    let block = match phase {
+                        STEP => BlockOfWrites {
+                            ops: reads.age(BLOCK)?.concat(),
+                            transitions: BLOCK,
+                        },
+                        _ => BlockOfWrites::of(stream),
+                    };
+                    open.block(&mut engine, block, meters, settings, grove_version)?;
                 }
                 turn.units = open.totals.transitions;
             }
@@ -1193,6 +1206,9 @@ pub const MEASURES: &[Measure] = &[
     paired("whole block cycles", |turn| {
         a_block(turn, Some(turn.cycles? + turn.commit_cycles?))
     }),
+    paired("whole block instructions", |turn| {
+        a_block(turn, Some(turn.instructions? + turn.commit_instructions?))
+    }),
     total("CPU of every thread", |turn| {
         // Beside a writer the faster engine makes more reads, and uses more.
         // Over cold reads no other thread's CPU is measured.
@@ -1583,12 +1599,18 @@ pub fn table_of(
             Some(other) => format!("state on disk ({other})"),
             None => "file system not read".to_string(),
         };
+        let size = of_engine().map(|turn| turn.size_bytes).max();
+        let limit = of_engine().filter_map(|turn| turn.memory.limit).max();
+        let over = (size.zip(limit)).map(|(size, limit)| size as f64 / limit as f64);
         let _ = writeln!(
             out,
-            "{engine}: {state}; memory: most held {}, peak {}, limit {}",
+            "{engine}: {state}; memory: most held {}, peak {}, limit {}{}",
             most(|memory| memory.held),
             most(|memory| memory.peak),
             most(|memory| memory.limit),
+            over.map_or(String::new(), |over| {
+                format!(", the database {over:.2} times that")
+            }),
         );
     }
     let strain = |read: fn(&Strain) -> Option<f64>| {
