@@ -1,0 +1,218 @@
+# LigninDB on-disk format of the new store: numbers, pages and checksums
+
+This is the first of the documents of the formats of the new store, which
+the section "The redesign" of the LigninDB plan
+([dashpay/grovedb#1052](https://github.com/dashpay/grovedb/issues/1052))
+describes: a store of pages of 4 KiB, each whole and used as it was read. It
+defines what the pages share:
+
+- the numbers a page holds and how each is written (section 2)
+- the page, its kinds and its checksum (section 3)
+- how the records of a page lie in it (section 4)
+- what reading a page checks, and what it leaves to a whole check (section 5)
+- the errors (section 6)
+
+The pages themselves are in documents of their own:
+
+| Document | Pages |
+| --- | --- |
+| [`v2-spine-page.md`](v2-spine-page.md) | the spine page, which holds the nodes of Merk trees |
+| [`v2-value-page.md`](v2-value-page.md) | the value pages, and the pages of a value that is longer than a page |
+| [`v2-table-page.md`](v2-table-page.md) | the table from page number to place, and its directory |
+
+The formats of today's store are a different set and do not change:
+[`format.md`](format.md), [`tree-page.md`](tree-page.md),
+[`flat-page.md`](flat-page.md), [`page-delta.md`](page-delta.md),
+[`page-table.md`](page-table.md), [`segment-manifest.md`](segment-manifest.md),
+[`log-format.md`](log-format.md) and
+[`value-log-format.md`](value-log-format.md). The new store takes from them
+the byte conventions B1 to B4 of `format.md` (little-endian, fixed-width
+fields, no padding for alignment) and the checksum function of its rules C1
+and C2. No page of one store is a page of the other (N4).
+
+The code is `lignin_format::v2`: the numbers in `ids`, the page in `page`,
+the errors in `error`. It encodes, checks and reads bytes, and knows no file,
+no pool of pages, no transaction and no Merk. Section 7 maps each rule to its
+code and its tests.
+
+The layouts of the spine page, the value pages and the pages of a long value
+are open until the store's size and its cold reads are decided. Their
+constants are named in the code so that a decision moves one of them.
+
+## 1. Terms
+
+- **Page.** 4,096 bytes that are written, checked and read as one. An
+  **image** is the bytes of one page.
+- **Page number.** The name by which records name a page. It stays with the
+  page's contents when the page is written to another place.
+- **Place.** Where an image lies: a file of the store and an index in that
+  file. The table turns a page number into a place.
+- **Node.** A node of a Merk tree. Its **identity** is a number it is given
+  once and keeps for as long as it exists, whatever page its record lies in.
+- **Record.** What a page holds of one node. A record lies in a **slot** of
+  its page.
+
+## 2. Numbers
+
+Every number is little-endian and has a fixed width.
+
+| Number | Bytes | Values | The zero bytes |
+| --- | --- | --- | --- |
+| Page number | 4 | 1 to 2^32 - 1 | no page |
+| Slot | 1 | 0 to 254 | a slot; the byte 255 is no slot |
+| Node place | 5 | a page number, then a slot | no place |
+| Place | 4 | a file, 1 to 63, in the six high bits; an index, 1 to 2^26 - 1, in the 26 low bits | no place |
+| Identity | 5 | 1 to 2^40 - 1 | no identity |
+| Generation | 5 | 1 to 2^40 - 1 | no generation |
+| Epoch | 8 | 0 to 2^64 - 1 | the first epoch |
+
+- **N1. A number that has a "no" value is refused where a value is
+  required.** A decoder answers `None` for the zero bytes of a page number,
+  a node place, an identity and a generation, and for the byte 255 of a slot.
+  A place decodes to `None` for four zero bytes and to an error for bytes
+  that name a file without an index or an index without a file.
+- **N2. A page has at most 255 slots,** so a slot is one byte and a node
+  place five.
+- **N3. A place is a file and an index.** The index counts the pages of the
+  file from 1; a file's first 4,096 bytes are its header and no page. A file
+  of the largest index is 256 GiB. Two rules follow from a place being under
+  the checksum of the page that lies there (P3):
+  - A file keeps its number in every checkpoint that inherits it. Under
+    another number its pages fail their checksum.
+  - A store has at most 63 files that hold pages. The format has no number
+    for a 64th, and a store that would need one refuses by name.
+- **N4. Nothing of today's store is a page here.** The first byte of an
+  image is its kind (P2). The codes 1, 2 and 3, which are the page kinds of
+  today's store, are refused by a name of their own.
+- **N5. An identity and a generation are 40 bits.** At one thousand new
+  nodes a second, every second, the identities last for 34 years.
+
+A **length** that has no fixed width is written as an unsigned LEB128 number
+of at most 32 bits: seven bits a byte, the low ones first, the high bit of a
+byte set where another byte follows.
+
+- **N6. A length has one form,** the shortest. A length whose last byte is
+  zero behind another byte, one of more than five bytes, and one of more than
+  32 bits are refused.
+
+## 3. The page
+
+```
+0       kind (1 byte)
+1       header and contents of the kind
+4092    checksum (4 bytes)
+4096
+```
+
+- **P1. A page is 4,096 bytes.** Bytes of another length are no page.
+- **P2. The first byte is the kind.**
+
+  | Code | Kind | Document |
+  | --- | --- | --- |
+  | 16 | spine page | `v2-spine-page.md` |
+  | 17 | value page of a Merk's own | `v2-value-page.md` |
+  | 18 | shared value page | `v2-value-page.md` |
+  | 19 | page of a long value | `v2-value-page.md` |
+  | 20 | index page of a long value | `v2-value-page.md` |
+  | 21 | leaf of flat records | reserved |
+  | 22 | branch of flat records | reserved |
+  | 23 | table page | `v2-table-page.md` |
+  | 24 | directory page of the table | `v2-table-page.md` |
+
+  Any other code is refused: 1, 2 and 3 as a page of today's store, the rest
+  as no kind.
+- **P3. The last four bytes are the checksum of the place and the page.** It
+  is the masked CRC32C of `format.md` (C1, C2) over the four bytes of the
+  place the image lies at, as N3 writes them, and then the first 4,092 bytes
+  of the image. The place itself is not in the page.
+
+  So an image that is torn or damaged is refused, and so is a whole image
+  that was written to, or read from, another place than the one it was made
+  for.
+- **P4. A page names itself.** Each kind's header holds the page's number,
+  or for a page of the table its index. A reader asks for a page by that
+  number and is refused an image that holds another: a table entry that
+  names the image of another page is found at the first read.
+- **P5. Every byte a page does not use is zero.**
+
+## 4. Records in a page
+
+A spine page and a value page hold records of different lengths. Both lay
+them out the same way.
+
+```
+header | directory, one field a record -->      zeros      <-- records | checksum
+```
+
+- **L1. The directory follows the header** and has one field of two bytes
+  for each record: the offset of the record's first byte from the start of
+  the page.
+- **L2. The records lie against the checksum, in the order of the
+  directory.** The first record ends at byte 4,092. Each later one ends
+  where the one before it in the directory begins.
+- **L3. A record has no length field.** It ends where L2 says, and its last
+  field takes what is left of it.
+- **L4. The bytes between the directory and the lowest record are zero**
+  (P5).
+
+## 5. Reading
+
+A reader takes an image in one of two ways.
+
+- **Opened from bytes** that were read from a place, with the number the
+  reader asked for. This checks, in this order, the length (P1), the
+  checksum with the place (P3), the kind (P2) and the number (P4).
+- **Taken as it was opened before,** as a pool of pages hands it out. The
+  checksum is not made again.
+
+After that:
+
+- **R1. A reader never panics, whatever the bytes are.** Every accessor
+  checks the bounds of what it reads and answers with a value or an error.
+- **R2. A reader copies nothing and allocates nothing.** What it answers
+  with are the bytes of the image.
+- **R3. A field is checked when it is read.** Reading one record does not
+  read the others, and reading one field of a spine page's record does not
+  read the record's other fields.
+- **R4. The whole check is a call of its own.** It reads every record and
+  holds the page to its one form: every rule of the page's document, P5 and
+  L1 to L4. A page that passes it comes out of its writer again as the same
+  bytes.
+- **R5. A page has one form.** For what a page holds there is one sequence
+  of bytes, the one its writer writes. A reader that did not run the whole
+  check has not been told that the page is in it.
+
+## 6. Errors
+
+Every decoder and builder answers with `Error`, whose `Display` text is one
+line.
+
+| Error | When |
+| --- | --- |
+| `PageLength` | the bytes are not 4,096 (P1) |
+| `Checksum` | the stored checksum is not that of the bytes at this place (P3) |
+| `OldPageKind` | the kind is 1, 2 or 3 (N4) |
+| `UnknownPageKind` | the kind is no code of P2 |
+| `WrongPageKind` | the image is a page of another kind than the reader asked for |
+| `WrongNumber` | the image names another page than the reader asked for (P4) |
+| `Page(fault)` | the header or the layout of the page is not valid |
+| `Record { at, fault }` | the record in the slot `at`, or the entry at the position `at`, is not valid or cannot be written |
+| `PageFull` | a builder was given more than the page holds; the builder is as it was |
+
+A `Fault` names the rule that was broken. Each page's document names the
+faults of its rules.
+
+## 7. Code and tests
+
+| Rule | Code | Tests |
+| --- | --- | --- |
+| N1, N2, N5 | `ids::{PageNumber, Slot, NodePlace, Identity, Generation, Epoch}` | `a_page_number_round_trips_and_zero_is_none`, `a_slot_is_one_byte_below_255`, `a_node_place_is_a_page_number_and_a_slot`, `an_identity_and_a_generation_are_forty_bits_from_one`, `an_epoch_counts_up_from_zero` |
+| N3 | `ids::Place` | `a_place_is_six_bits_of_file_and_twenty_six_of_index`, `every_four_bytes_are_a_place_no_place_or_refused` |
+| N4, P2 | `page::PageKind`, `page::kind_at` | `a_kind_has_one_code_and_no_code_of_the_store_before`, `an_image_of_another_kind_or_of_the_store_before_is_refused_by_name` |
+| N6 | `page::Fields::varint` | `a_length_has_one_form_and_every_other_is_refused` |
+| P1 | `page::verified` | `an_image_that_is_cut_or_too_long_is_refused_by_its_length` |
+| P3 | `page::{seal, verified}` | `a_sealed_image_verifies_at_its_place_and_at_no_other`, `every_flipped_bit_of_an_image_is_refused`, `a_torn_image_is_refused`, `a_place_that_reads_as_zeros_is_no_page_even_where_its_checksum_fits` |
+| P4 | each page's `open` | `a_page_is_refused_at_another_place_under_another_number_or_as_another_kind` and its like in each page's tests |
+| R1 | every reader | the fuzz targets `v2_spine`, `v2_value`, `v2_long`, `v2_table`; `every_target_takes_the_pages_and_what_is_made_of_them` |
+| R2 | every reader | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |
+| R4, R5 | each page's `check` | the fuzz targets; `no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form` |
