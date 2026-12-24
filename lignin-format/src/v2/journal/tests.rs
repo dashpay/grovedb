@@ -762,3 +762,28 @@ fn no_bytes_make_the_reader_panic() {
     }
     assert!(read > 300, "{read} changed records were records");
 }
+
+#[test]
+fn a_list_is_whole_items_and_pins_say_how_many_they_are() {
+    assert_eq!(
+        List::<Place>::new(&[12, 0, 0, 4, 1]).err(),
+        Some(Fault::Cut)
+    );
+    assert_eq!(List::<Moved>::new(&[0; 9]).err(), Some(Fault::Cut));
+    let list = List::<Place>::new(&[12, 0, 0, 4]).expect("a list");
+    assert_eq!((list.len(), list.is_empty()), (1, false));
+    assert_eq!(list.as_bytes(), [12, 0, 0, 4]);
+
+    let pin = PinParts {
+        id: 5,
+        epoch: Epoch::new(4),
+        directory: &[place(1, 3)],
+    };
+    let mut bytes = Vec::new();
+    Pins::encode(&[pin], &mut bytes).expect("pins");
+    let pins = Pins::read(&mut Fields::new(&bytes), 1).expect("pins");
+    assert_eq!((pins.len(), pins.is_empty()), (1, false));
+    assert!(format!("{pins:?}").contains("id: 5"));
+    let none = Pins::read(&mut Fields::new(&[]), 0).expect("no pin");
+    assert_eq!((none.len(), none.is_empty()), (0, true));
+}

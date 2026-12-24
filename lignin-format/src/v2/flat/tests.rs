@@ -987,3 +987,24 @@ fn no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form() {
         }
     }
 }
+
+#[test]
+fn a_long_value_whose_tail_makes_its_entry_longer_than_a_leaf_holds_is_refused() {
+    let mut leaf = FlatLeafBuilder::new(number(9), b"").expect("a builder");
+    // A value of 10,000 bytes under a key of one byte: two long pages and
+    // a tail. With a tail of 4,070 bytes the entry has 2 + 1 + 6 + 8 +
+    // 4,070 = 4,087 bytes, seven more than the longest entry.
+    let long = Owned::long(1, 10_000, 4_070, 100);
+    assert_eq!(
+        leaf.push(b"k", &long.value()),
+        Err(Error::Entry {
+            at: 0,
+            fault: Fault::ValueLength
+        })
+    );
+    assert_eq!(leaf.count(), 0);
+    // With seven bytes less it is the longest entry, and fills the leaf.
+    let long = Owned::long(1, 10_000, 4_063, 100);
+    assert_eq!(leaf.push(b"k", &long.value()), Ok(()));
+    assert_eq!(leaf.room(), 0);
+}

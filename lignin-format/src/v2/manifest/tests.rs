@@ -454,3 +454,33 @@ fn no_body_makes_the_reader_panic() {
     }
     assert!(read > 100, "{read} changed manifests were manifests");
 }
+
+#[test]
+fn the_pins_of_a_manifest_ascend_by_their_ids() {
+    let with = |id: u64| {
+        let mut manifest = small();
+        manifest.pins.push(ManifestPin {
+            id,
+            epoch: Epoch::new(30),
+            directory: vec![place(2, 9)],
+        });
+        manifest
+    };
+    let bytes = with(7).encode().expect("a manifest");
+    assert_eq!(Manifest::decode(&bytes), Ok(with(7)));
+    for id in [6, 5] {
+        assert_eq!(with(id).encode(), Err(Error::Body(Fault::Order)));
+    }
+    // As a reader finds it: the second pin stands behind the places, the
+    // moved node and the first pin's 22 bytes.
+    let second_at = HEAD + 12 + 10 + 22;
+    for id in [6u64, 5] {
+        let mut body = body_of(&bytes);
+        assert_eq!(body[second_at..second_at + 8], 7u64.to_le_bytes());
+        body[second_at..second_at + 8].copy_from_slice(&id.to_le_bytes());
+        assert_eq!(
+            Manifest::decode(&framed(&body)),
+            Err(Error::Body(Fault::Order))
+        );
+    }
+}

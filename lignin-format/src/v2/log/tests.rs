@@ -1974,3 +1974,47 @@ fn a_flat_put_names_no_row_that_has_an_entry_of_its_own() {
     assert_eq!(written(&put), bytes);
     assert_eq!(entry_of(&bytes), Ok(put));
 }
+
+#[test]
+fn no_group_follows_the_last_version() {
+    // A file that comes after the last version but two holds one group.
+    let start = LogStart {
+        base: 0,
+        after: version(u64::MAX - 2),
+    };
+    let (mut file, written) = file_of(&start, 600, vec![(Counter::NONE, Vec::new())]);
+    let valid = file.len() as u64;
+    assert_eq!(read(&file), (written.clone(), valid, None));
+    assert_eq!(written[0].1, version(u64::MAX - 1));
+    // Whatever stands behind the group of the last version is no group.
+    let mut more = Vec::new();
+    GroupWriter::new(version(u64::MAX - 1), Counter::NONE, &mut more)
+        .finish()
+        .expect("a group");
+    file.extend_from_slice(&more);
+    let failure = Some(Error::Body(Fault::Version));
+    assert_eq!(read(&file), (written, valid, failure));
+}
+
+#[test]
+fn a_value_says_how_long_it_is() {
+    let kept = LogValue::Kept {
+        len: 300,
+        kind: ValueKind([4, 11]),
+    };
+    assert_eq!(
+        (kept.len(), kept.is_empty(), kept.missing()),
+        (300, false, 0)
+    );
+    let whole = LogValue::whole(b"abc");
+    assert_eq!(
+        (whole.len(), whole.is_empty(), whole.missing()),
+        (3, false, 0)
+    );
+    let begun = LogValue::Stated {
+        len: 10,
+        here: b"abcd",
+    };
+    assert_eq!((begun.len(), begun.missing()), (10, 6));
+    assert!(LogValue::whole(b"").is_empty());
+}
