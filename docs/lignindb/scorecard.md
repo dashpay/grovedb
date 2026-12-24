@@ -29,6 +29,8 @@ A machine that is short of memory takes file cache back from every process, also
 - has no count of its reads; or
 - had an engine that held more than 0.9 of its memory limit. On tmpfs that is the peak of its cgroup. On disk it is the memory that cannot be taken back, since the peak there has file cache in it, and a loss of that cache shows as reads of storage.
 
+The state itself lies in memory there, so neither a page that LigninDB loads into its pool nor a compaction of RocksDB's reads storage, and neither can drop a group. What does is a page of the program that the machine took out of its file cache; the card runs the program from memory for that. In the pilots both engines were past the rule about equally often, at every count of files in level 0.
+
 It is a rule of counts, and never of a ratio. The table gives the groups dropped for each engine.
 
 ## The queries
@@ -61,6 +63,8 @@ So every row of a read, warm and cold, is measured like this:
 - **Who flushes.** For the rows of an engine that runs, the engines flush by themselves (`--unflushed`), about every other time, and a group counts under the number of files it met. A forced flush would empty RocksDB's memtable, where the nodes near every root lie, since each write makes them anew: with level 0 empty a proof of one document cost it 715,000 instructions right behind a flush, and 623,000 after one block more. A node never reads from an empty memtable. A database that was just opened does, so for the cold rows a flush follows the steps.
 - **A row is LigninDB's mean over the four counts by RocksDB's**, each count's value the median of its groups. The interval comes from drawing the groups of each count again. A row needs at least six groups at each count. The best and the worst count stand beside it.
 - **Every turn's record has the number of files of each level.**
+
+**The size** of both states is a row too, with the bar of 1.10: after the load, from three loads of each, and aged, from every sitting over an aged state. There it is read at the end of every turn, so over whole cycles of what flushes add to RocksDB's files and compactions take from them. The state of `dated` matters most: each document has two small trees of its own in it, and in a pilot it took LigninDB 1.39 times RocksDB's bytes after the load, where the reference state takes it 0.95 times.
 
 ### The states of a query
 

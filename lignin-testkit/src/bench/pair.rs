@@ -106,8 +106,8 @@ impl Bar {
             read_kind(phase),
             Some(ReadKind::PointProof | ReadKind::Proof(Shape::Document))
         );
-        // Beside reads a writer has rows of its own.
-        let of_the_writer = ["commit", "whole block", "bytes logged", "physical"];
+        // Beside reads a writer has rows of its own, and so has the state.
+        let of_the_writer = ["commit", "whole block", "bytes logged", "physical", "size"];
         let of_reads = is_read(phase) && !of_the_writer.iter().any(|of| measure.starts_with(of));
         match of_reads {
             true if point_proof && measure != BYTES_READ => Bar::POINT_PROOF,
@@ -1121,6 +1121,9 @@ pub const MEASURES: &[Measure] = &[
         turn.beside.is_none().then_some(())?;
         Some(turn.thread_cpu_us? + turn.background_cpu_us)
     }),
+    // Of an aged state that is written on between the groups, so over whole
+    // cycles of what an engine's files grow and shrink by.
+    paired("size on disk", |turn| Some(turn.size_bytes as f64)),
     total("bytes logged", |turn| {
         (turn.blocks > 0).then_some(turn.logged_bytes as f64)
     }),
@@ -1754,6 +1757,7 @@ mod tests {
             ("beside_document_proof", "cycles", Bar::POINT_PROOF),
             ("beside_document_proof", "commit wall median", Bar::OTHER),
             ("beside_owner_query", "whole block wall median", Bar::OTHER),
+            ("dated_query", "size on disk", Bar::OTHER),
             ("create", "cycles", Bar::OTHER),
             ("churn", "physical bytes", Bar::OTHER),
         ] {

@@ -35,7 +35,7 @@ cores=${CORES:-0-3}
 ram=${TMPFS:-/dev/shm}/lignin-card
 read -r -a workload <<< "${WORKLOAD:-}"
 # What the quick card is judged on. Its sittings time every turn too, and those times are not shown.
-counts='cycles,instructions,bytes read,commit cycles,commit instructions,whole block cycles,CPU of every thread,bytes logged'
+counts='cycles,instructions,bytes read,size on disk,commit cycles,commit instructions,whole block cycles,CPU of every thread,bytes logged'
 # And the queries beside commits, whose times are rows of their own.
 beside='wall median,wall 99th percentile,cycles,instructions,commit wall median,whole block wall median'
 export LIGNIN_BENCH_PERF_EVENTS=cycles:u,cycles:k
@@ -95,15 +95,19 @@ tables() {
             esac
         done
     done
-    for name in runs writes-paced; do
+    for name in runs writes-paced loads-by-time; do
         [ -s "$out/$name-3.json" ] && { echo "$name"; "$bin" repeats "$out/$name"-[123].json; }
     done
     return 0
 }
 
 if [ "$mode" != table ]; then
+    # The program runs from memory: on a busy machine its own pages leave the file cache, and to read
+    # them back is a read of storage in a turn whose state is in memory.
     cp "$bin" "$out/lignin-bench"
-    bin=$out/lignin-bench
+    mkdir -p "$ram"
+    cp "$bin" "$ram/lignin-bench"
+    bin=$ram/lignin-bench
     # Both engines start a block at the same times: where the state is in memory, and where not.
     paced=(--every-ms 250)
     paced_larger=(--every-ms 500)
@@ -114,7 +118,7 @@ if [ "$mode" != table ]; then
     cold=(--drop-group cold)
     reads=("${between[@]}" --plan point_get:1000:48 --plan point_query_proof:400:48)
     churn=(--plan churn:5000:10)
-    trap 'rmdir "$ram" "$out/copies" 2>/dev/null || true' EXIT
+    trap 'rm -f "$ram/lignin-bench"; rmdir "$ram" "$out/copies" 2>/dev/null || true' EXIT
 fi
 # queries NAME LIMIT COPIES PREFIX GROUPS SIZES ARGS...: the twelve queries, the last two over the
 # state by time. SIZES are the units of a turn, of each query and then of each proof.
@@ -159,7 +163,7 @@ case $mode in
         whole writes-paced writes --scratch "$state" --copies "$ram" "${phases[@]}" "${paced[@]}"
         ;;
     queries)
-        sizes="1000 1000 40 100 40 20 400 400 20 40 40 20"
+        sizes="2000 2000 40 100 40 20 400 400 20 40 40 20"
         few="100 100 5 20 5 5 100 100 5 20 5 5"
         after=(--between 1500 --unflushed --rewarm 0)
         queries warm 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${between[@]}"
@@ -169,12 +173,15 @@ case $mode in
         queries after-512 6G "$ram" "" 48 "$sizes" "${cold[@]}" "${after[@]}" --set cache_mb=512
         # A database that was just opened has written nothing yet, so here a flush follows the steps.
         # RocksDB's process grows with every opening, and a cold read finds nothing in memory anyway.
-        queries cold 1G "$out/copies" cold_ 24 "10 10 5 10 5 5 10 10 5 10 5 5" --between 1500 --rewarm 0
+        queries cold 1G "$out/copies" cold_ 24 "6 6 4 6 4 4 6 6 4 6 4 4" --between 1500 --rewarm 0
         # RocksDB keeps 128 MiB of what it has flushed for its transactions, and does not run in less.
         small=(--set cache_mb=192 --between 1500 --unflushed --rewarm 60)
         queries larger 384M "$out/copies" "" 48 "$few" "${small[@]}"
         # What the machine takes back by itself: of two shapes, one document and an owner's.
         shapes="0 4" queries larger-control 4G "$out/copies" "" 48 "$few" "${small[@]}"
+        # The size of the state by time after its load, three times; aged, it is in every sitting above.
+        whole loads-by-time run --scratch "$out/runs" --index owner-created --creates 0 --updates 0 --deletes 0 \
+            --point-reads 20 --reference-reads 5 --warmup-reads 30 --cold-reads 0 --checkpoints 0 --reopens 0
         queries beside 6G "$ram" beside_ 48 "8 8 8 8 8 8 8 8 8 8 8 8" "${cold[@]}" "${between[@]}"
         ;;
     full)

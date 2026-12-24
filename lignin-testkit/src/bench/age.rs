@@ -13,7 +13,7 @@ use grovedb_version::version::GroveVersion;
 
 use super::{
     engine::{Block, Engine},
-    run::{kept_database, Settings},
+    run::{disk_usage, kept_database, Settings},
     BenchError,
 };
 use crate::workload::{aging::Aging, drive::Documents, Op};
@@ -86,10 +86,11 @@ pub(super) fn age<E: Engine>(
     engine.flush()?;
     engine.wait_for_background()?;
     let (root, levels) = (engine.root_hash(grove_version)?, engine.levels()?);
+    let size = disk_usage(&dir)?.bytes;
     drop(engine);
     noted(format!("aged={}\n", aging.steps()))?;
     Ok(format!(
-        "{}: {} steps since the load, {} documents live, root hash {}{}\n",
+        "{}: {} steps since the load, {} documents live, root hash {}, {size} bytes on disk{}\n",
         E::NAME,
         aging.steps(),
         aging.live(),
