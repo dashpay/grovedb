@@ -18,6 +18,14 @@
 //!
 //! The test says what it compared and what the reader passed on, by
 //! rule, as it goes and at its end.
+//!
+//! A large state is walked by several runs at once, each on a copy of
+//! its own: a run can be told after how many Merks of the walk its
+//! comparisons begin (`LIGNIN_READER_STATE_FROM`) and after how many
+//! Merks it ends (`LIGNIN_READER_STATE_MERKS`). The walk goes through
+//! the Merks in one order, so the runs' parts lie end to end. The Merks
+//! before a run's part are only listed, which is one read of their rows
+//! through Merk's path.
 
 use std::collections::BTreeMap;
 
@@ -32,6 +40,9 @@ const STATE: &str = "LIGNIN_READER_STATE";
 /// The variable that says after how many Merks the walk ends, where it
 /// is to end before the last.
 const MERKS: &str = "LIGNIN_READER_STATE_MERKS";
+/// The variable that says after how many Merks of the walk the
+/// comparisons begin, where they are not to begin at the first.
+const FROM: &str = "LIGNIN_READER_STATE_FROM";
 
 /// What a walk compared, and the answers that differed.
 #[derive(Default)]
@@ -265,6 +276,10 @@ fn the_reader_reads_a_state_that_a_node_wrote_as_merk_does() {
         Ok(merks) => merks.parse().expect("a number of Merks"),
         Err(_) => u64::MAX,
     };
+    let from: u64 = match std::env::var(FROM) {
+        Ok(merks) => merks.parse().expect("a number of Merks"),
+        Err(_) => 0,
+    };
     let db = Lignin::open_with_engine(std::path::Path::new(&dir)).expect("the store opens");
     let latest = GroveVersion::latest();
     let engine = db.engine();
@@ -312,6 +327,11 @@ fn the_reader_reads_a_state_that_a_node_wrote_as_merk_does() {
                 }
             }
             keys.push(key);
+        }
+        if compared.merks <= from {
+            // A Merk before this run's part: its trees are found, and
+            // another run compares its reads.
+            continue;
         }
         one_merk(
             &db,
@@ -369,6 +389,10 @@ fn the_reader_reads_a_state_that_a_node_wrote_as_merk_does() {
     }
     let counts = engine.reader_counts();
     println!(
+        "the Merks after the first {from} of the walk are compared, to its Merk {}",
+        compared.merks
+    );
+    println!(
         "{} Merks ({} in a write transaction too) with {} rows; {} left unread; compared: {} \
          point reads, {} queries, {} proofs, {} proofs of an aggregate; ended in an error on \
          both paths: {:?}; the reader answered {} reads ({} queries, {} proofs) and passed on \
@@ -394,5 +418,5 @@ fn the_reader_reads_a_state_that_a_node_wrote_as_merk_does() {
         compared.differed.len(),
         compared.differed[0]
     );
-    assert!(counts.served > 0 && compared.merks > 0);
+    assert!(counts.served > 0 && compared.merks > from);
 }
