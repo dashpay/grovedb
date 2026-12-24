@@ -5,15 +5,21 @@
 #   card.sh quick BIN STATE OUT    cycles, instructions, bytes, pages, reads of storage and CPU of
 #                                  every row, and the wall time of the warm reads
 #   card.sh full  BIN STATE OUT    the wall time of the other rows, and the same again beside it
+#   card.sh queries BIN STATE OUT  the queries of Drive, each without a proof and with one: warm,
+#                                  right after writes, cold, on a state far larger than memory, and
+#                                  beside commits
 #   card.sh table OUT              the tables of what OUT holds, from the raw turns and reports
 #
 # BIN is a release build of lignin-bench. STATE holds the reference state of both engines
-# (`run --keep --creates 0 --updates 0 --deletes 0`, LigninDB's with --set pace=block). OUT is a
+# (`run --keep --creates 0 --updates 0 --deletes 0`). Its reads are of a state that was aged after that,
+# in AGED (`age --steps 2000000` over a copy of STATE). OUT is a
 # directory on the disk that is measured. CORES (default 0-3) are the CPUs of both engines, TMPFS
 # (default /dev/shm) takes the copies of a state in memory. What OUT holds already is not sat again,
 # so a card that was cut off goes on where it was; STEPS names the steps to sit, all by default.
 # WORKLOAD (default empty) is the workload STATE was made with, where it is not the reference:
 # "--seed 7 --sizes mixed" is the one held out of the tuning.
+# `queries` needs READ_SEED, which the documents and owners it asks for are drawn from, and in
+# STATE_BY_TIME a state loaded and aged so, with --index owner-created beside those options.
 # It needs systemd with cgroup v2, and `perf` that counts for the caller.
 set -euo pipefail
 
@@ -21,7 +27,7 @@ usage() { sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
 mode=${1:-}
 case $mode in
-    quick | full) [ $# = 4 ] || usage; bin=$(realpath "$2") state=$(realpath "$3"); mkdir -p "$4"; out=$(realpath "$4") ;;
+    quick | full | queries) [ $# = 4 ] || usage; bin=$(realpath "$2") state=$(realpath "$3") by_time=$(realpath "${STATE_BY_TIME:-$3}") aged=$(realpath "${AGED:-$3}"); mkdir -p "$4"; out=$(realpath "$4") ;;
     table) [ $# = 2 ] || usage; out=$(realpath "$2") bin=${BIN:-$2/lignin-bench} ;;
     *) usage ;;
 esac
@@ -29,7 +35,9 @@ cores=${CORES:-0-3}
 ram=${TMPFS:-/dev/shm}/lignin-card
 read -r -a workload <<< "${WORKLOAD:-}"
 # What the quick card is judged on. Its sittings time every turn too, and those times are not shown.
-counts='cycles,instructions,commit cycles,commit instructions,whole block cycles,CPU of every thread,bytes logged'
+counts='cycles,instructions,bytes read,commit cycles,commit instructions,whole block cycles,CPU of every thread,bytes logged'
+# And the queries beside commits, whose times are rows of their own.
+beside='wall median,wall 99th percentile,cycles,instructions,commit wall median,whole block wall median'
 export LIGNIN_BENCH_PERF_EVENTS=cycles:u,cycles:k
 
 wanted() { [ -z "${STEPS:-}" ] || [[ " $STEPS " == *" $1 "* ]]; }
@@ -67,7 +75,7 @@ whole() {
 }
 
 tables() {
-    local name
+    local name shape
     echo "# lignin-bench $(sha256sum < "$bin" | cut -c1-16)"
     for name in reads-256 reads-162 paced back-to-back larger-than-memory larger-control full-paced full-disk; do
         [ -s "$out/$name.json" ] || continue
@@ -75,6 +83,16 @@ tables() {
             reads-256 | full-*) "$bin" pair-table "$out/$name.json" ;;
             *) "$bin" pair-table --measures "$counts" "$out/$name.json" ;;
         esac
+    done
+    for name in warm after cold larger larger-control beside; do
+        for shape in 0 1 2 3 4 5; do
+            [ -s "$out/$name-$shape.json" ] || continue
+            case $name in
+                warm | after) "$bin" pair-table "$out/$name-$shape.json" ;;
+                beside) "$bin" pair-table --measures "$beside" "$out/$name-$shape.json" ;;
+                *) "$bin" pair-table --measures "$counts" "$out/$name-$shape.json" ;;
+            esac
+        done
     done
     for name in runs writes-paced; do
         [ -s "$out/$name-3.json" ] && { echo "$name"; "$bin" repeats "$out/$name"-[123].json; }
@@ -85,30 +103,66 @@ tables() {
 if [ "$mode" != table ]; then
     cp "$bin" "$out/lignin-bench"
     bin=$out/lignin-bench
-    paced=(--set pace=block)
+    # Both engines start a block at the same times: where the state is in memory, and where not.
+    paced=(--every-ms 250)
+    paced_larger=(--every-ms 500)
+    # Before each group of reads both engines age their state by 1,500 steps and flush, so RocksDB is
+    # read at 0, 1, 2 and 3 files in level 0, and make 600 untimed reads.
+    between=(--between 1500 --rewarm 600)
     cold=(--drop-group cold)
-    reads=(--plan point_get:1000:48 --plan point_query_proof:400:48)
+    reads=("${between[@]}" --plan point_get:1000:48 --plan point_query_proof:400:48)
     churn=(--plan churn:5000:10)
     trap 'rmdir "$ram" "$out/copies" 2>/dev/null || true' EXIT
 fi
+# queries NAME LIMIT COPIES PREFIX GROUPS SIZES ARGS...: the twelve queries, the last two over the
+# state by time. SIZES are the units of a turn, of each query and then of each proof.
+queries() {
+    local name=$1 limit=$2 copies=$3 prefix=$4 groups=$5 sizes=$6 index=0 shape half plan=()
+    shift 6
+    local -a size
+    read -r -a size <<< "$sizes"
+    for half in query proof; do
+        for shape in document absent keys range owner dated; do
+            plan[index]=$prefix${shape}_$half:${size[index]}:$groups
+            index=$((index + 1))
+        done
+    done
+    local seed=(--read-seed "${READ_SEED:?names no seed}")
+    for shape in 0 1 2 3 4; do
+        state=$aged sit "$name-$shape" "$limit" "$copies" "$@" "${seed[@]}" --plan "${plan[shape]}" --plan "${plan[shape + 6]}"
+    done
+    state=$by_time sit "$name-5" "$limit" "$copies" "$@" "${seed[@]}" --index owner-created --plan "${plan[5]}" --plan "${plan[11]}"
+}
+
 case $mode in
     quick)
         # The state in memory: the reads at both sizes of the pool, then the writes at steady state.
-        sit reads-256 4G "$ram" "${cold[@]}" "${reads[@]}" --plan references_proof:40:152
-        sit reads-162 4G "$ram" "${cold[@]}" "${reads[@]}" --plan references_proof:40:48 --set cache_mb=162
+        state=$aged sit reads-256 6G "$ram" "${cold[@]}" "${reads[@]}" --plan references_proof:40:48
+        state=$aged sit reads-162 6G "$ram" "${cold[@]}" "${reads[@]}" --plan references_proof:40:48 --set cache_mb=162
         writes=(--plan create:600:96 --plan update:600:48 --plan delete:600:48)
         sit paced 6G "$ram" "${cold[@]}" "${paced[@]}" "${churn[@]}" "${writes[@]}"
         sit back-to-back 6G "$ram" "${cold[@]}" "${churn[@]}" "${writes[@]}"
         # The state larger than the memory, on disk, and the same with room: what the machine takes
         # back by itself shows in the second.
         larger=(--plan create:600:24 --plan update:600:24 --plan delete:600:24)
-        sit larger-than-memory 384M "$out/copies" "${paced[@]}" "${larger[@]}"
-        sit larger-control 4G "$out/copies" "${paced[@]}" "${larger[@]}"
+        sit larger-than-memory 384M "$out/copies" "${paced_larger[@]}" "${larger[@]}"
+        sit larger-control 4G "$out/copies" "${paced_larger[@]}" "${larger[@]}"
         # Whole runs: the load and long phases back to back with the size, the checkpoint, the reopen
-        # and the cold reads, and long phases with write-back paced by the block.
+        # and the cold reads, and long phases on the schedule.
         phases=(--churn 100000 --creates 200000 --updates 200000 --deletes 200000)
         whole runs run --scratch "$out/runs" "${phases[@]}"
+        phases=(--churn 50000 --creates 100000 --updates 100000 --deletes 100000)
         whole writes-paced writes --scratch "$state" --copies "$ram" "${phases[@]}" "${paced[@]}"
+        ;;
+    queries)
+        # Little is read from storage only to be warm: a cold read finds nothing in memory anyway.
+        small=(--set cache_mb=128 --between 1500)
+        queries warm 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" "${between[@]}"
+        queries after 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" --between 1500 --rewarm 0
+        queries cold 256M "$out/copies" cold_ 24 "10 10 5 10 5 5 10 10 5 10 5 5" "${small[@]}" --rewarm 0
+        queries larger 256M "$out/copies" "" 24 "100 100 5 20 5 5 100 100 5 20 5 5" "${small[@]}" --rewarm 60
+        queries larger-control 4G "$out/copies" "" 24 "100 100 5 20 5 5 100 100 5 20 5 5" "${small[@]}" --rewarm 60
+        queries beside 6G "$ram" beside_ 48 "8 8 8 8 8 8 8 8 8 8 8 8" "${cold[@]}"
         ;;
     full)
         # The times of the writes on both file systems: a win has to hold in both.

@@ -8,7 +8,7 @@ The machines are shared with other work, so no row divides a time of one sitting
 
 - **Each engine has a process of its own**, in a cgroup of its own with the same memory limit, on the same cores, over a copy of the same state, which is read into memory before the engine opens it.
 - **The engines take short turns**, one at a time: RocksDB, LigninDB, LigninDB, RocksDB, then the other way about. Four turns are a group.
-- **A turn ends when its own engine's background work is idle**, by what the engine tells of it. That wait is in no time row. The CPU of the engine's other threads in it, and what the process used between its turns, are in the row of the engine's CPU.
+- **A turn ends when its own engine's background work is idle**, by what the engine tells of it. That wait is in no time row. The CPU of the engine's other threads is in the row of the CPU of every thread up to the moment that work ended, for both engines alike; the passes after it, which find nothing to do, are in no row. What a process used between its turns is printed.
 - **A row is the median of the ratios** of turns side by side. Work that comes seldom and much at once (the CPU of every thread, the bytes logged and written) is the ratio of the sums instead. The 95% interval is from drawing whole groups again.
 - **The controls** are each engine against itself in the same rotation: the ratio of its two turns in a group, the later over the earlier in half of the groups and the other way about in the rest. Which half is drawn and no pattern: RocksDB flushes about every fifth of its turns of a write phase, and a control that was swapped in a fixed cycle could fall in step with that.
 - **The drop rule** is given before the sitting. It reads the machine's load and steal and never a result, drops a group whole, and the table says how many it dropped.
@@ -50,15 +50,28 @@ A node answers queries, and a point get is none. So beside the three reads above
 
 **What is asked for is drawn from a seed of its own** (`--read-seed`), so that a scored sitting reads other documents and owners than the sittings a change was made on.
 
-### The four states of a query
+### An aged state, and the files in level 0
+
+Two things make a state that was only loaded a poor one to read from. No node has it: LigninDB's pages were never split or moved by later writes. And what a read costs RocksDB depends on how many files lie in its level 0. A flush adds one there, and the fourth sets off the compaction that takes them all. GroveDB sets no filter, so a lookup searches each of them. A warm query cost RocksDB about 1.5 times as many instructions just before that compaction as just after it, and a cold point get about twice the bytes. A loaded state stands at one of those counts by chance.
+
+So every row of a read, warm and cold, is measured like this:
+
+- **Both engines are aged by the same run** (`lignin-bench age`): 2,000,000 transitions behind the load, of every five two creates, two deletes and one replacement, so the state keeps its million documents. Both end on one root hash. Nothing is compacted by hand.
+- **RocksDB is read at 0, 1, 2 and 3 files in level 0.** Before each group both engines take 1,500 steps more of that run and flush (`--between 1500`), which adds one file, or empties the level. After the steps each engine makes untimed reads, where the row is of a state in memory.
+- **A row is LigninDB's mean over the four counts by RocksDB's**, each count's value the median of its groups. The interval comes from drawing the groups of each count again. At least six groups are read at each count, so 24 in all. The best and the worst count stand beside the row.
+- **Every turn's record has the number of files of each level.**
+
+### The states of a query
 
 | State | Phase | How |
 | --- | --- | --- |
 | warm | the name alone | the state in tmpfs, as [above](#where-the-state-is) |
 | cold | `cold_` before it | on disk; before every read the database is closed, its files are dropped from the page cache, and it is opened again |
 | far larger than memory | the name alone | on disk, with the same small memory limit for both engines, half of it LigninDB's pool |
+| right after writes | the name alone | as warm, but the first reads after the creates are timed |
 | beside commits | `beside_` before it | the state in tmpfs; a writer in the same process commits a block of 20 creates every 250 ms while the reads go on |
 
+- **Right after writes** is the warm sitting without the untimed reads behind the ageing steps (`--rewarm 0`). The steps touch pages all over the state, and LigninDB loads each into its pool again at the first read of it.
 - **Cold.** Only the read is in the rows. What the opening took, in time, bytes and instructions, is printed beside them and scored nowhere. The bytes of the row are those that the reading thread read from storage; what the engine's other threads read meanwhile is printed too. Whole runs count the bytes of the whole process instead, so a cleaner at work is in their cold rows.
 - **Beside commits.** A turn is a number of blocks, and each engine makes as many reads as it can meanwhile, all of the committed state. The rows are the median and the 99th percentile of the reads, their instructions and cycles, and the time of the commits and of whole blocks. An engine that starts more than one block in twenty late did not hold the pace; the table says so, and the phase gives no verdict. The CPU of the whole process is printed and is no row, since the engine that makes more reads uses more.
 
@@ -76,6 +89,8 @@ The runs are refused as repeats where they differ in the workload or the method,
 
 `lignin-testkit/bench/card.sh` sits a card: `quick` for the cycles, the instructions, the bytes, the pages, the reads of storage and the CPU of every row with the wall time of the warm reads, `full` for the other times. The numbers below were fixed from sittings that are not scored, before the first that is. A row that is not resolved may be sat once more at the same size; the two are then printed and read as one (`pair-table --pool`), and what is not resolved then stays so.
 
+**The numbers of the baseline:**
+
 | Sitting | State | Memory limit | Groups of four turns, and the size of a turn |
 | --- | --- | --- | --- |
 | warm reads, pool of 256 MiB | tmpfs | 4 GiB | point get 48 of 1,000 reads; point proof 48 of 400; 100 references 152 of 40 |
@@ -90,6 +105,17 @@ The runs are refused as repeats where they differ in the workload or the method,
 - **Why these numbers.** At them the noise of the pilots left room to tell a ratio of 0.80 from the bar in the cycles, and to show the loss of a transition that takes 1.4 to 2 times as long. They are too few to tell 0.80 from the bar in the wall time of a transition, which matters only once one comes near it.
 - **6 GiB for the writes.** RocksDB keeps the old files of a compaction beside the new ones, on tmpfs in memory, and came to 2.7 GiB in a short pilot.
 - **384 MiB** is the smallest limit that was tried, and both engines ran in it. The state is about 1 GB, so 2.6 to 2.8 times as large. RocksDB held 319 MiB of it in memory that cannot be taken back and LigninDB 269 MiB, which leaves both little for file cache.
+
+## When a block begins
+
+The writes are measured twice, and both are scored:
+
+- **Back to back:** the next block begins as soon as the last has committed, on both engines. A node that syncs runs so.
+- **On a schedule:** both engines start each block at the same fixed times (`--every-ms`), whatever their background work is doing. Neither waits for it, as an engine under `pace=block` did. The interval is **250 ms** where the state is in memory and **500 ms** where it is larger than memory. They were chosen from the blocks of the baseline: put on such a schedule, at most 2.5% of either engine's blocks in memory and 1.0% of those of the larger state would have begun late, on a machine that was loaded.
+
+A block is late where its time came before the block before it had ended. An engine that is late with more than one block in twenty did not hold the pace. The table says so, and gives the phase no verdict.
+
+A thread that sleeps between its blocks finds its caches cold, so a schedule costs cycles on both engines and hardly an instruction. So no row on a schedule is held against one back to back.
 
 ## Whether the ruler shows what is there
 
@@ -135,6 +161,8 @@ A ratio that was measured under load is not the ratio of an idle machine and nee
 ## The baseline
 
 The quick card of 23 December 2026, 11:32 to 23:25 UTC, on a shared Linux machine of 32 threads (x86-64): the engine of `f91ba8b9`, with the state and the numbers of turns given above. LigninDB over RocksDB; where a row gives two numbers in brackets, they are RocksDB's and LigninDB's.
+
+**Its warm reads are of RocksDB near its worst.** The state had been loaded and flushed and was not written to again, and level 0 held **3 files** throughout (`files[3 0 0 0 0 4 14]` in the log of the load), the most it holds before a compaction. So the ratios of the point get, the point proof and 100 references, warm, flatter LigninDB. They are left as they were measured. How many files there were during the cold reads of the whole runs was not recorded. The phases of writes went through all the counts.
 
 **Its paced phases do not treat the engines alike.** `pace=block` holds the next block back until LigninDB's write-back has had a turn, and does nothing of the kind for RocksDB. So in the paced phases and in those of the state larger than memory, the cycles and the CPU of the writes are no verdict; their instructions are, and stand beside those of the phases back to back. The card was left on that rule because the measurements of November were made by it.
 
@@ -266,7 +294,7 @@ The quick card of 23 December 2026, 11:32 to 23:25 UTC, on a shared Linux machin
 ### What the baseline does not show
 
 - **The physical bytes of phases back to back** follow how much LigninDB's cleaner copied: 6 to 47 KB a transition over the three runs, and where it copied least, up to 2,357 page versions stood waiting to be written back. A run that leaves that work behind has written fewer bytes. The bytes of the paced phases are steady (floor 0.03 at most). The bytes of the load may be flattered in the same way.
-- **The CPU of every thread** includes what a process used between its turns. Without that part it is 2.3 to 2.4 back to back.
-- **The bytes of a cold point proof** did not repeat on LigninDB: 291, 297 and 498 KB, where RocksDB read 126, 126 and 124 KB. They were counted for the whole process.
+- **The CPU of every thread** includes what a process used between its turns, which the rows of later cards leave out. Without that part it is 2.3 to 2.4 back to back.
+- **The bytes of a cold point proof** did not repeat on LigninDB: 291, 297 and 498 KB, where RocksDB read 126, 126 and 124 KB. They were counted for the whole process and as one sum over 40 reads, so what the third run read more of cannot be told any more. In later sittings of cold reads no other thread than the reading one read anything.
 - **The reads of storage of the state larger than memory**, which no interval was taken of: LigninDB 286, 279 and 278 KB a create, update and delete in about 25 reads, RocksDB 182, 147 and 197 KB in 44, 35 and 47. In the control with 4 GiB RocksDB still made 11, 4 and 5 reads, and LigninDB 1.0, 0.03 and 1.6, so part of RocksDB's are the neighbours' doing.
 - **Replays of the chains**, one run each and so no verdict: at the end RocksDB's store was 4.10 times as large as LigninDB's on testnet (3,165 and 771 MB) and 1.66 times on mainnet (208 and 125 MB). A copy of RocksDB's testnet store that was compacted by hand came down to 848 MB before a time limit ended it. The instructions of the whole process were 1.22 and 1.23 times RocksDB's, with the node's own work, which is the same on both, in them.
