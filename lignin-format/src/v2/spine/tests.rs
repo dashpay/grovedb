@@ -371,10 +371,11 @@ fn what_was_read_writes_back_to_the_same_bytes() {
 fn a_record_is_as_long_as_its_fields_say() {
     let own = number(7);
     let mut node = Owned::leaf(1, b"key", b"value");
-    // flags, key length, identity, key, value hash, value.
-    assert_eq!(node.node().encoded_len(own), Ok(2 + 5 + 3 + 32 + 5));
+    // flags, key length, identity, the length of Merk's record, key, value
+    // hash, value.
+    assert_eq!(node.node().encoded_len(own), Ok(2 + 5 + 2 + 3 + 32 + 5));
     node.value_hash = None;
-    assert_eq!(node.node().encoded_len(own), Ok(2 + 5 + 3 + 5));
+    assert_eq!(node.node().encoded_len(own), Ok(2 + 5 + 2 + 3 + 5));
     node.left = Some(OwnedLink {
         child: at(7, 3),
         heights: Heights { left: 2, right: 1 },
@@ -383,20 +384,20 @@ fn a_record_is_as_long_as_its_fields_say() {
         aggregate: SHORT_FEATURE.to_vec(),
     });
     // slot, heights, the child's key length, the child's hash.
-    assert_eq!(node.node().encoded_len(own), Ok(15 + 1 + 1 + 1 + 32));
+    assert_eq!(node.node().encoded_len(own), Ok(17 + 1 + 1 + 1 + 32));
     // The same link from another page names the page too.
-    assert_eq!(node.node().encoded_len(number(8)), Ok(15 + 5 + 1 + 1 + 32));
+    assert_eq!(node.node().encoded_len(number(8)), Ok(17 + 5 + 1 + 1 + 32));
     // Heights that differ by more than one are written out: a byte for
     // the forms of the links, and two bytes of heights in each link.
     node.left.as_mut().expect("a link").heights = Heights { left: 9, right: 1 };
-    assert_eq!(node.node().encoded_len(own), Ok(15 + 1 + (1 + 2 + 1 + 32)));
+    assert_eq!(node.node().encoded_len(own), Ok(17 + 1 + (1 + 2 + 1 + 32)));
     node.left.as_mut().expect("a link").heights = Heights { left: 2, right: 1 };
     // A feature that is not the one byte zero brings a length byte for
     // itself and for every aggregate.
     node.feature = vec![3, 200, 1];
     assert_eq!(
         node.node().encoded_len(own),
-        Ok(15 + 35 + (1 + 3) + (1 + 1))
+        Ok(17 + 35 + (1 + 3) + (1 + 1))
     );
     node.feature = SHORT_FEATURE.to_vec();
     // A value outside: page number, length, kind.
@@ -408,7 +409,7 @@ fn a_record_is_as_long_as_its_fields_say() {
     };
     assert_eq!(
         node.node().encoded_len(own),
-        Ok(2 + 5 + 3 + 35 + 32 + 4 + 2 + KIND_LEN)
+        Ok(2 + 5 + 2 + 3 + 35 + 32 + 4 + 2 + KIND_LEN)
     );
     assert_eq!(node.node().value.len(), 129);
     assert!(!node.node().value.is_empty());
@@ -423,12 +424,12 @@ fn a_record_is_as_long_as_its_fields_say() {
     }]);
     assert_eq!(
         node.node().encoded_len(own),
-        Ok(2 + 5 + 3 + 35 + 32 + (1 + 1 + 5 + 1) + 4 + 2 + KIND_LEN)
+        Ok(2 + 5 + 2 + 3 + 35 + 32 + (1 + 1 + 5 + 1) + 4 + 2 + KIND_LEN)
     );
     node.hosting = OwnedHosting::Under;
     assert_eq!(
         node.node().encoded_len(own),
-        Ok(2 + 5 + 3 + 35 + 32 + 1 + 4 + 2 + KIND_LEN)
+        Ok(2 + 5 + 2 + 3 + 35 + 32 + 1 + 4 + 2 + KIND_LEN)
     );
 }
 
@@ -469,6 +470,7 @@ fn the_bytes_of_a_small_page() {
     let parent_bytes: Vec<u8> = [
         &[0b0010_0001u8, 1][..], // left link in this page, value hash not kept; key length 1
         &[2, 1, 0, 0, 0],        // identity 0x0102
+        &[106, 0],               // Merk's record: 2, a link of 35 + 1 + 1, 1, 64 and 2
         b"b",
         &[2],          // the left child's slot
         &[0],          // its heights: 0 and 0
@@ -480,6 +482,7 @@ fn the_bytes_of_a_small_page() {
     let child_bytes: Vec<u8> = [
         &[0b0001_0000u8, 1][..], // value outside; key length 1
         &[3, 1, 0, 0, 0],
+        &[0x6F, 0x01], // Merk's record: 2, 1, 64 and 300
         b"a",
         &[0x44; 32],    // the value hash
         &[40, 0, 0, 0], // the value's page
@@ -501,8 +504,8 @@ fn the_bytes_of_a_small_page() {
         image[BODY_END..],
         crate::Checksum::of(&[&here.encode(), &expected]).encode()
     );
-    assert_eq!(parent_bytes.len(), 45);
-    assert_eq!(child_bytes.len(), 48);
+    assert_eq!(parent_bytes.len(), 47);
+    assert_eq!(child_bytes.len(), 50);
 }
 
 #[test]
@@ -552,9 +555,9 @@ fn heights_that_one_byte_cannot_say_are_written_out_for_the_whole_record() {
     node.left = Some(link(at(7, 1), 3, 3));
     node.right = Some(link(at(9, 2), 3, 2));
     let short = encoded(&node, own);
-    // flags, key length, identity, key; a link here and a link away with
-    // one byte of heights each; value hash; value.
-    assert_eq!(short.len(), 2 + 5 + 3 + (1 + 34) + (5 + 34) + 32 + 5);
+    // flags, key length, identity, the length of Merk's record, key; a link
+    // here and a link away with one byte of heights each; value hash; value.
+    assert_eq!(short.len(), 2 + 5 + 2 + 3 + (1 + 34) + (5 + 34) + 32 + 5);
     assert_eq!(short[0] & 0b1111, LINK_HERE | (LINK_AWAY << RIGHT_SHIFT));
     // One pair that has no one byte: the forms move behind the key, and
     // both links write their heights out.
@@ -563,9 +566,9 @@ fn heights_that_one_byte_cannot_say_are_written_out_for_the_whole_record() {
         let long = encoded(&node, own);
         assert_eq!(long.len(), short.len() + 1 + 2, "{left} and {right}");
         assert_eq!(long[0] & 0b1111, WRITTEN_OUT);
-        assert_eq!(long[10], LINK_HERE | (LINK_AWAY << RIGHT_SHIFT));
-        assert_eq!(long[11..14], [1, 3, 3]);
-        assert_eq!(long[47..54], [9, 0, 0, 0, 2, left, right]);
+        assert_eq!(long[12], LINK_HERE | (LINK_AWAY << RIGHT_SHIFT));
+        assert_eq!(long[13..16], [1, 3, 3]);
+        assert_eq!(long[49..56], [9, 0, 0, 0, 2, left, right]);
         assert_eq!(fault_of(&long), Ok(()));
         let here = place(1, 1);
         let leaf = encoded(&Owned::leaf(2, b"c", b""), own);
@@ -596,13 +599,13 @@ fn heights_that_one_byte_cannot_say_are_written_out_for_the_whole_record() {
     // Written out though every pair has one byte: not the one form.
     node.right = Some(link(at(9, 2), 5, 3));
     let mut loose = encoded(&node, own);
-    loose[52..54].copy_from_slice(&[3, 3]);
+    loose[54..56].copy_from_slice(&[3, 3]);
     assert_eq!(fault_of(&loose), Err(Fault::Heights));
     // The byte of forms: a form that is none, and a bit that means nothing.
     let long = encoded(&node, own);
     for forms in [0b11, 0b1100, 0b1_0000, 0x80] {
         let mut bad = long.clone();
-        bad[10] |= forms;
+        bad[12] |= forms;
         assert_eq!(fault_of(&bad), Err(Fault::LinkForm), "{forms:#b}");
     }
     // The flags of such a record name no form for the right link.
@@ -610,7 +613,7 @@ fn heights_that_one_byte_cannot_say_are_written_out_for_the_whole_record() {
     bad[0] |= LINK_HERE << RIGHT_SHIFT;
     assert_eq!(fault_of(&bad), Err(Fault::LinkForm));
     // Cut at the byte of forms.
-    assert_eq!(fault_of(&long[..10]), Err(Fault::Cut));
+    assert_eq!(fault_of(&long[..12]), Err(Fault::Cut));
 }
 
 #[test]
@@ -644,7 +647,7 @@ fn a_record_always_fits_an_empty_page() {
         value: OwnedValue::Inline(vec![3; INLINE_VALUE_MAX]),
     };
     let len = largest.node().encoded_len(own).expect("a record");
-    assert_eq!(len, 1319);
+    assert_eq!(len, 1321);
     assert!(len + SLOT_ENTRY <= ROOM);
     // Three of them fit one page, and the fourth is told that it does not.
     let mut builder = SpineBuilder::new(own);
@@ -709,10 +712,10 @@ fn a_page_holds_255_records_and_no_more() {
         node.value_hash = None;
         builder
             .push(slot(index), &node.node())
-            .expect("eight bytes each");
+            .expect("ten bytes each");
     }
     assert_eq!(builder.slots(), 255);
-    assert_eq!(builder.used(), 255 * (8 + SLOT_ENTRY));
+    assert_eq!(builder.used(), 255 * (10 + SLOT_ENTRY));
     let here = place(1, 3);
     let image = builder.finish(here).expect("a page");
     let page = SpinePage::open(&image, own, here).expect("the page");
@@ -846,6 +849,21 @@ fn fault_of(body: &[u8]) -> Result<(), Fault> {
     }
 }
 
+/// Gives the record `body` the stored length of Merk's record that its own
+/// lengths give, where they can be read.
+fn store_merk_len(own: PageNumber, body: &mut [u8]) {
+    let here = place(1, 1);
+    let image = raw_page(own, here, &[Some(body)]);
+    let page = SpinePage::open(&image, own, here).expect("the page opens");
+    let len = match page.record(slot(0)) {
+        Ok(Some(record)) => record.merk_record_len_by_arithmetic().ok(),
+        _ => None,
+    };
+    if let Some(len) = len {
+        body[MERK_LEN_AT..HEAD].copy_from_slice(&stored_merk_len(len).to_le_bytes());
+    }
+}
+
 /// The length of Merk's own record of `node`, from the node's fields.
 fn merk_len(node: &Node<'_>) -> u64 {
     let links: usize = [node.left, node.right]
@@ -868,11 +886,15 @@ fn ask_each_field(page: &SpinePage<'_>, at: Slot) {
     let (left_child, right_child) = (record.left_child(), record.right_child());
     let (feature, value_hash) = (record.feature(), record.value_hash());
     let (hosting, value) = (record.hosting(), record.value());
-    let (lengths, len) = (record.lengths(), record.merk_record_len());
+    let (lengths, len) = (record.lengths(), record.merk_record_len_by_arithmetic());
     assert_eq!(lengths.map(|lengths| lengths.merk_record_len()), len);
+    let stored = record.merk_record_len();
     let Ok(node) = record.node() else {
         return;
     };
+    // A record that reads whole stores the length its lengths give.
+    assert_eq!(stored, len);
+    assert_eq!(len, Ok(node.lengths().merk_record_len()));
     assert_eq!(identity, Ok(node.identity));
     assert_eq!(key, Ok(node.key));
     assert_eq!(left, Ok(node.left));
@@ -893,10 +915,101 @@ fn encoded(node: &Owned, own: PageNumber) -> Vec<u8> {
 }
 
 #[test]
+fn the_length_of_merks_record_is_stored_by_the_builder_and_held_by_the_reader() {
+    let own = number(7);
+    let record_of = |body: &[u8], ask: &dyn Fn(&SpineRecord<'_>)| {
+        let here = place(1, 1);
+        let image = raw_page(own, here, &[Some(body)]);
+        let page = SpinePage::open(&image, own, here).expect("the page opens");
+        ask(&page
+            .record(slot(0))
+            .expect("a record")
+            .expect("in its slot"));
+    };
+    let stored = |body: &[u8]| u64::from(u16::from_le_bytes([body[7], body[8]]));
+    // The three shapes: a plain record, one with features written out, one
+    // whose value is outside.
+    let plain = Owned::leaf(1, b"key", b"value");
+    let mut sums = plain.clone();
+    sums.feature = vec![3, 200, 1];
+    sums.left = Some(OwnedLink {
+        child: at(7, 3),
+        heights: Heights { left: 2, right: 1 },
+        key_len: 9,
+        hash: [3; 32],
+        aggregate: vec![5, 130, 2],
+    });
+    let outside_of = |len: u32| {
+        let mut node = Owned::leaf(1, b"key", b"");
+        node.value = OwnedValue::Outside {
+            page: number(40),
+            len,
+            kind: ValueKind([0; KIND_LEN]),
+        };
+        node
+    };
+    let shapes = [
+        (plain, 2 + 1 + 64 + 5),
+        (sums, 2 + (35 + 9 + 3) + 3 + 64 + 5),
+        (outside_of(300), 2 + 1 + 64 + 300),
+        // The border of what two bytes store: one byte under it, at it,
+        // one over it, far over it.
+        (outside_of(0xFFFE - 67), 0xFFFE),
+        (outside_of(0xFFFF - 67), 0xFFFF),
+        (outside_of(0x1_0000 - 67), 0x1_0000),
+        (outside_of(u32::MAX), u64::from(u32::MAX) + 67),
+    ];
+    for (node, merk) in &shapes {
+        let merk = *merk;
+        assert_eq!(merk_len(&node.node()), merk);
+        assert_eq!(node.node().lengths().merk_record_len(), merk);
+        let good = encoded(node, own);
+        // The builder stores the length, or 65,535 for every length from
+        // there on, which the reader then makes from the record's lengths.
+        assert_eq!(stored(&good), merk.min(0xFFFF));
+        assert_eq!(fault_of(&good), Ok(()));
+        record_of(&good, &|record| {
+            assert_eq!(record.merk_record_len(), Ok(merk));
+            assert_eq!(record.merk_record_len_by_arithmetic(), Ok(merk));
+        });
+        // Any other two bytes are refused by name, and the reader that
+        // trusts them is the one that does not ask for the whole record.
+        let others = [
+            0,
+            1,
+            66,
+            merk.min(0xFFFF) - 1,
+            merk.min(0xFFFF) + 1,
+            0xFFFE,
+            0xFFFF,
+        ];
+        for other in others {
+            if other == merk.min(0xFFFF) || other > 0xFFFF {
+                continue;
+            }
+            let mut wrong = good.clone();
+            wrong[7..9].copy_from_slice(&(other as u16).to_le_bytes());
+            assert_eq!(
+                fault_of(&wrong),
+                Err(Fault::MerkLength),
+                "{other} for {merk}"
+            );
+            record_of(&wrong, &|record| {
+                assert_eq!(record.merk_record_len_by_arithmetic(), Ok(merk));
+                match other {
+                    0xFFFF => assert_eq!(record.merk_record_len(), Ok(merk)),
+                    other => assert_eq!(record.merk_record_len(), Ok(other)),
+                }
+            });
+        }
+    }
+}
+
+#[test]
 fn a_record_that_is_cut_anywhere_is_refused() {
     let mut rng = SplitMix64::new(0xC07);
     let own = number(7);
-    let mut cut_inside = 0;
+    let (mut cut_inside, mut cut_in_the_value) = (0, 0);
     for _ in 0..300 {
         let node = any_node(&mut rng, own, &[slot(1), slot(2)]);
         let whole = encoded(&node, own);
@@ -906,18 +1019,24 @@ fn a_record_that_is_cut_anywhere_is_refused() {
             OwnedValue::Outside { .. } => whole.len(),
         };
         for cut in 1..whole.len() {
-            match fault_of(&whole[..cut]) {
-                // A record whose value is its end reads a shorter value where
-                // only the value is cut: the bytes do not say how long it was.
-                Ok(()) => assert!(cut >= value_at, "cut at {cut} of {}", whole.len()),
-                Err(fault) => {
-                    assert_eq!(fault, Fault::Cut, "cut at {cut} of {}", whole.len());
-                    cut_inside += 1;
-                }
-            }
+            // A record whose value is its end has no field that says where
+            // the value ends: cut inside the value, it is found out by the
+            // length of Merk's record that it stores.
+            let expected = match cut >= value_at {
+                true => Fault::MerkLength,
+                false => Fault::Cut,
+            };
+            assert_eq!(
+                fault_of(&whole[..cut]),
+                Err(expected),
+                "cut at {cut} of {}",
+                whole.len()
+            );
+            cut_inside += usize::from(cut < value_at);
+            cut_in_the_value += usize::from(cut >= value_at);
         }
     }
-    assert!(cut_inside > 10_000);
+    assert!(cut_inside > 10_000 && cut_in_the_value > 1_000);
     // A record of no byte has no place in a page: its slot names where the
     // record before it begins.
     assert_eq!(fault_of(&[]), Err(Fault::Offset));
@@ -957,24 +1076,24 @@ fn each_field_that_is_not_in_its_form_is_refused_by_name() {
     let mut away = base.clone();
     away.left = Some(link(at(8, 2)));
     let bytes = encoded(&away, own);
-    assert_eq!(bytes[8..13], [8, 0, 0, 0, 2]);
+    assert_eq!(bytes[10..15], [8, 0, 0, 0, 2]);
     let mut own_page = bytes.clone();
-    own_page[8] = 7;
+    own_page[10] = 7;
     assert_eq!(fault_of(&own_page), Err(Fault::OwnPage));
     let mut no_page = bytes.clone();
-    no_page[8] = 0;
+    no_page[10] = 0;
     assert_eq!(fault_of(&no_page), Err(Fault::NoPage));
     let mut no_slot = bytes.clone();
-    no_slot[12] = 255;
+    no_slot[14] = 255;
     assert_eq!(fault_of(&no_slot), Err(Fault::NoSlot));
     let mut heights = bytes.clone();
-    heights[13] = 0b01;
+    heights[15] = 0b01;
     assert_eq!(fault_of(&heights), Err(Fault::Heights));
     // The same for the right link, which lies behind the left one.
     let mut both = away.clone();
     both.right = Some(link(at(8, 3)));
     let bytes = encoded(&both, own);
-    let right_at = 8 + 5 + 1 + 1 + 32;
+    let right_at = 10 + 5 + 1 + 1 + 32;
     assert_eq!(bytes[right_at..right_at + 5], [8, 0, 0, 0, 3]);
     let mut own_page = bytes.clone();
     own_page[right_at] = 7;
@@ -983,12 +1102,14 @@ fn each_field_that_is_not_in_its_form_is_refused_by_name() {
     // A feature and aggregates written out though they have the short form.
     let mut long_form = Vec::new();
     long_form.extend_from_slice(&[FEATURES, 1, 1, 0, 0, 0, 0]);
+    // Merk's record: 2, a feature of one byte, 64 and a value of one byte.
+    long_form.extend_from_slice(&[68, 0]);
     long_form.push(b'k');
     long_form.extend_from_slice(&[1, 0]);
     long_form.extend_from_slice(&[0x11; 32]);
     long_form.push(b'v');
     assert_eq!(fault_of(&long_form), Err(Fault::Features));
-    long_form[9] = 1;
+    long_form[11] = 1;
     assert_eq!(fault_of(&long_form), Ok(()));
 
     // A value in the record that is too long.
@@ -1035,9 +1156,9 @@ fn a_hosting_byte_that_is_not_in_its_form_is_refused_by_name() {
     host.hosting = OwnedHosting::Merks(vec![merk(Some(at(8, 2))), merk(None)]);
     let good = encoded(&host, own);
     assert_eq!(fault_of(&good), Ok(()));
-    // The hosting byte lies behind flags, key length, identity, key and
-    // value hash.
-    let hosting_at = 2 + 5 + 1 + 32;
+    // The hosting byte lies behind flags, key length, identity, the length
+    // of Merk's record, key and value hash.
+    let hosting_at = 2 + 5 + 2 + 1 + 32;
     assert_eq!(
         good[hosting_at],
         2 | ((MERK_ROOT | MERK_AWAY) << FIRST_SHIFT)
@@ -1614,6 +1735,11 @@ fn random_bytes_are_no_page_and_random_records_never_panic() {
             // Most random flag bytes name a link form that does not exist.
             *flags &= !(0b10 | (0b10 << RIGHT_SHIFT));
         }
+        // Two random bytes are the length of Merk's record one time in
+        // 65,536: most records get the length their own lengths give.
+        if below(&mut rng, 8) != 0 {
+            store_merk_len(own, &mut body);
+        }
         let image = raw_page(own, here, &[Some(&body)]);
         let page = SpinePage::open(&image, own, here).expect("the page opens");
         if let Ok(Some(node)) = page.node(slot(0)) {
@@ -1737,6 +1863,8 @@ fn a_record_gives_each_field_where_it_lies() {
             })
         );
         assert_eq!(record.merk_record_len(), Ok(merk_len(&given)));
+        assert_eq!(record.merk_record_len_by_arithmetic(), Ok(merk_len(&given)));
+        assert_eq!(given.lengths().merk_record_len(), merk_len(&given));
         // The short way to that length is the way of every record but one
         // whose heights are written out, that hosts more than one Merk or
         // what is no Merk, or whose value is of 16 KiB or more.

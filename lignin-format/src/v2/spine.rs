@@ -575,6 +575,18 @@ impl<'a> Node<'a> {
         flags
     }
 
+    /// The lengths that the length of Merk's own record of this node is
+    /// made from.
+    pub fn lengths(&self) -> Lengths {
+        Lengths {
+            links: self.links().count(),
+            child_keys: self.links().map(|link| usize::from(link.key_len)).sum(),
+            aggregates: self.links().map(|link| link.aggregate.len()).sum(),
+            feature: self.feature.len(),
+            value: self.value.len(),
+        }
+    }
+
     /// The bytes this node's record takes in the page `own`, without its
     /// directory entry, or what keeps it from being a record.
     ///
@@ -620,7 +632,11 @@ impl<'a> Node<'a> {
         let (explicit, heights_len) = (!self.short_features(), self.heights_len());
         out[0] = self.flags(own);
         out[1] = self.key.len() as u8;
-        out[2..HEAD].copy_from_slice(&self.identity.encode());
+        out[2..MERK_LEN_AT].copy_from_slice(&self.identity.encode());
+        // The length of Merk's record comes from the record that is being
+        // written and from nowhere else.
+        let merk_len = stored_merk_len(self.lengths().merk_record_len());
+        out[MERK_LEN_AT..HEAD].copy_from_slice(&merk_len.to_le_bytes());
         let mut at = HEAD + self.key.len();
         out[HEAD..at].copy_from_slice(self.key);
         if heights_len == 2 {
@@ -663,8 +679,29 @@ impl<'a> Node<'a> {
     }
 }
 
-/// The bytes of a record before its key: flags, key length, identity.
-const HEAD: usize = 2 + Identity::ENCODED_LEN;
+/// Where the stored length of Merk's record stands in a record: behind
+/// the flags, the key length and the identity.
+const MERK_LEN_AT: usize = 2 + Identity::ENCODED_LEN;
+
+/// The bytes of the stored length of Merk's record.
+pub const MERK_LEN: usize = 2;
+
+/// The bytes of a record before its key: flags, key length, identity, and
+/// the length of Merk's record.
+const HEAD: usize = MERK_LEN_AT + MERK_LEN;
+
+/// The stored length that stands for every length of 65,535 bytes or
+/// more: such a length is made from the record's own lengths.
+const BY_ARITHMETIC: u16 = u16::MAX;
+
+/// The two bytes a record stores for a length of Merk's record.
+const fn stored_merk_len(len: u64) -> u16 {
+    if len >= BY_ARITHMETIC as u64 {
+        BY_ARITHMETIC
+    } else {
+        len as u16
+    }
+}
 
 /// The bytes of the place of a link of the form `form`.
 #[inline(always)]
@@ -968,7 +1005,7 @@ impl<'a> SpineRecord<'a> {
     /// The node's identity.
     #[inline]
     pub fn identity(&self) -> Result<Identity, Error> {
-        let b = &self.body[2..HEAD];
+        let b = &self.body[2..MERK_LEN_AT];
         match Identity::decode([b[0], b[1], b[2], b[3], b[4]]) {
             Some(identity) => Ok(identity),
             None => Err(self.fail(Fault::NoIdentity)),
@@ -1161,17 +1198,33 @@ impl<'a> SpineRecord<'a> {
     /// child's key and the aggregate, the feature, two hashes and the
     /// value.
     ///
+    /// It is the two bytes the record stores for it, which the builder
+    /// alone fills and [`Self::node`] checks against the record's own
+    /// lengths. A length of 65,535 bytes or more is not stored and is made
+    /// from those lengths here.
+    #[inline(always)]
+    pub fn merk_record_len(&self) -> Result<u64, Error> {
+        let stored = u16::from_le_bytes([self.body[MERK_LEN_AT], self.body[MERK_LEN_AT + 1]]);
+        if stored != BY_ARITHMETIC {
+            return Ok(u64::from(stored));
+        }
+        self.other_merk_record_len()
+    }
+
+    /// The length of Merk's own record of the node as the record's own
+    /// lengths give it: what the stored length is checked against.
+    ///
     /// It reads the record's first byte and the lengths that the record
     /// holds, and passes over what they are of.
     #[inline(always)]
-    pub fn merk_record_len(&self) -> Result<u64, Error> {
+    pub fn merk_record_len_by_arithmetic(&self) -> Result<u64, Error> {
         match self.short_merk_record_len() {
             Some(len) => Ok(len),
             None => self.other_merk_record_len(),
         }
     }
 
-    /// [`Self::merk_record_len`] of a record with heights of one byte, at
+    /// [`Self::merk_record_len_by_arithmetic`] of a record with heights of one byte, at
     /// most one hosted Merk and a value in the record or of under 16 KiB,
     /// or `None` for any other record and for one that is cut.
     #[inline(always)]
@@ -1244,7 +1297,8 @@ impl<'a> SpineRecord<'a> {
         Some((len + value) as u64)
     }
 
-    /// [`Self::merk_record_len`] of any record: from each of its lengths.
+    /// [`Self::merk_record_len_by_arithmetic`] of any record: from each of
+    /// its lengths.
     #[cold]
     fn other_merk_record_len(&self) -> Result<u64, Error> {
         let lengths = self.lengths()?;
@@ -1267,6 +1321,13 @@ impl<'a> SpineRecord<'a> {
         }
         if self.explicit() && node.short_features() {
             return Err(Fault::Features);
+        }
+        // The stored length of Merk's record is the one the record's own
+        // lengths give.
+        let stored = [self.body[MERK_LEN_AT], self.body[MERK_LEN_AT + 1]];
+        let made = self.read_lengths()?.merk_record_len();
+        if stored != stored_merk_len(made).to_le_bytes() {
+            return Err(Fault::MerkLength);
         }
         if let Hosting::Merks(merks) = node.hosting {
             // A root in the form for another page names another page.

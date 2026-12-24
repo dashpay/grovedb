@@ -207,6 +207,9 @@ pub enum Fault {
     /// first entry or comes again, a node's entry comes before a Merk is
     /// named, or bytes of a value do not follow the entry that states it.
     EntryOrder,
+    /// The length of Merk's record that a record of a spine page stores is
+    /// not the one its own lengths give.
+    MerkLength,
 }
 
 impl fmt::Display for Error {
@@ -290,6 +293,7 @@ impl fmt::Display for Fault {
             Self::Position => "a position names no listed file, or lies in a file's header",
             Self::Version => "a group has another version than the one after the group before it",
             Self::EntryOrder => "an entry of a group stands where it may not",
+            Self::MerkLength => "the stored length of Merk's record is not the record's own",
         })
     }
 }
@@ -304,7 +308,7 @@ mod tests {
         FormatError,
     };
 
-    const FAULTS: [Fault; 37] = [
+    const FAULTS: [Fault; 38] = [
         Fault::Empty,
         Fault::TooMany,
         Fault::Reserved,
@@ -342,6 +346,7 @@ mod tests {
         Fault::Position,
         Fault::Version,
         Fault::EntryOrder,
+        Fault::MerkLength,
     ];
 
     /// The position of a fault in [`FAULTS`]: a fault that is added has to
@@ -385,6 +390,7 @@ mod tests {
             Fault::Position => 34,
             Fault::Version => 35,
             Fault::EntryOrder => 36,
+            Fault::MerkLength => 37,
         }
     }
 

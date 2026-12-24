@@ -441,6 +441,10 @@ fn remade(pages: &Pages) -> (Vec<u8>, Hash, Hash) {
         record.lengths().map(|lengths| lengths.merk_record_len()),
         record.merk_record_len()
     );
+    assert_eq!(
+        record.merk_record_len_by_arithmetic(),
+        record.merk_record_len()
+    );
     merk.extend_from_slice(&value);
     (merk, kv_hash, value_hash)
 }

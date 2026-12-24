@@ -143,8 +143,9 @@ fn touch_record(record: &SpineRecord<'_>) {
     let (left_child, right_child) = (record.left_child(), record.right_child());
     let (feature, value_hash) = (record.feature(), record.value_hash());
     let (hosting, value) = (record.hosting(), record.value());
-    let (lengths, len) = (record.lengths(), record.merk_record_len());
+    let (lengths, len) = (record.lengths(), record.merk_record_len_by_arithmetic());
     assert_eq!(lengths.map(|lengths| lengths.merk_record_len()), len);
+    let stored = record.merk_record_len();
     assert!(!format!("{record:?}").is_empty());
     let Some(node) = ok(record.node()) else {
         for error in [identity.err(), key.err(), feature.err(), len.err()] {
@@ -169,6 +170,8 @@ fn touch_record(record: &SpineRecord<'_>) {
         .sum();
     let merk = 2 + links + node.feature.len() + 64 + node.value.len();
     assert_eq!(len, Ok(merk as u64));
+    // A record that reads whole stores the length its lengths give.
+    assert_eq!(stored, len);
 }
 
 /// Reads all of a spine page that opened: every record, a search from
