@@ -142,6 +142,8 @@ pub enum Fault {
     SelfLink,
     /// The links of a page lead back to a record that was passed already.
     Cycle,
+    /// Two entries of one value page have the same identity.
+    Duplicate,
 }
 
 impl fmt::Display for Error {
@@ -204,6 +206,7 @@ impl fmt::Display for Fault {
             Self::Place => "a place field names no file or no index",
             Self::SelfLink => "a page names itself as its neighbour",
             Self::Cycle => "the links of the page lead back to a record already passed",
+            Self::Duplicate => "two entries of the page have one identity",
         })
     }
 }
