@@ -1724,4 +1724,48 @@ impl Engine for EitherEngine {
             None
         )
     }
+
+    fn read_query(
+        &self,
+        path: &[&[u8]],
+        sized_query: &crate::SizedQuery,
+        inherited_instance_limit: Option<u16>,
+        query_options: crate::element::query_options::QueryOptions,
+        result_type: crate::query_result_type::QueryResultType,
+        transaction: &EitherTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<
+        CostResult<(crate::query_result_type::QueryResultElements, u16, u16, u16), crate::Error>,
+    > {
+        with_its_own!(
+            self,
+            transaction,
+            |engine, own| engine.read_query(
+                path,
+                sized_query,
+                inherited_instance_limit,
+                query_options,
+                result_type,
+                own,
+                grove_version
+            ),
+            None
+        )
+    }
+
+    fn read_proof(
+        &self,
+        path_query: &crate::PathQuery,
+        prove_options: &crate::operations::proof::ProveOptions,
+        follow: &dyn Fn(&[Vec<u8>]) -> CostResult<crate::Element, crate::Error>,
+        transaction: &EitherTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<crate::operations::proof::GroveDBProof, crate::Error>> {
+        with_its_own!(
+            self,
+            transaction,
+            |engine, own| engine.read_proof(path_query, prove_options, follow, own, grove_version),
+            None
+        )
+    }
 }

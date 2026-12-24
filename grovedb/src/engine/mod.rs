@@ -738,4 +738,46 @@ pub trait Engine: PendingPrefixDrops + Sized + Send + Sync + 'static {
     ) -> Option<CostResult<Option<crate::Element>, crate::Error>> {
         None
     }
+
+    /// The rows of the query `sized_query` at `path`, where the engine
+    /// reads them itself: the answer and the cost of
+    /// `get_path_query_internal` for that path and query, which are the
+    /// rows, how many were skipped for the offset, and how much of the
+    /// limits was used, in all and as rows. `None` for a query that the
+    /// engine leaves to that function's own way through Merk, which is
+    /// what this says for every query.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn read_query(
+        &self,
+        _path: &[&[u8]],
+        _sized_query: &crate::SizedQuery,
+        _inherited_instance_limit: Option<u16>,
+        _query_options: crate::element::query_options::QueryOptions,
+        _result_type: crate::query_result_type::QueryResultType,
+        _transaction: &Self::Transaction<'_>,
+        _grove_version: &grovedb_version::version::GroveVersion,
+    ) -> Option<
+        CostResult<(crate::query_result_type::QueryResultElements, u16, u16, u16), crate::Error>,
+    > {
+        None
+    }
+
+    /// The proof of `path_query` in `transaction`, the snapshot that the
+    /// proof is made in, where the engine makes it itself: the proof and
+    /// the cost of `GroveDb::prove_subqueries` for the root layer of the
+    /// query, or of `GroveDb::prove_subqueries_v1` where the grove version
+    /// makes a proof of version 1. `follow` leads a reference to its
+    /// element by the reference's absolute path, as that function follows
+    /// one. `None` for a proof that the engine leaves to the function's
+    /// own way through Merk, which is what this says for every proof.
+    fn read_proof(
+        &self,
+        _path_query: &crate::PathQuery,
+        _prove_options: &crate::operations::proof::ProveOptions,
+        _follow: &dyn Fn(&[Vec<u8>]) -> CostResult<crate::Element, crate::Error>,
+        _transaction: &Self::Transaction<'_>,
+        _grove_version: &grovedb_version::version::GroveVersion,
+    ) -> Option<CostResult<crate::operations::proof::GroveDBProof, crate::Error>> {
+        None
+    }
 }

@@ -2190,4 +2190,44 @@ impl Engine for LigninEngine {
     ) -> Option<CostResult<Option<crate::Element>, crate::Error>> {
         self.optional_element_read(path, key, allow_cache, transaction, grove_version)
     }
+
+    fn read_query(
+        &self,
+        path: &[&[u8]],
+        sized_query: &crate::SizedQuery,
+        inherited_instance_limit: Option<u16>,
+        query_options: crate::element::query_options::QueryOptions,
+        result_type: crate::query_result_type::QueryResultType,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<
+        CostResult<(crate::query_result_type::QueryResultElements, u16, u16, u16), crate::Error>,
+    > {
+        self.query_read(
+            path,
+            sized_query,
+            inherited_instance_limit,
+            query_options,
+            result_type,
+            transaction,
+            grove_version,
+        )
+    }
+
+    fn read_proof(
+        &self,
+        path_query: &crate::PathQuery,
+        prove_options: &crate::operations::proof::ProveOptions,
+        follow: &dyn Fn(&[Vec<u8>]) -> CostResult<crate::Element, crate::Error>,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<crate::operations::proof::GroveDBProof, crate::Error>> {
+        self.proof_read(
+            path_query,
+            prove_options,
+            follow,
+            transaction,
+            grove_version,
+        )
+    }
 }

@@ -34,6 +34,8 @@
 //! a read of Merk's path fail: the fault is made in that path.
 
 mod charge;
+mod prove;
+mod query;
 mod walk;
 
 use std::{
@@ -50,11 +52,22 @@ use grovedb_merk::store::lignin::{
     LigninNodeStore, LigninSnapshot, LigninSubtree,
 };
 use grovedb_path::SubtreePath;
+use grovedb_storage::flat::pending_prefix_drops_namespace;
 use grovedb_version::version::GroveVersion;
 
-use self::walk::{Halt, Walk};
+use self::{
+    prove::{Follow, Proving},
+    query::Asked,
+    walk::{Halt, Walk},
+};
 use super::{Kind, LigninEngine, LigninTransaction, ROOT};
-use crate::{replication::INCOMPLETE_RESTORE_AUX_KEY, Element, Error};
+use crate::{
+    element::query_options::QueryOptions,
+    operations::proof::{GroveDBProof, ProveOptions},
+    query_result_type::{QueryResultElements, QueryResultType},
+    replication::INCOMPLETE_RESTORE_AUX_KEY,
+    Element, Error, PathQuery, SizedQuery,
+};
 
 /// A grove whose restore has not finished.
 const RESTORING: Rule = Rule("a grove whose restore has not finished");
@@ -70,6 +83,9 @@ const FAULT_ARMED: Rule = Rule("a read while a test has a read of Merk's path fa
 pub(super) struct Reader {
     on: AtomicBool,
     served: AtomicU64,
+    /// Of the reads it answered, the path queries and the proofs.
+    queries: AtomicU64,
+    proofs: AtomicU64,
     passed: Mutex<BTreeMap<&'static str, u64>>,
 }
 
@@ -82,6 +98,8 @@ impl Default for Reader {
         Self {
             on: AtomicBool::new(cfg!(test) && std::env::var_os("GROVEDB_TEST_READER").is_some()),
             served: AtomicU64::default(),
+            queries: AtomicU64::default(),
+            proofs: AtomicU64::default(),
             passed: Mutex::default(),
         }
     }
@@ -94,6 +112,10 @@ pub struct ReaderCounts {
     /// The reads the reader answered, with an element, rows, a proof or
     /// the error of the read.
     pub served: u64,
+    /// Of those, the path queries with no proof.
+    pub queries: u64,
+    /// Of those, the proofs.
+    pub proofs: u64,
     /// The reads the reader passed on, by the words of the rule.
     pub passed: BTreeMap<&'static str, u64>,
 }
@@ -105,17 +127,44 @@ impl ReaderCounts {
     }
 }
 
+/// What a read is of, by which the reader counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// One element.
+    Elements,
+    /// The rows of a path query with no proof.
+    Query,
+    /// The proof of a path query.
+    Proof,
+}
+
 /// One read of `GroveDb` as the upper half makes it, on whichever lower
 /// half its transaction has.
 trait Read {
     /// What the read answers.
     type Answer;
+    /// Which reads it is counted among.
+    const OF: Of = Of::Elements;
 
     fn run<L: Lower>(
         self,
         walk: &mut Walk<'_, L>,
         cost: &mut OperationCost,
     ) -> Result<Self::Answer, Halt>;
+}
+
+impl Read for Proving<'_> {
+    type Answer = GroveDBProof;
+
+    const OF: Of = Of::Proof;
+
+    fn run<L: Lower>(
+        self,
+        walk: &mut Walk<'_, L>,
+        cost: &mut OperationCost,
+    ) -> Result<GroveDBProof, Halt> {
+        walk.proof(&self, cost)
+    }
 }
 
 /// The segments of `path`, from the root.
@@ -147,6 +196,8 @@ impl LigninEngine {
         let passed = self.reader.passed.lock();
         ReaderCounts {
             served: self.reader.served.load(Ordering::Relaxed),
+            queries: self.reader.queries.load(Ordering::Relaxed),
+            proofs: self.reader.proofs.load(Ordering::Relaxed),
             passed: passed.unwrap_or_else(PoisonError::into_inner).clone(),
         }
     }
@@ -184,7 +235,10 @@ impl LigninEngine {
                 Ok(false) => {
                     let operation = snapshot.snapshot().operation();
                     match Pages::new(snapshot, &operation) {
-                        Ok(lower) => read.run(&mut Walk::new(lower, grove_version), &mut cost),
+                        Ok(lower) => {
+                            let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
+                            read.run(&mut Walk::new(lower, grove_version), &mut cost)
+                        }
                         Err(stop) => Err(stop.into()),
                     }
                 }
@@ -193,6 +247,7 @@ impl LigninEngine {
             },
             Kind::Write(_) | Kind::Scope(_) => {
                 let lower = Keyed::new(transaction.view());
+                let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
                 read.run(&mut Walk::new(lower, grove_version), &mut cost)
             }
         };
@@ -202,6 +257,11 @@ impl LigninEngine {
             Err(Halt::Passed(rule)) => return self.pass_on(rule),
         };
         self.reader.served.fetch_add(1, Ordering::Relaxed);
+        match R::OF {
+            Of::Elements => {}
+            Of::Query => drop(self.reader.queries.fetch_add(1, Ordering::Relaxed)),
+            Of::Proof => drop(self.reader.proofs.fetch_add(1, Ordering::Relaxed)),
+        }
         Some(answer.wrap_with_cost(cost))
     }
 
@@ -275,6 +335,81 @@ impl LigninEngine {
             segments: segments(path),
             key,
             allow_cache,
+        };
+        self.serve(transaction, grove_version, read)
+    }
+
+    /// [`Engine::read_proof`](crate::Engine::read_proof) of this engine.
+    pub(super) fn proof_read(
+        &self,
+        path_query: &PathQuery,
+        prove_options: &ProveOptions,
+        follow: Follow<'_>,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<GroveDBProof, Error>> {
+        let read = Proving {
+            path_query,
+            prove_options,
+            follow,
+        };
+        self.serve(transaction, grove_version, read)
+    }
+
+    /// [`Engine::read_query`](crate::Engine::read_query) of this engine.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn query_read(
+        &self,
+        path: &[&[u8]],
+        sized_query: &SizedQuery,
+        inherited_instance_limit: Option<u16>,
+        options: QueryOptions,
+        result_type: QueryResultType,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<(QueryResultElements, u16, u16, u16), Error>> {
+        struct PathQueried<'r> {
+            path: &'r [&'r [u8]],
+            sized_query: &'r SizedQuery,
+            inherited_instance_limit: Option<u16>,
+            asked: Asked,
+        }
+
+        impl Read for PathQueried<'_> {
+            type Answer = (QueryResultElements, u16, u16, u16);
+
+            const OF: Of = Of::Query;
+
+            fn run<L: Lower>(
+                self,
+                walk: &mut Walk<'_, L>,
+                cost: &mut OperationCost,
+            ) -> Result<Self::Answer, Halt> {
+                let (rows, skipped, consumed, counted) = walk.query(
+                    self.path,
+                    self.sized_query,
+                    self.inherited_instance_limit,
+                    self.asked,
+                    None,
+                    cost,
+                )?;
+                Ok((
+                    QueryResultElements::from_elements(rows),
+                    skipped,
+                    consumed,
+                    counted,
+                ))
+            }
+        }
+
+        let read = PathQueried {
+            path,
+            sized_query,
+            inherited_instance_limit,
+            asked: Asked {
+                options,
+                result_type,
+            },
         };
         self.serve(transaction, grove_version, read)
     }
