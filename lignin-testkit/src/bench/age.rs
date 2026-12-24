@@ -92,7 +92,7 @@ pub(super) fn age<E: Engine>(
         "{}: {} steps since the load, {} documents live, root hash {}{}\n",
         E::NAME,
         aging.steps(),
-        aging.live().len(),
+        aging.live(),
         hex::encode(root),
         levels.map_or(String::new(), |levels| format!(
             ", files by level {levels:?}"

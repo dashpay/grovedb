@@ -54,8 +54,10 @@ pub struct Aging {
     workload: Documents,
     seed: u64,
     rng: Rng,
-    /// The documents that live, in no order.
-    live: Vec<Doc>,
+    /// The documents that live, in no order, each as its place in the order
+    /// of creation: 4 bytes a document, since an engine that is measured
+    /// under a small limit shares it with this list.
+    live: Vec<u32>,
     /// How many of them each owner has.
     of_owner: Vec<u32>,
     made: u64,
@@ -77,7 +79,9 @@ impl Aging {
             workload,
             seed,
             rng: Rng::derive(seed, DOMAIN_AGING, 0),
-            live: (0..workload.documents).map(Doc::Loaded).collect(),
+            live: (0..workload.documents)
+                .map(|index| u32::try_from(index).expect("fewer documents than 2^32"))
+                .collect(),
             of_owner,
             made: 0,
             steps: 0,
@@ -106,9 +110,23 @@ impl Aging {
         aging
     }
 
-    /// The documents that live, in no order.
-    pub fn live(&self) -> &[Doc] {
-        &self.live
+    /// How many documents live.
+    pub fn live(&self) -> u64 {
+        self.live.len() as u64
+    }
+
+    /// The document at the place `at` of those that live, which are in no
+    /// order.
+    pub fn living(&self, at: u64) -> Doc {
+        self.doc(self.live[at as usize])
+    }
+
+    /// The document with the place `index` in the order of creation.
+    fn doc(&self, index: u32) -> Doc {
+        match u64::from(index).checked_sub(self.workload.documents) {
+            Some(number) => Doc::Made(number),
+            None => Doc::Loaded(index.into()),
+        }
     }
 
     /// The owners with `least` documents or more.
@@ -246,19 +264,21 @@ impl Aging {
         if turn < 2 || self.live.is_empty() {
             let doc = Doc::Made(self.made);
             self.made += 1;
-            self.live.push(doc);
+            let index = u32::try_from(self.index(doc)).expect("fewer documents than 2^32");
+            self.live.push(index);
             let owner = self.owner(doc) as usize;
             self.of_owner[owner] += 1;
             return Step::Create(doc);
         }
         let at = self.rng.below(self.live.len() as u64) as usize;
         if turn < 4 {
-            let doc = self.live.swap_remove(at);
+            let gone = self.live.swap_remove(at);
+            let doc = self.doc(gone);
             let owner = self.owner(doc) as usize;
             self.of_owner[owner] -= 1;
             Step::Delete(doc)
         } else {
-            Step::Replace(self.live[at], self.steps)
+            Step::Replace(self.doc(self.live[at]), self.steps)
         }
     }
 }
@@ -285,19 +305,19 @@ mod tests {
         assert_eq!(writes, 2_000);
         let mut cut = Aging::new(workload(Index::Owner), 3, 615);
         assert_eq!(cut.blocks(385).count(), 20);
-        assert_eq!((cut.steps(), cut.live()), (1_000, whole.live()));
+        assert_eq!((cut.steps(), &cut.live), (1_000, &whole.live));
         assert_eq!(cut.of_owner, whole.of_owner);
-        assert_eq!(whole.live().len(), 400);
+        assert_eq!(whole.live(), 400);
         let mut counted = vec![0; 4];
-        for doc in whole.live() {
-            counted[whole.owner(*doc) as usize] += 1;
+        for at in 0..whole.live() {
+            counted[whole.owner(whole.living(at)) as usize] += 1;
         }
         assert_eq!(whole.of_owner, counted);
         let most = *counted.iter().max().unwrap();
         assert!(whole.owners_with(most + 1).is_empty());
         assert_eq!(whole.owners_with(0).len(), 4);
         let other = Aging::new(workload(Index::Owner), 4, 1_000);
-        assert_ne!(other.live(), whole.live());
+        assert_ne!(other.live, whole.live);
     }
 
     /// A document of the index by time has a tree of its own for its time,

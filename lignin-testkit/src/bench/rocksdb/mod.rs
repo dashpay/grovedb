@@ -303,6 +303,11 @@ impl Engine for RocksDbEngine {
         Ok(self.db.flush()?)
     }
 
+    fn cache_capacity(&mut self) -> Result<Option<u64>, BenchError> {
+        self.read_info_log()?;
+        Ok(self.info_log.block_cache())
+    }
+
     fn levels(&mut self) -> Result<Option<Vec<u64>>, BenchError> {
         self.read_info_log()?;
         if let Some(levels) = self.info_log.levels() {

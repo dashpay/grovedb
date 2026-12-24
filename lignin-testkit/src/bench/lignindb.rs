@@ -149,6 +149,8 @@ use crate::workload::{apply, Op, Outcome, TransactionOp};
 pub struct LigninDbEngine {
     db: GroveDb<LigninEngine>,
     dir: PathBuf,
+    /// The bytes of the pool.
+    cache_size: usize,
     pace: Pace,
     /// How long the background work must have done nothing to be idle.
     quiet: Duration,
@@ -617,6 +619,7 @@ impl LigninDbEngine {
         Ok(LigninDbEngine {
             db: GroveDb::from_engine(engine),
             dir: dir.to_path_buf(),
+            cache_size: tuning.options.cache_size,
             pace: tuning.pace,
             quiet: tuning.quiet(),
             read: None,
@@ -723,6 +726,10 @@ impl Engine for LigninDbEngine {
 
     fn flush(&self) -> Result<(), BenchError> {
         Ok(self.db.flush()?)
+    }
+
+    fn cache_capacity(&mut self) -> Result<Option<u64>, BenchError> {
+        Ok(Some(self.cache_size as u64))
     }
 
     fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError> {

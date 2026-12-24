@@ -1235,8 +1235,7 @@ impl Reads {
 
     /// The id of a document that lives.
     fn document(&mut self) -> Vec<u8> {
-        let live = self.aging.live();
-        let doc = live[self.rng.below(live.len() as u64) as usize];
+        let doc = self.aging.living(self.rng.below(self.aging.live()));
         self.aging.id(doc).to_vec()
     }
 

@@ -119,14 +119,13 @@ impl Shape {
         owners: &[u64],
     ) -> PathQuery {
         let live = aging.live();
-        let loaded = live.len() as u64;
         let mut query = Query::new();
         let mut path = documents.primary_path(seed);
         let mut limit = RESULTS;
-        let id = |at: u64| aging.id(live[at as usize]).to_vec();
+        let id = |at: u64| aging.id(aging.living(at)).to_vec();
         match self {
             Shape::Document => {
-                query.insert_key(id(rng.below(loaded)));
+                query.insert_key(id(rng.below(live)));
                 limit = 1;
             }
             Shape::Absent => {
@@ -136,11 +135,11 @@ impl Shape {
             Shape::Keys => {
                 let mut drawn = BTreeSet::new();
                 while drawn.len() < usize::from(RESULTS) {
-                    drawn.insert(rng.below(loaded));
+                    drawn.insert(rng.below(live));
                 }
                 drawn.into_iter().for_each(|one| query.insert_key(id(one)));
             }
-            Shape::Range => query.insert_range_after(id(rng.below(loaded))..),
+            Shape::Range => query.insert_range_after(id(rng.below(live))..),
             Shape::Owner | Shape::Dated => {
                 let owner = owners[rng.below(owners.len() as u64) as usize];
                 let owner = crate::workload::drive::identity_id(seed, owner).to_vec();

@@ -343,6 +343,56 @@ pub struct CgroupMemory {
     pub held: Option<u64>,
 }
 
+/// Where the memory of an engine's process lies, for a reader who judges
+/// whether two engines had alike.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InMemory {
+    /// The most its own cache of its files may hold
+    /// ([`Engine::cache_capacity`](super::Engine::cache_capacity)).
+    pub cache: Option<u64>,
+    /// The memory of the process that is no file, its cache among it:
+    /// `RssAnon` of `/proc/self/status`.
+    pub process: Option<u64>,
+    /// What of its files is in memory: all of them on tmpfs, and elsewhere
+    /// the file cache that its cgroup is charged for.
+    pub files: Option<u64>,
+}
+
+impl InMemory {
+    /// The memory now of a process whose database is in `dir`.
+    pub fn now(cache: Option<u64>, dir: &Path) -> InMemory {
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        let files = match file_system(dir).as_deref() {
+            Some("tmpfs") => files_under(dir).ok().map(|files| {
+                let length = |path: PathBuf| std::fs::metadata(path).map_or(0, |one| one.len());
+                files.into_iter().map(length).sum()
+            }),
+            _ => cgroup_file("memory.stat").and_then(|text| cached_bytes(&text)),
+        };
+        InMemory {
+            cache,
+            process: status.as_deref().and_then(anonymous_bytes),
+            files,
+        }
+    }
+}
+
+/// The bytes of the line `RssAnon:    1234 kB`.
+fn anonymous_bytes(status: &str) -> Option<u64> {
+    let line = (status.lines()).find_map(|line| line.strip_prefix("RssAnon:"))?;
+    let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kilobytes * 1024)
+}
+
+/// The file cache of a `memory.stat` that has a file on a disk behind it.
+fn cached_bytes(stat: &str) -> Option<u64> {
+    let of = |name: &str| -> Option<u64> {
+        let line = (stat.lines()).find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))?;
+        line.parse().ok()
+    };
+    Some(of("file")?.saturating_sub(of("shmem")?))
+}
+
 impl CgroupMemory {
     /// The memory now.
     pub fn now() -> CgroupMemory {
@@ -1340,6 +1390,26 @@ mod tests {
         let now = StorageReads::now();
         assert_eq!(now.process_calls.is_some(), process_io("syscr").is_some());
         assert_eq!(now.device_reads.is_some(), now.device_bytes.is_some());
+    }
+
+    #[test]
+    fn the_memory_of_a_process_is_told_apart_from_its_files() {
+        let status = "Name:\tx\nRssAnon:\t  300 kB\nRssFile:\t 10 kB\n";
+        assert_eq!(anonymous_bytes(status), Some(300 * 1024));
+        assert_eq!(anonymous_bytes("VmRSS: 1 kB"), None);
+        let stat = "anon 5\nfile 1000\nfile_mapped 7\nshmem 400\n";
+        assert_eq!(cached_bytes(stat), Some(600));
+        assert_eq!(cached_bytes("file 1000"), None);
+        if cfg!(target_os = "linux") {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a"), [1; 5_000]).unwrap();
+            let now = InMemory::now(Some(3), dir.path());
+            assert_eq!(now.cache, Some(3));
+            assert!(now.process.unwrap() > 100_000, "{now:?}");
+            if file_system(dir.path()).as_deref() == Some("tmpfs") {
+                assert_eq!(now.files, Some(5_000));
+            }
+        }
     }
 
     #[test]

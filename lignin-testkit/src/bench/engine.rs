@@ -151,6 +151,12 @@ pub trait Engine: Sized {
         Ok(None)
     }
 
+    /// The most bytes the engine's own cache of its files may hold, where it
+    /// can tell: LigninDB's pool, RocksDB's block cache.
+    fn cache_capacity(&mut self) -> Result<Option<u64>, BenchError> {
+        Ok(None)
+    }
+
     /// What the engine's files hold now, live and in all, for an engine
     /// that counts it: read at the start and at the end of a write phase,
     /// outside every timed region.

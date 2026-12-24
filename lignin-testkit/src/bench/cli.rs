@@ -52,7 +52,8 @@
 //! `--between N`, the steps by which each engine ages its state before every
 //! group of reads, a flush behind them, so that the reads see every number of
 //! files in RocksDB's level 0, with `--rewarm N`, the warm-up reads after
-//! them (default 2,000),
+//! them (default 2,000), and `--unflushed`, which leaves the flushes to the
+//! engines, for a sitting that sees whole cycles of them,
 //! `--wrap "COMMAND ARGS"`, which each engine's process is started under
 //! (a memory limit, a list of CPUs), and `--binary ENGINE=PATH`, another
 //! build for one engine. See [`pair`]. `pair-table` takes `--pool`, which
@@ -315,6 +316,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
     let mut between = Between {
         steps: 0,
         reads: 2_000,
+        unflushed: false,
     };
     let (mut binaries, mut wrap, mut out) = ([own.clone(), own], Vec::new(), None);
     let (mut shared, mut of_lignindb) = (Vec::new(), Vec::new());
@@ -322,6 +324,10 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
     while let Some(flag) = args.next() {
         if flag == "--perf" || flag == "--keep" {
             shared.push(flag);
+            continue;
+        }
+        if flag == "--unflushed" {
+            between.unflushed = true;
             continue;
         }
         let value = args
@@ -919,13 +925,14 @@ mod tests {
         );
         let (options, _) = parse_run(&lignindb[3..]).unwrap();
         let (with_creates, _) = parse_pair(&args(
-            "--out s --between 40 --rewarm 7 --plan point_get:5:3 --plan beside_point_get:2:1 --plan create:20:1",
+            "--out s --between 40 --rewarm 7 --unflushed --plan point_get:5:3 --plan beside_point_get:2:1 --plan create:20:1",
         ))
         .unwrap();
         assert_eq!(
             (with_creates.between.steps, with_creates.between.reads),
             (40, 7)
         );
+        assert!(with_creates.between.unflushed);
         // 80 beside the reads, and 40 of the phase.
         let (creating, _) = parse_run(&with_creates.commands[0][2..]).unwrap();
         assert_eq!(creating.settings.measured_creates, 80 + 40);

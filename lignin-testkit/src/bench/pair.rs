@@ -64,7 +64,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     age,
     engine::Engine,
-    machine::{self, CgroupMemory, ColdMethod, CpuClocks, StorageReads},
+    machine::{self, CgroupMemory, ColdMethod, CpuClocks, InMemory, StorageReads},
     queries::Shape,
     reading::{self, Beside, Cold, PREPARED},
     run::{self, Answers, Meter, OpenPhase, ReadKind, Reads, Settings},
@@ -221,6 +221,9 @@ pub struct Turn {
     /// The writer of a turn of reads beside one.
     #[serde(default)]
     pub beside: Option<Beside>,
+    /// Where the engine had what it read from, at the turn's end.
+    #[serde(default)]
+    pub in_memory: InMemory,
     /// The memory of the process's cgroup at the turn's end.
     #[serde(default)]
     pub memory: CgroupMemory,
@@ -338,6 +341,9 @@ const ANSWERS: &str = "answers";
 /// The first word of the command that has a worker age its state, in no turn.
 const BETWEEN: &str = "between";
 
+/// The last word of that command where the engine flushes behind the steps.
+const FLUSH: &str = "flush";
+
 /// The reads of a kind whose answers the two engines are held to.
 const ANSWERED: u64 = 16;
 
@@ -353,8 +359,9 @@ const ANSWERED: u64 = 16;
 /// deletes in the numbers and the order of `settings`. A line
 /// `answers PHASE COUNT` is no turn: the worker makes that many reads both
 /// without a proof and with one, checks them, and writes its [`Answers`]. Nor
-/// is a line `between STEPS READS`: the worker takes that many steps of the
-/// run that ages the state, flushes, waits until its background work is
+/// is a line `between STEPS READS flush`: the worker takes that many steps of
+/// the run that ages the state, flushes (with another last word it does
+/// not), waits until its background work is
 /// idle, makes that many untimed warm-up reads, since the writes took pages
 /// from memory, and writes the number of steps.
 pub fn worker<E: Engine + Sync>(
@@ -391,11 +398,13 @@ pub fn worker<E: Engine + Sync>(
                 said(serde_json::to_string(&seen))?;
                 continue;
             }
-            if let [BETWEEN, count, rewarm] = line.split(' ').collect::<Vec<_>>()[..] {
+            if let [BETWEEN, count, rewarm, flush] = line.split(' ').collect::<Vec<_>>()[..] {
                 let (count, rewarm) = (count.parse::<u64>().ok().zip(rewarm.parse().ok()))
                     .ok_or_else(|| BenchError::Check(format!("no steps to take: {line:?}")))?;
                 age::commit_blocks(&mut engine, reads.age(count), grove_version)?;
-                engine.flush()?;
+                if flush == FLUSH {
+                    engine.flush()?;
+                }
                 engine.wait_for_background()?;
                 let settings = &Settings {
                     warmup_reads: rewarm,
@@ -501,6 +510,7 @@ pub fn worker<E: Engine + Sync>(
                 turn.reads = done.totals.storage_reads;
             }
             turn.levels = engine.levels()?;
+            turn.in_memory = InMemory::now(engine.cache_capacity()?, engine.dir());
             turn.memory = CgroupMemory::now();
             turn.file_system = machine::file_system(engine.dir());
             turn.strain = Machine::now().since(&before);
@@ -534,6 +544,10 @@ pub struct Between {
     /// The warm-up reads it makes after them, 0 to time the first reads
     /// after the writes.
     pub reads: u32,
+    /// Whether the engines flush only when they do by themselves. A sitting
+    /// then has to be long enough to see whole cycles of RocksDB's flushes.
+    #[serde(default)]
+    pub unflushed: bool,
 }
 
 /// When a group is dropped, fixed before the sitting: where one of its turns
@@ -743,8 +757,9 @@ pub fn drive(
         for group in 0..phase.groups {
             if between.steps > 0 && is_read(&phase.phase) {
                 for server in &mut servers {
-                    let Between { steps, reads } = between;
-                    server.ask::<u64>(&format!("{BETWEEN} {steps} {reads}"))?;
+                    let flush = if between.unflushed { "no" } else { FLUSH };
+                    let Between { steps, reads, .. } = between;
+                    server.ask::<u64>(&format!("{BETWEEN} {steps} {reads} {flush}"))?;
                 }
             }
             for (place, engine) in order(group).into_iter().enumerate() {
@@ -1152,6 +1167,26 @@ impl Sitting {
         (units > 0).then(|| pages.map(|pages| pages as f64 / units as f64))?
     }
 
+    /// The most memory that `engine` had at the end of a turn of `phase`, by
+    /// what it was.
+    fn in_memory(&self, phase: &str, engine: &str) -> Option<String> {
+        let most = |of: fn(&InMemory) -> Option<u64>| {
+            let bytes = self
+                .of_engine(phase, engine)
+                .filter_map(|turn| of(&turn.in_memory));
+            bytes
+                .max()
+                .map(|bytes| format!("{:.0} MiB", bytes as f64 / f64::from(1 << 20)))
+        };
+        let process = most(|memory| memory.process)?;
+        let said = |bytes: Option<String>| bytes.unwrap_or("not told".to_string());
+        Some(format!(
+            "memory: {process} of its own, a cache of at most {} among it, and {} of its files",
+            said(most(|memory| memory.cache)),
+            said(most(|memory| memory.files)),
+        ))
+    }
+
     /// The share of the blocks of `engine` in `phase` that started late.
     fn late(&self, phase: &str, engine: &str) -> f64 {
         let (late, blocks) = (self.of_engine(phase, engine))
@@ -1342,9 +1377,16 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     use std::fmt::Write as _;
     let [first, second] = &sitting.engines;
     let mut out = format!(
-        "{second} over {first}; 95% intervals; before each group of reads {} steps, a flush and {} \
+        "{second} over {first}; 95% intervals; before each group of reads {} steps, {} and {} \
          warm-up reads; drop rule {:?}\n",
-        sitting.between.steps, sitting.between.reads, sitting.drop_rule
+        sitting.between.steps,
+        if sitting.between.unflushed {
+            "no flush"
+        } else {
+            "a flush"
+        },
+        sitting.between.reads,
+        sitting.drop_rule
     );
     for phase in &sitting.plan {
         for engine in &sitting.engines {
@@ -1370,6 +1412,9 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
                     most as f64 / 1e6,
                     pages.map_or("no count of".to_string(), |pages| format!("{pages:.3}")),
                 );
+            }
+            if let Some(said) = sitting.in_memory(&phase.phase, engine) {
+                let _ = writeln!(out, "{:<18} {engine:<9} {said}", "");
             }
             let beside = sitting.writer(&phase.phase, engine);
             let mut paced = sitting.of_engine(&phase.phase, engine);
@@ -1601,6 +1646,7 @@ mod tests {
         all.between = Between {
             steps: 1_500,
             reads: 10,
+            unflushed: false,
         };
         all.plan[0].phase = "owner_query".to_string();
         for turn in &mut all.turns {
@@ -1622,6 +1668,16 @@ mod tests {
         let instructions = MEASURES.iter().find(|one| one.name == "instructions");
         let row = |all: &Sitting| all.row("owner_query", instructions.unwrap());
         let mut all = stepped(24);
+        assert!(!table(&all).contains("of its own"));
+        for turn in &mut all.turns {
+            turn.in_memory = InMemory {
+                cache: Some(32 << 20),
+                process: Some((60 + turn.group as u64) << 20),
+                files: None,
+            };
+        }
+        let said = "memory: 83 MiB of its own, a cache of at most 32 MiB among it, and not told";
+        assert!(table(&all).contains(said), "{}", table(&all));
         let even = row(&all).unwrap();
         assert_eq!(
             (even.ratio.ratio, even.ratio.low, even.ratio.high),

@@ -49,6 +49,7 @@ impl EventTotals {
 pub struct InfoLogTail {
     offset: u64,
     levels: Option<Vec<u64>>,
+    block_cache: Option<u64>,
 }
 
 impl InfoLogTail {
@@ -63,6 +64,12 @@ impl InfoLogTail {
         self.levels.as_deref()
     }
 
+    /// The capacity of the block cache of the default column family, whose
+    /// options RocksDB writes first when it opens.
+    pub fn block_cache(&self) -> Option<u64> {
+        self.block_cache
+    }
+
     /// Reads the complete lines of `data`, the file's bytes from
     /// [`InfoLogTail::offset`] on, into `totals`. A line not finished yet
     /// is left for the next call.
@@ -73,6 +80,7 @@ impl InfoLogTail {
         for line in data[..last_newline].split(|byte| *byte == b'\n') {
             read_line(line, totals);
             self.levels = levels_of(line).or(self.levels.take());
+            self.block_cache = self.block_cache.or_else(|| block_cache_of(line));
         }
         self.offset += last_newline as u64 + 1;
     }
@@ -91,6 +99,13 @@ fn levels_of(line: &[u8]) -> Option<Vec<u64>> {
     (files.split_whitespace())
         .map(|count| count.parse().ok())
         .collect()
+}
+
+/// The bytes of a line `    capacity : 33554432` of the options of a block
+/// cache.
+fn block_cache_of(line: &[u8]) -> Option<u64> {
+    let line = std::str::from_utf8(line).ok()?;
+    line.trim().strip_prefix("capacity : ")?.parse().ok()
 }
 
 fn read_line(line: &[u8], totals: &mut EventTotals) {
@@ -166,7 +181,10 @@ mod tests {
     fn the_files_of_each_level_are_those_of_the_last_line_of_the_nodes() {
         let (mut totals, mut tail) = (EventTotals::default(), InfoLogTail::default());
         tail.read(LOG.as_bytes(), &mut totals);
-        assert_eq!(tail.levels(), None);
+        assert_eq!((tail.levels(), tail.block_cache()), (None, None));
+        let options = "  block_cache_options:\n    capacity : 33554432\n    capacity : 8\n";
+        tail.read(options.as_bytes(), &mut totals);
+        assert_eq!(tail.block_cache(), Some(32 << 20));
         let lines = "\
             1 [db_impl.cc:1031] [default] Level summary: base level 5 files[3 0 0 0 0 4 14] max score 0.83\n\
             2 [db_impl.cc:1031] [roots] Level summary: base level 6 files[4 0 0 0 0 0 1] max score 1.00\n\
