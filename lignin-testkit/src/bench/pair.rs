@@ -323,6 +323,10 @@ pub fn check_phase(phase: &str, settings: &Settings) -> Result<(), BenchError> {
 /// The first word of the command that asks a worker for its [`Answers`].
 const ANSWERS: &str = "answers";
 
+/// The first word of the command that has a worker commit creates which no
+/// turn has.
+const BETWEEN: &str = "between";
+
 /// The reads of a kind whose answers the two engines are held to.
 const ANSWERED: u64 = 16;
 
@@ -337,7 +341,9 @@ const ANSWERED: u64 = 16;
 /// transitions, so the caller asks for the creates, the updates and the
 /// deletes in the numbers and the order of `settings`. A line
 /// `answers PHASE COUNT` is no turn: the worker makes that many reads both
-/// without a proof and with one, checks them, and writes its [`Answers`].
+/// without a proof and with one, checks them, and writes its [`Answers`]. Nor
+/// is a line `between COUNT`: the worker commits that many creates, waits
+/// until its background work is idle, and writes the number.
 pub fn worker<E: Engine + Sync>(
     settings: &Settings,
     grove_version: &GroveVersion,
@@ -370,6 +376,20 @@ pub fn worker<E: Engine + Sync>(
                 kind.check(settings)?;
                 let seen = run::answers(&engine, kind, count, settings, grove_version)?;
                 said(serde_json::to_string(&seen))?;
+                continue;
+            }
+            if let [BETWEEN, count] = line.split(' ').collect::<Vec<_>>()[..] {
+                let count: u64 = (count.parse())
+                    .map_err(|_| BenchError::Check(format!("no creates to commit: {line:?}")))?;
+                let mut open = OpenPhase::begin(&mut engine, BETWEEN)?;
+                let (mut units, mut commits) = (Meter::idle(), Meter::idle());
+                while open.totals.transitions < count {
+                    let meters = (&mut units, &mut commits);
+                    open.block(&mut engine, stream, meters, settings, grove_version)?;
+                }
+                let written = open.totals.transitions;
+                engine.wait_for_background()?;
+                said(serde_json::to_string(&written))?;
                 continue;
             }
             let (phase, units) = (line.split_once(' '))
@@ -566,6 +586,9 @@ pub struct Sitting {
     pub plan: Vec<Plan>,
     /// The rule fixed before the first turn.
     pub drop_rule: DropRule,
+    /// The creates that each engine committed before each group of reads.
+    #[serde(default)]
+    pub between: u64,
     /// What both engines answered, alike, to the first reads of each kind
     /// of the plan, which are in no turn. A sitting from before that check
     /// has none.
@@ -660,12 +683,17 @@ impl Drop for Server {
 }
 
 /// Runs a sitting over two workers, started with `commands`, and hands
-/// every turn to `seen` as it ends.
+/// every turn to `seen` as it ends. Before each group of reads both engines
+/// commit `between` creates: what a read costs depends on the files that the
+/// last writes left, which RocksDB has more of from flush to flush until it
+/// compacts them, so reads of a state that nothing writes to are of one
+/// moment of that cycle.
 pub fn drive(
     engines: [String; 2],
     commands: [Vec<String>; 2],
     plan: Vec<Plan>,
     drop_rule: DropRule,
+    between: u64,
     mut seen: impl FnMut(&Turn) -> Result<(), BenchError>,
 ) -> Result<Sitting, BenchError> {
     let mut servers = [Server::start(&commands[0])?, Server::start(&commands[1])?];
@@ -690,6 +718,11 @@ pub fn drive(
             answers.push((phase.phase.clone(), first));
         }
         for group in 0..phase.groups {
+            if between > 0 && is_read(&phase.phase) {
+                for server in &mut servers {
+                    server.ask::<u64>(&format!("{BETWEEN} {between}"))?;
+                }
+            }
             for (place, engine) in order(group).into_iter().enumerate() {
                 let mut turn = servers[engine].turn(&phase.phase, phase.units)?;
                 if turn.engine != engines[engine] {
@@ -712,6 +745,7 @@ pub fn drive(
         engines,
         plan,
         drop_rule,
+        between,
         answers,
         turns,
     })
@@ -993,7 +1027,8 @@ impl Sitting {
     pub fn pooled(mut self, other: Sitting) -> Result<Sitting, BenchError> {
         let same = self.engines == other.engines
             && self.plan == other.plan
-            && self.drop_rule == other.drop_rule;
+            && self.drop_rule == other.drop_rule
+            && self.between == other.between;
         if !same {
             return Err(BenchError::Check(
                 "two sittings are pooled only of one plan and one drop rule".to_string(),
@@ -1191,8 +1226,9 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     use std::fmt::Write as _;
     let [first, second] = &sitting.engines;
     let mut out = format!(
-        "{second} over {first}; 95% intervals; drop rule {:?}\n",
-        sitting.drop_rule
+        "{second} over {first}; 95% intervals; {} creates before each group of reads; \
+         drop rule {:?}\n",
+        sitting.between, sitting.drop_rule
     );
     for phase in &sitting.plan {
         for engine in &sitting.engines {
@@ -1347,6 +1383,7 @@ mod tests {
                 groups,
             }],
             drop_rule: DropRule::default(),
+            between: 0,
             answers: Vec::new(),
             turns,
         }
@@ -1695,7 +1732,7 @@ mod tests {
             let plan = vec![parse("create", 20, 1)];
             let engines = ["rocksdb".to_string(), "lignindb".to_string()];
             let commands = [shell(first), shell(second)];
-            drive(engines, commands, plan, DropRule::default(), |_| Ok(()))
+            drive(engines, commands, plan, DropRule::default(), 0, |_| Ok(()))
                 .unwrap_err()
                 .to_string()
         };
@@ -1723,6 +1760,7 @@ mod tests {
             [answers(1), answers(2)],
             vec![parse("owner_query", 1, 1)],
             DropRule::default(),
+            0,
             |_| Ok(()),
         );
         let refused = refused.unwrap_err().to_string();

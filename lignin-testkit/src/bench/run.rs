@@ -297,7 +297,7 @@ impl Meter {
         }
     }
 
-    fn idle() -> Meter {
+    pub(super) fn idle() -> Meter {
         Meter {
             perf: None,
             perf_failed: false,

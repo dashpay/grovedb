@@ -48,6 +48,8 @@
 //! `point_query_proof`, `references_proof`), the drop rule fixed before
 //! the sitting (`--drop-load`, the most load a CPU, `--drop-steal`, and
 //! `--drop-group cold` where the state is claimed to be in memory),
+//! `--between N`, the creates that each engine commits before every group of
+//! reads, so that the reads see the files of more than one moment,
 //! `--wrap "COMMAND ARGS"`, which each engine's process is started under
 //! (a memory limit, a list of CPUs), and `--binary ENGINE=PATH`, another
 //! build for one engine. See [`pair`]. `pair-table` takes `--pool`, which
@@ -257,6 +259,8 @@ fn turns(options: &RunOptions) -> Result<(), BenchError> {
 struct PairRequest {
     plan: Vec<Plan>,
     drop_rule: DropRule,
+    /// The creates before each group of reads.
+    between: u64,
     /// The command of each engine's process.
     commands: [Vec<String>; 2],
 }
@@ -293,6 +297,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         .display()
         .to_string();
     let (mut plan, mut drop_rule) = (Vec::<Plan>::new(), DropRule::default());
+    let mut between = 0u64;
     let (mut binaries, mut wrap, mut out) = ([own.clone(), own], Vec::new(), None);
     let (mut shared, mut of_lignindb) = (Vec::new(), Vec::new());
     let mut args = args.iter().cloned();
@@ -313,6 +318,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
                 "cold" => drop_rule.warm = true,
                 _ => return refused(format!("--drop-group takes cold, not {value:?}")),
             },
+            "--between" => between = parse_number(&flag, &value)?,
             "--drop-load" => drop_rule.load_per_cpu = Some(parse_number(&flag, &value)?),
             "--drop-steal" => drop_rule.steal = Some(parse_number(&flag, &value)?),
             "--wrap" => wrap = value.split_whitespace().map(str::to_string).collect(),
@@ -344,17 +350,31 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         // The reads ask for any document of the load.
         return refused("a plan reads before it deletes".to_string());
     }
-    let beside = |phase: &Plan| pair::is_beside(&phase.phase);
+    if !between.is_multiple_of(20) {
+        return refused("--between: a whole number of blocks of 20 creates".to_string());
+    }
+    let writes = |phase: &Plan| {
+        pair::is_beside(&phase.phase) || (between > 0 && pair::is_read(&phase.phase))
+    };
     let changed = plan.iter().position(|phase| phase.phase == "update");
     if changed
         .or(deletes)
-        .is_some_and(|at| plan[at..].iter().any(beside))
+        .is_some_and(|at| plan[at..].iter().any(writes))
     {
-        // The writer beside them makes the stream's next creates.
-        return refused("reads beside commits come before the updates and deletes".to_string());
+        // A writer beside them or between their groups makes the stream's
+        // next creates.
+        return refused("reads with creates come before the updates and deletes".to_string());
     }
-    let creates_beside: u64 = (plan.iter().filter(|phase| beside(phase)))
-        .map(|phase| phase.units * 20 * 2 * phase.groups as u64)
+    let creates_beside: u64 = (plan.iter())
+        .filter(|phase| writes(phase))
+        .map(|phase| {
+            let beside = if pair::is_beside(&phase.phase) {
+                phase.units * 20 * 2
+            } else {
+                0
+            };
+            (beside + between) * phase.groups as u64
+        })
         .sum();
     let mut last = 0;
     for (at, (name, option)) in WRITES.iter().enumerate() {
@@ -387,6 +407,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
     let request = PairRequest {
         plan,
         drop_rule,
+        between,
         commands: [command(0), command(1)],
     };
     // What a worker would refuse is refused before any is started.
@@ -414,6 +435,7 @@ fn paired(request: &PairRequest, out: &std::path::Path) -> Result<String, BenchE
         request.commands.clone(),
         request.plan.clone(),
         request.drop_rule,
+        request.between,
         |turn| {
             let line = serde_json::to_string(turn).map_err(json)?;
             std::io::Write::write_all(&mut raw, format!("{line}\n").as_bytes())
@@ -886,6 +908,14 @@ mod tests {
             ["taskset~-c~1", "/b", "turns", "--engine", "lignindb"]
         );
         let (options, _) = parse_run(&lignindb[3..]).unwrap();
+        let (with_creates, _) = parse_pair(&args(
+            "--out s --between 40 --plan point_get:5:3 --plan beside_point_get:2:1 --plan create:20:1",
+        ))
+        .unwrap();
+        assert_eq!(with_creates.between, 40);
+        // Four times 40 between the groups, 80 beside, and 40 of the phase.
+        let (creating, _) = parse_run(&with_creates.commands[0][2..]).unwrap();
+        assert_eq!(creating.settings.measured_creates, 160 + 80 + 40);
         // Two turns of a group are an engine's.
         assert_eq!(options.settings.churn, 80);
         assert_eq!(options.settings.copies, Some(PathBuf::from("/c")));
@@ -930,7 +960,15 @@ mod tests {
             ),
             (
                 "--out s --plan update:20:1 --plan beside_point_get:1:1",
-                "reads beside commits come before the updates and deletes",
+                "reads with creates come before the updates and deletes",
+            ),
+            (
+                "--out s --between 20 --plan update:20:1 --plan point_get:1:1",
+                "reads with creates come before the updates and deletes",
+            ),
+            (
+                "--out s --between 30 --plan point_get:1:1",
+                "--between: a whole number of blocks of 20 creates",
             ),
             (
                 "--out s --drop-group cold --plan cold_point_get:1:1",
