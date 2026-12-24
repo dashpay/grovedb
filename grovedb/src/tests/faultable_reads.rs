@@ -497,6 +497,14 @@ impl<C: RawIterator> RawIterator for RefusedMoves<C> {
 /// fails.
 pub(crate) struct FaultableReads<S>(pub(crate) S);
 
+/// Whether a read of a key through a [`FaultableReads`] context is armed
+/// to fail on this thread. An engine that reads an element by another way
+/// than through such a context leaves its reads to that way while one is
+/// armed.
+pub(crate) fn a_read_is_armed() -> bool {
+    ARMED.with(|armed| armed.borrow().is_some())
+}
+
 /// The failed read of `key`, if one is armed: the seek is paid for, as on
 /// the real handle, and nothing is loaded.
 fn injected_failure<T>(key: &[u8], fetch: bool) -> Option<CostResult<T, Error>> {

@@ -641,4 +641,36 @@ pub trait Engine: PendingPrefixDrops + Sized + Send + Sync + 'static {
         batch: &'a Self::Batch,
         transaction: &'a Self::Transaction<'_>,
     ) -> CostContext<Self::SubtreeMove<'a>>;
+
+    /// The element under `key` of the subtree at `path`, as it is stored
+    /// and with no reference followed, where the engine reads it itself:
+    /// the answer and the cost of
+    /// `GroveDb::get_raw_on_transaction_caching_optional`, or `None` for
+    /// a read that the engine leaves to that function's own way through
+    /// Merk. An engine that answers no read itself says `None` for every
+    /// one, which is what this says.
+    fn read_element<B: AsRef<[u8]>>(
+        &self,
+        _path: &SubtreePath<'_, B>,
+        _key: &[u8],
+        _allow_cache: bool,
+        _transaction: &Self::Transaction<'_>,
+        _grove_version: &grovedb_version::version::GroveVersion,
+    ) -> Option<CostResult<crate::Element, crate::Error>> {
+        None
+    }
+
+    /// As [`Self::read_element`], for a read that answers `None` where
+    /// the key holds no element or the path leads to no subtree:
+    /// `GroveDb::get_raw_optional_on_transaction_caching_optional`.
+    fn read_optional_element<B: AsRef<[u8]>>(
+        &self,
+        _path: &SubtreePath<'_, B>,
+        _key: &[u8],
+        _allow_cache: bool,
+        _transaction: &Self::Transaction<'_>,
+        _grove_version: &grovedb_version::version::GroveVersion,
+    ) -> Option<CostResult<Option<crate::Element>, crate::Error>> {
+        None
+    }
 }

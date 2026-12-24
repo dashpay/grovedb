@@ -530,6 +530,11 @@ impl<E: Engine> GroveDb<E> {
         transaction: &Transaction<'db, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<Element, Error> {
+        if let Some(read) =
+            (self.db).read_element(&path, key, allow_cache, transaction, grove_version)
+        {
+            return read;
+        }
         let mut cost = OperationCost::default();
 
         let merk_to_get_from = cost_return_on_error!(
@@ -558,6 +563,11 @@ impl<E: Engine> GroveDb<E> {
         transaction: &Transaction<'db, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<Option<Element>, Error> {
+        if let Some(read) =
+            (self.db).read_optional_element(&path, key, allow_cache, transaction, grove_version)
+        {
+            return read;
+        }
         let mut cost = OperationCost::default();
         let merk_result = self
             .open_transactional_merk_at_path(path, transaction, None, grove_version)

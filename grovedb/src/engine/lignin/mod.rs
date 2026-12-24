@@ -73,6 +73,7 @@ mod gone;
 mod hosted;
 mod moved;
 mod over;
+pub mod reader;
 mod restore;
 mod stopped;
 #[cfg(test)]
@@ -139,6 +140,8 @@ pub struct LigninEngine {
     /// ([`Self::open_with`]). `None` for a database that its caller opened
     /// ([`Self::new`]): `lignindb` does not say which one that is on.
     vfs: Option<Arc<dyn Vfs>>,
+    /// The switch and the counts of the reader ([`reader`]).
+    reader: reader::Reader,
 }
 
 impl LigninEngine {
@@ -173,7 +176,11 @@ impl LigninEngine {
             let rules = MerkHashRules::for_check(GroveVersion::latest()).naming_left_hashes();
             db.check_hashes_by(Box::new(rules));
         }
-        let engine = Self { db, vfs: None };
+        let engine = Self {
+            db,
+            vfs: None,
+            reader: reader::Reader::default(),
+        };
         engine.enter_hostless()?;
         Ok(engine)
     }
@@ -1918,5 +1925,27 @@ impl Engine for LigninEngine {
             told,
         }
         .wrap_with_cost(cost)
+    }
+
+    fn read_element<B: AsRef<[u8]>>(
+        &self,
+        path: &SubtreePath<'_, B>,
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<crate::Element, crate::Error>> {
+        self.element_read(path, key, allow_cache, transaction, grove_version)
+    }
+
+    fn read_optional_element<B: AsRef<[u8]>>(
+        &self,
+        path: &SubtreePath<'_, B>,
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &LigninTransaction<'_>,
+        grove_version: &GroveVersion,
+    ) -> Option<CostResult<Option<crate::Element>, crate::Error>> {
+        self.optional_element_read(path, key, allow_cache, transaction, grove_version)
     }
 }
