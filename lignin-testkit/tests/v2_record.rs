@@ -21,12 +21,21 @@
 //! Merk's record names the keys of the children and a record of the spine
 //! page does not: the keys come from the children's own records.
 //!
+//! One node has one record of Merk whatever the grove version, so the
+//! length a fetch is charged for it is one length: every record is read
+//! by Merk's decoder under each version, and written again it is the same
+//! bytes ([`one_record_under_every_version`]).
+//!
 //! A record leaves the value hash out for the kinds of element whose value
 //! hash Merk makes from the value alone, on every version: an item, a sum
 //! item and an item with a sum, wrapped or not ([`leaves_the_value_hash_out`],
 //! [`OF_THE_VALUE_ALONE`]). The test holds every record of such a kind to
 //! it. Other kinds keep the hash, also where it happens to be that of the
-//! value: the test prints those.
+//! value: the test prints those. On the grove versions 1 and 2 the workload
+//! `conversions` leaves two such records, of a count sum tree and of a
+//! provable count sum tree. They are trees, their records keep the hash as
+//! every tree's does, and the line the test prints for them names the rule
+//! at work and no fault.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -483,6 +492,23 @@ struct Tally {
     most_hosted: usize,
 }
 
+/// Reads `record` by Merk's decoder under every grove version and writes
+/// it again: the same bytes, and so the same length, under each.
+fn one_record_under_every_version(whence: &str, key: &[u8], record: &[u8]) {
+    for (index, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let tree = TreeNode::decode_raw(
+            record,
+            key.to_vec(),
+            None::<NoValueDefinedCost>,
+            grove_version,
+        )
+        .expect("Merk decodes its record under every version");
+        let name = || format!("{whence}: the key {key:02x?} under version {}", index + 1);
+        assert_eq!(tree.encoding_length(), record.len(), "{}", name());
+        assert_eq!(tree.encode(), record, "{}", name());
+    }
+}
+
 /// Checks one record of Merk against the pages made of it. `children` are
 /// Merk's records of its children, `hosted` the roots of the Merks its
 /// element hosts.
@@ -495,6 +521,7 @@ fn check_record(
     grove_version: &GroveVersion,
     tally: &mut Tally,
 ) {
+    one_record_under_every_version(whence, key, record);
     let node = parts(key, record, grove_version);
     let child = |side: usize| {
         (node.links[side].as_ref())

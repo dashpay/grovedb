@@ -26,17 +26,19 @@
 //! - `open`: a page opened from its bytes, with its checksum.
 //! - `slot`: the record of a slot and its key (`SpinePage::record`).
 //! - `key`: that, and its key compared with a key of the same length.
-//! - `charge`: that, and the length of Merk's record of the node by
-//!   arithmetic on the record's own lengths.
+//! - `charge`: that, and the length of Merk's record of the node, which
+//!   the record stores.
+//! - `charge-arith`: that length by arithmetic on the record's own
+//!   lengths, which is what the stored length is checked against.
 //! - `walk`: from the page's first record towards a key by the links that
 //!   stay in the page (`SpinePage::find`), which reads the key and one link
 //!   of each record it passes.
 //! - `walk-node`: the same way with the length of Merk's record taken of
 //!   each record on it (`SpinePage::find_with`), as a read that is charged
 //!   for each node does.
-//! - `walk-fixed`: the same way with a field at a fixed place taken of
-//!   each record on it (the identity), which is what a length that the
-//!   record held would cost.
+//! - `walk-arith`: the same way with that length made by arithmetic on
+//!   each record's own lengths, which is what the walk cost before the
+//!   record stored it.
 //! - `value`: a value found by its identity in the value page.
 //! - `lab-slot`, `lab-key`, `lab-charge`, `lab-walk`: the same pieces on
 //!   the lab's lean record of the same nodes, read by the lab's own code.
@@ -297,9 +299,10 @@ enum Piece {
     Slot,
     Key,
     Charge,
+    ChargeArith,
     Walk,
     WalkNode,
-    WalkFixed,
+    WalkArith,
     Value,
     LabSlot,
     LabKey,
@@ -382,6 +385,14 @@ impl<'a> Bench<'a> {
     }
 
     #[inline(never)]
+    fn charge_arith(&self, page: usize, slot: u16) -> (u64, u64) {
+        let record = self.record(page, slot);
+        let key = record.key().expect("a key").len() as u64;
+        let len = record.merk_record_len_by_arithmetic();
+        (key + len.expect("a record"), 0)
+    }
+
+    #[inline(never)]
     fn walk(&self, page: usize, key: &Key) -> (u64, u64) {
         let found = (self.opened(page)).find(Slot::MIN, black_box(&key[..]));
         (ended(found.expect("a way")), 0)
@@ -399,11 +410,11 @@ impl<'a> Bench<'a> {
     }
 
     #[inline(never)]
-    fn walk_fixed(&self, page: usize, key: &Key) -> (u64, u64) {
+    fn walk_arith(&self, page: usize, key: &Key) -> (u64, u64) {
         let (mut sum, mut passed) = (0, 0);
         let found = (self.opened(page)).find_with(Slot::MIN, black_box(&key[..]), |record| {
             passed += 1;
-            sum += record.identity()?.get();
+            sum += record.merk_record_len_by_arithmetic()?;
             Ok(())
         });
         (sum + ended(found.expect("a way")), passed)
@@ -527,9 +538,10 @@ fn main() {
         "slot" => Piece::Slot,
         "key" => Piece::Key,
         "charge" => Piece::Charge,
+        "charge-arith" => Piece::ChargeArith,
         "walk" => Piece::Walk,
         "walk-node" => Piece::WalkNode,
-        "walk-fixed" => Piece::WalkFixed,
+        "walk-arith" => Piece::WalkArith,
         "value" => Piece::Value,
         "lab-slot" => Piece::LabSlot,
         "lab-key" => Piece::LabKey,
@@ -553,9 +565,10 @@ fn main() {
             Piece::Slot => bench.slot(page, slot),
             Piece::Key => bench.key(page, slot, key),
             Piece::Charge => bench.charge(page, slot),
+            Piece::ChargeArith => bench.charge_arith(page, slot),
             Piece::Walk => bench.walk(page, key),
             Piece::WalkNode => bench.walk_node(page, key),
-            Piece::WalkFixed => bench.walk_fixed(page, key),
+            Piece::WalkArith => bench.walk_arith(page, key),
             Piece::Value => bench.value(slot),
             Piece::LabSlot => bench.lab_slot(page, slot),
             Piece::LabKey => bench.lab_key(page, slot, key),
