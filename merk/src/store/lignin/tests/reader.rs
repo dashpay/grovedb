@@ -525,7 +525,7 @@ fn the_lower_half_by_key_gives_no_value_of_a_node_that_changed_since_its_record(
     let merk = keyed.base().expect("the base Merk");
     let top = keyed.find(&merk, NO_PATH, &be(4)).expect("a read");
     let top = top.expect("the root of the tree");
-    let mut child = |keyed: &mut Keyed<'_>, left| {
+    let child = |keyed: &mut Keyed<'_>, left| {
         let link = top.child(left).expect("the root has two children");
         match keyed.record(&merk, &link).expect("a record") {
             Answer::Record(child) => child,
