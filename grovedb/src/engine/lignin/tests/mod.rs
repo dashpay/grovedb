@@ -46,6 +46,7 @@ mod plain_delete;
 #[cfg(all(target_os = "linux", feature = "rocksdb_storage"))]
 mod proof_stack;
 mod queries;
+mod reader;
 #[cfg(feature = "rocksdb_storage")]
 mod refused;
 mod restore;
