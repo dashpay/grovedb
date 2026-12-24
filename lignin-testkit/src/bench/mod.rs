@@ -88,6 +88,7 @@ pub mod lignindb;
 pub mod machine;
 pub mod pair;
 pub mod queries;
+pub mod reading;
 pub mod repeats;
 pub mod report;
 pub mod rocksdb;

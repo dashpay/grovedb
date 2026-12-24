@@ -48,6 +48,20 @@ A node answers queries, and a point get is none. So beside the three reads above
 
 **Both engines have to answer alike.** Before a kind of read is timed, each engine answers the same 16 reads of it, every proof is verified against the root hash and has to show what the query without a proof found, and a sitting is refused where the two differ in a value, a proof, the root hash or an `OperationCost`.
 
+**What is asked for is drawn from a seed of its own** (`--read-seed`), so that a scored sitting reads other documents and owners than the sittings a change was made on.
+
+### The four states of a query
+
+| State | Phase | How |
+| --- | --- | --- |
+| warm | the name alone | the state in tmpfs, as [above](#where-the-state-is) |
+| cold | `cold_` before it | on disk; before every read the database is closed, its files are dropped from the page cache, and it is opened again |
+| far larger than memory | the name alone | on disk, with the same small memory limit for both engines, half of it LigninDB's pool |
+| beside commits | `beside_` before it | the state in tmpfs; a writer in the same process commits a block of 20 creates every 250 ms while the reads go on |
+
+- **Cold.** Only the read is in the rows. What the opening took, in time, bytes and instructions, is printed beside them and scored nowhere. The bytes of the row are those that the reading thread read from storage; what the engine's other threads read meanwhile is printed too. Whole runs count the bytes of the whole process instead, so a cleaner at work is in their cold rows.
+- **Beside commits.** A turn is a number of blocks, and each engine makes as many reads as it can meanwhile, all of the committed state. The rows are the median and the 99th percentile of the reads, their instructions and cycles, and the time of the commits and of whole blocks. An engine that starts more than one block in twenty late did not hold the pace; the table says so, and the phase gives no verdict. The CPU of the whole process is printed and is no row, since the engine that makes more reads uses more.
+
 ## The rows of whole runs
 
 The load, the bytes of long write phases, the size, the checkpoint, the reopen and the cold reads cannot be taken in short turns: a compaction that comes once in some dozens of turns decides the bytes of the turn it falls in. They are measured in three whole runs of both engines, each a run of `lignin-bench` with one engine behind the other, and read with `lignin-bench repeats`:

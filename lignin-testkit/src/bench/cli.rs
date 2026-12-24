@@ -343,6 +343,18 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         // The reads ask for any document of the load.
         return refused("a plan reads before it deletes".to_string());
     }
+    let beside = |phase: &Plan| pair::is_beside(&phase.phase);
+    let changed = plan.iter().position(|phase| phase.phase == "update");
+    if changed
+        .or(deletes)
+        .is_some_and(|at| plan[at..].iter().any(beside))
+    {
+        // The writer beside them makes the stream's next creates.
+        return refused("reads beside commits come before the updates and deletes".to_string());
+    }
+    let creates_beside: u64 = (plan.iter().filter(|phase| beside(phase)))
+        .map(|phase| phase.units * 20 * 2 * phase.groups as u64)
+        .sum();
     let mut last = 0;
     for (at, (name, option)) in WRITES.iter().enumerate() {
         let mut of_phase = (0..plan.len()).filter(|index| plan[*index].phase == *name);
@@ -359,6 +371,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
             ));
         }
         last = first.unwrap_or(last);
+        let total = total + if *name == "create" { creates_beside } else { 0 };
         shared.extend([option.to_string(), total.to_string()]);
     }
     let command = |engine: usize| {
@@ -913,6 +926,10 @@ mod tests {
             (
                 "--out s --index owner-created --plan owner_query:1:1",
                 "owner_query: the state has no such index (--index owner)",
+            ),
+            (
+                "--out s --plan update:20:1 --plan beside_point_get:1:1",
+                "reads beside commits come before the updates and deletes",
             ),
             (
                 "--out s --drop-group cold --plan cold_point_get:1:1",

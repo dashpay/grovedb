@@ -34,6 +34,12 @@
 //! read from storage: what an engine's other threads read meanwhile is
 //! printed too, since it is none of the read's.
 //!
+//! **Reads beside commits.** A phase named `beside_` and a kind of read has a
+//! writer in the engine's process that commits a block of twenty creates at
+//! a pace, the same for both engines, and the reads go on meanwhile. A turn
+//! is a number of blocks. An engine that starts too many of them late did
+//! not hold the pace ([`LATE_ALLOWED`]), and the phase gives no verdict.
+//!
 //! **What is dropped.** [`DropRule`] is given before the sitting. It reads
 //! the machine and never a result, and a group is dropped whole, so both
 //! engines lose the same turns.
@@ -48,9 +54,10 @@ use grovedb_version::version::GroveVersion;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    engine::{timed, Engine},
+    engine::Engine,
     machine::{self, CgroupMemory, ColdMethod, CpuClocks, StorageReads},
     queries::Shape,
+    reading::{self, Beside, Cold, LATE_ALLOWED, PREPARED},
     run::{self, Answers, Meter, OpenPhase, ReadKind, Reads, Settings},
     BenchError,
 };
@@ -90,7 +97,10 @@ impl Bar {
             read_kind(phase),
             Some(ReadKind::PointProof | ReadKind::Proof(Shape::Document))
         );
-        match is_read(phase) {
+        // Beside reads a writer has rows of its own.
+        let of_the_writer = ["commit", "whole block", "bytes logged", "physical"];
+        let of_reads = is_read(phase) && !of_the_writer.iter().any(|of| measure.starts_with(of));
+        match of_reads {
             true if point_proof && measure != BYTES_READ => Bar::POINT_PROOF,
             true => Bar::READ,
             false => Bar::OTHER,
@@ -180,9 +190,15 @@ pub struct Turn {
     /// What the system counted of the process's reads; in a turn of cold
     /// reads over the reads alone, and not over the openings between them.
     pub reads: StorageReads,
+    /// The bytes the reading thread read from storage for the reads.
+    #[serde(default)]
+    pub read_bytes: Option<u64>,
     /// The openings of a turn of cold reads.
     #[serde(default)]
     pub cold: Option<Cold>,
+    /// The writer of a turn of reads beside one.
+    #[serde(default)]
+    pub beside: Option<Beside>,
     /// The memory of the process's cgroup at the turn's end.
     #[serde(default)]
     pub memory: CgroupMemory,
@@ -191,20 +207,6 @@ pub struct Turn {
     pub file_system: Option<String>,
     /// The machine meanwhile.
     pub strain: Strain,
-}
-
-/// What a turn of cold reads has beside its reads.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Cold {
-    /// The bytes that each read caused the reading thread to read from
-    /// storage. The other threads' are in [`Turn::reads`] too.
-    pub read_bytes: Vec<u64>,
-    /// How long each opening took, µs.
-    pub open_us: Vec<f64>,
-    /// The bytes the process read from storage in all of them.
-    pub open_bytes: u64,
-    /// The instructions of the opening thread in all of them.
-    pub open_instructions: Option<u64>,
 }
 
 /// Readings of the machine whose difference over a turn is its [`Strain`].
@@ -276,15 +278,25 @@ impl Machine {
 /// What a phase of cold reads is named with before the kind of the read.
 const COLD: &str = "cold_";
 
+/// What a phase of reads beside a writer is named with.
+const BESIDE: &str = "beside_";
+
 /// Whether each read of a phase of this name is made on a database that
 /// was just opened, with its files dropped from the page cache before.
 pub fn is_cold(phase: &str) -> bool {
     phase.starts_with(COLD)
 }
 
+/// Whether the reads of a phase of this name are made while blocks are
+/// committed. The size of its turn is in blocks, and not in reads.
+pub fn is_beside(phase: &str) -> bool {
+    phase.starts_with(BESIDE)
+}
+
 /// The kind of read a phase name names, if it names one.
 fn read_kind(phase: &str) -> Option<ReadKind> {
-    let phase = phase.strip_prefix(COLD).unwrap_or(phase);
+    let of_state = |state| phase.strip_prefix(state);
+    let phase = of_state(COLD).or(of_state(BESIDE)).unwrap_or(phase);
     ReadKind::named(phase)
 }
 
@@ -308,13 +320,15 @@ const ANSWERED: u64 = 16;
 /// line `PHASE UNITS` from `commands`, takes the turn, and writes its
 /// [`Turn`] as a line of JSON to `answers`, until `commands` ends. A line
 /// `ready` comes first. A phase that names a read makes that many reads,
-/// and with `cold_` before the name each on a database just opened;
+/// and with `cold_` before the name each on a database just opened; with
+/// `beside_` before it the number is of blocks, and the reads are made for as
+/// long as the blocks are committed beside them ([`reading::beside`]);
 /// any other applies the next blocks of the stream until it has that many
 /// transitions, so the caller asks for the creates, the updates and the
 /// deletes in the numbers and the order of `settings`. A line
 /// `answers PHASE COUNT` is no turn: the worker makes that many reads both
 /// without a proof and with one, checks them, and writes its [`Answers`].
-pub fn worker<E: Engine>(
+pub fn worker<E: Engine + Sync>(
     settings: &Settings,
     grove_version: &GroveVersion,
     commands: impl BufRead,
@@ -378,58 +392,35 @@ pub fn worker<E: Engine>(
                         dir.display()
                     )));
                 }
-                let requests: Vec<_> = (0..units)
+                let prepared = if is_beside(phase) { PREPARED } else { units };
+                let requests: Vec<_> = (0..prepared)
                     .map(|_| kind.request(&mut reads, settings.documents))
                     .collect();
-                if is_cold(phase) {
-                    let mut cold = Cold::default();
-                    let mut opening = Meter::new(settings, &format!("{}-openings", E::NAME));
-                    let mut seen = StorageReads::nothing();
-                    pages = Some(0);
-                    for request in &requests {
-                        drop(engine);
-                        if !machine::drop_dir_cache(&dir) {
-                            return Err(BenchError::Check(
-                                "the page cache could not be dropped for a cold read".to_string(),
-                            ));
-                        }
-                        let bytes = || machine::process_io("read_bytes").unwrap_or(0);
-                        let (began, mark) = (bytes(), opening.start());
-                        let (opened, elapsed) = timed(|| E::open_with(&dir, &settings.engine));
-                        opening.stop(mark);
-                        engine = opened?;
-                        engine.settle()?;
-                        cold.open_us.push(elapsed.as_secs_f64() * 1e6);
-                        cold.open_bytes += bytes() - began;
-                        open = OpenPhase::begin(&mut engine, phase)?;
-                        let counted = engine.counters()?.page_reads;
-                        let own = || machine::thread_io("read_bytes");
-                        let (thread, process) = (own(), StorageReads::now());
-                        let mark = unit_meter.start();
-                        let (elapsed, _) = request.make(&engine, grove_version)?;
-                        unit_meter.stop(mark);
-                        let read = own().zip(thread).map(|(now, then)| now - then);
-                        seen = seen.and(&StorageReads::now().since(&process));
-                        cold.read_bytes.push(read.ok_or_else(|| {
-                            BenchError::Check("no count of a thread's reads here".to_string())
-                        })?);
-                        turn.unit_us.push(elapsed.as_secs_f64() * 1e6);
-                        let read_in = engine.counters()?.page_reads.zip(counted);
-                        pages = pages
-                            .zip(read_in)
-                            .map(|(sum, (now, then))| sum + now - then);
-                    }
-                    cold.open_instructions = opening.finish().perf.map(|perf| perf.instructions);
-                    turn.reads = seen;
-                    turn.cold = Some(cold);
+                let meter = &mut unit_meter;
+                let made = if is_cold(phase) {
+                    let (opened, made, cold, seen, read_in) =
+                        reading::cold(engine, &dir, &requests, meter, settings, grove_version)?;
+                    engine = opened;
+                    // The counts of the engine began anew when it was opened.
+                    open = OpenPhase::begin(&mut engine, phase)?;
+                    (turn.reads, pages, turn.cold) = (seen, read_in, Some(cold));
+                    made
+                } else if is_beside(phase) {
+                    let (made, commit_us, beside) = reading::beside(
+                        &mut engine,
+                        stream,
+                        units,
+                        &requests,
+                        meter,
+                        grove_version,
+                    )?;
+                    (turn.commit_us, turn.beside) = (commit_us, Some(beside));
+                    made
                 } else {
-                    let mark = unit_meter.start();
-                    for request in &requests {
-                        let (elapsed, _) = request.make(&engine, grove_version)?;
-                        turn.unit_us.push(elapsed.as_secs_f64() * 1e6);
-                    }
-                    unit_meter.stop(mark);
-                }
+                    reading::warm(&engine, &requests, meter, grove_version)?
+                };
+                (turn.unit_us, turn.units) = (made.unit_us, made.units);
+                turn.read_bytes = made.read_bytes;
             } else {
                 while open.totals.transitions < units {
                     let meters = (&mut unit_meter, &mut commit_meter);
@@ -441,7 +432,10 @@ pub fn worker<E: Engine>(
             let drained = Instant::now();
             let done = open.finish(&mut engine, units, commits)?;
             turn.drain_seconds = drained.elapsed().as_secs_f64();
-            turn.blocks = done.totals.blocks;
+            turn.blocks = match &turn.beside {
+                Some(beside) => beside.block_us.len() as u64,
+                None => done.totals.blocks,
+            };
             if read_kind(phase).is_none() {
                 turn.unit_us = done.transition_us;
                 turn.commit_us = done.commit_ms.iter().map(|ms| ms * 1e3).collect();
@@ -937,12 +931,14 @@ pub const MEASURES: &[Measure] = &[
     paired("instructions", |turn| {
         Some(turn.instructions? as f64 / turn.units as f64)
     }),
+    // No row where the state is in memory: no byte is read there.
     paired(BYTES_READ, |turn| {
-        mean(
-            &(turn.cold.as_ref()?.read_bytes.iter())
-                .map(|bytes| *bytes as f64)
-                .collect::<Vec<_>>(),
-        )
+        Some(turn.read_bytes? as f64 / turn.units as f64)
+    }),
+    // Of reads beside a writer, whose times are kept in their order.
+    paired("wall 99th percentile", |turn| {
+        turn.beside.as_ref()?;
+        (turn.unit_us.get(turn.unit_us.len() * 99 / 100)).copied()
     }),
     paired("commit wall median", |turn| middle(&turn.commit_us)),
     paired("commit cycles", |turn| a_block(turn, turn.commit_cycles)),
@@ -950,6 +946,9 @@ pub const MEASURES: &[Measure] = &[
         a_block(turn, turn.commit_instructions)
     }),
     paired("whole block wall median", |turn| {
+        if let Some(beside) = &turn.beside {
+            return middle(&beside.block_us);
+        }
         (turn.blocks > 0).then_some(())?;
         let applied = turn.units as f64 / turn.blocks as f64;
         let blocks = turn.unit_us.iter().zip(&turn.commit_us);
@@ -963,6 +962,8 @@ pub const MEASURES: &[Measure] = &[
         a_block(turn, Some(turn.cycles? + turn.commit_cycles?))
     }),
     total("CPU of every thread", |turn| {
+        // Beside a writer the faster engine makes more reads, and uses more.
+        turn.beside.is_none().then_some(())?;
         Some(turn.thread_cpu_us? + turn.background_cpu_us + turn.cpu_between_us)
     }),
     total("bytes logged", |turn| {
@@ -1011,6 +1012,38 @@ impl Sitting {
             .sum();
         let units: u64 = self.of_engine(phase, engine).map(|turn| turn.units).sum();
         (units > 0).then(|| pages.map(|pages| pages as f64 / units as f64))?
+    }
+
+    /// The share of the blocks of `engine` beside the reads of `phase` that
+    /// started late.
+    fn late(&self, phase: &str, engine: &str) -> f64 {
+        let (late, blocks) = (self.of_engine(phase, engine))
+            .filter_map(|turn| turn.beside.as_ref())
+            .fold((0, 0), |sum, one| {
+                (sum.0 + one.late, sum.1 + one.block_us.len())
+            });
+        late as f64 / blocks.max(1) as f64
+    }
+
+    /// What the writer beside the reads of a phase did, and what the process
+    /// used meanwhile.
+    fn writer(&self, phase: &str, engine: &str) -> Option<String> {
+        let (mut reads, mut reading_us, mut cpu_us) = (0, 0.0, 0.0);
+        for turn in self.of_engine(phase, engine) {
+            let beside = turn.beside.as_ref()?;
+            reads += turn.units;
+            reading_us += beside.reading_us;
+            cpu_us += beside.process_cpu_us;
+        }
+        (reading_us > 0.0).then(|| {
+            format!(
+                "beside commits: {:.0} reads a second, {:.1}% of a CPU for every thread, \
+                 {:.1}% of the blocks started late",
+                reads as f64 / reading_us * 1e6,
+                cpu_us / reading_us * 100.0,
+                self.late(phase, engine) * 100.0
+            )
+        })
     }
 
     /// What the openings of a phase of cold reads took of `engine`, which
@@ -1177,7 +1210,9 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
                     pages.map_or("no count of".to_string(), |pages| format!("{pages:.3}")),
                 );
             }
-            if let Some(said) = sitting.openings(&phase.phase, engine) {
+            let beside = sitting.writer(&phase.phase, engine);
+            let said = [sitting.openings(&phase.phase, engine), beside];
+            for said in said.into_iter().flatten() {
                 let _ = writeln!(out, "{:<18} {engine:<9} {said}", "");
             }
         }
@@ -1240,6 +1275,9 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
         }
     }
     for row in sitting.rows().into_iter().filter(|row| shown(row.measure)) {
+        let late = (sitting.engines.iter())
+            .find(|engine| sitting.late(&row.phase, engine) > LATE_ALLOWED)
+            .map(|engine| format!("no verdict: {engine} did not hold the pace"));
         let _ = writeln!(
             out,
             "{:<18} {:<25} {:>6.3} {:>15} {:>15} {:>15} {:>6.3} {:>3} -{:<2} {:>5} {}",
@@ -1253,7 +1291,7 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
             row.groups,
             row.dropped,
             row.bar().ratio,
-            row.verdict(),
+            late.unwrap_or_else(|| row.verdict().to_string()),
         );
     }
     out
@@ -1359,6 +1397,10 @@ mod tests {
             ("cold_document_proof", BYTES_READ, Bar::READ),
             ("absent_proof", "cycles", Bar::READ),
             ("point_get", "cycles", Bar::READ),
+            ("beside_owner_query", "wall 99th percentile", Bar::READ),
+            ("beside_document_proof", "cycles", Bar::POINT_PROOF),
+            ("beside_document_proof", "commit wall median", Bar::OTHER),
+            ("beside_owner_query", "whole block wall median", Bar::OTHER),
             ("create", "cycles", Bar::OTHER),
             ("churn", "physical bytes", Bar::OTHER),
         ] {

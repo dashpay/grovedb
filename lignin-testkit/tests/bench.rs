@@ -1348,3 +1348,40 @@ fn both_engines_answer_queries_through_an_index_by_time_alike() {
         &phases,
     );
 }
+
+/// Beside the reads of a turn a writer commits its blocks at the pace, and
+/// the turn has the times of both. The creates are the stream's next, so a
+/// write phase goes on behind them.
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn reads_are_made_while_blocks_are_committed_beside_them() {
+    let sitting = sitting_of_queries("owner-created", &["beside_dated_query"]).unwrap();
+    let beside = (sitting.turns.iter()).filter(|turn| turn.phase == "beside_dated_query");
+    assert_eq!(beside.clone().count(), 4);
+    for turn in beside {
+        let of = turn.beside.as_ref().unwrap();
+        assert_eq!(
+            (turn.blocks, of.block_us.len(), turn.commit_us.len()),
+            (2, 2, 2)
+        );
+        assert!(turn.units >= 2 && !turn.unit_us.is_empty(), "{turn:?}");
+        assert!(turn.unit_us.is_sorted() && turn.logged_bytes > 0);
+        assert!(of.reading_us >= 480_000.0, "{turn:?}");
+        assert!(of.process_cpu_us > 0.0 && of.late <= 2);
+        for (block, commit) in of.block_us.iter().zip(&turn.commit_us) {
+            assert!(block > commit, "{turn:?}");
+        }
+    }
+    let table = lignin_testkit::bench::pair::table(&sitting);
+    for part in [
+        "beside commits: ",
+        " wall 99th percentile ",
+        " commit wall median ",
+    ] {
+        assert!(table.contains(part), "{table}");
+    }
+    assert!(
+        !table.contains("beside_dated_query CPU of every thread"),
+        "{table}"
+    );
+}
