@@ -14,7 +14,7 @@ use grovedb_merk::{
     element::tree_type::ElementTreeTypeExtensions,
     error::MerkErrorLazyExt,
     store::lignin::reader::{Lower, Record, Rule, Stop},
-    Error as MerkError, MerkType,
+    Error as MerkError, MerkType, TreeType,
 };
 use grovedb_version::version::GroveVersion;
 use grovedb_visualize::DebugByteVectors;
@@ -115,6 +115,9 @@ pub(super) struct OpenMerk<L: Lower> {
     pub(super) root: Option<L::Record>,
     /// Whether Merk opens it as a layered Merk, and not as the base Merk.
     pub(super) layered: bool,
+    /// The type of tree that Merk opens it as: that of the element which
+    /// hosts it, and a plain tree for the Merk that no element hosts.
+    pub(super) tree_type: TreeType,
 }
 
 impl<L: Lower> Clone for OpenMerk<L> {
@@ -123,6 +126,7 @@ impl<L: Lower> Clone for OpenMerk<L> {
             merk: self.merk.clone(),
             root: self.root.clone(),
             layered: self.layered,
+            tree_type: self.tree_type,
         }
     }
 }
@@ -255,6 +259,7 @@ impl<'v, L: Lower> Walk<'v, L> {
             merk,
             root,
             layered: false,
+            tree_type: TreeType::NormalTree,
         })
     }
 
@@ -382,6 +387,7 @@ impl<'v, L: Lower> Walk<'v, L> {
             merk,
             root,
             layered: true,
+            tree_type,
         })
     }
 

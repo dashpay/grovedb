@@ -20,11 +20,20 @@
 //! time where the grove version cuts it short, by the same Merk, which is
 //! charged for a node once (`truncate_instance_capped_layer`).
 //!
-//! What it leaves to Merk's path, each by a rule: a proof of a query that
-//! is no selection of keys; a layer whose Merk has no node, whose answer
-//! is Merk's error; in a proof of version 0 a layer in a tree that such a
-//! proof refuses; and a row that the reader does not show, of the kinds
-//! and in the places that the rules for rows say below.
+//! A proof of version 1 takes an aggregate over a range. The layer that
+//! the aggregate ends in holds the proof of the aggregate in its Merk
+//! and no row, and the layers above it are those of a selection of keys.
+//! The proof goes into a tree with no node where that layer is the next,
+//! and its proof there has no operation. A query for an aggregate is
+//! refused before a proof of version 0 is begun.
+//!
+//! What it leaves to Merk's path, each by a rule: a proof of a query
+//! along an axis, by a budget or with an offset; a layer of rows whose
+//! Merk has no node, whose answer is Merk's error; an aggregate that the
+//! reader's part for one Merk passes on; in a proof of version 0 a layer
+//! in a tree that such a proof refuses; and a row that the reader does
+//! not show, of the kinds and in the places that the rules for rows say
+//! below.
 
 use std::collections::BTreeMap;
 
@@ -33,9 +42,9 @@ use grovedb_element::ElementType;
 use grovedb_merk::{
     element::tree_type::ElementTreeTypeExtensions,
     proofs::{encode_into, Node, Op},
-    store::lignin::reader::{prove, root_hash, Lower, Paid, Proof, Rule},
+    store::lignin::reader::{prove, prove_aggregate, root_hash, Lower, Over, Paid, Proof, Rule},
     tree::{value_hash, NULL_HASH},
-    CryptoHash, TreeFeatureType,
+    CryptoHash, TreeFeatureType, TreeType,
 };
 
 use super::{
@@ -48,15 +57,20 @@ use crate::{
         MerkOnlyLayerProof, ProofBytes, ProveOptions, V1LimitState, MAX_PROOF_CHILDREN,
         MAX_PROOF_DEPTH,
     },
-    query::{validated::ValidatedPathQuery, HasSubquery, PathQueryShape, SinglePathSubquery},
+    query::{
+        validated::ValidatedPathQuery, AggregateKind, HasSubquery, PathQueryShape,
+        SinglePathSubquery,
+    },
     reference_path::path_from_reference_path_type,
     Element, Error, GroveDb, PathQuery,
 };
 
-/// A proof of a query that is no selection of keys: an aggregate, a read
-/// along an axis or by a budget, or a query with an offset of its own.
-pub(super) const NO_SELECTION: Rule = Rule("a proof of a query that is no selection of keys");
-/// A layer of a proof whose Merk has no node.
+/// A proof of a query that is neither a selection of keys nor an
+/// aggregate over a range: a read along an axis or by a budget, a count
+/// with an offset, or a query with an offset of its own.
+pub(super) const NO_SELECTION: Rule =
+    Rule("a proof of a query along an axis, by a budget or with an offset");
+/// A layer of rows in a proof whose Merk has no node.
 pub(super) const NO_NODE: Rule = Rule("a layer of a proof in a Merk with no node");
 /// A row that the reader does not show for its backward references. In
 /// a proof of version 0: an item that takes them, wherever it lies in its
@@ -211,6 +225,33 @@ fn is_aggregate(query: &SinglePathSubquery<'_>) -> bool {
     })
 }
 
+/// Whether a proof of version 1 goes into `element`, a tree with no
+/// node, where the layer below it is the one that an aggregate of `kind`
+/// ends in: a tree of a type that bears the aggregate.
+const fn bears_with_no_node(kind: AggregateKind, element: &Element) -> bool {
+    match kind {
+        AggregateKind::Count => matches!(
+            element,
+            Element::ProvableCountTree(None, ..)
+                | Element::ProvableCountSumTree(None, ..)
+                | Element::ProvableCountProvableSumTree(None, ..)
+                | Element::ProvableCountProvableBigSumTree(None, ..)
+        ),
+        AggregateKind::Sum => matches!(
+            element,
+            Element::ProvableSumTree(None, ..)
+                | Element::ProvableBigSumTree(None, ..)
+                | Element::ProvableCountProvableSumTree(None, ..)
+                | Element::ProvableCountProvableBigSumTree(None, ..)
+        ),
+        AggregateKind::CountAndSum => matches!(
+            element,
+            Element::ProvableCountProvableSumTree(None, ..)
+                | Element::ProvableCountProvableBigSumTree(None, ..)
+        ),
+    }
+}
+
 /// What a row that is a tree is, for a proof.
 enum TreeRow {
     /// A tree that keeps its data in a Merk, with whether the Merk has a
@@ -299,12 +340,18 @@ impl<'v, L: Lower> Walk<'v, L> {
                 // The caller validated the query, so this says its shape.
                 let validated = ValidatedPathQuery::for_proof(path_query, self.grove_version);
                 let validated = validated.map_err(|_| Halt::Passed(FAILED))?;
-                let selects_keys = matches!(validated.shape(), PathQueryShape::KeySelection);
-                if !selects_keys || validated.has_local_offsets() {
+                let said = matches!(
+                    validated.shape(),
+                    PathQueryShape::KeySelection
+                        | PathQueryShape::AggregateLeaf { .. }
+                        | PathQueryShape::AggregateCarrier { .. }
+                );
+                if !said || validated.has_local_offsets() {
                     return Err(Halt::Passed(NO_SELECTION));
                 }
                 let mut limits = V1LimitState::new(path_query.query.limit);
-                let root_layer = self.layer_v1(proving, &[], None, &mut limits, None, 0, cost)?;
+                let root_layer =
+                    self.layer_v1(proving, &validated, &[], None, &mut limits, None, 0, cost)?;
                 Ok(GroveDBProof::V1(GroveDBProofV1 { root_layer }))
             }
         }
@@ -365,6 +412,31 @@ impl<'v, L: Lower> Walk<'v, L> {
             reference_hash,
             row.feature,
         ))
+    }
+
+    /// The proof of the aggregate `over` the keys of `range` in the Merk
+    /// `at`, as the layer that the aggregate ends in holds it in a proof
+    /// of version 1.
+    fn aggregate_proof(
+        &mut self,
+        at: &OpenMerk<L>,
+        range: &grovedb_merk::proofs::query::QueryItem,
+        over: Over,
+        cost: &mut OperationCost,
+    ) -> Walked<Vec<u8>> {
+        let root = at.root.as_ref();
+        let ops = prove_aggregate(
+            &mut self.lower,
+            &at.merk,
+            root,
+            range,
+            over,
+            at.tree_type,
+            cost,
+        )?;
+        let mut merk_proof = Vec::with_capacity(128);
+        encode_into(ops.iter(), &mut merk_proof);
+        Ok(merk_proof)
     }
 
     /// The proof of the layer's own Merk, the Merk at `path`: the open of
@@ -628,11 +700,13 @@ impl<'v, L: Lower> Walk<'v, L> {
     }
 
     /// `GroveDb::prove_subqueries_v1`: the layer at `path` of a proof of
-    /// version 1, for a query that selects keys.
+    /// version 1, for a query that selects keys or asks for an aggregate
+    /// over a range.
     #[allow(clippy::too_many_arguments)]
     fn layer_v1(
         &mut self,
         proving: &Proving<'_>,
+        validated: &ValidatedPathQuery<'_>,
         path: &[&[u8]],
         near: Option<&Near<L>>,
         limits: &mut V1LimitState,
@@ -657,6 +731,33 @@ impl<'v, L: Lower> Walk<'v, L> {
                     ))
                 })
             })?;
+        if let Some((kind, range)) = validated.aggregate_at_depth(path.len()) {
+            // The layer that the aggregate ends in. A tree with a sum
+            // of 128 bits proves it by the function for such a sum.
+            let at = self.open_for(path, OpenFor::AtPath, near, cost)?;
+            let over = match (kind, at.tree_type) {
+                (AggregateKind::Count, _) => Over::Count,
+                (
+                    AggregateKind::Sum,
+                    TreeType::ProvableCountProvableBigSumTree | TreeType::ProvableBigSumTree,
+                ) => Over::BigSum,
+                (AggregateKind::Sum, _) => Over::Sum,
+                (AggregateKind::CountAndSum, TreeType::ProvableCountProvableBigSumTree) => {
+                    Over::CountAndBigSum
+                }
+                (AggregateKind::CountAndSum, _) => Over::CountAndSum,
+            };
+            let merk_proof = self.aggregate_proof(&at, range, over, cost)?;
+            return Ok(LayerProof {
+                merk_proof: ProofBytes::Merk(merk_proof),
+                lower_layers: BTreeMap::new(),
+            });
+        }
+        // The aggregate that the layer below this one ends in, where it
+        // does: a tree of this layer that bears it is gone into with no
+        // node too.
+        let aggregate_below = validated.aggregate_at_depth(path.len() + 1);
+        let aggregate_below = aggregate_below.map(|(kind, _)| kind);
         // The limit of this layer's own: new for its subtree, and under
         // every limit of a layer above.
         let mut frame_instance = V1LimitState::min_caps(inherited_instance, query.instance_limit);
@@ -714,7 +815,34 @@ impl<'v, L: Lower> Walk<'v, L> {
                 )?,
                 None => false,
             };
+            let into_no_node =
+                descends && aggregate_below.is_some_and(|kind| bears_with_no_node(kind, &element));
             match (kind, element) {
+                (Some(TreeRow::Merk { has_node }), _) if descends && (has_node || into_no_node) => {
+                    let mut lower_path = path.to_vec();
+                    lower_path.push(&row.key);
+                    let rows_before = limits.consumed_rows;
+                    let total_before = limits.consumed_total;
+                    let layer = self.layer_v1(
+                        proving,
+                        validated,
+                        &lower_path,
+                        Some(&here),
+                        limits,
+                        frame_instance,
+                        depth + 1,
+                        cost,
+                    )?;
+                    V1LimitState::settle_instance_after_descent(
+                        &mut frame_instance,
+                        rows_before,
+                        limits.consumed_rows,
+                    );
+                    if total_before != limits.consumed_total {
+                        has_a_result = true;
+                    }
+                    lower_layers.insert(row.key, layer);
+                }
                 (
                     None,
                     Element::Reference(reference_path, ..)
@@ -762,30 +890,6 @@ impl<'v, L: Lower> Walk<'v, L> {
                     has_a_result = true;
                 }
                 (Some(TreeRow::Indexed), _) => return Err(Halt::Passed(INDEXED_ROW)),
-                (Some(TreeRow::Merk { has_node: true }), _) if descends => {
-                    let mut lower_path = path.to_vec();
-                    lower_path.push(&row.key);
-                    let rows_before = limits.consumed_rows;
-                    let total_before = limits.consumed_total;
-                    let layer = self.layer_v1(
-                        proving,
-                        &lower_path,
-                        Some(&here),
-                        limits,
-                        frame_instance,
-                        depth + 1,
-                        cost,
-                    )?;
-                    V1LimitState::settle_instance_after_descent(
-                        &mut frame_instance,
-                        rows_before,
-                        limits.consumed_rows,
-                    );
-                    if total_before != limits.consumed_total {
-                        has_a_result = true;
-                    }
-                    lower_layers.insert(row.key, layer);
-                }
                 // A tree with nodes that the query does not go below is
                 // shown with the root hash of its Merk, which the value
                 // hash of its node was made with.
