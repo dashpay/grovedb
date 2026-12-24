@@ -1522,7 +1522,7 @@ fn in_parts<S: Side, T: Side>(v: &GroveVersion) {
 /// (`"refused a chunk"`), or its commit at the end is refused
 /// (`"refused at its end"`). The database holds the mark of a restore that
 /// did not finish.
-fn left_marked(
+pub(super) fn left_marked(
     source: &Made<LigninEngine>,
     ending: &str,
     v: &GroveVersion,

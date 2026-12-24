@@ -17,13 +17,18 @@
 //!
 //! The session is given every chunk with the reader on, and the grove it
 //! leaves is the source's, record by record.
+//!
+//! A second test reads a database whose session ended before its end and
+//! left the mark: it was dropped, it was refused a chunk, or its commit
+//! at the end was refused. The database is read with no transaction as
+//! the session left it, and again after it was closed and opened.
 
 use grovedb_merk::proofs::Query;
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::{
     super::{
-        sync::{begin, open, records, Made, Requests, Side, PARTS},
+        sync::{begin, left_marked, open, records, Made, Requests, Side, PARTS},
         LigninEngine,
     },
     add, slices,
@@ -228,5 +233,47 @@ fn the_reader_reads_a_grove_that_a_restore_is_writing_as_merk_does() {
         target.flush().expect("a flush");
         drop(target);
         LigninEngine::check(dir.path(), v);
+    }
+}
+
+/// The reader reads a database whose restore ended early as Merk's path
+/// reads it: however the session ended, the database holds the mark of
+/// a restore that did not finish, and every read of it with no
+/// transaction is the same with the reader off and with it on, as the
+/// session left it and after it was closed and opened.
+#[test]
+fn the_reader_reads_a_grove_whose_restore_ended_early_as_merk_does() {
+    let v = GroveVersion::latest();
+    let source = Made::<LigninEngine>::new(v);
+    let places = places(&source, v);
+    for ending in ["dropped", "refused a chunk", "refused at its end"] {
+        let (dir, target) = left_marked(&source, ending, v);
+        let mut left = Stage::default();
+        left.read(&target, &places, None, v);
+        target.flush().expect("a flush");
+        drop(target);
+        let again = open::<LigninEngine>(dir.path());
+        assert!(again.has_incomplete_restore().expect("a read of the mark"));
+        let mut opened_again = Stage::default();
+        opened_again.read(&again, &places, None, v);
+        drop(again);
+        LigninEngine::check_incomplete(dir.path(), v);
+
+        println!("a session that was {ending}:");
+        for (stage, name) in [(&left, "as it was left"), (&opened_again, "opened again")] {
+            println!("  {}", stage.said(name));
+            let differed = &stage.compared.differed;
+            assert!(
+                differed.is_empty(),
+                "{ending}, {name}: {} answers differ, the first:\n{}",
+                differed.len(),
+                differed[0]
+            );
+            assert!(stage.counts.served > 0, "{ending}, {name}");
+        }
+        assert_eq!(
+            left.compared.errors, opened_again.compared.errors,
+            "{ending}: the reads end otherwise after the database is opened again"
+        );
     }
 }
