@@ -156,9 +156,7 @@ mod tests {
                 let result = db.prove_query(&path_query, None, grove_version);
                 let err = result
                     .unwrap()
-                    .expect_err(
-                        "proof generation should fail when depth exceeds MAX_PROOF_DEPTH",
-                    );
+                    .expect_err("proof generation should fail when depth exceeds MAX_PROOF_DEPTH");
 
                 let err_string = format!("{}", err);
                 assert!(

@@ -5558,11 +5558,14 @@ where
             let fresh_indexed_element = ops_by_qualified_paths
                 .get(path)
                 .and_then(|op| match op {
-                    GroveOp::InsertOrReplace { element } | GroveOp::InsertOrReplaceDontCheckForBackwardsReferences { element }
+                    GroveOp::InsertOrReplace { element }
+                    | GroveOp::InsertOrReplaceDontCheckForBackwardsReferences { element }
                     | GroveOp::InsertWithKnownToNotAlreadyExist { element }
                     | GroveOp::InsertIfNotExists { element, .. }
-                    | GroveOp::Replace { element } | GroveOp::ReplaceDontCheckForBackwardsReferences { element }
-                    | GroveOp::Patch { element, .. } | GroveOp::PatchDontCheckForBackwardsReferences { element, .. }
+                    | GroveOp::Replace { element }
+                    | GroveOp::ReplaceDontCheckForBackwardsReferences { element }
+                    | GroveOp::Patch { element, .. }
+                    | GroveOp::PatchDontCheckForBackwardsReferences { element, .. }
                         if element.is_indexed_tree() =>
                     {
                         Some(element)
