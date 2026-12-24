@@ -87,6 +87,7 @@ tables() {
     for name in warm after warm-512 after-512 cold larger larger-control beside; do
         for shape in 0 1 2 3 4 5; do
             [ -s "$out/$name-$shape.json" ] || continue
+            [ "$name-$shape" = larger-0 ] && echo "limit 384 MiB, the state 2.7 times that; at 256 RocksDB is killed: it keeps 128 MiB of flushed writes beside the 64 it fills"
             case $name in
                 warm* | after*) "$bin" pair-table "$out/$name-$shape.json" ;;
                 beside) "$bin" pair-table --measures "$beside" "$out/$name-$shape.json" ;;
