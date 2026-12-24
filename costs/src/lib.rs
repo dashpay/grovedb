@@ -196,6 +196,27 @@ impl OperationCost {
         children_sizes: ChildrenSizesWithIsSumTree,
         storage_cost_info: Option<KeyValueStorageCost>,
     ) -> Result<(), Error> {
+        let (key_storage_cost, value_storage_cost) =
+            Self::key_value_storage_costs(key_len, value_len, children_sizes, storage_cost_info)?;
+        self.storage_cost += key_storage_cost;
+        self.storage_cost += value_storage_cost;
+        Ok(())
+    }
+
+    /// The storage cost of a key and the storage cost of its value, as
+    /// [`Self::add_key_value_storage_costs`] adds them to a running cost:
+    /// the key's first, then the value's. A writer's cost that does not
+    /// match the lengths is refused, and nothing is worked out.
+    ///
+    /// It adds no two costs to each other, so it reads no version of the
+    /// arithmetic of removed bytes: what a writer's cost says was removed
+    /// is in the result as the writer gave it.
+    pub fn key_value_storage_costs(
+        key_len: u32,
+        value_len: u32,
+        children_sizes: ChildrenSizesWithIsSumTree,
+        storage_cost_info: Option<KeyValueStorageCost>,
+    ) -> Result<(StorageCost, StorageCost), Error> {
         let paid_key_len = key_len + key_len.required_space() as u32;
 
         let doesnt_need_verification = storage_cost_info
@@ -256,37 +277,18 @@ impl OperationCost {
             paid_value_len
         };
 
-        let (key_storage_cost, value_storage_costs) = match storage_cost_info {
-            None => (None, None),
+        // There is no storage_cost cost info, just use the paid lengths
+        let added = |len_with_required_space: u32| StorageCost {
+            added_bytes: len_with_required_space,
+            ..Default::default()
+        };
+        match storage_cost_info {
+            None => Ok((added(paid_key_len), added(final_paid_value_len))),
             Some(s) => {
                 s.key_storage_cost
                     .verify_key_storage_cost(paid_key_len, s.new_node)?;
                 s.value_storage_cost.verify(final_paid_value_len)?;
-                (Some(s.key_storage_cost), Some(s.value_storage_cost))
-            }
-        };
-
-        self.add_storage_costs(paid_key_len, key_storage_cost);
-        self.add_storage_costs(final_paid_value_len, value_storage_costs);
-        Ok(())
-    }
-
-    /// add_storage_costs adds storage_cost costs for a key or a value
-    fn add_storage_costs(
-        &mut self,
-        len_with_required_space: u32,
-        storage_cost_info: Option<StorageCost>,
-    ) {
-        match storage_cost_info {
-            // There is no storage_cost cost info, just use value len
-            None => {
-                self.storage_cost += StorageCost {
-                    added_bytes: len_with_required_space,
-                    ..Default::default()
-                }
-            }
-            Some(storage_cost) => {
-                self.storage_cost += storage_cost;
+                Ok((s.key_storage_cost, s.value_storage_cost))
             }
         }
     }

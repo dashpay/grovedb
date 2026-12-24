@@ -41,8 +41,9 @@ pub mod ledger;
 mod v0;
 
 use crate::{
-    error::Error, storage_cost::key_value_cost::KeyValueStorageCost, ChildrenSizesWithIsSumTree,
-    OperationCost,
+    error::Error,
+    storage_cost::{key_value_cost::KeyValueStorageCost, StorageCost},
+    ChildrenSizesWithIsSumTree, OperationCost,
 };
 
 /// The length of a subtree prefix.
@@ -177,6 +178,37 @@ impl StorageCostModel {
         issue(match self {
             Self::V0 => v0::refused_write(),
         })
+    }
+
+    /// W2 to W4 and K, worked out where a put is staged: what the put
+    /// adds to the charge of its batch once the settle comes to it
+    /// ([`BatchCharge::put_staged`]). The arguments are those of
+    /// [`BatchCharge::put`].
+    ///
+    /// Nothing is charged here and nothing is refused: a cost the writer
+    /// gave that does not match the record (K3) is kept in what is
+    /// returned, and refuses the batch at the settle, if the put still
+    /// stands for its key then (`cost-model.md`, section 17).
+    pub fn staged_put(
+        self,
+        keyspace: Keyspace,
+        stored_key_len: usize,
+        value_len: usize,
+        children_sizes: ChildrenSizesWithIsSumTree,
+        cost_info: Option<KeyValueStorageCost>,
+    ) -> StagedPut {
+        match self {
+            Self::V0 => StagedPut {
+                seeks: v0::put_seeks(cost_info.as_ref()),
+                storage: v0::put_storage_costs(
+                    keyspace,
+                    stored_key_len,
+                    value_len,
+                    children_sizes,
+                    cost_info,
+                ),
+            },
+        }
     }
 
     /// B1: the charge of a batch that is being applied, to which each of
@@ -320,6 +352,20 @@ impl BatchCharge {
         }
     }
 
+    /// W2 to W4: a put whose charge was worked out where it was staged
+    /// ([`StorageCostModel::staged_put`]). It is [`Self::put`] with the
+    /// arguments that the staged put was made of: the same seeks, the same
+    /// two additions to the storage cost in the same order, and the same
+    /// refusal, with the seek of the refused put charged.
+    pub fn put_staged(&mut self, put: &StagedPut) -> Result<(), Error> {
+        self.at_once.seek_count += put.seeks;
+        if let Some((key, value)) = put.storage.clone()? {
+            self.on_success.storage_cost += key;
+            self.on_success.storage_cost += value;
+        }
+        Ok(())
+    }
+
     /// D1: a delete with the writer's cost. Nothing is read.
     pub fn delete(&mut self, cost_info: KeyValueStorageCost) {
         match self.model {
@@ -372,6 +418,22 @@ impl BatchCharge {
         cost += self.at_once;
         issue(cost)
     }
+}
+
+/// What a put adds to the charge of its batch, worked out where the put
+/// was staged ([`StorageCostModel::staged_put`]) and added where the
+/// batch is settled ([`BatchCharge::put_staged`]).
+///
+/// It holds the seeks of the put, and either the storage cost of its key
+/// and of its value, in the order they are added to the running cost, or
+/// the refusal of a writer's cost that does not match the record. No two
+/// costs were added to each other to make it: every addition of removed
+/// bytes is made at the settle, in the order of the batch and by the
+/// arithmetic that is selected there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedPut {
+    seeks: u32,
+    storage: Result<Option<(StorageCost, StorageCost)>, Error>,
 }
 
 /// M2: the charge of the batch of an immediate handle. Each operation is
