@@ -185,6 +185,14 @@ pub enum Fault {
     RecordKind,
     /// A field that holds a commit version holds none.
     NoVersion,
+    /// The manifest states another page size than 4,096 bytes.
+    PageSize,
+    /// A file of the manifest has a kind, a state, a number or a length
+    /// that such a file does not have, or a last file id is below a file's.
+    File,
+    /// A position in the log or in the journal names a file that the
+    /// manifest does not list, or lies in the file's header.
+    Position,
 }
 
 impl fmt::Display for Error {
@@ -263,6 +271,9 @@ impl fmt::Display for Fault {
             Self::Duplicate => "two entries of the page have one identity",
             Self::RecordKind => "the first byte is no kind of record or entry of the file",
             Self::NoVersion => "a field holds no commit version",
+            Self::PageSize => "the page size is not 4,096 bytes",
+            Self::File => "a file has a kind, a state, a number or a length it cannot have",
+            Self::Position => "a position names no listed file, or lies in a file's header",
         })
     }
 }
@@ -277,7 +288,7 @@ mod tests {
         FormatError,
     };
 
-    const FAULTS: [Fault; 32] = [
+    const FAULTS: [Fault; 35] = [
         Fault::Empty,
         Fault::TooMany,
         Fault::Reserved,
@@ -310,6 +321,9 @@ mod tests {
         Fault::Duplicate,
         Fault::RecordKind,
         Fault::NoVersion,
+        Fault::PageSize,
+        Fault::File,
+        Fault::Position,
     ];
 
     /// The position of a fault in [`FAULTS`]: a fault that is added has to
@@ -348,6 +362,9 @@ mod tests {
             Fault::Duplicate => 29,
             Fault::RecordKind => 30,
             Fault::NoVersion => 31,
+            Fault::PageSize => 32,
+            Fault::File => 33,
+            Fault::Position => 34,
         }
     }
 

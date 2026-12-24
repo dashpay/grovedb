@@ -13,6 +13,7 @@ pub mod ids;
 pub mod journal;
 pub mod list;
 pub mod long;
+pub mod manifest;
 pub mod page;
 pub mod spine;
 pub mod table;
