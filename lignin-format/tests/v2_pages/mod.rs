@@ -10,7 +10,7 @@ use lignin_format::{
         journal::{self, PinMadeParts, PinParts, WriteBackParts},
         log::{
             self, Change, GroupWriter, LogHosting, LogLink, LogMerk, LogMerks, LogNamespace,
-            LogRecord, LogStart, LogUnhosted, LogValue,
+            LogRecord, LogStart, LogUnhosted, LogValue, MerkEntry,
         },
         long::LONG_ROOM,
         long_index_page, long_page,
@@ -520,7 +520,11 @@ pub fn log_file() -> Vec<u8> {
     let mut out = Vec::new();
     log::write_file_start(&header, &start, &mut out).expect("a log");
     let mut writer = GroupWriter::new(version(6200), Counter::at(identity(900)), &mut out);
-    writer.merk(&PREFIX, generation(7)).expect("an entry");
+    // The Merk of the namespace that no element hosts, whose entry is
+    // written below.
+    writer
+        .merk(MerkEntry::Unhosted(generation(7), &PREFIX))
+        .expect("an entry");
     let merks = [LogMerk {
         tree_type: 5,
         generation: generation(8),
@@ -567,6 +571,23 @@ pub fn log_file() -> Vec<u8> {
     writer
         .removed(identity(14), None, b"gone")
         .expect("an entry");
+    // The Merk that the first record hosts, and the base Merk.
+    writer
+        .merk(MerkEntry::Hosted(generation(8)))
+        .expect("an entry");
+    let hosted = Change {
+        left_hash: Some(&HASH_A),
+        ..Change::of(identity(40), Some(at(SPINE, 1)))
+    };
+    writer.change(&hosted).expect("an entry");
+    writer
+        .merk(MerkEntry::Base(generation(1)))
+        .expect("an entry");
+    let base = Change {
+        value_hash: Some(&HASH_B),
+        ..Change::of(identity(2), None)
+    };
+    writer.change(&base).expect("an entry");
     let rows = rows();
     for (key, value) in &rows {
         if !Row::of(key).expect("a row").has_own_entry() {

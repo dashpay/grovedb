@@ -21,7 +21,8 @@
 //! ```text
 //! code  entry        after the kind byte
 //!   16  counter      the identity counter (5)
-//!   17  merk         prefix (32), generation (5)
+//!   17  merk         generation (5): a Merk that an element or a drop
+//!                    record hosts
 //!   18  record       identity (5), place (5), flags (1), the record
 //!   19  change       identity (5), place (5), mask (1), what it names
 //!   20  removed      identity (5), place (5), key length (1), key
@@ -33,6 +34,9 @@
 //!                    generation (5), and the root where the flags say
 //!                    so: identity (5), place (5)
 //!   26  drop record  as a namespace
+//!   27  merk         generation (5): the base Merk
+//!   28  merk         generation (5), prefix (32): another Merk that
+//!                    nothing hosts
 //! ```
 //!
 //! The key of a flat put and of a flat remove is a key of the flat tree
@@ -45,7 +49,7 @@ use std::iter::FusedIterator;
 use super::{
     error::{Error, Fault},
     file::{FileHeader, FileKind},
-    ids::{Counter, Generation, Identity, NodePlace},
+    ids::{Counter, Identity, NodePlace},
     list::Adopted,
     page::Fields,
 };
@@ -59,7 +63,7 @@ mod entry;
 
 pub use entry::{
     Change, Entry, LogHosting, LogLink, LogMerk, LogMerks, LogNamespace, LogRecord, LogUnhosted,
-    LogValue, Prefix,
+    LogValue, MerkEntry, Prefix,
 };
 
 const START: u8 = 1;
@@ -315,10 +319,11 @@ impl<'o> GroupWriter<'o> {
         self.guard(written)
     }
 
-    /// Names the Merk of the node entries that follow.
-    pub fn merk(&mut self, prefix: &Prefix, generation: Generation) -> Result<(), Error> {
+    /// Names the Merk of the node entries that follow, as what it is after
+    /// this commit.
+    pub fn merk(&mut self, merk: MerkEntry<'_>) -> Result<(), Error> {
         self.in_merk = true;
-        let written = self.entry(&Entry::Merk { prefix, generation });
+        let written = self.entry(&Entry::Merk(merk));
         self.guard(written)
     }
 
@@ -541,7 +546,7 @@ fn read_group(bytes: &[u8], version: CommitVersion) -> Result<Group<'_>, Error> 
                     follows
                 }
                 _ if missing != 0 => false,
-                Entry::Merk { .. } => {
+                Entry::Merk(_) => {
                     in_merk = true;
                     true
                 }

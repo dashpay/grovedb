@@ -3,7 +3,7 @@ use crate::{
     error::FormatError,
     test_util::SplitMix64,
     v2::{
-        ids::Slot,
+        ids::{Generation, Slot},
         page::Hash,
         rows::{Column, Columns, End, Row},
         spine::{
@@ -247,10 +247,36 @@ impl OwnedNamespace {
     }
 }
 
+/// A Merk entry that owns its prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnedMerk {
+    Hosted(Generation),
+    Base(Generation),
+    Unhosted(Generation, Prefix),
+}
+
+impl OwnedMerk {
+    fn entry(&self) -> MerkEntry<'_> {
+        match self {
+            Self::Hosted(generation) => MerkEntry::Hosted(*generation),
+            Self::Base(generation) => MerkEntry::Base(*generation),
+            Self::Unhosted(generation, prefix) => MerkEntry::Unhosted(*generation, prefix),
+        }
+    }
+
+    fn of(entry: MerkEntry<'_>) -> Self {
+        match entry {
+            MerkEntry::Hosted(generation) => Self::Hosted(generation),
+            MerkEntry::Base(generation) => Self::Base(generation),
+            MerkEntry::Unhosted(generation, prefix) => Self::Unhosted(generation, *prefix),
+        }
+    }
+}
+
 /// One thing a writer is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Op {
-    Merk(Prefix, Generation),
+    Merk(OwnedMerk),
     Record(OwnedRecord),
     Change(OwnedChange),
     Removed(Identity, Option<NodePlace>, Vec<u8>),
@@ -264,7 +290,7 @@ enum Op {
 impl Op {
     fn write(&self, writer: &mut GroupWriter<'_>) -> Result<(), Error> {
         match self {
-            Self::Merk(prefix, generation) => writer.merk(prefix, *generation),
+            Self::Merk(merk) => writer.merk(merk.entry()),
             Self::Record(record) => writer.record(&record.record()),
             Self::Change(change) => writer.change(&change.change()),
             Self::Removed(identity, hint, key) => writer.removed(*identity, *hint, key),
@@ -303,7 +329,7 @@ fn ops_of(group: &Group<'_>) -> (Vec<Op>, usize) {
         assert_eq!(owed, 0, "an entry before the end of a value");
         owed = entry.missing();
         ops.push(match entry {
-            Entry::Merk { prefix, generation } => Op::Merk(*prefix, generation),
+            Entry::Merk(merk) => Op::Merk(OwnedMerk::of(merk)),
             Entry::Record(record) => Op::Record(OwnedRecord::of(&record)),
             Entry::Change(hashes) => Op::Change(OwnedChange::of(&hashes)),
             Entry::Removed {
@@ -379,6 +405,15 @@ fn any_prefix(rng: &mut SplitMix64) -> Prefix {
 
 fn any_generation(rng: &mut SplitMix64) -> Generation {
     generation(1 + below(rng, (1 << 40) - 1))
+}
+
+fn any_merk(rng: &mut SplitMix64) -> OwnedMerk {
+    let generation = any_generation(rng);
+    match below(rng, 3) {
+        0 => OwnedMerk::Hosted(generation),
+        1 => OwnedMerk::Base(generation),
+        _ => OwnedMerk::Unhosted(generation, any_prefix(rng)),
+    }
 }
 
 fn any_link(rng: &mut SplitMix64, short: bool) -> OwnedLink {
@@ -524,7 +559,7 @@ fn any_ops(rng: &mut SplitMix64, longest: u64) -> Vec<Op> {
     let mut in_merk = false;
     for _ in 0..below(rng, 30) {
         let op = match below(rng, 14) {
-            0 => Op::Merk(any_prefix(rng), any_generation(rng)),
+            0 => Op::Merk(any_merk(rng)),
             1..=3 => Op::Record(any_record(rng, longest)),
             4..=7 => Op::Change(any_change(rng)),
             8 => Op::Removed(any_identity(rng), any_hint(rng), any_bytes(rng, 40)),
@@ -539,7 +574,7 @@ fn any_ops(rng: &mut SplitMix64, longest: u64) -> Vec<Op> {
         };
         let of_a_node = matches!(op, Op::Record(_) | Op::Change(_) | Op::Removed(..));
         if of_a_node && !in_merk {
-            ops.push(Op::Merk(any_prefix(rng), any_generation(rng)));
+            ops.push(Op::Merk(any_merk(rng)));
         }
         in_merk |= of_a_node || matches!(op, Op::Merk(..));
         ops.push(op);
@@ -652,7 +687,9 @@ fn payload(framed: &[u8]) -> &[u8] {
 fn the_bytes_of_a_small_group() {
     let mut out = vec![0xEE];
     let mut writer = GroupWriter::new(version(9), Counter::at(identity(0x0A0B)), &mut out);
-    writer.merk(&[7; 32], generation(3)).expect("an entry");
+    writer
+        .merk(MerkEntry::Hosted(generation(3)))
+        .expect("an entry");
     let hashes = Change {
         left_hash: Some(&[0x11; 32]),
         ..Change::of(identity(5), Some(node_place(0x0102, 6)))
@@ -676,10 +713,8 @@ fn the_bytes_of_a_small_group() {
     let mut entries = Vec::new();
     // The counter.
     entries.extend([16, 0x0B, 0x0A, 0, 0, 0]);
-    // The Merk.
-    entries.push(17);
-    entries.extend([7; 32]);
-    entries.extend([3, 0, 0, 0, 0]);
+    // The Merk, which an element hosts: its generation.
+    entries.extend([17, 3, 0, 0, 0, 0]);
     // What changed of a node: 44 bytes with one hash.
     let hashes_at = entries.len();
     entries.push(19);
@@ -854,7 +889,7 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
     let hosting = right + 5 + 5 + 3 + 32 + 2 + 2 + 4 + 32;
 
     // No kind of entry.
-    for kind in [0, 1, 4, 15, 27, 255] {
+    for kind in [0, 1, 4, 15, 29, 255] {
         assert_eq!(fault(&[kind, 0, 0, 0, 0, 0, 0]), Err(Fault::RecordKind));
     }
     // A record.
@@ -972,13 +1007,12 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
         Entry::FlatRemove(&name[..37]).write(&mut Vec::new()),
         Err(Fault::Cut)
     );
-    // A Merk with no generation, a page that was adopted with no number.
-    let mut merk = written(&Entry::Merk {
-        prefix: &[7; 32],
-        generation: generation(3),
-    });
-    merk[33] = 0;
-    assert_eq!(fault(&merk), Err(Fault::NoGeneration));
+    // A Merk with no generation, whichever of the three it is; a page that
+    // was adopted with no number.
+    for mut merk in merk_entries() {
+        merk[1] = 0;
+        assert_eq!(fault(&merk), Err(Fault::NoGeneration));
+    }
     assert_eq!(fault(&[24, 0, 0, 0, 0, 1, 0, 0, 4]), Err(Fault::NoPage));
     // A node that was removed: no identity.
     assert_eq!(
@@ -993,6 +1027,7 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
         feature: Some(&[1, 2, 3]),
         ..Change::of(identity(5), None)
     };
+    let [hosted, base, unhosted] = merk_entries();
     let whole = [
         written(&Entry::Counter(Counter::NONE)),
         written(&Entry::Record(full.record())),
@@ -1005,7 +1040,9 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
             key: b"gone",
         }),
         put,
-        merk_entry(),
+        hosted,
+        base,
+        unhosted,
         vec![24, 1, 0, 0, 0, 1, 0, 0, 4],
     ];
     for entry in &whole {
@@ -1085,11 +1122,82 @@ fn full_bytes_at(at: usize) -> u8 {
     written(&Entry::Record(full_record().record()))[at]
 }
 
-fn merk_entry() -> Vec<u8> {
-    written(&Entry::Merk {
-        prefix: &[7; 32],
-        generation: generation(3),
-    })
+/// The three Merk entries: of a Merk that an element or a drop record
+/// hosts, of the base Merk, and of another that nothing hosts.
+fn merk_entries() -> [Vec<u8>; 3] {
+    [
+        MerkEntry::Hosted(generation(3)),
+        MerkEntry::Base(generation(3)),
+        MerkEntry::Unhosted(generation(3), &[7; 32]),
+    ]
+    .map(|merk| written(&Entry::Merk(merk)))
+}
+
+#[test]
+fn a_merk_entry_says_which_of_three_the_merk_is() {
+    let [hosted, base, unhosted] = merk_entries();
+    // A Merk that an element or a drop record hosts, and the base Merk:
+    // the generation and no more.
+    assert_eq!(hosted, [17, 3, 0, 0, 0, 0]);
+    assert_eq!(base, [27, 3, 0, 0, 0, 0]);
+    // Another Merk that nothing hosts: the prefix behind the generation.
+    let mut with_prefix = vec![28, 3, 0, 0, 0, 0];
+    with_prefix.extend([7; 32]);
+    assert_eq!(unhosted, with_prefix);
+    assert_eq!(
+        entry_of(&hosted),
+        Ok(Entry::Merk(MerkEntry::Hosted(generation(3))))
+    );
+    assert_eq!(
+        entry_of(&base),
+        Ok(Entry::Merk(MerkEntry::Base(generation(3))))
+    );
+    let read = entry_of(&unhosted).expect("an entry");
+    assert_eq!(
+        read,
+        Entry::Merk(MerkEntry::Unhosted(generation(3), &[7; 32]))
+    );
+    let Entry::Merk(merk) = read else {
+        panic!("a Merk entry");
+    };
+    assert_eq!(merk.generation(), generation(3));
+    // The prefix stands in the third form alone: behind another it is no
+    // part of the entry, and the third is cut without it.
+    for kind in [17, 27] {
+        let mut long = with_prefix.clone();
+        long[0] = kind;
+        let mut fields = Fields::new(&long);
+        assert!(Entry::read(&mut fields).is_ok());
+        assert_eq!(fields.take(32), Ok(&[7; 32][..]));
+    }
+    let mut short = hosted.clone();
+    short[0] = 28;
+    assert_eq!(entry_of(&short).map(|_| ()), Err(Fault::Cut));
+
+    // Each of the three names the Merk of the node entries behind it.
+    for merk in [
+        MerkEntry::Hosted(generation(3)),
+        MerkEntry::Base(generation(1)),
+        MerkEntry::Unhosted(generation(4), &[9; 32]),
+    ] {
+        let mut out = Vec::new();
+        let mut writer = GroupWriter::new(version(2), Counter::NONE, &mut out);
+        assert_eq!(
+            writer.removed(identity(6), None, b"gone"),
+            Err(Error::Body(Fault::EntryOrder))
+        );
+        drop(writer);
+        let mut writer = GroupWriter::new(version(2), Counter::NONE, &mut out);
+        writer.merk(merk).expect("an entry");
+        writer
+            .removed(identity(6), None, b"gone")
+            .expect("an entry");
+        writer.finish().expect("a group");
+        let group = read_group(&out, version(2)).expect("a group");
+        let said: Vec<Entry<'_>> = group.entries().collect();
+        assert_eq!(said[1], Entry::Merk(merk));
+        assert!(matches!(said[2], Entry::Removed { .. }));
+    }
 }
 
 #[test]
@@ -1102,7 +1210,9 @@ fn the_writer_refuses_what_is_no_group() {
         let told = tell(&mut writer);
         // What comes after a refusal is taken, and the group is refused
         // with the first refusal all the same.
-        writer.merk(&[0; 32], generation(1)).expect("an entry");
+        writer
+            .merk(MerkEntry::Hosted(generation(1)))
+            .expect("an entry");
         writer.removed(identity(1), None, b"k").expect("an entry");
         let finished = writer.finish().map(|_| ());
         assert_eq!(told, finished);
@@ -1144,7 +1254,7 @@ fn the_writer_refuses_what_is_no_group() {
     );
     let in_merk = |tell: &dyn Fn(&mut GroupWriter<'_>) -> Result<(), Error>| {
         refused(&|w| {
-            w.merk(&[1; 32], generation(2)).expect("an entry");
+            w.merk(MerkEntry::Base(generation(2))).expect("an entry");
             tell(w)
         })
     };
@@ -1248,11 +1358,15 @@ fn the_writer_refuses_what_is_no_group() {
     // A group of no commit, and a writer that is dropped.
     let mut out = vec![1, 2, 3];
     let mut writer = GroupWriter::new(CommitVersion::EMPTY, Counter::NONE, &mut out);
-    writer.merk(&[0; 32], generation(1)).expect("an entry");
+    writer
+        .merk(MerkEntry::Base(generation(1)))
+        .expect("an entry");
     assert_eq!(writer.finish(), Err(Error::Body(Fault::NoVersion)));
     assert_eq!(out, [1, 2, 3]);
     let mut writer = GroupWriter::new(version(1), Counter::NONE, &mut out);
-    writer.merk(&[0; 32], generation(1)).expect("an entry");
+    writer
+        .merk(MerkEntry::Unhosted(generation(1), &[0; 32]))
+        .expect("an entry");
     assert!(writer.encoded_len() > 40);
     drop(writer);
     assert_eq!(out, [1, 2, 3]);
@@ -1268,7 +1382,7 @@ fn a_value_longer_than_a_part_goes_on_in_the_parts_behind() {
     let group = |limit: usize| {
         let mut out = Vec::new();
         let mut writer = GroupWriter::with_limit(version(1), Counter::NONE, &mut out, limit);
-        writer.merk(&[7; 32], generation(3))?;
+        writer.merk(MerkEntry::Unhosted(generation(3), &[7; 32]))?;
         writer.record(&leaf.record())?;
         writer.flat_put(&name, &value)?;
         writer.removed(identity(9), None, b"nine")?;
@@ -1283,7 +1397,7 @@ fn a_value_longer_than_a_part_goes_on_in_the_parts_behind() {
         assert_eq!(
             ops,
             [
-                Op::Merk([7; 32], generation(3)),
+                Op::Merk(OwnedMerk::Unhosted(generation(3), [7; 32])),
                 Op::Record(leaf.clone()),
                 Op::FlatPut(name.clone(), value.clone()),
                 Op::Removed(identity(9), None, b"nine".to_vec()),
@@ -1372,10 +1486,7 @@ fn a_group_keeps_the_rules_of_its_parts_and_entries() {
         Err(other) => panic!("{other:?}"),
     };
     let counter = Entry::Counter(Counter::at(identity(77)));
-    let merk = Entry::Merk {
-        prefix: &[7; 32],
-        generation: generation(3),
-    };
+    let merk = Entry::Merk(MerkEntry::Hosted(generation(3)));
     let removed = Entry::Removed {
         identity: identity(6),
         hint: None,
@@ -1416,6 +1527,14 @@ fn a_group_keeps_the_rules_of_its_parts_and_entries() {
     });
     assert_eq!(fault(&one(&[counter, hashes])), Err(Fault::EntryOrder));
     assert_eq!(fault(&one(&[counter, merk, hashes])), Ok(()));
+    // Whichever of the three the Merk is.
+    for merk in [
+        MerkEntry::Base(generation(3)),
+        MerkEntry::Unhosted(generation(3), &[7; 32]),
+    ] {
+        let named = [counter, Entry::Merk(merk), hashes, removed];
+        assert_eq!(fault(&one(&named)), Ok(()));
+    }
     // A flat record and an adopted page need no Merk.
     let name = record_key(Column::Aux, &[8; 32], generation(4), b"key");
     let adopted = Entry::Adopted(Adopted {

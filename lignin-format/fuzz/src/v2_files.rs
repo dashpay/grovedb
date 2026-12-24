@@ -387,7 +387,7 @@ fn write_group(group: &Group<'_>, said: &[(Entry<'_>, Vec<u8>)], out: &mut Vec<u
                 assert_eq!(counter, group.counter());
                 continue;
             }
-            Entry::Merk { prefix, generation } => writer.merk(prefix, generation),
+            Entry::Merk(merk) => writer.merk(merk),
             Entry::Record(record) => match record.value {
                 LogValue::Stated { .. } => {
                     let value = LogValue::whole(value);

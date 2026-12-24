@@ -22,6 +22,8 @@ const FLAT_REMOVE: u8 = 23;
 const ADOPTED: u8 = 24;
 const NAMESPACE: u8 = 25;
 const DROPPED: u8 = 26;
+const BASE_MERK: u8 = 27;
+const UNHOSTED_MERK: u8 = 28;
 
 // The flags of a record.
 const LEFT: u8 = 1;
@@ -702,6 +704,34 @@ impl<'a> LogNamespace<'a> {
     }
 }
 
+/// The Merk of the node entries that follow, as its entry names it: by its
+/// generation, which is never given twice, and by which of three the Merk
+/// is after the commit of the entry's group. That says where the Merk's
+/// root is stated, and the entry holds the prefix only where a reader needs
+/// it to get there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MerkEntry<'a> {
+    /// A Merk that an element hosts, or a drop record: the host's record,
+    /// or the drop record, states its root.
+    Hosted(Generation),
+    /// The base Merk, whose prefix is the same in every store.
+    Base(Generation),
+    /// Another Merk that nothing hosts, with the prefix of its namespace:
+    /// the namespace's entry states its root, and is kept by the prefix.
+    Unhosted(Generation, &'a Prefix),
+}
+
+impl MerkEntry<'_> {
+    /// The Merk's generation.
+    pub const fn generation(&self) -> Generation {
+        match *self {
+            Self::Hosted(generation) | Self::Base(generation) | Self::Unhosted(generation, _) => {
+                generation
+            }
+        }
+    }
+}
+
 /// One thing a commit group says the commit did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry<'a> {
@@ -709,12 +739,7 @@ pub enum Entry<'a> {
     /// group, and in no other place.
     Counter(Counter),
     /// The Merk of the node entries that follow, up to the next of these.
-    Merk {
-        /// The Merk's prefix.
-        prefix: &'a Prefix,
-        /// The Merk's generation.
-        generation: Generation,
-    },
+    Merk(MerkEntry<'a>),
     /// The whole record of a node that is new or changed.
     Record(LogRecord<'a>),
     /// What changed of a node whose record was not written whole: its
@@ -773,10 +798,15 @@ impl<'a> Entry<'a> {
                 out.push(COUNTER);
                 out.extend_from_slice(&counter.encode());
             }
-            Self::Merk { prefix, generation } => {
-                out.push(MERK);
-                out.extend_from_slice(*prefix);
-                out.extend_from_slice(&generation.encode());
+            Self::Merk(merk) => {
+                let (kind, prefix) = match *merk {
+                    MerkEntry::Hosted(_) => (MERK, None),
+                    MerkEntry::Base(_) => (BASE_MERK, None),
+                    MerkEntry::Unhosted(_, prefix) => (UNHOSTED_MERK, Some(prefix)),
+                };
+                out.push(kind);
+                out.extend_from_slice(&merk.generation().encode());
+                out.extend_from_slice(prefix.map_or(&[][..], |prefix| prefix));
             }
             Self::Record(record) => {
                 out.push(RECORD);
@@ -839,10 +869,14 @@ impl<'a> Entry<'a> {
     pub(crate) fn read(fields: &mut Fields<'a>) -> Result<Self, Fault> {
         Ok(match fields.byte()? {
             COUNTER => Self::Counter(Counter::decode(*fields.array()?)),
-            MERK => Self::Merk {
-                prefix: fields.array()?,
-                generation: Generation::decode(*fields.array()?).ok_or(Fault::NoGeneration)?,
-            },
+            kind @ (MERK | BASE_MERK | UNHOSTED_MERK) => {
+                let generation = Generation::decode(*fields.array()?).ok_or(Fault::NoGeneration)?;
+                Self::Merk(match kind {
+                    MERK => MerkEntry::Hosted(generation),
+                    BASE_MERK => MerkEntry::Base(generation),
+                    _ => MerkEntry::Unhosted(generation, fields.array()?),
+                })
+            }
             RECORD => Self::Record(LogRecord::read(fields)?),
             CHANGE => Self::Change(Change::read(fields)?),
             REMOVED => Self::Removed {

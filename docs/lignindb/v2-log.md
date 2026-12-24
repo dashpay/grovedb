@@ -39,8 +39,9 @@ and its tests.
 - **Hint.** The place a node's record lay at when the entry was written. A
   reader that finds the node there is spared a search; one that does not
   finds the node by its identity. Five zero bytes are no hint.
-- **Merk.** A Merk tree, named by the prefix of its namespace and the
-  namespace's generation.
+- **Merk.** A Merk tree. Its namespace has a prefix and a generation. A
+  generation is never given twice, and a move keeps it, so the generation
+  alone names one Merk for as long as the store exists.
 
 ## 2. The file
 
@@ -88,7 +89,7 @@ An entry is one byte, its kind, and then:
 | Code | Entry | After the kind byte |
 | --- | --- | --- |
 | 16 | counter | the identity counter (5) |
-| 17 | Merk | prefix (32), generation (5) |
+| 17 | Merk that an element or a drop record hosts | generation (5) |
 | 18 | record | identity (5), hint (5), flags (1), the record |
 | 19 | change | identity (5), hint (5), mask (1), what it names |
 | 20 | removed | identity (5), hint (5), the key's length (1), the key |
@@ -98,6 +99,8 @@ An entry is one byte, its kind, and then:
 | 24 | adopted | page number (4), place (4) |
 | 25 | namespace | tree type (1), flags (1), columns (1), prefix (32), generation (5), and where the flags say so the root: identity (5), hint (5) |
 | 26 | drop record | as a namespace |
+| 27 | base Merk | generation (5) |
+| 28 | another Merk that nothing hosts | generation (5), prefix (32) |
 
 ### 4.1 The counter
 
@@ -106,9 +109,31 @@ five zero bytes where none was. It is the first entry of every group.
 
 ### 4.2 The Merk
 
-Names the Merk of the entries of nodes that follow, up to the next entry of
-this kind. A generation is never given twice, so prefix and generation name
-one Merk for as long as the store exists.
+Names the Merk of the entries of nodes that follow, up to the next Merk
+entry, by its generation. The entry's kind says which of three the Merk is,
+and with that where its root is stated:
+
+| Code | The Merk | Its root is stated by |
+| --- | --- | --- |
+| 17 | one that an element hosts, or a drop record | the host's record, or the drop record |
+| 27 | the base Merk | the base Merk's entry, which the view of the store has |
+| 28 | another that nothing hosts | its entry among the namespaces, which is kept by prefix and generation |
+
+Only the third holds the prefix, since only there does a reader of the log
+need it: to find the namespace's entry. The base Merk's prefix is the same
+in every store and is not written.
+
+**The kind says what the Merk is after the commit of its group.** That is
+the writer's rule. Where a later commit changes what a Merk is and touches
+none of its nodes, that commit's entry 25 or 26, or the record of the host,
+says so, and at replay the newest statement holds. The format reads one
+entry at a time and holds an entry to its form alone: that a Merk is named
+as what it is, and that an entry 28 does not name the base Merk, whose
+prefix the format does not know, is for the store to keep and to check.
+
+Nothing at open or at replay reads the prefix of a Merk of the kinds 17 and
+27. A tool that prints a log gets it from the entries 25 and 26 of the log,
+or by the walk over the hosts from the base Merk.
 
 ### 4.3 The record
 
@@ -254,38 +279,37 @@ place its image lies at.
 ## 5. Example
 
 The group of the commit with version 9. It leaves the identity counter at
-2,571, changes the left child's hash of node 5 in the Merk with the prefix
-`07…07` and the generation 3, removes node 6 with the key `gone` there,
-writes the aux record `key` of the namespace `08…08` with the generation 4
-and removes it again, and adopts page 10 at index 11 of file 3. One part of
-208 bytes of entries; the frame's eight bytes stand before it.
+2,571, changes the left child's hash of node 5 in the Merk with the
+generation 3, which an element hosts, removes node 6 with the key `gone`
+there, writes the aux record `key` of the namespace `08…08` with the
+generation 4 and removes it again, and adopts page 10 at index 11 of file 3.
+One part of 176 bytes of entries; the frame's eight bytes stand before it.
 
 ```
   0  04                       kind: group part
   1  01                       the last part
   2  09 00 00 00 00 00 00 00  version 9
  10  00 00 00 00              part 0
- 14  D0 00 00 00              208 bytes of entries
+ 14  B0 00 00 00              176 bytes of entries
  18  10  0B 0A 00 00 00       counter: 2,571
- 24  11  07 (32 times)  03 00 00 00 00
-                              Merk: its prefix, generation 3
- 62  13  05 00 00 00 00       change of node 5,
+ 24  11  03 00 00 00 00       Merk that an element hosts: generation 3
+ 30  13  05 00 00 00 00       change of node 5,
          02 01 00 00 06       which lay in slot 6 of page 258:
          01                   the left child's hash
          11 (32 times)
-106  14  06 00 00 00 00       removed: node 6,
+ 74  14  06 00 00 00 00       removed: node 6,
          00 00 00 00 00       no hint,
          04 "gone"            its key
-122  16  00                   flat put, the value does not go on
+ 90  16  00                   flat put, the value does not go on
          29 00                a key of 41 bytes:
          02                   the aux column,
          08 (32 times)        the prefix,
          00 00 00 00 04       the generation, its highest byte first,
          "key"                the record's own key
          05 "value"           the value: 5 bytes
-173  17  29 00                flat remove: the same key
+141  17  29 00                flat remove: the same key
          02  08 (32 times)  00 00 00 00 04  "key"
-217  18  0A 00 00 00          adopted: page 10
+185  18  0A 00 00 00          adopted: page 10
          0B 00 00 0C          at index 11 of file 3
 ```
 
@@ -302,7 +326,7 @@ and removes it again, and adopts page 10 at index 11 of file 3. One part of
 - **G4. The counter is the first entry of a group and stands nowhere
   else.**
 - **G5. A record, a change and a removed entry stand behind a Merk entry of
-  their group.**
+  their group:** one of the kinds 17, 27 and 28.
 - **G6. The bytes of a value follow the entry that states it:** as many as
   it says are missing, with no other entry between, and none where nothing
   is missing. A group does not end inside a value.
@@ -389,6 +413,7 @@ header as `v2-files.md` has it.
 | --- | --- | --- |
 | Section 2 | `log::{write_file_start, scan, LogStart}` | `the_start_of_a_log_file_is_the_start_record_of_the_store_before`, `a_file_that_is_no_log_is_refused` |
 | Sections 3 and 5 | `log::{GroupWriter, Group, Entries}` | `the_bytes_of_a_small_group`, `groups_give_back_what_they_were_given` |
+| Section 4.2 | `log::MerkEntry` | `a_merk_entry_says_which_of_three_the_merk_is` |
 | Section 4.3 | `log::{LogRecord, LogLink, LogHosting, LogMerks, LogValue}` | `the_bytes_of_a_record` |
 | Sections 4.4 and 7 | `log::Change`, `Change::hash_only` | `an_entry_that_names_more_than_hashes_is_an_edit_of_the_record` |
 | Section 4.6 | `log::{LogNamespace, LogUnhosted}` | `a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity` |
