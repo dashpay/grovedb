@@ -48,7 +48,7 @@ A node answers queries, and a point get is none. So beside the three reads above
 
 100 is Drive's limit where a client names none. `dated` has a state of its own (`--index owner-created`), modelled on DashPay's contact requests: every time has a tree of its own with another for its references, so 100 results open 200 small trees more. "100 references", one of the three older reads, asks one tree of references for everything; it leaves out a level and the conditional subquery, so `owner` is what a client of a node sends.
 
-**Both engines have to answer alike.** Before a kind of read is timed, each engine answers the same 16 reads of it, every proof is verified against the root hash and has to show what the query without a proof found, and a sitting is refused where the two differ in a value, a proof, the root hash or an `OperationCost`.
+**Both engines have to answer alike.** Before a kind of read is timed, each engine answers the same 16 reads of it, every proof is verified against the root hash and has to show what the query without a proof found, and a sitting is refused where the two differ in a value, a proof, the root hash or an `OperationCost`. After the last turn of every phase, of writes too, both have to be on one root hash again.
 
 **What is asked for is drawn from a seed of its own** (`--read-seed`), so that a scored sitting reads other documents and owners than the sittings a change was made on.
 

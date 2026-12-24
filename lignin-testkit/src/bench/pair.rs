@@ -338,6 +338,9 @@ pub fn check_phase(phase: &str, settings: &Settings) -> Result<(), BenchError> {
 /// The first word of the command that asks a worker for its [`Answers`].
 const ANSWERS: &str = "answers";
 
+/// The command that asks a worker for the root hash of what it committed.
+const ROOT: &str = "root";
+
 /// The first word of the command that has a worker age its state, in no turn.
 const BETWEEN: &str = "between";
 
@@ -364,6 +367,8 @@ const ANSWERED: u64 = 16;
 /// not), waits until its background work is
 /// idle, makes that many untimed warm-up reads, since the writes took pages
 /// from memory, and writes the number of steps.
+///
+/// A line `root` asks for the root hash of the committed state.
 pub fn worker<E: Engine + Sync>(
     settings: &Settings,
     grove_version: &GroveVersion,
@@ -396,6 +401,11 @@ pub fn worker<E: Engine + Sync>(
                 kind.check(settings)?;
                 let seen = run::answers(&engine, kind, count, &reads, settings, grove_version)?;
                 said(serde_json::to_string(&seen))?;
+                continue;
+            }
+            if line == ROOT {
+                let root = hex::encode(engine.root_hash(grove_version)?);
+                said(serde_json::to_string(&root))?;
                 continue;
             }
             if let [BETWEEN, count, rewarm, flush] = line.split(' ').collect::<Vec<_>>()[..] {
@@ -561,7 +571,8 @@ pub struct DropRule {
     /// Whether the state is claimed to be in memory: a turn that read
     /// storage past [`storage_reads_allowed`], whose reads the system did
     /// not count, or whose engine came near its memory limit
-    /// ([`MEMORY_ALLOWED`]) is then past it.
+    /// ([`MEMORY_ALLOWED`]) is then past it. Such a state lies on tmpfs,
+    /// where a flush, a compaction and a load of a page read no storage.
     #[serde(default)]
     pub warm: bool,
 }
@@ -631,6 +642,11 @@ pub struct Sitting {
     /// What each engine did before each group of reads.
     #[serde(default)]
     pub between: Between,
+    /// The digest of the options that both engines were started with: the
+    /// workload, the seeds, the settings. Where the state and the copies lie
+    /// is not in it. A sitting from before it has none.
+    #[serde(default)]
+    pub asked: String,
     /// What both engines answered, alike, to the first reads of each kind
     /// of the plan, which are in no turn. A sitting from before that check
     /// has none.
@@ -779,6 +795,15 @@ pub fn drive(
                 turns.push(turn);
             }
         }
+        // Both engines wrote the same, in the turns or between them.
+        let [first, second] = &mut servers;
+        let (first, second) = (first.ask::<String>(ROOT)?, second.ask::<String>(ROOT)?);
+        if first != second {
+            return Err(BenchError::Check(format!(
+                "{}: the engines end on different root hashes, {first} and {second}",
+                phase.phase
+            )));
+        }
     }
     for server in servers {
         server.end()?;
@@ -788,6 +813,7 @@ pub fn drive(
         plan,
         drop_rule,
         between,
+        asked: String::new(),
         answers,
         turns,
     })
@@ -1140,10 +1166,13 @@ impl Sitting {
         let same = self.engines == other.engines
             && self.plan == other.plan
             && self.drop_rule == other.drop_rule
-            && self.between == other.between;
+            && self.between == other.between
+            && self.asked == other.asked
+            && self.answers == other.answers;
         if !same {
             return Err(BenchError::Check(
-                "two sittings are pooled only of one plan and one drop rule".to_string(),
+                "two sittings are pooled only of one state, one plan and one set of options"
+                    .to_string(),
             ));
         }
         for mut turn in other.turns {
@@ -1590,6 +1619,7 @@ mod tests {
             }],
             drop_rule: DropRule::default(),
             between: Between::default(),
+            asked: String::new(),
             answers: Vec::new(),
             turns,
         }
@@ -1916,8 +1946,23 @@ mod tests {
         assert_eq!(row.groups, 12);
         assert!((row.ratio.ratio - 0.6).abs() < 1e-9, "{row:?}");
         assert_eq!(both.plan[0].groups, 12);
+        // Of another state, of other options, and of another plan.
+        for other in 0..3 {
+            let mut unlike = sitting(if other == 2 { 5 } else { 6 }, 0.5, |_| 1.0);
+            if other == 0 {
+                let answers = Answers {
+                    root_hash: "ff".to_string(),
+                    ..Answers::default()
+                };
+                unlike.answers = vec![("create".to_string(), answers)];
+            }
+            if other == 1 {
+                unlike.asked = "other".to_string();
+            }
+            assert!(first.clone().pooled(unlike).is_err(), "{other}");
+        }
         let refused = first.pooled(sitting(5, 0.5, |_| 1.0)).unwrap_err();
-        assert!(refused.to_string().contains("pooled only of one plan"));
+        assert!(refused.to_string().contains("pooled only of one state"));
     }
 
     #[test]
@@ -2060,6 +2105,35 @@ mod tests {
         let refused = refused.unwrap_err().to_string();
         assert!(
             refused.starts_with("owner_query: the engines answer differently"),
+            "{refused}"
+        );
+        // Nor two that end on different states.
+        let ending = |root: &str| {
+            let turn = |engine: &str| {
+                serde_json::to_string(&Turn {
+                    engine: engine.to_string(),
+                    ..Turn::default()
+                })
+                .unwrap()
+            };
+            let engine = if root == "aa" { "rocksdb" } else { "lignindb" };
+            shell(&format!(
+                "echo ready; read a; echo '{0}'; read a; echo '{0}'; read a; echo '\"{root}\"'; \
+                 cat > /dev/null",
+                turn(engine)
+            ))
+        };
+        let refused = drive(
+            ["rocksdb".to_string(), "lignindb".to_string()],
+            [ending("aa"), ending("bb")],
+            vec![parse("create", 20, 1)],
+            DropRule::default(),
+            Between::default(),
+            |_| Ok(()),
+        );
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("end on different root hashes, aa and bb"),
             "{refused}"
         );
     }

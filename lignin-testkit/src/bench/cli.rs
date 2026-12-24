@@ -277,6 +277,8 @@ struct PairRequest {
     drop_rule: DropRule,
     /// What is done before each group of reads.
     between: Between,
+    /// How many words of a command it is wrapped in.
+    wrapped: usize,
     /// The command of each engine's process.
     commands: [Vec<String>; 2],
 }
@@ -424,6 +426,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         plan,
         drop_rule,
         between,
+        wrapped: wrap.len(),
         commands: [command(0), command(1)],
     };
     // What a worker would refuse is refused before any is started.
@@ -436,6 +439,24 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
     Ok((request, out))
 }
 
+/// The digest of what both engines are started with, less where the state and
+/// the copies lie.
+fn asked(request: &PairRequest) -> String {
+    let mut digest = blake3::Hasher::new();
+    for command in &request.commands {
+        let mut args = command[request.wrapped + 1..].iter();
+        while let Some(arg) = args.next() {
+            if arg == "--scratch" || arg == "--copies" {
+                args.next();
+                continue;
+            }
+            digest.update(arg.as_bytes());
+            digest.update(&[0]);
+        }
+    }
+    digest.finalize().to_hex().to_string()
+}
+
 /// Runs a sitting, keeping each turn in a file beside `out` as it ends, and
 /// returns its table.
 fn paired(request: &PairRequest, out: &std::path::Path) -> Result<String, BenchError> {
@@ -443,10 +464,13 @@ fn paired(request: &PairRequest, out: &std::path::Path) -> Result<String, BenchE
         let context = format!("writing {}", path.display());
         move |error| BenchError::io(context.clone(), error)
     };
+    // What a worker would count nothing without is asked for first.
+    let (options, _) = parse_run(&request.commands[1][request.wrapped + 2..])?;
+    super::perf_counts_for(&options.settings)?;
     let raw_path = out.with_extension("turns.jsonl");
     let mut raw = std::fs::File::create(&raw_path).map_err(io(&raw_path))?;
     let json = |error| BenchError::Check(format!("writing a sitting: {error}"));
-    let sitting = pair::drive(
+    let mut sitting = pair::drive(
         PAIR.map(str::to_string),
         request.commands.clone(),
         request.plan.clone(),
@@ -458,6 +482,7 @@ fn paired(request: &PairRequest, out: &std::path::Path) -> Result<String, BenchE
                 .map_err(io(&raw_path))
         },
     )?;
+    sitting.asked = asked(request);
     let text = serde_json::to_string(&sitting).map_err(json)?;
     std::fs::write(out, text).map_err(io(out))?;
     Ok(pair::table(&sitting))
@@ -933,6 +958,15 @@ mod tests {
             (40, 7)
         );
         assert!(with_creates.between.unflushed);
+        // The digest of a sitting is of its options, and not of its places.
+        let of = |line: &str| asked(&parse_pair(&args(line)).unwrap().0);
+        let one = of("--out s --plan point_get:5:3 --scratch /a --copies /b --wrap nice");
+        assert_eq!(
+            one,
+            of("--out t --plan point_get:5:3 --copies /c --scratch /d")
+        );
+        assert_ne!(one, of("--out s --plan point_get:5:3 --read-seed 2"));
+        assert_ne!(one, of("--out s --plan point_get:5:3 --set cache_mb=9"));
         // 80 beside the reads, and 40 of the phase.
         let (creating, _) = parse_run(&with_creates.commands[0][2..]).unwrap();
         assert_eq!(creating.settings.measured_creates, 80 + 40);

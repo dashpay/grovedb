@@ -369,6 +369,16 @@ fn counts_instructions(
     }
 }
 
+/// Refuses settings that ask for counts where `perf` gives none.
+fn perf_counts_for(settings: &Settings) -> Result<(), BenchError> {
+    let more = settings.perf.then(machine::more_events).flatten();
+    std::fs::create_dir_all(&settings.scratch)
+        .map_err(|error| BenchError::io("creating the scratch directory", error))?;
+    counts_instructions(settings.perf, more.as_deref(), || {
+        machine::Perf::works(&settings.scratch)
+    })
+}
+
 fn run_here(options: &RunOptions, rows: Rows) -> Result<Report, BenchError> {
     options.settings.check()?;
     // A measurement of the warm reads alone writes nothing, reads nothing
@@ -400,10 +410,7 @@ fn run_here(options: &RunOptions, rows: Rows) -> Result<Report, BenchError> {
         Rows::WarmReads => &warm_only,
         Rows::Writes => &writes_only,
     };
-    let more = settings.perf.then(machine::more_events).flatten();
-    counts_instructions(settings.perf, more.as_deref(), || {
-        machine::Perf::works(&settings.scratch)
-    })?;
+    perf_counts_for(settings)?;
     let cold_method = match rows {
         Rows::All => ColdMethod::detect(&settings.scratch),
         Rows::WarmReads | Rows::Writes => ColdMethod::Reopen,
