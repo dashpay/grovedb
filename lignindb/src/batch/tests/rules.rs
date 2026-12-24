@@ -1307,6 +1307,12 @@ fn the_outcomes_are_in_the_order_a_storage_batch_is_charged_in() {
         .collect();
     assert_eq!(kinds.iter().collect::<String>(), "-r-r-r-r-r-rxnxn");
 
+    // The units are those of the outcomes, each once, in that order.
+    let mut units: Vec<_> = resolved.outcomes().map(|outcome| outcome.unit).collect();
+    units.dedup();
+    assert_eq!(units.len(), 8);
+    assert_eq!(resolved.units().collect::<Vec<_>>(), units);
+
     // What each call attached is reached in the same order.
     let tags: Vec<i32> = resolved.outcomes().map(|outcome| *outcome.tag).collect();
     for tag in resolved.tags_mut() {

@@ -234,6 +234,15 @@ impl<C> Resolved<C> {
         })
     }
 
+    /// The units that the batch holds an outcome under, each once, in the
+    /// order that [`Self::outcomes`] comes to them in.
+    pub fn units(&self) -> impl Iterator<Item = Unit> + '_ {
+        (ORDER.iter().zip(&self.staged.columns)).flat_map(|(column, held)| {
+            let written = held.iter().filter(|(_, keys)| !keys.is_empty());
+            written.map(move |(subtree, _)| Unit::new(*column, *subtree))
+        })
+    }
+
     /// The outcomes of the keys of `unit`, in the order that
     /// [`Self::outcomes`] has them in: they are found by the unit,
     /// whatever else the batch holds.

@@ -27,7 +27,7 @@ mod v1;
 
 use ed::Encode;
 pub use grovedb_costs::cost_model::{
-    BatchCharge, ImmediateBatchCharge, Keyspace, StorageCostModel, PREFIX_LEN,
+    BatchCharge, ImmediateBatchCharge, Keyspace, StagedPut, StorageCostModel, PREFIX_LEN,
 };
 use grovedb_costs::{storage_cost::removal::StorageRemovedBytes, OperationCost};
 use grovedb_version::{error::GroveVersionError, version::GroveVersion};
