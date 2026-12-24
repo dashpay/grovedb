@@ -129,8 +129,6 @@ pub enum Fault {
     Varint,
     /// A key of more than 255 bytes.
     KeyLength,
-    /// An entry's form is none of those a value page has.
-    EntryForm,
     /// The list of a long value's pages is empty, or does not agree with
     /// the value's length.
     LongList,
@@ -200,7 +198,6 @@ impl fmt::Display for Fault {
             Self::ValueLength => "the value's length does not fit where the value is",
             Self::Varint => "a length is not in its shortest form or over 32 bits",
             Self::KeyLength => "a key of more than 255 bytes",
-            Self::EntryForm => "an entry has no known form",
             Self::LongList => "the list of a long value's pages does not fit its length",
             Self::Level => "the level of an index page is neither 1 nor 2",
             Self::Place => "a place field names no file or no index",

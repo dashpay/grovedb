@@ -142,21 +142,23 @@ pub fn kind_at(bytes: &[u8], place: Place) -> Result<PageKind, Error> {
     PageKind::from_code(verified(bytes, place)?[0])
 }
 
-/// Checks that `bytes` are one image of the place they were read from and
-/// of the kind `expected`.
-pub(crate) fn verified_as(bytes: &[u8], place: Place, expected: PageKind) -> Result<&Image, Error> {
-    let image = verified(bytes, place)?;
-    expect_kind(image, expected)?;
-    Ok(image)
+/// Checks the first byte of an image against the kind asked for.
+#[inline]
+pub(crate) fn expect_kind(image: &Image, expected: PageKind) -> Result<(), Error> {
+    if image[0] == expected.code() {
+        return Ok(());
+    }
+    Err(other_kind(image[0], expected))
 }
 
-/// Checks the first byte of an image against the kind asked for.
-pub(crate) fn expect_kind(image: &Image, expected: PageKind) -> Result<(), Error> {
-    let found = PageKind::from_code(image[0])?;
-    if found != expected {
-        return Err(Error::WrongPageKind { found, expected });
+/// Why an image whose first byte is `code` is no page of the kind
+/// `expected`.
+#[cold]
+fn other_kind(code: u8, expected: PageKind) -> Error {
+    match PageKind::from_code(code) {
+        Ok(found) => Error::WrongPageKind { found, expected },
+        Err(error) => error,
     }
-    Ok(())
 }
 
 /// Checks the number an image holds against the one it was asked for by.
@@ -176,13 +178,17 @@ pub(crate) fn expect_zeros(bytes: &[u8]) -> Result<(), Error> {
 }
 
 /// The little-endian `u16` at `at`.
+#[inline]
 pub(crate) fn u16_at(image: &Image, at: usize) -> u16 {
-    u16::from_le_bytes([image[at], image[at + 1]])
+    let (bytes, _) = image[at..at + 2].as_chunks();
+    u16::from_le_bytes(bytes[0])
 }
 
 /// The little-endian `u32` at `at`.
+#[inline]
 pub(crate) fn u32_at(image: &Image, at: usize) -> u32 {
-    u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]])
+    let (bytes, _) = image[at..at + 4].as_chunks();
+    u32::from_le_bytes(bytes[0])
 }
 
 /// The bytes of a record that are still to be read.
@@ -192,11 +198,13 @@ pub(crate) struct Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
+    #[inline]
     pub(crate) const fn new(bytes: &'a [u8]) -> Self {
         Self { rest: bytes }
     }
 
     /// The next byte.
+    #[inline]
     pub(crate) fn byte(&mut self) -> Result<u8, Fault> {
         let (&byte, rest) = self.rest.split_first().ok_or(Fault::Cut)?;
         self.rest = rest;
@@ -204,6 +212,7 @@ impl<'a> Fields<'a> {
     }
 
     /// The next `len` bytes.
+    #[inline]
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], Fault> {
         let (head, rest) = self.rest.split_at_checked(len).ok_or(Fault::Cut)?;
         self.rest = rest;
@@ -211,6 +220,7 @@ impl<'a> Fields<'a> {
     }
 
     /// The next `N` bytes.
+    #[inline]
     pub(crate) fn array<const N: usize>(&mut self) -> Result<&'a [u8; N], Fault> {
         let (head, rest) = self.rest.split_first_chunk::<N>().ok_or(Fault::Cut)?;
         self.rest = rest;
@@ -218,13 +228,9 @@ impl<'a> Fields<'a> {
     }
 
     /// The next little-endian `u32`.
+    #[inline]
     pub(crate) fn u32(&mut self) -> Result<u32, Fault> {
         self.array().map(|bytes| u32::from_le_bytes(*bytes))
-    }
-
-    /// Passes over the next `len` bytes.
-    pub(crate) fn skip(&mut self, len: usize) -> Result<(), Fault> {
-        self.take(len).map(|_| ())
     }
 
     /// A length in its shortest form: seven bits a byte, the lowest first,
@@ -249,11 +255,13 @@ impl<'a> Fields<'a> {
     }
 
     /// What is left.
+    #[inline]
     pub(crate) const fn rest(self) -> &'a [u8] {
         self.rest
     }
 
     /// Whether nothing is left.
+    #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
         self.rest.is_empty()
     }
@@ -420,7 +428,7 @@ mod tests {
         );
         for kind in PageKind::ALL {
             assert_eq!(
-                verified_as(&sealed, here, kind),
+                verified(&sealed, here).and_then(|image| expect_kind(image, kind)),
                 Err(Error::UnknownPageKind { code: 0 })
             );
         }
@@ -432,9 +440,11 @@ mod tests {
         let mut image = [0u8; PAGE_SIZE];
         image[0] = PageKind::ValueOwn.code();
         seal(&mut image, here);
-        assert!(verified_as(&image, here, PageKind::ValueOwn).is_ok());
+        let as_kind =
+            |image: &Image, kind| verified(image, here).and_then(|image| expect_kind(image, kind));
+        assert_eq!(as_kind(&image, PageKind::ValueOwn), Ok(()));
         assert_eq!(
-            verified_as(&image, here, PageKind::Spine),
+            as_kind(&image, PageKind::Spine),
             Err(Error::WrongPageKind {
                 found: PageKind::ValueOwn,
                 expected: PageKind::Spine
@@ -444,7 +454,7 @@ mod tests {
             image[0] = code;
             seal(&mut image, here);
             assert_eq!(
-                verified_as(&image, here, PageKind::Spine),
+                as_kind(&image, PageKind::Spine),
                 Err(Error::OldPageKind { code })
             );
         }
@@ -530,12 +540,12 @@ mod tests {
         assert_eq!(fields.byte(), Ok(1));
         assert_eq!(fields.take(2), Ok(&bytes[1..3]));
         assert_eq!(fields.array::<2>(), Ok(&[4, 5]));
-        assert_eq!(fields.skip(1), Ok(()));
+        assert_eq!(fields.byte(), Ok(6));
         assert_eq!(fields.rest(), &bytes[6..]);
         assert_eq!(fields.u32(), Err(Fault::Cut));
         assert_eq!(fields.take(4), Err(Fault::Cut));
         assert_eq!(fields.array::<4>(), Err(Fault::Cut));
-        assert_eq!(fields.skip(4), Err(Fault::Cut));
+
         assert_eq!(fields.take(3), Ok(&bytes[6..]));
         assert!(fields.is_empty());
         assert_eq!(fields.byte(), Err(Fault::Cut));

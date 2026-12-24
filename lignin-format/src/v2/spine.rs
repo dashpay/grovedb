@@ -6,8 +6,8 @@ use super::{
     error::{Error, Fault},
     ids::{Generation, Identity, NodePlace, PageNumber, Place, Slot},
     page::{
-        expect_number, expect_zeros, put_varint, seal, u16_at, u32_at, varint_len, verified_as,
-        Fields, Hash, Image, PageKind, BODY_END, PAGE_SIZE,
+        expect_kind, expect_number, expect_zeros, put_varint, seal, u16_at, u32_at, varint_len,
+        verified, Fields, Hash, Image, PageKind, BODY_END, PAGE_SIZE,
     },
 };
 
@@ -51,8 +51,12 @@ const MERK_UNLINKED: u8 = 1 << 2;
 const MERK_OWN_VALUES: u8 = 1 << 3;
 const MERK_BITS: u8 = 0b1111;
 
-const HEIGHTS_ESCAPE: u8 = 0b11;
 const HEIGHTS_MAX: u8 = 63;
+
+/// The link bits of the flags of a record whose links' heights are written
+/// out in two bytes each: the left link's bits say a form that is none,
+/// and the forms stand in a byte behind the key.
+const WRITTEN_OUT: u8 = 0b11;
 
 /// The feature of a node, and the aggregate of a link, that take no byte in
 /// a record: the one byte zero.
@@ -70,7 +74,7 @@ pub struct Heights {
 
 impl Heights {
     /// The one byte of two heights that differ by at most one and are at
-    /// most 63, or `None` for any other pair, which takes three bytes.
+    /// most 63, or `None` for any other pair, which a record writes out.
     const fn short(self) -> Option<u8> {
         let (max, code) = if self.left == self.right {
             (self.left, 0)
@@ -87,53 +91,25 @@ impl Heights {
         Some((max << 2) | code)
     }
 
-    const fn encoded_len(self) -> usize {
-        match self.short() {
-            Some(_) => 1,
-            None => 3,
-        }
-    }
-
-    fn write(self, out: &mut [u8]) -> usize {
-        match self.short() {
-            Some(byte) => {
-                out[0] = byte;
-                1
-            }
-            None => {
-                out[..3].copy_from_slice(&[HEIGHTS_ESCAPE, self.left, self.right]);
-                3
-            }
-        }
-    }
-
-    fn read(fields: &mut Fields<'_>) -> Result<Self, Fault> {
-        let byte = fields.byte()?;
+    /// The heights that the one byte `byte` says, or `None` where it says
+    /// none.
+    const fn of_short(byte: u8) -> Option<Self> {
         let max = byte >> 2;
-        let heights = match byte & 0b11 {
-            0 => Self {
+        match byte & 0b11 {
+            0 => Some(Self {
                 left: max,
                 right: max,
-            },
-            1 if max > 0 => Self {
+            }),
+            1 if max > 0 => Some(Self {
                 left: max,
                 right: max - 1,
-            },
-            2 if max > 0 => Self {
+            }),
+            2 if max > 0 => Some(Self {
                 left: max - 1,
                 right: max,
-            },
-            HEIGHTS_ESCAPE if max == 0 => {
-                let [left, right] = *fields.array()?;
-                let heights = Self { left, right };
-                if heights.short().is_some() {
-                    return Err(Fault::Heights);
-                }
-                heights
-            }
-            _ => return Err(Fault::Heights),
-        };
-        Ok(heights)
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -170,14 +146,6 @@ pub struct HostedMerk {
 }
 
 impl HostedMerk {
-    const NONE: Self = Self {
-        tree_type: 0,
-        generation: Generation::MIN,
-        root: None,
-        unlinked: false,
-        own_value_pages: false,
-    };
-
     fn flags(&self, own: PageNumber) -> u8 {
         let mut flags = 0;
         if let Some(root) = self.root {
@@ -213,7 +181,19 @@ impl HostedMerk {
         let root = match (flags & MERK_ROOT != 0, flags & MERK_AWAY != 0) {
             (false, false) => None,
             (false, true) => return Err(Fault::HostedFlags),
-            (true, away) => Some(read_place(fields, away, own)?),
+            (true, away) => {
+                let page = if away {
+                    let page = PageNumber::decode(*fields.array()?).ok_or(Fault::NoPage)?;
+                    if page == own {
+                        return Err(Fault::OwnPage);
+                    }
+                    page
+                } else {
+                    own
+                };
+                let slot = Slot::decode(fields.byte()?).ok_or(Fault::NoSlot)?;
+                Some(NodePlace::new(page, slot))
+            }
         };
         Ok(Self {
             tree_type,
@@ -226,57 +206,156 @@ impl HostedMerk {
 }
 
 /// The Merks a node hosts, by position: one to four.
+///
+/// They are a list that a builder is given, or the bytes of a record,
+/// read where they lie.
 #[derive(Clone, Copy)]
-pub struct HostedMerks {
-    len: u8,
-    merks: [HostedMerk; MAX_HOSTED],
+pub struct HostedMerks<'a>(Hosted<'a>);
+
+#[derive(Clone, Copy)]
+enum Hosted<'a> {
+    /// As a builder is given them.
+    Given(&'a [HostedMerk]),
+    /// As a record holds them: its hosting byte and the bytes behind it,
+    /// which were read through once before.
+    Read {
+        first: u8,
+        bytes: &'a [u8],
+        own: PageNumber,
+    },
 }
 
-impl HostedMerks {
+/// Reads the Merks behind the hosting byte `first` in the page `own`,
+/// shows each to `visit` with its position, and answers how many bytes
+/// they took.
+fn read_hosted(
+    first: u8,
+    bytes: &[u8],
+    own: PageNumber,
+    mut visit: impl FnMut(usize, HostedMerk),
+) -> Result<usize, Fault> {
+    let count = usize::from(first & HOSTED_COUNT);
+    if first & HANGS != 0 || count == 0 || count > MAX_HOSTED {
+        return Err(Fault::Hosting);
+    }
+    let mut fields = Fields::new(bytes);
+    visit(
+        0,
+        HostedMerk::read(&mut fields, (first >> FIRST_SHIFT) & MERK_BITS, own)?,
+    );
+    for position in 1..count {
+        let flags = fields.byte()?;
+        if flags & !MERK_BITS != 0 {
+            return Err(Fault::HostedFlags);
+        }
+        visit(position, HostedMerk::read(&mut fields, flags, own)?);
+    }
+    Ok(bytes.len() - fields.rest().len())
+}
+
+/// The bytes of the hosting of one Merk, by what its flags say of its
+/// root: no root, a root in this page, no form, a root in another page.
+/// The hosting byte, the tree type, the generation and the root's place.
+const ONE_MERK: [u8; 4] = [
+    1 + 1 + Generation::ENCODED_LEN as u8,
+    1 + 1 + Generation::ENCODED_LEN as u8 + Slot::ENCODED_LEN as u8,
+    0,
+    1 + 1 + Generation::ENCODED_LEN as u8 + NodePlace::ENCODED_LEN as u8,
+];
+
+/// The bytes of the hosting at the front of `bytes`.
+#[inline]
+fn hosting_len(bytes: &[u8], own: PageNumber) -> Result<usize, Fault> {
+    let (&first, rest) = bytes.split_first().ok_or(Fault::Cut)?;
+    // One Merk, as nearly every tree has: its length is in the byte.
+    if first & (HOSTED_COUNT | HANGS) == 1 {
+        let root = (first >> FIRST_SHIFT) & (MERK_ROOT | MERK_AWAY);
+        return match ONE_MERK[usize::from(root)] {
+            0 => Err(Fault::HostedFlags),
+            len => Ok(usize::from(len)),
+        };
+    }
+    more_hosting_len(first, rest, own)
+}
+
+#[cold]
+fn more_hosting_len(first: u8, rest: &[u8], own: PageNumber) -> Result<usize, Fault> {
+    if first == HANGS {
+        return Ok(1);
+    }
+    Ok(1 + read_hosted(first, rest, own, |_, _| ())?)
+}
+
+impl<'a> HostedMerks<'a> {
     /// The list of `merks`, or `None` for none or for more than
     /// [`MAX_HOSTED`].
-    pub fn new(merks: &[HostedMerk]) -> Option<Self> {
+    pub const fn new(merks: &'a [HostedMerk]) -> Option<Self> {
         if merks.is_empty() || merks.len() > MAX_HOSTED {
             return None;
         }
-        let mut list = [HostedMerk::NONE; MAX_HOSTED];
-        list[..merks.len()].copy_from_slice(merks);
-        Some(Self {
-            len: merks.len() as u8,
-            merks: list,
-        })
+        Some(Self(Hosted::Given(merks)))
+    }
+
+    /// How many Merks there are: one to four.
+    pub fn len(&self) -> usize {
+        match self.0 {
+            Hosted::Given(merks) => merks.len(),
+            Hosted::Read { first, .. } => usize::from(first & HOSTED_COUNT),
+        }
+    }
+
+    /// Whether there is none, which no list has.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The Merk at `position`, or `None` past the last.
+    pub fn get(&self, position: usize) -> Option<HostedMerk> {
+        match self.0 {
+            Hosted::Given(merks) => merks.get(position).copied(),
+            Hosted::Read { first, bytes, own } => {
+                let mut found = None;
+                read_hosted(first, bytes, own, |at, merk| {
+                    if at == position {
+                        found = Some(merk);
+                    }
+                })
+                .ok()?;
+                found
+            }
+        }
     }
 
     /// The Merks, in the order of their positions.
-    pub fn as_slice(&self) -> &[HostedMerk] {
-        &self.merks[..usize::from(self.len)]
+    pub fn iter(&self) -> impl Iterator<Item = HostedMerk> + '_ {
+        (0..self.len()).filter_map(|position| self.get(position))
     }
 }
 
-impl PartialEq for HostedMerks {
+impl PartialEq for HostedMerks<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        self.iter().eq(other.iter())
     }
 }
 
-impl Eq for HostedMerks {}
+impl Eq for HostedMerks<'_> {}
 
-impl std::fmt::Debug for HostedMerks {
+impl std::fmt::Debug for HostedMerks<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.as_slice()).finish()
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
 /// What hangs under a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hosting {
+pub enum Hosting<'a> {
     /// Nothing.
     Nothing,
     /// A subtree, though the node's element is no tree. It is found as a
     /// Merk that no element hosts is.
     Under,
     /// The Merks the node's element hosts.
-    Merks(HostedMerks),
+    Merks(HostedMerks<'a>),
 }
 
 /// What kind of element a value outside its record is, in the bytes its
@@ -303,6 +382,7 @@ pub enum Value<'a> {
 
 impl Value<'_> {
     /// The value's length, wherever the value is.
+    #[inline]
     pub const fn len(&self) -> usize {
         match self {
             Self::Inline(value) => value.len(),
@@ -316,7 +396,8 @@ impl Value<'_> {
     }
 }
 
-/// One Merk node as a spine page holds it.
+/// One Merk node as a spine page holds it: what a builder is given, and
+/// what a record says when all of it is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Node<'a> {
     /// The node's identity.
@@ -333,7 +414,7 @@ pub struct Node<'a> {
     /// made from the value, which lies in the record.
     pub value_hash: Option<&'a Hash>,
     /// What hangs under the node.
-    pub hosting: Hosting,
+    pub hosting: Hosting<'a>,
     /// The value.
     pub value: Value<'a>,
 }
@@ -356,21 +437,7 @@ fn put_place(place: NodePlace, own: PageNumber, out: &mut [u8]) -> usize {
     }
 }
 
-fn read_place(fields: &mut Fields<'_>, away: bool, own: PageNumber) -> Result<NodePlace, Fault> {
-    let page = if away {
-        let page = PageNumber::decode(*fields.array()?).ok_or(Fault::NoPage)?;
-        if page == own {
-            return Err(Fault::OwnPage);
-        }
-        page
-    } else {
-        own
-    };
-    let slot = Slot::decode(fields.byte()?).ok_or(Fault::NoSlot)?;
-    Ok(NodePlace::new(page, slot))
-}
-
-impl<'a> Link<'a> {
+impl Link<'_> {
     fn form(&self, own: PageNumber) -> u8 {
         if self.child.page() == own {
             LINK_HERE
@@ -379,9 +446,9 @@ impl<'a> Link<'a> {
         }
     }
 
-    fn encoded_len(&self, own: PageNumber, explicit: bool) -> usize {
+    fn encoded_len(&self, own: PageNumber, explicit: bool, heights_len: usize) -> usize {
         place_len(self.child, own)
-            + self.heights.encoded_len()
+            + heights_len
             + 1
             + self.hash.len()
             + if explicit {
@@ -391,9 +458,13 @@ impl<'a> Link<'a> {
             }
     }
 
-    fn write(&self, own: PageNumber, explicit: bool, out: &mut [u8]) -> usize {
+    fn write(&self, own: PageNumber, explicit: bool, heights_len: usize, out: &mut [u8]) -> usize {
         let mut at = put_place(self.child, own, out);
-        at += self.heights.write(&mut out[at..]);
+        match self.heights.short() {
+            Some(byte) if heights_len == 1 => out[at] = byte,
+            _ => out[at..at + 2].copy_from_slice(&[self.heights.left, self.heights.right]),
+        }
+        at += heights_len;
         out[at] = self.key_len;
         at += 1;
         out[at..at + 32].copy_from_slice(self.hash);
@@ -405,45 +476,14 @@ impl<'a> Link<'a> {
         }
         at
     }
-
-    fn read(
-        fields: &mut Fields<'a>,
-        form: u8,
-        explicit: bool,
-        own: PageNumber,
-    ) -> Result<Option<Self>, Fault> {
-        let child = match form {
-            LINK_NONE => return Ok(None),
-            LINK_HERE => read_place(fields, false, own)?,
-            LINK_AWAY => read_place(fields, true, own)?,
-            _ => return Err(Fault::LinkForm),
-        };
-        let heights = Heights::read(fields)?;
-        let key_len = fields.byte()?;
-        let hash = fields.array()?;
-        let aggregate = if explicit {
-            let len = fields.byte()?;
-            fields.take(usize::from(len))?
-        } else {
-            SHORT_FEATURE
-        };
-        Ok(Some(Self {
-            child,
-            heights,
-            key_len,
-            hash,
-            aggregate,
-        }))
-    }
 }
 
-impl Hosting {
+impl Hosting<'_> {
     fn encoded_len(&self, own: PageNumber) -> usize {
         match self {
             Self::Nothing => 0,
             Self::Under => 1,
             Self::Merks(merks) => {
-                let merks = merks.as_slice();
                 merks.len()
                     + merks
                         .iter()
@@ -461,11 +501,13 @@ impl Hosting {
                 1
             }
             Self::Merks(merks) => {
-                let merks = merks.as_slice();
-                out[0] = merks.len() as u8 | (merks[0].flags(own) << FIRST_SHIFT);
-                let mut at = 1 + merks[0].write(own, &mut out[1..]);
-                for merk in &merks[1..] {
-                    out[at] = merk.flags(own);
+                let mut at = 0;
+                for (position, merk) in merks.iter().enumerate() {
+                    // The first Merk's flags share the byte that counts them.
+                    out[at] = match position {
+                        0 => merks.len() as u8 | (merk.flags(own) << FIRST_SHIFT),
+                        _ => merk.flags(own),
+                    };
                     at += 1 + merk.write(own, &mut out[at + 1..]);
                 }
                 at
@@ -473,45 +515,51 @@ impl Hosting {
         }
     }
 
-    fn read(fields: &mut Fields<'_>, own: PageNumber) -> Result<Self, Fault> {
-        let byte = fields.byte()?;
-        if byte == HANGS {
-            return Ok(Self::Under);
-        }
-        let count = usize::from(byte & HOSTED_COUNT);
-        if byte & HANGS != 0 || count == 0 || count > MAX_HOSTED {
-            return Err(Fault::Hosting);
-        }
-        let mut merks = [HostedMerk::NONE; MAX_HOSTED];
-        merks[0] = HostedMerk::read(fields, (byte >> FIRST_SHIFT) & MERK_BITS, own)?;
-        for merk in &mut merks[1..count] {
-            let flags = fields.byte()?;
-            if flags & !MERK_BITS != 0 {
-                return Err(Fault::HostedFlags);
-            }
-            *merk = HostedMerk::read(fields, flags, own)?;
-        }
-        Ok(Self::Merks(HostedMerks {
-            len: count as u8,
-            merks,
-        }))
+    /// The places in the page `own` that the Merks' roots name.
+    fn roots_here(&self, own: PageNumber) -> impl Iterator<Item = Slot> + '_ {
+        let merks = match self {
+            Self::Merks(merks) => Some(merks),
+            _ => None,
+        };
+        (merks.into_iter())
+            .flat_map(|merks| merks.iter())
+            .filter_map(|merk| merk.root)
+            .filter(move |root| root.page() == own)
+            .map(NodePlace::slot)
     }
 }
 
 impl<'a> Node<'a> {
+    fn links(&self) -> impl Iterator<Item = &Link<'a>> {
+        [&self.left, &self.right].into_iter().flatten()
+    }
+
     /// Whether the feature and every link's aggregate are the one byte
     /// zero, which a record does not write.
     fn short_features(&self) -> bool {
-        self.feature == SHORT_FEATURE
-            && [&self.left, &self.right]
-                .into_iter()
-                .flatten()
-                .all(|link| link.aggregate == SHORT_FEATURE)
+        self.feature == SHORT_FEATURE && self.links().all(|link| link.aggregate == SHORT_FEATURE)
+    }
+
+    /// The bytes of each link's heights: one, or two in a record with a
+    /// link whose heights have no one byte.
+    fn heights_len(&self) -> usize {
+        match self.links().all(|link| link.heights.short().is_some()) {
+            true => 1,
+            false => 2,
+        }
+    }
+
+    /// The forms of the two links, as two bits each.
+    fn forms(&self, own: PageNumber) -> u8 {
+        self.left.map_or(LINK_NONE, |link| link.form(own))
+            | (self.right.map_or(LINK_NONE, |link| link.form(own)) << RIGHT_SHIFT)
     }
 
     fn flags(&self, own: PageNumber) -> u8 {
-        let mut flags = self.left.map_or(LINK_NONE, |link| link.form(own))
-            | (self.right.map_or(LINK_NONE, |link| link.form(own)) << RIGHT_SHIFT);
+        let mut flags = match self.heights_len() {
+            1 => self.forms(own),
+            _ => WRITTEN_OUT,
+        };
         if matches!(self.value, Value::Outside { .. }) {
             flags |= VALUE_OUTSIDE;
         }
@@ -538,12 +586,7 @@ impl<'a> Node<'a> {
         }
         let explicit = !self.short_features();
         let too_long = |bytes: &[u8]| bytes.len() > usize::from(u8::MAX);
-        if too_long(self.feature)
-            || [&self.left, &self.right]
-                .into_iter()
-                .flatten()
-                .any(|link| too_long(link.aggregate))
-        {
+        if too_long(self.feature) || self.links().any(|link| too_long(link.aggregate)) {
             return Err(Fault::Features);
         }
         let value = match self.value {
@@ -557,13 +600,14 @@ impl<'a> Node<'a> {
             Value::Outside { .. } if self.value_hash.is_none() => return Err(Fault::ValueHash),
             Value::Outside { len, .. } => PageNumber::ENCODED_LEN + varint_len(len) + KIND_LEN,
         };
-        let links: usize = [&self.left, &self.right]
-            .into_iter()
-            .flatten()
-            .map(|link| link.encoded_len(own, explicit))
+        let heights_len = self.heights_len();
+        let links: usize = self
+            .links()
+            .map(|link| link.encoded_len(own, explicit, heights_len))
             .sum();
-        Ok(2 + Identity::ENCODED_LEN
+        Ok(HEAD
             + self.key.len()
+            + (heights_len - 1)
             + links
             + if explicit { 1 + self.feature.len() } else { 0 }
             + self.value_hash.map_or(0, |hash| hash.len())
@@ -573,14 +617,20 @@ impl<'a> Node<'a> {
 
     /// Writes the record into `out`, which is [`Self::encoded_len`] long.
     fn write(&self, own: PageNumber, out: &mut [u8]) {
-        let explicit = !self.short_features();
+        let (explicit, heights_len) = (!self.short_features(), self.heights_len());
         out[0] = self.flags(own);
         out[1] = self.key.len() as u8;
-        out[2..7].copy_from_slice(&self.identity.encode());
-        let mut at = 7 + self.key.len();
-        out[7..at].copy_from_slice(self.key);
-        for link in [&self.left, &self.right].into_iter().flatten() {
-            at += link.write(own, explicit, &mut out[at..]);
+        out[2..HEAD].copy_from_slice(&self.identity.encode());
+        let mut at = HEAD + self.key.len();
+        out[HEAD..at].copy_from_slice(self.key);
+        if heights_len == 2 {
+            // The forms of the links stand behind the key where the flags
+            // say that the heights are written out.
+            out[at] = self.forms(own);
+            at += 1;
+        }
+        for link in self.links() {
+            at += link.write(own, explicit, heights_len, &mut out[at..]);
         }
         if explicit {
             out[at] = self.feature.len() as u8;
@@ -603,88 +653,620 @@ impl<'a> Node<'a> {
         }
     }
 
-    /// Reads the record whose bytes are `body`, in the page `own`.
-    fn read(body: &'a [u8], own: PageNumber) -> Result<Self, Fault> {
-        let mut fields = Fields::new(body);
-        let flags = fields.byte()?;
-        let key_len = fields.byte()?;
-        let identity = Identity::decode(*fields.array()?).ok_or(Fault::NoIdentity)?;
-        let key = fields.take(usize::from(key_len))?;
-        let explicit = flags & FEATURES != 0;
-        let left = Link::read(&mut fields, flags & LINK_BITS, explicit, own)?;
-        let right = Link::read(
-            &mut fields,
-            (flags >> RIGHT_SHIFT) & LINK_BITS,
-            explicit,
-            own,
-        )?;
-        let feature = if explicit {
-            let len = fields.byte()?;
-            fields.take(usize::from(len))?
-        } else {
-            SHORT_FEATURE
-        };
-        let outside = flags & VALUE_OUTSIDE != 0;
-        let value_hash = match (flags & NO_VALUE_HASH != 0, outside) {
-            (true, true) => return Err(Fault::ValueHash),
-            (true, false) => None,
-            (false, _) => Some(fields.array()?),
-        };
-        let hosting = if flags & HOSTING != 0 {
-            Hosting::read(&mut fields, own)?
-        } else {
-            Hosting::Nothing
-        };
-        let value = if outside {
-            let page = PageNumber::decode(*fields.array()?).ok_or(Fault::NoPage)?;
-            let len = fields.varint()?;
-            if len as usize <= INLINE_VALUE_MAX {
-                return Err(Fault::ValueLength);
-            }
-            let kind = ValueKind(*fields.array()?);
-            if !fields.is_empty() {
-                return Err(Fault::Trailing);
-            }
-            Value::Outside { page, len, kind }
-        } else {
-            let value = fields.rest();
-            if value.len() > INLINE_VALUE_MAX {
-                return Err(Fault::ValueLength);
-            }
-            Value::Inline(value)
-        };
-        let node = Self {
-            identity,
-            key,
-            left,
-            right,
-            feature,
-            value_hash,
-            hosting,
-            value,
-        };
-        if explicit && node.short_features() {
-            return Err(Fault::Features);
-        }
-        Ok(node)
-    }
-
     /// The places in the page `own` that this node's links and roots name.
     fn places_here(&self, own: PageNumber) -> impl Iterator<Item = Slot> + '_ {
-        let links = [&self.left, &self.right]
-            .into_iter()
-            .flatten()
-            .map(|link| link.child);
-        let roots = match &self.hosting {
-            Hosting::Merks(merks) => merks.as_slice(),
-            _ => &[],
-        }
-        .iter()
-        .filter_map(|merk| merk.root);
-        links
-            .chain(roots)
+        self.links()
+            .map(|link| link.child)
             .filter(move |place| place.page() == own)
             .map(NodePlace::slot)
+            .chain(self.hosting.roots_here(own))
+    }
+}
+
+/// The bytes of a record before its key: flags, key length, identity.
+const HEAD: usize = 2 + Identity::ENCODED_LEN;
+
+/// The bytes of the place of a link of the form `form`.
+#[inline(always)]
+const fn place_bytes(form: u8) -> usize {
+    if form == LINK_AWAY {
+        NodePlace::ENCODED_LEN
+    } else {
+        Slot::ENCODED_LEN
+    }
+}
+
+/// What the forms of a record's two links say of them, where no aggregate
+/// is written out and each pair of heights has its one byte.
+#[derive(Clone, Copy)]
+struct Links {
+    /// The length of Merk's record but for the children's keys and the
+    /// value: two bytes, each link with 35 bytes and an aggregate of one
+    /// byte, a feature of one byte and two hashes. Zero where the forms
+    /// are no pair of forms.
+    merk_fixed: u8,
+    /// The bytes of the two links together.
+    len: u8,
+    /// Where the length of each child's key lies, from where the links
+    /// begin, or zero where the node has no such child.
+    key_at: [u8; 2],
+}
+
+/// [`Links`] for each value of the low four bits of a record's flags.
+const LINKS: [Links; 16] = {
+    let mut table = [Links {
+        merk_fixed: 0,
+        len: 0,
+        key_at: [0; 2],
+    }; 16];
+    let mut bits = 0;
+    while bits < 16 {
+        let forms = [bits as u8 & LINK_BITS, bits as u8 >> RIGHT_SHIFT];
+        if forms[0] <= LINK_AWAY && forms[1] <= LINK_AWAY {
+            let mut links = Links {
+                merk_fixed: 2 + 1 + 64,
+                len: 0,
+                key_at: [0; 2],
+            };
+            let mut side = 0;
+            while side < 2 {
+                if forms[side] != LINK_NONE {
+                    links.merk_fixed += 35 + 1;
+                    links.key_at[side] = links.len + place_bytes(forms[side]) as u8 + 1;
+                    links.len += place_bytes(forms[side]) as u8 + 1 + 1 + 32;
+                }
+                side += 1;
+            }
+            table[bits] = links;
+        }
+        bits += 1;
+    }
+    table
+};
+
+/// Where the links of a record begin, their forms, and how many bytes the
+/// heights of each take.
+#[derive(Clone, Copy)]
+struct Shape {
+    links_at: usize,
+    forms: [u8; 2],
+    heights_len: usize,
+}
+
+impl Shape {
+    /// The bytes of a link before its aggregate: place, heights, the
+    /// child's key length, the child's hash.
+    #[inline(always)]
+    const fn link_fixed(&self, form: u8) -> usize {
+        place_bytes(form) + self.heights_len + 1 + 32
+    }
+}
+
+/// Reads the value outside the record whose fields are `bytes`: they are
+/// all that is left of the record.
+#[cold]
+fn read_outside(bytes: &[u8]) -> Result<Value<'static>, Fault> {
+    let mut fields = Fields::new(bytes);
+    let page = PageNumber::decode(*fields.array()?).ok_or(Fault::NoPage)?;
+    let len = fields.varint()?;
+    if len as usize <= INLINE_VALUE_MAX {
+        return Err(Fault::ValueLength);
+    }
+    let kind = ValueKind(*fields.array()?);
+    if !fields.is_empty() {
+        return Err(Fault::Trailing);
+    }
+    Ok(Value::Outside { page, len, kind })
+}
+
+/// The lengths that the length of Merk's own record of a node is made
+/// from, as a record of a spine page has them.
+///
+/// Merk's record is two bytes, each link with 35 bytes, the child's key
+/// and the aggregate, the feature, two hashes of 32 bytes and the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lengths {
+    /// How many children the node links.
+    pub links: usize,
+    /// The lengths of the children's keys together.
+    pub child_keys: usize,
+    /// The lengths of the links' aggregates together.
+    pub aggregates: usize,
+    /// The length of the feature.
+    pub feature: usize,
+    /// The length of the value, wherever the value is.
+    pub value: usize,
+}
+
+impl Lengths {
+    /// The length of Merk's own record of the node: two bytes, each link
+    /// with 35 bytes, the child's key and the aggregate, the feature, two
+    /// hashes and the value.
+    pub const fn merk_record_len(&self) -> u64 {
+        (2 + 35 * self.links + self.child_keys + self.aggregates + self.feature + 64) as u64
+            + self.value as u64
+    }
+}
+
+/// One record of a spine page, read where it lies: its fields are the
+/// page's own bytes.
+///
+/// A field is found and checked when it is asked for, and no other is
+/// looked at: where a field begins follows from the record's first byte
+/// and the lengths that stand before it. [`Self::node`] reads all of the
+/// record and checks that it is in the one form a record has.
+#[derive(Clone, Copy)]
+pub struct SpineRecord<'a> {
+    /// The record's bytes: at least its flags, key length and identity.
+    body: &'a [u8],
+    own: PageNumber,
+    slot: Slot,
+}
+
+impl<'a> SpineRecord<'a> {
+    #[cold]
+    fn fail(&self, fault: Fault) -> Error {
+        Error::Record {
+            at: self.slot.encode(),
+            fault,
+        }
+    }
+
+    #[inline(always)]
+    fn flags(&self) -> u8 {
+        self.body[0]
+    }
+
+    #[inline(always)]
+    fn explicit(&self) -> bool {
+        self.flags() & FEATURES != 0
+    }
+
+    #[inline(always)]
+    fn shape(&self) -> Result<Shape, Fault> {
+        let flags = self.flags();
+        let links_at = HEAD + usize::from(self.body[1]);
+        let forms = [flags & LINK_BITS, (flags >> RIGHT_SHIFT) & LINK_BITS];
+        if forms[0] > LINK_AWAY || forms[1] > LINK_AWAY {
+            return self.other_shape(links_at);
+        }
+        Ok(Shape {
+            links_at,
+            forms,
+            heights_len: 1,
+        })
+    }
+
+    /// The shape of a record whose flags name no form for its links: one
+    /// whose heights are written out, with the forms behind the key.
+    #[cold]
+    fn other_shape(&self, at: usize) -> Result<Shape, Fault> {
+        if self.flags() & (LINK_BITS | (LINK_BITS << RIGHT_SHIFT)) != WRITTEN_OUT {
+            return Err(Fault::LinkForm);
+        }
+        let &forms = self.body.get(at).ok_or(Fault::Cut)?;
+        let forms = [forms & LINK_BITS, forms >> RIGHT_SHIFT];
+        if forms[0] > LINK_AWAY || forms[1] > LINK_AWAY {
+            return Err(Fault::LinkForm);
+        }
+        Ok(Shape {
+            links_at: at + 1,
+            forms,
+            heights_len: 2,
+        })
+    }
+
+    /// Where the link of the form `form` that begins at `at` ends. Only
+    /// the length of its aggregate is read, where the record writes its
+    /// aggregates out.
+    #[inline(always)]
+    fn link_end(&self, shape: &Shape, at: usize, form: u8) -> Result<usize, Fault> {
+        if form == LINK_NONE {
+            return Ok(at);
+        }
+        let end = at + shape.link_fixed(form);
+        if !self.explicit() {
+            return Ok(end);
+        }
+        let &len = self.body.get(end).ok_or(Fault::Cut)?;
+        Ok(end + 1 + usize::from(len))
+    }
+
+    /// Where the feature begins: behind the links.
+    #[inline(always)]
+    fn feature_at(&self, shape: &Shape) -> Result<usize, Fault> {
+        let right = self.link_end(shape, shape.links_at, shape.forms[0])?;
+        self.link_end(shape, right, shape.forms[1])
+    }
+
+    /// Where the value hash begins: behind the feature.
+    #[inline]
+    fn value_hash_at(&self, shape: &Shape) -> Result<usize, Fault> {
+        let at = self.feature_at(shape)?;
+        if !self.explicit() {
+            return Ok(at);
+        }
+        let &len = self.body.get(at).ok_or(Fault::Cut)?;
+        Ok(at + 1 + usize::from(len))
+    }
+
+    /// Where the hosting begins: behind the value hash.
+    #[inline]
+    fn hosting_at(&self, shape: &Shape) -> Result<usize, Fault> {
+        let at = self.value_hash_at(shape)?;
+        Ok(at
+            + if self.flags() & NO_VALUE_HASH == 0 {
+                32
+            } else {
+                0
+            })
+    }
+
+    /// Where the value begins: behind the hosting.
+    #[inline]
+    fn value_at(&self, shape: &Shape) -> Result<usize, Fault> {
+        let at = self.hosting_at(shape)?;
+        if self.flags() & HOSTING == 0 {
+            return Ok(at);
+        }
+        Ok(at + hosting_len(self.body.get(at..).ok_or(Fault::Cut)?, self.own)?)
+    }
+
+    /// The place that the link of the form `form` at `at` names.
+    #[inline(always)]
+    fn place(&self, at: usize, form: u8) -> Result<Option<NodePlace>, Fault> {
+        let (page, slot_at) = match form {
+            LINK_NONE => return Ok(None),
+            LINK_HERE => (self.own, at),
+            _ => {
+                let page = self.body.get(at..at + 4).ok_or(Fault::Cut)?;
+                let page = u32::from_le_bytes([page[0], page[1], page[2], page[3]]);
+                (PageNumber::new(page).ok_or(Fault::NoPage)?, at + 4)
+            }
+        };
+        let &slot = self.body.get(slot_at).ok_or(Fault::Cut)?;
+        let slot = Slot::decode(slot).ok_or(Fault::NoSlot)?;
+        Ok(Some(NodePlace::new(page, slot)))
+    }
+
+    fn link(&self, shape: &Shape, at: usize, form: u8) -> Result<Option<Link<'a>>, Fault> {
+        let Some(child) = self.place(at, form)? else {
+            return Ok(None);
+        };
+        let end = self.link_end(shape, at, form)?;
+        let link = (self.body.get(at + place_bytes(form)..end)).ok_or(Fault::Cut)?;
+        let (heights, rest) = link.split_at_checked(shape.heights_len).ok_or(Fault::Cut)?;
+        let heights = match *heights {
+            [byte] => Heights::of_short(byte).ok_or(Fault::Heights)?,
+            [left, right] => Heights { left, right },
+            _ => return Err(Fault::Heights),
+        };
+        let (&key_len, rest) = rest.split_first().ok_or(Fault::Cut)?;
+        let (hash, rest) = rest.split_first_chunk().ok_or(Fault::Cut)?;
+        Ok(Some(Link {
+            child,
+            heights,
+            key_len,
+            hash,
+            aggregate: match self.explicit() {
+                true => rest.get(1..).ok_or(Fault::Cut)?,
+                false => SHORT_FEATURE,
+            },
+        }))
+    }
+
+    /// The node's identity.
+    #[inline]
+    pub fn identity(&self) -> Result<Identity, Error> {
+        let b = &self.body[2..HEAD];
+        match Identity::decode([b[0], b[1], b[2], b[3], b[4]]) {
+            Some(identity) => Ok(identity),
+            None => Err(self.fail(Fault::NoIdentity)),
+        }
+    }
+
+    /// The node's key.
+    #[inline]
+    pub fn key(&self) -> Result<&'a [u8], Error> {
+        match self.body.get(HEAD..HEAD + usize::from(self.body[1])) {
+            Some(key) => Ok(key),
+            None => Err(self.fail(Fault::Cut)),
+        }
+    }
+
+    /// The place of the left child's record, or `None` where the node has
+    /// no left child.
+    #[inline]
+    pub fn left_child(&self) -> Result<Option<NodePlace>, Error> {
+        let place = match self.shape() {
+            Ok(shape) => self.place(shape.links_at, shape.forms[0]),
+            Err(fault) => Err(fault),
+        };
+        place.map_err(|fault| self.fail(fault))
+    }
+
+    /// The place of the right child's record, or `None` where the node has
+    /// no right child.
+    #[inline]
+    pub fn right_child(&self) -> Result<Option<NodePlace>, Error> {
+        let place = (|| {
+            let shape = self.shape()?;
+            let at = self.link_end(&shape, shape.links_at, shape.forms[0])?;
+            self.place(at, shape.forms[1])
+        })();
+        place.map_err(|fault| self.fail(fault))
+    }
+
+    /// The link to the left child.
+    pub fn left(&self) -> Result<Option<Link<'a>>, Error> {
+        (self.shape())
+            .and_then(|shape| self.link(&shape, shape.links_at, shape.forms[0]))
+            .map_err(|fault| self.fail(fault))
+    }
+
+    /// The link to the right child.
+    pub fn right(&self) -> Result<Option<Link<'a>>, Error> {
+        (|| {
+            let shape = self.shape()?;
+            let at = self.link_end(&shape, shape.links_at, shape.forms[0])?;
+            self.link(&shape, at, shape.forms[1])
+        })()
+        .map_err(|fault| self.fail(fault))
+    }
+
+    /// The node's feature with its aggregate, in Merk's own bytes.
+    pub fn feature(&self) -> Result<&'a [u8], Error> {
+        (|| {
+            if !self.explicit() {
+                return Ok(SHORT_FEATURE);
+            }
+            let shape = self.shape()?;
+            let (at, end) = (self.feature_at(&shape)?, self.value_hash_at(&shape)?);
+            self.body.get(at + 1..end).ok_or(Fault::Cut)
+        })()
+        .map_err(|fault| self.fail(fault))
+    }
+
+    /// The hash of the value, or `None` where it is not kept.
+    pub fn value_hash(&self) -> Result<Option<&'a Hash>, Error> {
+        (|| {
+            if self.flags() & NO_VALUE_HASH != 0 {
+                return Ok(None);
+            }
+            let at = self.value_hash_at(&self.shape()?)?;
+            let rest = self.body.get(at..).ok_or(Fault::Cut)?;
+            rest.first_chunk().map(Some).ok_or(Fault::Cut)
+        })()
+        .map_err(|fault| self.fail(fault))
+    }
+
+    /// What hangs under the node.
+    pub fn hosting(&self) -> Result<Hosting<'a>, Error> {
+        (|| {
+            if self.flags() & HOSTING == 0 {
+                return Ok(Hosting::Nothing);
+            }
+            let shape = self.shape()?;
+            let (at, end) = (self.hosting_at(&shape)?, self.value_at(&shape)?);
+            let (&first, bytes) = (self.body.get(at..end))
+                .and_then(|hosting| hosting.split_first())
+                .ok_or(Fault::Cut)?;
+            if first == HANGS {
+                return Ok(Hosting::Under);
+            }
+            // Read through once, so that reading a Merk of the list cannot
+            // fail.
+            read_hosted(first, bytes, self.own, |_, _| ())?;
+            Ok(Hosting::Merks(HostedMerks(Hosted::Read {
+                first,
+                bytes,
+                own: self.own,
+            })))
+        })()
+        .map_err(|fault| self.fail(fault))
+    }
+
+    /// The value.
+    pub fn value(&self) -> Result<Value<'a>, Error> {
+        (|| {
+            let at = self.value_at(&self.shape()?)?;
+            let rest = self.body.get(at..).ok_or(Fault::Cut)?;
+            if self.flags() & VALUE_OUTSIDE == 0 {
+                if rest.len() > INLINE_VALUE_MAX {
+                    return Err(Fault::ValueLength);
+                }
+                return Ok(Value::Inline(rest));
+            }
+            read_outside(rest)
+        })()
+        .map_err(|fault| self.fail(fault))
+    }
+
+    fn read_lengths(&self) -> Result<Lengths, Fault> {
+        let shape = self.shape()?;
+        let (flags, explicit) = (self.flags(), self.explicit());
+        let (mut links, mut child_keys, mut aggregates) = (0, 0, 0);
+        let mut at = shape.links_at;
+        for form in shape.forms {
+            if form == LINK_NONE {
+                continue;
+            }
+            // The child's key length stands before its hash.
+            let end = at + shape.link_fixed(form);
+            let &key_len = self.body.get(end - 33).ok_or(Fault::Cut)?;
+            links += 1;
+            child_keys += usize::from(key_len);
+            at = end;
+            if explicit {
+                let &len = self.body.get(at).ok_or(Fault::Cut)?;
+                aggregates += usize::from(len);
+                at += 1 + usize::from(len);
+            } else {
+                aggregates += 1;
+            }
+        }
+        let mut feature = 1;
+        if explicit {
+            let &len = self.body.get(at).ok_or(Fault::Cut)?;
+            feature = usize::from(len);
+            at += 1 + feature;
+        }
+        if flags & NO_VALUE_HASH == 0 {
+            at += 32;
+        }
+        if flags & HOSTING != 0 {
+            at += hosting_len(self.body.get(at..).ok_or(Fault::Cut)?, self.own)?;
+        }
+        let value = if flags & VALUE_OUTSIDE == 0 {
+            self.body.len().checked_sub(at).ok_or(Fault::Cut)?
+        } else {
+            read_outside(self.body.get(at..).ok_or(Fault::Cut)?)?.len()
+        };
+        Ok(Lengths {
+            links,
+            child_keys,
+            aggregates,
+            feature,
+            value,
+        })
+    }
+
+    /// The lengths that the length of Merk's record of the node is made
+    /// from. It reads the lengths and passes over what they are of.
+    pub fn lengths(&self) -> Result<Lengths, Error> {
+        match self.read_lengths() {
+            Ok(lengths) => Ok(lengths),
+            Err(fault) => Err(self.fail(fault)),
+        }
+    }
+
+    /// The length of Merk's own record of the node, which is what a fetch
+    /// of the node is charged: two bytes, each link with 35 bytes, the
+    /// child's key and the aggregate, the feature, two hashes and the
+    /// value.
+    ///
+    /// A record whose flags say that nothing is written out and that the
+    /// value lies in it gives the length from its first byte, the two
+    /// lengths of the children's keys and its own length.
+    #[inline(always)]
+    pub fn merk_record_len(&self) -> Result<u64, Error> {
+        match self.plain_merk_record_len() {
+            Some(len) => Ok(len),
+            None => self.other_merk_record_len(),
+        }
+    }
+
+    /// [`Self::merk_record_len`] of a record that writes nothing out,
+    /// holds its value and hosts at most one Merk, or `None` for any other
+    /// record and for one that is cut.
+    #[inline(always)]
+    fn plain_merk_record_len(&self) -> Option<u64> {
+        let body = self.body;
+        let &[flags, key_len] = body.first_chunk()?;
+        let links = LINKS[usize::from(flags & (LINK_BITS | (LINK_BITS << RIGHT_SHIFT)))];
+        if flags & (FEATURES | VALUE_OUTSIDE) != 0 || links.merk_fixed == 0 {
+            return None;
+        }
+        let links_at = HEAD + usize::from(key_len);
+        let mut len = usize::from(links.merk_fixed);
+        if links.key_at[0] != 0 {
+            len += usize::from(*body.get(links_at + usize::from(links.key_at[0]))?);
+        }
+        if links.key_at[1] != 0 {
+            len += usize::from(*body.get(links_at + usize::from(links.key_at[1]))?);
+        }
+        let mut at = links_at + usize::from(links.len);
+        if flags & NO_VALUE_HASH == 0 {
+            at += 32;
+        }
+        if flags & HOSTING != 0 {
+            let &first = body.get(at)?;
+            if first & (HOSTED_COUNT | HANGS) != 1 {
+                return None;
+            }
+            let root = (first >> FIRST_SHIFT) & (MERK_ROOT | MERK_AWAY);
+            match ONE_MERK[usize::from(root)] {
+                0 => return None,
+                hosting => at += usize::from(hosting),
+            }
+        }
+        Some((len + body.len().checked_sub(at)?) as u64)
+    }
+
+    /// [`Self::merk_record_len`] of any record: from each of its lengths.
+    #[cold]
+    fn other_merk_record_len(&self) -> Result<u64, Error> {
+        let lengths = self.lengths()?;
+        Ok(lengths.merk_record_len())
+    }
+
+    /// Checks that the record is in the one form a record has, beyond what
+    /// reading each of its fields checks.
+    fn check(&self, node: &Node<'a>) -> Result<(), Fault> {
+        let shape = self.shape()?;
+        // The heights are written out only where one pair has no one byte.
+        if shape.heights_len == 2 && node.heights_len() == 1 {
+            return Err(Fault::Heights);
+        }
+        // A link in the form for another page names another page.
+        for (link, form) in [node.left, node.right].iter().zip(shape.forms) {
+            if form == LINK_AWAY && link.is_some_and(|link| link.child.page() == self.own) {
+                return Err(Fault::OwnPage);
+            }
+        }
+        if self.explicit() && node.short_features() {
+            return Err(Fault::Features);
+        }
+        if let Hosting::Merks(merks) = node.hosting {
+            let Hosted::Read { first, bytes, .. } = merks.0 else {
+                return Ok(());
+            };
+            // A root in the form for another page names another page.
+            let mut fields = Fields::new(bytes);
+            for position in 0..merks.len() {
+                let flags = match position {
+                    0 => (first >> FIRST_SHIFT) & MERK_BITS,
+                    _ => fields.byte()?,
+                };
+                let merk = HostedMerk::read(&mut fields, flags, self.own)?;
+                if flags & MERK_AWAY != 0 && merk.root.is_some_and(|root| root.page() == self.own) {
+                    return Err(Fault::OwnPage);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// All of the record as the node a builder is given, checked to be in
+    /// the one form a record has.
+    pub fn node(&self) -> Result<Node<'a>, Error> {
+        // A value hash is left out only of a record that holds its value.
+        if self.flags() & NO_VALUE_HASH != 0 && self.flags() & VALUE_OUTSIDE != 0 {
+            return Err(self.fail(Fault::ValueHash));
+        }
+        let node = Node {
+            identity: self.identity()?,
+            key: self.key()?,
+            left: self.left()?,
+            right: self.right()?,
+            feature: self.feature()?,
+            value_hash: self.value_hash()?,
+            hosting: self.hosting()?,
+            value: self.value()?,
+        };
+        match self.check(&node) {
+            Ok(()) => Ok(node),
+            Err(fault) => Err(self.fail(fault)),
+        }
+    }
+}
+
+impl std::fmt::Debug for SpineRecord<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.node() {
+            Ok(node) => node.fmt(f),
+            Err(error) => error.fmt(f),
+        }
     }
 }
 
@@ -698,10 +1280,7 @@ impl Slots {
     }
 
     fn is_within(&self, other: &Self) -> bool {
-        self.0
-            .iter()
-            .zip(other.0)
-            .all(|(mine, theirs)| mine & !theirs == 0)
+        (self.0.iter().zip(other.0)).all(|(mine, theirs)| mine & !theirs == 0)
     }
 }
 
@@ -722,6 +1301,7 @@ pub enum Found {
 #[derive(Debug, Clone, Copy)]
 pub struct SpinePage<'a> {
     image: &'a Image,
+    number: PageNumber,
 }
 
 impl<'a> SpinePage<'a> {
@@ -732,34 +1312,53 @@ impl<'a> SpinePage<'a> {
     /// number: nothing that depends on how many records the page holds. A
     /// record is checked when it is read.
     pub fn open(bytes: &'a [u8], number: PageNumber, place: Place) -> Result<Self, Error> {
-        let image = verified_as(bytes, place, PageKind::Spine)?;
+        let page = Self::from_opened(verified(bytes, place)?)?;
+        expect_number(page.number().get(), number.get())?;
+        Ok(page)
+    }
+
+    /// Takes an image that [`Self::open`] took before, as a pool holds it:
+    /// the checksum is not made again.
+    ///
+    /// Checks the kind and that the page has a slot and a number. Given
+    /// any other bytes it answers with an error, or with a page whose
+    /// records are checked as they are read, like any page's.
+    #[inline]
+    pub fn from_opened(image: &'a Image) -> Result<Self, Error> {
+        expect_kind(image, PageKind::Spine)?;
         if image[1] == 0 {
             return Err(Error::Page(Fault::Empty));
         }
-        expect_number(u32_at(image, 2), number.get())?;
-        Ok(Self { image })
+        let Some(number) = PageNumber::new(u32_at(image, 2)) else {
+            return Err(Error::Page(Fault::NoPage));
+        };
+        Ok(Self { image, number })
     }
 
     /// The page's number.
     pub fn number(&self) -> PageNumber {
-        PageNumber::new(u32_at(self.image, 2)).expect("checked at the open")
+        self.number
     }
 
     /// How many slots the page's directory has, free ones among them.
+    #[inline]
     pub fn slots(&self) -> usize {
         usize::from(self.image[1])
     }
 
+    #[inline]
     fn directory_end(&self) -> usize {
         HEADER + SLOT_ENTRY * self.slots()
     }
 
+    #[inline]
     fn offset(&self, index: usize) -> usize {
         usize::from(u16_at(self.image, HEADER + SLOT_ENTRY * index))
     }
 
     /// The bytes of the record in `slot`, or `None` where the slot is free
     /// or the page has no such slot.
+    #[inline]
     fn body(&self, slot: Slot) -> Result<Option<&'a [u8]>, Error> {
         let index = slot.index();
         if index >= self.slots() {
@@ -771,78 +1370,81 @@ impl<'a> SpinePage<'a> {
         }
         // The record before it in the page is that of the nearest used slot
         // below; the first record ends where the checksum begins.
-        let end = (0..index)
-            .rev()
-            .map(|below| self.offset(below))
-            .find(|&offset| offset != 0)
-            .unwrap_or(BODY_END);
-        if start < self.directory_end() || start >= end || end > BODY_END {
-            return Err(Error::Record {
+        let mut end = BODY_END;
+        let mut below = index;
+        while below > 0 {
+            below -= 1;
+            let offset = self.offset(below);
+            if offset != 0 {
+                end = offset;
+                break;
+            }
+        }
+        // A record begins behind the directory and before its end, which is
+        // at most where the checksum begins.
+        match self.image[..BODY_END].get(start..end) {
+            Some(body) if start >= self.directory_end() && !body.is_empty() => Ok(Some(body)),
+            _ => Err(Error::Record {
                 at: slot.encode(),
                 fault: Fault::Offset,
-            });
+            }),
         }
-        Ok(Some(&self.image[start..end]))
     }
 
-    /// The node in `slot`, or `None` where the slot is free or the page has
-    /// no such slot.
+    /// The record in `slot`, or `None` where the slot is free or the page
+    /// has no such slot.
     ///
-    /// The node's key, hashes, feature and value are the page's own bytes.
-    pub fn node(&self, slot: Slot) -> Result<Option<Node<'a>>, Error> {
-        let Some(body) = self.body(slot)? else {
-            return Ok(None);
-        };
-        Node::read(body, self.number())
-            .map(Some)
-            .map_err(|fault| Error::Record {
+    /// Nothing of the record is read yet but where it lies: each field is
+    /// found and checked when it is asked for, in the page's own bytes.
+    #[inline]
+    pub fn record(&self, slot: Slot) -> Result<Option<SpineRecord<'a>>, Error> {
+        match self.body(slot) {
+            Ok(Some(body)) if body.len() >= HEAD => Ok(Some(SpineRecord {
+                body,
+                own: self.number,
+                slot,
+            })),
+            Ok(Some(_)) => Err(Error::Record {
                 at: slot.encode(),
-                fault,
-            })
+                fault: Fault::Cut,
+            }),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The node in `slot` with all its fields, checked to be in the one
+    /// form a record has, or `None` where the slot is free or the page has
+    /// no such slot.
+    pub fn node(&self, slot: Slot) -> Result<Option<Node<'a>>, Error> {
+        self.record(slot)?.map(|record| record.node()).transpose()
     }
 
     /// Goes from the record in `from` towards `key`, by the links that stay
     /// in this page, and says where the way ended.
     ///
-    /// It reads of each record it passes the key and the link it follows.
+    /// It reads of each record it passes the key and the place of the
+    /// child on the key's side.
     pub fn find(&self, from: Slot, key: &[u8]) -> Result<Found, Error> {
-        let own = self.number();
         let mut slot = from;
         // A way that passes more records than the page has slots goes round.
         for _ in 0..=self.slots() {
-            let fail = |fault| Error::Record {
-                at: slot.encode(),
-                fault,
+            let Some(record) = self.record(slot)? else {
+                return Err(Error::Record {
+                    at: slot.encode(),
+                    fault: Fault::NoRecord,
+                });
             };
-            let body = self.body(slot)?.ok_or(fail(Fault::NoRecord))?;
-            let mut fields = Fields::new(body);
-            let step = (|| {
-                let flags = fields.byte()?;
-                let key_len = fields.byte()?;
-                fields.skip(Identity::ENCODED_LEN)?;
-                let here = fields.take(usize::from(key_len))?;
-                let explicit = flags & FEATURES != 0;
-                let (left, right) = (flags & LINK_BITS, (flags >> RIGHT_SHIFT) & LINK_BITS);
-                let form = match key.cmp(here) {
-                    std::cmp::Ordering::Equal => return Ok(Found::Here(slot)),
-                    std::cmp::Ordering::Less => left,
-                    std::cmp::Ordering::Greater => {
-                        // The right link lies behind the left one.
-                        Link::read(&mut fields, left, explicit, own)?;
-                        right
-                    }
-                };
-                Ok(match form {
-                    LINK_NONE => Found::Nowhere(slot),
-                    LINK_HERE => Found::Here(read_place(&mut fields, false, own)?.slot()),
-                    LINK_AWAY => Found::Elsewhere(read_place(&mut fields, true, own)?),
-                    _ => return Err(Fault::LinkForm),
-                })
-            })()
-            .map_err(fail)?;
-            match step {
-                Found::Here(next) if next != slot => slot = next,
-                end => return Ok(end),
+            let child = match key.cmp(record.key()?) {
+                std::cmp::Ordering::Equal => return Ok(Found::Here(slot)),
+                std::cmp::Ordering::Less => record.left_child()?,
+                std::cmp::Ordering::Greater => record.right_child()?,
+            };
+            match child {
+                None => return Ok(Found::Nowhere(slot)),
+                Some(child) if child.page() != self.number => return Ok(Found::Elsewhere(child)),
+                Some(child) if child.slot() == slot => return Ok(Found::Here(slot)),
+                Some(child) => slot = child.slot(),
             }
         }
         Err(Error::Page(Fault::Cycle))
@@ -865,19 +1467,18 @@ impl<'a> SpinePage<'a> {
     /// unused byte is zero, and every link and root that stays in the page
     /// names a slot that holds another record.
     pub fn check(&self) -> Result<(), Error> {
-        let (slots, own) = (self.slots(), self.number());
+        let (slots, own) = (self.slots(), self.number);
         if self.offset(slots - 1) == 0 {
             return Err(Error::Page(Fault::FreeLastSlot));
         }
         let (mut used, mut named) = (Slots::default(), Slots::default());
         let mut low = BODY_END;
-        for (index, slot) in (0..slots).filter_map(Slot::new).enumerate() {
-            debug_assert_eq!(index, slot.index());
+        for slot in (0..slots).filter_map(Slot::new) {
             let Some(node) = self.node(slot)? else {
                 continue;
             };
             used.insert(slot);
-            low = self.offset(index);
+            low = self.offset(slot.index());
             for target in node.places_here(own) {
                 if target == slot {
                     return Err(Error::Record {

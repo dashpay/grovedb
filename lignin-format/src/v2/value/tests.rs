@@ -936,3 +936,43 @@ fn random_entries_never_panic_and_what_reads_writes_back() {
     }
     assert!(read > 1000, "{read} random entries were entries");
 }
+
+#[test]
+fn an_image_that_was_opened_is_taken_again_without_its_checksum() {
+    let (own, here) = (number(7), place(1, 5));
+    let entry = Owned::whole(1, b"k", &[1; 200]);
+    let mut builder = ValueBuilder::own(own, Some(number(8)), None).expect("a page");
+    builder.push(&entry.entry()).expect("fits");
+    let mut image = builder.finish(here).expect("a page");
+    image[BODY_END] ^= 1;
+    assert!(ValuePage::open(&image, own, here).is_err());
+    let page = ValuePage::from_opened(&image).expect("the page");
+    assert_eq!(page.number(), own);
+    assert_eq!(page.find(entry.identity), Ok(Some((0, entry.entry()))));
+    let mut other = image;
+    other[2..6].fill(0);
+    assert_eq!(
+        ValuePage::from_opened(&other).map(|_| ()),
+        Err(Error::Page(Fault::NoPage))
+    );
+    other = image;
+    other[6..10].copy_from_slice(&own.encode());
+    assert_eq!(
+        ValuePage::from_opened(&other).map(|_| ()),
+        Err(Error::Page(Fault::SelfLink))
+    );
+    let mut rng = SplitMix64::new(0x0BF);
+    for round in 0..2000 {
+        let mut bytes: Image = rng.bytes(PAGE_SIZE).try_into().expect("a page");
+        bytes[0] = [PageKind::ValueOwn, PageKind::ValueShared][round % 2].code();
+        let Ok(page) = ValuePage::from_opened(&bytes) else {
+            continue;
+        };
+        for position in 0..=page.count() {
+            let _ = page.entry(position);
+        }
+        let _ = page.find(Identity::MIN);
+        let _ = page.check();
+        let _ = (page.next(), page.before());
+    }
+}

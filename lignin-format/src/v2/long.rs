@@ -8,8 +8,8 @@ use super::{
     error::{Error, Fault},
     ids::{PageNumber, Place},
     page::{
-        expect_number, expect_zeros, seal, u16_at, u32_at, verified_as, Image, PageKind, BODY_END,
-        PAGE_SIZE,
+        expect_kind, expect_number, expect_zeros, seal, u16_at, u32_at, verified, Image, PageKind,
+        BODY_END, PAGE_SIZE,
     },
 };
 
@@ -168,13 +168,20 @@ impl<'a> LongPage<'a> {
     /// Takes `bytes` as the long page with the number `number` that was
     /// read from `place`.
     pub fn open(bytes: &'a [u8], number: PageNumber, place: Place) -> Result<Self, Error> {
-        let image = verified_as(bytes, place, PageKind::Long)?;
+        let page = Self::from_opened(verified(bytes, place)?)?;
+        expect_number(u32_at(page.image, 3), number.get())?;
+        Ok(page)
+    }
+
+    /// Takes an image that [`Self::open`] took before, as a pool holds it:
+    /// the checksum is not made again. Checks the kind and the length.
+    pub fn from_opened(image: &'a Image) -> Result<Self, Error> {
+        expect_kind(image, PageKind::Long)?;
         match usize::from(u16_at(image, 1)) {
             0 => return Err(Error::Page(Fault::Empty)),
             1..=LONG_ROOM => {}
             _ => return Err(Error::Page(Fault::TooMany)),
         }
-        expect_number(u32_at(image, 3), number.get())?;
         Ok(Self { image })
     }
 
@@ -217,7 +224,16 @@ impl<'a> LongIndexPage<'a> {
     /// Takes `bytes` as the index page with the number `number` that was
     /// read from `place`.
     pub fn open(bytes: &'a [u8], number: PageNumber, place: Place) -> Result<Self, Error> {
-        let image = verified_as(bytes, place, PageKind::LongIndex)?;
+        let page = Self::from_opened(verified(bytes, place)?)?;
+        expect_number(u32_at(page.image, 4), number.get())?;
+        Ok(page)
+    }
+
+    /// Takes an image that [`Self::open`] took before, as a pool holds it:
+    /// the checksum is not made again. Checks the kind, the level and the
+    /// count.
+    pub fn from_opened(image: &'a Image) -> Result<Self, Error> {
+        expect_kind(image, PageKind::LongIndex)?;
         if image[1] == 0 || image[1] > MAX_LEVEL {
             return Err(Error::Page(Fault::Level));
         }
@@ -226,7 +242,6 @@ impl<'a> LongIndexPage<'a> {
             1..=INDEX_ENTRIES => {}
             _ => return Err(Error::Page(Fault::TooMany)),
         }
-        expect_number(u32_at(image, 4), number.get())?;
         Ok(Self { image })
     }
 
@@ -469,6 +484,40 @@ mod tests {
         let padded = with(&|image| image[16] = 1);
         let page = LongIndexPage::open(&padded, own, here).expect("the page opens");
         assert_eq!(page.check(), Err(Error::Page(Fault::Padding)));
+    }
+
+    #[test]
+    fn an_image_that_was_opened_is_taken_again_without_its_checksum() {
+        let (own, here) = (number(9), place(1, 4));
+        let mut image = long_page(own, b"value", here).expect("a page");
+        image[BODY_END] ^= 1;
+        assert!(LongPage::open(&image, own, here).is_err());
+        assert_eq!(
+            LongPage::from_opened(&image).expect("the page").bytes(),
+            b"value"
+        );
+        assert!(LongIndexPage::from_opened(&image).is_err());
+        let mut image = long_index_page(own, 2, &[number(5)], here).expect("a page");
+        image[BODY_END] ^= 1;
+        assert!(LongIndexPage::open(&image, own, here).is_err());
+        let page = LongIndexPage::from_opened(&image).expect("the page");
+        assert_eq!((page.level(), page.pages().len()), (2, 1));
+        assert!(LongPage::from_opened(&image).is_err());
+        let mut rng = SplitMix64::new(0x0C0);
+        for round in 0..2000 {
+            let mut bytes: Image = rng.bytes(PAGE_SIZE).try_into().expect("a page");
+            bytes[0] = [PageKind::Long, PageKind::LongIndex][round % 2].code();
+            bytes[2] &= 0x0F;
+            bytes[3] &= 0x03;
+            if let Ok(page) = LongPage::from_opened(&bytes) {
+                assert!(!page.bytes().is_empty());
+                let _ = page.check();
+            }
+            if let Ok(page) = LongIndexPage::from_opened(&bytes) {
+                let _ = page.pages().iter().count();
+                let _ = page.check();
+            }
+        }
     }
 
     #[test]

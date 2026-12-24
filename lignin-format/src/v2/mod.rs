@@ -19,8 +19,8 @@ pub use ids::{Epoch, Generation, Identity, NodePlace, PageNumber, Place, Slot};
 pub use long::{long_index_page, long_page, LongIndexPage, LongPage, LongShape, PageList};
 pub use page::{kind_at, Hash, Image, PageKind, PAGE_SIZE};
 pub use spine::{
-    Found, Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpineBuilder, SpinePage, Value,
-    ValueKind,
+    Found, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, Node, SpineBuilder, SpinePage,
+    SpineRecord, Value, ValueKind,
 };
 pub use table::{
     table_directory_page, table_page, TableDirectoryPage, TablePage, TablePosition, TABLE_ENTRIES,

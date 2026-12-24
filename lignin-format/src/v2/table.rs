@@ -7,8 +7,8 @@ use super::{
     error::{Error, Fault},
     ids::{PageNumber, Place},
     page::{
-        expect_number, expect_zeros, seal, u16_at, u32_at, verified_as, Image, PageKind, BODY_END,
-        PAGE_SIZE,
+        expect_kind, expect_number, expect_zeros, seal, u16_at, u32_at, verified, Image, PageKind,
+        BODY_END, PAGE_SIZE,
     },
 };
 
@@ -70,7 +70,13 @@ struct Places<'a> {
 
 impl<'a> Places<'a> {
     fn open(bytes: &'a [u8], kind: PageKind, index: u32, place: Place) -> Result<Self, Error> {
-        let image = verified_as(bytes, place, kind)?;
+        let page = Self::from_opened(verified(bytes, place)?, kind)?;
+        expect_number(u32_at(page.image, 4), index)?;
+        Ok(page)
+    }
+
+    fn from_opened(image: &'a Image, kind: PageKind) -> Result<Self, Error> {
+        expect_kind(image, kind)?;
         if image[1] != 0 {
             return Err(Error::Page(Fault::Reserved));
         }
@@ -79,7 +85,6 @@ impl<'a> Places<'a> {
             1..=TABLE_ENTRIES => {}
             _ => return Err(Error::Page(Fault::TooMany)),
         }
-        expect_number(u32_at(image, 4), index)?;
         Ok(Self { image })
     }
 
@@ -149,6 +154,13 @@ macro_rules! places_reader {
             /// and the index. A place is checked when it is read.
             pub fn open(bytes: &'a [u8], index: u32, place: Place) -> Result<Self, Error> {
                 Places::open(bytes, $kind, index, place).map(Self)
+            }
+
+            /// Takes an image that [`Self::open`] took before, as a pool
+            /// holds it: the checksum is not made again. Checks the kind
+            /// and the count.
+            pub fn from_opened(image: &'a Image) -> Result<Self, Error> {
+                Places::from_opened(image, $kind).map(Self)
             }
 
             /// The page's index.
@@ -419,6 +431,23 @@ mod tests {
         let padded = with(&|image| image[20] = 1);
         let page = TablePage::open(&padded, 2, here).expect("the page opens");
         assert_eq!(page.check(), Err(Error::Page(Fault::Padding)));
+    }
+
+    #[test]
+    fn an_image_that_was_opened_is_taken_again_without_its_checksum() {
+        let here = place(1, 6);
+        let places = [Some(place(1, 9)), None, Some(place(2, 3))];
+        let mut image = table_page(2, &places, here).expect("a page");
+        image[BODY_END] ^= 1;
+        assert!(TablePage::open(&image, 2, here).is_err());
+        let page = TablePage::from_opened(&image).expect("the page");
+        assert_eq!((page.index(), page.count()), (2, 3));
+        assert_eq!(page.place(2), Ok(places[2]));
+        assert!(TableDirectoryPage::from_opened(&image).is_err());
+        let mut image = table_directory_page(2, &places, here).expect("a page");
+        image[BODY_END] ^= 1;
+        assert!(TableDirectoryPage::from_opened(&image).is_ok());
+        assert!(TablePage::from_opened(&image).is_err());
     }
 
     #[test]

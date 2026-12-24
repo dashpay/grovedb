@@ -173,33 +173,50 @@ impl<'a> ValueEntry<'a> {
         }
     }
 
-    /// Reads the entry of the form `form` whose bytes are `body`.
+    /// Reads the entry of the form `form` whose bytes are `body`. What
+    /// does not write back to these bytes is not an entry.
+    #[inline]
     fn read(body: &'a [u8], form: u16) -> Result<Self, Fault> {
-        let mut fields = Fields::new(body);
-        let identity = Identity::decode(*fields.array()?).ok_or(Fault::NoIdentity)?;
-        let key_len = fields.byte()?;
-        let key = fields.take(usize::from(key_len))?;
-        let value = if form == 0 {
-            EntryValue::Whole(fields.rest())
-        } else {
-            let len = fields.u32()?;
-            let [low, high] = *fields.array()?;
-            let count = usize::from(u16::from_le_bytes([low, high]));
-            let list = PageList::new(fields.take(count * PageNumber::ENCODED_LEN)?)
-                .expect("whole numbers were taken");
-            EntryValue::Long {
+        let (head, rest) = (body.split_first_chunk::<ENTRY_HEAD>()).ok_or(Fault::Cut)?;
+        let [a, b, c, d, e, key_len] = *head;
+        let identity = Identity::decode([a, b, c, d, e]).ok_or(Fault::NoIdentity)?;
+        let (key, rest) = (rest.split_at_checked(usize::from(key_len))).ok_or(Fault::Cut)?;
+        if form != 0 {
+            return Self::read_long(identity, key, rest, form);
+        }
+        if rest.len() <= INLINE_VALUE_MAX || !is_whole(key.len(), rest.len()) {
+            return Err(Fault::ValueLength);
+        }
+        Ok(Self {
+            identity,
+            key,
+            value: EntryValue::Whole(rest),
+        })
+    }
+
+    /// Reads the entry of a long value behind its key.
+    fn read_long(
+        identity: Identity,
+        key: &'a [u8],
+        rest: &'a [u8],
+        form: u16,
+    ) -> Result<Self, Fault> {
+        let mut fields = Fields::new(rest);
+        let len = fields.u32()?;
+        let [low, high] = *fields.array()?;
+        let count = usize::from(u16::from_le_bytes([low, high]));
+        let list = PageList::new(fields.take(count * PageNumber::ENCODED_LEN)?)
+            .expect("whole numbers were taken");
+        let entry = Self {
+            identity,
+            key,
+            value: EntryValue::Long {
                 len,
                 level: (form - 1) as u8,
                 list,
                 tail: fields.rest(),
-            }
+            },
         };
-        let entry = Self {
-            identity,
-            key,
-            value,
-        };
-        // What does not write back to these bytes is not an entry.
         entry.encoded_len()?;
         Ok(entry)
     }
@@ -220,7 +237,17 @@ impl<'a> ValuePage<'a> {
     /// Checks the length, the checksum with the place, the kind and the
     /// number. An entry is checked when it is read.
     pub fn open(bytes: &'a [u8], number: PageNumber, place: Place) -> Result<Self, Error> {
-        let image = verified(bytes, place)?;
+        let page = Self::from_opened(verified(bytes, place)?)?;
+        expect_number(page.number().get(), number.get())?;
+        Ok(page)
+    }
+
+    /// Takes an image that [`Self::open`] took before, as a pool holds it:
+    /// the checksum is not made again.
+    ///
+    /// Checks the kind, that the page has an entry and a number, and that
+    /// it names itself neither as its next page nor as the one before.
+    pub fn from_opened(image: &'a Image) -> Result<Self, Error> {
         let header = match PageKind::from_code(image[0])? {
             PageKind::ValueOwn => OWN_HEADER,
             PageKind::ValueShared => SHARED_HEADER,
@@ -234,7 +261,9 @@ impl<'a> ValuePage<'a> {
         if image[1] == 0 {
             return Err(Error::Page(Fault::Empty));
         }
-        expect_number(u32_at(image, 2), number.get())?;
+        let Some(number) = PageNumber::new(u32_at(image, 2)) else {
+            return Err(Error::Page(Fault::NoPage));
+        };
         let page = Self { image, header };
         if [page.next(), page.before()].contains(&Some(number)) {
             return Err(Error::Page(Fault::SelfLink));
@@ -244,7 +273,7 @@ impl<'a> ValuePage<'a> {
 
     /// The page's number.
     pub fn number(&self) -> PageNumber {
-        PageNumber::new(u32_at(self.image, 2)).expect("checked at the open")
+        PageNumber::new(u32_at(self.image, 2)).expect("checked when the page was taken")
     }
 
     /// Whether the page holds the values of one Merk, in key order, and no
@@ -346,17 +375,49 @@ impl<'a> ValuePage<'a> {
     /// The entry of the node `identity` with its position, or `None` where
     /// the page has none.
     ///
-    /// It reads the identity of each entry it passes, and the one entry it
-    /// answers with.
+    /// Of each entry it passes it reads where the entry lies and its
+    /// identity, and it reads the whole of the one entry it answers with.
+    #[inline]
     pub fn find(&self, identity: Identity) -> Result<Option<(usize, ValueEntry<'a>)>, Error> {
-        let wanted = identity.encode();
-        for position in 0..self.count() {
-            let (start, _) = self.start(position)?;
-            if self.image[start..].starts_with(&wanted) {
-                return Ok(self.entry(position)?.map(|entry| (position, entry)));
+        const IDENTITY: u64 = (1 << (8 * Identity::ENCODED_LEN)) - 1;
+        let (wanted, low) = (identity.get(), self.directory_end());
+        let (directory, _) = self.image[self.header..low].as_chunks::<DIRECTORY_ENTRY>();
+        let mut end = BODY_END;
+        for (position, field) in directory.iter().enumerate() {
+            let field = u16::from_le_bytes(*field);
+            let start = usize::from(field & OFFSET_BITS);
+            if field & RESERVED_BITS != 0 || start < low || start + ENTRY_HEAD > end {
+                return Err(self.no_entry(position));
             }
+            // An entry is at least an identity and the length of a key and
+            // ends before the checksum: eight bytes from its start lie in
+            // the page, and the first five are its identity.
+            let Some(front) = self.image[start..].first_chunk() else {
+                return Err(self.no_entry(position));
+            };
+            if u64::from_le_bytes(*front) & IDENTITY == wanted {
+                // Where the entry lies was checked as `Self::entry` does.
+                let form = (field >> FORM_SHIFT) & FORM_BITS;
+                return match ValueEntry::read(&self.image[start..end], form) {
+                    Ok(entry) => Ok(Some((position, entry))),
+                    Err(_) => Err(self.no_entry(position)),
+                };
+            }
+            end = start;
         }
         Ok(None)
+    }
+
+    /// Why the entry at `position` is no entry.
+    #[cold]
+    fn no_entry(&self, position: usize) -> Error {
+        match self.entry(position) {
+            Err(error) => error,
+            Ok(_) => Error::Record {
+                at: position as u8,
+                fault: Fault::Cut,
+            },
+        }
     }
 
     /// The entries in the order of the page: for a page of a Merk's own

@@ -48,9 +48,25 @@ pub(crate) struct Owned {
     pub(crate) right: Option<OwnedLink>,
     pub(crate) feature: Vec<u8>,
     pub(crate) value_hash: Option<Hash>,
-    pub(crate) hosting: Hosting,
+    pub(crate) hosting: OwnedHosting,
     pub(crate) value: OwnedValue,
 }
+
+#[derive(Debug, Clone)]
+pub(crate) enum OwnedHosting {
+    Nothing,
+    Under,
+    Merks(Vec<HostedMerk>),
+}
+
+/// A hosted Merk with nothing set.
+const NO_MERK: HostedMerk = HostedMerk {
+    tree_type: 0,
+    generation: Generation::MIN,
+    root: None,
+    unlinked: false,
+    own_value_pages: false,
+};
 
 impl OwnedLink {
     fn link(&self) -> Link<'_> {
@@ -73,7 +89,7 @@ impl Owned {
             right: None,
             feature: SHORT_FEATURE.to_vec(),
             value_hash: Some([0x11; 32]),
-            hosting: Hosting::Nothing,
+            hosting: OwnedHosting::Nothing,
             value: OwnedValue::Inline(value.to_vec()),
         }
     }
@@ -86,7 +102,13 @@ impl Owned {
             right: self.right.as_ref().map(OwnedLink::link),
             feature: &self.feature,
             value_hash: self.value_hash.as_ref(),
-            hosting: self.hosting,
+            hosting: match &self.hosting {
+                OwnedHosting::Nothing => Hosting::Nothing,
+                OwnedHosting::Under => Hosting::Under,
+                OwnedHosting::Merks(merks) => {
+                    Hosting::Merks(HostedMerks::new(merks).expect("one to four"))
+                }
+            },
             value: match &self.value {
                 OwnedValue::Inline(value) => Value::Inline(value),
                 OwnedValue::Outside { page, len, kind } => Value::Outside {
@@ -212,13 +234,12 @@ pub(crate) fn any_node(rng: &mut SplitMix64, own: PageNumber, targets: &[Slot]) 
         feature: aggregate(rng, plain),
         value_hash: (!inline || !one_in(rng, 3)).then(|| hash(rng)),
         hosting: match below(rng, 8) {
-            0 => Hosting::Under,
+            0 => OwnedHosting::Under,
             1..=2 => {
                 let count = 1 + below(rng, MAX_HOSTED as u64) as usize;
-                let merks: Vec<_> = (0..count).map(|_| hosted(rng, own, targets)).collect();
-                Hosting::Merks(HostedMerks::new(&merks).expect("one to four"))
+                OwnedHosting::Merks((0..count).map(|_| hosted(rng, own, targets)).collect())
             }
-            _ => Hosting::Nothing,
+            _ => OwnedHosting::Nothing,
         },
         value,
     }
@@ -278,14 +299,12 @@ fn settle(own: PageNumber, nodes: &mut [(Slot, Owned)]) -> SpineBuilder {
         for link in [&mut node.left, &mut node.right].into_iter().flatten() {
             fix(&mut link.child, *here);
         }
-        if let Hosting::Merks(merks) = &mut node.hosting {
-            let mut list = merks.as_slice().to_vec();
-            for merk in &mut list {
+        if let OwnedHosting::Merks(merks) = &mut node.hosting {
+            for merk in merks {
                 if let Some(root) = &mut merk.root {
                     fix(root, *here);
                 }
             }
-            *merks = HostedMerks::new(&list).expect("one to four");
         }
         builder
             .push(*here, &node.node())
@@ -367,9 +386,10 @@ fn a_record_is_as_long_as_its_fields_say() {
     assert_eq!(node.node().encoded_len(own), Ok(15 + 1 + 1 + 1 + 32));
     // The same link from another page names the page too.
     assert_eq!(node.node().encoded_len(number(8)), Ok(15 + 5 + 1 + 1 + 32));
-    // Heights that differ by more than one take two bytes more.
+    // Heights that differ by more than one are written out: a byte for
+    // the forms of the links, and two bytes of heights in each link.
     node.left.as_mut().expect("a link").heights = Heights { left: 9, right: 1 };
-    assert_eq!(node.node().encoded_len(own), Ok(15 + 1 + 3 + 1 + 32));
+    assert_eq!(node.node().encoded_len(own), Ok(15 + 1 + (1 + 2 + 1 + 32)));
     node.left.as_mut().expect("a link").heights = Heights { left: 2, right: 1 };
     // A feature that is not the one byte zero brings a length byte for
     // itself and for every aggregate.
@@ -394,21 +414,18 @@ fn a_record_is_as_long_as_its_fields_say() {
     assert!(!node.node().value.is_empty());
     assert!(Value::Inline(&[]).is_empty());
     // Hosting: one byte, the tree type, the generation, the root's slot.
-    node.hosting = Hosting::Merks(
-        HostedMerks::new(&[HostedMerk {
-            tree_type: 2,
-            generation: Generation::MIN,
-            root: Some(at(7, 4)),
-            unlinked: false,
-            own_value_pages: false,
-        }])
-        .expect("one"),
-    );
+    node.hosting = OwnedHosting::Merks(vec![HostedMerk {
+        tree_type: 2,
+        generation: Generation::MIN,
+        root: Some(at(7, 4)),
+        unlinked: false,
+        own_value_pages: false,
+    }]);
     assert_eq!(
         node.node().encoded_len(own),
         Ok(2 + 5 + 3 + 35 + 32 + (1 + 1 + 5 + 1) + 4 + 2 + KIND_LEN)
     );
-    node.hosting = Hosting::Under;
+    node.hosting = OwnedHosting::Under;
     assert_eq!(
         node.node().encoded_len(own),
         Ok(2 + 5 + 3 + 35 + 32 + 1 + 4 + 2 + KIND_LEN)
@@ -489,55 +506,111 @@ fn the_bytes_of_a_small_page() {
 }
 
 #[test]
-fn heights_have_one_form() {
+fn heights_that_differ_by_at_most_one_are_one_byte() {
+    let mut short = 0;
     for left in 0..=u8::MAX {
         for right in 0..=u8::MAX {
             let heights = Heights { left, right };
-            let mut out = [0u8; 3];
-            let len = heights.write(&mut out);
-            assert_eq!(len, heights.encoded_len());
             let close = left.abs_diff(right) <= 1 && left.max(right) <= 63;
-            assert_eq!(len, if close { 1 } else { 3 }, "{left} and {right}");
-            let mut fields = Fields::new(&out[..len]);
-            assert_eq!(Heights::read(&mut fields), Ok(heights));
-            assert!(fields.is_empty());
-        }
-    }
-    // Every first byte either is the heights it writes back to, or is
-    // refused; the escape is taken only for a pair that has no short form.
-    for byte in 0..=u8::MAX {
-        for tail in [[0u8, 0], [5, 5], [5, 4], [64, 64], [9, 200]] {
-            let bytes = [byte, tail[0], tail[1]];
-            let mut fields = Fields::new(&bytes);
-            match Heights::read(&mut fields) {
-                Ok(heights) => {
-                    let read = 3 - fields.rest().len();
-                    let mut out = [0u8; 3];
-                    assert_eq!(heights.write(&mut out), read);
-                    assert_eq!(out[..read], bytes[..read]);
+            match heights.short() {
+                Some(byte) => {
+                    assert!(close, "{left} and {right}");
+                    assert_eq!(Heights::of_short(byte), Some(heights));
+                    short += 1;
                 }
-                Err(fault) => assert_eq!(fault, Fault::Heights),
+                None => assert!(!close, "{left} and {right}"),
             }
         }
     }
-    assert_eq!(
-        Heights::read(&mut Fields::new(&[0b01])),
-        Err(Fault::Heights)
-    );
-    assert_eq!(
-        Heights::read(&mut Fields::new(&[0b10])),
-        Err(Fault::Heights)
-    );
-    assert_eq!(
-        Heights::read(&mut Fields::new(&[0b111, 9, 1])),
-        Err(Fault::Heights)
-    );
-    assert_eq!(
-        Heights::read(&mut Fields::new(&[3, 5, 5])),
-        Err(Fault::Heights)
-    );
-    assert_eq!(Heights::read(&mut Fields::new(&[3, 5])), Err(Fault::Cut));
-    assert_eq!(Heights::read(&mut Fields::new(&[])), Err(Fault::Cut));
+    // 64 equal pairs, and 63 of each that differ by one.
+    assert_eq!(short, 64 + 2 * 63);
+    // Every byte is the heights it is written from, or none.
+    let mut read = 0;
+    for byte in 0..=u8::MAX {
+        if let Some(heights) = Heights::of_short(byte) {
+            assert_eq!(heights.short(), Some(byte));
+            read += 1;
+        }
+    }
+    assert_eq!(read, short);
+    for none in [0b01, 0b10, 0b11, 0b111, 0xFF] {
+        assert_eq!(Heights::of_short(none), None);
+    }
+}
+
+#[test]
+fn heights_that_one_byte_cannot_say_are_written_out_for_the_whole_record() {
+    let own = number(7);
+    let link = |child, left, right| OwnedLink {
+        child,
+        heights: Heights { left, right },
+        key_len: 4,
+        hash: [6; 32],
+        aggregate: SHORT_FEATURE.to_vec(),
+    };
+    let mut node = Owned::leaf(1, b"key", b"value");
+    node.left = Some(link(at(7, 1), 3, 3));
+    node.right = Some(link(at(9, 2), 3, 2));
+    let short = encoded(&node, own);
+    // flags, key length, identity, key; a link here and a link away with
+    // one byte of heights each; value hash; value.
+    assert_eq!(short.len(), 2 + 5 + 3 + (1 + 34) + (5 + 34) + 32 + 5);
+    assert_eq!(short[0] & 0b1111, LINK_HERE | (LINK_AWAY << RIGHT_SHIFT));
+    // One pair that has no one byte: the forms move behind the key, and
+    // both links write their heights out.
+    for (left, right) in [(5, 3), (3, 5), (64, 64), (0, 255)] {
+        node.right = Some(link(at(9, 2), left, right));
+        let long = encoded(&node, own);
+        assert_eq!(long.len(), short.len() + 1 + 2, "{left} and {right}");
+        assert_eq!(long[0] & 0b1111, WRITTEN_OUT);
+        assert_eq!(long[10], LINK_HERE | (LINK_AWAY << RIGHT_SHIFT));
+        assert_eq!(long[11..14], [1, 3, 3]);
+        assert_eq!(long[47..54], [9, 0, 0, 0, 2, left, right]);
+        assert_eq!(fault_of(&long), Ok(()));
+        let here = place(1, 1);
+        let leaf = encoded(&Owned::leaf(2, b"c", b""), own);
+        let image = raw_page(own, here, &[Some(&long), Some(&leaf)]);
+        let page = SpinePage::open(&image, own, here).expect("the page");
+        page.check().expect("in its one form");
+        let record = page
+            .record(slot(0))
+            .expect("a record")
+            .expect("in its slot");
+        assert_eq!(record.node(), Ok(node.node()));
+        assert_eq!(record.left_child(), Ok(Some(at(7, 1))));
+        assert_eq!(record.right_child(), Ok(Some(at(9, 2))));
+        assert_eq!(
+            record.lengths(),
+            Ok(Lengths {
+                links: 2,
+                child_keys: 8,
+                aggregates: 2,
+                feature: 1,
+                value: 5
+            })
+        );
+        assert_eq!(page.find(slot(0), b"c"), Ok(Found::Here(slot(1))));
+        assert_eq!(page.find(slot(0), b"a"), Ok(Found::Nowhere(slot(1))));
+        assert_eq!(page.find(slot(0), b"z"), Ok(Found::Elsewhere(at(9, 2))));
+    }
+    // Written out though every pair has one byte: not the one form.
+    node.right = Some(link(at(9, 2), 5, 3));
+    let mut loose = encoded(&node, own);
+    loose[52..54].copy_from_slice(&[3, 3]);
+    assert_eq!(fault_of(&loose), Err(Fault::Heights));
+    // The byte of forms: a form that is none, and a bit that means nothing.
+    let long = encoded(&node, own);
+    for forms in [0b11, 0b1100, 0b1_0000, 0x80] {
+        let mut bad = long.clone();
+        bad[10] |= forms;
+        assert_eq!(fault_of(&bad), Err(Fault::LinkForm), "{forms:#b}");
+    }
+    // The flags of such a record name no form for the right link.
+    let mut bad = long.clone();
+    bad[0] |= LINK_HERE << RIGHT_SHIFT;
+    assert_eq!(fault_of(&bad), Err(Fault::LinkForm));
+    // Cut at the byte of forms.
+    assert_eq!(fault_of(&long[..10]), Err(Fault::Cut));
 }
 
 #[test]
@@ -567,11 +640,11 @@ fn a_record_always_fits_an_empty_page() {
         right: Some(link()),
         feature: vec![8; 255],
         value_hash: Some([2; 32]),
-        hosting: Hosting::Merks(HostedMerks::new(&[merk; MAX_HOSTED]).expect("four")),
+        hosting: OwnedHosting::Merks(vec![merk; MAX_HOSTED]),
         value: OwnedValue::Inline(vec![3; INLINE_VALUE_MAX]),
     };
     let len = largest.node().encoded_len(own).expect("a record");
-    assert_eq!(len, 1320);
+    assert_eq!(len, 1319);
     assert!(len + SLOT_ENTRY <= ROOM);
     // Three of them fit one page, and the fourth is told that it does not.
     let mut builder = SpineBuilder::new(own);
@@ -730,9 +803,13 @@ fn the_builder_refuses_what_is_no_record() {
     );
     assert_eq!(fresh().finish(place(1, 1)), Err(Error::Page(Fault::Empty)));
     assert_eq!(HostedMerks::new(&[]), None);
-    assert_eq!(HostedMerks::new(&[HostedMerk::NONE; MAX_HOSTED + 1]), None);
-    let two = HostedMerks::new(&[HostedMerk::NONE; 2]).expect("two");
-    assert_eq!(format!("{two:?}"), format!("{:?}", [HostedMerk::NONE; 2]));
+    assert_eq!(HostedMerks::new(&[NO_MERK; MAX_HOSTED + 1]), None);
+    let two = [NO_MERK; 2];
+    let list = HostedMerks::new(&two).expect("two");
+    assert_eq!(format!("{list:?}"), format!("{two:?}"));
+    assert_eq!((list.len(), list.is_empty()), (2, false));
+    assert_eq!(list.get(1), Some(NO_MERK));
+    assert_eq!(list.get(2), None);
 }
 
 /// A spine page made of raw record bytes, one for each slot, `None` for a
@@ -760,12 +837,53 @@ fn fault_of(body: &[u8]) -> Result<(), Fault> {
     let (own, here) = (number(7), place(1, 1));
     let image = raw_page(own, here, &[Some(body)]);
     let page = SpinePage::open(&image, own, here).expect("the page opens");
+    ask_each_field(&page, slot(0));
     match page.node(slot(0)) {
         Ok(Some(_)) => Ok(()),
         Ok(None) => panic!("the slot holds a record"),
         Err(Error::Record { at: 0, fault }) => Err(fault),
         Err(error) => panic!("another error: {error}"),
     }
+}
+
+/// The length of Merk's own record of `node`, from the node's fields.
+fn merk_len(node: &Node<'_>) -> u64 {
+    let links: usize = [node.left, node.right]
+        .iter()
+        .flatten()
+        .map(|link| 35 + usize::from(link.key_len) + link.aggregate.len())
+        .sum();
+    (2 + links + node.feature.len() + 64 + node.value.len()) as u64
+}
+
+/// Asks the record in `at` for each of its fields. Nothing panics, the
+/// two ways to the length of Merk's record agree, and where the whole
+/// record reads, each field is the field of the whole.
+fn ask_each_field(page: &SpinePage<'_>, at: Slot) {
+    let Ok(Some(record)) = page.record(at) else {
+        return;
+    };
+    let (identity, key) = (record.identity(), record.key());
+    let (left, right) = (record.left(), record.right());
+    let (left_child, right_child) = (record.left_child(), record.right_child());
+    let (feature, value_hash) = (record.feature(), record.value_hash());
+    let (hosting, value) = (record.hosting(), record.value());
+    let (lengths, len) = (record.lengths(), record.merk_record_len());
+    assert_eq!(lengths.map(|lengths| lengths.merk_record_len()), len);
+    let Ok(node) = record.node() else {
+        return;
+    };
+    assert_eq!(identity, Ok(node.identity));
+    assert_eq!(key, Ok(node.key));
+    assert_eq!(left, Ok(node.left));
+    assert_eq!(right, Ok(node.right));
+    assert_eq!(left_child, Ok(node.left.map(|link| link.child)));
+    assert_eq!(right_child, Ok(node.right.map(|link| link.child)));
+    assert_eq!(feature, Ok(node.feature));
+    assert_eq!(value_hash, Ok(node.value_hash));
+    assert_eq!(hosting, Ok(node.hosting));
+    assert_eq!(value, Ok(node.value));
+    assert_eq!(len, Ok(merk_len(&node)));
 }
 
 fn encoded(node: &Owned, own: PageNumber) -> Vec<u8> {
@@ -914,8 +1032,7 @@ fn a_hosting_byte_that_is_not_in_its_form_is_refused_by_name() {
         own_value_pages: false,
     };
     let mut host = Owned::leaf(1, b"k", b"v");
-    host.hosting =
-        Hosting::Merks(HostedMerks::new(&[merk(Some(at(8, 2))), merk(None)]).expect("two"));
+    host.hosting = OwnedHosting::Merks(vec![merk(Some(at(8, 2))), merk(None)]);
     let good = encoded(&host, own);
     assert_eq!(fault_of(&good), Ok(()));
     // The hosting byte lies behind flags, key length, identity, key and
@@ -968,7 +1085,7 @@ fn a_hosting_byte_that_is_not_in_its_form_is_refused_by_name() {
     // The one byte of a node under which something hangs though its element
     // is no tree.
     let mut under = Owned::leaf(1, b"k", b"v");
-    under.hosting = Hosting::Under;
+    under.hosting = OwnedHosting::Under;
     let bytes = encoded(&under, own);
     assert_eq!(bytes[hosting_at], HANGS);
     assert_eq!(
@@ -994,10 +1111,10 @@ fn every_flag_of_a_hosted_merk_comes_back() {
                 unlinked: bits & 4 != 0,
                 own_value_pages: bits & 8 != 0,
             };
-            let mut merks = vec![HostedMerk::NONE; position];
+            let mut merks = vec![NO_MERK; position];
             merks.push(merk);
             let mut host = Owned::leaf(1, b"k", b"v");
-            host.hosting = Hosting::Merks(HostedMerks::new(&merks).expect("one to four"));
+            host.hosting = OwnedHosting::Merks(merks.clone());
             let (here, mut child) = (place(1, 1), Owned::leaf(2, b"c", b""));
             child.value_hash = None;
             let mut builder = SpineBuilder::new(own);
@@ -1007,6 +1124,19 @@ fn every_flag_of_a_hosted_merk_comes_back() {
             let page = SpinePage::open(&image, own, here).expect("the page");
             page.check().expect("in its one form");
             assert_eq!(page.node(slot(0)), Ok(Some(host.node())));
+            // Read where they lie, the Merks are the ones that were given.
+            let record = page
+                .record(slot(0))
+                .expect("a record")
+                .expect("in its slot");
+            let Ok(Hosting::Merks(read)) = record.hosting() else {
+                panic!("the record hosts");
+            };
+            assert_eq!(read.len(), merks.len());
+            assert_eq!(read.iter().collect::<Vec<_>>(), merks);
+            assert_eq!(read.get(position), Some(merk));
+            assert_eq!(read.get(merks.len()), None);
+            assert_eq!(format!("{read:?}"), format!("{merks:?}"));
         }
     }
 }
@@ -1197,13 +1327,10 @@ fn links_inside_a_page_that_name_no_record_are_found_by_the_whole_check() {
     );
     // A hosted root is held to the same.
     let mut host = Owned::leaf(1, b"m", b"");
-    host.hosting = Hosting::Merks(
-        HostedMerks::new(&[HostedMerk {
-            root: Some(at(7, 4)),
-            ..HostedMerk::NONE
-        }])
-        .expect("one"),
-    );
+    host.hosting = OwnedHosting::Merks(vec![HostedMerk {
+        root: Some(at(7, 4)),
+        ..NO_MERK
+    }]);
     let image = raw_page(own, here, &[Some(&encoded(&host, own))]);
     let page = SpinePage::open(&image, own, here).expect("the page opens");
     assert_eq!(page.check(), Err(Error::Page(Fault::NoRecord)));
@@ -1273,14 +1400,16 @@ fn a_search_ends_in_a_page_whose_links_go_round() {
     bad[0] |= 0b11 << RIGHT_SHIFT;
     let image = raw_page(own, here, &[Some(&bad)]);
     let page = SpinePage::open(&image, own, here).expect("the page opens");
-    assert_eq!(page.find(slot(0), b"a"), Ok(Found::Nowhere(slot(0))));
-    assert_eq!(
-        page.find(slot(0), b"z"),
-        Err(Error::Record {
-            at: 0,
-            fault: Fault::LinkForm
-        })
-    );
+    for key in [&b"a"[..], b"z"] {
+        assert_eq!(
+            page.find(slot(0), key),
+            Err(Error::Record {
+                at: 0,
+                fault: Fault::LinkForm
+            })
+        );
+    }
+    assert_eq!(page.find(slot(0), b"m"), Ok(Found::Here(slot(0))));
     // A record that is cut inside its key.
     let image = raw_page(own, here, &[Some(&[0, 9, 1, 0, 0, 0, 0, b'k'])]);
     let page = SpinePage::open(&image, own, here).expect("the page opens");
@@ -1396,6 +1525,7 @@ fn no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form() {
         };
         for index in 0..Slot::PER_PAGE {
             let _ = page.node(slot(index));
+            ask_each_field(&page, slot(index));
             let _ = page.find(slot(index), &rng.bytes(3));
         }
         if page.check().is_err() {
@@ -1446,8 +1576,141 @@ fn random_bytes_are_no_page_and_random_records_never_panic() {
             assert_eq!(out, body);
             read += 1;
         }
+        ask_each_field(&page, slot(0));
         let _ = page.find(slot(0), &body);
         let _ = page.check();
     }
     assert!(read > 50, "{read} random records were records");
+}
+
+#[test]
+fn an_image_that_was_opened_is_taken_again_without_its_checksum() {
+    let (own, here) = (number(7), place(1, 5));
+    let leaf = Owned::leaf(1, b"k", b"v");
+    let mut builder = SpineBuilder::new(own);
+    builder.push(slot(0), &leaf.node()).expect("fits");
+    let mut image = builder.finish(here).expect("a page");
+    let page = SpinePage::from_opened(&image).expect("the page");
+    assert_eq!(page.number(), own);
+    assert_eq!(page.node(slot(0)), Ok(Some(leaf.node())));
+    // The checksum is not looked at: that was the open's.
+    image[BODY_END] ^= 1;
+    assert!(SpinePage::from_opened(&image).is_ok());
+    assert!(SpinePage::open(&image, own, here).is_err());
+    // Any other bytes are refused, or read as a page whose records are
+    // checked when they are read.
+    let mut other = image;
+    other[0] = PageKind::Table.code();
+    assert_eq!(
+        SpinePage::from_opened(&other).map(|_| ()),
+        Err(Error::WrongPageKind {
+            found: PageKind::Table,
+            expected: PageKind::Spine
+        })
+    );
+    other = image;
+    other[1] = 0;
+    assert_eq!(
+        SpinePage::from_opened(&other).map(|_| ()),
+        Err(Error::Page(Fault::Empty))
+    );
+    other = image;
+    other[2..6].fill(0);
+    assert_eq!(
+        SpinePage::from_opened(&other).map(|_| ()),
+        Err(Error::Page(Fault::NoPage))
+    );
+    assert_eq!(
+        SpinePage::from_opened(&[0; PAGE_SIZE]).map(|_| ()),
+        Err(Error::UnknownPageKind { code: 0 })
+    );
+    let mut rng = SplitMix64::new(0x0BE);
+    for _ in 0..2000 {
+        let mut bytes: Image = rng.bytes(PAGE_SIZE).try_into().expect("a page");
+        bytes[0] = PageKind::Spine.code();
+        let Ok(page) = SpinePage::from_opened(&bytes) else {
+            continue;
+        };
+        for index in 0..Slot::PER_PAGE {
+            let _ = page.node(slot(index));
+            let _ = page.find(slot(index), b"key");
+        }
+        let _ = page.check();
+    }
+}
+
+#[test]
+fn a_record_gives_each_field_where_it_lies() {
+    let mut rng = SplitMix64::new(0x71E1D);
+    for _ in 0..2000 {
+        let own = number(7);
+        let node = any_node(&mut rng, own, &[slot(1), slot(2)]);
+        let here = place(1, 1);
+        let mut builder = SpineBuilder::new(own);
+        builder.push(slot(0), &node.node()).expect("fits");
+        for index in [1, 2] {
+            let mut leaf = Owned::leaf(100 + index as u64, &[index as u8], b"");
+            leaf.value_hash = None;
+            builder.push(slot(index), &leaf.node()).expect("fits");
+        }
+        let image = builder.finish(here).expect("a page");
+        let page = SpinePage::open(&image, own, here).expect("the page");
+        let record = page
+            .record(slot(0))
+            .expect("a record")
+            .expect("in its slot");
+        let given = node.node();
+        assert_eq!(record.identity(), Ok(given.identity));
+        assert_eq!(record.key(), Ok(given.key));
+        assert_eq!(record.left(), Ok(given.left));
+        assert_eq!(record.right(), Ok(given.right));
+        assert_eq!(record.feature(), Ok(given.feature));
+        assert_eq!(record.value_hash(), Ok(given.value_hash));
+        assert_eq!(record.hosting(), Ok(given.hosting));
+        assert_eq!(record.value(), Ok(given.value));
+        assert_eq!(record.left_child(), Ok(given.left.map(|link| link.child)));
+        assert_eq!(record.right_child(), Ok(given.right.map(|link| link.child)));
+        let links = [given.left, given.right];
+        assert_eq!(
+            record.lengths(),
+            Ok(Lengths {
+                links: links.iter().flatten().count(),
+                child_keys: (links.iter().flatten())
+                    .map(|link| usize::from(link.key_len))
+                    .sum(),
+                aggregates: links
+                    .iter()
+                    .flatten()
+                    .map(|link| link.aggregate.len())
+                    .sum(),
+                feature: given.feature.len(),
+                value: given.value.len(),
+            })
+        );
+        assert_eq!(record.merk_record_len(), Ok(merk_len(&given)));
+        assert_eq!(record.node(), Ok(given));
+        // The fields are the page's own bytes.
+        let inside =
+            |bytes: &[u8]| bytes.is_empty() || image.as_ptr_range().contains(&bytes.as_ptr());
+        assert!(inside(record.key().expect("a key")));
+        if let Ok(Value::Inline(value)) = record.value() {
+            assert!(inside(value));
+        }
+        if let Ok(Some(hash)) = record.value_hash() {
+            assert!(inside(hash));
+        }
+        for link in [record.left(), record.right()]
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            assert!(inside(link.hash));
+            assert!(link.aggregate == SHORT_FEATURE || inside(link.aggregate));
+        }
+        assert!(!format!("{record:?}").is_empty());
+    }
+    assert_eq!(
+        SpinePage::open(&[0; 9], number(1), place(1, 1)).map(|_| ()),
+        Err(Error::PageLength { len: 9 })
+    );
 }
