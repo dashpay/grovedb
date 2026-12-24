@@ -1,6 +1,6 @@
 # The scorecard against RocksDB
 
-LigninDB task PERF-09-F2 ([plan](https://github.com/dashpay/grovedb/issues/1052)): every performance row, LigninDB over RocksDB, like with like, against a bar. It is the ruler of the work on the engine, so it is fixed before that work begins. The [queries](#the-queries-scored) and the [baseline](#the-baseline) stand at the end; what stands before them says how a row is measured and judged.
+LigninDB task PERF-09-F2 ([plan](https://github.com/dashpay/grovedb/issues/1052)): every performance row, LigninDB over RocksDB, like with like, against a bar. It is the ruler of the work on the engine, so it is fixed before that work begins. The [queries](#the-queries-scored), the [writes](#the-writes-scored) and the [baseline](#the-baseline) stand at the end; what stands before them says how a row is measured and judged.
 
 ## How a time row is measured
 
@@ -136,7 +136,7 @@ The writes are measured twice, and both are scored:
 - **Back to back:** the next block begins as soon as the last has committed, on both engines. A node that syncs runs so.
 - **On a schedule:** both engines start each block at the same fixed times (`--every-ms`), whatever their background work is doing. Neither waits for it, as an engine under `pace=block` did. The interval is **250 ms** where the state is in memory and **500 ms** where it is larger than memory. They were chosen from the blocks of the baseline: put on such a schedule, at most 2.5% of either engine's blocks in memory and 1.0% of those of the larger state would have begun late, on a machine that was loaded.
 
-**The writes on the state by time** are the next steps of the run that aged it: of five, two create a document, two delete one and one replaces one, in blocks of 20 as before. Each is a few direct writes, where a transition of the reference state is a batch. So these rows are held against RocksDB's and not against the reference state's. They are sat on the same schedule and back to back, 96 groups of 600 steps, and their physical bytes are counted to the end of each engine's background work.
+**The writes on the state by time** are the next steps of the run that aged it: of five, two create a document, two delete one and one replaces one, in blocks of 20 as before. Each is a few direct writes, where a transition of the reference state is a batch. So these rows are held against RocksDB's and not against the reference state's. They are sat back to back, and on a schedule of **500 ms** for both engines, 96 groups of 600 steps each: at 250 ms LigninDB did not hold the pace on this state. **Physical bytes** are scored from runs in one go, with one wait for the background work at the end that is counted, and not from these turns, since a wait behind every 600 steps makes LigninDB write more. For this state that is `bytes-by-time`, 6 groups of 36,000 steps; for the reference state it is the whole runs.
 
 A block is late where its time came before the block before it had ended. An engine that is late with more than one block in twenty did not hold the pace. The table says so, and gives the phase no verdict.
 
@@ -458,6 +458,144 @@ A control drifted by more than 0.03 in these, so they say nothing:
 | 100 keys, query: commit wall median | beside commits | 0.427 [0.376, 0.474] | 0.148 | 0.32 to 0.51 | 96 | 1.1 |
 | an absent key, query with proof: commit wall median | beside commits | 0.413 [0.365, 0.487] | 0.306 | 0.34 to 0.48 | 48 | 1.1 |
 | a range of 100, query: commit wall median | beside commits | 0.411 [0.348, 0.519] | 0.183 | 0.33 to 0.52 | 48 | 1.1 |
+
+## The writes, scored
+
+Sat on 24 December 2026 from 14:50 to 22:33 UTC on the machine of the queries, with the same engine, on the rule of [When a block begins](#when-a-block-begins). The bar of every row is 1.10. **41 rows are missed, 8 not resolved, none void and 31 met; 30 have no verdict, since an engine did not hold the pace.** The times stand in no table: the load was 80 to 230 on 32 threads through the evening.
+
+- **The state by time** was not held at 250 ms: 11.0% of LigninDB's blocks began late and 3.3% of RocksDB's. The same steps back to back have their verdicts.
+- **The state larger than memory** was held in the updates alone. RocksDB began 6.5% of the creates and 10.1% of the deletes late, LigninDB 2.4% and 5.1%. Its control with 4 GiB read about as much from storage, 149 to 184 KB a transition on RocksDB and 223 to 296 on LigninDB, though neither engine came near that limit. So the reads of storage are the machine's shortage and not the limit's, as in the baseline. The instructions of all three stand, create and delete too, though the rule gives those no verdict. **Times are not shown on this machine** for this state, for the reason of the control.
+- **The physical bytes of the state by time** contain the end of every turn. LigninDB alone wrote 277 KB a step over 36,000 steps in one go, 282 on the state as loaded, and 365 cut into turns of 600 steps with the wait for the background work behind each. In the sittings it wrote 371 back to back and 386 on the schedule, and RocksDB 73 and 74. So the bytes of this state are no measure of a run in one go; later cards take them from one.
+
+### Writes missed
+
+| Row | Sitting | Ratio [interval] | Floor | Groups |
+| --- | --- | --- | --- | --- |
+| step: CPU of every thread | by time, back to back | 5.078 [4.677, 5.496] | 0.202 | 96 |
+| step: physical bytes | by time, back to back | 5.057 [3.888, 6.849] | 1.091 | 96 |
+| delete: CPU of every thread | paced, 250 ms | 3.837 [3.375, 4.301] | 0.258 | 47, 1 dropped |
+| update: CPU of every thread | paced, 250 ms | 3.707 [3.243, 4.169] | 0.287 | 47, 1 dropped |
+| create: CPU of every thread | paced, 250 ms | 3.653 [3.364, 3.960] | 0.253 | 96 |
+| step: cycles | by time, back to back | 3.126 [3.010, 3.235] | 0.049 | 96 |
+| update: CPU of every thread | larger than memory, 500 ms | 2.688 [2.229, 3.164] | 0.344 | 24 |
+| step: whole block cycles | by time, back to back | 2.672 [2.580, 2.722] | 0.045 | 96 |
+| step: instructions | by time, back to back | 2.599 [2.557, 2.735] | 0.006 | 96 |
+| step: whole block instructions | by time, back to back | 2.545 [2.499, 2.653] | 0.004 | 96 |
+| delete: CPU of every thread | back to back | 2.358 [2.033, 2.696] | 0.269 | 48 |
+| step: commit instructions | by time, back to back | 2.227 [2.203, 2.251] | 0.023 | 96 |
+| create: CPU of every thread | back to back | 2.220 [1.999, 2.461] | 0.339 | 96 |
+| update: CPU of every thread | back to back | 2.165 [1.845, 2.525] | 0.553 | 48 |
+| delete: cycles | back to back | 2.042 [1.967, 2.132] | 0.052 | 48 |
+| create: cycles | back to back | 1.900 [1.867, 1.955] | 0.061 | 96 |
+| delete: cycles | paced, 250 ms | 1.844 [1.771, 1.874] | 0.051 | 47, 1 dropped |
+| update: cycles | back to back | 1.731 [1.700, 1.777] | 0.089 | 48 |
+| create: cycles | paced, 250 ms | 1.725 [1.689, 1.756] | 0.035 | 96 |
+| delete: instructions | paced, 250 ms | 1.682 [1.655, 1.751] | 0.009 | 47, 1 dropped |
+| delete: whole block cycles | back to back | 1.679 [1.608, 1.739] | 0.058 | 48 |
+| delete: instructions | back to back | 1.679 [1.654, 1.764] | 0.007 | 48 |
+| create: instructions | paced, 250 ms | 1.643 [1.622, 1.696] | 0.005 | 96 |
+| create: instructions | back to back | 1.640 [1.614, 1.696] | 0.007 | 96 |
+| create: whole block cycles | back to back | 1.573 [1.535, 1.611] | 0.057 | 96 |
+| delete: whole block cycles | paced, 250 ms | 1.528 [1.490, 1.556] | 0.049 | 47, 1 dropped |
+| update: cycles | paced, 250 ms | 1.523 [1.489, 1.543] | 0.076 | 47, 1 dropped |
+| delete: whole block instructions | back to back | 1.463 [1.433, 1.513] | 0.002 | 48 |
+| delete: whole block instructions | paced, 250 ms | 1.460 [1.434, 1.504] | 0.004 | 47, 1 dropped |
+| update: instructions | paced, 250 ms | 1.451 [1.407, 1.479] | 0.005 | 47, 1 dropped |
+| update: whole block cycles | back to back | 1.447 [1.413, 1.483] | 0.100 | 48 |
+| create: whole block cycles | paced, 250 ms | 1.443 [1.421, 1.479] | 0.036 | 96 |
+| update: instructions | back to back | 1.435 [1.406, 1.481] | 0.005 | 48 |
+| update: instructions | larger than memory, 500 ms | 1.430 [1.391, 1.486] | 0.014 | 24 |
+| create: whole block instructions | paced, 250 ms | 1.430 [1.410, 1.463] | 0.004 | 96 |
+| create: whole block instructions | back to back | 1.423 [1.405, 1.470] | 0.004 | 96 |
+| update: whole block cycles | paced, 250 ms | 1.290 [1.271, 1.324] | 0.079 | 47, 1 dropped |
+| update: whole block instructions | paced, 250 ms | 1.267 [1.230, 1.281] | 0.004 | 47, 1 dropped |
+| update: whole block instructions | back to back | 1.254 [1.233, 1.280] | 0.006 | 48 |
+| step: size on disk | by time, back to back | 1.246 [1.239, 1.252] | 0.012 | 96 |
+| update: whole block instructions | larger than memory, 500 ms | 1.243 [1.220, 1.280] | 0.009 | 24 |
+
+### Writes not resolved
+
+| Row | Sitting | Ratio [interval] | Floor | Groups |
+| --- | --- | --- | --- | --- |
+| update: cycles | larger than memory, 500 ms | 1.007 [0.962, 1.054] | 0.054 | 24 |
+| update: physical bytes | larger than memory, 500 ms | 0.651 [0.401, 1.261] | 2.148 | 24 |
+| update: physical bytes | paced, 250 ms | 0.614 [0.398, 1.064] | 1.846 | 47, 1 dropped |
+| create: physical bytes | back to back | 0.564 [0.419, 0.804] | 1.366 | 96 |
+| create: physical bytes | paced, 250 ms | 0.563 [0.417, 0.804] | 1.366 | 96 |
+| update: physical bytes | back to back | 0.535 [0.340, 0.956] | 2.691 | 48 |
+| delete: physical bytes | back to back | 0.527 [0.340, 0.888] | 1.623 | 48 |
+| delete: physical bytes | paced, 250 ms | 0.512 [0.334, 0.863] | 1.638 | 47, 1 dropped |
+
+### Writes met
+
+| Row | Sitting | Ratio [interval] | Floor | Groups |
+| --- | --- | --- | --- | --- |
+| step: commit cycles | by time, back to back | 0.984 [0.964, 1.014] | 0.049 | 96 |
+| update: size on disk | back to back | 0.944 [0.935, 0.952] | 0.010 | 48 |
+| create: size on disk | back to back | 0.942 [0.935, 0.947] | 0.011 | 96 |
+| update: size on disk | paced, 250 ms | 0.940 [0.928, 0.951] | 0.010 | 47, 1 dropped |
+| create: size on disk | paced, 250 ms | 0.939 [0.933, 0.946] | 0.011 | 96 |
+| update: whole block cycles | larger than memory, 500 ms | 0.934 [0.894, 0.963] | 0.069 | 24 |
+| update: size on disk | larger than memory, 500 ms | 0.917 [0.904, 0.929] | 0.011 | 24 |
+| delete: size on disk | back to back | 0.914 [0.902, 0.922] | 0.010 | 48 |
+| delete: size on disk | paced, 250 ms | 0.912 [0.902, 0.920] | 0.010 | 47, 1 dropped |
+| update: commit cycles | back to back | 0.504 [0.486, 0.525] | 0.118 | 48 |
+| create: commit cycles | back to back | 0.495 [0.484, 0.509] | 0.060 | 96 |
+| delete: commit cycles | back to back | 0.460 [0.444, 0.489] | 0.070 | 48 |
+| update: commit cycles | paced, 250 ms | 0.444 [0.432, 0.462] | 0.120 | 47, 1 dropped |
+| create: commit cycles | paced, 250 ms | 0.444 [0.438, 0.455] | 0.051 | 96 |
+| delete: commit cycles | paced, 250 ms | 0.414 [0.397, 0.440] | 0.082 | 47, 1 dropped |
+| update: commit cycles | larger than memory, 500 ms | 0.387 [0.368, 0.412] | 0.106 | 24 |
+| create: commit instructions | back to back | 0.371 [0.368, 0.375] | 0.036 | 96 |
+| create: commit instructions | paced, 250 ms | 0.367 [0.362, 0.372] | 0.037 | 96 |
+| update: commit instructions | back to back | 0.335 [0.330, 0.341] | 0.034 | 48 |
+| update: commit instructions | paced, 250 ms | 0.330 [0.326, 0.335] | 0.025 | 47, 1 dropped |
+| update: commit instructions | larger than memory, 500 ms | 0.324 [0.318, 0.334] | 0.054 | 24 |
+| delete: commit instructions | back to back | 0.315 [0.312, 0.321] | 0.036 | 48 |
+| delete: commit instructions | paced, 250 ms | 0.308 [0.303, 0.313] | 0.040 | 47, 1 dropped |
+| create: bytes logged | back to back | 0.131 [0.129, 0.133] | 0.077 | 96 |
+| create: bytes logged | paced, 250 ms | 0.130 [0.129, 0.132] | 0.076 | 96 |
+| update: bytes logged | paced, 250 ms | 0.119 [0.116, 0.122] | 0.078 | 47, 1 dropped |
+| update: bytes logged | larger than memory, 500 ms | 0.119 [0.115, 0.124] | 0.154 | 24 |
+| update: bytes logged | back to back | 0.119 [0.116, 0.122] | 0.140 | 48 |
+| step: bytes logged | by time, back to back | 0.112 [0.110, 0.113] | 0.069 | 96 |
+| delete: bytes logged | back to back | 0.083 [0.079, 0.086] | 0.140 | 48 |
+| delete: bytes logged | paced, 250 ms | 0.081 [0.078, 0.084] | 0.165 | 47, 1 dropped |
+
+### Writes without a verdict
+
+| Row | Sitting | Ratio [interval] | Floor | Groups |
+| --- | --- | --- | --- | --- |
+| step: CPU of every thread | by time, paced, 250 ms | 5.269 [4.892, 5.657] | 0.196 | 95, 1 dropped |
+| step: physical bytes | by time, paced, 250 ms | 5.233 [3.997, 7.168] | 1.527 | 95, 1 dropped |
+| delete: CPU of every thread | larger than memory, 500 ms | 2.826 [2.372, 3.363] | 0.382 | 24 |
+| step: cycles | by time, paced, 250 ms | 2.687 [2.636, 2.727] | 0.044 | 95, 1 dropped |
+| step: instructions | by time, paced, 250 ms | 2.647 [2.562, 2.729] | 0.005 | 95, 1 dropped |
+| step: whole block instructions | by time, paced, 250 ms | 2.597 [2.516, 2.645] | 0.003 | 95, 1 dropped |
+| step: whole block cycles | by time, paced, 250 ms | 2.345 [2.296, 2.397] | 0.041 | 95, 1 dropped |
+| step: commit instructions | by time, paced, 250 ms | 2.221 [2.204, 2.240] | 0.020 | 95, 1 dropped |
+| create: CPU of every thread | larger than memory, 500 ms | 2.098 [1.761, 2.481] | 0.383 | 24 |
+| delete: instructions | larger than memory, 500 ms | 1.677 [1.602, 1.763] | 0.010 | 24 |
+| create: instructions | larger than memory, 500 ms | 1.633 [1.575, 1.718] | 0.011 | 24 |
+| delete: whole block instructions | larger than memory, 500 ms | 1.443 [1.403, 1.504] | 0.007 | 24 |
+| create: whole block instructions | larger than memory, 500 ms | 1.414 [1.381, 1.473] | 0.008 | 24 |
+| step: size on disk | by time, paced, 250 ms | 1.251 [1.245, 1.259] | 0.012 | 95, 1 dropped |
+| delete: cycles | larger than memory, 500 ms | 1.217 [1.060, 1.320] | 0.122 | 24 |
+| create: cycles | larger than memory, 500 ms | 1.151 [1.069, 1.224] | 0.197 | 24 |
+| delete: whole block cycles | larger than memory, 500 ms | 1.101 [0.968, 1.193] | 0.110 | 24 |
+| create: whole block cycles | larger than memory, 500 ms | 1.061 [0.983, 1.099] | 0.166 | 24 |
+| step: commit cycles | by time, paced, 250 ms | 0.942 [0.916, 0.957] | 0.086 | 95, 1 dropped |
+| create: size on disk | larger than memory, 500 ms | 0.916 [0.904, 0.932] | 0.013 | 24 |
+| delete: size on disk | larger than memory, 500 ms | 0.896 [0.881, 0.908] | 0.012 | 24 |
+| create: physical bytes | larger than memory, 500 ms | 0.555 [0.319, 1.286] | 1.242 | 24 |
+| delete: physical bytes | larger than memory, 500 ms | 0.487 [0.278, 1.046] | 1.682 | 24 |
+| create: commit cycles | larger than memory, 500 ms | 0.395 [0.388, 0.419] | 0.115 | 24 |
+| delete: commit cycles | larger than memory, 500 ms | 0.364 [0.352, 0.388] | 0.104 | 24 |
+| create: commit instructions | larger than memory, 500 ms | 0.364 [0.355, 0.369] | 0.047 | 24 |
+| delete: commit instructions | larger than memory, 500 ms | 0.305 [0.298, 0.310] | 0.034 | 24 |
+| create: bytes logged | larger than memory, 500 ms | 0.133 [0.129, 0.136] | 0.104 | 24 |
+| step: bytes logged | by time, paced, 250 ms | 0.112 [0.111, 0.113] | 0.048 | 95, 1 dropped |
+| delete: bytes logged | larger than memory, 500 ms | 0.083 [0.080, 0.087] | 0.150 | 24 |
 
 ## The baseline
 

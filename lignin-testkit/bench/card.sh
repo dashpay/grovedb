@@ -77,11 +77,11 @@ whole() {
 tables() {
     local name shape
     echo "# lignin-bench $(sha256sum < "$bin" | cut -c1-16)"
-    for name in reads-256 reads-162 paced back-to-back larger-than-memory larger-control paced-by-time back-to-back-by-time full-paced full-disk; do
+    for name in reads-256 reads-162 paced back-to-back larger-than-memory larger-control paced-by-time back-to-back-by-time bytes-by-time full-paced full-disk; do
         [ -s "$out/$name.json" ] || continue
         case $name in
             reads-256 | full-*) "$bin" pair-table "$out/$name.json" ;;
-            *-by-time) "$bin" pair-table --measures "$counts,physical bytes" "$out/$name.json" ;;
+            bytes-by-time) "$bin" pair-table --measures "physical bytes,bytes logged" "$out/$name.json" ;;
             *) "$bin" pair-table --measures "$counts" "$out/$name.json" ;;
         esac
     done
@@ -114,6 +114,8 @@ if [ "$mode" != table ]; then
     # Both engines start a block at the same times: where the state is in memory, and where not.
     paced=(--every-ms 250)
     paced_larger=(--every-ms 500)
+    # So has the state by time, where a block costs several times as much.
+    paced_by_time=(--every-ms 500)
     # Before each group of reads both engines age their state by 1,500 steps. They flush by themselves,
     # about every other time, so 48 groups see RocksDB some twelve times each with 0, 1, 2 and 3 files
     # in level 0. Then they make 600 untimed reads.
@@ -161,8 +163,11 @@ case $mode in
         # The state by time, whose writes are the next steps of its ageing: creates, deletes and
         # replaces of documents that live, two, two and one of five.
         by_steps=(--index owner-created --plan step:600:96)
-        state=$by_time sit paced-by-time 6G "$ram" "${cold[@]}" "${paced[@]}" "${by_steps[@]}"
+        state=$by_time sit paced-by-time 6G "$ram" "${cold[@]}" "${paced_by_time[@]}" "${by_steps[@]}"
         state=$by_time sit back-to-back-by-time 6G "$ram" "${cold[@]}" "${by_steps[@]}"
+        # Its physical bytes: turns so long that the wait for the background work at the end of each,
+        # which is counted, is a small part of them. Those of the reference state are in the whole runs.
+        state=$by_time sit bytes-by-time 6G "$ram" --index owner-created --plan step:36000:6
         # Whole runs: the load and long phases back to back with the size, the checkpoint, the reopen
         # and the cold reads, and long phases on the schedule.
         phases=(--churn 100000 --creates 200000 --updates 200000 --deletes 200000)
