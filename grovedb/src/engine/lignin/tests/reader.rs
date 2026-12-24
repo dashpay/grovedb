@@ -22,9 +22,12 @@
 //! A read that the reader passes on is the same read twice, so the test
 //! also counts: it says how many reads the reader answered and how many
 //! it passed on by which rule, and holds that it answered most of them
-//! and passed on none but under a tree that keeps flat records.
+//! and passed on none but under a tree that keeps flat records. It also
+//! holds that the reads of each grove version met every kind of answer:
+//! an element, no element under the key, no tree on the path, an element
+//! on the path that is no tree, and a segment that is too long.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeSet};
 
 use grovedb_costs::OperationCost;
 use grovedb_merk::store::lignin::reader::FLAT_RECORDS;
@@ -173,7 +176,22 @@ struct Grove {
     db: Lignin,
     _dir: tempfile::TempDir,
     held: RefCell<Held>,
+    /// Which kinds of answer the reads of the grove had through Merk
+    /// ([`ANSWERS`]).
+    answers: RefCell<BTreeSet<&'static str>>,
 }
+
+/// The kinds of answer that a `get` at a place of a grove has, by how the
+/// answer begins as it prints: an element, no element under the key, no
+/// tree on the path, an element on the path that is no tree, and a path
+/// with a segment that is too long.
+const ANSWERS: [&str; 5] = [
+    "Ok(",
+    "Err(PathKeyNotFound(",
+    "Err(PathParentLayerNotFound(",
+    "Err(CorruptedPath(",
+    "Err(InvalidInput(",
+];
 
 impl Grove {
     fn new(seed: u64, v: &GroveVersion) -> Self {
@@ -183,6 +201,7 @@ impl Grove {
             db,
             _dir: dir,
             held: RefCell::default(),
+            answers: RefCell::default(),
         };
         grove.held.borrow_mut().trees.push((Vec::new(), 0));
         let mut random = Random(seed | 1);
@@ -359,12 +378,15 @@ fn compare(
 ) {
     for _ in 0..reads {
         let (path, key) = grove.place(random);
-        same_at(&grove.db, &path, &key, transaction, v, stage);
+        let got = same_at(&grove.db, &path, &key, transaction, v, stage);
+        let kind = ANSWERS.into_iter().find(|kind| got.starts_with(kind));
+        (grove.answers.borrow_mut()).extend(kind);
     }
 }
 
 /// Makes the point reads of `key` at `path` with the reader off and with
-/// it on, and holds the two equal.
+/// it on, and holds the two equal. It returns what `get` answered, as it
+/// prints.
 fn same_at(
     db: &Lignin,
     path: &Path,
@@ -372,7 +394,7 @@ fn same_at(
     transaction: TransactionArg<'_, '_, super::LigninEngine>,
     v: &GroveVersion,
     stage: &str,
-) {
+) -> String {
     let engine = db.engine();
     engine.read_with_the_reader(false);
     let through_merk = point_reads(db, path, key, transaction, v);
@@ -388,6 +410,11 @@ fn same_at(
             path.iter().map(hex::encode).collect::<Vec<_>>(),
         );
     }
+    let (_, (get, _)) = through_merk
+        .into_iter()
+        .next()
+        .expect("the reads of a place");
+    get
 }
 
 fn add(total: &mut ReaderCounts, counts: ReaderCounts) {
@@ -397,8 +424,10 @@ fn add(total: &mut ReaderCounts, counts: ReaderCounts) {
     }
 }
 
-/// One grove of `seed` on the grove version `v`, read at every stage.
-fn one_grove(seed: u64, v: &GroveVersion) -> ReaderCounts {
+/// One grove of `seed` on the grove version `v`, read at every stage. It
+/// returns what the reader counted, and which kinds of answer the reads
+/// had.
+fn one_grove(seed: u64, v: &GroveVersion) -> (ReaderCounts, BTreeSet<&'static str>) {
     let grove = Grove::new(seed, v);
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (trees, written) = {
@@ -506,15 +535,18 @@ fn one_grove(seed: u64, v: &GroveVersion) -> ReaderCounts {
     );
     drop(transaction);
     compare(&grove, &mut random, 30, None, v, "after the transaction");
-    db.engine().reader_counts()
+    (db.engine().reader_counts(), grove.answers.take())
 }
 
 #[test]
 fn the_reader_reads_an_element_as_merk_does_on_every_grove_version() {
     for (number, v) in GROVE_VERSIONS.iter().enumerate() {
         let mut counts = ReaderCounts::default();
+        let mut answers = BTreeSet::new();
         for seed in 1..=6 {
-            add(&mut counts, one_grove(seed * 977 + number as u64, v));
+            let (counted, met) = one_grove(seed * 977 + number as u64, v);
+            add(&mut counts, counted);
+            answers.extend(met);
         }
         let passed = counts.passed_on();
         println!(
@@ -529,6 +561,13 @@ fn the_reader_reads_an_element_as_merk_does_on_every_grove_version() {
             counts.served,
             number + 1,
             counts.passed,
+        );
+        // The reads met every kind of answer.
+        assert_eq!(
+            answers.into_iter().collect::<Vec<_>>(),
+            BTreeSet::from(ANSWERS).into_iter().collect::<Vec<_>>(),
+            "grove version {}",
+            number + 1
         );
         // A grove of these is in no state that the reader leaves to
         // Merk's path, but under a tree that keeps flat records.
