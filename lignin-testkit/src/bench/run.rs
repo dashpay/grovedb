@@ -53,6 +53,9 @@ use crate::workload::{
 const DOMAIN_BENCH_READS: u64 = 0xBE7C;
 const REFERENCES_PER_PROOF: u16 = 100;
 
+/// The row of the share of a phase's blocks that started late.
+pub const LATE_SHARE: &str = "late_block_share";
+
 /// What a run applies and how much it samples.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -102,10 +105,10 @@ pub struct Settings {
     pub copies: Option<PathBuf>,
     /// Keep the databases.
     pub keep: bool,
-    /// The shortest time between the commit of a block and the next block
-    /// of a write phase, in milliseconds, outside every timed region and
-    /// the same for every engine; 0 applies blocks back to back.
-    pub pause_ms: u32,
+    /// The time from the start of a block of a write phase to that of the
+    /// next, in milliseconds, the same for every engine, none of which waits
+    /// for its background work; 0 applies blocks back to back.
+    pub every_ms: u32,
     /// What the engines are asked beyond their defaults.
     pub engine: EngineSettings,
 }
@@ -136,7 +139,7 @@ impl Settings {
             scratch,
             copies: None,
             keep: false,
-            pause_ms: 0,
+            every_ms: 0,
             engine: EngineSettings::default(),
         }
     }
@@ -196,7 +199,7 @@ impl Settings {
             perf_instructions,
             thread_cpu_time: machine::thread_cpu_ns().is_some(),
             engine_settings: self.engine.list(),
-            pause_ms: self.pause_ms,
+            every_ms: self.every_ms,
         }
     }
 
@@ -523,8 +526,12 @@ pub(super) struct PhaseRun {
     pub(super) size_at_end: u64,
     /// Nanoseconds the process's threads other than the measuring one ran
     /// from the phase's first block to the end of the background work it
-    /// set off.
+    /// set off. What they ran after that is not in it.
     pub(super) other_threads_cpu_ns: u64,
+    /// The blocks that started late, of a phase with a time for each.
+    pub(super) late: u64,
+    /// [`Settings::every_ms`].
+    every_ms: u32,
     /// The counters and the details as the reading that ended the phase
     /// gave them, from which a span that follows the phase is counted.
     ended: (Counters, Vec<Detail>),
@@ -599,6 +606,12 @@ pub(super) struct OpenPhase {
     anatomy: Option<NodeAnatomy>,
     written: Option<u64>,
     reads: StorageReads,
+    /// The start of the first block, the end of the last commit, and the
+    /// blocks whose time came before the one before them had ended.
+    begun: Option<Instant>,
+    ended: Instant,
+    late: u64,
+    every_ms: u32,
     cpu: CpuClocks,
 }
 
@@ -621,13 +634,19 @@ impl OpenPhase {
             anatomy: engine.node_anatomy(),
             written: machine::process_io("write_bytes"),
             reads: StorageReads::now(),
+            begun: None,
+            ended: Instant::now(),
+            late: 0,
+            every_ms: 0,
             cpu: CpuClocks::now(),
         })
     }
 
     /// Applies and commits the next block of `stream`, the applies under
     /// the first of `meters` and the commit under the second, and then
-    /// waits as the engine and [`Settings::pause_ms`] ask.
+    /// waits if the engine does. The block starts at its time by
+    /// [`Settings::every_ms`], counted from the first of the phase, or where
+    /// the block before it ended after that at once, which is counted.
     pub(super) fn block<E: Engine>(
         &mut self,
         engine: &mut E,
@@ -645,6 +664,14 @@ impl OpenPhase {
                 totals.transitions, totals.phase
             )));
         };
+        let every = Duration::from_millis(settings.every_ms.into());
+        self.every_ms = settings.every_ms;
+        let begun = *self.begun.get_or_insert_with(Instant::now);
+        let due = begun + every * u32::try_from(totals.blocks).unwrap_or(u32::MAX);
+        if !every.is_zero() && totals.blocks > 0 {
+            self.late += u64::from(self.ended > due);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
         let mut cost = OperationCost::default();
         let mut apply_time = Duration::ZERO;
         let mut writes = 0u64;
@@ -660,12 +687,9 @@ impl OpenPhase {
         let mark = commit_meter.start();
         let (committed, commit_time) = timed(|| transaction.commit());
         commit_meter.stop(mark);
-        let committed_at = Instant::now();
+        self.ended = Instant::now();
         committed?;
         engine.settle()?;
-        // The engine's own wait, if it has one, is part of the pause.
-        let pause = Duration::from_millis(settings.pause_ms.into());
-        std::thread::sleep(pause.saturating_sub(committed_at.elapsed()));
 
         totals.logical_bytes += ops
             .iter()
@@ -695,8 +719,8 @@ impl OpenPhase {
         commit_meter: Metered,
     ) -> Result<PhaseRun, BenchError> {
         let mut totals = self.totals;
-        engine.wait_for_background()?;
-        let other_threads_cpu_ns = CpuClocks::now().others_since(&self.cpu);
+        let idle = engine.wait_for_background()?;
+        let other_threads_cpu_ns = idle.others_since(&self.cpu);
         let ended = engine.counters()?;
         totals.counters = ended.since(&self.counters);
         let ended_details = engine.details()?;
@@ -724,6 +748,8 @@ impl OpenPhase {
             space,
             size_at_end,
             other_threads_cpu_ns,
+            late: self.late,
+            every_ms: self.every_ms,
             ended: (ended, ended_details),
         })
     }
@@ -886,6 +912,16 @@ pub(super) fn count_rows(run: &PhaseRun, engine: &str) -> Vec<Row> {
                 &source,
             ));
         }
+    }
+    if run.every_ms > 0 {
+        rows.push(measured_row(
+            LATE_SHARE,
+            phase,
+            "fraction",
+            run.late as f64,
+            run.totals.blocks,
+            "the blocks whose time, by --every-ms, came before the block before had committed",
+        ));
     }
     rows.push(measured_row(
         "other_threads_cpu_per_transition",
@@ -2322,6 +2358,8 @@ mod tests {
             )),
             size_at_end: 12_345,
             other_threads_cpu_ns: 3_000,
+            late: 0,
+            every_ms: 0,
             ended: (Counters::default(), Vec::new()),
         };
         let rows = count_rows(&run, "lignindb");
@@ -2705,6 +2743,7 @@ mod tests {
         dir: tempfile::TempDir,
         commits: std::cell::Cell<u64>,
         spun: std::cell::Cell<u64>,
+        ended: std::cell::Cell<Option<CpuClocks>>,
     }
 
     struct SpinningBlock<'a>(&'a Spinning);
@@ -2734,6 +2773,7 @@ mod tests {
                 dir: tempfile::tempdir().expect("a directory"),
                 commits: Default::default(),
                 spun: Default::default(),
+                ended: Default::default(),
             })
         }
 
@@ -2781,9 +2821,13 @@ mod tests {
             Ok(())
         }
 
-        fn wait_for_background(&mut self) -> Result<(), BenchError> {
+        fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError> {
             self.spun.set(self.spun.get() + spin(SPUN_IN_WAIT));
-            Ok(())
+            let ended = CpuClocks::now();
+            self.ended.set(Some(ended));
+            // An idle pass behind the work, which is in no count.
+            spin(SPUN_IN_WAIT);
+            Ok(ended)
         }
 
         fn counters(&mut self) -> Result<Counters, BenchError> {
@@ -2806,7 +2850,11 @@ mod tests {
             ..Documents::reference()
         };
         let mut stream = workload.stream(1);
-        let settings = Settings::reference(PathBuf::new());
+        let settings = Settings {
+            every_ms: 40,
+            ..Settings::reference(PathBuf::new())
+        };
+        let (before, began) = (CpuClocks::now(), Instant::now());
         let run = write_phase(
             &mut engine,
             &mut stream,
@@ -2825,7 +2873,18 @@ mod tests {
             "{} ns counted of the {spun} ns the engine's threads ran",
             run.other_threads_cpu_ns
         );
+        // And nothing they ran after the wait saw the work end.
+        let ended = engine.ended.get().expect("a wait");
+        assert!(run.other_threads_cpu_ns <= ended.others_since(&before));
+        // The second and the third block had a time each, 40 ms apart.
+        assert_eq!(run.totals.blocks, 3);
+        assert!(began.elapsed() >= Duration::from_millis(80) && run.late <= 2);
         let rows = count_rows(&run, Spinning::NAME);
+        let late = rows
+            .iter()
+            .find(|row| row.id == LATE_SHARE)
+            .expect("the row");
+        assert_eq!(late.value, run.late as f64 / 3.0);
         let row = rows
             .iter()
             .find(|row| row.id == "other_threads_cpu_per_transition")

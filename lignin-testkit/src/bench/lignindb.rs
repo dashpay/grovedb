@@ -139,6 +139,7 @@ use lignindb::{db::DbStats, Options};
 
 use super::{
     engine::{Block, Counters, Detail, Engine, EngineSettings, Space},
+    machine::CpuClocks,
     BenchError,
 };
 use crate::workload::{apply, Op, Outcome, TransactionOp};
@@ -215,7 +216,7 @@ pub const GAUGE_IDS: [&str; 4] = [
 const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Readings of the stats, evenly spaced over the quiet time, that must all
 /// find nothing waiting and nothing done since the reading before.
-const IDLE_POLLS: u32 = 5;
+const IDLE_POLLS: u32 = 50;
 /// The shortest quiet time.
 const QUIET: Duration = Duration::from_secs(1);
 /// How long a paced commit sleeps between two looks at write-back.
@@ -724,11 +725,12 @@ impl Engine for LigninDbEngine {
         Ok(self.db.flush()?)
     }
 
-    fn wait_for_background(&mut self) -> Result<(), BenchError> {
+    fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError> {
         let deadline = Instant::now() + BACKGROUND_TIMEOUT;
         // A turn of write-back first, so that what the last commit left
         // to do is not taken for nothing to do before a loop has seen it.
         self.wait_for_write_back(deadline)?;
+        let mut ended = CpuClocks::now();
         let first = self.stats();
         no_failure(&first)?;
         let mut last = Background::of(&first);
@@ -749,11 +751,12 @@ impl Engine for LigninDbEngine {
             idle_polls = if !now.waits() && now == last {
                 idle_polls + 1
             } else {
+                ended = CpuClocks::now();
                 0
             };
             last = now;
         }
-        Ok(())
+        Ok(ended)
     }
 
     fn counters(&mut self) -> Result<Counters, BenchError> {

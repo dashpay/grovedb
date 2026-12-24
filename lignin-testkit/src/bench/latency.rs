@@ -2461,8 +2461,8 @@ mod tests {
             Ok(())
         }
 
-        fn wait_for_background(&mut self) -> Result<(), BenchError> {
-            Ok(())
+        fn wait_for_background(&mut self) -> Result<machine::CpuClocks, BenchError> {
+            Ok(machine::CpuClocks::now())
         }
 
         fn counters(&mut self) -> Result<crate::bench::Counters, BenchError> {

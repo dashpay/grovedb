@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use lignin_store::stats::StoreStats;
 
-use super::BenchError;
+use super::{machine::CpuClocks, BenchError};
 use crate::workload::Op;
 
 /// A database the harness can measure.
@@ -118,7 +118,12 @@ pub trait Engine: Sized {
     /// size on disk or a phase's background bytes depend less on when a
     /// background job ran. They still do: their rows are
     /// [`RowKind::Measured`](super::RowKind::Measured).
-    fn wait_for_background(&mut self) -> Result<(), BenchError>;
+    ///
+    /// Gives the CPU clocks at the last look that found work going on, or
+    /// at the first where none did: what the engine's threads run after it,
+    /// while the wait makes sure that they are idle, is no work of what came
+    /// before.
+    fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError>;
 
     /// The engine's running totals since it was opened.
     fn counters(&mut self) -> Result<Counters, BenchError>;

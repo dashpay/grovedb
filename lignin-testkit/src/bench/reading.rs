@@ -22,13 +22,6 @@ use crate::workload::{Op, Stream};
 /// The time between the starts of two blocks of the writer beside reads.
 pub const BLOCK_EVERY: Duration = Duration::from_millis(250);
 
-/// How long after its time a block may start and be none that started late.
-const LATE: Duration = Duration::from_millis(12);
-
-/// The share of an engine's blocks that may start late: past it the engine
-/// did not hold the pace, and its reads are no verdict.
-pub const LATE_ALLOWED: f64 = 0.05;
-
 /// The reads that are prepared for a turn beside a writer, which makes them
 /// again from the first where it has time for more.
 pub const PREPARED: u64 = 4_000;
@@ -55,8 +48,6 @@ pub struct Cold {
 pub struct Beside {
     /// Every block from its first apply to the end of its commit, µs.
     pub block_us: Vec<f64>,
-    /// The blocks that started late.
-    pub late: u64,
     /// How long the reads ran, µs.
     pub reading_us: f64,
     /// The CPU of every thread of the process meanwhile, µs.
@@ -160,7 +151,8 @@ pub(super) fn cold<E: Engine>(
 /// Makes `requests` over and over while a second thread applies and commits
 /// the next `blocks` blocks of `stream`, one every [`BLOCK_EVERY`]. The
 /// reads are of the committed state, and go on for as long as the last
-/// block's time. Gives the reads, the times of the commits, and the rest.
+/// block's time. Gives the reads, the times of the commits, the blocks whose
+/// time came before the one before them had ended, and the rest.
 pub(super) fn beside<E: Engine + Sync>(
     engine: &mut E,
     stream: &mut Stream,
@@ -168,11 +160,12 @@ pub(super) fn beside<E: Engine + Sync>(
     requests: &[Request],
     meter: &mut Meter,
     grove_version: &GroveVersion,
-) -> Result<(Made, Vec<f64>, Beside), BenchError> {
+) -> Result<(Made, Vec<f64>, u64, Beside), BenchError> {
     let (mut times, mut commit_us) = (Vec::new(), Vec::new());
     let (mut beside, before) = (Beside::default(), thread_bytes());
     let mut requests = requests.iter().cycle();
     let began = Instant::now();
+    let (mut ended, mut late) = (began, 0);
     for block in 0..blocks {
         let ops = next_block(stream);
         let Some((Op::Commit, ops)) = ops.split_last() else {
@@ -182,7 +175,7 @@ pub(super) fn beside<E: Engine + Sync>(
         };
         let due = began + BLOCK_EVERY * block as u32;
         thread::sleep(due.saturating_duration_since(Instant::now()));
-        beside.late += u64::from(due.elapsed() > LATE);
+        late += u64::from(ended > due);
         let end = due + BLOCK_EVERY;
         let (reading, cpu) = (Instant::now(), machine::CpuClocks::now());
         let (committed, block_time) = {
@@ -215,6 +208,7 @@ pub(super) fn beside<E: Engine + Sync>(
                 read.and(written)
             })?
         };
+        ended = Instant::now();
         beside.reading_us += micros(reading.elapsed());
         beside.process_cpu_us += machine::CpuClocks::now()
             .process
@@ -230,7 +224,7 @@ pub(super) fn beside<E: Engine + Sync>(
         unit_us: by_rank(times),
         read_bytes: thread_bytes().zip(before).map(|(now, then)| now - then),
     };
-    Ok((made, commit_us, beside))
+    Ok((made, commit_us, late, beside))
 }
 
 /// `times` in their order, or [`KEPT`] of them that stand at even distances

@@ -12,11 +12,12 @@
 //! engine's background work is idle, and only then answers, so the other
 //! engine's turn begins with none of it left that the engine tells of. The
 //! wait is in no time row. What the engine's other threads ran in it is in
-//! the turn's CPU ([`Turn::background_cpu_us`]), and its length is
-//! [`Turn::drain_seconds`]. What a process ran between its turns is
-//! measured too ([`Turn::cpu_between_us`]): work that escaped the wait. It
-//! is in the row of the engine's CPU, and a table gives its share of that
-//! time for each phase.
+//! the turn's CPU ([`Turn::background_cpu_us`]) up to the end of that work,
+//! and the passes that find nothing to do after it are in no row. The wait's
+//! length is [`Turn::drain_seconds`]. What a process ran between its turns
+//! is measured too ([`Turn::cpu_between_us`]), and a table gives its share
+//! of that time for each phase: more than idle passes would be work that
+//! escaped the wait.
 //!
 //! **What is compared.** A group gives two ratios of LigninDB to RocksDB,
 //! each of two turns side by side, and for each engine one ratio of its two
@@ -57,7 +58,7 @@ use super::{
     engine::Engine,
     machine::{self, CgroupMemory, ColdMethod, CpuClocks, StorageReads},
     queries::Shape,
-    reading::{self, Beside, Cold, LATE_ALLOWED, PREPARED},
+    reading::{self, Beside, Cold, PREPARED},
     run::{self, Answers, Meter, OpenPhase, ReadKind, Reads, Settings},
     BenchError,
 };
@@ -115,6 +116,11 @@ const BYTES_READ: &str = "bytes read";
 /// is void in its sitting.
 pub const DRIFT: f64 = 0.03;
 
+/// The share of an engine's blocks that may start late where each has its
+/// time: past it the engine did not hold the pace, and the phase gives no
+/// verdict.
+pub const LATE_ALLOWED: f64 = 0.05;
+
 /// The resamplings behind an interval.
 const RESAMPLES: usize = 10_000;
 
@@ -148,6 +154,10 @@ pub struct Turn {
     pub units: u64,
     /// Blocks, 0 in a turn of reads.
     pub blocks: u64,
+    /// The blocks that started late: whose time came before the block before
+    /// had committed. None in a turn whose blocks have no time each.
+    #[serde(default)]
+    pub late: Option<u64>,
     /// Every sample of the applies of a block a transition, or of a read, µs.
     pub unit_us: Vec<f64>,
     /// Every commit of a block, µs.
@@ -164,7 +174,7 @@ pub struct Turn {
     /// CPU of the measuring thread over the applies and commits, or reads.
     pub thread_cpu_us: Option<f64>,
     /// CPU of the process's other threads, the engine's background ones,
-    /// from the turn's start to the end of its wait; under `--perf` also of
+    /// from the turn's start to the end of its background work; under `--perf` also of
     /// the harness's threads that read `perf`'s replies.
     pub background_cpu_us: f64,
     /// CPU of every thread of the process from the turn's start to the end
@@ -406,7 +416,7 @@ pub fn worker<E: Engine + Sync>(
                     (turn.reads, pages, turn.cold) = (seen, read_in, Some(cold));
                     made
                 } else if is_beside(phase) {
-                    let (made, commit_us, beside) = reading::beside(
+                    let (made, commit_us, late, beside) = reading::beside(
                         &mut engine,
                         stream,
                         units,
@@ -415,6 +425,7 @@ pub fn worker<E: Engine + Sync>(
                         grove_version,
                     )?;
                     (turn.commit_us, turn.beside) = (commit_us, Some(beside));
+                    turn.late = Some(late);
                     made
                 } else {
                     reading::warm(&engine, &requests, meter, grove_version)?
@@ -439,6 +450,7 @@ pub fn worker<E: Engine + Sync>(
             if read_kind(phase).is_none() {
                 turn.unit_us = done.transition_us;
                 turn.commit_us = done.commit_ms.iter().map(|ms| ms * 1e3).collect();
+                turn.late = (settings.every_ms > 0).then_some(done.late);
             }
             turn.instructions = units.perf.map(|counts| counts.instructions);
             turn.cycles = units.perf.and_then(|counts| counts.cycles);
@@ -964,7 +976,7 @@ pub const MEASURES: &[Measure] = &[
     total("CPU of every thread", |turn| {
         // Beside a writer the faster engine makes more reads, and uses more.
         turn.beside.is_none().then_some(())?;
-        Some(turn.thread_cpu_us? + turn.background_cpu_us + turn.cpu_between_us)
+        Some(turn.thread_cpu_us? + turn.background_cpu_us)
     }),
     total("bytes logged", |turn| {
         (turn.blocks > 0).then_some(turn.logged_bytes as f64)
@@ -1014,14 +1026,11 @@ impl Sitting {
         (units > 0).then(|| pages.map(|pages| pages as f64 / units as f64))?
     }
 
-    /// The share of the blocks of `engine` beside the reads of `phase` that
-    /// started late.
+    /// The share of the blocks of `engine` in `phase` that started late.
     fn late(&self, phase: &str, engine: &str) -> f64 {
         let (late, blocks) = (self.of_engine(phase, engine))
-            .filter_map(|turn| turn.beside.as_ref())
-            .fold((0, 0), |sum, one| {
-                (sum.0 + one.late, sum.1 + one.block_us.len())
-            });
+            .filter_map(|turn| Some((turn.late?, turn.blocks)))
+            .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
         late as f64 / blocks.max(1) as f64
     }
 
@@ -1211,7 +1220,12 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
                 );
             }
             let beside = sitting.writer(&phase.phase, engine);
-            let said = [sitting.openings(&phase.phase, engine), beside];
+            let mut paced = sitting.of_engine(&phase.phase, engine);
+            let late = (beside.is_none() && paced.any(|turn| turn.late.is_some())).then(|| {
+                let late = sitting.late(&phase.phase, engine) * 100.0;
+                format!("each block at its time: {late:.1}% started late")
+            });
+            let said = [sitting.openings(&phase.phase, engine), beside, late];
             for said in said.into_iter().flatten() {
                 let _ = writeln!(out, "{:<18} {engine:<9} {said}", "");
             }
@@ -1386,6 +1400,28 @@ mod tests {
         let wild = |turn: usize| 0.4 + Rng::new(1_000 + turn as u64).below(2_600) as f64 / 1_000.0;
         let noisy = wall(&sitting(12, 0.5, wild));
         assert_eq!(noisy.verdict(), Verdict::NotResolved, "{noisy:?}");
+    }
+
+    /// A phase whose blocks have a time each says how many started late, and
+    /// is no verdict where that is more than one in twenty for an engine.
+    #[test]
+    fn an_engine_that_falls_behind_the_pace_gives_no_verdict() {
+        let mut all = sitting(12, 0.5, |_| 1.0);
+        assert!(!table(&all).contains("started late"));
+        for turn in &mut all.turns {
+            (turn.blocks, turn.late) = (10, Some(0));
+        }
+        all.turns[0].late = Some(10);
+        assert_eq!(all.late("create", "rocksdb"), 10.0 / 240.0);
+        assert!(table(&all).contains("each block at its time: 4.2% started late"));
+        assert!(table(&all).contains(" met"));
+        all.turns[3].late = Some(3);
+        let text = table(&all);
+        assert!(
+            text.contains("no verdict: rocksdb did not hold the pace"),
+            "{text}"
+        );
+        assert!(!text.contains(" met"), "{text}");
     }
 
     #[test]

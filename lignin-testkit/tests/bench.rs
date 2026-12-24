@@ -67,7 +67,7 @@ fn small(scratch: std::path::PathBuf) -> Settings {
         scratch,
         copies: None,
         keep: false,
-        pause_ms: 0,
+        every_ms: 0,
         engine: Default::default(),
     }
 }
@@ -1144,7 +1144,7 @@ fn a_sitting_takes_both_engines_in_turns() {
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
         .args(args(format!(
             "pair {sizes} --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
-             --set pace=block --scratch {} --out {}",
+             --every-ms 30 --scratch {} --out {}",
             scratch.display(),
             out.display()
         )))
@@ -1172,6 +1172,7 @@ fn a_sitting_takes_both_engines_in_turns() {
             }
         }
         assert!(turn.process_cpu_us > 0.0 && turn.size_bytes > 0);
+        assert_eq!(turn.late.is_some(), turn.phase != "point_get");
     }
     let again = cli::main_with(&args(format!("pair-table {}", out.display()))).unwrap();
     assert!(again.contains(&printed), "{again}\n{printed}");
@@ -1367,7 +1368,7 @@ fn reads_are_made_while_blocks_are_committed_beside_them() {
         assert!(turn.units >= 2 && !turn.unit_us.is_empty(), "{turn:?}");
         assert!(turn.unit_us.is_sorted() && turn.logged_bytes > 0);
         assert!(of.reading_us >= 480_000.0, "{turn:?}");
-        assert!(of.process_cpu_us > 0.0 && of.late <= 2);
+        assert!(of.process_cpu_us > 0.0 && turn.late.unwrap() <= 1);
         for (block, commit) in of.block_us.iter().zip(&turn.commit_us) {
             assert!(block > commit, "{turn:?}");
         }

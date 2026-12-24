@@ -105,11 +105,10 @@ pub struct Method {
     /// from before there were settings.
     #[serde(default)]
     pub engine_settings: Vec<String>,
-    /// The shortest time between the commit of a block and the next block of
-    /// a write phase, in milliseconds, the same for every engine. 0 is
-    /// back to back.
+    /// The time from the start of a block of a write phase to that of the
+    /// next, in milliseconds, the same for every engine. 0 is back to back.
     #[serde(default)]
-    pub pause_ms: u32,
+    pub every_ms: u32,
 }
 
 /// What one engine measured.
@@ -723,7 +722,7 @@ pub(crate) mod tests {
                 perf_instructions: false,
                 thread_cpu_time: false,
                 engine_settings: Vec::new(),
-                pause_ms: 0,
+                every_ms: 0,
             },
             engines,
         }

@@ -44,6 +44,7 @@ use self::{
 };
 use super::{
     engine::{Block, Counters, Engine, NodeAnatomy},
+    machine::CpuClocks,
     BenchError,
 };
 use crate::workload::{apply, Op, Outcome, TransactionOp};
@@ -65,8 +66,8 @@ pub struct RocksDbEngine {
 const BACKGROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 /// Polls of the info log, this far apart, that must all find no flush or
 /// compaction running: a finished job can start the next one.
-const IDLE_POLLS: u32 = 5;
-const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+const IDLE_POLLS: u32 = 50;
+const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The length of a subtree prefix at the front of every node record's key.
 const PREFIX_LEN: usize = 32;
@@ -302,7 +303,8 @@ impl Engine for RocksDbEngine {
         Ok(self.db.flush()?)
     }
 
-    fn wait_for_background(&mut self) -> Result<(), BenchError> {
+    fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError> {
+        let mut ended = CpuClocks::now();
         let deadline = std::time::Instant::now() + BACKGROUND_TIMEOUT;
         let mut idle_polls = 0;
         while idle_polls < IDLE_POLLS {
@@ -316,10 +318,11 @@ impl Engine for RocksDbEngine {
             idle_polls = if self.events.idle() {
                 idle_polls + 1
             } else {
+                ended = CpuClocks::now();
                 0
             };
         }
-        Ok(())
+        Ok(ended)
     }
 
     fn counters(&mut self) -> Result<Counters, BenchError> {

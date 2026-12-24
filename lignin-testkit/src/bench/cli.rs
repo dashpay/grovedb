@@ -29,8 +29,9 @@
 //! place of the owner's alone, `--read-seed N` draws what the timed reads
 //! ask for from another seed than the workload's, and
 //! `--copies DIR` makes the copy that `writes` or a sitting measures there;
-//! `--pause-ms N` lets that much time pass after every commit of a write
-//! phase, on every engine alike.
+//! `--every-ms N` starts the blocks of a write phase that far apart, on
+//! every engine alike, whatever its background work does; without it they
+//! are back to back.
 //! `reads` takes the options of `run` and measures the point gets, the
 //! point proofs and the proofs of 100 references, as rows of the phase
 //! `settled`, over the databases that a
@@ -471,7 +472,7 @@ pub fn parse_run(args: &[String]) -> Result<(RunOptions, Option<PathBuf>), Bench
                     "--seed" => settings.seed = parse_number(flag, value)?,
                     "--documents" => settings.documents = parse_number(flag, value)?,
                     "--owners" => settings.owners = parse_number(flag, value)?,
-                    "--pause-ms" => settings.pause_ms = parse_number(flag, value)?,
+                    "--every-ms" => settings.every_ms = parse_number(flag, value)?,
                     "--read-seed" => settings.read_seed = Some(parse_number(flag, value)?),
                     "--index" => {
                         settings.index = (Index::ALL.into_iter())

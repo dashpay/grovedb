@@ -10,8 +10,9 @@
 //! that two runs of one engine are apart, as a share of the smaller.
 
 use super::{
-    pair::{Bar, Verdict},
+    pair::{Bar, Verdict, LATE_ALLOWED},
     report::{self, Report, Row},
+    run::LATE_SHARE,
     BenchError,
 };
 
@@ -352,6 +353,11 @@ pub fn table(reports: &[Report], times: bool) -> Result<String, BenchError> {
             ))
         };
         let values: Vec<_> = runs.iter().filter_map(of_run).collect();
+        // The blocks of a phase had a time each, and an engine fell behind.
+        let behind = runs.iter().flat_map(|run| [run.0, run.1]).find(|engine| {
+            let late = engine.row(LATE_SHARE, phase);
+            late.is_some_and(|late| late.value > LATE_ALLOWED)
+        });
         // What no run measured is no row of these runs.
         if values.is_empty() {
             continue;
@@ -372,7 +378,10 @@ pub fn table(reports: &[Report], times: bool) -> Result<String, BenchError> {
             row.apart[1],
             row.floor(),
             part.bar().ratio,
-            row.verdict(part.bar()),
+            match behind {
+                Some(late) => format!("no verdict: {} did not hold the pace", late.engine),
+                None => row.verdict(part.bar()).to_string(),
+            },
         );
     }
     Ok(out)
@@ -442,6 +451,16 @@ mod tests {
         );
         assert!(!quick.contains("load: wall"), "{quick}");
         assert!(line(&table(&runs, true).unwrap(), "load: wall").ends_with(" missed"));
+
+        // Of an engine that started too many blocks late nothing is judged.
+        let mut behind = run(100.0, 20.0);
+        behind.engines[0].rows.push(row(LATE_SHARE, "load", 0.2));
+        let some = table(&[run(100.0, 20.0), run(100.0, 20.0), behind], false).unwrap();
+        assert!(
+            line(&some, "load: bytes logged")
+                .ends_with("no verdict: rocksdb did not hold the pace"),
+            "{some}"
+        );
 
         let says = |runs: &[Report]| table(runs, false).unwrap_err().to_string();
         assert_eq!(says(&[]), "no report");
