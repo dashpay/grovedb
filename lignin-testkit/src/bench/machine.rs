@@ -683,25 +683,53 @@ pub fn drop_dir_cache(dir: &Path) -> bool {
 pub struct Perf {
     child: Child,
     control: File,
-    acks: mpsc::Receiver<String>,
-    /// The thread that reads what `perf` answers, and the pipe it reads:
-    /// it ends with [`END_OF_ACKS`], and not when `perf` does, since it has
-    /// the pipe open for writing too.
-    reader: Option<(std::thread::JoinHandle<()>, File)>,
+    acks: Acks,
     output: PathBuf,
     dir: PathBuf,
 }
 
-/// The line that ends the thread that reads the answers of a [`Perf`].
+/// What `perf` answers, line by line, read by a thread of its own. The
+/// thread ends with this and not when `perf` does, since it has the pipe
+/// open for writing too.
+struct Acks {
+    lines: mpsc::Receiver<String>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    pipe: File,
+}
+
+/// The line that ends the thread of [`Acks`].
 const END_OF_ACKS: &str = "end";
 
-impl Drop for Perf {
+impl Acks {
+    /// Reads `pipe`, which is open for reading and writing. None where there
+    /// is no thread for it.
+    fn read(pipe: File) -> Option<Acks> {
+        let (sender, lines) = mpsc::channel();
+        let from = pipe.try_clone().ok()?;
+        let reader = std::thread::Builder::new()
+            .spawn(move || {
+                for line in BufReader::new(from).lines().map_while(Result::ok) {
+                    if line == END_OF_ACKS {
+                        return;
+                    }
+                    let _ = sender.send(line);
+                }
+            })
+            .ok()?;
+        Some(Acks {
+            lines,
+            reader: Some(reader),
+            pipe,
+        })
+    }
+}
+
+impl Drop for Acks {
     fn drop(&mut self) {
-        if let Some((reader, mut acks)) = self.reader.take() {
-            // `perf` may have left a part of a line there.
-            if write!(acks, "\n{END_OF_ACKS}\n").is_ok() {
-                let _ = reader.join();
-            }
+        // `perf` may have left a part of a line there.
+        let ended = write!(self.pipe, "\n{END_OF_ACKS}\n").is_ok();
+        if let Some(reader) = self.reader.take().filter(|_| ended) {
+            let _ = reader.join();
         }
     }
 }
@@ -838,7 +866,7 @@ impl Perf {
             .open(&ack_path)
             .ok()?;
         // Whatever can fail is done before there is a process to leave behind.
-        let end_of_acks = ack.try_clone().ok()?;
+        let acks = Acks::read(ack)?;
         let child = Command::new("perf")
             // Else a thread that the measured one starts is counted with it.
             .args(["stat", "--no-inherit", "-x", ",", "-e"])
@@ -856,20 +884,10 @@ impl Perf {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let (sender, acks) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(ack).lines().map_while(Result::ok) {
-                if line == END_OF_ACKS {
-                    return;
-                }
-                let _ = sender.send(line);
-            }
-        });
         let mut perf = Perf {
             child,
             control,
             acks,
-            reader: Some((reader, end_of_acks)),
             output,
             dir: dir.to_path_buf(),
         };
@@ -902,7 +920,7 @@ impl Perf {
         }
         // perf writes each "ack\n" with its C string terminator.
         matches!(
-            self.acks.recv_timeout(PERF_ACK_TIMEOUT),
+            self.acks.lines.recv_timeout(PERF_ACK_TIMEOUT),
             Ok(line) if line.trim_matches(|c: char| c.is_whitespace() || c == '\0') == "ack"
         )
     }
@@ -1464,7 +1482,7 @@ mod tests {
         let Some(perf) = Perf::attach(tid, &dir.path().join("perf-ends")) else {
             return;
         };
-        let (reader, _) = perf.reader.as_ref().unwrap();
+        let reader = perf.acks.reader.as_ref().unwrap();
         let (sender, ended) = mpsc::channel();
         let watched = reader.thread().id();
         assert!(!reader.is_finished());

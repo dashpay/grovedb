@@ -395,7 +395,10 @@ impl Tuning {
 /// What of the stats moves while the background work has something to
 /// do: whether a turn of write-back is under way, the values that wait
 /// for their place, and everything that write-back, the cleaner and the
-/// reclaimer have written, moved and given back.
+/// reclaimer have written, moved and given back. How often the reclaimer
+/// found a page held back is not in it: a page that the latest commit wrote
+/// is freed after the next commit, and until then the reclaimer looks again
+/// and again and does nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Background {
     waiting: (bool, usize),
@@ -429,12 +432,22 @@ impl Background {
                 cleaner.value_files_closed,
                 cleaner.value_files_dropped,
             ],
-            reclaimed: (stats.reclaimed, stats.ids_released),
+            reclaimed: (work_of(stats.reclaimed), stats.ids_released),
         }
     }
 
     fn waits(&self) -> bool {
         self.waiting != (false, 0)
+    }
+}
+
+/// What of `reclaimed` was work.
+fn work_of(reclaimed: lignindb::db::ReclaimStats) -> lignindb::db::ReclaimStats {
+    lignindb::db::ReclaimStats {
+        blocked_by_copies: 0,
+        blocked_by_newborn: 0,
+        blocked_by_contention: 0,
+        ..reclaimed
     }
 }
 
@@ -741,6 +754,7 @@ impl Engine for LigninDbEngine {
         let first = self.stats();
         no_failure(&first)?;
         let mut last = Background::of(&first);
+        let mut moved = None;
         let mut idle_polls = 0;
         // A reading counts for the quiet time only after a whole interval,
         // so the wait ends where the bound leaves no room for one.
@@ -748,7 +762,8 @@ impl Engine for LigninDbEngine {
         while idle_polls < IDLE_POLLS {
             if deadline.saturating_duration_since(Instant::now()) < interval {
                 return Err(BenchError::Check(format!(
-                    "LigninDB's background work did not go idle in {BACKGROUND_TIMEOUT:?}"
+                    "LigninDB's background work did not go idle in {BACKGROUND_TIMEOUT:?}; what \
+                     moved last: {moved:?}"
                 )));
             }
             std::thread::sleep(interval);
@@ -759,6 +774,7 @@ impl Engine for LigninDbEngine {
                 idle_polls + 1
             } else {
                 ended = CpuClocks::now();
+                moved = Some((last, now));
                 0
             };
             last = now;
@@ -864,6 +880,22 @@ mod tests {
             key: key.to_vec(),
             element,
         })
+    }
+
+    /// A page that waits for the next commit is looked at again and again,
+    /// which is no work: the wait for the background work ends.
+    #[test]
+    fn a_page_that_is_held_back_is_no_work() {
+        let reclaimed = |merks, held_back| lignindb::db::ReclaimStats {
+            merks,
+            waiting: 1,
+            blocked_by_copies: held_back,
+            blocked_by_newborn: held_back,
+            blocked_by_contention: held_back,
+            ..Default::default()
+        };
+        assert_eq!(work_of(reclaimed(5, 1)), work_of(reclaimed(5, 2)));
+        assert_ne!(work_of(reclaimed(5, 1)), work_of(reclaimed(6, 1)));
     }
 
     #[test]
