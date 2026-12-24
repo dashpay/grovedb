@@ -1,6 +1,6 @@
 # The scorecard against RocksDB
 
-LigninDB task PERF-09-F2 ([plan](https://github.com/dashpay/grovedb/issues/1052)): every performance row, LigninDB over RocksDB, like with like, against one bar. It is the ruler of the rounds that tune the engine, so it is fixed before they begin. **No row has been scored yet.** This section says how a row is measured and judged; the rows follow it.
+LigninDB task PERF-09-F2 ([plan](https://github.com/dashpay/grovedb/issues/1052)): every performance row, LigninDB over RocksDB, like with like, against a bar. It is the ruler of the work on the engine, so it is fixed before that work begins. The first card is the [baseline](#the-baseline) at the end; what stands before it says how a row is measured and judged.
 
 ## How a time row is measured
 
@@ -30,6 +30,23 @@ A machine that is short of memory takes file cache back from every process, also
 - had an engine that held more than 0.9 of its memory limit. On tmpfs that is the peak of its cgroup. On disk it is the memory that cannot be taken back, since the peak there has file cache in it, and a loss of that cache shows as reads of storage.
 
 It is a rule of counts, and never of a ratio. The table gives the groups dropped for each engine.
+
+## The queries
+
+A node answers queries, and a point get is none. So beside the three reads above, which stay as they were, the card has the queries for documents that Dash Platform's Drive makes, each without a proof (`GroveDb::query_item_value`) and with one (`GroveDb::prove_query`), on the committed state and with no transaction:
+
+| Phase (`_query`, `_proof`) | Asks for | Made as |
+| --- | --- | --- |
+| `document` | one document by its id | a key in the primary tree, limit 1 |
+| `absent` | an id that no document has | the same |
+| `keys` | 100 documents by their ids, the most Drive takes | 100 keys in the primary tree, limit 100 |
+| `range` | the 100 documents behind an id | the keys after it, limit 100 |
+| `owner` | 100 documents of an owner, by an index of the owner | the owner's key in the index; below it all references under the key 0, and the conditional subquery that Drive adds for documents without the property; limit 100 |
+| `dated` | 100 documents of an owner in the order of their creation, by an index of the owner and that time | all times of the owner; below each the same two subqueries; limit 100 |
+
+100 is Drive's limit where a client names none. `dated` has a state of its own (`--index owner-created`), modelled on DashPay's contact requests: every time has a tree of its own with another for its references, so 100 results open 200 small trees more. "100 references", one of the three older reads, asks one tree of references for everything; it leaves out a level and the conditional subquery, so `owner` is what a client of a node sends.
+
+**Both engines have to answer alike.** Before a kind of read is timed, each engine answers the same 16 reads of it, every proof is verified against the root hash and has to show what the query without a proof found, and a sitting is refused where the two differ in a value, a proof, the root hash or an `OperationCost`.
 
 ## The rows of whole runs
 
@@ -84,11 +101,158 @@ A change can fit the inputs it was made on. So these are named before the tuning
 
 ## How a row is judged
 
-The rule is the same for every row, and was fixed before the first scored sitting. The sittings before it were made to choose the length of the turns and the number of the groups, and none of them is scored.
+1. **The noise floor** of a row is the largest distance from 1.0 of any bound of its controls' 95% intervals, both engines' controls, in that sitting. For a row of whole runs it is the most that two runs of one engine are apart.
+2. **Each row has a bar and an upper bound:**
 
-1. **The noise floor** of a row is the largest distance from 1.0 of any bound of its controls' 95% intervals, both engines' controls, in that sitting.
-2. **Win:** the upper bound of the ratio's interval plus the floor is at most 0.90. **Ahead, not clearly:** the two together are below 1.0. **Loss:** the lower bound less the floor is above 1.0. **Everything else is not resolved**, which is no win; so is a row of fewer than six groups.
+   | Row | Bar | Upper bound |
+   | --- | --- | --- |
+   | a point query with proof (point proof, `document_proof`) | 0.272 | 0.326 |
+   | every other read and query, and the bytes a cold read reads | 0.50 | 0.60 |
+   | everything else: a transition, a whole block, a commit, the load, the bytes, the size, the CPU of every thread | 1.10 | 1.10 |
+
+   **Met:** the ratio is at most the bar, and the upper end of its interval plus the floor at most the upper bound. **Missed:** the lower end less the floor is above the bar. **Everything else is not resolved**; so is a row of fewer than six groups. Only a row that is met counts for the engine.
 3. **A row is void in a sitting** where the whole interval of a control lies more than 0.03 from 1.0. That is a drift or an effect of the order, not noise: its cause is looked for and the row is measured again, and nothing is widened for it.
-4. The table prints the floor and both controls beside every ratio, also where the row wins.
+4. The table prints the floor and both controls beside every ratio, also where the row is met.
+
+**The bars were changed after the baseline had been measured.** Until then one rule held for every row, fixed before the first scored sitting: **win** where the upper end plus the floor is at most 0.90, **ahead, not clearly** where the two are below 1.0, **loss** where the lower end less the floor is above 1.0. The aim then became an engine whose reads and queries take half of what RocksDB's take, whose writes may take a little more. The baseline's ratios, intervals and floors are untouched by that, and it gives the verdict of the first rule beside that of the new.
 
 A ratio that was measured under load is not the ratio of an idle machine and need not favour either engine, so the cycles and the instructions of the measuring thread, the load, the pressure and the steal stand beside every time row.
+
+## The baseline
+
+The quick card of 23 December 2026, 11:32 to 23:25 UTC, on a shared Linux machine of 32 threads (x86-64): the engine of `f91ba8b9`, with the state and the numbers of turns given above. LigninDB over RocksDB; where a row gives two numbers in brackets, they are RocksDB's and LigninDB's.
+
+**Its paced phases do not treat the engines alike.** `pace=block` holds the next block back until LigninDB's write-back has had a turn, and does nothing of the kind for RocksDB. So in the paced phases and in those of the state larger than memory, the cycles and the CPU of the writes are no verdict; their instructions are, and stand beside those of the phases back to back. The card was left on that rule because the measurements of November were made by it.
+
+### Reads of the baseline
+
+| Row | Sitting | Ratio [interval] | Floor | Read from | New bar | First rule |
+| --- | --- | --- | --- | --- | --- | --- |
+| cold point get: bytes read (52,497 / 179,371) | whole runs | 3.417 [3.222, 3.612] | 0.035 | 3 runs | missed | loss |
+| cold 100 references: bytes read (3,160,815 / 8,027,921) | whole runs | 2.540 [2.421, 2.659] | 0.024 | 3 runs | missed | loss |
+| point proof: CPU of every thread | pool 162 MiB | 0.736 [0.722, 0.749] | 0.029 | 48 groups | missed | win |
+| point proof: instructions | pool 162 MiB | 0.717 [0.716, 0.721] | 0.007 | 48 groups | missed | win |
+| point proof: cycles | pool 162 MiB | 0.714 [0.705, 0.725] | 0.027 | 48 groups | missed | win |
+| point get: instructions | pool 162 MiB | 1.198 [1.190, 1.207] | 0.022 | 48 groups | missed | loss |
+| point proof: instructions | pool 256 MiB | 0.635 [0.635, 0.636] | 0.005 | 45 groups, 3 dropped | missed | win |
+| point get: CPU of every thread | pool 162 MiB | 1.159 [1.130, 1.189] | 0.046 | 48 groups | missed | loss |
+| point proof: CPU of every thread | pool 256 MiB | 0.626 [0.610, 0.644] | 0.056 | 45 groups, 3 dropped | missed | win |
+| point get: cycles | pool 162 MiB | 1.106 [1.087, 1.121] | 0.039 | 48 groups | missed | loss |
+| point proof: wall median | pool 256 MiB | 0.592 [0.579, 0.606] | 0.035 | 45 groups, 3 dropped | missed | win |
+| point proof: cycles | pool 256 MiB | 0.592 [0.582, 0.612] | 0.047 | 45 groups, 3 dropped | missed | win |
+| 100 references: instructions | pool 162 MiB | 1.005 [0.999, 1.006] | 0.008 | 46 groups, 2 dropped | missed | not resolved |
+| 100 references: CPU of every thread | pool 162 MiB | 0.931 [0.913, 0.949] | 0.037 | 46 groups, 2 dropped | missed | ahead, not clearly |
+| 100 references: cycles | pool 162 MiB | 0.912 [0.899, 0.940] | 0.060 | 46 groups, 2 dropped | missed | not resolved |
+| point get: CPU of every thread | pool 256 MiB | 0.730 [0.715, 0.745] | 0.047 | 44 groups, 4 dropped | missed | win |
+| point get: cycles | pool 256 MiB | 0.680 [0.661, 0.696] | 0.042 | 44 groups, 4 dropped | missed | win |
+| 100 references: instructions | pool 256 MiB | 0.659 [0.658, 0.660] | 0.002 | 151 groups, 1 dropped | missed | win |
+| 100 references: CPU of every thread | pool 256 MiB | 0.651 [0.641, 0.661] | 0.030 | 151 groups, 1 dropped | missed | win |
+| point get: wall median | pool 256 MiB | 0.648 [0.634, 0.659] | 0.032 | 44 groups, 4 dropped | missed | win |
+| 100 references: cycles | pool 256 MiB | 0.637 [0.627, 0.650] | 0.034 | 151 groups, 1 dropped | missed | win |
+| point get: instructions | pool 256 MiB | 0.631 [0.626, 0.643] | 0.004 | 44 groups, 4 dropped | missed | win |
+| 100 references: wall median | pool 256 MiB | 0.631 [0.616, 0.646] | 0.037 | 151 groups, 1 dropped | missed | win |
+| cold point proof: bytes read (125,064 / 361,984) | whole runs | 2.900 [0.492, 5.307] | 0.711 | 3 runs | not resolved | not resolved |
+
+### Writes, bytes, size and the rest of the baseline
+
+| Row | Sitting | Ratio [interval] | Floor | Read from | New bar | First rule |
+| --- | --- | --- | --- | --- | --- | --- |
+| update: CPU of every thread | back to back | 3.516 [3.040, 4.015] | 0.294 | 47 groups, 1 dropped | missed | loss |
+| create: CPU of every thread | back to back | 3.196 [2.883, 3.528] | 0.318 | 96 groups | missed | loss |
+| delete: CPU of every thread | back to back | 3.181 [2.674, 3.747] | 0.342 | 48 groups | missed | loss |
+| load: cycles (1,937,409 / 4,574,670) | whole runs | 2.370 [1.853, 2.887] | 0.210 | 3 runs | missed | loss |
+| delete: cycles | back to back | 2.113 [2.036, 2.243] | 0.048 | 48 groups | missed | loss |
+| update: cycles | back to back | 2.034 [1.936, 2.081] | 0.088 | 47 groups, 1 dropped | missed | loss |
+| load: whole block cycles (2,529,075,657,918 / 4,997,130,191,477) | whole runs | 1.985 [1.518, 2.452] | 0.223 | 3 runs | missed | loss |
+| create: cycles | back to back | 1.979 [1.948, 2.020] | 0.039 | 96 groups | missed | loss |
+| load: instructions (2,231,925 / 4,236,612) | whole runs | 1.898 [1.883, 1.914] | 0.004 | 3 runs | missed | loss |
+| update: instructions | paced | 1.872 [1.829, 1.928] | 0.008 | 46 groups, 2 dropped | missed | loss |
+| update: instructions | larger than memory | 1.870 [1.831, 1.941] | 0.012 | 24 groups | missed | loss |
+| update: instructions | back to back | 1.868 [1.836, 1.927] | 0.007 | 47 groups, 1 dropped | missed | loss |
+| delete: instructions | back to back | 1.846 [1.808, 1.930] | 0.007 | 48 groups | missed | loss |
+| delete: instructions | paced | 1.845 [1.817, 1.928] | 0.006 | 47 groups, 1 dropped | missed | loss |
+| delete: instructions | larger than memory | 1.836 [1.766, 1.940] | 0.011 | 24 groups | missed | loss |
+| create: instructions | paced | 1.823 [1.790, 1.883] | 0.006 | 92 groups, 4 dropped | missed | loss |
+| create: instructions | larger than memory | 1.813 [1.753, 1.907] | 0.012 | 24 groups | missed | loss |
+| create: instructions | back to back | 1.807 [1.791, 1.871] | 0.006 | 96 groups | missed | loss |
+| delete: whole block cycles | back to back | 1.805 [1.700, 1.851] | 0.084 | 48 groups | missed | loss |
+| update: whole block cycles | back to back | 1.707 [1.635, 1.720] | 0.098 | 47 groups, 1 dropped | missed | loss |
+| create: whole block cycles | back to back | 1.662 [1.628, 1.700] | 0.044 | 96 groups | missed | loss |
+| checkpoint: instructions (505,886 / 1,436,991) | whole runs | 2.841 [1.092, 4.589] | 0.544 | 3 runs | not resolved | not resolved |
+| update: size at its end (1,285,052,982 / 1,294,620,776) | whole runs | 1.007 [0.842, 1.173] | 0.128 | 3 runs | not resolved | not resolved |
+| delete: size at its end (1,237,183,320 / 1,182,610,098) | whole runs | 0.954 [0.630, 1.279] | 0.308 | 3 runs | not resolved | not resolved |
+| delete: physical bytes (60,936 / 45,006) | whole runs | 0.741 [-0.245, 1.726] | 1.419 | 3 runs | not resolved | not resolved |
+| reopen: instructions (94,861,250 / 68,851,472) | whole runs | 0.726 [0.457, 0.995] | 0.309 | 3 runs | not resolved | not resolved |
+| load: commit cycles (11,833,335 / 8,449,207) | whole runs | 0.719 [0.540, 0.898] | 0.266 | 3 runs | not resolved | not resolved |
+| update: physical bytes (57,840 / 29,198) | whole runs | 0.504 [0.059, 0.948] | 0.938 | 3 runs | not resolved | not resolved |
+| create: physical bytes (67,069 / 32,793) | whole runs | 0.491 [0.003, 0.978] | 1.026 | 3 runs | not resolved | not resolved |
+| update: CPU of every thread | paced | 4.022 [3.500, 4.552] | 0.283 | 46 groups, 2 dropped | no verdict | loss |
+| delete: CPU of every thread | paced | 3.809 [3.319, 4.310] | 0.270 | 47 groups, 1 dropped | no verdict | loss |
+| create: CPU of every thread | paced | 3.607 [3.257, 3.972] | 0.298 | 92 groups, 4 dropped | no verdict | loss |
+| update: CPU of every thread | larger than memory | 3.079 [2.667, 3.520] | 0.412 | 24 groups | no verdict | loss |
+| delete: CPU of every thread | larger than memory | 2.709 [2.321, 3.139] | 0.366 | 24 groups | no verdict | loss |
+| create: CPU of every thread | larger than memory | 2.490 [2.138, 2.902] | 0.471 | 24 groups | no verdict | loss |
+| delete: cycles | paced | 2.170 [2.066, 2.247] | 0.042 | 47 groups, 1 dropped | no verdict | loss |
+| update: cycles | paced | 2.098 [2.031, 2.138] | 0.073 | 46 groups, 2 dropped | no verdict | loss |
+| create: cycles | paced | 2.074 [2.032, 2.138] | 0.041 | 92 groups, 4 dropped | no verdict | loss |
+| delete: whole block cycles | paced | 1.755 [1.707, 1.861] | 0.060 | 47 groups, 1 dropped | no verdict | loss |
+| update: whole block cycles | paced | 1.753 [1.672, 1.792] | 0.056 | 46 groups, 2 dropped | no verdict | loss |
+| create: whole block cycles | paced | 1.714 [1.664, 1.753] | 0.031 | 92 groups, 4 dropped | no verdict | loss |
+| update: cycles | larger than memory | 1.517 [1.454, 1.624] | 0.106 | 24 groups | no verdict | loss |
+| delete: cycles | larger than memory | 1.486 [1.376, 1.535] | 0.166 | 24 groups | no verdict | loss |
+| create: cycles | larger than memory | 1.480 [1.407, 1.549] | 0.146 | 24 groups | no verdict | loss |
+| update: whole block cycles | larger than memory | 1.363 [1.307, 1.441] | 0.092 | 24 groups | no verdict | loss |
+| create: whole block cycles | larger than memory | 1.327 [1.261, 1.368] | 0.146 | 24 groups | no verdict | loss |
+| delete: whole block cycles | larger than memory | 1.318 [1.239, 1.337] | 0.132 | 24 groups | no verdict | loss |
+| update: commit cycles | paced | 0.497 [0.480, 0.519] | 0.074 | 46 groups, 2 dropped | no verdict | win |
+| create: commit cycles | paced | 0.496 [0.483, 0.510] | 0.053 | 92 groups, 4 dropped | no verdict | win |
+| delete: commit cycles | paced | 0.474 [0.462, 0.497] | 0.112 | 47 groups, 1 dropped | no verdict | win |
+| create: commit cycles | larger than memory | 0.450 [0.426, 0.462] | 0.096 | 24 groups | no verdict | win |
+| update: commit cycles | larger than memory | 0.442 [0.426, 0.459] | 0.132 | 24 groups | no verdict | win |
+| delete: commit cycles | larger than memory | 0.403 [0.388, 0.425] | 0.107 | 24 groups | no verdict | win |
+| update: size at its end (1,280,082,732 / 1,257,502,843) | whole paced phases | 0.982 [0.982, 0.983] | 0.000 | 3 runs | met | ahead, not clearly |
+| create: size at its end (1,302,007,353 / 1,265,468,828) | whole runs | 0.972 [0.921, 1.024] | 0.034 | 3 runs | met | not resolved |
+| create: size at its end (1,322,278,511 / 1,263,308,790) | whole paced phases | 0.955 [0.947, 0.964] | 0.006 | 3 runs | met | ahead, not clearly |
+| size, right after the load (1,026,263,259 / 963,062,499) | whole runs | 0.938 [0.930, 0.947] | 0.016 | 3 runs | met | ahead, not clearly |
+| size, flushed (1,025,906,733 / 962,070,663) | whole runs | 0.938 [0.933, 0.943] | 0.013 | 3 runs | met | ahead, not clearly |
+| delete: size at its end (1,251,423,357 / 1,079,388,915) | whole paced phases | 0.863 [0.860, 0.865] | 0.002 | 3 runs | met | win |
+| update: physical bytes (58,558 / 43,437) | whole paced phases | 0.742 [0.716, 0.768] | 0.028 | 3 runs | met | win |
+| delete: physical bytes (60,347 / 41,469) | whole paced phases | 0.687 [0.664, 0.711] | 0.025 | 3 runs | met | win |
+| create: physical bytes (66,054 / 44,893) | whole paced phases | 0.680 [0.655, 0.705] | 0.027 | 3 runs | met | win |
+| create: commit cycles | back to back | 0.571 [0.539, 0.584] | 0.060 | 96 groups | met | win |
+| update: commit cycles | back to back | 0.563 [0.536, 0.604] | 0.130 | 47 groups, 1 dropped | met | win |
+| delete: commit cycles | back to back | 0.540 [0.507, 0.553] | 0.109 | 48 groups | met | win |
+| create: commit instructions | back to back | 0.411 [0.408, 0.416] | 0.042 | 96 groups | met | win |
+| create: commit instructions | paced | 0.408 [0.403, 0.413] | 0.042 | 92 groups, 4 dropped | met | win |
+| create: commit instructions | larger than memory | 0.397 [0.390, 0.407] | 0.042 | 24 groups | met | win |
+| load: physical bytes (49,029 / 19,361) | whole runs | 0.395 [0.261, 0.529] | 0.274 | 3 runs | met | win |
+| update: commit instructions | back to back | 0.380 [0.373, 0.386] | 0.032 | 47 groups, 1 dropped | met | win |
+| update: commit instructions | paced | 0.379 [0.371, 0.382] | 0.029 | 46 groups, 2 dropped | met | win |
+| update: commit instructions | larger than memory | 0.372 [0.365, 0.383] | 0.053 | 24 groups | met | win |
+| delete: commit instructions | back to back | 0.349 [0.344, 0.355] | 0.039 | 48 groups | met | win |
+| delete: commit instructions | paced | 0.346 [0.342, 0.351] | 0.041 | 47 groups, 1 dropped | met | win |
+| delete: commit instructions | larger than memory | 0.345 [0.340, 0.349] | 0.029 | 24 groups | met | win |
+| load: bytes logged (20,995 / 3,730) | whole runs | 0.178 [0.174, 0.182] | 0.018 | 3 runs | met | win |
+| create: bytes logged | larger than memory | 0.176 [0.172, 0.180] | 0.102 | 24 groups | met | win |
+| create: bytes logged (22,828 / 3,963) | whole runs | 0.174 [0.164, 0.184] | 0.047 | 3 runs | met | win |
+| create: bytes logged | paced | 0.173 [0.170, 0.175] | 0.056 | 92 groups, 4 dropped | met | win |
+| create: bytes logged | back to back | 0.173 [0.171, 0.176] | 0.044 | 96 groups | met | win |
+| create: bytes logged (22,828 / 3,953) | whole paced phases | 0.173 [0.173, 0.173] | 0.001 | 3 runs | met | win |
+| update: bytes logged (21,004 / 3,259) | whole paced phases | 0.155 [0.155, 0.156] | 0.003 | 3 runs | met | win |
+| update: bytes logged | paced | 0.154 [0.151, 0.157] | 0.057 | 46 groups, 2 dropped | met | win |
+| update: bytes logged | back to back | 0.154 [0.151, 0.157] | 0.095 | 47 groups, 1 dropped | met | win |
+| update: bytes logged (21,004 / 3,233) | whole runs | 0.154 [0.129, 0.179] | 0.131 | 3 runs | met | win |
+| update: bytes logged | larger than memory | 0.153 [0.148, 0.157] | 0.122 | 24 groups | met | win |
+| delete: bytes logged (22,022 / 3,072) | whole runs | 0.139 [0.021, 0.258] | 0.787 | 3 runs | met | not resolved |
+| delete: bytes logged | larger than memory | 0.117 [0.114, 0.120] | 0.149 | 24 groups | met | win |
+| delete: bytes logged | paced | 0.114 [0.111, 0.117] | 0.097 | 47 groups, 1 dropped | met | win |
+| delete: bytes logged | back to back | 0.114 [0.111, 0.117] | 0.074 | 48 groups | met | win |
+| delete: bytes logged (22,022 / 2,430) | whole paced phases | 0.110 [0.110, 0.110] | 0.001 | 3 runs | met | win |
+
+### What the baseline does not show
+
+- **The physical bytes of phases back to back** follow how much LigninDB's cleaner copied: 6 to 47 KB a transition over the three runs, and where it copied least, up to 2,357 page versions stood waiting to be written back. A run that leaves that work behind has written fewer bytes. The bytes of the paced phases are steady (floor 0.03 at most). The bytes of the load may be flattered in the same way.
+- **The CPU of every thread** includes what a process used between its turns. Without that part it is 2.3 to 2.4 back to back.
+- **The bytes of a cold point proof** did not repeat on LigninDB: 291, 297 and 498 KB, where RocksDB read 126, 126 and 124 KB. They were counted for the whole process.
+- **The reads of storage of the state larger than memory**, which no interval was taken of: LigninDB 286, 279 and 278 KB a create, update and delete in about 25 reads, RocksDB 182, 147 and 197 KB in 44, 35 and 47. In the control with 4 GiB RocksDB still made 11, 4 and 5 reads, and LigninDB 1.0, 0.03 and 1.6, so part of RocksDB's are the neighbours' doing.
+- **Replays of the chains**, one run each and so no verdict: at the end RocksDB's store was 4.10 times as large as LigninDB's on testnet (3,165 and 771 MB) and 1.66 times on mainnet (208 and 125 MB). A copy of RocksDB's testnet store that was compacted by hand came down to 848 MB before a time limit ended it. The instructions of the whole process were 1.22 and 1.23 times RocksDB's, with the node's own work, which is the same on both, in them.
