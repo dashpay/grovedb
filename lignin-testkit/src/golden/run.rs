@@ -141,6 +141,10 @@ impl<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine> Runner<'db, E> {
             | Applied::Abandoned
             | Applied::SnapshotOpens
             | Applied::SnapshotCloses => Value::Nothing,
+            Applied::UndoScopes { open, poisoned } => Value::Record(
+                "undo scopes",
+                vec![("open", number(open)), ("poisoned", Field::Flag(poisoned))],
+            ),
             Applied::Flag(flag) => Value::Record("flag", vec![("flag", Field::Flag(flag))]),
             Applied::Existing(element) => {
                 Value::Record("existing", vec![("element", optional(element)?)])

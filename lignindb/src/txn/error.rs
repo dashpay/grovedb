@@ -12,6 +12,7 @@ use lignin_tree::{
 };
 
 use super::key::{Subtree, Unit};
+use crate::savepoint::SavepointError;
 
 /// The element that hosts a subtree, as an error names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -872,6 +873,11 @@ pub enum TxnError {
     /// up to the root, and it is not committed so (SC9, CM1). The
     /// transaction is as it was.
     NotFinalized,
+    /// An undo scope of the transaction is open, which its commit needs
+    /// closed, or the transaction is poisoned, and then it is not
+    /// committed and no write scope is opened on it (`crate::savepoint`).
+    /// The transaction is as it was.
+    Undo(SavepointError),
     /// The tree layer did not apply a write.
     Fragment(FragmentError),
     /// A stale hash was not made
@@ -931,6 +937,7 @@ impl fmt::Display for TxnError {
                 write!(f, "another open scope of the transaction holds {unit}")
             }
             Self::NotFinalized => f.write_str("the transaction has a pending mark left"),
+            Self::Undo(error) => write!(f, "{error}"),
             Self::Fragment(error) => write!(f, "tree pages: {error}"),
             Self::Hash(error) => write!(f, "a stale hash was not made: {error}"),
             Self::Node(error) => write!(f, "node: {error}"),
@@ -958,6 +965,7 @@ impl Error for TxnError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Batch(error) => Some(error),
+            Self::Undo(error) => Some(error),
             Self::Fragment(error) => Some(error),
             Self::Hash(error) => Some(error),
             Self::Node(error) => Some(error),

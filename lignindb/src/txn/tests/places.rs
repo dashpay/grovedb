@@ -1790,3 +1790,5 @@ fn the_committed_cells_a_walk_showed_answer_a_read_by_key_under_their_lease() {
     assert_eq!(read_checked(&world, &tx, 1, &way[2]), (1, false));
     assert_eq!(world.commit(tx, &[]), Outcome::Empty);
 }
+
+mod undo_scopes;

@@ -18,7 +18,10 @@ use super::{PrefixedRocksDbImmediateStorageContext, PrefixedRocksDbTransactionCo
 use crate::{
     cost_model::{
         rules::{self, Keyspace},
-        state::{charge_batch, BatchOp, Cursor, Database, Record, StoredKey, Transaction, Write},
+        state::{
+            charge_batch, BatchOp, Cursor, Database, Record, StoredKey, Transaction, UndoRefusal,
+            Write,
+        },
     },
     error::Error,
     flat::{pending_prefix_drops_namespace, PendingPrefixDropRecord, PendingPrefixDrops},
@@ -122,6 +125,12 @@ pub struct WriteBatchWithTransaction<const TRANSACTION: bool> {
     writes: Vec<Write>,
 }
 
+/// A refusal of the undo scopes, in the words of the storage of the
+/// RocksDB engine.
+fn undo_refusal(refusal: UndoRefusal) -> Error {
+    Error::StorageError(refusal.words().to_string())
+}
+
 /// A started storage transaction.
 pub struct Tx<'db> {
     db: &'db Database,
@@ -177,18 +186,23 @@ impl<'db> Tx<'db> {
         writes: impl IntoIterator<Item = Write>,
     ) -> Result<(), Error> {
         self.refuse_snapshot_write(operation)?;
-        self.state().write(writes);
+        let mut state = self.state();
+        state.sound().map_err(undo_refusal)?;
+        state.write(writes);
         Ok(())
     }
 
     /// Consume and commit the transaction. Refused on a snapshot read
+    /// transaction, with an undo scope open and on a poisoned
     /// transaction.
     pub fn commit(self) -> Result<(), Error> {
         self.refuse_snapshot_write("commit")?;
-        self.state
+        let state = self
+            .state
             .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .commit(self.db);
+            .unwrap_or_else(PoisonError::into_inner);
+        state.undo_closed().map_err(undo_refusal)?;
+        state.commit(self.db);
         Ok(())
     }
 
@@ -204,10 +218,37 @@ impl<'db> Tx<'db> {
         self.state().set_savepoint();
     }
 
+    /// Whether a savepoint was asked for inside an undo scope.
+    pub fn is_poisoned(&self) -> bool {
+        self.state().is_poisoned()
+    }
+
+    /// The number of undo scopes currently open.
+    pub fn undo_scope_depth(&self) -> usize {
+        self.state().undo_scope_depth()
+    }
+
+    /// Start a nested write scope. Refused on a snapshot read transaction.
+    pub fn begin_undo_scope(&self) -> Result<(), Error> {
+        self.refuse_snapshot_write("begin undo")?;
+        self.state().begin_undo_scope().map_err(undo_refusal)
+    }
+
+    /// Close the innermost scope, keeping its writes.
+    pub fn finish_undo_scope(&self) -> Result<(), Error> {
+        self.state().finish_undo_scope().map_err(undo_refusal)
+    }
+
+    /// Close the innermost scope and discard its writes.
+    pub fn rollback_undo_scope(&self) -> Result<(), Error> {
+        self.state().rollback_undo_scope().map_err(undo_refusal)
+    }
+
     /// Undo all operations in this transaction since the most recent
-    /// [`Tx::set_savepoint`], popping that savepoint.
+    /// [`Tx::set_savepoint`], popping that savepoint. Refused with an undo
+    /// scope open and on a poisoned transaction.
     pub fn rollback_to_savepoint(&self) -> Result<(), Error> {
-        if self.state().rollback_to_savepoint() {
+        if self.state().rollback_to_savepoint().map_err(undo_refusal)? {
             Ok(())
         } else {
             Err(Error::RocksDBError(EngineError(

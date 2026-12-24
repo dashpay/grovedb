@@ -593,3 +593,5 @@ fn an_append_refused_after_its_records_leaves_a_sound_store() {
     on_both!(appended::<Dense, _>, alike);
     on_both!(appended::<Commitment, _>, alike);
 }
+
+mod in_an_undo_scope;

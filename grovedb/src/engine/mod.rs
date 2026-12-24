@@ -411,11 +411,58 @@ pub trait Engine: PendingPrefixDrops + Sized + Send + Sync + 'static {
     /// Sets a savepoint on `transaction`. Savepoints form a stack. It fails
     /// with [`WriteScopeError::ScopesOpen`] while a write scope of the
     /// transaction is open, and so does [`Self::rollback_to_savepoint`].
+    ///
+    /// Inside an undo scope ([`Self::begin_undo_scope`]) it sets no
+    /// savepoint, poisons the transaction and answers `Ok`: the storage of
+    /// the RocksDB engine has no answer for that call, and every engine
+    /// answers as it does. [`Self::is_poisoned`] tells.
     fn set_savepoint(&self, transaction: &Self::Transaction<'_>) -> Result<(), Error>;
 
     /// Undoes every write `transaction` made since its newest savepoint and
-    /// removes that savepoint.
+    /// removes that savepoint. It is refused while an undo scope of the
+    /// transaction is open, and no savepoint is removed then.
     fn rollback_to_savepoint(&self, transaction: &Self::Transaction<'_>) -> Result<(), Error>;
+
+    /// Opens an undo scope on `transaction`: a group of writes that
+    /// [`Self::finish_undo_scope`] keeps and [`Self::rollback_undo_scope`]
+    /// takes out. Scopes nest, and a close acts on the innermost one.
+    ///
+    /// These five calls are the methods of the same names that the
+    /// transaction of each engine has itself, which is where a caller that
+    /// names its engine reaches them. They are in the seam for code that
+    /// is generic over the engine. The rules are in
+    /// `docs/lignindb/engine.md`, "Undo scopes".
+    ///
+    /// A snapshot read transaction opens none
+    /// ([`Error::SnapshotReadOnlyTransaction`]), and neither does a
+    /// transaction that is poisoned. A savepoint may be set before a scope
+    /// is opened and rolled back to after the scope is closed. Setting one
+    /// inside a scope poisons the transaction
+    /// ([`Self::set_savepoint`] answers `Ok` and sets none).
+    fn begin_undo_scope(&self, transaction: &Self::Transaction<'_>) -> Result<(), Error>;
+
+    /// Closes the innermost undo scope of `transaction` and keeps its
+    /// writes, which then belong to the scope around it, or to none. With
+    /// no scope open it fails and does not poison the transaction.
+    fn finish_undo_scope(&self, transaction: &Self::Transaction<'_>) -> Result<(), Error>;
+
+    /// Closes the innermost undo scope of `transaction` and undoes every
+    /// write made since it was opened. Whatever was read through the
+    /// transaction before must be read again. With no scope open it fails
+    /// and does not poison the transaction.
+    ///
+    /// Through the seam it is refused from inside a callback of a call of
+    /// `GroveDb` on the transaction, as [`Self::rollback_to_savepoint`] is.
+    fn rollback_undo_scope(&self, transaction: &Self::Transaction<'_>) -> Result<(), Error>;
+
+    /// How many undo scopes of `transaction` are open. A commit with one
+    /// open is refused, and the transaction is over.
+    fn undo_scope_depth(&self, transaction: &Self::Transaction<'_>) -> usize;
+
+    /// Whether `transaction` is poisoned: it is read and no more, its
+    /// commit is refused, and only [`Self::rollback_transaction`] makes it
+    /// usable again.
+    fn is_poisoned(&self, transaction: &Self::Transaction<'_>) -> bool;
 
     /// Opens a write scope on `transaction`: the part of it one thread
     /// writes. Scopes that are open together write different subtrees. A

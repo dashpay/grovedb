@@ -61,6 +61,9 @@ options:
                       no case takes the scene of a plain delete of a tree
                       that holds elements; the scene of a delete at the
                       root path is still taken
+  --no-undo-scopes    no case has undo scopes put around its writes: the
+                      cases as their seeds gave them before there were
+                      undo scopes
   --stored-every N    compare the records the engines store after every N
                       operations that are not reads, and after the last
                       (default: 32; 0 for after the last only)
@@ -73,8 +76,9 @@ options:
   --no-shrink         leave a stream the engines differ on as it is
 
 A case is a function of its seed and of --grove-version, --max-ops,
---keep-the-drop-contract, --no-put-contract, --no-scenes and
---no-plain-delete-scene, so `case` takes the six as the run had them. A case
+--keep-the-drop-contract, --no-put-contract, --no-scenes,
+--no-plain-delete-scene and --no-undo-scopes, so `case` takes the seven as
+the run had them. A case
 keeps the contract of a put unless --no-put-contract is given: an operation
 that would break it, as the reference's grove stands before it, is left out
 on both engines and counted. fuzz and case exit with 1 when the
@@ -143,6 +147,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--keep-the-drop-contract" => settings.shape.keeps_the_drop_contract = true,
             "--no-put-contract" => settings.shape.keeps_the_put_contract = false,
             "--no-scenes" => settings.shape.scenes = 0,
+            "--no-undo-scopes" => settings.shape.scoped = 0,
             "--no-plain-delete-scene" => {
                 let kinds = &mut settings.shape.scene_kinds;
                 kinds.retain(|scene| *scene != Scene::PlainDelete);
@@ -307,7 +312,7 @@ fn write_finding(out: &mut dyn Write, finding: &Finding, reference: &str, candid
         out,
         "to run the case again: lignin-diff case --seed {:#x} (with the --grove-version, \
          --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
-         --no-plain-delete-scene, --stored-every and --fault of this run)",
+         --no-plain-delete-scene, --no-undo-scopes, --stored-every and --fault of this run)",
         finding.case.seed
     );
 }
@@ -821,7 +826,7 @@ mod tests {
     fn a_case_the_candidate_panics_on_says_so() {
         let scratch = scratch();
         let (code, text) = ran(
-            "case --seed 3 --fault panic:0 --max-ops 60 --stored-every 0",
+            "case --seed 3 --fault panic:0 --max-ops 60 --stored-every 0 --no-undo-scopes",
             scratch.path(),
         );
         assert_eq!(code, 1, "{text}");
@@ -883,7 +888,8 @@ mod tests {
         assert!(text.ends_with(
             "to run the case again: lignin-diff case --seed 0x9 (with the --grove-version, \
              --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
-             --no-plain-delete-scene, --stored-every and --fault of this run)\n"
+             --no-plain-delete-scene, --no-undo-scopes, --stored-every and --fault of this \
+             run)\n"
         ));
 
         // The case command: a candidate that opens once, for the run that

@@ -55,7 +55,15 @@
 //! **Transactions and savepoints** are the streams': a stream is blocks,
 //! each a write transaction that is committed, rolled back or abandoned,
 //! with savepoints that are set and rolled back to and with reads through
-//! the block and through a snapshot. **Checkpoints** are made through one
+//! the block and through a snapshot. **Undo scopes** are put around
+//! stretches of the writes of a stream, and what a scope that is rolled
+//! back held is made again after the rollback
+//! ([`rewound_and_made_again`](crate::workload::scopes::rewound_and_made_again)):
+//! a block is rewound on its way to its commit and commits what its
+//! workload gave it, so a crash after such a commit is held to the same
+//! block as after any other. A block that a wipe leaves open is left
+//! before its stream closes the scopes it opened, and the campaign
+//! finishes them there. **Checkpoints** are made through one
 //! of two calls, which a draw of the lineage's steps picks for each:
 //! GroveDB's own (`GroveDb::create_checkpoint`), or the facade of the
 //! engine (`Db::checkpoint`), which takes how much log write-back leaves

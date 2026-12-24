@@ -25,8 +25,8 @@ use lignin_testkit::{
         check::Kind,
         engine::{
             campaign::{
-                campaign, Planted, Report, Script, Settings, Shape, ACTED, WIPE_EARLIER,
-                WIPE_EMPTY, WIPE_UNCHANGED,
+                campaign, Planted, Report, Script, Settings, Shape, ACTED, SCOPES_FINISHED,
+                WIPE_EARLIER, WIPE_EMPTY, WIPE_UNCHANGED,
             },
             cli::DEFECTS,
             model::Position,
@@ -127,7 +127,7 @@ fn the_blocks_of_a_run_are_a_function_of_its_seed() {
         (Faults::None, Faults::None)
     );
     let shape = Shape {
-        ops: 30,
+        ops: 60,
         lineages: 1,
         max_plans: 2,
         again_one_in: 0,
@@ -254,6 +254,30 @@ fn the_campaign_finds_what_is_planted() {
     }
     assert!(matches!(DEFECTS[8].planted, Planted::SplitWipe));
     assert_eq!(DEFECTS[7].kinds, [Kind::Session]);
+}
+
+/// A wipe that leaves a block open takes the lineage to its next stream,
+/// before the stream of the block has closed the undo scopes it opened
+/// around its writes. The campaign finishes them there, so the commit of
+/// the block finds none open: runs of the wipes' script in which that
+/// happens find no violation.
+#[test]
+fn a_block_left_open_over_a_wipe_has_its_undo_scopes_finished() {
+    let wipes = Shape {
+        ops: 40,
+        lineages: 1,
+        max_plans: 1,
+        faults: Some(Faults::None),
+        script: Script::Wipes,
+        ..short()
+    };
+    let mut finished = 0;
+    for seed in 1..=4 {
+        let report = run(seed, 1, wipes);
+        assert!(report.clean(), "seed {seed}: {report}");
+        finished += report.tally.get(SCOPES_FINISHED);
+    }
+    assert!(finished > 0, "no block was left open with a scope open");
 }
 
 /// The steps of a lineage that takes every kind of step by a list, with

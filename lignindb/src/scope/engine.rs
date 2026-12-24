@@ -553,8 +553,16 @@ impl<'s> WriteTxn<'s> {
     /// out on the transaction's pages as it makes them. One that is opened
     /// beside another keeps them in the write set until they are laid out,
     /// at its merge or before ([`Scope::lay_out`]).
+    ///
+    /// None is opened on a transaction that is poisoned
+    /// ([`TxnError::Undo`], `crate::savepoint`): every write of a
+    /// transaction goes through a scope, so such a transaction is not
+    /// written.
     pub fn scope(&self) -> Result<Scope<'_, 's>, TxnError> {
-        let id = self.lock().scopes.open();
+        let mut state = self.lock();
+        state.undo.sound().map_err(TxnError::Undo)?;
+        let id = state.scopes.open();
+        drop(state);
         Ok(Scope {
             txn: self,
             id,

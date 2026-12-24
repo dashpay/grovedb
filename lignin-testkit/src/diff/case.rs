@@ -25,6 +25,14 @@
 //! - **A scene.** Some cases take, beside their workloads, the stream of
 //!   a history that no workload makes ([`Scene`]), first, last, or with
 //!   its blocks dealt among theirs.
+//! - **Undo scopes.** Some cases have stretches of their writes put into
+//!   undo scopes, one inside another, each rolled back or finished
+//!   ([`scoped`]). No workload opens one, as Platform's batch processing
+//!   does, so the case puts them around what the workloads write: around
+//!   batches, inserts, deletes, drops of trees, writes of indexed trees
+//!   and aux records, inside the savepoints the workloads set. What is
+//!   written after a scope that was rolled back can fail, as after a
+//!   mutation, and both engines have to fail it alike.
 //!
 //! A generator steers around what its grove version refuses, so a stream
 //! as generated applies without a failed operation. A mutated one does not.
@@ -35,7 +43,7 @@ use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::scenes::{Placing, Scene};
 use crate::workload::{
-    BatchOp, Features, Op, Path, Rng, StreamDigest, TransactionOp, Workload, Write,
+    scopes::scoped, BatchOp, Features, Op, Path, Rng, StreamDigest, TransactionOp, Workload, Write,
 };
 
 /// The deepest subtree a case writes into or creates, as the length of its
@@ -45,6 +53,7 @@ pub const MAX_DEPTH: usize = 65_535;
 
 const CASE: u64 = 0x6361_7365;
 const STREAM: u64 = 0x7374_7265_616d;
+const SCOPES: u64 = 0x7363_6f70_6573;
 
 /// How cases are generated.
 #[derive(Clone, Debug)]
@@ -81,6 +90,12 @@ pub struct Shape {
     pub scenes: u64,
     /// The scenes a case can take.
     pub scene_kinds: Vec<Scene>,
+    /// Out of this many cases, [`Shape::scoped`] have undo scopes put
+    /// into their streams.
+    pub scoped_out_of: u64,
+    /// See [`Shape::scoped_out_of`]. With none, a case is the case its
+    /// seed gave before there were undo scopes.
+    pub scoped: u64,
 }
 
 impl Default for Shape {
@@ -97,6 +112,8 @@ impl Default for Shape {
             scenes_out_of: 4,
             scenes: 1,
             scene_kinds: Scene::ALL.to_vec(),
+            scoped_out_of: 2,
+            scoped: 1,
         }
     }
 }
@@ -324,6 +341,8 @@ pub struct Case {
     /// The scene the case took, and where its stream went. It is the
     /// last of [`Case::sources`].
     pub scene: Option<(Scene, Placing)>,
+    /// How many undo scopes were put into the stream ([`scoped`]).
+    pub scopes: usize,
     /// Whether the case keeps the contract that a caller of GroveDB keeps
     /// of a put: no insert known not to replace (`InsertOnly`) at a key
     /// that holds an element, and no element put over a tree that holds
@@ -390,6 +409,13 @@ impl Case {
         for _ in 0..tries {
             mutations.extend(mutate(&mut ops, &mut rng));
         }
+        // Drawn apart from everything above, so that a case that takes no
+        // scope is the case its seed gave before there were any.
+        let mut scopes = 0;
+        let mut takes_scopes = Rng::derive(seed, SCOPES, 0);
+        if takes_scopes.chance(shape.scoped, shape.scoped_out_of.max(1)) {
+            (ops, scopes) = scoped(ops, &mut Rng::derive(seed, SCOPES, 1));
+        }
         if shape.keeps_the_drop_contract {
             ops = keeping_the_drop_contract(ops);
         }
@@ -401,6 +427,7 @@ impl Case {
             arrangement,
             mutations,
             scene: scene.map(|(scene, placing, _)| (scene, placing)),
+            scopes,
             keeps_the_put_contract: shape.keeps_the_put_contract,
         }
     }
@@ -417,6 +444,7 @@ impl Case {
             arrangement: Arrangement::Sequential,
             mutations: Vec::new(),
             scene: None,
+            scopes: 0,
             keeps_the_put_contract: false,
         }
     }
@@ -437,6 +465,7 @@ impl Case {
             arrangement: self.arrangement,
             mutations: self.mutations.clone(),
             scene: self.scene,
+            scopes: self.scopes,
             keeps_the_put_contract: self.keeps_the_put_contract,
         }
     }
@@ -488,6 +517,9 @@ impl Case {
             Some((_, Placing::Dealt)) | None => {}
         }
         lines.extend(self.mutations.iter().map(Mutation::to_string));
+        if self.scopes > 0 {
+            lines.push(format!("{} undo scopes put into the stream", self.scopes));
+        }
         lines
     }
 }
@@ -524,7 +556,10 @@ fn depth(op: &Op) -> usize {
             | TransactionOp::SetSavepoint
             | TransactionOp::RollbackToSavepoint
             | TransactionOp::OpenSnapshot
-            | TransactionOp::CloseSnapshot,
+            | TransactionOp::CloseSnapshot
+            | TransactionOp::BeginUndoScope
+            | TransactionOp::FinishUndoScope
+            | TransactionOp::RollbackUndoScope,
         ) => 0,
     }
 }
@@ -758,12 +793,61 @@ mod tests {
         assert_ne!(case.digest(), other.digest());
     }
 
+    /// A shape that puts no undo scope into a case gives the case its
+    /// seed gave before there were any, and the default shape puts them
+    /// into about half its cases.
+    #[test]
+    fn a_shape_with_no_undo_scopes_gives_the_cases_as_they_were() {
+        let (with, without) = (
+            Shape::default(),
+            Shape {
+                scoped: 0,
+                ..Shape::default()
+            },
+        );
+        let begun = |case: &Case| {
+            let begin = Op::Transaction(TransactionOp::BeginUndoScope);
+            case.ops.iter().filter(|op| **op == begin).count()
+        };
+        let mut scoped = 0;
+        for seed in 0..40 {
+            let (case, plain) = (Case::generate(seed, &with), Case::generate(seed, &without));
+            assert_eq!((plain.scopes, begun(&plain)), (0, 0), "seed {seed}");
+            assert_eq!(case.mutations, plain.mutations, "seed {seed}");
+            assert_eq!(case.sources, plain.sources, "seed {seed}");
+            assert_eq!(begun(&case), case.scopes, "seed {seed}");
+            let says = |case: &Case| {
+                let recipe = case.recipe();
+                recipe.iter().any(|line| line.contains("undo scopes"))
+            };
+            assert_eq!(says(&case), case.scopes > 0, "seed {seed}");
+            assert!(!says(&plain));
+            match case.scopes {
+                0 => assert_eq!(case.digest(), plain.digest(), "seed {seed}"),
+                _ => {
+                    scoped += 1;
+                    assert_ne!(case.digest(), plain.digest(), "seed {seed}");
+                    assert!(case.ops.len() > plain.ops.len());
+                }
+            }
+        }
+        assert!(
+            (10..=30).contains(&scoped),
+            "{scoped} of 40 cases have scopes"
+        );
+    }
+
     /// The streams of three seeds, pinned: the same seed gives the same case
     /// on another machine and after a dependency changed. The third has
-    /// three streams, interleaved, and five mutations.
+    /// three streams, interleaved, and five mutations. They are pinned as
+    /// their workloads and their mutations give them, with no undo scope
+    /// put in.
     #[test]
     fn the_cases_of_three_seeds_are_pinned() {
-        let shape = Shape::default();
+        let shape = Shape {
+            scoped: 0,
+            ..Shape::default()
+        };
         let pinned = [
             (
                 1u64,
@@ -865,6 +949,7 @@ mod tests {
     fn a_shape_with_no_scenes_gives_the_cases_of_the_workloads_alone() {
         let with = Shape {
             max_ops_per_stream: 40,
+            scoped: 0,
             ..Shape::default()
         };
         let without = Shape {
@@ -1261,7 +1346,7 @@ mod tests {
         assert!(recipe[0].starts_with(&format!("seed {:#x}, grove version ", case.seed)));
         assert_eq!(
             recipe.len(),
-            1 + case.sources.len() + 1 + case.mutations.len()
+            1 + case.sources.len() + 1 + case.mutations.len() + usize::from(case.scopes > 0)
         );
         assert!(recipe[1].starts_with("workload "));
         let written = Case::of(3, GroveVersion::latest(), vec![Op::Commit]);

@@ -348,7 +348,11 @@ fn run(
                         applied.snapshot_reads_of_older_state += 1;
                     }
                 }
-                TransactionOp::OpenSnapshot | TransactionOp::CloseSnapshot => {}
+                TransactionOp::OpenSnapshot
+                | TransactionOp::CloseSnapshot
+                | TransactionOp::BeginUndoScope
+                | TransactionOp::FinishUndoScope
+                | TransactionOp::RollbackUndoScope => {}
             },
             _ => {}
         }

@@ -260,6 +260,30 @@ impl Engine for RocksDbEngine {
         transaction.rollback_to_savepoint()
     }
 
+    fn begin_undo_scope(&self, transaction: &Tx<'_>) -> Result<(), Error> {
+        self.refuse_while_its_scope_is_open(transaction)?;
+        transaction.begin_undo_scope()
+    }
+
+    fn finish_undo_scope(&self, transaction: &Tx<'_>) -> Result<(), Error> {
+        self.refuse_while_its_scope_is_open(transaction)?;
+        transaction.finish_undo_scope()
+    }
+
+    fn rollback_undo_scope(&self, transaction: &Tx<'_>) -> Result<(), Error> {
+        super::not_inside_a_callback(transaction)?;
+        self.refuse_while_its_scope_is_open(transaction)?;
+        transaction.rollback_undo_scope()
+    }
+
+    fn undo_scope_depth(&self, transaction: &Tx<'_>) -> usize {
+        transaction.undo_scope_depth()
+    }
+
+    fn is_poisoned(&self, transaction: &Tx<'_>) -> bool {
+        transaction.is_poisoned()
+    }
+
     fn open_write_scope<'a>(
         &'a self,
         transaction: &'a Tx<'_>,

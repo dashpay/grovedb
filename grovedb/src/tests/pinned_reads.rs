@@ -135,6 +135,26 @@ impl Engine for PinnedReads {
         self.engine.rollback_to_savepoint(transaction)
     }
 
+    fn begin_undo_scope(&self, transaction: &Self::Transaction<'_>) -> Result<(), StorageError> {
+        self.engine.begin_undo_scope(transaction)
+    }
+
+    fn finish_undo_scope(&self, transaction: &Self::Transaction<'_>) -> Result<(), StorageError> {
+        self.engine.finish_undo_scope(transaction)
+    }
+
+    fn rollback_undo_scope(&self, transaction: &Self::Transaction<'_>) -> Result<(), StorageError> {
+        self.engine.rollback_undo_scope(transaction)
+    }
+
+    fn undo_scope_depth(&self, transaction: &Self::Transaction<'_>) -> usize {
+        self.engine.undo_scope_depth(transaction)
+    }
+
+    fn is_poisoned(&self, transaction: &Self::Transaction<'_>) -> bool {
+        self.engine.is_poisoned(transaction)
+    }
+
     fn open_write_scope<'a>(
         &'a self,
         transaction: &'a Self::Transaction<'_>,

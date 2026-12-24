@@ -53,6 +53,8 @@ mod root_keys;
 mod scopes;
 mod side_by_side;
 mod sync;
+#[cfg(feature = "rocksdb_storage")]
+mod undo_scopes;
 mod whole;
 
 use grovedb_costs::OperationCost;

@@ -349,11 +349,42 @@ impl Database {
     }
 }
 
-/// An open transaction: what it has written, and the savepoints set in it.
+/// Why a transaction refused a call that is on its undo scopes, or that
+/// they stand in the way of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndoRefusal {
+    /// A savepoint was asked for inside an undo scope. The transaction is
+    /// read and no more until it is rolled back as a whole.
+    Poisoned,
+    /// No undo scope is open.
+    NoScope,
+    /// An undo scope is open.
+    ScopeOpen,
+}
+
+impl UndoRefusal {
+    /// The words the storage of the RocksDB engine refuses with.
+    pub fn words(self) -> &'static str {
+        match self {
+            UndoRefusal::Poisoned => {
+                "transaction poisoned, roll back the entire transaction or discard it"
+            }
+            UndoRefusal::NoScope => "no undo scope",
+            UndoRefusal::ScopeOpen => "undo scope still open",
+        }
+    }
+}
+
+/// An open transaction: what it has written, the savepoints set in it and
+/// the undo scopes open in it.
 #[derive(Debug, Default)]
 pub struct Transaction {
     overlay: Overlay,
     savepoints: Vec<Overlay>,
+    /// The writes as they were where each open undo scope was opened, the
+    /// innermost last.
+    undo_scopes: Vec<Overlay>,
+    poisoned: bool,
     pinned: Option<Arc<Tables>>,
 }
 
@@ -402,39 +433,104 @@ impl Transaction {
         .cloned()
     }
 
-    /// Applies `writes` to the transaction, in order.
+    /// Applies `writes` to the transaction, in order. It asks nothing of
+    /// the undo scopes: the storage that applies a write asks
+    /// [`Self::sound`] first.
     pub fn write(&mut self, writes: impl IntoIterator<Item = Write>) {
         for write in writes {
             self.overlay.write(write);
         }
     }
 
-    /// Commits what the transaction wrote.
+    /// Commits what the transaction wrote. It asks nothing of the undo
+    /// scopes: the storage that commits asks [`Self::undo_closed`] first.
     pub fn commit(self, db: &Database) {
         db.write(self.overlay.into_writes());
     }
 
-    /// Discards every write and every savepoint.
+    /// Discards every write, every savepoint and every undo scope, and
+    /// clears the poison.
     pub fn rollback(&mut self) {
         self.overlay = Overlay::default();
         self.savepoints.clear();
+        self.undo_scopes.clear();
+        self.poisoned = false;
     }
 
-    /// Sets a savepoint.
+    /// Sets a savepoint. Inside an undo scope it sets none and poisons the
+    /// transaction, and a poisoned transaction takes none.
     pub fn set_savepoint(&mut self) {
-        self.savepoints.push(self.overlay.clone());
+        self.poisoned |= !self.undo_scopes.is_empty();
+        if !self.poisoned {
+            self.savepoints.push(self.overlay.clone());
+        }
+    }
+
+    /// Whether a savepoint was asked for inside an undo scope.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// How many undo scopes are open.
+    pub fn undo_scope_depth(&self) -> usize {
+        self.undo_scopes.len()
+    }
+
+    /// Refuses what a poisoned transaction does not take: a write, and
+    /// every call on its savepoints and its undo scopes.
+    pub fn sound(&self) -> Result<(), UndoRefusal> {
+        match self.poisoned {
+            true => Err(UndoRefusal::Poisoned),
+            false => Ok(()),
+        }
+    }
+
+    /// Refuses what needs every undo scope closed on a transaction that is
+    /// not poisoned: a rollback to a savepoint, which asks it, and the
+    /// commit.
+    pub fn undo_closed(&self) -> Result<(), UndoRefusal> {
+        self.sound()?;
+        match self.undo_scopes.is_empty() {
+            true => Ok(()),
+            false => Err(UndoRefusal::ScopeOpen),
+        }
+    }
+
+    /// Opens an undo scope.
+    pub fn begin_undo_scope(&mut self) -> Result<(), UndoRefusal> {
+        self.sound()?;
+        self.undo_scopes.push(self.overlay.clone());
+        Ok(())
+    }
+
+    /// Closes the innermost undo scope and keeps its writes.
+    pub fn finish_undo_scope(&mut self) -> Result<(), UndoRefusal> {
+        self.sound()?;
+        self.undo_scopes.pop().ok_or(UndoRefusal::NoScope)?;
+        Ok(())
+    }
+
+    /// Closes the innermost undo scope and discards every write since it
+    /// was opened.
+    pub fn rollback_undo_scope(&mut self) -> Result<(), UndoRefusal> {
+        self.sound()?;
+        self.overlay = self.undo_scopes.pop().ok_or(UndoRefusal::NoScope)?;
+        Ok(())
     }
 
     /// Discards every write since the newest savepoint and removes that
-    /// savepoint. Returns false when there is none.
-    pub fn rollback_to_savepoint(&mut self) -> bool {
-        match self.savepoints.pop() {
+    /// savepoint. Answers false when there is none. With an undo scope open
+    /// and on a poisoned transaction it is refused, and the savepoint
+    /// stays.
+    pub fn rollback_to_savepoint(&mut self) -> Result<bool, UndoRefusal> {
+        self.undo_closed()?;
+        Ok(match self.savepoints.pop() {
             Some(overlay) => {
                 self.overlay = overlay;
                 true
             }
             None => false,
-        }
+        })
     }
 }
 
@@ -829,6 +925,62 @@ mod tests {
     }
 
     #[test]
+    fn undo_scopes_nest_and_a_savepoint_inside_one_poisons() {
+        let db = Database::new();
+        let put = |value: &[u8]| put(Keyspace::Aux, A, b"k", value);
+        let read = |tx: &Transaction| {
+            tx.get(&db, Keyspace::Aux, &StoredKey::new(A, b"k"))
+                .map(|record| record.bytes())
+        };
+        let mut tx = Transaction::new();
+        assert_eq!(tx.finish_undo_scope(), Err(UndoRefusal::NoScope));
+        assert_eq!(tx.rollback_undo_scope(), Err(UndoRefusal::NoScope));
+        assert!(!tx.is_poisoned());
+        tx.set_savepoint();
+        tx.write([put(b"prefix")]);
+        tx.begin_undo_scope().unwrap();
+        tx.write([put(b"outer")]);
+        assert_eq!(tx.undo_closed(), Err(UndoRefusal::ScopeOpen));
+        assert_eq!(tx.rollback_to_savepoint(), Err(UndoRefusal::ScopeOpen));
+        assert_eq!(read(&tx), Some(b"outer".to_vec()));
+        tx.begin_undo_scope().unwrap();
+        tx.write([put(b"inner")]);
+        assert_eq!(tx.undo_scope_depth(), 2);
+        tx.rollback_undo_scope().unwrap();
+        assert_eq!(read(&tx), Some(b"outer".to_vec()));
+        tx.begin_undo_scope().unwrap();
+        tx.write([put(b"kept")]);
+        tx.finish_undo_scope().unwrap();
+        assert_eq!(read(&tx), Some(b"kept".to_vec()));
+        tx.rollback_undo_scope().unwrap();
+        assert_eq!(read(&tx), Some(b"prefix".to_vec()));
+        assert_eq!((tx.undo_scope_depth(), tx.undo_closed()), (0, Ok(())));
+        assert_eq!(tx.rollback_to_savepoint(), Ok(true), "the savepoint stayed");
+        assert_eq!(read(&tx), None);
+
+        tx.begin_undo_scope().unwrap();
+        tx.set_savepoint();
+        assert!(tx.is_poisoned());
+        let poisoned = Err(UndoRefusal::Poisoned);
+        assert_eq!(tx.sound(), poisoned);
+        assert_eq!(tx.undo_closed(), poisoned);
+        assert_eq!(tx.begin_undo_scope(), poisoned);
+        assert_eq!(tx.finish_undo_scope(), poisoned);
+        assert_eq!(tx.rollback_undo_scope(), poisoned);
+        assert_eq!(tx.rollback_to_savepoint(), Err(UndoRefusal::Poisoned));
+        tx.rollback();
+        assert_eq!((tx.is_poisoned(), tx.undo_scope_depth()), (false, 0));
+        assert_eq!(tx.rollback_to_savepoint(), Ok(false), "none was set");
+        for refusal in [
+            UndoRefusal::Poisoned,
+            UndoRefusal::NoScope,
+            UndoRefusal::ScopeOpen,
+        ] {
+            assert!(!refusal.words().is_empty());
+        }
+    }
+
+    #[test]
     fn savepoints_and_rollback_undo_writes() {
         let db = Database::new();
         let mut tx = Transaction::new();
@@ -836,7 +988,7 @@ mod tests {
             tx.get(&db, Keyspace::Data, &StoredKey::new(A, key))
                 .map(|record| record.bytes())
         };
-        assert!(!tx.rollback_to_savepoint());
+        assert_eq!(tx.rollback_to_savepoint(), Ok(false));
         tx.write([put(Keyspace::Data, A, b"1", b"one")]);
         tx.set_savepoint();
         tx.write([put(Keyspace::Data, A, b"2", b"two")]);
@@ -844,17 +996,17 @@ mod tests {
         tx.write([remove(Keyspace::Data, A, b"1")]);
         assert_eq!(get(&tx, b"1"), None);
 
-        assert!(tx.rollback_to_savepoint());
+        assert_eq!(tx.rollback_to_savepoint(), Ok(true));
         assert_eq!(get(&tx, b"1"), Some(b"one".to_vec()));
         assert_eq!(get(&tx, b"2"), Some(b"two".to_vec()));
-        assert!(tx.rollback_to_savepoint());
+        assert_eq!(tx.rollback_to_savepoint(), Ok(true));
         assert_eq!(get(&tx, b"2"), None);
-        assert!(!tx.rollback_to_savepoint());
+        assert_eq!(tx.rollback_to_savepoint(), Ok(false));
 
         tx.set_savepoint();
         tx.rollback();
         assert!(tx.overlay().is_empty());
-        assert!(!tx.rollback_to_savepoint());
+        assert_eq!(tx.rollback_to_savepoint(), Ok(false));
     }
 
     #[test]

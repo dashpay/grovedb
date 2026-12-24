@@ -123,6 +123,17 @@ pub enum TransactionOp {
     /// sees: how Drive checks what is stored before it builds the batch of
     /// a state transition. Never proven: GroveDB proves committed state.
     BlockRead(Read),
+    /// `Engine::begin_undo_scope`: an undo scope is opened on the open
+    /// transaction, inside the scopes that are open. Platform opens one
+    /// around the items of a batch (`begin_undo_scope` on the
+    /// transaction).
+    BeginUndoScope,
+    /// `Engine::finish_undo_scope`: the innermost undo scope is closed and
+    /// its writes stay.
+    FinishUndoScope,
+    /// `Engine::rollback_undo_scope`: the innermost undo scope is closed
+    /// and every write since it was opened is discarded.
+    RollbackUndoScope,
 }
 
 /// A batch applied in two segments.
@@ -984,7 +995,8 @@ impl Op {
 
     /// Whether the op leaves the writes of the open transaction as they
     /// are: a read of any kind, [`Op::FlushPendingDrops`], a savepoint
-    /// being set, the snapshot being opened or closed, or a write GroveDB
+    /// being set, an undo scope being opened or finished, the snapshot
+    /// being opened or closed, or a write GroveDB
     /// commits by itself ([`Op::commits_by_itself`]), which changes the
     /// committed state under the transaction and not the transaction.
     pub fn keeps_transaction(&self) -> bool {
@@ -999,6 +1011,8 @@ impl Op {
                             | TransactionOp::CloseSnapshot
                             | TransactionOp::SnapshotRead(_)
                             | TransactionOp::BlockRead(_)
+                            | TransactionOp::BeginUndoScope
+                            | TransactionOp::FinishUndoScope
                     )
             )
     }
@@ -1033,6 +1047,9 @@ impl TransactionOp {
                 out.push(7);
                 read.encode(out);
             }
+            TransactionOp::BeginUndoScope => out.push(8),
+            TransactionOp::FinishUndoScope => out.push(9),
+            TransactionOp::RollbackUndoScope => out.push(10),
         }
     }
 }

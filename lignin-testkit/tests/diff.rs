@@ -250,6 +250,7 @@ fn two_cases_reported_for_a_column_shown_twice_run_alike_to_their_end() {
         .for_grove_version(4)
         .expect("a grove version");
     shape.keeps_the_put_contract = false;
+    shape.scoped = 0;
     for seed in [0x6eb9_0601_2079_bb8a_u64, 0x1aeb_7a21_f504_221b] {
         let case = Case::generate(seed, &shape);
         let moves = |op: &lignin_testkit::workload::Op| {
@@ -316,6 +317,7 @@ fn a_tree_made_again_before_the_drain_of_its_flat_drop_ends_the_case_for_its_fam
         .expect("a grove version");
     shape.scenes = 0;
     shape.keeps_the_put_contract = false;
+    shape.scoped = 0;
     let case = Case::generate(0x9c66_50fd_c2d8_568e, &shape);
     let ran = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -694,6 +696,7 @@ fn an_indexed_tree_over_an_indexed_tree_ends_the_case_for_its_family() {
             .for_grove_version(version)
             .expect("a grove version");
         shape.keeps_the_put_contract = false;
+        shape.scoped = 0;
         let case = Case::generate(seed, &shape);
         let ran = std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -804,6 +807,7 @@ fn a_proof_of_a_tree_made_again_before_the_drain_ends_the_case_counted_apart() {
         .for_grove_version(5)
         .expect("a grove version");
     shape.keeps_the_put_contract = false;
+    shape.scoped = 0;
     let seed = 0x3d7d_3d53_98d4_88dc;
     let case = Case::generate(seed, &shape);
     let ran = on_both(&case);
@@ -896,6 +900,7 @@ fn an_insert_known_not_to_replace_over_an_indexed_tree_ends_the_case_counted_apa
         .for_grove_version(4)
         .expect("a grove version");
     shape.keeps_the_put_contract = false;
+    shape.scoped = 0;
     let seed = 0xb444_9622_848f_067e;
     let case = Case::generate(seed, &shape);
     let ran = std::thread::scope(|scope| {
@@ -2311,6 +2316,7 @@ fn a_partial_batch_into_full_tree_pages_is_answered_alike() {
         .expect("a grove version");
     shape.scenes = 0;
     shape.keeps_the_put_contract = false;
+    shape.scoped = 0;
     let case = Case::generate(0x2de2_9de8_f6fb_659c, &shape);
     assert_eq!(
         case.digest(),
@@ -2575,9 +2581,10 @@ fn a_root_hash_that_differs_after_a_write_at_a_place_of_any_family_ends_the_run(
 }
 
 /// The case of `seed` on grove version `version` as a run of the fuzzer
-/// generates it, keeping the contract of a put or not, run on both
-/// engines with what they store compared every 32 steps. It panics with
-/// the report where the run ends at a divergence.
+/// generates it with no undo scopes, which is how the seeds named here
+/// were found, keeping the contract of a put or not, run on both engines
+/// with what they store compared every 32 steps. It panics with the
+/// report where the run ends at a divergence.
 fn generated_and_run(
     seed: u64,
     version: u32,
@@ -2593,6 +2600,7 @@ fn generated_and_run(
         .for_grove_version(version)
         .expect("a grove version");
     shape.keeps_the_put_contract = keeps_the_put_contract;
+    shape.scoped = 0;
     let case = Case::generate(seed, &shape);
     let ran = std::thread::scope(|scope| {
         std::thread::Builder::new()

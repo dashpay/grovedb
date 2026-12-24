@@ -905,6 +905,11 @@ pub struct Known {
     /// set in the block and has not returned to, the newest last: what a
     /// rollback to the newest returns the case to ([`Known::forgets`]).
     left_at_savepoints: Vec<BTreeSet<NodeKey>>,
+    /// `left_records` as it was where each undo scope was opened that the
+    /// reference opened in the block and has not closed, the innermost
+    /// last: what a rollback of the innermost returns the case to
+    /// ([`Known::forgets`]).
+    left_at_scopes: Vec<BTreeSet<NodeKey>>,
     /// Every path at which an operation of the case, whatever it was
     /// answered, drops a tree flat: where a drain may delete the
     /// records that RocksDB kept ([`Known::forgets`]).
@@ -2305,21 +2310,39 @@ impl Known {
             self.left_records.clear();
             self.left_at_commit.clear();
             self.left_at_savepoints.clear();
+            self.left_at_scopes.clear();
             return;
         }
         match op {
             Op::Commit if taken => {
                 self.left_at_commit = self.left_records.clone();
                 self.left_at_savepoints.clear();
+                self.left_at_scopes.clear();
             }
+            // A commit that is refused ends its transaction too: with an
+            // undo scope open, or poisoned.
             Op::Commit => {
                 self.left_records.clear();
                 self.left_at_commit.clear();
                 self.left_at_savepoints.clear();
+                self.left_at_scopes.clear();
             }
             Op::Transaction(TransactionOp::Rollback | TransactionOp::Abandon) => {
                 self.left_records = self.left_at_commit.clone();
                 self.left_at_savepoints.clear();
+                self.left_at_scopes.clear();
+            }
+            Op::Transaction(TransactionOp::BeginUndoScope) if taken => {
+                self.left_at_scopes.push(self.left_records.clone());
+            }
+            Op::Transaction(TransactionOp::FinishUndoScope) if taken => {
+                self.left_at_scopes.pop();
+            }
+            Op::Transaction(TransactionOp::RollbackUndoScope) if taken => {
+                match self.left_at_scopes.pop() {
+                    Some(kept) => self.left_records = kept,
+                    None => self.left_records.clear(),
+                }
             }
             Op::Transaction(TransactionOp::SetSavepoint) if taken => {
                 self.left_at_savepoints.push(self.left_records.clone());
@@ -2335,7 +2358,8 @@ impl Known {
                 for tree in &self.asked_to_drop_flat {
                     at_or_below(&mut self.left_records, tree);
                     at_or_below(&mut self.left_at_commit, tree);
-                    for kept in &mut self.left_at_savepoints {
+                    let at_marks = self.left_at_savepoints.iter_mut();
+                    for kept in at_marks.chain(&mut self.left_at_scopes) {
                         at_or_below(kept, tree);
                     }
                 }

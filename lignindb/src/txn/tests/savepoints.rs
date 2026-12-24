@@ -1865,3 +1865,5 @@ fn random_schedules_with_savepoints_agree_with_the_model() {
         "no commit failed with a conflict"
     );
 }
+
+mod undo_scopes;
