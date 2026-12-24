@@ -2230,6 +2230,392 @@ fn a_write_that_rocksdb_alone_takes_below_a_plain_delete_ends_the_case_counted_a
     }
 }
 
+/// The first of the eleven operations that a case of the fuzzer shrinks
+/// to (seed 0x49bdb21b539993b2 on grove version 5, shrunk for the step
+/// that one engine takes and the other refuses), up to the commit of
+/// its first block. They are not that case at its full length, which
+/// has met an element with backward references and ends at a batch of
+/// no family. Below `removed-by-a-plain-delete`, in the tree
+/// `6c02`, a tree with a sum tree under `01` is put under a key of 18
+/// bytes and removed by a batch's plain delete, a tree is put beside it
+/// under `0002`, and the tree is made again. RocksDB keeps the record
+/// of `01`, and the commit makes it durable.
+fn a_tree_made_again_over_a_kept_record_and_committed() -> Vec<lignin_testkit::workload::Op> {
+    use lignin_testkit::workload::{BatchOp, Op, Write};
+
+    let flags = || Some(vec![0, 0, 4]);
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| BatchOp::InsertOrReplace {
+        path: at.iter().map(|segment| segment.to_vec()).collect(),
+        key: key.to_vec(),
+        element,
+    };
+    let insert = |at: &[&[u8]], key: &[u8]| {
+        Op::Write(Write::Insert {
+            path: at.iter().map(|segment| segment.to_vec()).collect(),
+            key: key.to_vec(),
+            element: grovedb::Element::empty_tree(),
+        })
+    };
+    let tree = || grovedb::Element::empty_tree_with_flags(flags());
+    let sum_tree = grovedb::Element::empty_sum_tree_with_flags(flags());
+    let [top, l1, l2, old] = KEPT_RECORD_PATH;
+    vec![
+        insert(&[], top),
+        insert(&[top], l1),
+        insert(&[top, l1], l2),
+        Op::Batch(vec![
+            put(&[top, l1, l2], old, tree()),
+            put(&[top, l1, l2, old], &[1], sum_tree),
+        ]),
+        Op::Batch(vec![BatchOp::Delete {
+            path: vec![top.to_vec(), l1.to_vec(), l2.to_vec()],
+            key: old.to_vec(),
+        }]),
+        Op::Batch(vec![put(&[top, l1, l2], &[0, 2], tree())]),
+        Op::Batch(vec![put(&[top, l1, l2], old, tree())]),
+        Op::Commit,
+    ]
+}
+
+/// The path of the tree that
+/// [`a_tree_made_again_over_a_kept_record_and_committed`] makes again.
+const KEPT_RECORD_PATH: [&[u8]; 4] = [
+    b"removed-by-a-plain-delete",
+    &[0x6c, 1],
+    &[0x6c, 2],
+    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
+];
+
+/// The last operation of that case: a batch of plain deletes of the
+/// tree beside, of a key in the subtree under `01`, and of `01`.
+/// RocksDB opens the subtree under `01` by the record it kept;
+/// LigninDB has no such subtree.
+fn a_batch_of_plain_deletes_below_the_kept_record() -> lignin_testkit::workload::Op {
+    use lignin_testkit::workload::{BatchOp, Op};
+
+    let [top, l1, l2, old] = KEPT_RECORD_PATH;
+    let delete = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
+        path: at.iter().map(|segment| segment.to_vec()).collect(),
+        key: key.to_vec(),
+    };
+    Op::Batch(vec![
+        delete(&[top, l1, l2], &[0, 2]),
+        delete(&[top, l1, l2, old, &[1]], &[0xee; 32]),
+        delete(&[top, l1, l2, old], &[1]),
+    ])
+}
+
+/// What RocksDB answers that batch with on grove version 5.
+const TAKEN_BELOW_THE_KEPT_RECORD: [&str; 2] = [
+    "cost seeks=18 loaded=955 added=0 replaced=347 removed=115 hashes=29 sinsemilla=0",
+    "root 6790a58211e4dcc7b59d32faf19805c02cbc18530e9ca22b37cfc586aa35934d",
+];
+
+/// What LigninDB answers it with on grove version 5.
+const REFUSED_BELOW_THE_KEPT_RECORD: [&str; 4] = [
+    "cost seeks=3 loaded=204 added=0 replaced=0 removed=- hashes=4 sinsemilla=0",
+    "failed InvalidPath",
+    "root c0fe5b241352c5831e1669889c99f8a137563344528f6daf02fa0b6c188dfba3",
+    "# failed: invalid path: could not get key for parent of subtree for batch at path \
+     [removed-by-a-plain-delete/0x6c01/0x6c02/0x000000000000000000000000000000000004] for key \
+     0x01",
+];
+
+/// Runs a case of `ops` that is to end at its last operation, a write
+/// that RocksDB alone takes below a plain delete, with no operation
+/// before it refused but those at `refused_alike`: what the reference
+/// and the candidate answered the last operation with.
+fn ended_below_the_kept_record(
+    what: &str,
+    grove_version: &'static grovedb_version::version::GroveVersion,
+    ops: Vec<lignin_testkit::workload::Op>,
+    refused_alike: &[usize],
+) -> (Vec<String>, Vec<String>) {
+    use lignin_testkit::diff::{Case, Family};
+
+    let last = ops.len() - 1;
+    let case = Case::of(0x49bd_b21b_5399_93b2, grove_version, ops);
+    let run = ran(&case);
+    if let Some(divergence) = &run.divergence {
+        let report = divergence.report(&case, "RocksDB", "LigninDB");
+        panic!("{what}:\n{}", report.join("\n"));
+    }
+    assert_eq!(run.ended_at, Some(Family::TakenBelowPlainDelete), "{what}");
+    let ended = run.ended_with.expect("the answers it ended with");
+    assert_eq!(ended.step, last, "{what}: {ended:?}");
+    assert!(ended.parts.contains(&Part::Error), "{what}: {ended:?}");
+    assert_eq!(run.failed_steps, refused_alike, "{what}");
+    assert!(run.passed_refusals.is_empty(), "{what}");
+    assert_eq!(run.tally.families.answers[10], 1, "{what}");
+    println!("{what}:");
+    for (engine, lines) in [
+        ("RocksDB", &ended.reference),
+        ("LigninDB", &ended.candidate),
+    ] {
+        for line in lines {
+            println!("  {engine}: {line}");
+        }
+    }
+    (ended.reference, ended.candidate)
+}
+
+/// A batch of plain deletes below a record that a plain delete left and
+/// a commit made durable, in the block after that commit: RocksDB takes
+/// it and LigninDB refuses it for no element above the subtree, on
+/// every grove version, and the case ends there, counted apart. On
+/// grove version 5 the answers are those of the fuzzer's shrunk case.
+#[test]
+fn a_batch_of_plain_deletes_below_a_kept_record_that_was_committed_ends_the_case() {
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let what = format!("with no commit refused, on grove version {number}");
+        let mut ops = a_tree_made_again_over_a_kept_record_and_committed();
+        ops.push(a_batch_of_plain_deletes_below_the_kept_record());
+        let (reference, candidate) = ended_below_the_kept_record(&what, grove_version, ops, &[]);
+        let failed = |lines: &[String]| lines.iter().any(|line| line.starts_with("failed "));
+        assert!(!failed(&reference), "{what}: {reference:?}");
+        assert_eq!(candidate[1], REFUSED_BELOW_THE_KEPT_RECORD[1], "{what}");
+        assert_eq!(candidate[3], REFUSED_BELOW_THE_KEPT_RECORD[3], "{what}");
+        if number == 5 {
+            assert_eq!(reference, TAKEN_BELOW_THE_KEPT_RECORD, "{what}");
+            assert_eq!(candidate, REFUSED_BELOW_THE_KEPT_RECORD, "{what}");
+        }
+    }
+}
+
+/// The eleven operations whole: after the commit that made the kept record
+/// durable, the next block opens an undo scope and is committed with
+/// the scope open, or is poisoned by a savepoint asked for inside the
+/// scope and committed. Both engines refuse that commit in the same
+/// words and go on from the committed state, in which the record is.
+/// The batch below it is answered as with no such commit before it, on
+/// every grove version: the case ends there for its family. Its common
+/// failures are the refused commit and, where a second scope is asked
+/// for of the poisoned transaction, that step before it.
+///
+/// Two shapes beside it are answered alike by both engines to their
+/// end. Where the plain delete and the tree made again are of the block
+/// whose commit is refused, the old tree stands with its sum tree on
+/// both. Where the key of the record is written again after the refused
+/// commit, both hold the subtree.
+#[test]
+fn a_commit_refused_for_its_undo_scopes_leaves_the_records_of_the_last_commit_known() {
+    use lignin_testkit::{
+        diff::Case,
+        workload::{BatchOp, Op, TransactionOp},
+    };
+
+    let step = Op::Transaction;
+    let open = vec![step(TransactionOp::BeginUndoScope), Op::Commit];
+    let poisoned = vec![
+        step(TransactionOp::BeginUndoScope),
+        step(TransactionOp::SetSavepoint),
+        Op::Commit,
+    ];
+    let poisoned_and_asked_for_a_scope = vec![
+        step(TransactionOp::BeginUndoScope),
+        step(TransactionOp::SetSavepoint),
+        step(TransactionOp::BeginUndoScope),
+        Op::Commit,
+    ];
+    let committed = a_tree_made_again_over_a_kept_record_and_committed;
+    let below = a_batch_of_plain_deletes_below_the_kept_record;
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let what = format!("with no commit refused, on grove version {number}");
+        let ops = [committed(), vec![below()]].concat();
+        let with_none = ended_below_the_kept_record(&what, grove_version, ops, &[]);
+        for (name, refused) in [
+            ("a scope open", &open),
+            ("poisoned", &poisoned),
+            (
+                "poisoned, a scope opened after",
+                &poisoned_and_asked_for_a_scope,
+            ),
+        ] {
+            let what = format!("{name}, on grove version {number}");
+            let ops = [committed(), refused.clone(), vec![below()]].concat();
+            // The second scope of a poisoned transaction is refused
+            // alike too.
+            let commit = ops.len() - 2;
+            let refused_alike: Vec<usize> = match refused.len() {
+                4 => vec![commit - 1, commit],
+                _ => vec![commit],
+            };
+            let answers = ended_below_the_kept_record(&what, grove_version, ops, &refused_alike);
+            assert_eq!(answers, with_none, "{what}");
+            if number == 5 {
+                assert_eq!(answers.0, TAKEN_BELOW_THE_KEPT_RECORD, "{what}");
+                assert_eq!(answers.1, REFUSED_BELOW_THE_KEPT_RECORD, "{what}");
+            }
+        }
+
+        // The plain delete and the tree made again are of the block
+        // whose commit is refused.
+        let mut of_the_block = committed();
+        let last = of_the_block.len() - 1;
+        of_the_block.remove(last);
+        of_the_block.insert(4, Op::Commit);
+        // The key of the record is written again after the commit.
+        let [top, l1, l2, old] = KEPT_RECORD_PATH;
+        let again = Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: [top, l1, l2, old].iter().map(|key| key.to_vec()).collect(),
+            key: vec![1],
+            element: grovedb::Element::empty_sum_tree(),
+        }]);
+        for (name, ops) in [
+            (
+                "the delete in the block of the refused commit",
+                [of_the_block, open.clone(), vec![below()]].concat(),
+            ),
+            (
+                "the key written again",
+                [committed(), open.clone(), vec![again, below()]].concat(),
+            ),
+        ] {
+            let what = format!("{name}, on grove version {number}");
+            let commit = ops.iter().rposition(|op| *op == Op::Commit).expect("one");
+            let case = Case::of(0x49bd_b21b_5399_93b2, grove_version, ops);
+            let run = ran(&case);
+            if let Some(divergence) = &run.divergence {
+                let report = divergence.report(&case, "RocksDB", "LigninDB");
+                panic!("{what}:\n{}", report.join("\n"));
+            }
+            assert_eq!(run.ended_at, None, "{what}");
+            assert_eq!(run.tally.steps as usize, case.ops.len(), "{what}");
+            assert_eq!(run.failed_steps[0], commit, "{what}");
+            println!("{what}: failed alike at {:?}", run.failed_steps);
+            assert!(run.passed_refusals.is_empty(), "{what}");
+            assert_eq!(run.tally.families.answers[10], 0, "{what}");
+        }
+    }
+}
+
+/// A shape of the cost of a refused batch that no rule holds
+/// (`docs/lignindb/test-engines.md`, "Shapes of these differences that
+/// no rule holds"), in the ten operations the same case shrinks to
+/// where a difference in the cost alone is taken for the one it ended
+/// at. An insert of an item that keeps backward references is refused
+/// by both engines, for a path that does not stand; a tree with a sum
+/// tree under `01` is removed by a batch's plain delete and made again
+/// with an item in it; and a batch then removes that tree and deletes
+/// below a tree that was never made. Both engines refuse the batch in
+/// the same words and keep their root hashes, and on grove versions 4
+/// and 5 RocksDB, which looked through the removed tree over the record
+/// it kept, is charged more seeks, bytes loaded and hash calls. With no
+/// element that takes part in backward references met, the cost is
+/// passed over for its family; with one met, whatever it was answered,
+/// it is of none and ends the run. On grove versions 1 to 3 no batch
+/// looks, and the engines are charged alike.
+#[test]
+fn the_cost_of_a_refused_batch_over_a_kept_record_ends_the_run_after_backward_references() {
+    use lignin_testkit::{
+        diff::Case,
+        workload::{BatchOp, Op, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let flags = || Some(vec![0, 0, 4]);
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let insert = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let delete = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
+        path: path(at),
+        key: key.to_vec(),
+    };
+    let tree = || grovedb::Element::empty_tree_with_flags(flags());
+    let [top, l1, l2, never_made] = KEPT_RECORD_PATH;
+    let beside: &[u8] = &[0, 2];
+    let met = insert(
+        &[b"references", b"bidirectional", b"chain-5"],
+        b"item",
+        grovedb::Element::new_item_allowing_bidirectional_references(vec![7; 32]),
+    );
+    let rest = vec![
+        insert(&[], top, grovedb::Element::empty_tree()),
+        insert(&[top], l1, grovedb::Element::empty_tree()),
+        insert(&[top, l1], l2, grovedb::Element::empty_tree()),
+        put(&[top, l1, l2], beside, tree()),
+        put(
+            &[top, l1, l2, beside],
+            &[1],
+            grovedb::Element::empty_sum_tree_with_flags(flags()),
+        ),
+        Op::Batch(vec![delete(&[top, l1, l2], beside)]),
+        put(&[top, l1, l2], beside, tree()),
+        put(
+            &[top, l1, l2, beside],
+            &[0],
+            grovedb::Element::new_item_with_flags(vec![9; 32], flags()),
+        ),
+        Op::Batch(vec![
+            delete(&[top, l1, l2], beside),
+            delete(&[top, l1, l2, never_made, &[1]], &[0xee; 32]),
+        ]),
+    ];
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        for with_backward_references in [false, true] {
+            let what = format!(
+                "backward references met: {with_backward_references}, on grove version {number}"
+            );
+            let mut ops = rest.clone();
+            if with_backward_references {
+                ops.insert(0, met.clone());
+            }
+            let refused = ops.len() - 1;
+            let case = Case::of(0x49bd_b21b_5399_93b2, grove_version, ops);
+            let run = ran(&case);
+            assert_eq!(run.ended_at, None, "{what}");
+            let looked = number >= 4;
+            let differing = match (&run.divergence, looked && with_backward_references) {
+                (Some(divergence), true) => divergence,
+                (None, false) => {
+                    assert_eq!(run.tally.steps as usize, case.ops.len(), "{what}");
+                    assert_eq!(run.passed_costs.len(), usize::from(looked), "{what}");
+                    match run.passed_costs.first() {
+                        Some(passed) => passed,
+                        None => continue,
+                    }
+                }
+                (divergence, _) => panic!("{what}: {divergence:?}"),
+            };
+            assert_eq!(differing.step, refused, "{what}: {differing:?}");
+            assert_eq!(differing.parts, [Part::Cost], "{what}: {differing:?}");
+            let failed = |lines: &[String]| {
+                let mut failed = lines.iter().filter(|line| line.contains("failed"));
+                let (name, words) = (failed.next().cloned(), failed.next().cloned());
+                (name.expect("a failure"), words.expect("its words"))
+            };
+            let (reference, candidate) = (&differing.reference, &differing.candidate);
+            assert_eq!(failed(reference), failed(candidate), "{what}");
+            let apart = fields_apart(cost_of(reference), cost_of(candidate));
+            println!(
+                "{what}: {} / RocksDB {} / LigninDB {}",
+                failed(reference).0,
+                cost_of(reference),
+                cost_of(candidate)
+            );
+            let names: Vec<&str> = apart.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["seeks", "loaded", "hashes"], "{what}");
+            assert!(apart.iter().all(|(_, by)| *by < 0), "{what}: {apart:?}");
+        }
+    }
+}
+
 /// The records RocksDB keeps below an element written over a tree are
 /// read like those below a plain delete where a checked batch replaces
 /// the tree above on grove versions 4 and 5: the batch differs in the
