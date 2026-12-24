@@ -353,8 +353,8 @@ without a second check of their checksums. The scan ends at the first group
 that is not whole or not valid, and says how long the valid part of the
 file is and, where the file goes on behind it, why the scan ended.
 
-A reader never panics (R1) and copies nothing: an entry it gives is the
-bytes of the file.
+A reader never panics, copies nothing and allocates nothing (R1, R2): an
+entry it gives is the bytes of the file.
 
 The writer of a group is given the commit's version and the counter, then
 the entries, and cuts them into parts. It writes a value that does not fit
@@ -395,3 +395,4 @@ header as `v2-files.md` has it.
 | G1 to G6 | `log::scan` | `a_group_keeps_the_rules_of_its_parts_and_entries`, `a_log_is_its_groups_up_to_the_first_that_is_not_whole` |
 | G7 to G12 | `Entry::write`, the reader of an entry | `an_entry_that_is_not_in_its_form_is_refused_by_name`, `the_writer_refuses_what_is_no_group`, `what_is_read_is_written_in_one_form` |
 | R1 | the readers | the fuzz target `v2_log`; `no_bytes_make_the_reader_panic`; `every_target_takes_the_files_and_what_is_made_of_them` |
+| R2 | `log::scan`, `Group::entries` | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |

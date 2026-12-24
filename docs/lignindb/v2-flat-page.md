@@ -385,3 +385,4 @@ log.
 | 8.5 | `log::Entry::{Namespace, Dropped, FlatPut}` | `a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity`, `a_flat_put_names_no_row_that_has_an_entry_of_its_own` |
 | The rows in a leaf | `check_row` over `FlatLeaf::entries` | `the_rows_lie_in_a_leaf_in_the_order_of_their_keys` |
 | R1 | the readers | the fuzz target `v2_flat`; `random_rows_round_trip_and_random_bytes_never_panic`; `every_target_takes_the_pages_and_what_is_made_of_them` |
+| R2 | `FlatLeaf`, `FlatBranch`, the readers of `rows` | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |

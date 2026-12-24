@@ -1,6 +1,8 @@
 //! Reading a page of the new store allocates nothing: not opening it, not
 //! a record or an entry and any of its fields, not a search, and not the
-//! check of the whole page.
+//! check of the whole page. Nor does reading a row of the flat tree, the
+//! scan of a log file with every entry of its groups, or the scan of a
+//! journal file whose records are one part each.
 //!
 //! The test binary runs under an allocator that counts every allocation made
 //! on the calling thread.
@@ -14,8 +16,13 @@ use std::{
 };
 
 use lignin_format::v2::{
-    kind_at, EntryValue, Found, LongIndexPage, LongPage, SpinePage, TableDirectoryPage, TablePage,
-    Value, ValuePage,
+    check_row,
+    journal::{self, Record},
+    kind_at,
+    log::{self, Entry},
+    read_bound, Dropped, EntryValue, FlatBranch, FlatLeaf, Found, FreeMapPage, Generations,
+    LongIndexPage, LongPage, NamespaceEntry, Row, SpinePage, TableDirectoryPage, TablePage, Value,
+    ValuePage,
 };
 use v2_pages::*;
 
@@ -81,6 +88,10 @@ fn reading_a_page_of_the_new_store_allocates_nothing() {
     let (table, directory) = (table(), table_directory());
     let places = table_places();
     let value = outside_value();
+    let (leaf, rows_leaf, branch, free) = (flat_leaf(), flat_rows(), flat_branch(), free_map());
+    let rows = rows();
+    let record_key = [&flat_prefix()[..], b"bob"].concat();
+    let (log_file, journal_file) = (log_file(), journal_file());
     let (sum, allocations) = allocations_during(|| {
         let mut sum = 0u64;
         // A spine page: opened with its checksum and taken again as a pool
@@ -209,6 +220,110 @@ fn reading_a_page_of_the_new_store_allocates_nothing() {
                 .expect("a kind")
                 .code(),
         );
+
+        // The leaves of the flat tree: an entry by its position, a key by
+        // the search, a long value's list, and the whole check.
+        let leaves = [
+            (&leaf, FLAT_LEAF, &record_key[..]),
+            (&rows_leaf, FLAT_ROWS, &rows[1].0[..]),
+        ];
+        for (image, raw, key) in leaves {
+            let page = FlatLeaf::open(black_box(image), number(raw), place_of(number(raw)))
+                .expect("the page opens");
+            let again = FlatLeaf::from_opened(black_box(image)).expect("an image that opened");
+            sum += again.count() as u64 + again.prefix().len() as u64;
+            for position in 0..page.count() {
+                let entry = page.entry(position).expect("reads").expect("an entry");
+                sum += entry.suffix.len() as u64 + entry.value.len() as u64;
+            }
+            sum += page.search(black_box(key)).expect("reads").expect("found") as u64;
+            let found = page.get(black_box(key)).expect("reads").expect("found");
+            if let EntryValue::Long { list, tail, .. } = found {
+                for listed in list.iter() {
+                    sum += u64::from(listed.expect("a number").get());
+                }
+                sum += tail.len() as u64;
+            }
+            sum += page.entries().count() as u64;
+            page.check().expect("in its one form");
+        }
+        // A branch: its children, and the child a key lies under.
+        let branch_number = number(FLAT_BRANCH);
+        let page = FlatBranch::open(black_box(&branch), branch_number, place_of(branch_number))
+            .expect("the page opens");
+        sum += u64::from(page.level()) + page.prefix().len() as u64;
+        for index in 0..=page.count() {
+            let child = page.child(index).expect("reads");
+            sum += child.map_or(0, |child| u64::from(child.get()));
+        }
+        let separator = page.separator(0).expect("reads");
+        sum += separator.map_or(0, |(suffix, _)| suffix.len() as u64);
+        sum += page.child_index(black_box(&record_key)).expect("reads") as u64;
+        sum += u64::from(page.child_for(&rows[1].0).expect("a child").get());
+        sum += u64::from(
+            FlatBranch::from_opened(black_box(&branch))
+                .expect("opened")
+                .level(),
+        );
+        page.check().expect("in its one form");
+
+        // The rows of the flat tree: what a key says its row is, and each
+        // value read as that row's.
+        for (key, value) in &rows {
+            let row = check_row(black_box(key), value).expect("a row");
+            sum += u64::from(row.has_own_entry());
+            sum += u64::from(Row::of(key) == Ok(row));
+        }
+        let entry = NamespaceEntry::read(&rows[1].1).expect("an entry");
+        sum += u64::from(entry.tree_type) + u64::from(entry.unhosted.is_some());
+        sum += u64::from(read_bound(&rows[3].1).expect("a bound")[0]);
+        let above = Generations::read(&rows[4].1).expect("generations");
+        sum += above.iter().map(|generation| generation.get()).sum::<u64>();
+        let dropped = Dropped::read(&rows[5].1).expect("a drop record");
+        sum += dropped
+            .merk
+            .root
+            .map_or(0, |root| root.slot().index() as u64);
+
+        // A page of the free map.
+        let page = FreeMapPage::open(black_box(&free), 1, 1, table_place(2)).expect("opens");
+        sum += page.free() as u64 + page.places().count() as u64;
+        sum += u64::from(page.is_free(9) == Some(true));
+        sum += u64::from(
+            FreeMapPage::from_opened(black_box(&free))
+                .expect("opened")
+                .first(),
+        );
+        page.check().expect("in its one form");
+
+        // A log file: the scan, and every entry of its group.
+        let (_, start, scan) = log::scan(black_box(&log_file)).expect("a log");
+        sum += start.base;
+        for (at, group) in scan {
+            sum += at + group.version().get();
+            for entry in group.entries() {
+                sum += match entry {
+                    Entry::Record(record) => record.key.len() as u64,
+                    Entry::FlatPut { key, .. } | Entry::FlatRemove(key) => key.len() as u64,
+                    Entry::Namespace(entry) | Entry::Dropped(entry) => entry.generation.get(),
+                    _ => 1,
+                };
+            }
+        }
+        // A journal file: the scan, and each record with its lists.
+        let (_, scan) = journal::scan(black_box(&journal_file)).expect("a journal");
+        for (at, framed) in scan {
+            sum += at + u64::from(framed.parts());
+            sum += match framed.record().expect("a record") {
+                Record::WriteBack(record) => {
+                    record.pages.iter().count() as u64 + record.moved.find(11).map_or(0, |_| 1)
+                }
+                Record::PinMade(made) => {
+                    made.pin.places().count() as u64 + made.taken_back.len() as u64
+                }
+                Record::PinReleased(released) => released.freed.iter().count() as u64,
+            };
+        }
         sum
     });
     assert_eq!(allocations, 0);

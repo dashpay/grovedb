@@ -297,8 +297,8 @@ of a kind the reader asks for.
 
 A scan of a journal file reads its header and gives the records in order,
 each with the offset it begins at, after all its parts were read and its
-body held to J3 to J6. A record of one part is read where it lies; one of
-several parts is joined first. The scan ends at the first record that is
+body held to J3 to J6. A record of one part is read where it lies, and
+reading it allocates nothing; one of several parts is joined first. The scan ends at the first record that is
 not whole or not valid, and says how long the valid part of the file is
 and why it ended.
 
@@ -356,3 +356,4 @@ The pages of the free map are read and written as `v2-format.md` says
 | M11, H2 | `Manifest::decode` | `a_manifest_file_that_is_torn_or_has_bytes_behind_it_is_refused`, `each_store_refuses_the_manifest_of_the_other_by_name` |
 | Section 5, U1 to U3 | `free::{FreeMapPage, FreeMapBuilder, first_index, FREE_MAP_PLACES}` | `the_bytes_of_a_small_free_map_page`, `a_page_says_which_of_its_places_are_free`, `a_page_is_refused_where_it_is_not_itself`, `the_builder_refuses_a_place_that_is_not_the_pages` |
 | R1 | the readers | the fuzz targets `v2_journal`, `v2_manifest` and `v2_table`; `no_bytes_make_the_reader_panic`, `no_body_makes_the_reader_panic`; `every_target_takes_the_files_and_what_is_made_of_them` |
+| R2 | `FreeMapPage`, `journal::scan` over records of one part | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |
