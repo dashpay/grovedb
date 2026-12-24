@@ -181,8 +181,8 @@ fn spine_image(page: usize, nodes: &[Made], shape: Shape) -> Image {
     builder.finish(place_of(page)).expect("a page")
 }
 
-// The lab's page and its lean record, as `page_lab.rs` of the layout lab
-// writes and reads them: a header of eight bytes, a directory of two-byte
+// The lab's page and its lean record, as the layout lab writes and reads
+// them: a header of eight bytes, a directory of two-byte
 // offsets, and for each node flags, key length, key, the length of Merk's
 // record, two bytes of kind, the places of the children (six bytes each),
 // the value hash and the children's hashes, the value behind its length,
