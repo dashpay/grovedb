@@ -169,7 +169,10 @@ pub enum Fault {
     /// that something hangs under an element that is no tree.
     Hosting,
     /// A hosted Merk's flags have a bit that means nothing, or say that
-    /// the root lies in another page where there is no root.
+    /// the root lies in another page where there is no root. In the entry
+    /// of a namespace: it says what a host says of its Merk though an
+    /// element hosts the Merk, or a drop record says that an element
+    /// hosts what it holds.
     HostedFlags,
     /// A value in the record that is longer than a record may hold, or a
     /// value outside the record that is short enough to lie in it. In the
@@ -223,6 +226,10 @@ pub enum Fault {
     /// A key that a builder of a flat page was given does not begin with
     /// the page's prefix.
     Prefix,
+    /// The first byte of a key of the flat tree is no column, a field
+    /// that names a line names a column that holds no records, or a flat
+    /// put of the log names a row whose put is an entry of its own.
+    Column,
 }
 
 impl fmt::Display for Error {
@@ -310,6 +317,7 @@ impl fmt::Display for Fault {
             Self::MerkLength => "the stored length of Merk's record is not the record's own",
             Self::NoPin => "a pin field holds no pin's id",
             Self::Prefix => "a key does not begin with its page's prefix",
+            Self::Column => "a column that the flat tree does not have there",
         })
     }
 }
@@ -324,7 +332,7 @@ mod tests {
         FormatError,
     };
 
-    const FAULTS: [Fault; 40] = [
+    const FAULTS: [Fault; 41] = [
         Fault::Empty,
         Fault::TooMany,
         Fault::Reserved,
@@ -365,6 +373,7 @@ mod tests {
         Fault::MerkLength,
         Fault::NoPin,
         Fault::Prefix,
+        Fault::Column,
     ];
 
     /// The position of a fault in [`FAULTS`]: a fault that is added has to
@@ -411,6 +420,7 @@ mod tests {
             Fault::MerkLength => 37,
             Fault::NoPin => 38,
             Fault::Prefix => 39,
+            Fault::Column => 40,
         }
     }
 

@@ -5,6 +5,7 @@ use crate::{
     v2::{
         ids::Slot,
         page::Hash,
+        rows::{Column, Columns, End, Row},
         spine::{
             tests::{number, place},
             Heights, ValueKind,
@@ -201,30 +202,44 @@ impl OwnedChange {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OwnedName {
-    column: u8,
-    prefix: Prefix,
-    generation: Generation,
-    key: Vec<u8>,
+/// The key of a flat record, as the flat tree has it.
+fn record_key(column: Column, prefix: &Prefix, generation: Generation, key: &[u8]) -> Vec<u8> {
+    let row = Row::Record {
+        column,
+        prefix,
+        generation,
+        key,
+    };
+    row.key().expect("a key")
 }
 
-impl OwnedName {
-    fn name(&self) -> FlatName<'_> {
-        FlatName {
-            column: self.column,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedNamespace {
+    prefix: Prefix,
+    generation: Generation,
+    tree_type: u8,
+    columns: Columns,
+    unhosted: Option<LogUnhosted>,
+}
+
+impl OwnedNamespace {
+    fn entry(&self) -> LogNamespace<'_> {
+        LogNamespace {
             prefix: &self.prefix,
             generation: self.generation,
-            key: &self.key,
+            tree_type: self.tree_type,
+            columns: self.columns,
+            unhosted: self.unhosted,
         }
     }
 
-    fn of(name: &FlatName<'_>) -> Self {
+    fn of(entry: &LogNamespace<'_>) -> Self {
         Self {
-            column: name.column,
-            prefix: *name.prefix,
-            generation: name.generation,
-            key: name.key.to_vec(),
+            prefix: *entry.prefix,
+            generation: entry.generation,
+            tree_type: entry.tree_type,
+            columns: entry.columns,
+            unhosted: entry.unhosted,
         }
     }
 }
@@ -236,9 +251,11 @@ enum Op {
     Record(OwnedRecord),
     Change(OwnedChange),
     Removed(Identity, Option<NodePlace>, Vec<u8>),
-    FlatPut(OwnedName, Vec<u8>),
-    FlatRemove(OwnedName),
+    FlatPut(Vec<u8>, Vec<u8>),
+    FlatRemove(Vec<u8>),
     Adopted(Adopted),
+    Namespace(OwnedNamespace),
+    Dropped(OwnedNamespace),
 }
 
 impl Op {
@@ -248,9 +265,11 @@ impl Op {
             Self::Record(record) => writer.record(&record.record()),
             Self::Change(change) => writer.change(&change.change()),
             Self::Removed(identity, hint, key) => writer.removed(*identity, *hint, key),
-            Self::FlatPut(name, value) => writer.flat_put(&name.name(), value),
-            Self::FlatRemove(name) => writer.flat_remove(&name.name()),
+            Self::FlatPut(key, value) => writer.flat_put(key, value),
+            Self::FlatRemove(key) => writer.flat_remove(key),
             Self::Adopted(adopted) => writer.adopted(*adopted),
+            Self::Namespace(entry) => writer.namespace(&entry.entry()),
+            Self::Dropped(record) => writer.dropped(&record.entry()),
         }
     }
 }
@@ -289,14 +308,16 @@ fn ops_of(group: &Group<'_>) -> (Vec<Op>, usize) {
                 hint,
                 key,
             } => Op::Removed(identity, hint, key.to_vec()),
-            Entry::FlatPut { name, value } => {
+            Entry::FlatPut { key, value } => {
                 let LogValue::Stated { here, .. } = value else {
                     panic!("a flat record that keeps its value");
                 };
-                Op::FlatPut(OwnedName::of(&name), here.to_vec())
+                Op::FlatPut(key.to_vec(), here.to_vec())
             }
-            Entry::FlatRemove(name) => Op::FlatRemove(OwnedName::of(&name)),
+            Entry::FlatRemove(key) => Op::FlatRemove(key.to_vec()),
             Entry::Adopted(adopted) => Op::Adopted(adopted),
+            Entry::Namespace(entry) => Op::Namespace(OwnedNamespace::of(&entry)),
+            Entry::Dropped(record) => Op::Dropped(OwnedNamespace::of(&record)),
             Entry::Counter(_) | Entry::ValueBytes(_) => panic!("a second counter"),
         });
     }
@@ -430,12 +451,63 @@ fn any_change(rng: &mut SplitMix64) -> OwnedChange {
     }
 }
 
-fn any_name(rng: &mut SplitMix64) -> OwnedName {
-    OwnedName {
-        column: rng.next_u64() as u8,
+/// The key of a row of the flat tree: one that a flat put may name, or
+/// with `any` every row.
+fn any_row_key(rng: &mut SplitMix64, any: bool) -> Vec<u8> {
+    let prefix = any_prefix(rng);
+    let generation = any_generation(rng);
+    let line = Column::RECORDS[below(rng, 4) as usize];
+    let end = [End::Low, End::High][below(rng, 2) as usize];
+    let key = any_bytes(rng, 300);
+    let row = match below(rng, if any { 9 } else { 7 }) {
+        0..=3 => Row::Record {
+            column: line,
+            prefix: &prefix,
+            generation,
+            key: &key,
+        },
+        4 => Row::Mark {
+            line,
+            prefix: &prefix,
+        },
+        5 => Row::Bound { line, end },
+        6 => Row::Fringe {
+            line,
+            end,
+            prefix: &prefix,
+        },
+        7 => Row::Namespace {
+            prefix: &prefix,
+            generation,
+        },
+        _ => Row::Drop {
+            prefix: &prefix,
+            generation,
+        },
+    };
+    row.key().expect("a key")
+}
+
+fn any_namespace(rng: &mut SplitMix64, dropped: bool) -> OwnedNamespace {
+    let mut columns = Columns::NONE;
+    for column in Column::RECORDS {
+        if below(rng, 2) == 0 {
+            columns = columns.with(column).expect("a column of records");
+        }
+    }
+    let unhosted = (dropped || below(rng, 3) != 0).then(|| LogUnhosted {
+        root: (below(rng, 4) != 0).then(|| (any_identity(rng), any_hint(rng))),
+        unlinked: below(rng, 2) == 0,
+    });
+    if unhosted.is_none() && columns.is_empty() {
+        columns = columns.with(Column::Aux).expect("a column of records");
+    }
+    OwnedNamespace {
         prefix: any_prefix(rng),
         generation: any_generation(rng),
-        key: any_bytes(rng, 300),
+        tree_type: rng.next_u64() as u8,
+        columns,
+        unhosted,
     }
 }
 
@@ -444,13 +516,15 @@ fn any_ops(rng: &mut SplitMix64, longest: u64) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut in_merk = false;
     for _ in 0..below(rng, 30) {
-        let op = match below(rng, 12) {
+        let op = match below(rng, 14) {
             0 => Op::Merk(any_prefix(rng), any_generation(rng)),
             1..=3 => Op::Record(any_record(rng, longest)),
             4..=7 => Op::Change(any_change(rng)),
             8 => Op::Removed(any_identity(rng), any_hint(rng), any_bytes(rng, 40)),
-            9 => Op::FlatPut(any_name(rng), any_value(rng, longest)),
-            10 => Op::FlatRemove(any_name(rng)),
+            9 => Op::FlatPut(any_row_key(rng, false), any_value(rng, longest)),
+            10 => Op::FlatRemove(any_row_key(rng, true)),
+            11 => Op::Namespace(any_namespace(rng, false)),
+            12 => Op::Dropped(any_namespace(rng, true)),
             _ => Op::Adopted(Adopted {
                 page: number(1 + below(rng, 1 << 22) as u32),
                 place: place(1 + below(rng, 63) as u8, 1 + below(rng, 1 << 20) as u32),
@@ -580,12 +654,7 @@ fn the_bytes_of_a_small_group() {
     writer
         .removed(identity(6), None, b"gone")
         .expect("an entry");
-    let name = FlatName {
-        column: 2,
-        prefix: &[8; 32],
-        generation: generation(4),
-        key: b"key",
-    };
+    let name = record_key(Column::Aux, &[8; 32], generation(4), b"key");
     writer.flat_put(&name, b"value").expect("an entry");
     writer.flat_remove(&name).expect("an entry");
     let adopted = Adopted {
@@ -617,19 +686,19 @@ fn the_bytes_of_a_small_group() {
     entries.extend([6, 0, 0, 0, 0]);
     entries.extend([0; 5]);
     entries.extend([4, b'g', b'o', b'n', b'e']);
-    // The flat record that was written.
-    entries.extend([22, 0, 2]);
+    // The flat record that was written: its key of 41 bytes is column 2,
+    // the prefix, the generation with its highest byte first, and the
+    // record's own key.
+    entries.extend([22, 0, 41, 0, 2]);
     entries.extend([8; 32]);
-    entries.extend([4, 0, 0, 0, 0]);
-    entries.extend([3, 0]);
+    entries.extend([0, 0, 0, 0, 4]);
     entries.extend(b"key");
     entries.push(5);
     entries.extend(b"value");
     // The flat record that was removed.
-    entries.extend([23, 2]);
+    entries.extend([23, 41, 0, 2]);
     entries.extend([8; 32]);
-    entries.extend([4, 0, 0, 0, 0]);
-    entries.extend([3, 0]);
+    entries.extend([0, 0, 0, 0, 4]);
     entries.extend(b"key");
     // The page that was adopted: its number, and its place in file 3.
     entries.push(24);
@@ -778,7 +847,7 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
     let hosting = right + 5 + 5 + 3 + 32 + 2 + 2 + 4 + 32;
 
     // No kind of entry.
-    for kind in [0, 1, 4, 15, 25, 255] {
+    for kind in [0, 1, 4, 15, 27, 255] {
         assert_eq!(fault(&[kind, 0, 0, 0, 0, 0, 0]), Err(Fault::RecordKind));
     }
     // A record.
@@ -870,26 +939,32 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
         Err(Fault::Empty)
     );
     assert_eq!(fault(&[21, 0, 0, 0, 0]), Err(Fault::Empty));
-    // A flat record: its flags, its generation.
-    let name = FlatName {
-        column: 2,
-        prefix: &[8; 32],
-        generation: generation(4),
-        key: b"key",
-    };
+    // A flat record: its flags, its generation, its column, a key that
+    // ends inside its name.
+    let name = record_key(Column::Aux, &[8; 32], generation(4), b"key");
     let put = written(&Entry::FlatPut {
-        name,
+        key: &name,
         value: LogValue::whole(b"value"),
     });
     let mut flags_of_put = put.clone();
     flags_of_put[1] = 2;
     assert_eq!(fault(&flags_of_put), Err(Fault::Reserved));
     let mut no_generation = put.clone();
-    no_generation[35..40].fill(0);
+    no_generation[37..42].fill(0);
     assert_eq!(fault(&no_generation), Err(Fault::NoGeneration));
-    let mut removed = written(&Entry::FlatRemove(name));
-    removed[34..39].fill(0);
+    let mut no_column = put.clone();
+    no_column[4] = 5;
+    assert_eq!(fault(&no_column), Err(Fault::Column));
+    let mut removed = written(&Entry::FlatRemove(&name));
+    removed[36..41].fill(0);
     assert_eq!(fault(&removed), Err(Fault::NoGeneration));
+    let mut short = vec![23, 37, 0];
+    short.extend(&name[..37]);
+    assert_eq!(fault(&short), Err(Fault::Cut));
+    assert_eq!(
+        Entry::FlatRemove(&name[..37]).write(&mut Vec::new()),
+        Err(Fault::Cut)
+    );
     // A Merk with no generation, a page that was adopted with no number.
     let mut merk = written(&Entry::Merk {
         prefix: &[7; 32],
@@ -1141,22 +1216,13 @@ fn the_writer_refuses_what_is_no_group() {
     // A flat record: a key of more than 65,535 bytes, a value that is
     // kept.
     let key = vec![1; 65_536];
-    let name = FlatName {
-        column: 1,
-        prefix: &[1; 32],
-        generation: generation(1),
-        key: &key,
-    };
-    assert_eq!(refused(&|w| w.flat_put(&name, b"v")), Err(Fault::KeyLength));
-    assert_eq!(refused(&|w| w.flat_remove(&name)), Err(Fault::KeyLength));
-    let name = FlatName {
-        key: &key[..65_535],
-        ..name
-    };
-    assert_eq!(refused(&|w| w.flat_put(&name, b"v")), Ok(()));
-    assert_eq!(refused(&|w| w.flat_remove(&name)), Ok(()));
+    assert_eq!(refused(&|w| w.flat_put(&key, b"v")), Err(Fault::KeyLength));
+    assert_eq!(refused(&|w| w.flat_remove(&key)), Err(Fault::KeyLength));
+    let name = &key[..65_535];
+    assert_eq!(refused(&|w| w.flat_put(name, b"v")), Ok(()));
+    assert_eq!(refused(&|w| w.flat_remove(name)), Ok(()));
     let kept_flat = Entry::FlatPut {
-        name,
+        key: name,
         value: LogValue::Kept {
             len: 1,
             kind: ValueKind([0, 0]),
@@ -1187,12 +1253,7 @@ fn the_writer_refuses_what_is_no_group() {
 
 #[test]
 fn a_value_longer_than_a_part_goes_on_in_the_parts_behind() {
-    let name = FlatName {
-        column: 2,
-        prefix: &[8; 32],
-        generation: generation(4),
-        key: b"key",
-    };
+    let name = record_key(Column::Aux, &[8; 32], generation(4), b"key");
     let value: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
     let leaf = OwnedRecord::leaf(7, b"k", &value);
     // The entries of a group of one Merk, one record and one flat record
@@ -1217,7 +1278,7 @@ fn a_value_longer_than_a_part_goes_on_in_the_parts_behind() {
             [
                 Op::Merk([7; 32], generation(3)),
                 Op::Record(leaf.clone()),
-                Op::FlatPut(OwnedName::of(&name), value.clone()),
+                Op::FlatPut(name.clone(), value.clone()),
                 Op::Removed(identity(9), None, b"nine".to_vec()),
             ]
         );
@@ -1349,25 +1410,20 @@ fn a_group_keeps_the_rules_of_its_parts_and_entries() {
     assert_eq!(fault(&one(&[counter, hashes])), Err(Fault::EntryOrder));
     assert_eq!(fault(&one(&[counter, merk, hashes])), Ok(()));
     // A flat record and an adopted page need no Merk.
-    let name = FlatName {
-        column: 2,
-        prefix: &[8; 32],
-        generation: generation(4),
-        key: b"key",
-    };
+    let name = record_key(Column::Aux, &[8; 32], generation(4), b"key");
     let adopted = Entry::Adopted(Adopted {
         page: number(1),
         place: place(1, 1),
     });
     let put = |len: u32, here: &'static [u8]| Entry::FlatPut {
-        name,
+        key: &name,
         value: LogValue::Stated { len, here },
     };
     assert_eq!(
         fault(&one(&[
             counter,
             put(1, b"v"),
-            Entry::FlatRemove(name),
+            Entry::FlatRemove(&name),
             adopted
         ])),
         Ok(())
@@ -1511,7 +1567,7 @@ fn a_log_is_its_groups_up_to_the_first_that_is_not_whole() {
             let mut ops = any_ops(&mut rng, 700);
             ops.truncate(8);
             if round == 2 {
-                ops.push(Op::FlatPut(any_name(&mut rng), rng.bytes(2000)));
+                ops.push(Op::FlatPut(any_row_key(&mut rng, false), rng.bytes(2000)));
             }
             (Counter::at(identity(100 + round)), ops)
         })
@@ -1784,4 +1840,137 @@ fn no_bytes_make_the_reader_panic() {
         groups > 500 && read_entries > 5000,
         "{groups} {read_entries}"
     );
+}
+
+#[test]
+fn a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity() {
+    let entry = LogNamespace {
+        prefix: &[8; 32],
+        generation: generation(4),
+        tree_type: 9,
+        columns: Columns::NONE.with(Column::Aux).expect("a column"),
+        unhosted: Some(LogUnhosted {
+            root: Some((identity(5), Some(node_place(0x0102, 6)))),
+            unlinked: true,
+        }),
+    };
+    // The tree type, the flags (no host, a root, an unlinked record), the
+    // columns, the prefix, the generation, the root and its place.
+    let mut bytes = vec![25, 9, 0b0111, 0b0010];
+    bytes.extend([8; 32]);
+    bytes.extend([4, 0, 0, 0, 0]);
+    bytes.extend([5, 0, 0, 0, 0]);
+    bytes.extend([0x02, 0x01, 0, 0, 6]);
+    assert_eq!(written(&Entry::Namespace(entry)), bytes);
+    assert_eq!(entry_of(&bytes), Ok(Entry::Namespace(entry)));
+    let mut dropped = bytes.clone();
+    dropped[0] = 26;
+    assert_eq!(written(&Entry::Dropped(entry)), dropped);
+    assert_eq!(entry_of(&dropped), Ok(Entry::Dropped(entry)));
+
+    // What the bytes may not say.
+    let with = |at: usize, byte: u8| {
+        let mut other = bytes.clone();
+        other[at] = byte;
+        entry_of(&other).map(|_| ())
+    };
+    // The flag for value pages of the Merk's own is of the image alone.
+    assert_eq!(with(2, 0b1111), Err(Fault::Reserved));
+    assert_eq!(with(3, 0b1_0010), Err(Fault::Reserved));
+    // A root, of a Merk that an element hosts.
+    assert_eq!(with(2, 0b0110), Err(Fault::HostedFlags));
+    assert_eq!(with(36, 0), Err(Fault::NoGeneration));
+    assert_eq!(with(41, 0), Err(Fault::NoIdentity));
+    assert_eq!(with(50, 255), Err(Fault::NoSlot));
+    for len in 1..bytes.len() {
+        assert_eq!(entry_of(&bytes[..len]).map(|_| ()), Err(Fault::Cut));
+    }
+
+    // A namespace that an element hosts: 41 bytes, and it names a column.
+    let hosted = LogNamespace {
+        unhosted: None,
+        ..entry
+    };
+    let bytes = written(&Entry::Namespace(hosted));
+    assert_eq!(bytes.len(), 41);
+    assert_eq!(bytes[..4], [25, 9, 0, 0b0010]);
+    assert_eq!(entry_of(&bytes), Ok(Entry::Namespace(hosted)));
+    let nothing = LogNamespace {
+        columns: Columns::NONE,
+        ..hosted
+    };
+    let mut out = vec![1, 2, 3];
+    assert_eq!(Entry::Namespace(nothing).write(&mut out), Err(Fault::Empty));
+    assert_eq!(out, [1, 2, 3]);
+    let mut none = bytes.clone();
+    none[3] = 0;
+    assert_eq!(entry_of(&none), Err(Fault::Empty));
+    // A drop record hosts what it holds.
+    assert_eq!(
+        Entry::Dropped(hosted).write(&mut out),
+        Err(Fault::HostedFlags)
+    );
+    assert_eq!(out, [1, 2, 3]);
+    let mut as_dropped = bytes.clone();
+    as_dropped[0] = 26;
+    assert_eq!(entry_of(&as_dropped), Err(Fault::HostedFlags));
+    // A Merk with no host and no node.
+    let empty = LogNamespace {
+        columns: Columns::NONE,
+        unhosted: Some(LogUnhosted::default()),
+        ..entry
+    };
+    let bytes = written(&Entry::Dropped(empty));
+    assert_eq!(bytes[..4], [26, 9, 0b0001, 0]);
+    assert_eq!(entry_of(&bytes), Ok(Entry::Dropped(empty)));
+}
+
+#[test]
+fn a_flat_put_names_no_row_that_has_an_entry_of_its_own() {
+    let (prefix, generation) = (&[8; 32], generation(4));
+    for row in [
+        Row::Namespace { prefix, generation },
+        Row::Drop { prefix, generation },
+    ] {
+        let key = row.key().expect("a key");
+        let put = Entry::FlatPut {
+            key: &key,
+            value: LogValue::whole(&[1, 1, 0]),
+        };
+        let mut out = vec![1, 2, 3];
+        assert_eq!(put.write(&mut out), Err(Fault::Column));
+        assert_eq!(out, [1, 2, 3]);
+        let mut bytes = vec![22, 0, 38, 0];
+        bytes.extend(&key);
+        bytes.extend([3, 1, 1, 0]);
+        assert_eq!(entry_of(&bytes), Err(Fault::Column));
+        // Its removal is a flat remove as any other.
+        let removed = written(&Entry::FlatRemove(&key));
+        assert_eq!(removed.len(), 1 + 2 + 38);
+        assert_eq!(entry_of(&removed), Ok(Entry::FlatRemove(&key)));
+    }
+    // The other rows of the store's own are flat puts: a mark has no
+    // value, a bound is a prefix.
+    let line = Column::Data;
+    let mark = Row::Mark { line, prefix }.key().expect("a key");
+    let put = Entry::FlatPut {
+        key: &mark,
+        value: LogValue::whole(&[]),
+    };
+    let bytes = written(&put);
+    assert_eq!(bytes.len(), 2 + 2 + 34 + 1);
+    assert_eq!(entry_of(&bytes), Ok(put));
+    let bound = Row::Bound {
+        line,
+        end: End::High,
+    };
+    let bound = bound.key().expect("a key");
+    let put = Entry::FlatPut {
+        key: &bound,
+        value: LogValue::whole(&[7; 32]),
+    };
+    let mut bytes = vec![22, 0, 3, 0, 18, 1, 1, 32];
+    bytes.extend([7; 32]);
+    assert_eq!(written(&put), bytes);
+    assert_eq!(entry_of(&bytes), Ok(put));
 }

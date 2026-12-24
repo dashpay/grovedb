@@ -5,8 +5,11 @@ use super::super::{
     ids::{Counter, Generation, Identity, NodePlace, Slot},
     list::{Adopted, Item},
     page::{put_varint, Fields, Hash},
+    rows::{Columns, EntryHead, Row, ROOT, UNHOSTED, UNLINKED},
     spine::{Heights, ValueKind, MAX_HOSTED, SHORT_FEATURE},
 };
+
+pub use super::super::rows::Prefix;
 
 const COUNTER: u8 = 16;
 const MERK: u8 = 17;
@@ -17,6 +20,8 @@ const VALUE_BYTES: u8 = 21;
 const FLAT_PUT: u8 = 22;
 const FLAT_REMOVE: u8 = 23;
 const ADOPTED: u8 = 24;
+const NAMESPACE: u8 = 25;
+const DROPPED: u8 = 26;
 
 // The flags of a record.
 const LEFT: u8 = 1;
@@ -32,9 +37,6 @@ const HANGS: u8 = 1 << 7;
 const MERK_ROOT: u8 = 1;
 const MERK_UNLINKED: u8 = 1 << 1;
 const MERK_BITS: u8 = 0b11;
-
-/// The prefix of a Merk: the 32 bytes its storage is named by.
-pub type Prefix = [u8; 32];
 
 /// A place as a hint, in five bytes: zeros where there is none.
 fn put_hint(hint: Option<NodePlace>, out: &mut Vec<u8>) {
@@ -619,41 +621,89 @@ impl<'a> Change<'a> {
     }
 }
 
-/// The name of a flat record: its column, the prefix and the generation of
-/// its namespace, and its key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlatName<'a> {
-    /// The column, as the one byte its writer gives it.
-    pub column: u8,
-    /// The prefix of the namespace.
-    pub prefix: &'a Prefix,
-    /// The generation of the namespace.
-    pub generation: Generation,
-    /// The record's key.
-    pub key: &'a [u8],
+/// Appends the key of a row of the flat tree, with its length in two
+/// bytes before it, and says what the row is.
+fn put_flat_key<'a>(key: &'a [u8], out: &mut Vec<u8>) -> Result<Row<'a>, Fault> {
+    let len = u16::try_from(key.len()).map_err(|_| Fault::KeyLength)?;
+    let row = Row::of(key)?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(key);
+    Ok(row)
 }
 
-impl<'a> FlatName<'a> {
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), Fault> {
-        let key_len = u16::try_from(self.key.len()).map_err(|_| Fault::KeyLength)?;
-        out.push(self.column);
+/// Reads the key of a row of the flat tree, and says what the row is.
+fn read_flat_key<'a>(fields: &mut Fields<'a>) -> Result<(&'a [u8], Row<'a>), Fault> {
+    let len = usize::from(u16::from_le_bytes(*fields.array()?));
+    let key = fields.take(len)?;
+    Ok((key, Row::of(key)?))
+}
+
+/// What an element that hosts a Merk says of it, as the log states it of
+/// a Merk that no element hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LogUnhosted {
+    /// The Merk's root with its place as a hint, or `None` for a Merk
+    /// with no node.
+    pub root: Option<(Identity, Option<NodePlace>)>,
+    /// The Merk holds a record that no node links.
+    pub unlinked: bool,
+}
+
+/// The entry of a namespace, or what a drop record holds, as the log
+/// states it: the root by its identity, where a page has its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogNamespace<'a> {
+    /// The prefix of the namespace.
+    pub prefix: &'a Prefix,
+    /// Its generation.
+    pub generation: Generation,
+    /// The type of the tree, as the one byte its writer gives it.
+    pub tree_type: u8,
+    /// The columns that hold records of the namespace.
+    pub columns: Columns,
+    /// What the Merk's host would say of it, where no element hosts it. A
+    /// drop record always has it.
+    pub unhosted: Option<LogUnhosted>,
+}
+
+impl<'a> LogNamespace<'a> {
+    fn write(&self, dropped: bool, out: &mut Vec<u8>) -> Result<(), Fault> {
+        let flags = match self.unhosted {
+            None if dropped => return Err(Fault::HostedFlags),
+            None => 0,
+            Some(merk) => {
+                UNHOSTED
+                    | (u8::from(merk.root.is_some()) * ROOT)
+                    | (u8::from(merk.unlinked) * UNLINKED)
+            }
+        };
+        out.extend_from_slice(&EntryHead::bytes(self.tree_type, flags, self.columns)?);
         out.extend_from_slice(self.prefix);
         out.extend_from_slice(&self.generation.encode());
-        out.extend_from_slice(&key_len.to_le_bytes());
-        out.extend_from_slice(self.key);
+        if let Some((root, hint)) = self.unhosted.and_then(|merk| merk.root) {
+            out.extend_from_slice(&root.encode());
+            put_hint(hint, out);
+        }
         Ok(())
     }
 
-    fn read(fields: &mut Fields<'a>) -> Result<Self, Fault> {
-        let column = fields.byte()?;
+    fn read(fields: &mut Fields<'a>, dropped: bool) -> Result<Self, Fault> {
+        let head = EntryHead::read(*fields.array()?, UNHOSTED | ROOT | UNLINKED, dropped)?;
         let prefix = fields.array()?;
         let generation = Generation::decode(*fields.array()?).ok_or(Fault::NoGeneration)?;
-        let key_len = usize::from(u16::from_le_bytes(*fields.array()?));
+        let root = match head.flags & ROOT {
+            0 => None,
+            _ => Some((read_identity(fields)?, read_hint(fields)?)),
+        };
         Ok(Self {
-            column,
             prefix,
             generation,
-            key: fields.take(key_len)?,
+            tree_type: head.tree_type,
+            columns: head.columns,
+            unhosted: (head.flags & UNHOSTED != 0).then_some(LogUnhosted {
+                root,
+                unlinked: head.flags & UNLINKED != 0,
+            }),
         })
     }
 }
@@ -689,17 +739,22 @@ pub enum Entry<'a> {
     /// The next bytes of the value of the entry before it, which its
     /// entry had no room for.
     ValueBytes(&'a [u8]),
-    /// A flat record was written.
+    /// A row of the flat tree was written: a flat record, a mark, a bound
+    /// or a prefix of the fringe.
     FlatPut {
-        /// The record's name.
-        name: FlatName<'a>,
+        /// The row's key, as the flat tree has it.
+        key: &'a [u8],
         /// Its value: always stated.
         value: LogValue<'a>,
     },
-    /// A flat record was removed.
-    FlatRemove(FlatName<'a>),
+    /// The row of the flat tree with this key was removed: any row.
+    FlatRemove(&'a [u8]),
     /// The commit adopted a page that a load wrote.
     Adopted(Adopted),
+    /// The entry of a namespace was written.
+    Namespace(LogNamespace<'a>),
+    /// A drop record was written.
+    Dropped(LogNamespace<'a>),
 }
 
 impl<'a> Entry<'a> {
@@ -756,21 +811,31 @@ impl<'a> Entry<'a> {
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(bytes);
             }
-            Self::FlatPut { name, value } => {
+            Self::FlatPut { key, value } => {
                 let LogValue::Stated { len, here } = *value else {
                     return Err(Fault::ValueLength);
                 };
                 out.extend_from_slice(&[FLAT_PUT, u8::from(value.missing() != 0)]);
-                name.write(out)?;
+                if put_flat_key(key, out)?.has_own_entry() {
+                    return Err(Fault::Column);
+                }
                 LogValue::write_stated(len, here, out)?;
             }
-            Self::FlatRemove(name) => {
+            Self::FlatRemove(key) => {
                 out.push(FLAT_REMOVE);
-                name.write(out)?;
+                put_flat_key(key, out)?;
             }
             Self::Adopted(adopted) => {
                 out.push(ADOPTED);
                 adopted.write(out);
+            }
+            Self::Namespace(entry) => {
+                out.push(NAMESPACE);
+                entry.write(false, out)?;
+            }
+            Self::Dropped(entry) => {
+                out.push(DROPPED);
+                entry.write(true, out)?;
             }
         }
         Ok(())
@@ -801,13 +866,19 @@ impl<'a> Entry<'a> {
                     1 => true,
                     _ => return Err(Fault::Reserved),
                 };
+                let (key, row) = read_flat_key(fields)?;
+                if row.has_own_entry() {
+                    return Err(Fault::Column);
+                }
                 Self::FlatPut {
-                    name: FlatName::read(fields)?,
+                    key,
                     value: LogValue::read_stated(fields, goes_on)?,
                 }
             }
-            FLAT_REMOVE => Self::FlatRemove(FlatName::read(fields)?),
+            FLAT_REMOVE => Self::FlatRemove(read_flat_key(fields)?.0),
             ADOPTED => Self::Adopted(Adopted::read(fields.take(Adopted::LEN)?)?),
+            NAMESPACE => Self::Namespace(LogNamespace::read(fields, false)?),
+            DROPPED => Self::Dropped(LogNamespace::read(fields, true)?),
             _ => return Err(Fault::RecordKind),
         })
     }

@@ -26,12 +26,19 @@
 //!   19  change       identity (5), place (5), mask (1), what it names
 //!   20  removed      identity (5), place (5), key length (1), key
 //!   21  value bytes  length (4), bytes
-//!   22  flat put     flags (1), column (1), prefix (32), generation (5),
-//!                    key length (2), key, the value
-//!   23  flat remove  column (1), prefix (32), generation (5), key length
-//!                    (2), key
+//!   22  flat put     flags (1), key length (2), key, the value
+//!   23  flat remove  key length (2), key
 //!   24  adopted      page number (4), place (4)
+//!   25  namespace    tree type (1), flags (1), columns (1), prefix (32),
+//!                    generation (5), and the root where the flags say
+//!                    so: identity (5), place (5)
+//!   26  drop record  as a namespace
 //! ```
+//!
+//! The key of a flat put and of a flat remove is a key of the flat tree
+//! (`v2::rows`), whole. The entry of a namespace and a drop record are put
+//! by the entries 25 and 26, which name the root by its identity, and
+//! never by a flat put; a flat remove removes any row.
 
 use std::iter::FusedIterator;
 
@@ -51,7 +58,8 @@ use crate::{
 mod entry;
 
 pub use entry::{
-    Change, Entry, FlatName, LogHosting, LogLink, LogMerk, LogMerks, LogRecord, LogValue, Prefix,
+    Change, Entry, LogHosting, LogLink, LogMerk, LogMerks, LogNamespace, LogRecord, LogUnhosted,
+    LogValue, Prefix,
 };
 
 const START: u8 = 1;
@@ -353,15 +361,29 @@ impl<'o> GroupWriter<'o> {
         })
     }
 
-    /// A flat record was written with the value `value`.
-    pub fn flat_put(&mut self, name: &FlatName<'_>, value: &[u8]) -> Result<(), Error> {
-        let written = self.valued(value, |value| Entry::FlatPut { name: *name, value });
+    /// The row of the flat tree with the key `key` was written with the
+    /// value `value`: a flat record, a mark, a bound or a prefix of the
+    /// fringe.
+    pub fn flat_put(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+        let written = self.valued(value, |value| Entry::FlatPut { key, value });
         self.guard(written)
     }
 
-    /// A flat record was removed.
-    pub fn flat_remove(&mut self, name: &FlatName<'_>) -> Result<(), Error> {
-        let written = self.entry(&Entry::FlatRemove(*name));
+    /// The row of the flat tree with the key `key` was removed.
+    pub fn flat_remove(&mut self, key: &[u8]) -> Result<(), Error> {
+        let written = self.entry(&Entry::FlatRemove(key));
+        self.guard(written)
+    }
+
+    /// The entry of a namespace was written.
+    pub fn namespace(&mut self, entry: &LogNamespace<'_>) -> Result<(), Error> {
+        let written = self.entry(&Entry::Namespace(*entry));
+        self.guard(written)
+    }
+
+    /// A drop record was written.
+    pub fn dropped(&mut self, record: &LogNamespace<'_>) -> Result<(), Error> {
+        let written = self.entry(&Entry::Dropped(*record));
         self.guard(written)
     }
 
@@ -524,7 +546,11 @@ fn read_group(bytes: &[u8], version: CommitVersion) -> Result<Group<'_>, Error> 
                     true
                 }
                 Entry::Record(_) | Entry::Change(_) | Entry::Removed { .. } => in_merk,
-                Entry::FlatPut { .. } | Entry::FlatRemove(_) | Entry::Adopted(_) => true,
+                Entry::FlatPut { .. }
+                | Entry::FlatRemove(_)
+                | Entry::Adopted(_)
+                | Entry::Namespace(_)
+                | Entry::Dropped(_) => true,
             };
             if !in_order {
                 return Err(body(Fault::EntryOrder));

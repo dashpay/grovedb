@@ -17,6 +17,7 @@ pub mod log;
 pub mod long;
 pub mod manifest;
 pub mod page;
+pub mod rows;
 pub mod spine;
 pub mod table;
 pub mod value;
@@ -29,6 +30,10 @@ pub use ids::{Counter, Epoch, Generation, Identity, NodePlace, PageNumber, Place
 pub use list::{Adopted, List, Moved, PagePlace};
 pub use long::{long_index_page, long_page, LongIndexPage, LongPage, LongShape, PageList};
 pub use page::{kind_at, Hash, Image, PageKind, PAGE_SIZE};
+pub use rows::{
+    check_row, read_bound, Column, Columns, Dropped, End, Generations, NamespaceEntry, Prefix, Row,
+    Unhosted,
+};
 pub use spine::{
     Found, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, Node, SpineBuilder, SpinePage,
     SpineRecord, Value, ValueKind,
