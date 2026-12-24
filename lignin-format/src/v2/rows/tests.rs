@@ -349,13 +349,25 @@ fn a_namespaces_entry_is_its_fields_byte_by_byte() {
     let hosted = NamespaceEntry {
         tree_type: 5,
         columns: columns(&[Column::Aux]),
+        unlinked: false,
         unhosted: None,
     };
     assert_eq!(entry_bytes(&hosted), [5, 0, 0b0010]);
+    // Its Merk holds a record that no node links: the entry says what the
+    // host's record says, and that alone keeps an entry.
+    let unlinked = true;
+    let with_unlinked = NamespaceEntry { unlinked, ..hosted };
+    assert_eq!(entry_bytes(&with_unlinked), [5, 0b0100, 0b0010]);
+    let flag_alone = NamespaceEntry {
+        columns: Columns::NONE,
+        ..with_unlinked
+    };
+    assert_eq!(entry_bytes(&flag_alone), [5, 0b0100, 0]);
     // A Merk that no element hosts: no node, and nothing else to say.
     let empty = NamespaceEntry {
         tree_type: 0,
         columns: Columns::NONE,
+        unlinked: false,
         unhosted: Some(Unhosted::default()),
     };
     assert_eq!(entry_bytes(&empty), [0, 0b0001, 0]);
@@ -363,9 +375,9 @@ fn a_namespaces_entry_is_its_fields_byte_by_byte() {
     let full = NamespaceEntry {
         tree_type: 9,
         columns: columns(&[Column::Data, Column::Meta]),
+        unlinked: true,
         unhosted: Some(Unhosted {
             root: Some(NodePlace::new(number(0x0102), slot(6))),
-            unlinked: true,
             own_value_pages: true,
         }),
     };
@@ -380,8 +392,10 @@ fn a_namespaces_entry_is_its_fields_byte_by_byte() {
     let none = Unhosted::default();
     let root = Some(NodePlace::new(number(1), slot(0)));
     assert_eq!(flag(Unhosted { root, ..none }), 0b0011);
-    let unlinked = true;
-    assert_eq!(flag(Unhosted { unlinked, ..none }), 0b0101);
+    assert_eq!(
+        entry_bytes(&NamespaceEntry { unlinked, ..empty })[1],
+        0b0101
+    );
     let own_value_pages = true;
     let own = Unhosted {
         own_value_pages,
@@ -401,8 +415,8 @@ fn an_entry_that_is_none_is_refused() {
         assert_eq!(read(&[5, 1 | (1 << bit), 1]), Err(Fault::Reserved));
         assert_eq!(read(&[5, 1, 1 | (1 << bit)]), Err(Fault::Reserved));
     }
-    // What a host says, of a Merk that an element hosts.
-    for flags in [0b0010, 0b0100, 0b1000, 0b1110] {
+    // What only a host says, of a Merk that an element hosts.
+    for flags in [0b0010, 0b0110, 0b1000, 0b1100, 0b1110] {
         assert_eq!(read(&[5, flags, 1, 1, 0, 0, 0, 0]), Err(Fault::HostedFlags));
     }
     // A hosted namespace that holds no record has no entry.
@@ -410,6 +424,7 @@ fn an_entry_that_is_none_is_refused() {
     let nothing = NamespaceEntry {
         tree_type: 5,
         columns: Columns::NONE,
+        unlinked: false,
         unhosted: None,
     };
     let mut out = vec![7];
@@ -457,9 +472,9 @@ fn every_entry_has_one_form() {
             }
         }
     }
-    // Hosted: the 15 sets of columns. Unhosted: 16 sets, the two other
-    // flags, with a root and without.
-    assert_eq!(read, 15 + 16 * 4 * 2);
+    // Hosted: the 15 sets of columns, and all 16 with an unlinked record.
+    // Unhosted: 16 sets, the two other flags, with a root and without.
+    assert_eq!(read, 15 + 16 + 16 * 4 * 2);
 }
 
 #[test]
@@ -467,9 +482,9 @@ fn a_drop_record_hosts_what_it_holds() {
     let dropped = Dropped {
         tree_type: 3,
         columns: columns(&[Column::Data, Column::Aux]),
+        unlinked: true,
         merk: Unhosted {
             root: Some(NodePlace::new(number(0x0A0B), slot(2))),
-            unlinked: true,
             own_value_pages: false,
         },
     };
@@ -484,10 +499,16 @@ fn a_drop_record_hosts_what_it_holds() {
         (entry.tree_type, entry.columns, entry.unhosted),
         (dropped.tree_type, dropped.columns, Some(dropped.merk))
     );
+    assert_eq!(entry.unlinked, dropped.unlinked);
+    assert_eq!(
+        (entry.tree_type, entry.columns),
+        (dropped.tree_type, dropped.columns)
+    );
     // A subtree with no node and no flat record.
     let empty = Dropped {
         tree_type: 3,
         columns: Columns::NONE,
+        unlinked: false,
         merk: Unhosted::default(),
     };
     let mut bytes = Vec::new();
@@ -542,6 +563,7 @@ fn one_of_each() -> Vec<(Vec<u8>, Vec<u8>)> {
     let entry = entry_bytes(&NamespaceEntry {
         tree_type: 1,
         columns: columns(&[Column::Aux]),
+        unlinked: false,
         unhosted: Some(Unhosted::default()),
     });
     let mut above = Vec::new();

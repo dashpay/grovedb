@@ -44,9 +44,11 @@
 //!   3  every value of the Merk lies in value pages of the Merk's own
 //! ```
 //!
-//! The bits 1 to 3 are zero in the entry of a Merk that an element hosts,
-//! whose host has them, and such an entry names a column. A drop record
-//! hosts what was dropped, so its bit 0 is set.
+//! The bits 1 and 3 are zero in the entry of a Merk that an element hosts,
+//! whose host has them. Bit 2 is in such an entry what the host's record
+//! says of the Merk, which is the truth of it, and such an entry names a
+//! column or has bit 2 set. A drop record hosts what was dropped, so its
+//! bit 0 is set.
 
 use super::{
     error::Fault,
@@ -388,13 +390,13 @@ impl EntryHead {
             return Err(Fault::Reserved);
         }
         let columns = Columns::from_code(columns)?;
-        // What a host says of its Merk is said here only where there is
-        // no host, and a drop record is one.
+        // Whether a Merk has a root and where its values lie is said here
+        // only where no element hosts it, and a drop record hosts.
         if flags & UNHOSTED == 0 {
-            if flags != 0 || dropped {
+            if flags & !UNLINKED != 0 || dropped {
                 return Err(Fault::HostedFlags);
             }
-            if columns.is_empty() {
+            if flags == 0 && columns.is_empty() {
                 return Err(Fault::Empty);
             }
         }
@@ -406,9 +408,9 @@ impl EntryHead {
     }
 
     /// The three bytes, or the fault of an entry that says nothing: of a
-    /// Merk that an element hosts, with no column.
+    /// Merk that an element hosts, with no column and no flag.
     pub(crate) fn bytes(tree_type: u8, flags: u8, columns: Columns) -> Result<[u8; 3], Fault> {
-        match flags & UNHOSTED == 0 && columns.is_empty() {
+        match flags == 0 && columns.is_empty() {
             true => Err(Fault::Empty),
             false => Ok([tree_type, flags, columns.code()]),
         }
@@ -424,14 +426,11 @@ fn read_place(bytes: [u8; NodePlace::ENCODED_LEN]) -> Result<NodePlace, Fault> {
     NodePlace::decode(bytes).ok_or(fault)
 }
 
-/// What an element that hosts a Merk says of it, for a Merk that no
-/// element hosts.
+/// What only its host says of a Merk, for a Merk that no element hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Unhosted {
     /// The place of the Merk's root, or `None` for a Merk with no node.
     pub root: Option<NodePlace>,
-    /// The Merk holds a record that no node links.
-    pub unlinked: bool,
     /// Every value of the Merk lies in value pages of the Merk's own.
     pub own_value_pages: bool,
 }
@@ -440,7 +439,6 @@ impl Unhosted {
     fn flags(&self) -> u8 {
         UNHOSTED
             | (u8::from(self.root.is_some()) * ROOT)
-            | (u8::from(self.unlinked) * UNLINKED)
             | (u8::from(self.own_value_pages) * OWN_VALUES)
     }
 }
@@ -455,7 +453,11 @@ pub struct NamespaceEntry {
     pub tree_type: u8,
     /// The columns that hold records of the namespace.
     pub columns: Columns,
-    /// What the Merk's host would say of it, where no element hosts it.
+    /// The Merk holds a record that no node links. Of a Merk that an
+    /// element hosts the host's record says so too, and is the one to
+    /// believe: the entry says the same.
+    pub unlinked: bool,
+    /// What only a host would say of the Merk, where no element hosts it.
     pub unhosted: Option<Unhosted>,
 }
 
@@ -464,10 +466,11 @@ impl NamespaceEntry {
     pub const MAX_LEN: usize = ENTRY_HEAD + NodePlace::ENCODED_LEN;
 
     /// Appends the entry to `out`, or says why it is none: an entry of a
-    /// namespace that an element hosts and that holds no record. Nothing
-    /// is appended then.
+    /// namespace that an element hosts, that holds no record and has no
+    /// record that no node links. Nothing is appended then.
     pub fn write(&self, out: &mut Vec<u8>) -> Result<(), Fault> {
-        let flags = self.unhosted.map_or(0, |merk| merk.flags());
+        let flags =
+            self.unhosted.map_or(0, |merk| merk.flags()) | (u8::from(self.unlinked) * UNLINKED);
         out.extend_from_slice(&EntryHead::bytes(self.tree_type, flags, self.columns)?);
         if let Some(root) = self.unhosted.and_then(|merk| merk.root) {
             out.extend_from_slice(&root.encode());
@@ -496,9 +499,9 @@ impl NamespaceEntry {
         Ok(Self {
             tree_type: head.tree_type,
             columns: head.columns,
+            unlinked: head.flags & UNLINKED != 0,
             unhosted: (head.flags & UNHOSTED != 0).then_some(Unhosted {
                 root,
-                unlinked: head.flags & UNLINKED != 0,
                 own_value_pages: head.flags & OWN_VALUES != 0,
             }),
         })
@@ -513,6 +516,8 @@ pub struct Dropped {
     pub tree_type: u8,
     /// The columns that hold records of the subtree's own namespace.
     pub columns: Columns,
+    /// The subtree's Merk holds a record that no node links.
+    pub unlinked: bool,
     /// The subtree's Merk.
     pub merk: Unhosted,
 }
@@ -523,7 +528,8 @@ impl Dropped {
 
     /// Appends it to `out`.
     pub fn write(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&[self.tree_type, self.merk.flags(), self.columns.code()]);
+        let flags = self.merk.flags() | (u8::from(self.unlinked) * UNLINKED);
+        out.extend_from_slice(&[self.tree_type, flags, self.columns.code()]);
         if let Some(root) = self.merk.root {
             out.extend_from_slice(&root.encode());
         }
@@ -535,6 +541,7 @@ impl Dropped {
         Ok(Self {
             tree_type: entry.tree_type,
             columns: entry.columns,
+            unlinked: entry.unlinked,
             merk: entry.unhosted.ok_or(Fault::HostedFlags)?,
         })
     }

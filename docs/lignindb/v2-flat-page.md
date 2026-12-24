@@ -290,13 +290,25 @@ there is to say of it.
 | 2 | the Merk holds a record that no node links |
 | 3 | every value of the Merk lies in value pages of the Merk's own |
 
-- **E1. The bits 1 to 3 are zero where bit 0 is.** What a host says of its
-  Merk is said by the host's record and nowhere else.
-- **E2. An entry of a Merk that an element hosts names at least one
-  column.** An entry that says nothing is not written.
+- **E1. The bits 1 and 3 are zero where bit 0 is.** Whether a Merk that an
+  element hosts has a root, and where its values lie, is said by the host's
+  record and nowhere else.
+- **E2. An entry of a Merk that an element hosts names at least one column
+  or has bit 2 set.** An entry that says nothing is not written.
 - **E3. The root's place is there exactly where bit 1 is set,** and names a
   page and a slot.
 - **E4. The bits 4 to 7 of the flags and of the columns are zero.**
+
+**Bit 2 is in two places for a Merk that an element hosts.** The host's
+record has a flag for each Merk it hosts that says whether the Merk holds a
+record that no node links, also while the Merk has no node. That flag is the
+truth. Where such a Merk has an entry here, bit 2 of the entry says the
+same: its unlinked records are flat records of the data column, so the
+entry names that column. A reader that comes to the Merk by its host asks
+the host's record. A reader that has nothing but the prefix asks the entry.
+The format compares nothing, since it reads one page at a time; the deep
+check of the store holds the two flags equal. For a Merk that no element
+hosts the entry's flag is the only one.
 
 ### 8.2 The mark of a flat drop
 
@@ -306,10 +318,21 @@ has removed it. The row is its key alone.
 
 - **E5. A mark has a value of no bytes.**
 
+The marks of a line are all in this column, in the order of their prefixes
+from either end, since their key is the line and the prefix. A mark names
+no generation: it is not removed with a tree above its prefix, and stays
+until the drain removes it.
+
 ### 8.3 The fringe
 
 For each line and each end the store keeps the outermost prefixes that have
 a record. Two kinds of row hold them.
+
+**A mark is no record here.** A prefix that has nothing but the mark of a
+flat drop has no row in the fringe. A reader of a line's end reads the
+marks of the line (8.2) beside the fringe and merges the two, so a prefix
+that has both a record and a mark counts once for each, which one row of
+the fringe could not say.
 
 **The bound** of a line's end: the row whose key ends behind the end byte.
 Its value is a prefix of 32 bytes. The fringe of that end holds every prefix

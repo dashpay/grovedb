@@ -224,7 +224,8 @@ the root, where bit 1 is set: identity (5), hint (5)
 The tree type, the flags and the columns are the first three bytes of the
 row's value in a page, without the flag for value pages of the Merk's own,
 which belongs to the image. The rules E1, E2, E4 and E8 of
-`v2-flat-page.md` hold here too.
+`v2-flat-page.md` hold here too: an entry of a Merk that an element hosts
+has bit 2 and no other flag.
 
 A row of these two columns is removed by a flat remove of its key.
 

@@ -327,12 +327,12 @@ pub fn rows() -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut entry = Vec::new();
     let unhosted = Unhosted {
         root: Some(at(SPINE, 0)),
-        unlinked: true,
         own_value_pages: true,
     };
     NamespaceEntry {
         tree_type: 1,
         columns: aux,
+        unlinked: true,
         unhosted: Some(unhosted),
     }
     .write(&mut entry)
@@ -341,9 +341,9 @@ pub fn rows() -> Vec<(Vec<u8>, Vec<u8>)> {
     Dropped {
         tree_type: 1,
         columns: Columns::NONE,
+        unlinked: false,
         merk: Unhosted {
             root: Some(at(SPINE, 2)),
-            unlinked: false,
             own_value_pages: false,
         },
     }
@@ -575,18 +575,18 @@ pub fn log_file() -> Vec<u8> {
         generation: generation(7),
         tree_type: 1,
         columns: Columns::NONE.with(Column::Aux).expect("a column"),
+        unlinked: true,
         unhosted: Some(LogUnhosted {
             root: Some((identity(11), Some(at(SPINE, 0)))),
-            unlinked: true,
         }),
     };
     writer.namespace(&namespace).expect("an entry");
     let dropped = LogNamespace {
         generation: generation(6),
         columns: Columns::NONE,
+        unlinked: false,
         unhosted: Some(LogUnhosted {
             root: Some((identity(15), None)),
-            unlinked: false,
         }),
         ..namespace
     };

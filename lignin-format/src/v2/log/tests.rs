@@ -219,6 +219,7 @@ struct OwnedNamespace {
     generation: Generation,
     tree_type: u8,
     columns: Columns,
+    unlinked: bool,
     unhosted: Option<LogUnhosted>,
 }
 
@@ -229,6 +230,7 @@ impl OwnedNamespace {
             generation: self.generation,
             tree_type: self.tree_type,
             columns: self.columns,
+            unlinked: self.unlinked,
             unhosted: self.unhosted,
         }
     }
@@ -239,6 +241,7 @@ impl OwnedNamespace {
             generation: entry.generation,
             tree_type: entry.tree_type,
             columns: entry.columns,
+            unlinked: entry.unlinked,
             unhosted: entry.unhosted,
         }
     }
@@ -497,9 +500,9 @@ fn any_namespace(rng: &mut SplitMix64, dropped: bool) -> OwnedNamespace {
     }
     let unhosted = (dropped || below(rng, 3) != 0).then(|| LogUnhosted {
         root: (below(rng, 4) != 0).then(|| (any_identity(rng), any_hint(rng))),
-        unlinked: below(rng, 2) == 0,
     });
-    if unhosted.is_none() && columns.is_empty() {
+    let unlinked = below(rng, 2) == 0;
+    if unhosted.is_none() && !unlinked && columns.is_empty() {
         columns = columns.with(Column::Aux).expect("a column of records");
     }
     OwnedNamespace {
@@ -507,6 +510,7 @@ fn any_namespace(rng: &mut SplitMix64, dropped: bool) -> OwnedNamespace {
         generation: any_generation(rng),
         tree_type: rng.next_u64() as u8,
         columns,
+        unlinked,
         unhosted,
     }
 }
@@ -1849,9 +1853,9 @@ fn a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity() {
         generation: generation(4),
         tree_type: 9,
         columns: Columns::NONE.with(Column::Aux).expect("a column"),
+        unlinked: true,
         unhosted: Some(LogUnhosted {
             root: Some((identity(5), Some(node_place(0x0102, 6)))),
-            unlinked: true,
         }),
     };
     // The tree type, the flags (no host, a root, an unlinked record), the
@@ -1886,24 +1890,31 @@ fn a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity() {
         assert_eq!(entry_of(&bytes[..len]).map(|_| ()), Err(Fault::Cut));
     }
 
-    // A namespace that an element hosts: 41 bytes, and it names a column.
+    // A namespace that an element hosts: 41 bytes. Of its flags it has
+    // the one for an unlinked record, which its host's record has too.
     let hosted = LogNamespace {
         unhosted: None,
         ..entry
     };
     let bytes = written(&Entry::Namespace(hosted));
     assert_eq!(bytes.len(), 41);
-    assert_eq!(bytes[..4], [25, 9, 0, 0b0010]);
+    assert_eq!(bytes[..4], [25, 9, 0b0100, 0b0010]);
     assert_eq!(entry_of(&bytes), Ok(Entry::Namespace(hosted)));
+    // That flag alone keeps the entry; with no flag and no column it says
+    // nothing and is not written.
+    let mut flag_alone = bytes.clone();
+    flag_alone[3] = 0;
+    assert!(entry_of(&flag_alone).is_ok());
     let nothing = LogNamespace {
         columns: Columns::NONE,
+        unlinked: false,
         ..hosted
     };
     let mut out = vec![1, 2, 3];
     assert_eq!(Entry::Namespace(nothing).write(&mut out), Err(Fault::Empty));
     assert_eq!(out, [1, 2, 3]);
     let mut none = bytes.clone();
-    none[3] = 0;
+    none[2..4].fill(0);
     assert_eq!(entry_of(&none), Err(Fault::Empty));
     // A drop record hosts what it holds.
     assert_eq!(
@@ -1917,6 +1928,7 @@ fn a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity() {
     // A Merk with no host and no node.
     let empty = LogNamespace {
         columns: Columns::NONE,
+        unlinked: false,
         unhosted: Some(LogUnhosted::default()),
         ..entry
     };

@@ -638,15 +638,13 @@ fn read_flat_key<'a>(fields: &mut Fields<'a>) -> Result<(&'a [u8], Row<'a>), Fau
     Ok((key, Row::of(key)?))
 }
 
-/// What an element that hosts a Merk says of it, as the log states it of
-/// a Merk that no element hosts.
+/// What only its host says of a Merk, as the log states it of a Merk that
+/// no element hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LogUnhosted {
     /// The Merk's root with its place as a hint, or `None` for a Merk
     /// with no node.
     pub root: Option<(Identity, Option<NodePlace>)>,
-    /// The Merk holds a record that no node links.
-    pub unlinked: bool,
 }
 
 /// The entry of a namespace, or what a drop record holds, as the log
@@ -661,8 +659,10 @@ pub struct LogNamespace<'a> {
     pub tree_type: u8,
     /// The columns that hold records of the namespace.
     pub columns: Columns,
-    /// What the Merk's host would say of it, where no element hosts it. A
-    /// drop record always has it.
+    /// The Merk holds a record that no node links.
+    pub unlinked: bool,
+    /// What only a host would say of the Merk, where no element hosts it.
+    /// A drop record always has it.
     pub unhosted: Option<LogUnhosted>,
 }
 
@@ -671,12 +671,8 @@ impl<'a> LogNamespace<'a> {
         let flags = match self.unhosted {
             None if dropped => return Err(Fault::HostedFlags),
             None => 0,
-            Some(merk) => {
-                UNHOSTED
-                    | (u8::from(merk.root.is_some()) * ROOT)
-                    | (u8::from(merk.unlinked) * UNLINKED)
-            }
-        };
+            Some(merk) => UNHOSTED | (u8::from(merk.root.is_some()) * ROOT),
+        } | (u8::from(self.unlinked) * UNLINKED);
         out.extend_from_slice(&EntryHead::bytes(self.tree_type, flags, self.columns)?);
         out.extend_from_slice(self.prefix);
         out.extend_from_slice(&self.generation.encode());
@@ -700,10 +696,8 @@ impl<'a> LogNamespace<'a> {
             generation,
             tree_type: head.tree_type,
             columns: head.columns,
-            unhosted: (head.flags & UNHOSTED != 0).then_some(LogUnhosted {
-                root,
-                unlinked: head.flags & UNLINKED != 0,
-            }),
+            unlinked: head.flags & UNLINKED != 0,
+            unhosted: (head.flags & UNHOSTED != 0).then_some(LogUnhosted { root }),
         })
     }
 }
