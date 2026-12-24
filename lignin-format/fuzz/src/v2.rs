@@ -12,15 +12,15 @@ use std::fmt::Write as _;
 use lignin_format::{
     v2::{
         kind_at, long_index_page, long_page, table_directory_page, table_page, Epoch, Error,
-        Generation, Identity, Image, LongIndexPage, LongPage, LongShape, NodePlace, PageKind,
-        PageList, PageNumber, Place, Slot, SpineBuilder, SpinePage, SpineRecord,
-        TableDirectoryPage, TablePage, TablePosition, ValueBuilder, ValuePage, PAGE_SIZE,
-        TABLE_ENTRIES,
+        FlatBranch, FlatLeaf, FreeMapPage, Generation, Identity, Image, LongIndexPage, LongPage,
+        LongShape, NodePlace, PageKind, PageList, PageNumber, Place, Slot, SpineBuilder, SpinePage,
+        SpineRecord, TableDirectoryPage, TablePage, TablePosition, ValueBuilder, ValuePage,
+        PAGE_SIZE, TABLE_ENTRIES,
     },
     Checksum,
 };
 
-use crate::Input;
+use crate::{v2_files::touch_free_map, Input};
 
 /// Where the image of an input lies.
 pub fn home() -> Place {
@@ -130,6 +130,18 @@ pub fn refuse_other_lengths(bytes: &[u8]) {
     );
     assert_eq!(
         TablePage::open(bytes, 0, place).err(),
+        Some(Error::PageLength { len })
+    );
+    assert_eq!(
+        FlatLeaf::open(bytes, number, place).err(),
+        Some(Error::PageLength { len })
+    );
+    assert_eq!(
+        FlatBranch::open(bytes, number, place).err(),
+        Some(Error::PageLength { len })
+    );
+    assert_eq!(
+        FreeMapPage::open(bytes, 1, 1, place).err(),
         Some(Error::PageLength { len })
     );
 }
@@ -433,15 +445,22 @@ pub fn table(data: &[u8]) {
     if let Some(directory) = page.opened(TableDirectoryPage::open(&page.image, index, page.place)) {
         touch_table_directory(&directory, &page);
     }
+    // A page of the free map names its file in its second byte and the
+    // index it begins at where a table page names its own.
+    let map = FreeMapPage::open(&page.image, page.image[1], index, page.place);
+    if let Some(map) = page.opened(map) {
+        touch_free_map(&map, &page);
+    }
 }
 
 #[cfg(test)]
 #[path = "../../tests/v2_pages/mod.rs"]
-mod v2_pages;
+pub(crate) mod v2_pages;
 
 #[cfg(test)]
 mod tests {
     use super::{long, spine, table, v2_pages, value};
+    use crate::v2_files::flat;
 
     /// A generator of its own: the run is the same every time.
     struct Rng(u64);
@@ -465,7 +484,7 @@ mod tests {
     /// cutting it and giving it every control byte, and panics on none.
     #[test]
     fn every_target_takes_the_pages_and_what_is_made_of_them() {
-        let targets: [fn(&[u8]); 4] = [spine, value, long, table];
+        let targets: [fn(&[u8]); 5] = [spine, value, long, table, flat];
         let mut rng = Rng(0xF022);
         for (_, _, image) in v2_pages::pages() {
             for control in 0..=u8::MAX {

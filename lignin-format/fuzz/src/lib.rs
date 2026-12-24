@@ -10,6 +10,7 @@
 
 pub mod tree;
 pub mod v2;
+pub mod v2_files;
 
 use std::fmt::Write as _;
 

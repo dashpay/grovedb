@@ -1,12 +1,28 @@
-//! The pages of the new store that the tests of the crate share: one of
-//! each kind, written from fixed contents with the crate's own writers.
+//! The pages and the files of the new store that the tests of the crate
+//! share: one of each kind, written from fixed contents with the crate's
+//! own writers.
 
 #![allow(dead_code)]
 
-use lignin_format::v2::{
-    long::LONG_ROOM, long_index_page, long_page, table_directory_page, table_page, EntryValue,
-    Generation, Heights, HostedMerk, HostedMerks, Hosting, Identity, Image, Link, Node, NodePlace,
-    PageList, PageNumber, Place, Slot, SpineBuilder, Value, ValueBuilder, ValueEntry, ValueKind,
+use lignin_format::{
+    v2::{
+        flat::name_head,
+        journal::{self, PinMadeParts, PinParts, WriteBackParts},
+        log::{
+            self, Change, GroupWriter, LogHosting, LogLink, LogMerk, LogMerks, LogNamespace,
+            LogRecord, LogStart, LogUnhosted, LogValue,
+        },
+        long::LONG_ROOM,
+        long_index_page, long_page,
+        manifest::{Base, FileState, LiveFile, Manifest, ManifestPin, Position},
+        table_directory_page, table_page, Adopted, Column, Columns, Counter, Dropped, End,
+        EntryValue, Epoch, FileHeader, FileKind, FlatBranchBuilder, FlatLeafBuilder,
+        FreeMapBuilder, Generation, Generations, Heights, HostedMerk, HostedMerks, Hosting,
+        Identity, Image, Link, Moved, NamespaceEntry, Node, NodePlace, PageList, PageNumber,
+        PagePlace, Place, Row, Slot, SpineBuilder, Unhosted, Value, ValueBuilder, ValueEntry,
+        ValueKind,
+    },
+    CommitVersion, FileId,
 };
 
 pub fn number(raw: u32) -> PageNumber {
@@ -254,6 +270,345 @@ pub fn table_directory() -> Image {
     table_directory_page(0, &[Some(table_place(0))], table_place(1)).expect("a directory page")
 }
 
+/// The number of the leaf of the flat tree that holds records.
+pub const FLAT_LEAF: u32 = 50;
+/// The number of the branch above the two leaves.
+pub const FLAT_BRANCH: u32 = 51;
+/// The number of the leaf that holds the rows of the store's own.
+pub const FLAT_ROWS: u32 = 52;
+/// The prefix of the namespace of every row.
+pub const PREFIX: [u8; 32] = [8; 32];
+
+pub fn generation(raw: u64) -> Generation {
+    Generation::new(raw).expect("a generation")
+}
+
+pub fn version(raw: u64) -> CommitVersion {
+    CommitVersion::new(raw).expect("a version")
+}
+
+/// What all keys of the leaf of records begin with: the aux column, the
+/// namespace, its generation, and `user/`.
+pub fn flat_prefix() -> Vec<u8> {
+    let mut prefix = name_head(Column::Aux.code(), &PREFIX, generation(7)).to_vec();
+    prefix.extend_from_slice(b"user/");
+    prefix
+}
+
+/// A leaf of the flat tree: two aux records of one namespace, one whose
+/// value lies whole in the leaf, and one whose value is two long pages
+/// and a tail of five bytes.
+pub fn flat_leaf() -> Image {
+    let page = number(FLAT_LEAF);
+    let mut builder = FlatLeafBuilder::new(page, &flat_prefix()).expect("a builder");
+    builder
+        .push_suffix(b"alice", &EntryValue::Whole(b"a value"))
+        .expect("room");
+    let list = LONG.map(|page| number(page).encode()).concat();
+    let long = EntryValue::Long {
+        len: (2 * LONG_ROOM + 5) as u32,
+        level: 0,
+        list: PageList::new(&list).expect("whole numbers"),
+        tail: b"tail!",
+    };
+    builder.push_suffix(b"bob", &long).expect("room");
+    builder.finish(place_of(page)).expect("a leaf")
+}
+
+/// One row of each kind with a value it may have, in the order of their
+/// keys: a meta record, the entry of a namespace that no element hosts,
+/// the mark of a flat drop, the bound and one prefix of the high end of
+/// the aux line, and a drop record.
+pub fn rows() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let prefix = &PREFIX;
+    let current = generation(7);
+    let key = |row: Row<'_>| row.key().expect("a key");
+    let aux = Columns::NONE.with(Column::Aux).expect("a column");
+    let mut entry = Vec::new();
+    let unhosted = Unhosted {
+        root: Some(at(SPINE, 0)),
+        unlinked: true,
+        own_value_pages: true,
+    };
+    NamespaceEntry {
+        tree_type: 1,
+        columns: aux,
+        unhosted: Some(unhosted),
+    }
+    .write(&mut entry)
+    .expect("an entry");
+    let mut dropped = Vec::new();
+    Dropped {
+        tree_type: 1,
+        columns: Columns::NONE,
+        merk: Unhosted {
+            root: Some(at(SPINE, 2)),
+            unlinked: false,
+            own_value_pages: false,
+        },
+    }
+    .write(&mut dropped);
+    let mut above = Vec::new();
+    Generations::write(&[generation(3), generation(5)], &mut above);
+    let (line, end) = (Column::Aux, End::High);
+    let record = Row::Record {
+        column: Column::Meta,
+        prefix,
+        generation: current,
+        key: b"m",
+    };
+    let namespace = Row::Namespace {
+        prefix,
+        generation: current,
+    };
+    let drop_record = Row::Drop {
+        prefix,
+        generation: generation(6),
+    };
+    vec![
+        (key(record), b"meta".to_vec()),
+        (key(namespace), entry),
+        (key(Row::Mark { line, prefix }), Vec::new()),
+        (key(Row::Bound { line, end }), vec![3; 32]),
+        (key(Row::Fringe { line, end, prefix }), above),
+        (key(drop_record), dropped),
+    ]
+}
+
+/// The leaf of the flat tree that holds [`rows`].
+pub fn flat_rows() -> Image {
+    let page = number(FLAT_ROWS);
+    let mut builder = FlatLeafBuilder::new(page, &[]).expect("a builder");
+    for (key, value) in rows() {
+        builder
+            .push(&key, &EntryValue::Whole(&value))
+            .expect("room");
+    }
+    builder.finish(place_of(page)).expect("a leaf")
+}
+
+/// The branch above the two leaves: the leaf of records, and from the meta
+/// column on the leaf of the store's own rows.
+pub fn flat_branch() -> Image {
+    let page = number(FLAT_BRANCH);
+    let mut builder = FlatBranchBuilder::new(page, 1, &[], number(FLAT_LEAF)).expect("a builder");
+    builder
+        .push(&[Column::Meta.code()], number(FLAT_ROWS))
+        .expect("room");
+    builder.finish(place_of(page)).expect("a branch")
+}
+
+/// The first page of the free map of file 1: the places 2, 9 and 4,000 are
+/// free.
+pub fn free_map() -> Image {
+    let mut builder = FreeMapBuilder::new(1, 0).expect("a builder");
+    for index in [2, 9, 4000] {
+        builder
+            .free(Place::new(1, index).expect("a place"))
+            .expect("a place of the page");
+    }
+    builder.finish(table_place(2))
+}
+
+/// A journal file: a write-back, a pin that was made, and its release.
+pub fn journal_file() -> Vec<u8> {
+    let header = FileHeader::new(FileKind::Journal, 4).expect("a header");
+    let mut out = Vec::new();
+    journal::write_file_start(&header, &mut out).expect("a journal");
+    let place = |index: u32| Place::new(1, index).expect("a place");
+    let write_back = WriteBackParts {
+        epoch: Epoch::new(31),
+        covers: version(6200),
+        counter: Counter::at(identity(900)),
+        flat_root: Some(number(FLAT_BRANCH)),
+        // The spine page has a new place, and the number of the value page
+        // is given up.
+        pages: &[
+            PagePlace {
+                page: number(SPINE),
+                place: Some(place(70)),
+            },
+            PagePlace {
+                page: number(VALUES_OWN),
+                place: None,
+            },
+        ],
+        freed: &[place(7), place(20)],
+        adopted: &[Adopted {
+            page: number(60),
+            place: place(60),
+        }],
+        moved: &[Moved {
+            identity: identity(11),
+            place: at(SPINE, 0),
+        }],
+    };
+    write_back.write(&mut out).expect("a record");
+    let made = PinMadeParts {
+        pin: PinParts {
+            id: 6,
+            epoch: Epoch::new(31),
+            directory: &[table_place(1)],
+        },
+        taken_back: &[place(7)],
+    };
+    made.write(&mut out).expect("a record");
+    journal::write_pin_released(6, &[place(7), table_place(1)], &mut out).expect("a record");
+    out
+}
+
+/// A manifest: a base, a pin of the base, the pin the store stands on, and
+/// five files.
+pub fn manifest_file() -> Vec<u8> {
+    let file_id = |raw: u32| FileId::new(raw).expect("a file id");
+    let file = |kind, state, number, valid_len| {
+        LiveFile::new(kind, state, number, valid_len).expect("a file")
+    };
+    let manifest = Manifest {
+        last_log: Some(file_id(9)),
+        last_journal: Some(file_id(4)),
+        base: Base {
+            epoch: Epoch::new(31),
+            covers: version(6200),
+            counter: Counter::at(identity(900)),
+            flat_root: Some(number(FLAT_BRANCH)),
+            pages: Some(number(2000)),
+            log: Position {
+                file: file_id(9),
+                offset: 4_000,
+            },
+            journal: Position {
+                file: file_id(4),
+                offset: 20,
+            },
+            directory: vec![table_place(1)],
+            free_map: vec![table_place(2), Place::new(1, 78).expect("a place")],
+            moved: vec![Moved {
+                identity: identity(11),
+                place: at(SPINE, 0),
+            }],
+        },
+        stands_on: Some(0x0A0B),
+        pins: vec![ManifestPin {
+            id: 6,
+            epoch: Epoch::new(30),
+            directory: vec![table_place(8)],
+        }],
+        files: vec![
+            file(FileKind::Log, FileState::Closed, 8, 1 << 20),
+            file(FileKind::Log, FileState::Open, 9, 45),
+            file(FileKind::Pages, FileState::Inherited, 1, 4096 * 100),
+            file(FileKind::Pages, FileState::Open, 2, 4096 * 10),
+            file(FileKind::Journal, FileState::Open, 4, 20),
+        ],
+    };
+    manifest.encode().expect("a manifest")
+}
+
+/// A log file: its start and the group of one commit, with an entry of
+/// each kind.
+pub fn log_file() -> Vec<u8> {
+    let header = FileHeader::new(FileKind::Log, 9).expect("a header");
+    let start = LogStart {
+        base: 1 << 20,
+        after: version(6199),
+    };
+    let mut out = Vec::new();
+    log::write_file_start(&header, &start, &mut out).expect("a log");
+    let mut writer = GroupWriter::new(version(6200), Counter::at(identity(900)), &mut out);
+    writer.merk(&PREFIX, generation(7)).expect("an entry");
+    let merks = [LogMerk {
+        tree_type: 5,
+        generation: generation(8),
+        root: Some((identity(40), Some(at(SPINE, 1)))),
+        unlinked: false,
+    }];
+    let link = LogLink {
+        child: identity(12),
+        hint: Some(at(SPINE, 3)),
+        key: b"a",
+        hash: &HASH_B,
+        heights: Heights { left: 1, right: 0 },
+        aggregate: &[0],
+    };
+    let host = LogRecord {
+        identity: identity(11),
+        hint: Some(at(SPINE, 0)),
+        key: b"m",
+        left: Some(link),
+        right: None,
+        feature: &[0],
+        value_hash: Some(&HASH_A),
+        hosting: LogHosting::Merks(LogMerks::new(&merks).expect("one Merk")),
+        value: LogValue::whole(b"a tree"),
+    };
+    writer.record(&host).expect("an entry");
+    let item = LogRecord {
+        identity: identity(13),
+        hint: None,
+        key: b"z",
+        left: None,
+        right: None,
+        feature: &[0],
+        value_hash: None,
+        hosting: LogHosting::Nothing,
+        value: LogValue::whole(b"an item"),
+    };
+    writer.record(&item).expect("an entry");
+    let hash = Change {
+        right_hash: Some(&HASH_C),
+        ..Change::of(identity(10), Some(at(SPINE, 2)))
+    };
+    writer.change(&hash).expect("an entry");
+    writer
+        .removed(identity(14), None, b"gone")
+        .expect("an entry");
+    let rows = rows();
+    for (key, value) in &rows {
+        if !Row::of(key).expect("a row").has_own_entry() {
+            writer.flat_put(key, value).expect("an entry");
+        }
+    }
+    writer.flat_remove(&rows[0].0).expect("an entry");
+    let namespace = LogNamespace {
+        prefix: &PREFIX,
+        generation: generation(7),
+        tree_type: 1,
+        columns: Columns::NONE.with(Column::Aux).expect("a column"),
+        unhosted: Some(LogUnhosted {
+            root: Some((identity(11), Some(at(SPINE, 0)))),
+            unlinked: true,
+        }),
+    };
+    writer.namespace(&namespace).expect("an entry");
+    let dropped = LogNamespace {
+        generation: generation(6),
+        columns: Columns::NONE,
+        unhosted: Some(LogUnhosted {
+            root: Some((identity(15), None)),
+            unlinked: false,
+        }),
+        ..namespace
+    };
+    writer.dropped(&dropped).expect("an entry");
+    let adopted = Adopted {
+        page: number(60),
+        place: Place::new(1, 60).expect("a place"),
+    };
+    writer.adopted(adopted).expect("an entry");
+    writer.finish().expect("a group");
+    out
+}
+
+/// Every file with the name of its golden file.
+pub fn files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("journal", journal_file()),
+        ("manifest", manifest_file()),
+        ("log", log_file()),
+    ]
+}
+
 /// Every page with the name of its golden file and the place it lies at.
 pub fn pages() -> Vec<(&'static str, Place, Image)> {
     vec![
@@ -276,5 +631,9 @@ pub fn pages() -> Vec<(&'static str, Place, Image)> {
         ),
         ("table_page", table_place(0), table()),
         ("table_directory_page", table_place(1), table_directory()),
+        ("flat_leaf", place_of(number(FLAT_LEAF)), flat_leaf()),
+        ("flat_rows", place_of(number(FLAT_ROWS)), flat_rows()),
+        ("flat_branch", place_of(number(FLAT_BRANCH)), flat_branch()),
+        ("free_map_page", table_place(2), free_map()),
     ]
 }
