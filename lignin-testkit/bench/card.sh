@@ -84,11 +84,11 @@ tables() {
             *) "$bin" pair-table --measures "$counts" "$out/$name.json" ;;
         esac
     done
-    for name in warm after cold larger larger-control beside; do
+    for name in warm after warm-512 after-512 cold larger larger-control beside; do
         for shape in 0 1 2 3 4 5; do
             [ -s "$out/$name-$shape.json" ] || continue
             case $name in
-                warm | after) "$bin" pair-table "$out/$name-$shape.json" ;;
+                warm* | after*) "$bin" pair-table "$out/$name-$shape.json" ;;
                 beside) "$bin" pair-table --measures "$beside" "$out/$name-$shape.json" ;;
                 *) "$bin" pair-table --measures "$counts" "$out/$name-$shape.json" ;;
             esac
@@ -159,7 +159,11 @@ case $mode in
         small=(--set cache_mb=128 --between 1500)
         queries warm 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" "${between[@]}"
         queries after 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" --between 1500 --rewarm 0
-        queries cold 256M "$out/copies" cold_ 24 "10 10 5 10 5 5 10 10 5 10 5 5" "${small[@]}" --rewarm 0
+        # The same two with a pool that holds the state: shown beside them, and not scored.
+        queries warm-512 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" "${between[@]}" --set cache_mb=512
+        queries after-512 6G "$ram" "" 24 "1000 1000 40 100 40 20 400 400 20 40 40 20" "${cold[@]}" --between 1500 --rewarm 0 --set cache_mb=512
+        # RocksDB's process grows with every opening, and a cold read finds nothing in memory anyway.
+        queries cold 1G "$out/copies" cold_ 24 "10 10 5 10 5 5 10 10 5 10 5 5" "${small[@]}" --rewarm 0
         queries larger 256M "$out/copies" "" 24 "100 100 5 20 5 5 100 100 5 20 5 5" "${small[@]}" --rewarm 60
         queries larger-control 4G "$out/copies" "" 24 "100 100 5 20 5 5 100 100 5 20 5 5" "${small[@]}" --rewarm 60
         queries beside 6G "$ram" beside_ 48 "8 8 8 8 8 8 8 8 8 8 8 8" "${cold[@]}"
