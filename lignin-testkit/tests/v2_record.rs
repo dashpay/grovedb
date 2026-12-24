@@ -19,7 +19,11 @@
 //!   of the kind say which kinds those are.
 //!
 //! Merk's record names the keys of the children and a record of the spine
-//! page does not: the keys come from the children's own records.
+//! page does not: the keys come from the children's own records. A link
+//! has two forms, one for a child in the node's own page and one for a
+//! child in another page, so every node is written and read with its
+//! children beside it, with both in another spine page, and with one on
+//! each side of that ([`Lies`]).
 //!
 //! One node has one record of Merk whatever the grove version, so the
 //! length a fetch is charged for it is one length: every record is read
@@ -59,9 +63,9 @@ use lignin_format::v2::{
     long_index_page, long_page,
     spine::INLINE_VALUE_MAX,
     value::{is_whole, list_level, MAX_ENTRY},
-    EntryValue, Generation, Heights, HostedMerk, HostedMerks, Hosting, Identity, Image, Link,
-    LongIndexPage, LongPage, Node, NodePlace, PageList, PageNumber, Place, Slot, SpineBuilder,
-    SpinePage, Value, ValueBuilder, ValueEntry, ValueKind, ValuePage,
+    EntryValue, Found, Generation, Heights, HostedMerk, HostedMerks, Hosting, Identity, Image,
+    Link, LongIndexPage, LongPage, Node, NodePlace, PageList, PageNumber, Place, Slot,
+    SpineBuilder, SpinePage, Value, ValueBuilder, ValueEntry, ValueKind, ValuePage,
 };
 use lignin_testkit::{
     layout_sim::{simulate, Observer, Run},
@@ -79,6 +83,8 @@ type Hash = [u8; 32];
 
 /// The number of the spine page the record under test lies in.
 const OWN: u32 = 7;
+/// The spine page of the children that do not lie beside their parent.
+const CHILDREN: u32 = 8;
 /// A page that the children's own links name; it is never read.
 const AWAY: u32 = 9;
 /// The number of the value page.
@@ -345,28 +351,49 @@ impl Pages {
     }
 }
 
+/// Where the record of a child lies: in its parent's page, or in another
+/// spine page. The parent's link has another form for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lies {
+    Beside,
+    Away,
+}
+
+impl Lies {
+    /// The place of the child on `side` of the node under test.
+    fn place(self, side: usize) -> NodePlace {
+        match self {
+            Self::Beside => NodePlace::new(number(OWN), slot(1 + side)),
+            Self::Away => NodePlace::new(number(CHILDREN), slot(3 + side)),
+        }
+    }
+}
+
 /// Writes the node of `parts` as the first record of a spine page, with the
-/// records of its children beside it, and its value into a value page where
-/// the record does not hold it.
+/// record of each child where `lies` says, and its value into a value page
+/// where the record does not hold it.
 fn store(
     parts: &Parts,
     children: [Option<&Parts>; 2],
+    lies: [Lies; 2],
     keeps_value_hash: bool,
     hosted: &[HostedMerk],
 ) -> Pages {
     let own = number(OWN);
     let mut builder = SpineBuilder::new(own);
-    let beside = |side: usize| children[side].map(|_| NodePlace::new(own, slot(1 + side)));
+    let mut elsewhere = SpineBuilder::new(number(CHILDREN));
+    let place = |side: usize| children[side].map(|_| lies[side].place(side));
     let record = node(
         parts,
         identity(1),
-        [beside(0), beside(1)],
+        [place(0), place(1)],
         keeps_value_hash,
         hosted,
     );
     builder
         .push(slot(0), &record)
         .expect("a record fits an empty page");
+    let mut away_children = 0;
     for (side, child) in children.iter().enumerate() {
         let Some(child) = child else { continue };
         // The child's own children lie in another page, and so does a value
@@ -381,12 +408,23 @@ fn store(
             true,
             &[],
         );
-        builder
-            .push(slot(1 + side), &record)
-            .expect("three records fit a page");
+        let at = lies[side].place(side);
+        let page = match lies[side] {
+            Lies::Beside => &mut builder,
+            Lies::Away => {
+                away_children += 1;
+                &mut elsewhere
+            }
+        };
+        (page.push(at.slot(), &record)).expect("three records fit a page");
     }
     let mut pages = Pages::default();
     pages.put(own, builder.finish(place_of(own)).expect("a spine page"));
+    if away_children > 0 {
+        let page = number(CHILDREN);
+        let image = elsewhere.finish(place_of(page)).expect("a spine page");
+        pages.put(page, image);
+    }
     if parts.value.len() > INLINE_VALUE_MAX {
         pages.put_value(identity(1), &parts.key, &parts.value);
     }
@@ -394,8 +432,9 @@ fn store(
 }
 
 /// Merk's record of the node in the first slot of the spine page, made
-/// again from the pages alone, with its kv hash and its value hash.
-fn remade(pages: &Pages) -> (Vec<u8>, Hash, Hash) {
+/// again from the pages alone, with its kv hash and its value hash. Each
+/// child is found where the node's link says, which is where `lies` put it.
+fn remade(pages: &Pages, lies: [Lies; 2]) -> (Vec<u8>, Hash, Hash) {
     let own = number(OWN);
     let page = SpinePage::open(pages.image(own), own, place_of(own)).expect("a spine page");
     page.check().expect("the spine page is in its one form");
@@ -405,18 +444,50 @@ fn remade(pages: &Pages) -> (Vec<u8>, Hash, Hash) {
         .expect("in its slot");
     let node = record.node().expect("the node reads");
     let mut merk = Vec::new();
-    for link in [node.left, node.right] {
+    let places = [record.left_child(), record.right_child()];
+    for (side, link) in [node.left, node.right].into_iter().enumerate() {
         let Some(link) = link else {
+            assert_eq!(places[side], Ok(None));
             merk.push(0);
             continue;
         };
-        // The child's key is in the child's own record.
-        assert_eq!(link.child.page(), own);
-        let child = (page.record(link.child.slot()))
+        // The link names the child's place in the form of where it lies,
+        // read whole and as the one field.
+        let at = lies[side].place(side);
+        assert_eq!(link.child, at, "the {side} link");
+        assert_eq!(places[side], Ok(Some(at)));
+        // The child's key is in the child's own record, in the node's page
+        // or in the page the link names.
+        let elsewhere;
+        let child_page = match lies[side] {
+            Lies::Beside => &page,
+            Lies::Away => {
+                let number = at.page();
+                elsewhere = SpinePage::open(pages.image(number), number, place_of(number))
+                    .expect("the children's page");
+                elsewhere.check().expect("in its one form");
+                &elsewhere
+            }
+        };
+        let child = (child_page.record(at.slot()))
             .expect("the child's record")
             .expect("in its slot");
         let key = child.key().expect("the child's key");
         assert_eq!(key.len(), usize::from(link.key_len));
+        // A search from the node towards the child's key ends at the
+        // child's record, or leaves the page for its place. (A record that
+        // a test made by hand may have its keys in any order.)
+        let on_its_side = match side {
+            0 => key < node.key,
+            _ => key > node.key,
+        };
+        if on_its_side {
+            let found = page.find(slot(0), key).expect("a way");
+            match lies[side] {
+                Lies::Beside => assert_eq!(found, Found::Here(at.slot())),
+                Lies::Away => assert_eq!(found, Found::Elsewhere(at)),
+            }
+        }
         merk.extend_from_slice(&[1, link.key_len]);
         merk.extend_from_slice(key);
         merk.extend_from_slice(link.hash);
@@ -485,6 +556,8 @@ struct Tally {
     cost_by_lengths: BTreeSet<[u8; 2]>,
     cost_by_value: BTreeSet<[u8; 2]>,
     nodes: u64,
+    /// Links that were written and read in the form for another page.
+    away_links: u64,
     outside: u64,
     long: u64,
     written_out: u64,
@@ -550,22 +623,32 @@ fn check_record(
             own_value_pages: false,
         })
         .collect();
-    let pages = store(
-        &node,
-        [children[0].as_ref(), children[1].as_ref()],
-        keeps_value_hash,
-        &hosted,
-    );
-    let (merk, kv_hash, made_value_hash) = remade(&pages);
     let name = || format!("{kind} under the key {key:02x?}");
-    assert_eq!(kv_hash, node.kv_hash, "the kv hash of {}", name());
-    assert_eq!(
-        made_value_hash,
-        node.value_hash,
-        "the value hash of {}",
-        name()
-    );
-    assert_eq!(merk, record, "Merk's record of {}", name());
+    // With the children beside the node, with both in another page, and
+    // with one on each side of that: by turns the left one and the right.
+    let mixed = match tally.nodes % 2 {
+        0 => [Lies::Beside, Lies::Away],
+        _ => [Lies::Away, Lies::Beside],
+    };
+    for lies in [[Lies::Beside; 2], [Lies::Away; 2], mixed] {
+        let pages = store(
+            &node,
+            [children[0].as_ref(), children[1].as_ref()],
+            lies,
+            keeps_value_hash,
+            &hosted,
+        );
+        let (merk, kv_hash, made_value_hash) = remade(&pages, lies);
+        assert_eq!(kv_hash, node.kv_hash, "the kv hash of {}", name());
+        assert_eq!(
+            made_value_hash,
+            node.value_hash,
+            "the value hash of {}",
+            name()
+        );
+        assert_eq!(merk, record, "Merk's record of {}, {lies:?}", name());
+    }
+    tally.away_links += (children.iter().flatten().count() as u64) * 2;
     // What a write is charged for the old value.
     let first_two = [node.value[0], *node.value.get(1).unwrap_or(&0)];
     match Element::value_defined_cost_for_serialized_value(&node.value, grove_version) {
@@ -735,6 +818,7 @@ fn nothing_is_missing_from_a_record_on_any_grove_version() {
             tally.cost_by_lengths, tally.cost_by_value
         );
         assert!(tally.nodes > 1000 && tally.outside > 0 && tally.written_out > 0);
+        assert!(tally.away_links > 1000, "{}", tally.away_links);
         assert!(tally.long > 0 && tally.hosts > 0);
     }
     println!("the value hash is left out: {of_the_value:?}");
