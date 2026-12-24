@@ -108,9 +108,11 @@ pub enum Error {
 /// What is wrong with a page, a record or an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
-    /// A page with no record, entry or byte, which is never written.
+    /// A page, a part of a group or an entry with no record, entry or
+    /// byte, which is never written.
     Empty,
-    /// More records, entries or bytes than one page holds.
+    /// More records, entries or bytes than one page, one list or one part
+    /// of a group holds, or more parts than a group has.
     TooMany,
     /// A reserved byte or bit is not zero.
     Reserved,
@@ -123,7 +125,9 @@ pub enum Fault {
     /// Bytes between the directory and the bodies, or behind what a page
     /// holds, are not zero.
     Padding,
-    /// A slot or a position that was given before, or one below it.
+    /// A slot or a position that was given before, or one below it, or a
+    /// part of a group with another number than the one after the part
+    /// before it.
     Order,
     /// The bytes end before the record does.
     Cut,
@@ -161,11 +165,14 @@ pub enum Fault {
     /// the root lies in another page where there is no root.
     HostedFlags,
     /// A value in the record that is longer than a record may hold, or a
-    /// value outside the record that is short enough to lie in it.
+    /// value outside the record that is short enough to lie in it. In the
+    /// log: a value whose bytes, in its entry and behind it, are not as
+    /// many as its length says.
     ValueLength,
     /// A length that is not in its shortest form, or is more than 32 bits.
     Varint,
-    /// A key of more than 255 bytes.
+    /// A key of more than 255 bytes, or the key of a flat record of more
+    /// than 65,535.
     KeyLength,
     /// The list of a long value's pages is empty, or does not agree with
     /// the value's length.
@@ -193,6 +200,13 @@ pub enum Fault {
     /// A position in the log or in the journal names a file that the
     /// manifest does not list, or lies in the file's header.
     Position,
+    /// A group of the log has another version than the one after the
+    /// group before it.
+    Version,
+    /// An entry of a group stands where it may not: the counter is not the
+    /// first entry or comes again, a node's entry comes before a Merk is
+    /// named, or bytes of a value do not follow the entry that states it.
+    EntryOrder,
 }
 
 impl fmt::Display for Error {
@@ -240,7 +254,7 @@ impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Empty => "holds nothing",
-            Self::TooMany => "more than a page holds",
+            Self::TooMany => "more than its page, list or part holds",
             Self::Reserved => "a reserved byte or bit is not zero",
             Self::Offset => "the directory names a place outside the bodies or out of order",
             Self::FreeLastSlot => "the last slot of the directory is free",
@@ -262,7 +276,7 @@ impl fmt::Display for Fault {
             Self::HostedFlags => "the flags of a hosted Merk are not valid",
             Self::ValueLength => "the value's length does not fit where the value is",
             Self::Varint => "a length is not in its shortest form or over 32 bits",
-            Self::KeyLength => "a key of more than 255 bytes",
+            Self::KeyLength => "a key longer than its length field counts",
             Self::LongList => "the list of a long value's pages does not fit its length",
             Self::Level => "the level of an index page is neither 1 nor 2",
             Self::Place => "a place field names no file or no index",
@@ -274,6 +288,8 @@ impl fmt::Display for Fault {
             Self::PageSize => "the page size is not 4,096 bytes",
             Self::File => "a file has a kind, a state, a number or a length it cannot have",
             Self::Position => "a position names no listed file, or lies in a file's header",
+            Self::Version => "a group has another version than the one after the group before it",
+            Self::EntryOrder => "an entry of a group stands where it may not",
         })
     }
 }
@@ -288,7 +304,7 @@ mod tests {
         FormatError,
     };
 
-    const FAULTS: [Fault; 35] = [
+    const FAULTS: [Fault; 37] = [
         Fault::Empty,
         Fault::TooMany,
         Fault::Reserved,
@@ -324,6 +340,8 @@ mod tests {
         Fault::PageSize,
         Fault::File,
         Fault::Position,
+        Fault::Version,
+        Fault::EntryOrder,
     ];
 
     /// The position of a fault in [`FAULTS`]: a fault that is added has to
@@ -365,6 +383,8 @@ mod tests {
             Fault::PageSize => 32,
             Fault::File => 33,
             Fault::Position => 34,
+            Fault::Version => 35,
+            Fault::EntryOrder => 36,
         }
     }
 

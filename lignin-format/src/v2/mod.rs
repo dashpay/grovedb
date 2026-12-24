@@ -12,6 +12,7 @@ pub mod free;
 pub mod ids;
 pub mod journal;
 pub mod list;
+pub mod log;
 pub mod long;
 pub mod manifest;
 pub mod page;
