@@ -465,6 +465,13 @@ impl<'db, E: Engine> MultiStateSyncSession<'db, E> {
         unsafe { self.as_mut().get_unchecked_mut() }.app_hash = app_hash;
     }
 
+    /// The transaction the session writes into, for a test that reads in
+    /// it what the session has written and not committed.
+    #[cfg(test)]
+    pub(crate) fn transaction_for_test(&self) -> &Transaction<'db, E> {
+        &self.transaction
+    }
+
     /// Returns true if there are no prefixes currently being synced.
     pub fn is_empty(&self) -> bool {
         self.current_prefixes.is_empty()

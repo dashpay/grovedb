@@ -42,6 +42,7 @@ use crate::{
 
 mod proofs;
 mod queries;
+mod restore;
 mod state;
 
 /// Numbers that a seed fixes (xorshift64*).
@@ -885,54 +886,6 @@ fn a_read_through_an_element_of_every_kind_is_as_through_merk() {
             kinds.len()
         );
     }
-}
-
-/// A read on a snapshot of a grove that holds the mark of a restore which
-/// did not finish is passed on, and counted under its rule. A read in a
-/// write transaction of that grove is answered by the reader, and so is a
-/// read on a snapshot once the mark is gone.
-#[test]
-fn a_grove_with_the_mark_of_a_restore_is_read_through_merk_on_a_snapshot() {
-    const RESTORING: &str = "a grove whose restore has not finished";
-    let dir = tempfile::tempdir().expect("a directory");
-    let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
-    let v = GroveVersion::latest();
-    let root: &[&[u8]] = &[];
-    let item = Element::new_item(b"an item".to_vec());
-    db.insert(root, b"key", item.clone(), None, None, v)
-        .unwrap()
-        .expect("an insert");
-    let engine = db.engine();
-    // The read with the reader off and with it on, and what the reader
-    // counted for the second.
-    let read = |transaction: TransactionArg<'_, '_, super::LigninEngine>| {
-        engine.read_with_the_reader(false);
-        let through_merk = seen(db.get(root, b"key", transaction, v));
-        engine.read_with_the_reader(true);
-        let before = engine.reader_counts();
-        let through_the_reader = seen(db.get(root, b"key", transaction, v));
-        engine.read_with_the_reader(false);
-        assert_eq!(through_the_reader, through_merk);
-        let after = engine.reader_counts();
-        let restoring = |counts: &ReaderCounts| counts.passed.get(RESTORING).copied();
-        (
-            after.served - before.served,
-            restoring(&after).unwrap_or(0) - restoring(&before).unwrap_or(0),
-            after.passed_on() - before.passed_on(),
-        )
-    };
-    assert_eq!(read(None), (1, 0, 0));
-
-    let mark = crate::replication::INCOMPLETE_RESTORE_AUX_KEY;
-    (db.put_aux(mark, b"a root hash", None, None).unwrap()).expect("the mark is put");
-    assert!(db.has_incomplete_restore().expect("a read of the mark"));
-    assert_eq!(read(None), (0, 1, 1));
-    let transaction = db.start_transaction();
-    assert_eq!(read(Some(&transaction)), (1, 0, 0));
-    drop(transaction);
-
-    (db.delete_aux(mark, None, None).unwrap()).expect("the mark is removed");
-    assert_eq!(read(None), (1, 0, 0));
 }
 
 /// The source files of the reader's upper half, and the seam they are

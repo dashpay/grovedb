@@ -26,12 +26,11 @@
 //!
 //! # What this file passes on
 //!
-//! A read on a snapshot of a grove that holds the mark of a restore
-//! which did not finish (`GroveDb::has_incomplete_restore`). Such a grove
-//! is to be discarded, and the reader makes no read of it its own.
-//!
-//! In the tests of this crate, also a read on a thread where a test has
-//! a read of Merk's path fail: the fault is made in that path.
+//! In the tests of this crate, a read on a thread where a test has a
+//! read of Merk's path fail: the fault is made in that path. It passes
+//! on no other read by a rule of its own. A grove that a restore is
+//! writing, or one that holds the mark of a restore which did not finish
+//! (`GroveDb::has_incomplete_restore`), is read as any other.
 
 mod charge;
 mod prove;
@@ -49,10 +48,7 @@ use std::{
 };
 
 use grovedb_costs::{CostResult, CostsExt, OperationCost};
-use grovedb_merk::store::lignin::{
-    reader::{Keyed, Lower, Pages, Rule},
-    LigninNodeStore, LigninSnapshot, LigninSubtree,
-};
+use grovedb_merk::store::lignin::reader::{Keyed, Lower, Pages, Rule};
 use grovedb_path::SubtreePath;
 use grovedb_storage::flat::pending_prefix_drops_namespace;
 use grovedb_version::version::GroveVersion;
@@ -62,17 +58,14 @@ use self::{
     query::Asked,
     walk::{Halt, Walk},
 };
-use super::{Kind, LigninEngine, LigninTransaction, ROOT};
+use super::{Kind, LigninEngine, LigninTransaction};
 use crate::{
     element::query_options::QueryOptions,
     operations::proof::{GroveDBProof, ProveOptions},
     query_result_type::{QueryResultElements, QueryResultType},
-    replication::INCOMPLETE_RESTORE_AUX_KEY,
     Element, Error, PathQuery, SizedQuery,
 };
 
-/// A grove whose restore has not finished.
-const RESTORING: Rule = Rule("a grove whose restore has not finished");
 /// A read on a thread where a test has a read of Merk's path fail
 /// (`crate::tests::faultable_reads`). The fault is made in that path, so
 /// the read is made there.
@@ -176,15 +169,6 @@ fn segments<'p, B: AsRef<[u8]>>(path: &'p SubtreePath<'_, B>) -> Vec<&'p [u8]> {
     segments
 }
 
-/// Whether the version of `snapshot` holds the mark of a restore that
-/// did not finish (`LigninEngine::incomplete_restore_mark`).
-fn restoring(snapshot: &LigninSnapshot<'_>) -> Result<bool, Rule> {
-    let handle = LigninNodeStore::read_only(snapshot, LigninSubtree::alone(ROOT));
-    let aux = handle.aux();
-    let mark = grovedb_storage::FlatStore::get(&aux, INCOMPLETE_RESTORE_AUX_KEY).value;
-    mark.map(|mark| mark.is_some()).map_err(|_| walk::FAILED)
-}
-
 impl LigninEngine {
     /// Switches the reader on or off for the reads of this engine. With
     /// it off, every read goes through Merk.
@@ -233,20 +217,16 @@ impl LigninEngine {
         }
         let mut cost = OperationCost::default();
         let answer = match &transaction.kind {
-            Kind::Snapshot(snapshot, _) => match restoring(snapshot) {
-                Ok(false) => {
-                    let operation = snapshot.snapshot().operation();
-                    match Pages::new(snapshot, &operation) {
-                        Ok(lower) => {
-                            let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
-                            read.run(&mut Walk::new(lower, grove_version), &mut cost)
-                        }
-                        Err(stop) => Err(stop.into()),
+            Kind::Snapshot(snapshot, _) => {
+                let operation = snapshot.snapshot().operation();
+                match Pages::new(snapshot, &operation) {
+                    Ok(lower) => {
+                        let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
+                        read.run(&mut Walk::new(lower, grove_version), &mut cost)
                     }
+                    Err(stop) => Err(stop.into()),
                 }
-                Ok(true) => Err(Halt::Passed(RESTORING)),
-                Err(rule) => Err(Halt::Passed(rule)),
-            },
+            }
             Kind::Write(_) | Kind::Scope(_) => {
                 let lower = Keyed::new(transaction.view());
                 let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
