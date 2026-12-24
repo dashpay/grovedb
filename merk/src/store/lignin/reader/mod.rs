@@ -20,6 +20,7 @@
 //! A read that a half does not answer as Merk's path does is passed on
 //! ([`Stop::Passed`]) and made through Merk.
 
+mod aggregate;
 mod keyed;
 mod pages;
 pub mod prove;
@@ -29,6 +30,7 @@ pub use super::{
     access::Seek,
     place::{Line, Place},
 };
+pub use aggregate::{prove_aggregate, Over, NO_PROOF};
 pub use keyed::{Keyed, SECONDARY};
 pub use pages::{Pages, FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED};
 pub use prove::{prove, root_hash, Paid, Proof, GONE};

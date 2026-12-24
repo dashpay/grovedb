@@ -45,8 +45,9 @@ use crate::{
     store::{
         lignin::{
             reader::{
-                prove, root_hash, Answer, HashOf, Keyed, Lower, Pages, Paid, Record, Rule, Span,
-                Stop, FLAT_RECORDS, NOT_HOSTED, NO_BASE, SECONDARY, UNLINKED,
+                prove, prove_aggregate, root_hash, Answer, HashOf, Keyed, Lower, Over, Pages, Paid,
+                Record, Rule, Span, Stop, FLAT_RECORDS, NOT_HOSTED, NO_BASE, NO_PROOF, SECONDARY,
+                UNLINKED,
             },
             LigninNodeStore, LigninSnapshot, LigninSubtree, LigninView, LigninWriter,
         },
@@ -858,4 +859,197 @@ fn the_reader_proves_a_list_of_query_items_as_a_merk_does() {
     }
     assert!(proofs > 3_000, "{proofs} proofs");
     assert!(found > 6_000, "{found} nodes found");
+}
+
+/// Merk's five proofs of an aggregate over a range.
+const OVER: [Over; 5] = [
+    Over::Count,
+    Over::Sum,
+    Over::BigSum,
+    Over::CountAndSum,
+    Over::CountAndBigSum,
+];
+
+/// Holds the proofs that the reader makes through `lower` of an aggregate
+/// over each of `ranges` in the Merk that no element hosts to those of
+/// `merk`, a Merk on a handle of the same view, by each of Merk's five
+/// proofs of one and on the grove versions in turn. Where the Merk makes
+/// a proof the reader makes the same operations at the same cost, and
+/// where the Merk ends in an error the reader passes the proof on. It
+/// answers how many proofs of each of the five were made, and how many
+/// were passed on.
+fn aggregates_as<'db, L: Lower, S: NodeStore<'db>>(
+    lower: &mut L,
+    merk: impl Fn() -> Merk<S>,
+    tree_type: TreeType,
+    ranges: &[QueryItem],
+    at: &str,
+) -> ([usize; 5], usize) {
+    let base = lower.base().expect("the base Merk");
+    let root = match lower.root(&base).expect("a root") {
+        None => None,
+        Some(root) => match lower.record(&base, &root).expect("a record") {
+            Answer::Record(root) => Some(root),
+            Answer::Removed => panic!("the root is removed, {at}"),
+        },
+    };
+    let (mut made, mut passed_on) = ([0; 5], 0);
+    for (round, range) in ranges.iter().enumerate() {
+        let grove_version = &GROVE_VERSIONS[round % GROVE_VERSIONS.len()];
+        for (number, over) in OVER.into_iter().enumerate() {
+            let asked = format!("{over:?} over {range:?}, {at}");
+            // A Merk that was opened for this proof alone.
+            let one = merk();
+            let mut through_merk = OperationCost::default();
+            let ops = |ops: std::collections::LinkedList<ProofOp>| -> Vec<ProofOp> {
+                ops.into_iter().collect()
+            };
+            let expected = match over {
+                Over::Count => one
+                    .prove_aggregate_count_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, _)| ops(proof)),
+                Over::Sum => one
+                    .prove_aggregate_sum_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, _)| ops(proof)),
+                Over::BigSum => one
+                    .prove_aggregate_big_sum_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, _)| ops(proof)),
+                Over::CountAndSum => one
+                    .prove_aggregate_count_and_sum_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, ..)| ops(proof)),
+                Over::CountAndBigSum => one
+                    .prove_aggregate_count_and_big_sum_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, ..)| ops(proof)),
+            };
+            let mut cost = OperationCost::default();
+            let proved = prove_aggregate(
+                lower,
+                &base,
+                root.as_ref(),
+                range,
+                over,
+                tree_type,
+                &mut cost,
+            );
+            match (expected, proved) {
+                (Ok(expected), Ok(proved)) => {
+                    assert_eq!(proved, expected, "{asked}");
+                    assert_eq!(cost, through_merk, "{asked}");
+                    made[number] += 1;
+                }
+                (Err(_), Err(Stop::Passed(rule))) => {
+                    assert_eq!(rule, NO_PROOF, "{asked}");
+                    passed_on += 1;
+                }
+                (expected, proved) => {
+                    panic!("{asked}: a Merk answers {expected:?} and the reader {proved:?}")
+                }
+            }
+        }
+    }
+    (made, passed_on)
+}
+
+/// The proof of an aggregate over a range in one Merk, through each lower
+/// half, is the proof a Merk makes on a handle of the same view and costs
+/// what that costs, and the reader passes on what a Merk makes no proof
+/// of: for a Merk of each tree type before it has a node and as random
+/// batches write it, in the transaction that wrote it and in a snapshot
+/// of what is committed, over drawn ranges and over all keys. So it is
+/// in a tree whose sum fits 64 bits over a range whose sum does not.
+#[test]
+fn the_reader_proves_an_aggregate_over_a_range_as_a_merk_does() {
+    let (mut made, mut passed_on) = ([0; 5], 0);
+    let mut counted = |compared: ([usize; 5], usize)| {
+        for (all, here) in made.iter_mut().zip(compared.0) {
+            *all += here;
+        }
+        passed_on += compared.1;
+        compared
+    };
+    for (number, tree_type) in TREE_TYPES.into_iter().enumerate() {
+        let lignin = Lignin::with_stated_value_hashes();
+        let path = lignin.path();
+        let mut random = Random(0x0a66_7e60 + number as u64);
+        let mut model = BTreeMap::new();
+        let mut transaction = path.begin();
+        for round in 0..5 {
+            let at = format!("before round {round} of {tree_type:?}");
+            let mut ranges: Vec<QueryItem> = (0..9).map(|_| an_item(&mut random)).collect();
+            ranges.push(QueryItem::RangeFull(..));
+            {
+                let mut keyed = Keyed::new(LigninView::from(&transaction));
+                let opened = || open(LigninNodeStore::read_only(&transaction, ROOT), tree_type);
+                let at_view = format!("in the transaction, {at}");
+                counted(aggregates_as(
+                    &mut keyed, opened, tree_type, &ranges, &at_view,
+                ));
+            }
+            {
+                let snapshot = LigninSnapshot::new(path.snapshot());
+                let operation = snapshot.snapshot().operation();
+                let mut pages = Pages::new(&snapshot, &operation).expect("the pages of a snapshot");
+                let opened = || open(LigninNodeStore::read_only(&snapshot, ROOT), tree_type);
+                let at_view = format!("on pages, {at}");
+                counted(aggregates_as(
+                    &mut pages, opened, tree_type, &ranges, &at_view,
+                ));
+            }
+
+            let mut batch: BTreeMap<Vec<u8>, _> =
+                (random_batch(&mut random, tree_type, &mut model, true).into_iter()).collect();
+            if round == 0 {
+                batch.extend(elements(tree_type));
+            }
+            let batch: Vec<_> = batch.into_iter().collect();
+            let mut merk = open(LigninNodeStore::immediate(&transaction, ROOT), tree_type);
+            apply(&mut merk, &batch);
+            drop(merk);
+            if round % 2 == 1 {
+                assert!(matches!(lignin.commit(&transaction), Outcome::Committed(_)));
+                transaction = path.begin();
+            }
+        }
+    }
+
+    // Seven keys in a tree whose every subtree has a sum of 64 bits, and
+    // two keys beside each other whose sum has more: Merk makes no proof
+    // of a sum of 64 bits over the two, and makes one over all seven.
+    let sums = [-i64::MAX, 0, i64::MAX, i64::MAX, 0, 0, -i64::MAX];
+    let the_two = QueryItem::RangeInclusive(vec![3]..=vec![4]);
+    let ranges = [the_two, QueryItem::RangeFull(..)];
+    for (tree_type, expected) in [
+        (TreeType::ProvableSumTree, ([0, 1, 0, 0, 0], 9)),
+        (TreeType::ProvableCountProvableSumTree, ([2, 1, 0, 1, 0], 6)),
+    ] {
+        let lignin = Lignin::with_stated_value_hashes();
+        let path = lignin.path();
+        let transaction = path.begin();
+        let feature = |sum: i64| match tree_type {
+            TreeType::ProvableSumTree => TreeFeatureType::ProvableSummedMerkNode(sum),
+            _ => TreeFeatureType::ProvableCountedAndProvableSummedMerkNode(1, sum),
+        };
+        let batch: Vec<_> = (sums.iter().zip(1u8..))
+            .map(|(sum, key)| (vec![key], Op::Put(vec![7; 5], feature(*sum))))
+            .collect();
+        let mut merk = open(LigninNodeStore::immediate(&transaction, ROOT), tree_type);
+        apply(&mut merk, &batch);
+        drop(merk);
+        let mut keyed = Keyed::new(LigninView::from(&transaction));
+        let opened = || open(LigninNodeStore::read_only(&transaction, ROOT), tree_type);
+        let at = format!("a sum that leaves 64 bits, {tree_type:?}");
+        let compared = counted(aggregates_as(&mut keyed, opened, tree_type, &ranges, &at));
+        assert_eq!(compared, expected, "{at}");
+    }
+
+    // Each of the five proofs was made, a count most often: four of the
+    // twelve tree types bear one.
+    assert!(made.iter().all(|made| *made > 60), "{made:?} proofs made");
+    assert!(made[0] > 300, "{made:?} proofs made");
+    assert!(passed_on > 3_000, "{passed_on} proofs passed on");
 }

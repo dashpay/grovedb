@@ -105,7 +105,7 @@ const fn hashed(feature: &TreeFeatureType) -> Hashed {
 /// given: the hash of the key and value, and the hash of each child. It is
 /// made for what Merk's own functions say of a node: its aggregate
 /// (`TreeNode::aggregate_data`), and its hash as the root of a tree.
-fn as_node<R: Record>(
+pub(super) fn as_node<R: Record>(
     record: &R,
     feature: TreeFeatureType,
     hashes: Option<(CryptoHash, [CryptoHash; 2])>,
