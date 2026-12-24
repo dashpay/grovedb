@@ -1403,9 +1403,12 @@ impl Sitting {
             }
         }
         // The verdict of such a sitting is against the mean of the counts,
-        // so without a group at one of them there is no row.
+        // so without a group at one of them there is no row, nor without a
+        // control there.
         let stepped = self.between.steps > 0 && is_read(phase);
-        if stepped && by_level.iter().any(Vec::is_empty) {
+        let missing = by_level.iter().any(Vec::is_empty)
+            || controls_by_level.iter().flatten().any(Vec::is_empty);
+        if stepped && missing {
             return None;
         }
         let ratio = match stepped {
@@ -1845,6 +1848,10 @@ mod tests {
         assert_eq!(of[0], (7, [100.0, 65.0]));
         assert_eq!(of[1], (8, [120.0, 65.0]));
         assert_eq!((row.groups, row.ratio.ratio), (28, 0.5));
+        // Where the only turns at a count are the later ones of a group, it
+        // has no control, so no floor, and there is no row.
+        all.turns.retain(|turn| turn.group % 4 != 1);
+        assert_eq!(all.row("owner_query", instructions.unwrap()), None);
     }
 
     /// Each count weighs the same in a control as in the ratio: the noise at

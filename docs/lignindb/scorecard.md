@@ -112,7 +112,7 @@ The runs are refused as repeats where they differ in the workload or the method,
 - **48 groups** gave RocksDB 11 to 13 groups at each count of files, and the instructions of a row an interval of about 1% either way.
 - **What is judged on time.** The warm queries (the median of the wall time) and the reads beside commits (the median, the 99th percentile, the commit and the whole block), which are sat while no other long run of this project is on the machine. Right after writes, cold and larger than memory are judged on instructions, cycles and bytes; their times are printed. A time that does not resolve is reported as that.
 
-**The numbers of the baseline:**
+**The numbers of the baseline**, as the card sat it on 23 December 2026. Its reads were of the state as it was loaded; `quick` now sits them on the aged state, with 48 groups of each and 6 GiB:
 
 | Sitting | State | Memory limit | Groups of four turns, and the size of a turn |
 | --- | --- | --- | --- |
