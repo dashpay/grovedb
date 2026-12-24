@@ -45,10 +45,11 @@
 //! ```
 //!
 //! The bits 1 and 3 are zero in the entry of a Merk that an element hosts,
-//! whose host has them. Bit 2 is in such an entry what the host's record
-//! says of the Merk, which is the truth of it, and such an entry names a
-//! column or has bit 2 set. A drop record hosts what was dropped, so its
-//! bit 0 is set.
+//! whose host has them, and such an entry names a column. Bit 2 is in such
+//! an entry what the host's record says of the Merk, which is the truth of
+//! it. An entry with bit 2 set names the data column, where a record that
+//! no node links lies. A drop record hosts what was dropped, so its bit 0
+//! is set.
 
 use super::{
     error::Fault,
@@ -392,14 +393,10 @@ impl EntryHead {
         let columns = Columns::from_code(columns)?;
         // Whether a Merk has a root and where its values lie is said here
         // only where no element hosts it, and a drop record hosts.
-        if flags & UNHOSTED == 0 {
-            if flags & !UNLINKED != 0 || dropped {
-                return Err(Fault::HostedFlags);
-            }
-            if flags == 0 && columns.is_empty() {
-                return Err(Fault::Empty);
-            }
+        if flags & UNHOSTED == 0 && (flags & !UNLINKED != 0 || dropped) {
+            return Err(Fault::HostedFlags);
         }
+        Self::check(flags, columns)?;
         Ok(Self {
             tree_type,
             flags,
@@ -407,13 +404,26 @@ impl EntryHead {
         })
     }
 
-    /// The three bytes, or the fault of an entry that says nothing: of a
-    /// Merk that an element hosts, with no column and no flag.
-    pub(crate) fn bytes(tree_type: u8, flags: u8, columns: Columns) -> Result<[u8; 3], Fault> {
-        match flags == 0 && columns.is_empty() {
-            true => Err(Fault::Empty),
-            false => Ok([tree_type, flags, columns.code()]),
+    /// What the flags and the columns of an entry hold each other to. A
+    /// record that no node links is a flat record of the data column, so
+    /// an entry that says the Merk holds one names that column. And the
+    /// entry of a Merk that an element hosts names a column: one that
+    /// names none says nothing.
+    fn check(flags: u8, columns: Columns) -> Result<(), Fault> {
+        if flags & UNLINKED != 0 && !columns.has(Column::Data) {
+            return Err(Fault::Column);
         }
+        if flags & UNHOSTED == 0 && columns.is_empty() {
+            return Err(Fault::Empty);
+        }
+        Ok(())
+    }
+
+    /// The three bytes, or the fault of an entry that is none
+    /// ([`Self::check`]).
+    pub(crate) fn bytes(tree_type: u8, flags: u8, columns: Columns) -> Result<[u8; 3], Fault> {
+        Self::check(flags, columns)?;
+        Ok([tree_type, flags, columns.code()])
     }
 }
 
@@ -466,8 +476,9 @@ impl NamespaceEntry {
     pub const MAX_LEN: usize = ENTRY_HEAD + NodePlace::ENCODED_LEN;
 
     /// Appends the entry to `out`, or says why it is none: an entry of a
-    /// namespace that an element hosts, that holds no record and has no
-    /// record that no node links. Nothing is appended then.
+    /// namespace that an element hosts and that holds no record, or one
+    /// whose Merk holds a record that no node links and that does not
+    /// name the data column. Nothing is appended then.
     pub fn write(&self, out: &mut Vec<u8>) -> Result<(), Fault> {
         let flags =
             self.unhosted.map_or(0, |merk| merk.flags()) | (u8::from(self.unlinked) * UNLINKED);
@@ -526,13 +537,16 @@ impl Dropped {
     /// The bytes of the longest one.
     pub const MAX_LEN: usize = NamespaceEntry::MAX_LEN;
 
-    /// Appends it to `out`.
-    pub fn write(&self, out: &mut Vec<u8>) {
+    /// Appends it to `out`, or says why it is none: its Merk holds a record
+    /// that no node links and it does not name the data column. Nothing is
+    /// appended then.
+    pub fn write(&self, out: &mut Vec<u8>) -> Result<(), Fault> {
         let flags = self.merk.flags() | (u8::from(self.unlinked) * UNLINKED);
-        out.extend_from_slice(&[self.tree_type, flags, self.columns.code()]);
+        out.extend_from_slice(&EntryHead::bytes(self.tree_type, flags, self.columns)?);
         if let Some(root) = self.merk.root {
             out.extend_from_slice(&root.encode());
         }
+        Ok(())
     }
 
     /// Reads one from the value of its row.

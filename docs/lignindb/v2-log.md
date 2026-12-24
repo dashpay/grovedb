@@ -223,9 +223,10 @@ the root, where bit 1 is set: identity (5), hint (5)
 
 The tree type, the flags and the columns are the first three bytes of the
 row's value in a page, without the flag for value pages of the Merk's own,
-which belongs to the image. The rules E1, E2, E4 and E8 of
-`v2-flat-page.md` hold here too: an entry of a Merk that an element hosts
-has bit 2 and no other flag.
+which belongs to the image. The rules E1, E2, E4, E8 and E9 of
+`v2-flat-page.md` hold here too: of the flags, an entry of a Merk that an
+element hosts can have bit 2 alone, and an entry with bit 2 names the data
+column.
 
 A row of these two columns is removed by a flat remove of its key.
 
@@ -376,7 +377,7 @@ header as `v2-files.md` has it.
 | `Reserved`, `Varint`, `Features`, `Empty` | G7 |
 | `ValueHash` | G8 |
 | `KeyLength`, `Features` | G9 |
-| `Column`, `Cut`, `Trailing`, `NoGeneration` | G10 |
+| `Column`, `Cut`, `Trailing`, `NoGeneration` | G10; `Column` also for a namespace or a drop record that says its Merk holds an unlinked record and does not name the data column |
 | `NoIdentity`, `NoGeneration`, `NoPage`, `NoSlot`, `Place` | G11 |
 | `Hosting`, `HostedFlags` | G12; a flag of a hosted Merk, of a namespace or of a drop record |
 | `Cut` | an entry ends before its last field |

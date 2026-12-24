@@ -324,6 +324,9 @@ pub fn rows() -> Vec<(Vec<u8>, Vec<u8>)> {
     let current = generation(7);
     let key = |row: Row<'_>| row.key().expect("a key");
     let aux = Columns::NONE.with(Column::Aux).expect("a column");
+    // The Merk holds a record that no node links, which is a record of the
+    // data column.
+    let both = aux.with(Column::Data).expect("a column");
     let mut entry = Vec::new();
     let unhosted = Unhosted {
         root: Some(at(SPINE, 0)),
@@ -331,7 +334,7 @@ pub fn rows() -> Vec<(Vec<u8>, Vec<u8>)> {
     };
     NamespaceEntry {
         tree_type: 1,
-        columns: aux,
+        columns: both,
         unlinked: true,
         unhosted: Some(unhosted),
     }
@@ -347,7 +350,8 @@ pub fn rows() -> Vec<(Vec<u8>, Vec<u8>)> {
             own_value_pages: false,
         },
     }
-    .write(&mut dropped);
+    .write(&mut dropped)
+    .expect("a drop record");
     let mut above = Vec::new();
     Generations::write(&[generation(3), generation(5)], &mut above);
     let (line, end) = (Column::Aux, End::High);
@@ -574,7 +578,9 @@ pub fn log_file() -> Vec<u8> {
         prefix: &PREFIX,
         generation: generation(7),
         tree_type: 1,
-        columns: Columns::NONE.with(Column::Aux).expect("a column"),
+        columns: (Columns::NONE.with(Column::Data))
+            .and_then(|columns| columns.with(Column::Aux))
+            .expect("two columns"),
         unlinked: true,
         unhosted: Some(LogUnhosted {
             root: Some((identity(11), Some(at(SPINE, 0)))),

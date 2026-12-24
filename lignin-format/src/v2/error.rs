@@ -228,7 +228,9 @@ pub enum Fault {
     Prefix,
     /// The first byte of a key of the flat tree is no column, a field
     /// that names a line names a column that holds no records, or a flat
-    /// put of the log names a row whose put is an entry of its own.
+    /// put of the log names a row whose put is an entry of its own. In the
+    /// entry of a namespace: it says that its Merk holds a record that no
+    /// node links and does not name the data column, where one lies.
     Column,
 }
 

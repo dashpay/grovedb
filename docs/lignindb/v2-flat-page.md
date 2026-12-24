@@ -293,22 +293,34 @@ there is to say of it.
 - **E1. The bits 1 and 3 are zero where bit 0 is.** Whether a Merk that an
   element hosts has a root, and where its values lie, is said by the host's
   record and nowhere else.
-- **E2. An entry of a Merk that an element hosts names at least one column
-  or has bit 2 set.** An entry that says nothing is not written.
+- **E2. An entry of a Merk that an element hosts names at least one
+  column.** An entry that says nothing is not written.
 - **E3. The root's place is there exactly where bit 1 is set,** and names a
   page and a slot.
 - **E4. The bits 4 to 7 of the flags and of the columns are zero.**
+- **E9. An entry whose bit 2 is set names the data column.** A record that
+  no node links is a flat record of that column, so an entry that says its
+  Merk holds one and does not name the column contradicts itself. That holds
+  for a Merk that an element hosts, for one that none hosts, and for a drop
+  record.
 
 **Bit 2 is in two places for a Merk that an element hosts.** The host's
 record has a flag for each Merk it hosts that says whether the Merk holds a
 record that no node links, also while the Merk has no node. That flag is the
 truth. Where such a Merk has an entry here, bit 2 of the entry says the
-same: its unlinked records are flat records of the data column, so the
-entry names that column. A reader that comes to the Merk by its host asks
-the host's record. A reader that has nothing but the prefix asks the entry.
-The format compares nothing, since it reads one page at a time; the deep
-check of the store holds the two flags equal. For a Merk that no element
-hosts the entry's flag is the only one.
+same, and the Merk has an entry wherever the host's flag is set, since its
+unlinked records are records of the data column (E9). A reader that comes to
+the Merk by its host asks the host's record. A reader that has nothing but
+the prefix asks the entry. The format compares nothing, since it reads one
+page at a time; the deep check of the store holds the two flags equal. For a
+Merk that no element hosts the entry's flag is the only one.
+
+**A set bit may be stale, a clear one may not.** That is the writer's rule
+for bit 2 and for each bit of the columns. A bit may stay set after the last
+record it speaks of is gone: a reader then looks and finds nothing. A bit
+that is clear while such a record is there is damage. Bit 2 is stale no
+longer than the data column's bit: whoever clears that bit clears bit 2 in
+the same commit, in the host's record too, which is what keeps E9.
 
 ### 8.2 The mark of a flat drop
 
@@ -381,7 +393,7 @@ log.
 
 | Fault | Rule |
 | --- | --- |
-| `Column` | K1, K5: no column, or a line that is no column of records |
+| `Column` | K1, K5: no column, or a line that is no column of records; E9 |
 | `Cut` | a key or a value ends before its last field (K6, E3, E6, E7) |
 | `Trailing` | bytes behind the last field (K6, E3, E5, E6) |
 | `NoGeneration` | K3, E7 |
@@ -402,7 +414,7 @@ log.
 | Section 6 | `FlatLeaf::{search, get}`, `FlatBranch::{child_index, child_for}`, `flat::{common_prefix_len, shortest_separator}` | `a_leaf_gives_back_what_it_was_given`, `a_branch_gives_back_what_it_was_given`, `a_separator_divides_the_keys_it_stands_between` |
 | K1, K2, K5, K6 | `rows::{Column, End, Row}` | `the_columns_have_their_codes`, `a_key_is_its_rows_fields_byte_by_byte`, `a_key_that_is_no_rows_is_refused`, `a_row_of_a_column_without_records_where_one_with_records_is_asked_for_has_no_key` |
 | K3, K4 | `flat::{name_head, split_name}`, `Row::of`, `Row::write` | `the_keys_of_flat_records_are_in_the_order_of_column_prefix_generation_and_key`, `keys_are_in_the_order_of_their_fields` |
-| E1 to E4 | `rows::{NamespaceEntry, Unhosted, Columns}` | `a_namespaces_entry_is_its_fields_byte_by_byte`, `an_entry_that_is_none_is_refused`, `every_entry_has_one_form`, `the_columns_of_a_namespace_are_one_bit_each` |
+| E1 to E4, E9 | `rows::{NamespaceEntry, Unhosted, Columns}` | `a_namespaces_entry_is_its_fields_byte_by_byte`, `an_entry_that_is_none_is_refused`, `every_entry_has_one_form`, `the_columns_of_a_namespace_are_one_bit_each` |
 | E5 to E7 | `rows::{check_row, read_bound, Generations}` | `a_rows_value_is_checked_by_what_the_row_is`, `a_bound_is_a_prefix`, `the_generations_above_a_prefix_are_five_bytes_each` |
 | E8 | `rows::Dropped` | `a_drop_record_hosts_what_it_holds` |
 | 8.5 | `log::Entry::{Namespace, Dropped, FlatPut}` | `a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity`, `a_flat_put_names_no_row_that_has_an_entry_of_its_own` |

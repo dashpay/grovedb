@@ -502,7 +502,10 @@ fn any_namespace(rng: &mut SplitMix64, dropped: bool) -> OwnedNamespace {
         root: (below(rng, 4) != 0).then(|| (any_identity(rng), any_hint(rng))),
     });
     let unlinked = below(rng, 2) == 0;
-    if unhosted.is_none() && !unlinked && columns.is_empty() {
+    if unlinked {
+        columns = columns.with(Column::Data).expect("a column of records");
+    }
+    if unhosted.is_none() && columns.is_empty() {
         columns = columns.with(Column::Aux).expect("a column of records");
     }
     OwnedNamespace {
@@ -1852,7 +1855,9 @@ fn a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity() {
         prefix: &[8; 32],
         generation: generation(4),
         tree_type: 9,
-        columns: Columns::NONE.with(Column::Aux).expect("a column"),
+        columns: (Columns::NONE.with(Column::Data))
+            .and_then(|columns| columns.with(Column::Aux))
+            .expect("two columns"),
         unlinked: true,
         unhosted: Some(LogUnhosted {
             root: Some((identity(5), Some(node_place(0x0102, 6)))),
@@ -1860,7 +1865,7 @@ fn a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity() {
     };
     // The tree type, the flags (no host, a root, an unlinked record), the
     // columns, the prefix, the generation, the root and its place.
-    let mut bytes = vec![25, 9, 0b0111, 0b0010];
+    let mut bytes = vec![25, 9, 0b0111, 0b0011];
     bytes.extend([8; 32]);
     bytes.extend([4, 0, 0, 0, 0]);
     bytes.extend([5, 0, 0, 0, 0]);
@@ -1880,7 +1885,9 @@ fn a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity() {
     };
     // The flag for value pages of the Merk's own is of the image alone.
     assert_eq!(with(2, 0b1111), Err(Fault::Reserved));
-    assert_eq!(with(3, 0b1_0010), Err(Fault::Reserved));
+    assert_eq!(with(3, 0b1_0011), Err(Fault::Reserved));
+    // An unlinked record, and the data column not named.
+    assert_eq!(with(3, 0b0010), Err(Fault::Column));
     // A root, of a Merk that an element hosts.
     assert_eq!(with(2, 0b0110), Err(Fault::HostedFlags));
     assert_eq!(with(36, 0), Err(Fault::NoGeneration));
@@ -1898,13 +1905,20 @@ fn a_namespaces_entry_and_a_drop_record_name_the_root_by_its_identity() {
     };
     let bytes = written(&Entry::Namespace(hosted));
     assert_eq!(bytes.len(), 41);
-    assert_eq!(bytes[..4], [25, 9, 0b0100, 0b0010]);
+    assert_eq!(bytes[..4], [25, 9, 0b0100, 0b0011]);
     assert_eq!(entry_of(&bytes), Ok(Entry::Namespace(hosted)));
-    // That flag alone keeps the entry; with no flag and no column it says
-    // nothing and is not written.
+    // That flag without the data column contradicts itself; with no flag
+    // and no column the entry says nothing. Neither is written.
     let mut flag_alone = bytes.clone();
     flag_alone[3] = 0;
-    assert!(entry_of(&flag_alone).is_ok());
+    assert_eq!(entry_of(&flag_alone), Err(Fault::Column));
+    let contradicts = LogNamespace {
+        columns: Columns::NONE.with(Column::Aux).expect("a column"),
+        ..hosted
+    };
+    let mut out = vec![1, 2, 3];
+    let refused = Entry::Namespace(contradicts).write(&mut out);
+    assert_eq!((refused, &out[..]), (Err(Fault::Column), &[1, 2, 3][..]));
     let nothing = LogNamespace {
         columns: Columns::NONE,
         unlinked: false,

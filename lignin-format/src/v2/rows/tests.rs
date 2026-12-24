@@ -354,15 +354,15 @@ fn a_namespaces_entry_is_its_fields_byte_by_byte() {
     };
     assert_eq!(entry_bytes(&hosted), [5, 0, 0b0010]);
     // Its Merk holds a record that no node links: the entry says what the
-    // host's record says, and that alone keeps an entry.
+    // host's record says, and names the data column, where such a record
+    // lies.
     let unlinked = true;
-    let with_unlinked = NamespaceEntry { unlinked, ..hosted };
-    assert_eq!(entry_bytes(&with_unlinked), [5, 0b0100, 0b0010]);
-    let flag_alone = NamespaceEntry {
-        columns: Columns::NONE,
-        ..with_unlinked
+    let with_unlinked = NamespaceEntry {
+        columns: columns(&[Column::Data, Column::Aux]),
+        unlinked,
+        ..hosted
     };
-    assert_eq!(entry_bytes(&flag_alone), [5, 0b0100, 0]);
+    assert_eq!(entry_bytes(&with_unlinked), [5, 0b0100, 0b0011]);
     // A Merk that no element hosts: no node, and nothing else to say.
     let empty = NamespaceEntry {
         tree_type: 0,
@@ -393,7 +393,11 @@ fn a_namespaces_entry_is_its_fields_byte_by_byte() {
     let root = Some(NodePlace::new(number(1), slot(0)));
     assert_eq!(flag(Unhosted { root, ..none }), 0b0011);
     assert_eq!(
-        entry_bytes(&NamespaceEntry { unlinked, ..empty })[1],
+        entry_bytes(&NamespaceEntry {
+            columns: columns(&[Column::Data]),
+            unlinked,
+            ..empty
+        })[1],
         0b0101
     );
     let own_value_pages = true;
@@ -421,6 +425,30 @@ fn an_entry_that_is_none_is_refused() {
     }
     // A hosted namespace that holds no record has no entry.
     assert_eq!(read(&[5, 0, 0]), Err(Fault::Empty));
+    // A record that no node links is a record of the data column: an
+    // entry with the flag and without that column contradicts itself,
+    // whoever hosts the Merk.
+    for (flags, columns) in [(0b0100, 0), (0b0100, 0b1110), (0b0101, 0), (0b1111, 0b0010)] {
+        let bytes = [5, flags, columns, 1, 0, 0, 0, 6];
+        let len = if flags & 0b0010 != 0 { 8 } else { 3 };
+        assert_eq!(read(&bytes[..len]), Err(Fault::Column), "{flags:#b}");
+        // A drop record hosts, and is refused for that before.
+        let dropped = match flags & 1 {
+            0 => Fault::HostedFlags,
+            _ => Fault::Column,
+        };
+        assert_eq!(Dropped::read(&bytes[..len]).err(), Some(dropped));
+    }
+    assert!(read(&[5, 0b0100, 0b0001]).is_ok());
+    let contradicts = NamespaceEntry {
+        tree_type: 5,
+        columns: columns(&[Column::Aux, Column::Meta]),
+        unlinked: true,
+        unhosted: Some(Unhosted::default()),
+    };
+    let mut out = vec![7];
+    assert_eq!(contradicts.write(&mut out), Err(Fault::Column));
+    assert_eq!(out, [7]);
     let nothing = NamespaceEntry {
         tree_type: 5,
         columns: Columns::NONE,
@@ -466,15 +494,17 @@ fn every_entry_has_one_form() {
                 assert_eq!(dropped.is_ok(), entry.is_ok() && flags & 1 != 0);
                 if let Ok(dropped) = dropped {
                     let mut out = Vec::new();
-                    dropped.write(&mut out);
+                    dropped.write(&mut out).expect("what was read");
                     assert_eq!(out, bytes);
                 }
             }
         }
     }
-    // Hosted: the 15 sets of columns, and all 16 with an unlinked record.
-    // Unhosted: 16 sets, the two other flags, with a root and without.
-    assert_eq!(read, 15 + 16 + 16 * 4 * 2);
+    // Hosted: the 15 sets of columns, and with an unlinked record the 8
+    // that name the data column. Unhosted: with a root and without, with
+    // values of its own and without, the 16 sets, and with an unlinked
+    // record the 8.
+    assert_eq!(read, 15 + 8 + 4 * 16 + 4 * 8);
 }
 
 #[test]
@@ -489,8 +519,16 @@ fn a_drop_record_hosts_what_it_holds() {
         },
     };
     let mut bytes = Vec::new();
-    dropped.write(&mut bytes);
+    dropped.write(&mut bytes).expect("a drop record");
     assert_eq!(bytes, [3, 0b0111, 0b0011, 0x0B, 0x0A, 0, 0, 2]);
+    // With a record that no node links it names the data column.
+    let contradicts = Dropped {
+        columns: columns(&[Column::Aux]),
+        ..dropped
+    };
+    let mut out = vec![7];
+    assert_eq!(contradicts.write(&mut out), Err(Fault::Column));
+    assert_eq!(out, [7]);
     assert!(bytes.len() <= Dropped::MAX_LEN);
     assert_eq!(Dropped::read(&bytes), Ok(dropped));
     // The bytes are those of a namespace's entry.
@@ -512,7 +550,7 @@ fn a_drop_record_hosts_what_it_holds() {
         merk: Unhosted::default(),
     };
     let mut bytes = Vec::new();
-    empty.write(&mut bytes);
+    empty.write(&mut bytes).expect("a drop record");
     assert_eq!(bytes, [3, 1, 0]);
     assert_eq!(Dropped::read(&bytes), Ok(empty));
     // A drop record that an element is said to host.
@@ -684,7 +722,7 @@ fn random_rows_round_trip_and_random_bytes_never_panic() {
         }
         if let Ok(dropped) = Dropped::read(&value) {
             let mut out = Vec::new();
-            dropped.write(&mut out);
+            dropped.write(&mut out).expect("what was read");
             assert_eq!(out, value);
         }
         if let Ok(read) = Generations::read(&value) {

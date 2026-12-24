@@ -144,7 +144,9 @@ pub fn touch_rows(bytes: &[u8]) {
     }
     if let Ok(dropped) = Dropped::read(bytes) {
         let mut out = Vec::new();
-        dropped.write(&mut out);
+        dropped
+            .write(&mut out)
+            .expect("a drop record that was read");
         assert_eq!(out, bytes);
     }
     if let Ok(generations) = Generations::read(bytes) {
