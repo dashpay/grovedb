@@ -118,6 +118,7 @@ byte set where another byte follows.
   | 22 | branch of flat records | reserved |
   | 23 | table page | `v2-table-page.md` |
   | 24 | directory page of the table | `v2-table-page.md` |
+  | 25 | page of the free map | `v2-files.md` |
 
   Any other code is refused: 1, 2 and 3 as a page of today's store, the rest
   as no kind.

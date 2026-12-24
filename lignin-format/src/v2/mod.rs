@@ -8,6 +8,7 @@
 
 pub mod error;
 pub mod file;
+pub mod free;
 pub mod ids;
 pub mod journal;
 pub mod list;
@@ -19,6 +20,7 @@ pub mod value;
 
 pub use error::{Error, Fault};
 pub use file::{FileHeader, FileKind, FORMAT_VERSION};
+pub use free::{FreeMapBuilder, FreeMapPage, FREE_MAP_PLACES};
 pub use ids::{Counter, Epoch, Generation, Identity, NodePlace, PageNumber, Place, Slot};
 pub use list::{Adopted, List, Moved, PagePlace};
 pub use long::{long_index_page, long_page, LongIndexPage, LongPage, LongShape, PageList};

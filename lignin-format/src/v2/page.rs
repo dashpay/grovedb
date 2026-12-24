@@ -47,11 +47,14 @@ pub enum PageKind {
     Table = 23,
     /// Places of table pages.
     TableDirectory = 24,
+    /// A page of the free map: one bit for each place of a run of places of
+    /// one page file.
+    FreeMap = 25,
 }
 
 impl PageKind {
     /// Every kind, in the order of the codes.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Spine,
         Self::ValueOwn,
         Self::ValueShared,
@@ -61,6 +64,7 @@ impl PageKind {
         Self::FlatBranch,
         Self::Table,
         Self::TableDirectory,
+        Self::FreeMap,
     ];
 
     /// The largest page kind code of the store before this one.
@@ -83,6 +87,7 @@ impl PageKind {
             22 => Self::FlatBranch,
             23 => Self::Table,
             24 => Self::TableDirectory,
+            25 => Self::FreeMap,
             1..=Self::LAST_OLD_CODE => return Err(Error::OldPageKind { code }),
             _ => return Err(Error::UnknownPageKind { code }),
         })
@@ -101,6 +106,7 @@ impl fmt::Display for PageKind {
             Self::FlatBranch => "flat branch",
             Self::Table => "table",
             Self::TableDirectory => "table directory",
+            Self::FreeMap => "free map",
         })
     }
 }
