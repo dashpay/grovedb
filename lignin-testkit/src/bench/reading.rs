@@ -178,37 +178,43 @@ pub(super) fn beside<E: Engine + Sync>(
         late += u64::from(ended > due);
         let end = due + BLOCK_EVERY;
         let (reading, cpu) = (Instant::now(), machine::CpuClocks::now());
-        let (committed, block_time) = {
+        let (committed, block_time, written) = {
             let engine = &*engine;
-            thread::scope(|scope| -> Result<(Duration, Duration), BenchError> {
-                let writer = thread::Builder::new()
-                    .name("lignin-writer".to_string())
-                    .stack_size(STACK_BYTES)
-                    .spawn_scoped(scope, || -> Result<(Duration, Duration), BenchError> {
-                        let started = Instant::now();
-                        let mut transaction = engine.begin_block();
-                        for op in ops {
-                            transaction.apply(op, grove_version)?;
-                        }
-                        let (committed, commit) = timed(|| transaction.commit());
-                        committed?;
-                        Ok((commit, started.elapsed()))
-                    })
-                    .map_err(|error| BenchError::io("starting the writer", error))?;
-                let mark = meter.start();
-                let mut read = Ok(());
-                while read.is_ok() && (Instant::now() < end || !writer.is_finished()) {
-                    let request = requests.next().expect("a turn prepares reads");
-                    read = (request.make(engine, grove_version))
-                        .map(|(elapsed, _)| times.push(micros(elapsed)));
-                }
-                meter.stop(mark);
-                let written = (writer.join())
-                    .map_err(|_| BenchError::Check("the writer panicked".to_string()))?;
-                read.and(written)
-            })?
+            thread::scope(
+                |scope| -> Result<(Duration, Duration, Instant), BenchError> {
+                    let writer = thread::Builder::new()
+                        .name("lignin-writer".to_string())
+                        .stack_size(STACK_BYTES)
+                        .spawn_scoped(
+                            scope,
+                            || -> Result<(Duration, Duration, Instant), BenchError> {
+                                let started = Instant::now();
+                                let mut transaction = engine.begin_block();
+                                for op in ops {
+                                    transaction.apply(op, grove_version)?;
+                                }
+                                let (committed, commit) = timed(|| transaction.commit());
+                                committed?;
+                                Ok((commit, started.elapsed(), Instant::now()))
+                            },
+                        )
+                        .map_err(|error| BenchError::io("starting the writer", error))?;
+                    let mark = meter.start();
+                    let mut read = Ok(());
+                    while read.is_ok() && (Instant::now() < end || !writer.is_finished()) {
+                        let request = requests.next().expect("a turn prepares reads");
+                        read = (request.make(engine, grove_version))
+                            .map(|(elapsed, _)| times.push(micros(elapsed)));
+                    }
+                    meter.stop(mark);
+                    let written = (writer.join())
+                        .map_err(|_| BenchError::Check("the writer panicked".to_string()))?;
+                    read.and(written)
+                },
+            )?
         };
-        ended = Instant::now();
+        // Of the write: the reads go on until the next block is due.
+        ended = written;
         beside.reading_us += micros(reading.elapsed());
         beside.process_cpu_us += machine::CpuClocks::now()
             .process

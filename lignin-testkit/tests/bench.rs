@@ -1459,6 +1459,11 @@ fn reads_are_made_while_blocks_are_committed_beside_them() {
         assert!(turn.unit_us.is_sorted() && turn.logged_bytes > 0);
         assert!(of.reading_us >= 480_000.0, "{turn:?}");
         assert!(of.process_cpu_us > 0.0 && turn.late.unwrap() <= 1);
+        // The second block is due 250 ms behind the first: it is late only
+        // where the first took about that long, however long the reads go on.
+        if of.block_us[0] < 150_000.0 {
+            assert_eq!(turn.late, Some(0), "{turn:?}");
+        }
         for (block, commit) in of.block_us.iter().zip(&turn.commit_us) {
             assert!(block > commit, "{turn:?}");
         }
