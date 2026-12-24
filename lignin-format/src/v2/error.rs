@@ -210,6 +210,8 @@ pub enum Fault {
     /// The length of Merk's record that a record of a spine page stores is
     /// not the one its own lengths give.
     MerkLength,
+    /// A field that names a pin holds zero, which is no pin's id.
+    NoPin,
 }
 
 impl fmt::Display for Error {
@@ -294,6 +296,7 @@ impl fmt::Display for Fault {
             Self::Version => "a group has another version than the one after the group before it",
             Self::EntryOrder => "an entry of a group stands where it may not",
             Self::MerkLength => "the stored length of Merk's record is not the record's own",
+            Self::NoPin => "a pin field holds no pin's id",
         })
     }
 }
@@ -308,7 +311,7 @@ mod tests {
         FormatError,
     };
 
-    const FAULTS: [Fault; 38] = [
+    const FAULTS: [Fault; 39] = [
         Fault::Empty,
         Fault::TooMany,
         Fault::Reserved,
@@ -347,6 +350,7 @@ mod tests {
         Fault::Version,
         Fault::EntryOrder,
         Fault::MerkLength,
+        Fault::NoPin,
     ];
 
     /// The position of a fault in [`FAULTS`]: a fault that is added has to
@@ -391,6 +395,7 @@ mod tests {
             Fault::Version => 35,
             Fault::EntryOrder => 36,
             Fault::MerkLength => 37,
+            Fault::NoPin => 38,
         }
     }
 

@@ -21,7 +21,9 @@
 //!     41    12  where the log goes on: file id (4), offset (8)
 //!     53    12  where the journal goes on: file id (4), offset (8)
 //!     65    20  the lengths of the five lists, in fields (4 each)
-//!     85        the lists
+//!     85     8  the pin this store stands on: the id of a pin of the
+//!               store it is a checkpoint of, or 0
+//!     93        the lists
 //! ```
 //!
 //! ```text
@@ -51,7 +53,7 @@ use crate::{
     ids::{CommitVersion, FileId},
 };
 
-const HEAD: usize = 85;
+const HEAD: usize = 93;
 const FILE_ENTRY: usize = 16;
 
 /// A place in the log or in the journal: a file and an offset in it.
@@ -236,7 +238,13 @@ pub struct Manifest {
     pub last_journal: Option<FileId>,
     /// What the store starts from.
     pub base: Base,
-    /// The pins, by their ids.
+    /// The pin this store stands on: the id of the pin that the store it
+    /// is a checkpoint of made for it, or `None` for a store that stands on
+    /// none. A checkpoint that stands on a pin shares pages with that
+    /// store and opens only while the pin is held; files that were copied
+    /// stand on none.
+    pub stands_on: Option<u64>,
+    /// The pins this store holds for its own checkpoints, by their ids.
     pub pins: Vec<ManifestPin>,
     /// The files, by kind and by id or number.
     pub files: Vec<LiveFile>,
@@ -287,6 +295,9 @@ impl Manifest {
         if self.base.directory.len() != Base::directory_pages(self.base.pages) {
             return Err(Fault::TooMany);
         }
+        if self.stands_on == Some(0) {
+            return Err(Fault::NoPin);
+        }
         Ok(())
     }
 
@@ -318,6 +329,7 @@ impl Manifest {
         ] {
             body.extend_from_slice(&count(len)?.to_le_bytes());
         }
+        body.extend_from_slice(&self.stands_on.unwrap_or(0).to_le_bytes());
         debug_assert_eq!(body.len(), HEAD);
         for place in base.directory.iter().chain(&base.free_map) {
             place.write(&mut body);
@@ -392,6 +404,10 @@ impl Manifest {
         for count in &mut counts {
             *count = fields.u32()? as usize;
         }
+        let stands_on = match u64::from_le_bytes(*fields.array()?) {
+            0 => None,
+            id => Some(id),
+        };
         let mut places = |count: usize| {
             let bytes = fields.take(count.saturating_mul(Place::LEN))?;
             (bytes.as_chunks::<4>().0.iter())
@@ -436,6 +452,7 @@ impl Manifest {
                 free_map,
                 moved: moved.iter().collect(),
             },
+            stands_on,
             pins: (pins.iter())
                 .map(|pin| ManifestPin {
                     id: pin.id,

@@ -41,6 +41,7 @@ fn small() -> Manifest {
                 place: NodePlace::new(number(3), Slot::new(4).expect("a slot")),
             }],
         },
+        stands_on: Some(0x0A0B),
         pins: vec![ManifestPin {
             id: 6,
             epoch: Epoch::new(30),
@@ -91,6 +92,7 @@ fn a_manifest_gives_back_what_it_was_given() {
             free_map: Vec::new(),
             moved: Vec::new(),
         },
+        stands_on: None,
         pins: Vec::new(),
         files: vec![
             file(FileKind::Log, FileState::Open, 1, 45),
@@ -127,7 +129,10 @@ fn the_bytes_of_a_small_manifest() {
     for count in [1u32, 2, 1, 1, 5] {
         expected.extend_from_slice(&count.to_le_bytes());
     }
+    // The pin of another store that this one stands on.
+    expected.extend_from_slice(&0x0A0Bu64.to_le_bytes());
     assert_eq!(expected.len(), HEAD);
+    assert_eq!(HEAD, 93);
     // The directory page, then the two pages of the free map.
     expected.extend_from_slice(&[77, 0, 0, 4, 78, 0, 0, 4, 5, 0, 0, 8]);
     // The node 12 at page 3, slot 4.
@@ -211,6 +216,14 @@ fn a_manifest_that_is_not_one_is_refused_by_the_writer() {
         body(Fault::File)
     );
     assert_eq!(refused(&|m| m.last_journal = None), body(Fault::File));
+    // A pin with no id, and a store that stands on no pin's id.
+    assert_eq!(refused(&|m| m.pins[0].id = 0), body(Fault::NoPin));
+    assert_eq!(refused(&|m| m.stands_on = Some(0)), body(Fault::NoPin));
+    for stands_on in [None, Some(1), Some(u64::MAX)] {
+        let bytes = refused(&|m| m.stands_on = stands_on).expect("a manifest");
+        let read = Manifest::decode(&bytes).expect("it reads");
+        assert_eq!(read.stands_on, stands_on);
+    }
     // The base goes on in a file that is not listed, or in a header.
     assert_eq!(
         refused(&|m| m.base.log.file = file_id(7)),
