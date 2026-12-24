@@ -12,13 +12,17 @@ defines what the pages share:
 - what reading a page checks, and what it leaves to a whole check (section 5)
 - the errors (section 6)
 
-The pages themselves are in documents of their own:
+The pages themselves, and the files that are no pages, are in documents of
+their own:
 
-| Document | Pages |
+| Document | What it defines |
 | --- | --- |
 | [`v2-spine-page.md`](v2-spine-page.md) | the spine page, which holds the nodes of Merk trees |
 | [`v2-value-page.md`](v2-value-page.md) | the value pages, and the pages of a value that is longer than a page |
+| [`v2-flat-page.md`](v2-flat-page.md) | the leaf and the branch of the flat tree, the keys of its rows, and the rows the store keeps of its own |
 | [`v2-table-page.md`](v2-table-page.md) | the table from page number to place, and its directory |
+| [`v2-log.md`](v2-log.md) | the log: the group of a commit and its entries |
+| [`v2-files.md`](v2-files.md) | the file header, the journal with the records of the write-backs and of the pins, the manifest, and the page of the free map |
 
 The formats of today's store are a different set and do not change:
 [`format.md`](format.md), [`tree-page.md`](tree-page.md),
@@ -31,9 +35,9 @@ fields, no padding for alignment) and the checksum function of its rules C1
 and C2. No page of one store is a page of the other (N4).
 
 The code is `lignin_format::v2`: the numbers in `ids`, the page in `page`,
-the errors in `error`. It encodes, checks and reads bytes, and knows no file,
-no pool of pages, no transaction and no Merk. Section 7 maps each rule to its
-code and its tests.
+the errors in `error`. It encodes, checks and reads bytes, and knows no file
+of a file system, no pool of pages, no transaction and no Merk. Section 7
+maps each rule to its code and its tests.
 
 The layouts of the spine page, the value pages and the pages of a long value
 are open until the store's size and its cold reads are decided. Their
@@ -114,8 +118,8 @@ byte set where another byte follows.
   | 18 | shared value page | `v2-value-page.md` |
   | 19 | page of a long value | `v2-value-page.md` |
   | 20 | index page of a long value | `v2-value-page.md` |
-  | 21 | leaf of flat records | reserved |
-  | 22 | branch of flat records | reserved |
+  | 21 | leaf of the flat tree | `v2-flat-page.md` |
+  | 22 | branch of the flat tree | `v2-flat-page.md` |
   | 23 | table page | `v2-table-page.md` |
   | 24 | directory page of the table | `v2-table-page.md` |
   | 25 | page of the free map | `v2-files.md` |
@@ -138,8 +142,11 @@ byte set where another byte follows.
 
 ## 4. Records in a page
 
-A spine page and a value page hold records of different lengths. Both lay
-them out the same way.
+A spine page, a value page and a page of the flat tree hold records of
+different lengths. All lay them out the same way. A flat page calls its
+records entries, puts its prefix between the header and the directory, and
+keeps the high bits of a directory field for the form of a value
+(`v2-flat-page.md`).
 
 ```
 header | directory, one field a record -->      zeros      <-- records | checksum
@@ -197,8 +204,12 @@ line.
 | `WrongPageKind` | the image is a page of another kind than the reader asked for |
 | `WrongNumber` | the image names another page than the reader asked for (P4) |
 | `Page(fault)` | the header or the layout of the page is not valid |
-| `Record { at, fault }` | the record in the slot `at`, or the entry at the position `at`, is not valid or cannot be written |
+| `Record { at, fault }` | the record in the slot `at`, or the entry of a value page at the position `at`, is not valid or cannot be written |
+| `Entry { at, fault }` | the entry of a flat page at the position `at` is not valid or cannot be written |
 | `PageFull` | a builder was given more than the page holds; the builder is as it was |
+| `Body(fault)` | a record of a file, an entry of the log, or the manifest is not valid (`v2-log.md`, `v2-files.md`) |
+
+The errors of a file's header and of its frames are in `v2-files.md`.
 
 A `Fault` names the rule that was broken. Each page's document names the
 faults of its rules.
@@ -214,6 +225,6 @@ faults of its rules.
 | P1 | `page::verified` | `an_image_that_is_cut_or_too_long_is_refused_by_its_length` |
 | P3 | `page::{seal, verified}` | `a_sealed_image_verifies_at_its_place_and_at_no_other`, `every_flipped_bit_of_an_image_is_refused`, `a_torn_image_is_refused`, `a_place_that_reads_as_zeros_is_no_page_even_where_its_checksum_fits` |
 | P4 | each page's `open` | `a_page_is_refused_at_another_place_under_another_number_or_as_another_kind` and its like in each page's tests |
-| R1 | every reader | the fuzz targets `v2_spine`, `v2_value`, `v2_long`, `v2_table`; `every_target_takes_the_pages_and_what_is_made_of_them` |
+| R1 | every reader | the fuzz targets `v2_spine`, `v2_value`, `v2_long`, `v2_table`, `v2_flat`, `v2_journal`, `v2_manifest`, `v2_log`; `every_target_takes_the_pages_and_what_is_made_of_them`, `every_target_takes_the_files_and_what_is_made_of_them` |
 | R2 | every reader | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |
 | R4, R5 | each page's `check` | the fuzz targets; `no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form` |

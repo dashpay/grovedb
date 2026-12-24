@@ -65,7 +65,8 @@ that holds none.
 0   flags
 1   key length
 2   identity (5 bytes)
-7   key
+7   the length of Merk's record of the node (2 bytes)
+9   key
     forms             1 byte, only in a record whose heights are written out
     left link         where the node has a left child
     right link        where the node has a right child
@@ -169,18 +170,19 @@ in six slots; slot 2 is free.
 
 ```
 0000  10 06 07 00 00 00                  kind 16, 6 slots, page 7
-0006  82 0f 73 0f 00 00 0d 0f dc 0e 64 0e
-                                         records at 3970, 3955, none, 3853, 3804, 3684
-0012  zeros up to 3684
+0006  80 0f 6f 0f 00 00 07 0f d4 0e 5a 0e
+                                         records at 3968, 3951, none, 3847, 3796, 3674
+0012  zeros up to 3674
 ```
 
-Slot 0, at 3970, 122 bytes: a node with a child in this page and one in
+Slot 0, at 3968, 124 bytes: a node with a child in this page and one in
 another, nothing written out, its value hash and its value.
 
 ```
 09                 flags: left link here, right link in another page
 01                 key length
 01 00 00 00 00     identity 1
+98 00              Merk's record of the node has 152 bytes
 6d                 key "m"
 01                 left: slot 1
 00                   heights 0 and 0
@@ -195,25 +197,27 @@ c3 (32 times)      value hash
 ```
 
 Merk's record of this node has 2 + (35 + 1 + 1) + (35 + 4 + 1) + 1 + 64 + 8
-= 152 bytes (R9).
+= 152 bytes (R9), which is what the record stores.
 
-Slot 1, at 3955, 15 bytes: a leaf whose value hash is not kept.
+Slot 1, at 3951, 17 bytes: a leaf whose value hash is not kept.
 
 ```
 20                 flags: the value hash is not kept
 01                 key length
 02 00 00 00 00     identity 2
+4a 00              Merk's record has 74 bytes
 66                 key "f"
 00 04 6c 65 61 66 00   value, 7 bytes
 ```
 
-Slot 3, at 3853, 102 bytes: a host, with its feature and the aggregate of
+Slot 3, at 3847, 104 bytes: a host, with its feature and the aggregate of
 its link written out.
 
 ```
 c2                 flags: left link in another page, written out, a hosting
 04                 key length
 03 00 00 00 00     identity 3
+71 00              Merk's record has 113 bytes
 74 72 65 65        key "tree"
 09 00 00 00 00     left: page 9, slot 0
 04                   heights 1 and 1
@@ -230,13 +234,14 @@ c3 (32 times)      value hash
 04 01 01 72 54 00  value, 6 bytes
 ```
 
-Slot 4, at 3804, 49 bytes: the root of that Merk, with its value in a value
+Slot 4, at 3796, 51 bytes: the root of that Merk, with its value in a value
 page and something below it that no element names.
 
 ```
 90                 flags: the value lies outside, a hosting
 01                 key length
 04 00 00 00 00     identity 4
+6f 01              Merk's record has 367 bytes
 72                 key "r"
 c3 (32 times)      value hash
 80                 hosting: something hangs under the node
@@ -245,12 +250,13 @@ ac 02              and has 300 bytes
 04 0b              its kind: the value's first two bytes
 ```
 
-Slot 5, at 3684, 120 bytes: a record whose heights are written out.
+Slot 5, at 3674, 122 bytes: a record whose heights are written out.
 
 ```
 03                 flags: the heights are written out
 04                 key length
 05 00 00 00 00     identity 5
+8f 00              Merk's record has 143 bytes
 64 65 65 70        key "deep"
 09                 forms: left link here, right link in another page
 01                 left: slot 1
@@ -265,7 +271,7 @@ c3 (32 times)      value hash
                    a value of no byte
 ```
 
-The checksum of the page at its place is `47 4c 37 9c`.
+The checksum of the page at its place is `09 f6 7d 66`.
 
 ## 4. Rules
 
@@ -302,12 +308,21 @@ The checksum of the page at its place is `47 4c 37 9c`.
 - **S10. The value hash is left out only of a record that holds its value.**
   It is left out for an element whose value hash Merk makes from the value
   alone; a reader makes it from the value (R8). Which elements those are is
-  the writer's to know, by the kind of the element.
+  the writer's to know, by the kind of the element. The format compares
+  nothing, and the flag lets any record keep its hash. Whoever takes nodes
+  over from another store compares the value hash of each with the hash of
+  its value and keeps the hash where the two differ. A writer of the store's
+  own commits may rely on the kind of the element, with an assertion where
+  assertions are compiled in.
 - **S11. A hosting is never the zero byte.** It counts 1 to 4 Merks, or it
   is the byte `80` and counts none. A Merk without a root has no flag for
   where the root lies.
 - **S12. Nothing follows the value.** A record whose value lies outside ends
   with the two bytes of the kind.
+- **S13. The length of Merk's record that a record stores is the one its own
+  lengths give** (R9). The builder alone fills the field, from the finished
+  record. A length of 65,535 bytes or more is not stored: the field then
+  holds 65,535.
 
 ## 5. Reading
 
@@ -334,8 +349,10 @@ number.
   With these, Merk's own record of a node is made again byte for byte. A
   test holds that for every kind of element on every `GroveVersion`
   (section 8).
-- **R9. The length of Merk's record is made from the record's own lengths,**
-  with no value page read:
+- **R9. The length of Merk's record is read from the record,** with no
+  value page read and no other field of the record: the two bytes behind
+  the identity. It is what a fetch of the node is charged. The builder makes
+  it from the record's own lengths:
 
   ```
   2 + for each link (35 + the child's key length + the aggregate's length)
@@ -343,14 +360,15 @@ number.
   ```
 
   where an aggregate and a feature that are not written out have one byte.
-  It is what a fetch of the node is charged.
+  A reader makes it the same way where the field holds 65,535 (S13), and
+  reading the whole record holds the stored length to it.
 - **R10. A search goes from a record towards a key by the links that stay
   in the page.** It reads of each record it passes the key and the place of
   the child on the key's side, and ends at the record with the key, at a
   record with no child on that side, or at the place of a child in another
   page. It can show each record it passes to its caller, which a read that
   is charged for every node uses for R9.
-- **R11. The whole check** (R4) holds a page to S1 to S12, P5 and L1 to L4.
+- **R11. The whole check** (R4) holds a page to S1 to S13, P5 and L1 to L4.
   A page that passes it comes out of a builder that is given its nodes as
   the same bytes.
 
@@ -370,6 +388,7 @@ The faults by rule:
 | `ValueHash` | S10 |
 | `Hosting`, `HostedFlags`, `NoGeneration` | 2.5, S11 |
 | `NoIdentity` | N1 |
+| `MerkLength` | S13 |
 | `Order` | a builder was given a slot that is not above the last (W1) |
 
 ## 6. Writing
@@ -382,7 +401,7 @@ A page is written whole by a builder.
   is refused with `PageFull`, and the builder is as it was before. The
   builder says how many bytes a record may have that is given a slot next.
 - **W3. A record of any node fits an empty page.** The longest record has
-  1,319 bytes: a key of 255 bytes, two links to other pages with their
+  1,321 bytes: a key of 255 bytes, two links to other pages with their
   heights written out and aggregates of 255 bytes, a feature of 255 bytes,
   the value hash, four hosted Merks with their roots in other pages, and a
   value of 128 bytes.
@@ -396,7 +415,7 @@ A page is written whole by a builder.
 | --- | --- |
 | Page header | 6 |
 | Slot | 2 |
-| Record without its key, links, value hash, hosting and value | 7 |
+| Record without its key, links, value hash, hosting and value | 9 |
 | Link to a record of the same page | 35, and the aggregate with its length where written out |
 | Link to a record of another page | 39, and the same |
 | Value hash, where kept | 32 |
@@ -405,7 +424,7 @@ A page is written whole by a builder.
 | Value outside the record | 8 for a value of under 16 KiB |
 
 A leaf of a tree that counts nothing, with a key of 32 bytes and a value of
-60 bytes that keeps its value hash, takes 2 + 7 + 32 + 32 + 60 = 133 bytes; a
+60 bytes that keeps its value hash, takes 2 + 9 + 32 + 32 + 60 = 135 bytes; a
 node with two children in the same page takes 70 bytes more. Merk's own
 records of the two have 127 and 263 bytes, since they name the keys of the
 children.
@@ -416,11 +435,11 @@ children.
 | --- | --- | --- |
 | 2.1 to 2.6 | `Node::write`, `SpineRecord` | `the_bytes_of_a_small_page`, `a_record_is_as_long_as_its_fields_say` |
 | S1 to S4 | `SpinePage::check`, `SpineBuilder::{push, finish}` | `a_directory_that_lies_is_refused`, `links_inside_a_page_that_name_no_record_are_found_by_the_whole_check`, `a_search_ends_in_a_page_whose_links_go_round`, `a_page_holds_255_records_and_no_more` |
-| S5 to S12 | `Node::encoded_len`, `SpineRecord::{node, check}` | `each_field_that_is_not_in_its_form_is_refused_by_name`, `a_hosting_byte_that_is_not_in_its_form_is_refused_by_name`, `every_flag_of_a_hosted_merk_comes_back`, `the_builder_refuses_what_is_no_record` |
+| S5 to S13 | `Node::encoded_len`, `SpineRecord::{node, check}` | `each_field_that_is_not_in_its_form_is_refused_by_name`, `a_hosting_byte_that_is_not_in_its_form_is_refused_by_name`, `every_flag_of_a_hosted_merk_comes_back`, `the_builder_refuses_what_is_no_record` |
 | S7 | `Heights::{short, of_short}` | `heights_that_differ_by_at_most_one_are_one_byte`, `heights_that_one_byte_cannot_say_are_written_out_for_the_whole_record` |
 | R6, R7 | `SpinePage::record`, the accessors of `SpineRecord` | `a_record_gives_each_field_where_it_lies`, `a_record_that_is_cut_anywhere_is_refused` |
 | R8 | the readers of the pages | `nothing_is_missing_from_a_record_on_any_grove_version` in `lignin-testkit/tests/v2_record.rs` |
-| R9 | `SpineRecord::{merk_record_len, lengths}` | the same, and `the_length_of_merks_record_holds_at_each_border_of_a_varint` |
+| R9, S13 | `SpineRecord::{merk_record_len, merk_record_len_by_arithmetic, lengths}` | the same, `the_length_of_merks_record_holds_at_each_border_of_a_varint` and `the_length_of_merks_record_is_stored_by_the_builder_and_held_by_the_reader` |
 | R10 | `SpinePage::{find, find_with}` | `a_key_is_found_by_the_links_that_stay_in_the_page`, `a_search_agrees_with_the_keys_in_order` |
 | R11, R1 | `SpinePage::check` | `no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form`, `random_bytes_are_no_page_and_random_records_never_panic`; the fuzz target `v2_spine` |
 | W1 to W4 | `SpineBuilder` | `a_page_gives_back_every_node_it_was_given`, `what_was_read_writes_back_to_the_same_bytes`, `a_full_page_says_so_and_stays_as_it_was`, `a_record_always_fits_an_empty_page` |
