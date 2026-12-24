@@ -56,9 +56,50 @@ use super::{
 };
 use crate::workload::Rng;
 
-/// The bar of a row: the largest ratio to RocksDB that is clearly better.
-/// The rule that holds a row to it is that of `docs/lignindb/scorecard.md`.
-pub const BAR: f64 = 0.90;
+/// What a row is held to, by the rule of `docs/lignindb/scorecard.md`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bar {
+    /// The largest ratio to RocksDB that meets it.
+    pub ratio: f64,
+    /// The most that the upper bound of the ratio's interval and the noise
+    /// floor may come to together.
+    pub upper: f64,
+}
+
+impl Bar {
+    /// Of a point query with a proof.
+    pub const POINT_PROOF: Bar = Bar {
+        ratio: 0.272,
+        upper: 0.326,
+    };
+    /// Of every other read and query, and of the bytes a cold read reads.
+    pub const READ: Bar = Bar {
+        ratio: 0.50,
+        upper: 0.60,
+    };
+    /// Of every other row.
+    pub const OTHER: Bar = Bar {
+        ratio: 1.10,
+        upper: 1.10,
+    };
+
+    /// The bar of the rows of `phase`. The bytes of a cold point query with
+    /// a proof are held to the bar of the reads (`measure`).
+    pub fn of(phase: &str, measure: &str) -> Bar {
+        let point_proof = matches!(
+            read_kind(phase),
+            Some(ReadKind::PointProof | ReadKind::Proof(Shape::Document))
+        );
+        match is_read(phase) {
+            true if point_proof && measure != BYTES_READ => Bar::POINT_PROOF,
+            true => Bar::READ,
+            false => Bar::OTHER,
+        }
+    }
+}
+
+/// The measure of the bytes a cold read reads.
+const BYTES_READ: &str = "bytes read";
 
 /// How far from 1 the whole interval of a control may lie: past it the row
 /// is void in its sitting.
@@ -731,14 +772,12 @@ impl Estimate {
 /// ([`PairedRow::floor`]) is taken off every claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// The interval's upper bound and the floor together are at most
-    /// [`BAR`].
-    Win,
-    /// The two together are below 1, and over the bar.
-    Ahead,
-    /// The interval's lower bound less the floor is above 1.
-    Loss,
-    /// None of these, or too few groups for an interval. This is no win.
+    /// The ratio is at most the bar's, and the interval's upper bound and
+    /// the floor together at most the bar's upper.
+    Met,
+    /// The interval's lower bound less the floor is above the bar's ratio.
+    Missed,
+    /// Neither, or too few groups for an interval. The bar is not met.
     NotResolved,
     /// The whole interval of a control lies more than [`DRIFT`] from 1: a
     /// drift or an effect of the order, and no noise. The row says nothing
@@ -747,15 +786,13 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// Where an interval from `low` to `high` stands with the noise floor
-    /// `floor` taken off every claim.
-    pub fn of(low: f64, high: f64, floor: f64) -> Verdict {
-        if high + floor <= BAR {
-            Verdict::Win
-        } else if high + floor < 1.0 {
-            Verdict::Ahead
-        } else if low - floor > 1.0 {
-            Verdict::Loss
+    /// Where `ratio`, with an interval from `low` to `high`, stands against
+    /// `bar`, with the noise floor `floor` taken off every claim.
+    pub fn of(bar: Bar, ratio: f64, (low, high): (f64, f64), floor: f64) -> Verdict {
+        if ratio <= bar.ratio && high + floor <= bar.upper {
+            Verdict::Met
+        } else if low - floor > bar.ratio {
+            Verdict::Missed
         } else {
             Verdict::NotResolved
         }
@@ -765,9 +802,8 @@ impl Verdict {
 impl std::fmt::Display for Verdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Verdict::Win => "win",
-            Verdict::Ahead => "ahead, not clearly",
-            Verdict::Loss => "loss",
+            Verdict::Met => "met",
+            Verdict::Missed => "missed",
             Verdict::NotResolved => "not resolved",
             Verdict::Void => "void: a control drifted",
         })
@@ -820,15 +856,20 @@ impl PairedRow {
         self.controls[0].reach().max(self.controls[1].reach())
     }
 
-    /// The row against the bar.
+    /// The bar the row is held to.
+    pub fn bar(&self) -> Bar {
+        Bar::of(&self.phase, self.measure)
+    }
+
+    /// The row against its bar.
     pub fn verdict(&self) -> Verdict {
-        let (Estimate { low, high, .. }, floor) = (self.ratio, self.floor());
+        let (Estimate { ratio, low, high }, floor) = (self.ratio, self.floor());
         if self.groups < LEAST_GROUPS {
             Verdict::NotResolved
         } else if self.controls.iter().any(Estimate::drifted) {
             Verdict::Void
         } else {
-            Verdict::of(low, high, floor)
+            Verdict::of(self.bar(), ratio, (low, high), floor)
         }
     }
 }
@@ -896,7 +937,7 @@ pub const MEASURES: &[Measure] = &[
     paired("instructions", |turn| {
         Some(turn.instructions? as f64 / turn.units as f64)
     }),
-    paired("bytes read", |turn| {
+    paired(BYTES_READ, |turn| {
         mean(
             &(turn.cold.as_ref()?.read_bytes.iter())
                 .map(|bytes| *bytes as f64)
@@ -1108,7 +1149,7 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     use std::fmt::Write as _;
     let [first, second] = &sitting.engines;
     let mut out = format!(
-        "{second} over {first}; bar {BAR}, 95% intervals; drop rule {:?}\n",
+        "{second} over {first}; 95% intervals; drop rule {:?}\n",
         sitting.drop_rule
     );
     for phase in &sitting.plan {
@@ -1184,8 +1225,8 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     );
     let _ = writeln!(
         out,
-        "{:<18} {:<25} {:>6} {:>15} {:>15} {:>15} {:>6} {:>7} verdict",
-        "phase", "measure", "ratio", "interval", first, second, "floor", "groups"
+        "{:<18} {:<25} {:>6} {:>15} {:>15} {:>15} {:>6} {:>7} {:>5} verdict",
+        "phase", "measure", "ratio", "interval", first, second, "floor", "groups", "bar"
     );
     let interval = |one: &Estimate| format!("{:.3} to {:.3}", one.low, one.high);
     for phase in &sitting.plan {
@@ -1201,7 +1242,7 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
     for row in sitting.rows().into_iter().filter(|row| shown(row.measure)) {
         let _ = writeln!(
             out,
-            "{:<18} {:<25} {:>6.3} {:>15} {:>15} {:>15} {:>6.3} {:>3} -{:<2} {}",
+            "{:<18} {:<25} {:>6.3} {:>15} {:>15} {:>15} {:>6.3} {:>3} -{:<2} {:>5} {}",
             row.phase,
             row.measure,
             row.ratio.ratio,
@@ -1211,6 +1252,7 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
             row.floor(),
             row.groups,
             row.dropped,
+            row.bar().ratio,
             row.verdict(),
         );
     }
@@ -1267,10 +1309,10 @@ mod tests {
         // Up to 2% a turn, in no step with the order of the turns.
         let small = |turn: usize| 1.0 + Rng::new(turn as u64).below(1_000) as f64 / 50_000.0;
         for (ratio, verdict, printed) in [
-            (0.5, Verdict::Win, "win"),
-            (0.94, Verdict::Ahead, "ahead, not clearly"),
-            (1.0, Verdict::NotResolved, "not resolved"),
-            (2.0, Verdict::Loss, "loss"),
+            (0.5, Verdict::Met, "met"),
+            (1.0, Verdict::Met, "met"),
+            (1.1, Verdict::NotResolved, "not resolved"),
+            (2.0, Verdict::Missed, "missed"),
         ] {
             let row = wall(&sitting(12, ratio, small));
             assert_eq!(row.verdict(), verdict, "{row:?}");
@@ -1278,25 +1320,26 @@ mod tests {
             assert!((row.ratio.ratio / ratio - 1.0).abs() < 0.03, "{row:?}");
         }
         // Every bound of the rule, on each side of it.
-        let of = |low: f64, high: f64, control: (f64, f64)| {
-            let mut row = wall(&sitting(12, 1.0, |_| 1.0));
-            (row.ratio.low, row.ratio.high) = (low, high);
+        let of =
+            |ratio: f64, low: f64, high: f64| Verdict::of(Bar::READ, ratio, (low, high), 0.125);
+        assert_eq!(of(0.5, 0.25, 0.475), Verdict::Met);
+        assert_eq!(of(0.51, 0.25, 0.475), Verdict::NotResolved);
+        assert_eq!(of(0.5, 0.25, 0.48), Verdict::NotResolved);
+        assert_eq!(of(0.75, 0.625, 1.0), Verdict::NotResolved);
+        assert_eq!(of(0.75, 0.65, 1.0), Verdict::Missed);
+        // The bound of a control further from 1 is the floor, on either
+        // side; a quiet control beside 1 is a floor, and one that drifted
+        // voids a row that is met.
+        let of = |control: (f64, f64)| {
+            let mut row = wall(&sitting(12, 0.5, |_| 1.0));
             (row.controls[1].low, row.controls[1].high) = control;
             (row.floor(), row.verdict())
         };
-        let wide = (0.984375, 1.125);
-        assert_eq!(of(0.5, 0.75, wide), (0.125, Verdict::Win));
-        assert_eq!(of(0.5, 0.78, wide), (0.125, Verdict::Ahead));
-        assert_eq!(of(0.5, 0.875, wide), (0.125, Verdict::NotResolved));
-        assert_eq!(of(1.125, 1.5, wide), (0.125, Verdict::NotResolved));
-        assert_eq!(of(1.25, 1.5, wide), (0.125, Verdict::Loss));
-        // The bound further from 1 is the floor, on either side.
-        assert_eq!(of(0.5, 0.75, (0.875, 1.0)), (0.125, Verdict::Win));
-        // A quiet control beside 1 is a floor; one that drifted voids a win.
-        assert_eq!(of(0.62, 0.64, (1.001, 1.011)).1, Verdict::Win);
-        assert_eq!(of(0.62, 0.64, (1.029, 1.05)).1, Verdict::Win);
-        assert_eq!(of(0.62, 0.64, (1.031, 1.05)).1, Verdict::Void);
-        assert_eq!(of(0.62, 0.64, (0.9, 0.969)).1, Verdict::Void);
+        assert_eq!(of((0.984375, 1.125)), (0.125, Verdict::Met));
+        assert_eq!(of((0.875, 1.0)), (0.125, Verdict::Met));
+        assert_eq!(of((1.029, 1.05)).1, Verdict::Met);
+        assert_eq!(of((1.031, 1.05)).1, Verdict::Void);
+        assert_eq!(of((0.9, 0.969)).1, Verdict::Void);
         assert_eq!(Verdict::Void.to_string(), "void: a control drifted");
         // Half the time, and nothing that can be said: too few groups, and
         // controls as wide as the difference.
@@ -1307,6 +1350,22 @@ mod tests {
         assert_eq!(noisy.verdict(), Verdict::NotResolved, "{noisy:?}");
     }
 
+    #[test]
+    fn each_row_is_held_to_the_bar_of_its_kind() {
+        for (phase, measure, bar) in [
+            ("point_query_proof", "instructions", Bar::POINT_PROOF),
+            ("document_proof", "wall median", Bar::POINT_PROOF),
+            ("cold_document_proof", "instructions", Bar::POINT_PROOF),
+            ("cold_document_proof", BYTES_READ, Bar::READ),
+            ("absent_proof", "cycles", Bar::READ),
+            ("point_get", "cycles", Bar::READ),
+            ("create", "cycles", Bar::OTHER),
+            ("churn", "physical bytes", Bar::OTHER),
+        ] {
+            assert_eq!(Bar::of(phase, measure), bar, "{phase} {measure}");
+        }
+    }
+
     /// A load that comes and goes over the sitting multiplies both engines'
     /// turns, and the ratio of turns side by side stays.
     #[test]
@@ -1314,7 +1373,7 @@ mod tests {
         let drift = |turn: usize| 1.0 + turn as f64 / 48.0;
         let row = wall(&sitting(12, 0.8, drift));
         assert!((row.ratio.ratio - 0.8).abs() < 0.01, "{row:?}");
-        assert_eq!(row.verdict(), Verdict::Win);
+        assert_eq!(row.verdict(), Verdict::Met);
     }
 
     /// The controls are swapped in half of the groups of each order, and in

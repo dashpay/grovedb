@@ -10,7 +10,7 @@
 //! that two runs of one engine are apart, as a share of the smaller.
 
 use super::{
-    pair::Verdict,
+    pair::{Bar, Verdict},
     report::{self, Report, Row},
     BenchError,
 };
@@ -29,6 +29,15 @@ pub enum Part {
 }
 
 impl Part {
+    /// The bar of a row of this part: the reads' for the bytes of a cold
+    /// read.
+    fn bar(self) -> Bar {
+        match self {
+            Part::ColdBytes => Bar::READ,
+            _ => Bar::OTHER,
+        }
+    }
+
     fn of(self, row: &Row) -> Option<f64> {
         match self {
             Part::Value => Some(row.value),
@@ -292,9 +301,9 @@ impl Repeated {
         self.apart[0].max(self.apart[1])
     }
 
-    /// The row against the bar.
-    pub fn verdict(&self) -> Verdict {
-        Verdict::of(self.interval.0, self.interval.1, self.floor())
+    /// The row against `bar`.
+    pub fn verdict(&self, bar: Bar) -> Verdict {
+        Verdict::of(bar, self.ratio, self.interval, self.floor())
     }
 }
 
@@ -322,7 +331,7 @@ pub fn table(reports: &[Report], times: bool) -> Result<String, BenchError> {
         runs.push((rocksdb, lignindb));
     }
     let mut out = format!(
-        "lignindb over rocksdb, {} runs, settings {:?}\n{:<32} {:>7} {:>16} {:>13} {:>13} {:>8} {:>8} {:>6} verdict\n",
+        "lignindb over rocksdb, {} runs, settings {:?}\n{:<32} {:>7} {:>16} {:>13} {:>13} {:>8} {:>8} {:>6} {:>5} verdict\n",
         runs.len(),
         first.method.engine_settings,
         "row",
@@ -333,6 +342,7 @@ pub fn table(reports: &[Report], times: bool) -> Result<String, BenchError> {
         "R apart",
         "L apart",
         "floor",
+        "bar",
     );
     for (name, id, phase, part, _) in ROWS.iter().filter(|row| times || !row.4) {
         let of_run = |(rocksdb, lignindb): &(&report::EngineReport, &report::EngineReport)| {
@@ -353,7 +363,7 @@ pub fn table(reports: &[Report], times: bool) -> Result<String, BenchError> {
         };
         let _ = writeln!(
             out,
-            "{name:<32} {:>7.3} {:>16} {:>13.1} {:>13.1} {:>8.4} {:>8.4} {:>6.3} {}",
+            "{name:<32} {:>7.3} {:>16} {:>13.1} {:>13.1} {:>8.4} {:>8.4} {:>6.3} {:>5} {}",
             row.ratio,
             format!("{:.3} to {:.3}", row.interval.0, row.interval.1),
             row.values[0],
@@ -361,7 +371,8 @@ pub fn table(reports: &[Report], times: bool) -> Result<String, BenchError> {
             row.apart[0],
             row.apart[1],
             row.floor(),
-            row.verdict(),
+            part.bar().ratio,
+            row.verdict(part.bar()),
         );
     }
     Ok(out)
@@ -383,7 +394,9 @@ mod tests {
         assert_eq!(row.values, [10.0, 6.0]);
         assert_eq!(row.apart[0], 0.0);
         assert!((row.floor() - 0.4).abs() < 1e-12);
-        assert_eq!(row.verdict(), Verdict::NotResolved);
+        assert_eq!(row.verdict(Bar::READ), Verdict::NotResolved);
+        assert_eq!(row.verdict(Part::Value.bar()), Verdict::NotResolved);
+        assert_eq!(Part::ColdBytes.bar(), Bar::READ);
         assert_eq!(Repeated::of(&[(1.0, 1.0); 2]), None);
         assert_eq!(Repeated::of(&[(0.0, 1.0); 3]), None);
         assert!(student(3) > student(10) && student(40) == student(10));
@@ -410,11 +423,11 @@ mod tests {
             found.unwrap().to_string()
         };
         assert!(
-            line(&quick, "load: bytes logged").ends_with(" win"),
+            line(&quick, "load: bytes logged").ends_with(" 1.1 met"),
             "{quick}"
         );
         assert!(
-            line(&quick, "load: whole block cycles").ends_with(" loss"),
+            line(&quick, "load: whole block cycles").ends_with(" 1.1 missed"),
             "{quick}"
         );
         // Of rows that no run has nothing is said, and of one that only some
@@ -428,7 +441,7 @@ mod tests {
             "{some}"
         );
         assert!(!quick.contains("load: wall"), "{quick}");
-        assert!(line(&table(&runs, true).unwrap(), "load: wall").ends_with(" loss"));
+        assert!(line(&table(&runs, true).unwrap(), "load: wall").ends_with(" missed"));
 
         let says = |runs: &[Report]| table(runs, false).unwrap_err().to_string();
         assert_eq!(says(&[]), "no report");
