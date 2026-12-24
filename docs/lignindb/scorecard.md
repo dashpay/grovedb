@@ -1,6 +1,6 @@
 # The scorecard against RocksDB
 
-LigninDB task PERF-09-F2 ([plan](https://github.com/dashpay/grovedb/issues/1052)): every performance row, LigninDB over RocksDB, like with like, against a bar. It is the ruler of the work on the engine, so it is fixed before that work begins. The first card is the [baseline](#the-baseline) at the end; what stands before it says how a row is measured and judged.
+LigninDB task PERF-09-F2 ([plan](https://github.com/dashpay/grovedb/issues/1052)): every performance row, LigninDB over RocksDB, like with like, against a bar. It is the ruler of the work on the engine, so it is fixed before that work begins. The [queries](#the-queries-scored) and the [baseline](#the-baseline) stand at the end; what stands before them says how a row is measured and judged.
 
 ## How a time row is measured
 
@@ -110,7 +110,7 @@ The runs are refused as repeats where they differ in the workload or the method,
 | beside commits | 6 GiB | 48 of 8 blocks |
 
 - **48 groups** gave RocksDB 11 to 13 groups at each count of files, and the instructions of a row an interval of about 1% either way.
-- **What is judged on time.** The warm queries (the median of the wall time) and the reads beside commits (the median, the 99th percentile, the commit and the whole block), which are sat while no other long run of this project is on the machine. Right after writes, cold and larger than memory are judged on instructions, cycles and bytes; their times are printed. A time that does not resolve is reported as that.
+- **What is judged on time.** The warm queries (the median of the wall time) and the reads beside commits (the median, the 99th percentile, the commit and the whole block), which are to be sat while no other long run of this project is on the machine; [the scored rows](#the-queries-scored) say what was there. Right after writes, cold and larger than memory are judged on instructions, cycles and bytes; their times are printed. A time that does not resolve is reported as that.
 
 **The numbers of the baseline**, as the card sat it on 23 December 2026. Its reads were of the state as it was loaded; `quick` now sits them on the aged state, with 48 groups of each and 6 GiB:
 
@@ -182,6 +182,270 @@ A change can fit the inputs it was made on. So these are named before the tuning
 **The bars were changed after the baseline had been measured.** Until then one rule held for every row, fixed before the first scored sitting: **win** where the upper end plus the floor is at most 0.90, **ahead, not clearly** where the two are below 1.0, **loss** where the lower end less the floor is above 1.0. The aim then became an engine whose reads and queries take half of what RocksDB's take, whose writes may take a little more. The baseline's ratios, intervals and floors are untouched by that, and it gives the verdict of the first rule beside that of the new.
 
 A ratio that was measured under load is not the ratio of an idle machine and need not favour either engine, so the cycles and the instructions of the measuring thread, the load, the pressure and the steal stand beside every time row.
+
+## The queries, scored
+
+Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 threads (x86-64), with the engine of `63b1cd72`, over the two states aged by 2,000,000 steps. LigninDB over RocksDB; the fifth column gives the least and the most of the ratios at 0, 1, 2 and 3 files in level 0, and the ratio is against their mean. The bars are those of [How a row is judged](#how-a-row-is-judged). **178 rows are missed, 29 not resolved, 5 void and 18 met.** Losses first.
+
+**What stood beside the sittings.** The timed ones (warm, beside commits) were to be sat while no other long run of this project was on the machine. **That did not hold:** from about 06:10 to 10:17 UTC runs of another task were there on and off and used one to two CPUs most of that time, some builds and tests of a few minutes came besides, and work of other projects went on all day. The load for a CPU was 0.4 to 6.3 in the turns, and its median over a sitting 0.6 to 2.8. In the half of a sitting's groups with more CPU pressure, at equal counts of files, RocksDB took 14% longer and LigninDB 12%, on average over the sittings. So the ratios of times hold as far as the paired turns can make them hold, and the instructions, which load does not move, stand beside them.
+
+**100 keys beside commits** were sat twice, since rows of the first sitting were not resolved. The two are read as one, by the rule fixed before. No other row was sat again.
+
+**The state larger than memory** has a limit of 512 MiB for each engine. RocksDB's database is 2.21 times that and LigninDB's 1.82 times; by time 3.18 and 3.23 times. Of the limit RocksDB's process held at most 322 to 400 MiB and LigninDB's 281 to 291, and at most 178 to 369 and 211 to 231 MiB of the files were in memory. At 384 MiB RocksDB was killed on the aged state after ten groups, needing up to 398. On the state as loaded it had run there: over 24 groups, with a pool of 192 MiB, a query for one document took 1.57 times RocksDB's instructions and 1.09 times its bytes, and one for an owner's 100 took 1.53 and 0.94 times. Those are no rows.
+
+**In memory** RocksDB's process held at most 322 to 451 MiB besides its files, and LigninDB's 280 to 349 MiB with its pool of 256 in it.
+
+**The CPU of every thread right after writes**, marked †, counts too little for RocksDB in the way the baseline's does. The other sittings have the corrected count.
+
+### Missed
+
+| Row | State | Ratio [interval] | Floor | At the four counts of files | Groups | Bar |
+| --- | --- | --- | --- | --- | --- | --- |
+| an absent key, query: instructions | cold | 8.435 [7.837, 8.821] | 0.030 | 7.21 to 9.32 | 24 | 0.5 |
+| one document, query: instructions | cold | 8.143 [7.688, 8.684] | 0.076 | 7.44 to 9.14 | 24 | 0.5 |
+| a range of 100, query: bytes read | cold | 5.597 [5.422, 5.838] | 0.069 | 5.07 to 6.18 | 24 | 0.5 |
+| one document, query: bytes read | cold | 4.875 [4.610, 5.431] | 0.063 | 3.93 to 6.95 | 24 | 0.5 |
+| an absent key, query: bytes read | cold | 4.663 [4.434, 4.974] | 0.062 | 3.61 to 5.98 | 24 | 0.5 |
+| one document, query with proof: instructions | cold | 2.192 [2.133, 2.267] | 0.028 | 1.90 to 2.60 | 24 | 0.272 |
+| 100 keys, query: instructions | cold | 3.913 [3.858, 3.951] | 0.009 | 3.31 to 4.71 | 24 | 0.5 |
+| a range of 100, query: bytes read | larger than memory | 3.885 [3.790, 4.060] | 0.061 | 3.74 to 4.11 | 48 | 0.5 |
+| an owner's 100, query: instructions | cold | 3.633 [3.593, 3.678] | 0.012 | 3.09 to 4.24 | 24 | 0.5 |
+| a range of 100, query with proof: bytes read | larger than memory | 3.518 [3.368, 3.631] | 0.064 | 3.40 to 3.63 | 48 | 0.5 |
+| a range of 100, query with proof: bytes read | cold | 3.282 [3.175, 3.417] | 0.056 | 3.10 to 3.47 | 24 | 0.5 |
+| a range of 100, query: wall 99th percentile | beside commits | 3.157 [1.870, 4.266] | 0.512 | 2.05 to 4.80 | 48 | 0.5 |
+| 100 keys, query: bytes read | cold | 3.106 [3.082, 3.210] | 0.013 | 2.13 to 5.68 | 24 | 0.5 |
+| an owner's 100, query: bytes read | cold | 3.099 [3.058, 3.189] | 0.014 | 2.14 to 5.60 | 24 | 0.5 |
+| an owner's 100, query with proof: bytes read | cold | 3.041 [2.995, 3.126] | 0.027 | 2.10 to 5.38 | 24 | 0.5 |
+| an owner's 100, query with proof: instructions | cold | 2.771 [2.731, 2.794] | 0.020 | 2.29 to 3.44 | 24 | 0.5 |
+| a range of 100, query: CPU of every thread | warm | 2.568 [2.086, 4.166] | 0.302 | 2.47 to 2.69 | 45, 3 dropped | 0.5 |
+| an owner's 100 by time, query: instructions | cold | 2.519 [2.507, 2.540] | 0.009 | 2.11 to 3.12 | 24 | 0.5 |
+| an absent key, query with proof: instructions | cold | 2.191 [2.103, 2.286] | 0.044 | 1.99 to 2.55 | 24 | 0.5 |
+| an absent key, query with proof: bytes read | cold | 2.157 [2.067, 2.274] | 0.054 | 2.11 to 2.25 | 24 | 0.5 |
+| one document, query with proof: bytes read | cold | 2.151 [2.095, 2.254] | 0.055 | 2.01 to 2.37 | 24 | 0.5 |
+| a range of 100, query: CPU of every thread † | right after writes | 2.134 [1.966, 2.760] | 0.149 | 1.88 to 2.46 | 48 | 0.5 |
+| one document, query: CPU of every thread † | right after writes | 2.101 [1.683, 2.479] | 0.226 | 1.50 to 3.34 | 44, 4 dropped | 0.5 |
+| a range of 100, query: instructions | cold | 2.071 [2.005, 2.114] | 0.025 | 2.00 to 2.18 | 24 | 0.5 |
+| one document, query with proof: CPU of every thread † | right after writes | 1.110 [1.010, 1.349] | 0.220 | 0.95 to 1.36 | 47, 1 dropped | 0.272 |
+| one document, query with proof: cycles | cold | 1.049 [0.917, 1.118] | 0.173 | 0.94 to 1.14 | 24 | 0.272 |
+| an owner's 100 by time, query: bytes read | cold | 1.901 [1.889, 1.934] | 0.009 | 1.34 to 3.27 | 24 | 0.5 |
+| 100 keys, query: cycles | cold | 1.791 [1.579, 1.918] | 0.130 | 1.34 to 2.76 | 24 | 0.5 |
+| a range of 100, query with proof: CPU of every thread | warm | 1.789 [1.178, 2.387] | 0.643 | 1.42 to 2.37 | 47, 1 dropped | 0.5 |
+| one document, query with proof: CPU of every thread | warm | 0.951 [0.837, 1.366] | 0.182 | 0.81 to 1.06 | 48 | 0.272 |
+| one document, query with proof: wall 99th percentile | beside commits | 0.943 [0.659, 1.632] | 0.282 | 0.59 to 1.49 | 48 | 0.272 |
+| an owner's 100 by time, query: bytes read | larger than memory | 1.641 [1.456, 1.764] | 0.021 | 1.36 to 1.85 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: bytes read | cold | 1.641 [1.633, 1.684] | 0.007 | 1.18 to 2.70 | 24 | 0.5 |
+| an owner's 100 by time, query with proof: instructions | cold | 1.618 [1.612, 1.647] | 0.008 | 1.26 to 2.25 | 24 | 0.5 |
+| an owner's 100 by time, query: instructions | right after writes | 1.563 [1.540, 1.576] | 0.086 | 1.29 to 1.97 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: bytes read | larger than memory | 1.551 [1.423, 1.691] | 0.028 | 1.23 to 2.00 | 48 | 0.5 |
+| a range of 100, query: cycles | right after writes | 1.513 [1.444, 1.585] | 0.056 | 1.46 to 1.57 | 48 | 0.5 |
+| an owner's 100 by time, query: instructions | larger than memory | 1.511 [1.492, 1.523] | 0.015 | 1.24 to 1.92 | 48 | 0.5 |
+| an owner's 100 by time, query: whole block wall median | beside commits | 3.273 [2.850, 3.739] | 0.172 | 2.78 to 3.47 | 48 | 1.1 |
+| 100 keys, query with proof: bytes read | cold | 1.468 [1.452, 1.483] | 0.020 | 1.36 to 1.64 | 24 | 0.5 |
+| an owner's 100, query: cycles | cold | 1.466 [1.315, 1.621] | 0.248 | 1.04 to 2.37 | 24 | 0.5 |
+| an owner's 100 by time, query: CPU of every thread | right after writes | 1.441 [1.336, 1.508] | 0.076 | 1.18 to 1.73 | 48 | 0.5 |
+| an owner's 100 by time, query: instructions | beside commits | 1.435 [1.425, 1.444] | 0.004 | 1.19 to 1.82 | 48 | 0.5 |
+| a range of 100, query: wall median | beside commits | 1.429 [1.387, 1.513] | 0.035 | 1.36 to 1.50 | 48 | 0.5 |
+| an owner's 100 by time, query: instructions | warm | 1.425 [1.417, 1.436] | 0.025 | 1.18 to 1.80 | 47, 1 dropped | 0.5 |
+| 100 keys, query: CPU of every thread † | right after writes | 1.420 [1.297, 1.574] | 0.150 | 1.23 to 1.68 | 48 | 0.5 |
+| a range of 100, query: cycles | beside commits | 1.413 [1.384, 1.486] | 0.032 | 1.35 to 1.49 | 48 | 0.5 |
+| one document, query: instructions | right after writes | 1.410 [1.382, 1.434] | 0.058 | 1.21 to 1.70 | 44, 4 dropped | 0.5 |
+| one document, query with proof: instructions | right after writes | 0.758 [0.750, 0.765] | 0.007 | 0.67 to 0.88 | 47, 1 dropped | 0.272 |
+| one document, query with proof: cycles | right after writes | 0.753 [0.721, 0.796] | 0.108 | 0.68 to 0.84 | 47, 1 dropped | 0.272 |
+| an owner's 100 by time, query with proof: whole block wall median | beside commits | 2.979 [2.712, 3.433] | 0.241 | 2.49 to 3.48 | 48 | 1.1 |
+| a range of 100, query: wall median | warm | 1.354 [1.294, 1.414] | 0.053 | 1.24 to 1.45 | 45, 3 dropped | 0.5 |
+| a range of 100, query: cycles | warm | 1.350 [1.271, 1.407] | 0.066 | 1.29 to 1.39 | 45, 3 dropped | 0.5 |
+| an absent key, query: cycles | cold | 1.338 [1.175, 1.454] | 0.139 | 1.25 to 1.55 | 24 | 0.5 |
+| a range of 100, query: instructions | right after writes | 1.337 [1.323, 1.362] | 0.008 | 1.29 to 1.39 | 48 | 0.5 |
+| one document, query with proof: instructions | larger than memory | 0.726 [0.718, 0.735] | 0.015 | 0.65 to 0.85 | 48 | 0.272 |
+| one document, query: instructions | larger than memory | 1.325 [1.266, 1.352] | 0.061 | 1.14 to 1.52 | 48 | 0.5 |
+| an owner's 100 by time, query: wall 99th percentile | beside commits | 1.325 [1.168, 1.664] | 0.192 | 1.20 to 1.41 | 48 | 0.5 |
+| an absent key, query: instructions | right after writes | 1.316 [1.288, 1.338] | 0.054 | 1.13 to 1.60 | 47, 1 dropped | 0.5 |
+| 100 keys, query with proof: instructions | cold | 1.301 [1.289, 1.312] | 0.015 | 1.05 to 1.72 | 24 | 0.5 |
+| 100 keys, query: instructions | larger than memory | 1.300 [1.262, 1.334] | 0.025 | 1.11 to 1.63 | 48 | 0.5 |
+| an owner's 100 by time, query: CPU of every thread | warm | 1.291 [1.231, 1.406] | 0.060 | 1.09 to 1.62 | 47, 1 dropped | 0.5 |
+| an owner's 100, query: CPU of every thread † | right after writes | 1.288 [1.205, 1.425] | 0.139 | 1.05 to 1.55 | 48 | 0.5 |
+| a range of 100, query: instructions | larger than memory | 1.273 [1.261, 1.280] | 0.009 | 1.23 to 1.32 | 48 | 0.5 |
+| an owner's 100, query with proof: cycles | cold | 1.268 [1.086, 1.365] | 0.176 | 0.96 to 1.72 | 24 | 0.5 |
+| a range of 100, query: cycles | cold | 1.260 [1.117, 1.472] | 0.169 | 1.21 to 1.33 | 24 | 0.5 |
+| an owner's 100, query: instructions | larger than memory | 1.257 [1.226, 1.297] | 0.016 | 1.06 to 1.54 | 48 | 0.5 |
+| an owner's 100, query: bytes read | larger than memory | 1.257 [1.170, 1.333] | 0.030 | 1.16 to 1.37 | 48 | 0.5 |
+| 100 keys, query: instructions | right after writes | 1.245 [1.201, 1.275] | 0.115 | 0.99 to 1.59 | 48 | 0.5 |
+| an owner's 100, query with proof: CPU of every thread † | right after writes | 1.232 [1.095, 1.380] | 0.074 | 1.02 to 1.53 | 48 | 0.5 |
+| an owner's 100, query: instructions | right after writes | 1.218 [1.197, 1.258] | 0.084 | 1.03 to 1.51 | 48 | 0.5 |
+| a range of 100, query: instructions | warm | 1.209 [1.204, 1.221] | 0.008 | 1.17 to 1.25 | 45, 3 dropped | 0.5 |
+| an absent key, query: instructions | larger than memory | 1.199 [1.159, 1.235] | 0.034 | 0.98 to 1.48 | 48 | 0.5 |
+| 100 keys, query: bytes read | larger than memory | 1.197 [1.112, 1.259] | 0.056 | 1.13 to 1.24 | 48 | 0.5 |
+| one document, query with proof: cycles | warm | 0.650 [0.631, 0.691] | 0.068 | 0.61 to 0.73 | 48 | 0.272 |
+| a range of 100, query: instructions | beside commits | 1.190 [1.186, 1.196] | 0.013 | 1.16 to 1.23 | 48 | 0.5 |
+| one document, query: cycles | cold | 1.187 [1.021, 1.314] | 0.184 | 1.02 to 1.36 | 24 | 0.5 |
+| an owner's 100, query with proof: bytes read | larger than memory | 1.187 [1.113, 1.239] | 0.021 | 1.08 to 1.31 | 48 | 0.5 |
+| one document, query with proof: instructions | warm | 0.645 [0.638, 0.649] | 0.006 | 0.57 to 0.75 | 48 | 0.272 |
+| one document, query: cycles | right after writes | 1.182 [1.140, 1.241] | 0.075 | 1.06 to 1.33 | 44, 4 dropped | 0.5 |
+| one document, query: bytes read | larger than memory | 1.181 [1.122, 1.275] | 0.065 | 0.96 to 1.31 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: CPU of every thread | right after writes | 1.179 [1.101, 1.238] | 0.107 | 0.88 to 1.47 | 48 | 0.5 |
+| an owner's 100 by time, query: cycles | right after writes | 1.168 [1.108, 1.228] | 0.069 | 0.92 to 1.40 | 48 | 0.5 |
+| one document, query: CPU of every thread | warm | 1.159 [1.001, 1.650] | 0.206 | 0.95 to 1.68 | 47, 1 dropped | 0.5 |
+| one document, query with proof: cycles | beside commits | 0.630 [0.619, 0.644] | 0.038 | 0.56 to 0.71 | 48 | 0.272 |
+| one document, query with proof: wall median | warm | 0.626 [0.588, 0.651] | 0.048 | 0.56 to 0.72 | 48 | 0.272 |
+| an owner's 100 by time, query with proof: CPU of every thread | warm | 1.142 [1.070, 1.212] | 0.123 | 0.91 to 1.46 | 48 | 0.5 |
+| a range of 100, query: cycles | larger than memory | 1.140 [0.979, 1.236] | 0.148 | 1.00 to 1.37 | 48 | 0.5 |
+| one document, query with proof: wall median | beside commits | 0.619 [0.605, 0.639] | 0.020 | 0.55 to 0.71 | 48 | 0.272 |
+| one document, query with proof: instructions | beside commits | 0.616 [0.609, 0.623] | 0.006 | 0.55 to 0.72 | 48 | 0.272 |
+| an owner's 100 by time, query: wall median | beside commits | 1.117 [1.079, 1.233] | 0.050 | 0.94 to 1.41 | 48 | 0.5 |
+| 100 keys, query: cycles | right after writes | 1.098 [1.047, 1.174] | 0.124 | 0.90 to 1.38 | 48 | 0.5 |
+| an absent key, query: cycles | right after writes | 1.097 [0.984, 1.157] | 0.090 | 1.03 to 1.19 | 47, 1 dropped | 0.5 |
+| an owner's 100 by time, query: wall median | warm | 1.087 [0.992, 1.185] | 0.067 | 0.87 to 1.38 | 47, 1 dropped | 0.5 |
+| an owner's 100 by time, query: cycles | beside commits | 1.086 [1.059, 1.132] | 0.043 | 0.88 to 1.40 | 48 | 0.5 |
+| an absent key, query with proof: cycles | cold | 1.081 [0.998, 1.158] | 0.092 | 0.95 to 1.22 | 24 | 0.5 |
+| an absent key, query with proof: CPU of every thread † | right after writes | 1.074 [0.946, 1.488] | 0.179 | 0.98 to 1.16 | 48 | 0.5 |
+| an owner's 100 by time, query: cycles | warm | 1.045 [1.021, 1.117] | 0.073 | 0.83 to 1.34 | 47, 1 dropped | 0.5 |
+| an owner's 100, query: cycles | right after writes | 1.035 [0.972, 1.117] | 0.136 | 0.84 to 1.28 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: instructions | right after writes | 1.033 [1.029, 1.040] | 0.064 | 0.81 to 1.42 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: instructions | beside commits | 1.009 [1.005, 1.015] | 0.003 | 0.80 to 1.38 | 48 | 0.5 |
+| an owner's 100, query: CPU of every thread | warm | 1.008 [0.909, 1.189] | 0.153 | 0.92 to 1.21 | 45, 3 dropped | 0.5 |
+| an owner's 100 by time, query with proof: instructions | larger than memory | 1.005 [0.999, 1.012] | 0.013 | 0.79 to 1.37 | 48 | 0.5 |
+| 100 keys, query: CPU of every thread | warm | 0.992 [0.921, 1.189] | 0.106 | 0.78 to 1.24 | 47, 1 dropped | 0.5 |
+| an owner's 100, query with proof: instructions | larger than memory | 0.990 [0.976, 1.004] | 0.020 | 0.81 to 1.25 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: instructions | warm | 0.989 [0.982, 0.993] | 0.004 | 0.78 to 1.36 | 48 | 0.5 |
+| an owner's 100, query with proof: CPU of every thread | warm | 0.985 [0.871, 1.170] | 0.166 | 0.93 to 1.04 | 48 | 0.5 |
+| an owner's 100, query with proof: cycles | right after writes | 0.974 [0.888, 1.057] | 0.074 | 0.78 to 1.22 | 48 | 0.5 |
+| an owner's 100, query with proof: instructions | right after writes | 0.954 [0.930, 0.975] | 0.073 | 0.81 to 1.23 | 48 | 0.5 |
+| 100 keys, query with proof: cycles | cold | 0.940 [0.882, 1.032] | 0.106 | 0.87 to 1.08 | 24 | 0.5 |
+| 100 keys, query: wall 99th percentile | beside commits | 0.930 [0.820, 1.031] | 0.176 | 0.83 to 1.03 | 96 | 0.5 |
+| an absent key, query: CPU of every thread | warm | 0.928 [0.839, 1.369] | 0.107 | 0.69 to 1.28 | 45, 3 dropped | 0.5 |
+| an owner's 100 by time, query with proof: cycles | right after writes | 0.922 [0.874, 0.975] | 0.118 | 0.72 to 1.12 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: wall median | warm | 0.905 [0.858, 0.961] | 0.080 | 0.75 to 1.24 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: wall median | beside commits | 0.899 [0.877, 0.994] | 0.052 | 0.74 to 1.15 | 48 | 0.5 |
+| a range of 100, query with proof: CPU of every thread † | right after writes | 0.895 [0.803, 1.040] | 0.245 | 0.74 to 1.10 | 47, 1 dropped | 0.5 |
+| an absent key, query with proof: CPU of every thread | warm | 0.890 [0.743, 1.134] | 0.224 | 0.69 to 1.10 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: cycles | warm | 0.888 [0.850, 0.937] | 0.097 | 0.74 to 1.16 | 48 | 0.5 |
+| a range of 100, query with proof: cycles | cold | 0.888 [0.818, 1.016] | 0.120 | 0.80 to 1.01 | 24 | 0.5 |
+| 100 keys, query with proof: CPU of every thread † | right after writes | 0.880 [0.808, 0.954] | 0.097 | 0.77 to 1.00 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: cycles | beside commits | 0.877 [0.853, 0.909] | 0.057 | 0.70 to 1.18 | 48 | 0.5 |
+| one document, query with proof: bytes read | larger than memory | 0.835 [0.772, 0.892] | 0.081 | 0.72 to 0.95 | 48 | 0.5 |
+| an owner's 100, query: cycles | beside commits | 0.819 [0.791, 0.853] | 0.076 | 0.68 to 1.07 | 48 | 0.5 |
+| an owner's 100, query: wall median | beside commits | 0.810 [0.782, 0.862] | 0.107 | 0.67 to 1.06 | 48 | 0.5 |
+| an owner's 100, query: instructions | beside commits | 0.809 [0.801, 0.814] | 0.011 | 0.69 to 0.98 | 48 | 0.5 |
+| an owner's 100, query: instructions | warm | 0.807 [0.799, 0.817] | 0.020 | 0.69 to 0.99 | 45, 3 dropped | 0.5 |
+| one document, query with proof: whole block wall median | beside commits | 1.756 [1.585, 1.920] | 0.184 | 1.69 to 1.89 | 48 | 1.1 |
+| one document, query: cycles | warm | 0.788 [0.753, 0.829] | 0.047 | 0.65 to 1.06 | 47, 1 dropped | 0.5 |
+| an owner's 100 by time, query with proof: cycles | cold | 0.780 [0.730, 0.838] | 0.158 | 0.55 to 1.07 | 24 | 0.5 |
+| 100 keys, query with proof: whole block wall median | beside commits | 1.706 [1.509, 1.906] | 0.094 | 1.54 to 2.03 | 96 | 1.1 |
+| one document, query: instructions | warm | 0.773 [0.765, 0.783] | 0.019 | 0.64 to 0.96 | 47, 1 dropped | 0.5 |
+| an owner's 100, query: cycles | larger than memory | 0.773 [0.706, 0.851] | 0.083 | 0.65 to 0.90 | 48 | 0.5 |
+| 100 keys, query: instructions | warm | 0.773 [0.758, 0.781] | 0.030 | 0.65 to 0.97 | 47, 1 dropped | 0.5 |
+| one document, query: wall 99th percentile | beside commits | 0.772 [0.680, 0.863] | 0.125 | 0.64 to 0.89 | 47, 1 dropped | 0.5 |
+| 100 keys, query: cycles | larger than memory | 0.771 [0.710, 0.870] | 0.129 | 0.64 to 0.93 | 48 | 0.5 |
+| 100 keys, query with proof: bytes read | larger than memory | 0.765 [0.718, 0.816] | 0.046 | 0.73 to 0.79 | 48 | 0.5 |
+| 100 keys, query: cycles | beside commits | 0.764 [0.743, 0.788] | 0.040 | 0.65 to 0.96 | 96 | 0.5 |
+| a range of 100, query with proof: whole block wall median | beside commits | 1.665 [1.454, 1.956] | 0.294 | 1.37 to 2.05 | 48 | 1.1 |
+| 100 keys, query: wall median | beside commits | 0.750 [0.724, 0.785] | 0.038 | 0.64 to 0.96 | 96 | 0.5 |
+| 100 keys, query: wall median | warm | 0.746 [0.710, 0.780] | 0.040 | 0.60 to 0.96 | 47, 1 dropped | 0.5 |
+| an owner's 100 by time, query: commit wall median | beside commits | 1.635 [1.411, 1.907] | 0.170 | 1.42 to 2.01 | 48 | 1.1 |
+| 100 keys, query: cycles | warm | 0.742 [0.708, 0.774] | 0.035 | 0.60 to 0.95 | 47, 1 dropped | 0.5 |
+| 100 keys, query: whole block wall median | beside commits | 1.622 [1.402, 1.760] | 0.084 | 1.35 to 1.84 | 96 | 1.1 |
+| an absent key, query with proof: whole block wall median | beside commits | 1.609 [1.404, 1.751] | 0.153 | 1.48 to 1.81 | 48 | 1.1 |
+| a range of 100, query: whole block wall median | beside commits | 1.606 [1.336, 1.972] | 0.099 | 1.10 to 2.20 | 48 | 1.1 |
+| an owner's 100, query: cycles | warm | 0.724 [0.696, 0.754] | 0.049 | 0.59 to 0.92 | 45, 3 dropped | 0.5 |
+| an owner's 100, query with proof: cycles | larger than memory | 0.722 [0.661, 0.773] | 0.131 | 0.55 to 0.88 | 48 | 0.5 |
+| an owner's 100, query: wall median | warm | 0.719 [0.672, 0.851] | 0.068 | 0.58 to 0.94 | 45, 3 dropped | 0.5 |
+| an absent key, query: instructions | warm | 0.719 [0.710, 0.728] | 0.025 | 0.61 to 0.89 | 45, 3 dropped | 0.5 |
+| an absent key, query with proof: instructions | right after writes | 0.711 [0.705, 0.716] | 0.008 | 0.62 to 0.84 | 48 | 0.5 |
+| an owner's 100 by time, query: cycles | larger than memory | 0.708 [0.662, 0.774] | 0.120 | 0.59 to 0.79 | 48 | 0.5 |
+| an owner's 100, query with proof: cycles | beside commits | 0.707 [0.674, 0.743] | 0.081 | 0.58 to 0.91 | 48 | 0.5 |
+| one document, query: whole block wall median | beside commits | 1.552 [1.447, 1.643] | 0.101 | 1.50 to 1.58 | 47, 1 dropped | 1.1 |
+| an owner's 100, query with proof: wall median | beside commits | 0.703 [0.654, 0.743] | 0.072 | 0.57 to 0.92 | 48 | 0.5 |
+| 100 keys, query: instructions | beside commits | 0.697 [0.692, 0.703] | 0.024 | 0.58 to 0.87 | 96 | 0.5 |
+| an owner's 100, query: whole block wall median | beside commits | 1.523 [1.318, 1.668] | 0.101 | 1.35 to 1.78 | 48 | 1.1 |
+| an owner's 100 by time, query with proof: commit wall median | beside commits | 1.512 [1.331, 1.824] | 0.176 | 1.33 to 1.70 | 48 | 1.1 |
+| one document, query: cycles | beside commits | 0.684 [0.667, 0.710] | 0.030 | 0.57 to 0.86 | 47, 1 dropped | 0.5 |
+| an absent key, query with proof: instructions | larger than memory | 0.681 [0.674, 0.693] | 0.015 | 0.60 to 0.80 | 48 | 0.5 |
+| an absent key, query with proof: cycles | right after writes | 0.680 [0.646, 0.738] | 0.096 | 0.59 to 0.85 | 48 | 0.5 |
+| an absent key, query: bytes read | larger than memory | 0.678 [0.633, 0.733] | 0.081 | 0.58 to 0.75 | 48 | 0.5 |
+| one document, query: wall median | beside commits | 0.677 [0.658, 0.692] | 0.026 | 0.56 to 0.86 | 47, 1 dropped | 0.5 |
+| a range of 100, query with proof: instructions | cold | 0.676 [0.665, 0.691] | 0.022 | 0.51 to 0.96 | 24 | 0.5 |
+| an owner's 100, query with proof: whole block wall median | beside commits | 1.472 [1.258, 1.702] | 0.107 | 1.38 to 1.53 | 48 | 1.1 |
+| an absent key, query: cycles | warm | 0.667 [0.642, 0.681] | 0.054 | 0.53 to 0.82 | 45, 3 dropped | 0.5 |
+| an owner's 100, query with proof: instructions | warm | 0.644 [0.639, 0.650] | 0.015 | 0.53 to 0.81 | 48 | 0.5 |
+| one document, query: wall median | warm | 0.643 [0.617, 0.675] | 0.046 | 0.53 to 0.86 | 47, 1 dropped | 0.5 |
+| an owner's 100, query with proof: cycles | warm | 0.640 [0.618, 0.673] | 0.081 | 0.55 to 0.81 | 48 | 0.5 |
+| 100 keys, query with proof: instructions | larger than memory | 0.639 [0.625, 0.649] | 0.018 | 0.52 to 0.82 | 48 | 0.5 |
+| an owner's 100, query with proof: instructions | beside commits | 0.637 [0.632, 0.643] | 0.011 | 0.52 to 0.81 | 48 | 0.5 |
+| 100 keys, query with proof: instructions | right after writes | 0.637 [0.628, 0.652] | 0.034 | 0.52 to 0.82 | 48 | 0.5 |
+| 100 keys, query with proof: cycles | larger than memory | 0.633 [0.588, 0.675] | 0.072 | 0.61 to 0.69 | 48 | 0.5 |
+| one document, query: instructions | beside commits | 0.616 [0.609, 0.620] | 0.006 | 0.52 to 0.75 | 47, 1 dropped | 0.5 |
+| an absent key, query with proof: instructions | warm | 0.612 [0.608, 0.619] | 0.005 | 0.54 to 0.72 | 48 | 0.5 |
+| an absent key, query with proof: cycles | warm | 0.593 [0.544, 0.636] | 0.036 | 0.52 to 0.76 | 48 | 0.5 |
+| an absent key, query with proof: instructions | beside commits | 0.579 [0.572, 0.585] | 0.005 | 0.51 to 0.68 | 48 | 0.5 |
+| an absent key, query: instructions | beside commits | 0.573 [0.566, 0.579] | 0.005 | 0.48 to 0.69 | 48 | 0.5 |
+| the state by time, aged: size on disk | warm | 1.241 [1.232, 1.256] | 0.000 | 1.21 to 1.28 | 47, 1 dropped | 1.1 |
+
+### Not resolved, and void
+
+| Row | State | Ratio [interval] | Floor | At the four counts of files | Groups | Bar |
+| --- | --- | --- | --- | --- | --- | --- |
+| 100 keys, query with proof: CPU of every thread | warm | 0.873 [0.810, 1.106] | 0.441 | 0.71 to 1.11 | 47, 1 dropped | 0.5 |
+| an absent key, query with proof: wall 99th percentile | beside commits | 0.826 [0.566, 1.450] | 0.207 | 0.41 to 1.40 | 48 | 0.5 |
+| an owner's 100, query: wall 99th percentile | beside commits | 0.794 [0.728, 0.916] | 0.383 | 0.74 to 0.98 | 48 | 0.5 |
+| an owner's 100, query with proof: wall 99th percentile | beside commits | 0.778 [0.628, 0.951] | 0.238 | 0.57 to 1.05 | 48 | 0.5 |
+| one document, query: cycles | larger than memory | 0.731 [0.677, 0.838] | 0.199 | 0.62 to 0.83 | 48 | 0.5 |
+| a range of 100, query with proof: wall 99th percentile | beside commits | 0.717 [0.514, 0.847] | 0.301 | 0.42 to 1.30 | 48 | 0.5 |
+| 100 keys, query with proof: cycles | right after writes | 0.654 [0.610, 0.706] | 0.116 | 0.57 to 0.73 | 48 | 0.5 |
+| 100 keys, query with proof: wall 99th percentile | beside commits | 0.648 [0.534, 0.713] | 0.158 | 0.55 to 0.74 | 96 | 0.5 |
+| an owner's 100, query with proof: wall median | warm | 0.639 [0.568, 0.689] | 0.099 | 0.53 to 0.87 | 48 | 0.5 |
+| a range of 100, query with proof: cycles | larger than memory | 0.639 [0.573, 0.707] | 0.147 | 0.54 to 0.82 | 48 | 0.5 |
+| an owner's 100 by time, query with proof: cycles | larger than memory | 0.633 [0.573, 0.678] | 0.135 | 0.55 to 0.77 | 48 | 0.5 |
+| an absent key, query: wall 99th percentile | beside commits | 0.620 [0.544, 0.680] | 0.207 | 0.43 to 0.97 | 48 | 0.5 |
+| a range of 100, query with proof: cycles | right after writes | 0.555 [0.508, 0.607] | 0.162 | 0.50 to 0.70 | 47, 1 dropped | 0.5 |
+| 100 keys, query with proof: cycles | warm | 0.552 [0.510, 0.597] | 0.121 | 0.47 to 0.65 | 47, 1 dropped | 0.5 |
+| an absent key, query with proof: wall median | warm | 0.551 [0.503, 0.595] | 0.026 | 0.47 to 0.73 | 48 | 0.5 |
+| an absent key, query with proof: cycles | beside commits | 0.551 [0.533, 0.561] | 0.045 | 0.49 to 0.65 | 48 | 0.5 |
+| an absent key, query with proof: bytes read | larger than memory | 0.549 [0.508, 0.613] | 0.108 | 0.42 to 0.61 | 48 | 0.5 |
+| an absent key, query: cycles | larger than memory | 0.547 [0.493, 0.593] | 0.109 | 0.45 to 0.68 | 48 | 0.5 |
+| an absent key, query: wall median | warm | 0.545 [0.526, 0.563] | 0.050 | 0.42 to 0.67 | 45, 3 dropped | 0.5 |
+| an absent key, query with proof: wall median | beside commits | 0.541 [0.525, 0.554] | 0.036 | 0.47 to 0.64 | 48 | 0.5 |
+| an absent key, query: cycles | beside commits | 0.535 [0.524, 0.556] | 0.052 | 0.43 to 0.69 | 48 | 0.5 |
+| 100 keys, query with proof: wall median | warm | 0.534 [0.487, 0.657] | 0.115 | 0.45 to 0.67 | 47, 1 dropped | 0.5 |
+| an absent key, query: wall median | beside commits | 0.533 [0.522, 0.549] | 0.045 | 0.42 to 0.67 | 48 | 0.5 |
+| 100 keys, query with proof: wall median | beside commits | 0.508 [0.471, 0.525] | 0.058 | 0.44 to 0.61 | 96 | 0.5 |
+| a range of 100, query with proof: cycles | beside commits | 0.505 [0.487, 0.517] | 0.046 | 0.41 to 0.68 | 48 | 0.5 |
+| 100 keys, query with proof: instructions | warm | 0.504 [0.498, 0.512] | 0.013 | 0.42 to 0.64 | 47, 1 dropped | 0.5 |
+| 100 keys, query with proof: cycles | beside commits | 0.503 [0.473, 0.517] | 0.053 | 0.44 to 0.59 | 96 | 0.5 |
+| a range of 100, query with proof: cycles | warm | 0.483 [0.462, 0.509] | 0.097 | 0.38 to 0.67 | 47, 1 dropped | 0.5 |
+| an absent key, query with proof: cycles | larger than memory | 0.404 [0.369, 0.450] | 0.184 | 0.36 to 0.44 | 48 | 0.5 |
+
+A control drifted by more than 0.03 in these, so they say nothing:
+
+| Row | State | Ratio [interval] | Floor | At the four counts of files | Groups | Bar |
+| --- | --- | --- | --- | --- | --- | --- |
+| an absent key, query: CPU of every thread † | right after writes | 1.565 [1.358, 1.820] | 0.115 | 1.30 to 1.82 | 47, 1 dropped | 0.5 |
+| an owner's 100 by time, query with proof: wall 99th percentile | beside commits | 1.164 [0.968, 1.476] | 0.534 | 0.78 to 1.68 | 48 | 0.5 |
+| one document, query with proof: cycles | larger than memory | 0.523 [0.488, 0.575] | 0.187 | 0.48 to 0.60 | 48 | 0.272 |
+| an owner's 100 by time, query: cycles | cold | 0.906 [0.831, 0.962] | 0.173 | 0.70 to 1.27 | 24 | 0.5 |
+| an absent key, query: whole block wall median | beside commits | 1.668 [1.493, 1.807] | 0.153 | 1.50 to 1.75 | 48 | 1.1 |
+
+### Met
+
+| Row | State | Ratio [interval] | Floor | At the four counts of files | Groups | Bar |
+| --- | --- | --- | --- | --- | --- | --- |
+| a range of 100, query with proof: wall median | beside commits | 0.497 [0.481, 0.508] | 0.025 | 0.40 to 0.68 | 48 | 0.5 |
+| 100 keys, query with proof: instructions | beside commits | 0.482 [0.476, 0.489] | 0.010 | 0.40 to 0.63 | 96 | 0.5 |
+| a range of 100, query with proof: wall median | warm | 0.457 [0.432, 0.491] | 0.092 | 0.36 to 0.64 | 47, 1 dropped | 0.5 |
+| a range of 100, query with proof: instructions | right after writes | 0.415 [0.412, 0.418] | 0.006 | 0.32 to 0.59 | 47, 1 dropped | 0.5 |
+| a range of 100, query with proof: instructions | larger than memory | 0.406 [0.403, 0.410] | 0.013 | 0.31 to 0.57 | 48 | 0.5 |
+| the reference state, aged: size on disk | warm | 0.876 [0.867, 0.883] | 0.000 | 0.85 to 0.90 | 47, 1 dropped | 1.1 |
+| a range of 100, query with proof: instructions | beside commits | 0.394 [0.391, 0.397] | 0.006 | 0.30 to 0.56 | 48 | 0.5 |
+| a range of 100, query with proof: instructions | warm | 0.393 [0.391, 0.396] | 0.008 | 0.30 to 0.56 | 47, 1 dropped | 0.5 |
+| one document, query with proof: commit wall median | beside commits | 0.548 [0.474, 0.649] | 0.320 | 0.44 to 0.62 | 48 | 1.1 |
+| an absent key, query: commit wall median | beside commits | 0.471 [0.396, 0.538] | 0.259 | 0.39 to 0.54 | 48 | 1.1 |
+| an owner's 100, query with proof: commit wall median | beside commits | 0.467 [0.383, 0.518] | 0.132 | 0.43 to 0.55 | 48 | 1.1 |
+| 100 keys, query with proof: commit wall median | beside commits | 0.459 [0.403, 0.504] | 0.112 | 0.40 to 0.50 | 96 | 1.1 |
+| a range of 100, query with proof: commit wall median | beside commits | 0.455 [0.358, 0.592] | 0.280 | 0.31 to 0.64 | 48 | 1.1 |
+| one document, query: commit wall median | beside commits | 0.453 [0.387, 0.517] | 0.171 | 0.39 to 0.56 | 47, 1 dropped | 1.1 |
+| an owner's 100, query: commit wall median | beside commits | 0.427 [0.356, 0.459] | 0.099 | 0.38 to 0.53 | 48 | 1.1 |
+| 100 keys, query: commit wall median | beside commits | 0.427 [0.376, 0.474] | 0.148 | 0.32 to 0.51 | 96 | 1.1 |
+| an absent key, query with proof: commit wall median | beside commits | 0.413 [0.365, 0.487] | 0.306 | 0.34 to 0.48 | 48 | 1.1 |
+| a range of 100, query: commit wall median | beside commits | 0.411 [0.348, 0.519] | 0.183 | 0.33 to 0.52 | 48 | 1.1 |
 
 ## The baseline
 
