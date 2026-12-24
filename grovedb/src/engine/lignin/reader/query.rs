@@ -88,6 +88,15 @@ struct Row {
 /// they are not, it reads each row at the move that comes to it, as the
 /// cursor of Merk's path does. Either way the rows are read in one walk
 /// of the Merk's keys, which is begun when the cursor is made.
+///
+/// A row is read whole, its key and its record together. The cursor of
+/// Merk's path on this engine reads the key at the move and builds the
+/// record at the first call for its value after the move. Where the
+/// reads are not of one state, a write of the row between that move and
+/// that call, through another handle of the same transaction, shows
+/// there as a key from before the write with a record from after it,
+/// and here as the row at the move. No read of GroveDB writes between
+/// the two.
 struct Rows<L: Lower> {
     keys: L::Keys,
     place: CursorPlace,
