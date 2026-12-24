@@ -202,6 +202,7 @@ Tests that promise "this path allocates nothing" measure it at the allocator. Ea
 | `lignin-format/tests/delta_alloc.rs` | `reading_a_run_allocates_nothing` |
 | `lignin-format/tests/flat_page_alloc.rs` | `reading_a_leaf_does_not_allocate` |
 | `lignin-format/tests/tree_page_alloc.rs` | `reading_a_tree_page_allocates_nothing` |
+| `lignin-format/tests/v2_alloc.rs` | `reading_a_page_of_the_new_store_allocates_nothing` |
 | `lignin-format/tests/wal_alloc.rs` | `reading_a_log_file_allocates_nothing` |
 | `lignin-store/tests/cache_alloc.rs` | `the_read_path_allocates_nothing` |
 | `lignin-store/tests/load_alloc.rs` | `a_load_with_grown_buffers_allocates_nothing` |
