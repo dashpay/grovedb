@@ -985,6 +985,9 @@ enum Bill {
     Mismatched,
     /// A put that was paid for before.
     Prepaid,
+    /// A cost that is marked as paid for before and says that its value
+    /// added and replaced bytes all the same.
+    PrepaidGiven(u32, u32),
 }
 
 /// What a put of `node` is to pay for its value: what the storage layer
@@ -1047,6 +1050,10 @@ fn billed(node: &TreeNode, bill: Bill) -> Option<NodeWriteCost> {
             ..Default::default()
         },
         Bill::Prepaid => KeyValueStorageCost::prepaid(),
+        Bill::PrepaidGiven(added, replaced) => KeyValueStorageCost {
+            value_storage_cost: value(added, replaced, Freed::Nothing),
+            ..KeyValueStorageCost::prepaid()
+        },
     };
     Some(NodeWriteCost {
         feature: node
@@ -1766,6 +1773,480 @@ fn every_operation_of_the_store_costs_what_it_costs_on_rocksdb() {
         assert_eq!(not_taken.1, Ended::Failed("storage"));
         assert!(not_taken.0.seek_count >= 4, "{not_taken:?}");
         assert_eq!(not_taken.0.storage_cost, StorageCost::default());
+    }
+}
+
+/// Plays `operations` on deferred handles of RocksDB that stage into one
+/// batch, which is then applied. Each script is an operation of its own:
+/// the batch is told of the boundary between two of them, or, with
+/// `merged`, each after the first is staged into a batch of its own that
+/// is merged into the first as a later operation.
+fn in_operations_on_rocks(
+    rocks: &TempStorage,
+    transaction: &Tx<'_>,
+    operations: &[Script],
+    merged: bool,
+) -> Act {
+    let batch = StorageBatch::new();
+    let mut steps = Vec::new();
+    for (n, script) in operations.iter().enumerate() {
+        let apart = merged && n > 0;
+        let other = StorageBatch::new();
+        if !apart && n > 0 {
+            batch.next_operation();
+        }
+        let into = if apart { &other } else { &batch };
+        let open = |prefix| {
+            rocks
+                .get_transactional_storage_context_by_subtree_prefix(
+                    prefix,
+                    Some(into),
+                    transaction,
+                )
+                .unwrap()
+        };
+        steps.extend(run_script(open, script));
+        if apart {
+            batch.merge_overwriting(other);
+        }
+    }
+    let applied = rocks.commit_multi_context_batch(batch, Some(transaction));
+    let ended = outcome(applied.value.map_err(Error::StorageError), |()| Ended::Done);
+    (steps, Some((applied.cost, ended)))
+}
+
+/// [`in_operations_on_rocks`] on LigninDB.
+fn in_operations_on_lignin(
+    writer: &LigninWriter<'_, '_>,
+    operations: &[Script],
+    merged: bool,
+) -> Act {
+    let batch = LigninBatch::new();
+    let mut steps = Vec::new();
+    for (n, script) in operations.iter().enumerate() {
+        let apart = merged && n > 0;
+        let other = LigninBatch::new();
+        if !apart && n > 0 {
+            batch.next_operation();
+        }
+        let into = if apart { &other } else { &batch };
+        let open =
+            |prefix| LigninNodeStore::deferred(writer, LigninSubtree::alone(prefix), Some(into));
+        let reader = |prefix| LigninNodeStore::deferred(writer, LigninSubtree::alone(prefix), None);
+        steps.extend(run_script_on_lignin(open, reader, script));
+        if apart {
+            batch.merge_overwriting(other);
+        }
+    }
+    let applied = batch.apply(writer);
+    let ended = outcome(applied.value, |_| Ended::Done);
+    (steps, Some((applied.cost, ended)))
+}
+
+/// What the application of the batch of `act` cost and ended in.
+fn applied_of(act: &Act) -> (OperationCost, Ended) {
+    act.1.clone().expect("the act applied a batch")
+}
+
+/// The rule of `cost-model.md` CH2 by what is charged: a batch is charged
+/// for the call that stands for each key, and a cost that came with a
+/// call which does not stand is neither added nor checked. Each case is
+/// a batch of calls on one key and a batch of the call that stands alone,
+/// on a key of the same length in another subtree: the two are charged
+/// the same, on each engine, and the engines charge alike.
+#[test]
+fn a_batch_is_charged_for_the_call_that_stands_for_each_key() {
+    let aux = |n: u8, value_len: usize, cost| {
+        let put = Change::PutAux(b"k".to_vec(), vec![n; value_len], cost);
+        step(n, Step::Commit(vec![put]))
+    };
+    let no_aux = |n: u8, cost| {
+        step(
+            n,
+            Step::Commit(vec![Change::DeleteAux(b"k".to_vec(), cost)]),
+        )
+    };
+    // A cost of an aux record that does not match it: the record is
+    // checked against what the cost says was added and replaced (K3).
+    let mismatched = |value_len: u32| {
+        Some(KeyValueStorageCost {
+            value_storage_cost: StorageCost {
+                added_bytes: value_len + 9,
+                ..Default::default()
+            },
+            needs_value_verification: true,
+            ..Default::default()
+        })
+    };
+    let freed_a = freeing(Freed::Plain(34), Freed::Plain(9));
+    let freed_b = freeing(Freed::Sectioned(2, 34), Freed::Plain(70));
+    let q = plain(b"q", 50);
+    let q_again = plain(b"q", 70);
+
+    // Each case: the operations of the batch, and the call that stands,
+    // in a batch of its own.
+    struct Case {
+        name: &'static str,
+        operations: Vec<Script>,
+        stands: Script,
+    }
+    let case = |name, operations: Vec<Script>, stands: (Prefix, Step)| Case {
+        name,
+        operations,
+        stands: vec![stands],
+    };
+    let cases = |m: u8| {
+        // `m` and `m + 1` hold the batch of calls, `m + 100` and
+        // `m + 101` the call that stands.
+        let s = m + 100;
+        vec![
+            case(
+                "a mismatched put of a node, and a put after it in the same operation",
+                vec![vec![
+                    put_lone(m, &q, NodeChange::ValueWritten, Bill::Mismatched),
+                    put_lone(m, &q_again, NodeChange::ValueWritten, Bill::New),
+                ]],
+                put_lone(s, &q_again, NodeChange::ValueWritten, Bill::New),
+            ),
+            case(
+                "a mismatched put of a record, and a put after it in the same operation",
+                vec![vec![aux(m, 30, mismatched(30)), aux(m, 44, None)]],
+                aux(s, 44, None),
+            ),
+            case(
+                "a put, and a removal after it in the same operation",
+                vec![vec![aux(m + 1, 30, None), no_aux(m + 1, freed_a.clone())]],
+                aux(s + 1, 30, None),
+            ),
+            case(
+                "a removal, and a put after it in the same operation",
+                vec![vec![no_aux(m + 2, freed_a.clone()), aux(m + 2, 30, None)]],
+                aux(s + 2, 30, None),
+            ),
+            case(
+                "a mismatched put, and a removal in a later operation",
+                vec![
+                    vec![aux(m + 3, 30, mismatched(30))],
+                    vec![no_aux(m + 3, freed_a.clone())],
+                ],
+                no_aux(s + 3, freed_a.clone()),
+            ),
+            case(
+                "a put, and a removal with no cost in a later operation",
+                vec![vec![aux(m + 4, 30, None)], vec![no_aux(m + 4, None)]],
+                no_aux(s + 4, None),
+            ),
+            case(
+                "a removal, and a put in a later operation",
+                vec![
+                    vec![no_aux(m + 5, freed_a.clone())],
+                    vec![aux(m + 5, 30, None)],
+                ],
+                aux(s + 5, 30, None),
+            ),
+            case(
+                "a removal, and a removal with another cost in a later operation",
+                vec![
+                    vec![no_aux(m + 6, freed_a.clone())],
+                    vec![no_aux(m + 6, freed_b.clone())],
+                ],
+                no_aux(s + 6, freed_b.clone()),
+            ),
+            case(
+                "a put, and a mismatched put in a later operation, and a put after that",
+                vec![
+                    vec![aux(m + 7, 30, None)],
+                    vec![aux(m + 7, 31, mismatched(31)), aux(m + 7, 32, None)],
+                ],
+                aux(s + 7, 32, None),
+            ),
+        ]
+    };
+    for arithmetic in [0, 1] {
+        let _arithmetic = use_basic_sectioned_removal_addition_version(arithmetic);
+        for merged in [false, true] {
+            let rocks = TempStorage::new();
+            let transaction = rocks.start_transaction();
+            let lignin = Lignin::new();
+            let begun = lignin.path().begin();
+            let writer = LigninWriter::new(begun.scope().unwrap());
+            // Each case has ten subtrees of its own for its calls, and
+            // ten for the call that stands.
+            for (index, m) in (0..cases(0).len()).zip((0u8..).step_by(10)) {
+                let case = &cases(m)[index];
+                let told = format!("{}, merged {merged}, arithmetic {arithmetic}", case.name);
+                let on_rocks =
+                    in_operations_on_rocks(&rocks, &transaction, &case.operations, merged);
+                let on_lignin = in_operations_on_lignin(&writer, &case.operations, merged);
+                assert_eq!(on_lignin, on_rocks, "{told}");
+                assert_eq!(applied_of(&on_rocks).1, Ended::Done, "{told}");
+                let alone = [case.stands.clone()];
+                let stands_on_rocks = in_operations_on_rocks(&rocks, &transaction, &alone, false);
+                let stands_on_lignin = in_operations_on_lignin(&writer, &alone, false);
+                assert_eq!(stands_on_lignin, stands_on_rocks, "{told}");
+                assert_eq!(
+                    applied_of(&on_rocks),
+                    applied_of(&stands_on_rocks),
+                    "{told}"
+                );
+                assert_ne!(applied_of(&on_rocks).0, OperationCost::default(), "{told}");
+            }
+            writer.into_scope().merge();
+            assert!(matches!(lignin.commit(&begun), Outcome::Committed(_)));
+        }
+    }
+    // The case that tells a cost that is not checked from one that is: the
+    // mismatched put alone refuses its batch, on each engine.
+    let rocks = TempStorage::new();
+    let transaction = rocks.start_transaction();
+    let lignin = Lignin::new();
+    let begun = lignin.path().begin();
+    let writer = LigninWriter::new(begun.scope().unwrap());
+    let alone = [vec![aux(1, 30, mismatched(30))]];
+    let on_rocks = in_operations_on_rocks(&rocks, &transaction, &alone, false);
+    assert_eq!(in_operations_on_lignin(&writer, &alone, false), on_rocks);
+    assert_eq!(
+        applied_of(&on_rocks),
+        (OperationCost::with_seek_count(1), Ended::Failed("cost"))
+    );
+}
+
+/// `cost-model.md` CH3, a prepaid put: its seek is not charged, and the
+/// bytes its cost names are, on each engine.
+#[test]
+fn a_prepaid_put_of_a_batch_is_charged_no_seek_and_the_bytes_its_cost_names() {
+    let rocks = TempStorage::new();
+    let transaction = rocks.start_transaction();
+    let lignin = Lignin::new();
+    let begun = lignin.path().begin();
+    let writer = LigninWriter::new(begun.scope().unwrap());
+    let node = plain(b"p", 30);
+    let stored = |replaced_bytes| OperationCost {
+        storage_cost: StorageCost {
+            replaced_bytes,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (n, bill, expected) in [
+        (1, Bill::Prepaid, stored(0)),
+        (2, Bill::PrepaidGiven(0, 9), stored(9)),
+    ] {
+        let batch = [vec![put_lone(n, &node, NodeChange::ValueWritten, bill)]];
+        let on_rocks = in_operations_on_rocks(&rocks, &transaction, &batch, false);
+        assert_eq!(in_operations_on_lignin(&writer, &batch, false), on_rocks);
+        assert_eq!(applied_of(&on_rocks), (expected, Ended::Done), "{bill:?}");
+    }
+}
+
+/// `cost-model.md` CH3 and `transactions.md` RD10: a removal that came
+/// with no cost is charged from the record that the committed state holds
+/// when its batch is settled, not when the removal was staged. Another
+/// transaction commits a longer record between the two.
+#[test]
+fn a_removal_with_no_cost_is_charged_from_what_is_committed_when_its_batch_is_settled() {
+    use integer_encoding::VarInt;
+
+    let short = plain(b"a", 40);
+    let long = plain(b"a", 900);
+    let first = vec![put_lone(10, &short, NodeChange::ValueWritten, Bill::New)];
+    let rewrite = vec![put_lone(
+        10,
+        &long,
+        NodeChange::ValueWritten,
+        Bill::Replaced,
+    )];
+    let removal = delete_lone(10, &short, None);
+
+    let rocks = TempStorage::new();
+    let setup = rocks.start_transaction();
+    deferred_on_rocks(&rocks, &setup, &first);
+    rocks.commit_transaction(setup).unwrap().unwrap();
+    let transaction = rocks.start_transaction();
+    let batch = StorageBatch::new();
+    let staged_on_rocks = {
+        let handle = rocks
+            .get_transactional_storage_context_by_subtree_prefix(at(10), Some(&batch), &transaction)
+            .unwrap();
+        run_step(&handle, &removal.1)
+    };
+    let beside = rocks.start_transaction();
+    deferred_on_rocks(&rocks, &beside, &rewrite);
+    rocks.commit_transaction(beside).unwrap().unwrap();
+    let applied = rocks.commit_multi_context_batch(batch, Some(&transaction));
+    let on_rocks = (
+        applied.cost,
+        applied.value.map_err(|error| error.to_string()),
+    );
+
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let commit = |script: &Script| {
+        let begun = path.begin();
+        let writer = LigninWriter::new(begun.scope().unwrap());
+        assert_eq!(
+            applied_of(&deferred_on_lignin(&writer, script)).1,
+            Ended::Done
+        );
+        writer.into_scope().merge();
+        assert!(matches!(lignin.commit(&begun), Outcome::Committed(_)));
+    };
+    commit(&first);
+    let begun = path.begin();
+    let writer = LigninWriter::new(begun.scope().unwrap());
+    let batch = LigninBatch::new();
+    let staged_on_lignin = {
+        let subtree = LigninSubtree::alone(at(10));
+        let handle = LigninNodeStore::deferred(&writer, subtree, Some(&batch));
+        run_step(&handle, &removal.1)
+    };
+    commit(&rewrite);
+    let applied = batch.apply(&writer);
+    let on_lignin = (
+        applied.cost,
+        applied.value.map(|_| ()).map_err(|error| error.to_string()),
+    );
+
+    assert_eq!(staged_on_lignin, staged_on_rocks);
+    assert_eq!(
+        staged_on_rocks,
+        (OperationCost::default(), Ended::Committed { refused: 0 })
+    );
+    assert_eq!(on_lignin, on_rocks);
+    // Two seeks, the record that was committed in between loaded, and the
+    // stored key and that record removed, each with its varint (D2).
+    let committed = long.node().encode().len();
+    assert!(committed > short.node().encode().len() + 800);
+    let removed = 33 + committed + 1 + committed.required_space();
+    let expected = OperationCost {
+        seek_count: 2,
+        storage_loaded_bytes: committed as u64,
+        storage_cost: StorageCost {
+            removed_bytes: StorageRemovedBytes::BasicStorageRemoval(removed as u32),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(on_rocks, (expected, Ok(())));
+}
+
+/// `cost-model.md` CH5 and CH6: batches that are settled apart, for one
+/// application. Each settle charges what its batch owes at once and keeps
+/// the storage cost back; the application charges what was kept back of
+/// both, added in the order of the settles, if the transaction takes the
+/// writes, and nothing if it does not.
+#[test]
+fn batches_that_are_settled_apart_are_charged_at_each_settle_and_when_they_are_taken() {
+    let aux = |n: u8, key: &[u8], cost| {
+        let put = Change::PutAux(key.to_vec(), vec![n; 30], cost);
+        step(n, Step::Commit(vec![put]))
+    };
+    let no_aux = |n: u8, key: &[u8], cost| {
+        step(n, Step::Commit(vec![Change::DeleteAux(key.to_vec(), cost)]))
+    };
+    for arithmetic in [0, 1] {
+        let _arithmetic = use_basic_sectioned_removal_addition_version(arithmetic);
+        for taken in [true, false] {
+            // A batch that names a subtree which was never entered is not
+            // taken on LigninDB, and none is by a transaction of RocksDB
+            // that only reads.
+            let (a, b) = if taken { (1, 2) } else { (250, 251) };
+            // The first batch frees plain bytes, and the second bytes of
+            // the owner that the first arithmetic drops where they join
+            // plain ones: what the application charges says in which
+            // order the two were added.
+            let first = vec![
+                aux(a, b"put", None),
+                no_aux(a, b"gone", freeing(Freed::Plain(34), Freed::Plain(9))),
+            ];
+            let second = vec![
+                no_aux(b, b"gone", freeing(Freed::Sectioned(0, 60), Freed::Nothing)),
+                no_aux(b, b"never there", None),
+            ];
+
+            let rocks = TempStorage::new();
+            let transaction = match taken {
+                true => rocks.start_transaction(),
+                false => rocks.start_snapshot_read_transaction(),
+            };
+            let staged = |script: &Script| {
+                let batch = StorageBatch::new();
+                let open = |prefix| {
+                    rocks
+                        .get_transactional_storage_context_by_subtree_prefix(
+                            prefix,
+                            Some(&batch),
+                            &transaction,
+                        )
+                        .unwrap()
+                };
+                run_script(open, script);
+                batch
+            };
+            let built = rocks.build_write_batch(staged(&first));
+            let (mut write_batch, kept_back_first) = built.value.expect("the first is settled");
+            let continued = rocks.continue_write_batch(&mut write_batch, staged(&second));
+            let kept_back_second = continued.value.expect("the second is settled");
+            let mut pending = kept_back_first.clone();
+            pending += kept_back_second.clone();
+            let written =
+                rocks.commit_db_write_batch(write_batch, pending.clone(), Some(&transaction));
+            let on_rocks = (
+                [built.cost, continued.cost],
+                [kept_back_first, kept_back_second.clone()],
+                written.cost,
+                written.value.is_ok(),
+            );
+
+            // Batches that were settled apart are applied through the
+            // transaction, which makes one scope for all of them.
+            let lignin = Lignin::new();
+            let begun = lignin.path().begin();
+            let staged = |script: &Script| {
+                let batch = LigninBatch::new();
+                let open = |prefix| {
+                    LigninNodeStore::deferred(&begun, LigninSubtree::alone(prefix), Some(&batch))
+                };
+                let reader =
+                    |prefix| LigninNodeStore::deferred(&begun, LigninSubtree::alone(prefix), None);
+                run_script_on_lignin(open, reader, script);
+                batch
+            };
+            let one = staged(&first).settle(&begun);
+            let settled_one = one.value.expect("the first is settled");
+            let two = staged(&second).settle(&begun);
+            let settled_two = two.value.expect("the second is settled");
+            let kept_back = [
+                settled_one.pending_cost().clone(),
+                settled_two.pending_cost().clone(),
+            ];
+            let applied = LigninSettled::apply(vec![settled_one, settled_two], &begun, &[]);
+            let on_lignin = (
+                [one.cost, two.cost],
+                kept_back,
+                applied.cost,
+                applied.value.is_ok(),
+            );
+
+            let told = format!("arithmetic {arithmetic}, taken {taken}");
+            assert_eq!(on_lignin, on_rocks, "{told}");
+            let ([at_once_first, at_once_second], _, at_the_application, was_taken) = on_rocks;
+            assert_eq!(was_taken, taken, "{told}");
+            // At once: a seek for each put and each removal with a cost,
+            // two for the removal with none, and no storage cost.
+            assert_eq!(at_once_first, OperationCost::with_seek_count(2), "{told}");
+            assert_eq!(at_once_second, OperationCost::with_seek_count(3), "{told}");
+            match taken {
+                true => assert_eq!(at_the_application, pending, "{told}"),
+                false => assert_eq!(at_the_application, OperationCost::default(), "{told}"),
+            }
+            // Added in the other order, the two are another sum under the
+            // first arithmetic.
+            let mut in_the_other_order = kept_back_second;
+            in_the_other_order += on_rocks.1[0].clone();
+            assert_eq!(pending == in_the_other_order, arithmetic == 1, "{told}");
+            assert!(pending.storage_cost.added_bytes > 60, "{pending:?}");
+        }
     }
 }
 
