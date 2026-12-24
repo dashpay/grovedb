@@ -8,6 +8,7 @@
 
 pub mod error;
 pub mod file;
+pub mod flat;
 pub mod free;
 pub mod ids;
 pub mod journal;
@@ -22,6 +23,7 @@ pub mod value;
 
 pub use error::{Error, Fault};
 pub use file::{FileHeader, FileKind, FORMAT_VERSION};
+pub use flat::{FlatBranch, FlatBranchBuilder, FlatEntry, FlatLeaf, FlatLeafBuilder};
 pub use free::{FreeMapBuilder, FreeMapPage, FREE_MAP_PLACES};
 pub use ids::{Counter, Epoch, Generation, Identity, NodePlace, PageNumber, Place, Slot};
 pub use list::{Adopted, List, Moved, PagePlace};

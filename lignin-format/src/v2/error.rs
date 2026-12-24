@@ -63,6 +63,13 @@ pub enum Error {
         /// What is wrong with it.
         fault: Fault,
     },
+    /// An entry of a flat page is not valid, or cannot be encoded.
+    Entry {
+        /// The entry's position in its page.
+        at: u16,
+        /// What is wrong with it.
+        fault: Fault,
+    },
     /// The page has no room for what was given to its builder. Nothing was
     /// added.
     PageFull,
@@ -177,7 +184,8 @@ pub enum Fault {
     /// The list of a long value's pages is empty, or does not agree with
     /// the value's length.
     LongList,
-    /// The level of an index page is neither 1 nor 2.
+    /// The level of an index page is neither 1 nor 2, or a flat page's
+    /// level is not its kind's: zero in a leaf, one or more in a branch.
     Level,
     /// A place field that names no file or no index in its file.
     Place,
@@ -212,6 +220,9 @@ pub enum Fault {
     MerkLength,
     /// A field that names a pin holds zero, which is no pin's id.
     NoPin,
+    /// A key that a builder of a flat page was given does not begin with
+    /// the page's prefix.
+    Prefix,
 }
 
 impl fmt::Display for Error {
@@ -236,6 +247,7 @@ impl fmt::Display for Error {
             }
             Self::Page(fault) => write!(f, "page: {fault}"),
             Self::Record { at, fault } => write!(f, "record {at}: {fault}"),
+            Self::Entry { at, fault } => write!(f, "entry {at}: {fault}"),
             Self::PageFull => write!(f, "the page has no room for it"),
             Self::Body(fault) => write!(f, "record: {fault}"),
             Self::Frame(error) => write!(f, "{error}"),
@@ -283,7 +295,7 @@ impl fmt::Display for Fault {
             Self::Varint => "a length is not in its shortest form or over 32 bits",
             Self::KeyLength => "a key longer than its length field counts",
             Self::LongList => "the list of a long value's pages does not fit its length",
-            Self::Level => "the level of an index page is neither 1 nor 2",
+            Self::Level => "the level is none that the page's kind has",
             Self::Place => "a place field names no file or no index",
             Self::SelfLink => "a page names itself as its neighbour",
             Self::Cycle => "the links of the page lead back to a record already passed",
@@ -297,6 +309,7 @@ impl fmt::Display for Fault {
             Self::EntryOrder => "an entry of a group stands where it may not",
             Self::MerkLength => "the stored length of Merk's record is not the record's own",
             Self::NoPin => "a pin field holds no pin's id",
+            Self::Prefix => "a key does not begin with its page's prefix",
         })
     }
 }
@@ -311,7 +324,7 @@ mod tests {
         FormatError,
     };
 
-    const FAULTS: [Fault; 39] = [
+    const FAULTS: [Fault; 40] = [
         Fault::Empty,
         Fault::TooMany,
         Fault::Reserved,
@@ -351,6 +364,7 @@ mod tests {
         Fault::EntryOrder,
         Fault::MerkLength,
         Fault::NoPin,
+        Fault::Prefix,
     ];
 
     /// The position of a fault in [`FAULTS`]: a fault that is added has to
@@ -396,6 +410,7 @@ mod tests {
             Fault::EntryOrder => 36,
             Fault::MerkLength => 37,
             Fault::NoPin => 38,
+            Fault::Prefix => 39,
         }
     }
 
@@ -414,6 +429,7 @@ mod tests {
             // A fault of a page and a fault of a record say which it is.
             let of_page = Error::Page(fault).to_string();
             let of_record = Error::Record { at: 9, fault }.to_string();
+            let of_entry = Error::Entry { at: 300, fault }.to_string();
             let of_body = Error::Body(fault).to_string();
             one_line(&of_page);
             one_line(&of_record);
@@ -421,6 +437,9 @@ mod tests {
             assert!(of_page.contains(&fault.to_string()));
             assert!(of_record.contains(&fault.to_string()) && of_record.contains('9'));
             assert!(of_body.contains(&fault.to_string()));
+            one_line(&of_entry);
+            assert!(of_entry.contains(&fault.to_string()) && of_entry.contains("300"));
+            assert_ne!(of_entry, of_record);
             assert_ne!(of_page, of_record);
             assert_ne!(of_page, of_body);
         }

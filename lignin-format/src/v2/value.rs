@@ -43,7 +43,8 @@ const ENTRY_HEAD: usize = Identity::ENCODED_LEN + 1;
 /// value's length and the count of the list.
 const LONG_HEAD: usize = 4 + 2;
 
-/// A value in a value page, or what of it lies there.
+/// A value in a value page or in a leaf of the flat tree, or what of it
+/// lies there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryValue<'a> {
     /// The whole value.
