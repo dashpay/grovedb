@@ -19,13 +19,19 @@
 //! the layers after it prove. The other proves queries over rows that the
 //! reader leaves to Merk's path, and holds that it left them.
 //!
-//! A last test proves where a proof ends before it has a layer to show:
-//! below more layers than a proof may have, and in a grove whose root
-//! tree was emptied.
+//! A test proves where a proof ends before it has a layer to show: below
+//! more layers than a proof may have, and in a grove whose root tree was
+//! emptied.
+//!
+//! A last test proves aggregates over a range, in a grove that is
+//! written for it ([`summed`]): a count, a sum and both, in a tree of
+//! each type whose hashes hold an aggregate and of three types whose
+//! hashes hold none, with elements and with none, as the query's own
+//! tree and below a layer of keys.
 
 use std::collections::BTreeMap;
 
-use grovedb_merk::proofs::Query;
+use grovedb_merk::proofs::{query::QueryItem, Query};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::{add, queries::path_query, Grove, Lignin, Random};
@@ -449,4 +455,221 @@ fn proofs_that_end_before_their_layers() {
         let rules: Vec<(&str, u64)> = counts.passed.into_iter().collect();
         assert_eq!(rules, [(no_node, 1)], "grove version {}", number + 1);
     }
+}
+
+/// The trees of [`summed`], by the name each is under: of each type
+/// whose hashes hold an aggregate, and of three types whose hashes hold
+/// none. With each, whether its elements are sums.
+fn summed_trees() -> [(&'static str, Element, bool); 9] {
+    [
+        ("pc", Element::empty_provable_count_tree(), false),
+        ("pcs", Element::empty_provable_count_sum_tree(), true),
+        ("ps", Element::empty_provable_sum_tree(), true),
+        ("pbs", Element::empty_provable_big_sum_tree(), true),
+        (
+            "pcps",
+            Element::empty_provable_count_provable_sum_tree(),
+            true,
+        ),
+        (
+            "pcpbs",
+            Element::empty_provable_count_provable_big_sum_tree(),
+            true,
+        ),
+        ("n", Element::empty_tree(), false),
+        ("c", Element::empty_count_tree(), false),
+        ("s", Element::empty_sum_tree(), true),
+    ]
+}
+
+/// A grove for proofs of aggregates. Under `g` it has, for each tree
+/// `t` of [`summed_trees`] that the grove version takes: `t` with the
+/// nine elements `k1` to `k9`, `t0` with none, the plain tree `wt`
+/// whose three trees of that type have five elements (`x`), none (`y`)
+/// and two (`z`), and the plain tree `vt` whose plain trees `p` and `q`
+/// each hold a tree of that type under `m`, with three elements and with
+/// none. The elements of a tree that sums are sums, some below nothing,
+/// but every fourth, which is an item.
+///
+/// It answers the grove and the names of the trees it holds.
+fn summed(v: &GroveVersion) -> (Lignin, tempfile::TempDir, Vec<&'static str>) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
+    let taken = |path: &[&str], key: &str, element: Element| {
+        let path: Vec<&[u8]> = path.iter().map(|segment| segment.as_bytes()).collect();
+        let inserted = db.insert(path.as_slice(), key.as_bytes(), element, None, None, v);
+        inserted.unwrap().is_ok()
+    };
+    let insert = |path: &[&str], key: &str, element: Element| {
+        assert!(taken(path, key, element), "an insert of {key} at {path:?}");
+    };
+    let fill = |path: &[&str], elements: i64, sums: bool| {
+        for n in 1..=elements {
+            let element = match sums && n % 4 != 0 {
+                true => Element::new_sum_item(n * 37 - 150),
+                false => Element::new_item(vec![n as u8; 3]),
+            };
+            insert(path, &format!("k{n}"), element);
+        }
+    };
+    insert(&[], "g", Element::empty_tree());
+    let mut held = Vec::new();
+    for (name, tree, sums) in summed_trees() {
+        if !taken(&["g"], name, tree.clone()) {
+            continue;
+        }
+        held.push(name);
+        fill(&["g", name], 9, sums);
+        insert(&["g"], &format!("{name}0"), tree.clone());
+        let hosts = format!("w{name}");
+        insert(&["g"], &hosts, Element::empty_tree());
+        for (key, elements) in [("x", 5), ("y", 0), ("z", 2)] {
+            insert(&["g", &hosts], key, tree.clone());
+            fill(&["g", &hosts, key], elements, sums);
+        }
+        let hosts = format!("v{name}");
+        insert(&["g"], &hosts, Element::empty_tree());
+        for (key, elements) in [("p", 3), ("q", 0)] {
+            insert(&["g", &hosts], key, Element::empty_tree());
+            insert(&["g", &hosts, key], "m", tree.clone());
+            fill(&["g", &hosts, key, "m"], elements, sums);
+        }
+    }
+    (db, dir, held)
+}
+
+/// The proof of an aggregate over a range is the proof of Merk's path,
+/// at its cost: of a count, of a sum and of both, over ranges that hold
+/// some keys of the tree, all and none, in each tree of [`summed`], as
+/// the query's own tree with elements and with none, and below a layer
+/// that asks for a range of all its keys or for two of them, in both
+/// orders and under a limit, with a path between that layer and the
+/// aggregate's and with none. Where Merk's path ends in an error the
+/// error and its cost are equal: a tree that does not bear the
+/// aggregate, a range that an aggregate does not take, and every such
+/// query on a grove version whose proofs are of version 0.
+///
+/// The reader makes every proof that is made, and passes on by one rule
+/// alone: an aggregate that Merk makes no proof of.
+#[test]
+fn the_reader_proves_an_aggregate_over_a_range_as_merk_does() {
+    let key = |name: &str| name.as_bytes().to_vec();
+    let ranges = [
+        QueryItem::Range(key("k3")..key("k7")),
+        QueryItem::RangeInclusive(key("k2")..=key("k2")),
+        QueryItem::RangeFrom(key("k5")..),
+        QueryItem::RangeTo(..key("k4")),
+        QueryItem::RangeToInclusive(..=key("k1")),
+        QueryItem::RangeAfter(key("k9")..),
+        QueryItem::RangeAfterTo(key("k1")..key("k8")),
+        QueryItem::RangeAfterToInclusive(key("k0")..=key("k99")),
+        QueryItem::Range(key("k55")..key("k66")),
+        QueryItem::RangeFull(..),
+        QueryItem::Key(key("k4")),
+    ];
+    let allowed = ["an aggregate over a range that Merk makes no proof of"];
+    // How many proofs of a count, of a sum and of both were made on the
+    // last grove version, as the query's own tree and below a layer.
+    let mut made_last = [[0usize; 2]; 3];
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        let (db, _dir, held) = summed(v);
+        let engine = db.engine();
+        let before = engine.reader_counts();
+        let (mut asked, mut made) = (0, [[0usize; 2]; 3]);
+        let mut round = 0usize;
+        let mut prove = |path_query: &PathQuery, aggregate: usize, below: usize| {
+            round += 1;
+            let options = match round % 3 {
+                0 => None,
+                1 => Some(ProveOptions {
+                    decrease_limit_on_empty_sub_query_result: false,
+                }),
+                _ => Some(ProveOptions::default()),
+            };
+            let proved = proved_both_ways(&db, path_query, options, v);
+            asked += 1;
+            made[aggregate][below] += usize::from(!proved.starts_with("Err("));
+        };
+        for name in &held {
+            for range in &ranges {
+                for aggregate in 0..3 {
+                    for tree in [name.to_string(), format!("{name}0")] {
+                        let path = vec![key("g"), key(&tree)];
+                        let range = range.clone();
+                        let path_query = match aggregate {
+                            0 => PathQuery::new_aggregate_count_on_range(path, range),
+                            1 => PathQuery::new_aggregate_sum_on_range(path, range),
+                            _ => PathQuery::new_aggregate_count_and_sum_on_range(path, range),
+                        };
+                        prove(&path_query, aggregate, 0);
+                    }
+                    for (two, left_to_right, limit, by_a_path) in [
+                        (false, true, None, false),
+                        (false, false, None, false),
+                        (true, true, None, false),
+                        (false, true, Some(2), false),
+                        (false, true, None, true),
+                        (false, false, Some(1), true),
+                    ] {
+                        let range = range.clone();
+                        let below = match aggregate {
+                            0 => Query::new_aggregate_count_on_range(range),
+                            1 => Query::new_aggregate_sum_on_range(range),
+                            _ => Query::new_aggregate_count_and_sum_on_range(range),
+                        };
+                        let mut keys = Query::new_with_direction(left_to_right);
+                        match two {
+                            true => {
+                                keys.insert_key(key("y"));
+                                keys.insert_key(key("z"));
+                            }
+                            // Every key of the layer: a layer above an
+                            // aggregate takes no range that is not
+                            // bounded.
+                            false => keys.insert_range_from(key("a")..),
+                        }
+                        keys.set_subquery(below);
+                        let hosts = match by_a_path {
+                            true => {
+                                keys.set_subquery_path(vec![key("m")]);
+                                format!("v{name}")
+                            }
+                            false => format!("w{name}"),
+                        };
+                        let path = vec![key("g"), key(&hosts)];
+                        let path_query = PathQuery::new(path, SizedQuery::new(keys, limit, None));
+                        prove(&path_query, aggregate, 1);
+                    }
+                }
+            }
+        }
+        let counts = engine.reader_counts();
+        let answered = (counts.proofs - before.proofs) as usize;
+        let all_made: usize = made.iter().flatten().sum();
+        println!(
+            "grove version {}: trees {held:?}; {asked} proofs of an aggregate asked for, made              (of the query's own tree, below a layer) of a count {:?}, of a sum {:?}, of both              {:?}; the reader answered {answered}; passed on: {:?}",
+            number + 1,
+            made[0],
+            made[1],
+            made[2],
+            counts.passed
+        );
+        assert!(
+            answered >= all_made,
+            "grove version {}: {all_made} proofs were made, {answered} by the reader",
+            number + 1
+        );
+        for rule in counts.passed.keys() {
+            assert!(
+                allowed.contains(rule),
+                "grove version {}: a proof was passed on as {rule}",
+                number + 1
+            );
+        }
+        made_last = made;
+    }
+    assert!(
+        made_last.iter().flatten().all(|made| *made > 50),
+        "the last grove version made {made_last:?}"
+    );
 }
