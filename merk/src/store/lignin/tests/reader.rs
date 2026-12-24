@@ -159,8 +159,13 @@ fn held_to<L: Lower>(lower: &mut L, nodes: &[TreeNode], random: &mut Random, at:
         assert!(found.is_none(), "a node under {absent:?}, {at}");
     }
 
-    // The values from key to key.
+    // The values from key to key, in a walk that goes on from one span to
+    // the next and is begun again now and then.
+    let mut keys = lower.keys(Some(&merk), NO_PATH).expect("a walk");
     for _ in 0..60 {
+        if random.below(4) == 0 {
+            keys = lower.keys(Some(&merk), NO_PATH).expect("a walk");
+        }
         let bound = |random: &mut Random| match random.below(4) {
             0 => None,
             1 if !nodes.is_empty() => {
@@ -214,7 +219,7 @@ fn held_to<L: Lower>(lower: &mut L, nodes: &[TreeNode], random: &mut Random, at:
         let mut seen: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         let mut shown: Vec<L::Record> = Vec::new();
         let went_through = lower
-            .values(&merk, NO_PATH, span, &mut |record, value| {
+            .values(&mut keys, span, &mut |record, value| {
                 seen.push((record.key().to_vec(), value.map(<[u8]>::to_vec)));
                 shown.push(record.clone());
                 Ok(seen.len() < most)
@@ -360,8 +365,11 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
     let merk = keyed.base().expect("the base Merk");
     let by_key = keyed.find(&merk, NO_PATH, b"a record");
     assert_eq!(passed(by_key, "a flat record by its key"), FLAT_RECORDS);
-    let range = keyed.values(&merk, NO_PATH, WHOLE, &mut |_, _| Ok(true));
+    let mut keys = keyed.keys(Some(&merk), NO_PATH).expect("a walk");
+    let range = keyed.values(&mut keys, WHOLE, &mut |_, _| Ok(true));
     assert_eq!(passed(range, "a range over a flat record"), FLAT_RECORDS);
+    assert_eq!(format!("{keys:?}"), "KeyedKeys { .. }");
+    drop(keys);
     assert_eq!(format!("{keyed:?}"), "Keyed { .. }");
     drop(transaction);
 
@@ -427,9 +435,11 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
         assert_eq!(passed(record, "the key of the record"), UNLINKED);
         let miss = pages.find(&merk, NO_PATH, &be(50));
         assert_eq!(passed(miss, "a key that holds nothing"), UNLINKED);
-        let range = pages.values(&merk, NO_PATH, WHOLE, &mut |_, _| Ok(true));
+        let range = pages.keys(Some(&merk), NO_PATH);
         assert_eq!(passed(range, "a range"), UNLINKED);
         assert_eq!(passed(pages.none_at(stray), "a path"), NOT_HOSTED);
+        let walk = pages.keys(None, stray);
+        assert_eq!(passed(walk, "a walk of the path"), NOT_HOSTED);
         let nothing: &[&[u8]] = &[b"no subtree"];
         pages.none_at(nothing).expect("a path with no subtree");
     }
@@ -443,7 +453,8 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
     let value = keyed.value(&merk, &record).expect("a value").to_vec();
     assert_eq!(value, unlinked.value_as_slice());
     let mut shown = Vec::new();
-    let through = keyed.values(&merk, NO_PATH, WHOLE, &mut |record, _| {
+    let mut keys = keyed.keys(Some(&merk), NO_PATH).expect("a walk");
+    let through = keyed.values(&mut keys, WHOLE, &mut |record, _| {
         shown.push(record.key().to_vec());
         Ok(true)
     });

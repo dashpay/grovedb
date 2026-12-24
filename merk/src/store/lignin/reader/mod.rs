@@ -24,6 +24,10 @@ mod keyed;
 mod pages;
 pub mod seam;
 
+pub use super::{
+    access::Seek,
+    place::{Line, Place},
+};
 pub use keyed::{Keyed, SECONDARY};
 pub use pages::{Pages, FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED};
 pub use seam::{Answer, HashOf, Lower, Record, Rule, Span, Stop, Visit};

@@ -9,7 +9,10 @@
 //!    ([`Lower::record`]) or by its key ([`Lower::find`]);
 //! 2. a hash of a node ([`Lower::hash`]);
 //! 3. the value of a record ([`Lower::value`]);
-//! 4. the values of a Merk from key to key ([`Lower::values`]).
+//! 4. the values of a Merk from key to key ([`Lower::values`]), in a walk
+//!    of the Merk's keys that is begun once ([`Lower::keys`]), and how
+//!    many records lie beside those keys, which a cursor that was moved
+//!    off them is stepped by ([`Lower::beside`]).
 //!
 //! It also asks where to begin: for the Merk that no element hosts
 //! ([`Lower::base`]), for the Merk that an element hosts
@@ -177,6 +180,17 @@ pub trait Lower {
     type Link: Clone;
     /// The record of a node.
     type Record: Record<Link = Self::Link>;
+    /// A walk of the keys of one Merk ([`Self::keys`]).
+    type Keys;
+
+    /// Whether every read of this lower half is of one state of the
+    /// store, so that what one read showed holds for the next: a snapshot
+    /// reads so. A view that takes in the commits of other writers
+    /// between two reads does not, and the upper half then makes each
+    /// read that Merk's path makes, at its turn.
+    fn reads_one_state(&self) -> bool {
+        false
+    }
 
     /// The Merk that no element hosts.
     fn base(&mut self) -> Result<Self::Merk, Stop>;
@@ -250,17 +264,40 @@ pub trait Lower {
         record: &'r Self::Record,
     ) -> Result<&'r [u8], Stop>;
 
-    /// Shows `visit` the records of `merk`, the Merk at `path`, whose keys
-    /// are within `span`, in the span's order, each with its value, and
-    /// after them the first record past the end of the span, with no
-    /// value. It ends when `visit` says so, after the record past the end,
-    /// or where the Merk has no further record in the span's order. Only
-    /// then does it answer `true`.
-    fn values<S: AsRef<[u8]>>(
+    /// Begins a walk of the keys of the Merk at `path`: of `merk`, or with
+    /// `None` of a path that no element hosts a Merk at, which has no key.
+    ///
+    /// The walk shows what a cursor of the Merk's subtree shows that is
+    /// opened at this call. A lower half whose reads are not of one state
+    /// ([`Self::reads_one_state`]) keeps for the walk the committed state
+    /// of this moment, as that cursor does.
+    fn keys<S: AsRef<[u8]>>(
         &mut self,
-        merk: &Self::Merk,
+        merk: Option<&Self::Merk>,
         path: &[S],
+    ) -> Result<Self::Keys, Stop>;
+
+    /// Shows `visit` the records of the Merk of `keys` whose keys are
+    /// within `span`, in the span's order, each with its value, and after
+    /// them the first record past the end of the span, with no value. It
+    /// ends when `visit` says so, after the record past the end, or where
+    /// the Merk has no further record in the span's order. Only then does
+    /// it answer `true`.
+    fn values(
+        &mut self,
+        keys: &mut Self::Keys,
         span: Span<'_>,
         visit: &mut Visit<'_, Self::Record>,
     ) -> Result<bool, Stop>;
+
+    /// How many records the store holds beside the keys of `keys`, counted
+    /// up to `limit`: in the subtrees after the Merk's own in the order a
+    /// cursor of the store meets them, or with `back` in those before it,
+    /// from the nearest on, with what a transaction of the view has
+    /// written. The answer is `limit` where at least that many lie there
+    /// and the exact smaller count otherwise: a caller asks for the count
+    /// it needs, and no lower half is asked for a total. A cursor that was
+    /// moved off the keys of its Merk is stepped by this, and by nothing
+    /// else ([`Place`](super::Place)).
+    fn beside(&mut self, keys: &mut Self::Keys, back: bool, limit: usize) -> Result<usize, Stop>;
 }
