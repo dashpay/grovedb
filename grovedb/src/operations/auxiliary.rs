@@ -280,13 +280,13 @@ impl<E: Engine> GroveDb<E> {
             if !sweep_secondary_namespaces {
                 continue;
             }
-            let primary_prefix = build_prefix(p).unwrap_add_cost(&mut cost);
+            let primary_prefix = build_prefix(p.clone()).unwrap_add_cost(&mut cost);
             for axis in [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg] {
                 let secondary_prefix =
                     secondary_prefix_for(&primary_prefix, axis.tag()).unwrap_add_cost(&mut cost);
                 let secondary_storage = self
                     .db
-                    .subtree_by_prefix(secondary_prefix, Some(batch), transaction)
+                    .subtree_by_prefix_under(p.clone(), secondary_prefix, Some(batch), transaction)
                     .unwrap_add_cost(&mut cost);
                 cost_return_on_error!(
                     &mut cost,

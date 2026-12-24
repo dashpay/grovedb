@@ -177,7 +177,12 @@ impl<E: Engine> GroveDb<E> {
                         .unwrap_add_cost(&mut cost);
                     let secondary_storage = self
                         .db
-                        .subtree_by_prefix(secondary_prefix, Some(batch), transaction)
+                        .subtree_by_prefix_under(
+                            subtree_merk_path_ref.clone(),
+                            secondary_prefix,
+                            Some(batch),
+                            transaction,
+                        )
                         .unwrap_add_cost(&mut cost);
                     cost_return_on_error!(
                         &mut cost,

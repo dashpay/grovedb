@@ -295,7 +295,7 @@ impl<E: Engine> GroveDb<E> {
                 let prefix = secondary_prefix_for(&primary_prefix, axis_storage_tag(axis)).unwrap();
                 let storage = self
                     .db
-                    .immediate_subtree_by_prefix(prefix, transaction)
+                    .immediate_subtree_by_prefix_under(path.as_slice().into(), prefix, transaction)
                     .unwrap();
                 let secondary = Merk::open_layered_with_root_key(
                     storage,

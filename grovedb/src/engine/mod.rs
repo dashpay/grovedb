@@ -544,6 +544,36 @@ pub trait Engine: PendingPrefixDrops + Sized + Send + Sync + 'static {
         self.subtree_by_prefix(prefix, batch, transaction)
     }
 
+    /// [`Self::subtree_by_prefix`], from a caller that knows where the
+    /// subtree hangs: `prefix` is the prefix of `path`, or the prefix of
+    /// a subtree that the element at `path` hosts beside the one of its
+    /// own path, which is derived from that one. It is the same handle
+    /// at the same cost, and nothing is said of what is written through
+    /// it. An engine that finds a subtree from the element which hosts
+    /// it is told that element here: the one under the last segment of
+    /// `path`, in the subtree of the segments before, and none for the
+    /// empty path. An engine that finds a subtree by its prefix ignores
+    /// the path, which is what the trait provides.
+    ///
+    /// GroveDB derives a prefix from a path, and calls this wherever it
+    /// still has the path. [`Self::subtree_by_prefix`] is left to the
+    /// callers that have none: the source of a state sync, which is asked
+    /// for a subtree by the prefix in a request, and the keyspace of the
+    /// pending-drop records, which no element hosts.
+    fn subtree_by_prefix_under<'a, 'b, B>(
+        &'a self,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+        batch: Option<&'a Self::Batch>,
+        transaction: &'a Self::Transaction<'_>,
+    ) -> CostContext<Self::Subtree<'a>>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let _ = path;
+        self.subtree_by_prefix(prefix, batch, transaction)
+    }
+
     /// An immediate handle of the subtree at `path`.
     fn immediate_subtree<'a, 'b, B>(
         &'a self,
@@ -559,6 +589,23 @@ pub trait Engine: PendingPrefixDrops + Sized + Send + Sync + 'static {
         prefix: SubtreePrefix,
         transaction: &'a Self::Transaction<'_>,
     ) -> CostContext<Self::ImmediateSubtree<'a>>;
+
+    /// [`Self::immediate_subtree_by_prefix`], from a caller that knows
+    /// where the subtree hangs, as [`Self::subtree_by_prefix_under`] is
+    /// of [`Self::subtree_by_prefix`]: the same handle, and a path that
+    /// an engine which finds a subtree by its prefix ignores.
+    fn immediate_subtree_by_prefix_under<'a, 'b, B>(
+        &'a self,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+        transaction: &'a Self::Transaction<'_>,
+    ) -> CostContext<Self::ImmediateSubtree<'a>>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let _ = path;
+        self.immediate_subtree_by_prefix(prefix, transaction)
+    }
 
     /// Brings what the engine keeps of the subtrees that the element at
     /// `path` hosts in step with that element as `transaction` holds it,
@@ -630,6 +677,24 @@ pub trait Engine: PendingPrefixDrops + Sized + Send + Sync + 'static {
         cursor: SubtreeCursor<'db, Self>,
         prefix: SubtreePrefix,
     ) -> SubtreeCursor<'db, Self>;
+
+    /// [`Self::retarget_cursor`], from a caller that knows where the
+    /// subtree hangs, as [`Self::subtree_by_prefix_under`] is of
+    /// [`Self::subtree_by_prefix`]: the cursor is pointed at the subtree
+    /// `prefix`, which is the one of `path` or one that the element at
+    /// `path` hosts beside it. An engine that finds a subtree by its
+    /// prefix ignores the path, which is what the trait provides.
+    fn retarget_cursor_under<'db, 'b, B>(
+        cursor: SubtreeCursor<'db, Self>,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+    ) -> SubtreeCursor<'db, Self>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        let _ = path;
+        Self::retarget_cursor(cursor, prefix)
+    }
 
     /// Starts to move every record of the data keyspace of the subtree at
     /// `from` to the subtree at `to`, staged in `batch`. The move is made by
