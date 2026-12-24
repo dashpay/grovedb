@@ -676,44 +676,51 @@ const fn place_bytes(form: u8) -> usize {
     }
 }
 
-/// What the forms of a record's two links say of them, where no aggregate
-/// is written out and each pair of heights has its one byte.
+/// What the forms of a record's two links say of them, where each pair
+/// of heights has its one byte.
 #[derive(Clone, Copy)]
 struct Links {
-    /// The length of Merk's record but for the children's keys and the
-    /// value: two bytes, each link with 35 bytes and an aggregate of one
-    /// byte, a feature of one byte and two hashes. Zero where the forms
-    /// are no pair of forms.
-    merk_fixed: u8,
-    /// The bytes of the two links together.
+    /// The length of Merk's record but for the children's keys, the
+    /// aggregates, the feature and the value: two bytes, 35 bytes a link
+    /// and two hashes. Zero where the forms are no pair of forms.
+    merk_bare: u8,
+    /// One byte for the aggregate of each link and one for the feature:
+    /// what Merk's record has of them where the record writes none out.
+    merk_short: u8,
+    /// The bytes of the two links together without the aggregates that
+    /// are written out.
     len: u8,
     /// Where the length of each child's key lies, from where the links
-    /// begin, or zero where the node has no such child.
+    /// begin and without an aggregate that is written out before it, or
+    /// zero where the node has no such child. The link ends 33 bytes on.
     key_at: [u8; 2],
 }
 
 /// [`Links`] for each value of the low four bits of a record's flags.
 const LINKS: [Links; 16] = {
-    let mut table = [Links {
-        merk_fixed: 0,
+    let none = Links {
+        merk_bare: 0,
+        merk_short: 0,
         len: 0,
         key_at: [0; 2],
-    }; 16];
+    };
+    let mut table = [none; 16];
     let mut bits = 0;
     while bits < 16 {
         let forms = [bits as u8 & LINK_BITS, bits as u8 >> RIGHT_SHIFT];
         if forms[0] <= LINK_AWAY && forms[1] <= LINK_AWAY {
             let mut links = Links {
-                merk_fixed: 2 + 1 + 64,
-                len: 0,
-                key_at: [0; 2],
+                merk_bare: 2 + 64,
+                merk_short: 1,
+                ..none
             };
             let mut side = 0;
             while side < 2 {
                 if forms[side] != LINK_NONE {
-                    links.merk_fixed += 35 + 1;
+                    links.merk_bare += 35;
+                    links.merk_short += 1;
                     links.key_at[side] = links.len + place_bytes(forms[side]) as u8 + 1;
-                    links.len += place_bytes(forms[side]) as u8 + 1 + 1 + 32;
+                    links.len = links.key_at[side] + CHILD_KEY_TO_END as u8;
                 }
                 side += 1;
             }
@@ -723,6 +730,10 @@ const LINKS: [Links; 16] = {
     }
     table
 };
+
+/// From the length of a child's key to the end of its link without an
+/// aggregate: the length and the child's hash.
+const CHILD_KEY_TO_END: usize = 1 + 32;
 
 /// Where the links of a record begin, their forms, and how many bytes the
 /// heights of each take.
@@ -1145,37 +1156,58 @@ impl<'a> SpineRecord<'a> {
     /// child's key and the aggregate, the feature, two hashes and the
     /// value.
     ///
-    /// A record whose flags say that nothing is written out and that the
-    /// value lies in it gives the length from its first byte, the two
-    /// lengths of the children's keys and its own length.
+    /// It reads the record's first byte and the lengths that the record
+    /// holds, and passes over what they are of.
     #[inline(always)]
     pub fn merk_record_len(&self) -> Result<u64, Error> {
-        match self.plain_merk_record_len() {
+        match self.short_merk_record_len() {
             Some(len) => Ok(len),
             None => self.other_merk_record_len(),
         }
     }
 
-    /// [`Self::merk_record_len`] of a record that writes nothing out,
-    /// holds its value and hosts at most one Merk, or `None` for any other
-    /// record and for one that is cut.
+    /// [`Self::merk_record_len`] of a record with heights of one byte, at
+    /// most one hosted Merk and a value in the record or of under 16 KiB,
+    /// or `None` for any other record and for one that is cut.
     #[inline(always)]
-    fn plain_merk_record_len(&self) -> Option<u64> {
+    fn short_merk_record_len(&self) -> Option<u64> {
         let body = self.body;
         let &[flags, key_len] = body.first_chunk()?;
         let links = LINKS[usize::from(flags & (LINK_BITS | (LINK_BITS << RIGHT_SHIFT)))];
-        if flags & (FEATURES | VALUE_OUTSIDE) != 0 || links.merk_fixed == 0 {
+        if links.merk_bare == 0 {
             return None;
         }
+        let explicit = flags & FEATURES != 0;
         let links_at = HEAD + usize::from(key_len);
-        let mut len = usize::from(links.merk_fixed);
+        let mut len = usize::from(links.merk_bare);
+        // What the aggregates that are written out add before a field.
+        let mut shift = 0;
         if links.key_at[0] != 0 {
-            len += usize::from(*body.get(links_at + usize::from(links.key_at[0]))?);
+            let key_at = links_at + usize::from(links.key_at[0]);
+            len += usize::from(*body.get(key_at)?);
+            if explicit {
+                let aggregate = usize::from(*body.get(key_at + CHILD_KEY_TO_END)?);
+                len += aggregate;
+                shift = 1 + aggregate;
+            }
         }
         if links.key_at[1] != 0 {
-            len += usize::from(*body.get(links_at + usize::from(links.key_at[1]))?);
+            let key_at = links_at + usize::from(links.key_at[1]) + shift;
+            len += usize::from(*body.get(key_at)?);
+            if explicit {
+                let aggregate = usize::from(*body.get(key_at + CHILD_KEY_TO_END)?);
+                len += aggregate;
+                shift += 1 + aggregate;
+            }
         }
-        let mut at = links_at + usize::from(links.len);
+        let mut at = links_at + usize::from(links.len) + shift;
+        if explicit {
+            let feature = usize::from(*body.get(at)?);
+            len += feature;
+            at += 1 + feature;
+        } else {
+            len += usize::from(links.merk_short);
+        }
         if flags & NO_VALUE_HASH == 0 {
             at += 32;
         }
@@ -1190,7 +1222,21 @@ impl<'a> SpineRecord<'a> {
                 hosting => at += usize::from(hosting),
             }
         }
-        Some((len + body.len().checked_sub(at)?) as u64)
+        if flags & VALUE_OUTSIDE == 0 {
+            return Some((len + body.len().checked_sub(at)?) as u64);
+        }
+        // The value's page, its length in the two bytes that a length of
+        // under 16 KiB has, and its kind.
+        let &[a, b, c, d, low, high, _, _] = <&[u8; 8]>::try_from(body.get(at..)?).ok()?;
+        let value = usize::from(low & 0x7F) | usize::from(high) << 7;
+        if u32::from_le_bytes([a, b, c, d]) == 0
+            || low & 0x80 == 0
+            || high & 0x80 != 0
+            || value <= INLINE_VALUE_MAX
+        {
+            return None;
+        }
+        Some((len + value) as u64)
     }
 
     /// [`Self::merk_record_len`] of any record: from each of its lengths.
@@ -1426,6 +1472,19 @@ impl<'a> SpinePage<'a> {
     /// It reads of each record it passes the key and the place of the
     /// child on the key's side.
     pub fn find(&self, from: Slot, key: &[u8]) -> Result<Found, Error> {
+        self.find_with(from, key, |_| Ok(()))
+    }
+
+    /// Goes as [`Self::find`] goes and shows `passed` each record on the
+    /// way, the one the way ends at too, before anything of the record is
+    /// read. An error of `passed` ends the way.
+    #[inline(always)]
+    pub fn find_with(
+        &self,
+        from: Slot,
+        key: &[u8],
+        mut passed: impl FnMut(&SpineRecord<'a>) -> Result<(), Error>,
+    ) -> Result<Found, Error> {
         let mut slot = from;
         // A way that passes more records than the page has slots goes round.
         for _ in 0..=self.slots() {
@@ -1435,6 +1494,7 @@ impl<'a> SpinePage<'a> {
                     fault: Fault::NoRecord,
                 });
             };
+            passed(&record)?;
             let child = match key.cmp(record.key()?) {
                 std::cmp::Ordering::Equal => return Ok(Found::Here(slot)),
                 std::cmp::Ordering::Less => record.left_child()?,

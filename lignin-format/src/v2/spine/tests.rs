@@ -1374,6 +1374,34 @@ fn a_key_is_found_by_the_links_that_stay_in_the_page() {
     // From a record further down.
     assert_eq!(page.find(slot(4), b"e"), Ok(Found::Here(slot(6))));
     assert_eq!(page.find(slot(4), b"a"), Ok(Found::Nowhere(slot(6))));
+    // Each record on the way is shown once, in the order of the way, the
+    // last one too, wherever the way ends.
+    let shown = |from: usize, key: &[u8]| {
+        let mut keys = Vec::new();
+        let found = page.find_with(slot(from), key, |record| {
+            keys.push(record.key()?.to_vec());
+            Ok(())
+        });
+        assert_eq!(found, page.find(slot(from), key));
+        keys.concat()
+    };
+    assert_eq!(shown(0, b"d"), b"d");
+    assert_eq!(shown(0, b"c"), b"dbc");
+    assert_eq!(shown(0, b"e"), b"dfe");
+    assert_eq!(shown(0, b"a"), b"db");
+    assert_eq!(shown(0, b"g"), b"df");
+    assert_eq!(shown(0, b"cc"), b"dbc");
+    assert_eq!(shown(4, b"a"), b"fe");
+    // What the one who is shown refuses ends the way there.
+    let mut seen = 0;
+    let refused = page.find_with(root, b"c", |record| {
+        seen += 1;
+        match record.key()? {
+            b"b" => Err(Error::PageFull),
+            _ => Ok(()),
+        }
+    });
+    assert_eq!((refused, seen), (Err(Error::PageFull), 2));
     // From a slot that holds no record.
     for free in [3, 5, 7, 200] {
         assert_eq!(
@@ -1642,6 +1670,7 @@ fn an_image_that_was_opened_is_taken_again_without_its_checksum() {
 #[test]
 fn a_record_gives_each_field_where_it_lies() {
     let mut rng = SplitMix64::new(0x71E1D);
+    let mut ways = [0; 2];
     for _ in 0..2000 {
         let own = number(7);
         let node = any_node(&mut rng, own, &[slot(1), slot(2)]);
@@ -1688,6 +1717,24 @@ fn a_record_gives_each_field_where_it_lies() {
             })
         );
         assert_eq!(record.merk_record_len(), Ok(merk_len(&given)));
+        // The short way to that length is the way of every record but one
+        // whose heights are written out, that hosts more than one Merk or
+        // what is no Merk, or whose value is of 16 KiB or more.
+        let one_merk = match given.hosting {
+            Hosting::Nothing => true,
+            Hosting::Under => false,
+            Hosting::Merks(merks) => merks.len() == 1,
+        };
+        let short_value = match given.value {
+            Value::Inline(_) => true,
+            Value::Outside { len, .. } => len < 1 << 14,
+        };
+        let short = given.heights_len() == 1 && one_merk && short_value;
+        assert_eq!(
+            record.short_merk_record_len(),
+            short.then(|| merk_len(&given))
+        );
+        ways[usize::from(short)] += 1;
         assert_eq!(record.node(), Ok(given));
         // The fields are the page's own bytes.
         let inside =
@@ -1709,6 +1756,7 @@ fn a_record_gives_each_field_where_it_lies() {
         }
         assert!(!format!("{record:?}").is_empty());
     }
+    assert!(ways[0] > 100 && ways[1] > 1000, "{ways:?}");
     assert_eq!(
         SpinePage::open(&[0; 9], number(1), place(1, 1)).map(|_| ()),
         Err(Error::PageLength { len: 9 })
