@@ -7,6 +7,7 @@
 //! they share are in `docs/lignindb/v2-format.md`.
 
 pub mod error;
+pub mod file;
 pub mod ids;
 pub mod long;
 pub mod page;
@@ -15,6 +16,7 @@ pub mod table;
 pub mod value;
 
 pub use error::{Error, Fault};
+pub use file::{FileHeader, FileKind, FORMAT_VERSION};
 pub use ids::{Epoch, Generation, Identity, NodePlace, PageNumber, Place, Slot};
 pub use long::{long_index_page, long_page, LongIndexPage, LongPage, LongShape, PageList};
 pub use page::{kind_at, Hash, Image, PageKind, PAGE_SIZE};

@@ -180,6 +180,10 @@ impl fmt::Display for NodePlace {
     }
 }
 
+/// How many page files a store can have: a place names its file in six
+/// bits, and zero is no file.
+pub const PAGE_FILES: u8 = Place::MAX_FILE;
+
 /// Where an image of a page lies: a page file and the index of a place of
 /// 4 KiB in it.
 ///

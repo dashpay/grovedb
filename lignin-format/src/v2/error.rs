@@ -3,7 +3,8 @@
 
 use std::fmt;
 
-use super::page::PageKind;
+use super::{file::FileKind, page::PageKind};
+use crate::error::FormatError;
 
 /// Why bytes are not a page of the new store, or why a page cannot be
 /// built.
@@ -65,6 +66,40 @@ pub enum Error {
     /// The page has no room for what was given to its builder. Nothing was
     /// added.
     PageFull,
+    /// The bytes are not the file header or the framed record they were
+    /// read as: they are cut, begin with another magic, fail their
+    /// checksum, or state a length that no record has.
+    Frame(FormatError),
+    /// The file is of the store before this one. Such a store is not
+    /// converted and not read: it is refused before anything is created
+    /// or changed.
+    OldStore,
+    /// The file is of a format version that this build does not know.
+    UnknownVersion {
+        /// The version found.
+        version: u16,
+    },
+    /// The file header holds a kind that no file of this store has.
+    UnknownFileKind {
+        /// The code found.
+        code: u16,
+    },
+    /// The file is of another kind than the one asked for.
+    WrongFileKind {
+        /// The kind of the file.
+        found: FileKind,
+        /// The kind that was asked for.
+        expected: FileKind,
+    },
+    /// The sequence of a file header is none its kind has: the manifest
+    /// has zero, a page file a number from 1 to 63, a file of the log or
+    /// of the journal a file id.
+    FileNumber {
+        /// The kind of the file.
+        kind: FileKind,
+        /// The sequence found.
+        sequence: u32,
+    },
 }
 
 /// What is wrong with a page, a record or an entry.
@@ -167,6 +202,19 @@ impl fmt::Display for Error {
             Self::Page(fault) => write!(f, "page: {fault}"),
             Self::Record { at, fault } => write!(f, "record {at}: {fault}"),
             Self::PageFull => write!(f, "the page has no room for it"),
+            Self::Frame(error) => write!(f, "{error}"),
+            Self::OldStore => write!(
+                f,
+                "the file is of the store before this one, which is not converted"
+            ),
+            Self::UnknownVersion { version } => write!(f, "unknown format version {version}"),
+            Self::UnknownFileKind { code } => write!(f, "unknown file kind {code}"),
+            Self::WrongFileKind { found, expected } => {
+                write!(f, "a {found} file where a {expected} file was asked for")
+            }
+            Self::FileNumber { kind, sequence } => {
+                write!(f, "a {kind} file has no sequence {sequence}")
+            }
         }
     }
 }
@@ -213,7 +261,10 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::{Error, Fault};
-    use crate::v2::PageKind;
+    use crate::{
+        v2::{FileKind, PageKind},
+        FormatError,
+    };
 
     const FAULTS: [Fault; 30] = [
         Fault::Empty,
@@ -323,6 +374,18 @@ mod tests {
                 expected: 72,
             },
             Error::PageFull,
+            Error::Frame(FormatError::BadMagic),
+            Error::OldStore,
+            Error::UnknownVersion { version: 3 },
+            Error::UnknownFileKind { code: 5 },
+            Error::WrongFileKind {
+                found: FileKind::Log,
+                expected: FileKind::Journal,
+            },
+            Error::FileNumber {
+                kind: FileKind::Pages,
+                sequence: 64,
+            },
         ];
         let mut texts = std::collections::BTreeSet::new();
         for error in errors {
