@@ -224,6 +224,9 @@ mod tests;
 pub use crate::OperationGuard;
 pub use error::NodeError;
 pub use handle::{Lease, NodeHandle};
+/// The memory a load of a page reads into, which a reader of nodes keeps
+/// from one read to the next ([`NodeReader::pin`]).
+pub use lignin_store::load::LoadBuffers;
 pub use read::{NodeReader, PinnedNode, PinnedPage};
 pub use view::{NodePage, NodeRef, Nodes};
 pub use write::{ChangeSink, NodeMut, NodePageMut};

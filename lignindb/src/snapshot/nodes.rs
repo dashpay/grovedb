@@ -86,6 +86,30 @@ fn flat_or_unlinked<'a>(
     Ok(NodeView::unlinked(record))
 }
 
+impl<'a, 'o> Opened<'a, 'o> {
+    /// A node of the subtree's Merk that the caller reached itself, from
+    /// [`Self::root`] through the links of the cells
+    /// ([`Operation::nodes`](super::read::Operation::nodes)), as a read by
+    /// key shows it: the value is read through the value log where it is
+    /// not in the cell.
+    ///
+    /// It is for a reader that walks the pages of a Merk and builds no
+    /// node of its own. It shows no unlinked record: a walk by the links
+    /// meets none, and a caller that answers for a key the tree does not
+    /// hold asks [`Self::holds_unlinked`] first.
+    pub fn view_of<'n>(&'n self, node: &'n PinnedNode<'n>) -> NodeView<'n> {
+        NodeView::committed(node, self.records.values)
+    }
+
+    /// Whether the version holds a record in the data column under the
+    /// subtree that no node of its Merk is: an unlinked record, or the
+    /// flat records of a tree that keeps no Merk. A read by key shows such
+    /// a record where the tree has no node under the key.
+    pub fn holds_unlinked(&self) -> Result<bool, ReadError> {
+        self.has_unlinked()
+    }
+}
+
 impl Opened<'_, '_> {
     /// Shows `read` the node under `key` of the subtree's Merk, or `None`
     /// if the version has none: found from the root that the entry names,
