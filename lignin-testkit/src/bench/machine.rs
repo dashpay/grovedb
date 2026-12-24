@@ -820,7 +820,8 @@ impl Perf {
             .open(&ack_path)
             .ok()?;
         let child = Command::new("perf")
-            .args(["stat", "-x", ",", "-e"])
+            // Else a thread that the measured one starts is counted with it.
+            .args(["stat", "--no-inherit", "-x", ",", "-e"])
             .arg(perf_events(more_events().as_deref()))
             .arg("--delay=-1")
             .arg(format!(
@@ -1410,6 +1411,29 @@ mod tests {
                 assert_eq!(now.files, Some(5_000));
             }
         }
+    }
+
+    /// A thread that the measured one starts while it is counted, as an
+    /// engine does that is opened then, is not in the count.
+    #[test]
+    fn a_counter_counts_no_thread_that_the_measured_one_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let spin = |rounds: u64| (0..rounds).fold(1u64, |sum, one| std::hint::black_box(sum ^ one));
+        let Some(mut perf) =
+            thread_id().and_then(|tid| Perf::attach(tid, &dir.path().join("perf-own")))
+        else {
+            println!("`perf` counts nothing here");
+            return;
+        };
+        assert!(perf.enable());
+        std::thread::spawn(move || spin(20_000_000)).join().unwrap();
+        assert!(perf.disable());
+        let Some(counts) = perf.finish() else {
+            println!("`perf` gave no count here");
+            return;
+        };
+        // The other thread ran 20 million rounds of several each.
+        assert!(counts.instructions < 5_000_000, "{}", counts.instructions);
     }
 
     #[test]
