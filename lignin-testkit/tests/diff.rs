@@ -2234,8 +2234,9 @@ fn a_write_that_rocksdb_alone_takes_below_a_plain_delete_ends_the_case_counted_a
 /// to (seed 0x49bdb21b539993b2 on grove version 5, shrunk for the step
 /// that one engine takes and the other refuses), up to the commit of
 /// its first block. They are not that case at its full length, which
-/// has met an element with backward references and ends at a batch of
-/// no family. Below `removed-by-a-plain-delete`, in the tree
+/// has met an element with backward references and whose last batch
+/// removes trees that hold elements
+/// (`a_batch_of_plain_deletes_that_removes_a_full_tree_ends_the_case_after_backward_references`). Below `removed-by-a-plain-delete`, in the tree
 /// `6c02`, a tree with a sum tree under `01` is put under a key of 18
 /// bytes and removed by a batch's plain delete, a tree is put beside it
 /// under `0002`, and the tree is made again. RocksDB keeps the record
@@ -2491,11 +2492,249 @@ fn a_commit_refused_for_its_undo_scopes_leaves_the_records_of_the_last_commit_kn
     }
 }
 
+/// An insert of an item that keeps backward references at a path that
+/// does not stand: both engines refuse it, and the case has met an
+/// element that takes part in backward references from there on.
+fn an_insert_that_meets_backward_references() -> lignin_testkit::workload::Op {
+    use lignin_testkit::workload::{Op, Write};
+
+    let path = [&b"references"[..], b"bidirectional", b"chain-5"];
+    Op::Write(Write::Insert {
+        path: path.iter().map(|segment| segment.to_vec()).collect(),
+        key: b"item".to_vec(),
+        element: grovedb::Element::new_item_allowing_bidirectional_references(vec![7; 32]),
+    })
+}
+
+/// [`a_tree_made_again_over_a_kept_record_and_committed`], and after it
+/// an item put under `00` into the tree beside, `0002`, then `planted`,
+/// and a commit: the batch of
+/// [`a_batch_of_plain_deletes_below_the_kept_record`] then removes a
+/// tree that holds elements, which GroveDB looks through.
+fn a_full_tree_beside_the_kept_record(
+    planted: Vec<lignin_testkit::workload::Op>,
+) -> Vec<lignin_testkit::workload::Op> {
+    use lignin_testkit::workload::{BatchOp, Op};
+
+    let [top, l1, l2, _] = KEPT_RECORD_PATH;
+    let beside: &[u8] = &[0, 2];
+    let mut ops = a_tree_made_again_over_a_kept_record_and_committed();
+    ops.push(Op::Batch(vec![BatchOp::InsertOrReplace {
+        path: [top, l1, l2, beside]
+            .iter()
+            .map(|key| key.to_vec())
+            .collect(),
+        key: vec![0],
+        element: grovedb::Element::new_item(vec![9; 32]),
+    }]));
+    ops.extend(planted);
+    ops.push(Op::Commit);
+    ops
+}
+
+/// The operations of [`a_batch_of_plain_deletes_below_the_kept_record`].
+fn plain_deletes_below_the_kept_record() -> Vec<lignin_testkit::workload::BatchOp> {
+    match a_batch_of_plain_deletes_below_the_kept_record() {
+        lignin_testkit::workload::Op::Batch(deletes) => deletes,
+        op => panic!("{op:?}"),
+    }
+}
+
+/// A batch of plain deletes alone that removes a tree which holds
+/// elements, and deletes below a record that a plain delete left, in a
+/// case that has met an element with backward references: RocksDB
+/// takes it by the record and LigninDB refuses it. GroveDB's look
+/// through the removed tree finds no element that takes part in
+/// backward references, so the batch opened nothing for one, and the
+/// case ends there for its family, on every grove version, whether the
+/// operations declare the check of backward references or not. The
+/// answers are those of the same case without the insert that met such
+/// an element.
+#[test]
+fn a_batch_of_plain_deletes_that_removes_a_full_tree_ends_the_case_after_backward_references() {
+    use lignin_testkit::workload::Op;
+
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        for checked in [true, false] {
+            let below = || match checked {
+                true => Op::Batch(plain_deletes_below_the_kept_record()),
+                false => Op::FlagsBatch(plain_deletes_below_the_kept_record()),
+            };
+            let what = format!("checked: {checked}, met none, on grove version {number}");
+            let mut ops = a_full_tree_beside_the_kept_record(Vec::new());
+            ops.push(below());
+            let with_none = ended_below_the_kept_record(&what, grove_version, ops, &[]);
+
+            let what = format!("checked: {checked}, met one, on grove version {number}");
+            let mut ops = vec![an_insert_that_meets_backward_references()];
+            ops.extend(a_full_tree_beside_the_kept_record(Vec::new()));
+            ops.push(below());
+            let answers = ended_below_the_kept_record(&what, grove_version, ops, &[0]);
+            assert_eq!(answers, with_none, "{what}");
+        }
+    }
+}
+
+/// The same batch where the tree it removes holds an element that takes
+/// part in backward references, directly or one level down, on grove
+/// versions 4 and 5, which store such an element: the case is of no
+/// family there, and what the engines answer is compared as anywhere
+/// else. Where the operations declare no check, GroveDB does not look,
+/// RocksDB takes the batch and LigninDB refuses it: the run ends there
+/// as a divergence. Where they are checked, both engines refuse the
+/// batch alike for the element it does not delete itself, and the case
+/// goes on.
+#[test]
+fn a_batch_that_removes_a_tree_with_an_element_that_takes_part_is_of_no_family() {
+    use lignin_testkit::{
+        diff::Case,
+        workload::{Op, Write},
+    };
+
+    let [top, l1, l2, _] = KEPT_RECORD_PATH;
+    let beside: &[u8] = &[0, 2];
+    let insert = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: at.iter().map(|segment| segment.to_vec()).collect(),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let takes_part = || grovedb::Element::new_item_allowing_bidirectional_references(vec![5; 8]);
+    let directly = vec![insert(&[top, l1, l2, beside], b"j", takes_part())];
+    let one_level_down = vec![
+        insert(&[top, l1, l2, beside], b"y", grovedb::Element::empty_tree()),
+        insert(&[top, l1, l2, beside, b"y"], b"j", takes_part()),
+    ];
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate().skip(3) {
+        let number = number + 1;
+        for (place, planted) in [("directly", &directly), ("one level down", &one_level_down)] {
+            for checked in [false, true] {
+                let what = format!("{place}, checked: {checked}, on grove version {number}");
+                let mut ops = vec![an_insert_that_meets_backward_references()];
+                ops.extend(a_full_tree_beside_the_kept_record(planted.clone()));
+                ops.push(match checked {
+                    true => Op::Batch(plain_deletes_below_the_kept_record()),
+                    false => Op::FlagsBatch(plain_deletes_below_the_kept_record()),
+                });
+                let last = ops.len() - 1;
+                let case = Case::of(0x49bd_b21b_5399_93b2, grove_version, ops);
+                let run = ran(&case);
+                assert_eq!(run.ended_at, None, "{what}");
+                assert_eq!(run.tally.families.answers[10], 0, "{what}");
+                let failed = |lines: &[String]| {
+                    let mut failed = lines.iter().filter(|line| line.starts_with("failed "));
+                    failed.next().cloned()
+                };
+                match (checked, &run.divergence) {
+                    (false, Some(divergence)) => {
+                        println!(
+                            "{what}:\n{}",
+                            divergence.report(&case, "RocksDB", "LigninDB").join("\n")
+                        );
+                        assert_eq!(divergence.step, last, "{what}");
+                        assert!(divergence.parts.contains(&Part::Error), "{what}");
+                        assert_eq!(failed(&divergence.reference), None, "{what}");
+                        let refused = Some("failed InvalidPath".to_string());
+                        assert_eq!(failed(&divergence.candidate), refused, "{what}");
+                    }
+                    (true, None) => {
+                        println!("{what}: failed alike at {:?}", run.failed_steps);
+                        assert_eq!(run.failed_steps, [0, last], "{what}");
+                        assert_eq!(run.tally.steps as usize, case.ops.len(), "{what}");
+                    }
+                    (_, divergence) => panic!("{what}: {divergence:?} / {:?}", run.failed_steps),
+                }
+            }
+        }
+    }
+}
+
+/// A planted fault in that shape is found. The candidate is RocksDB
+/// behind a second engine, charged one byte more for a write that adds
+/// no byte: it keeps the records that RocksDB keeps and takes the batch
+/// too, so no condition of the family holds, and the one byte in the
+/// cost of the batch ends the run as a divergence, on every grove
+/// version. With no fault planted the two run alike to the end.
+#[test]
+fn a_planted_fault_in_a_batch_that_removes_a_full_tree_below_a_kept_record_ends_the_run() {
+    use lignin_testkit::{
+        diff::{run, Case, Stored},
+        golden::run::STACK_BYTES,
+        workload::{BatchOp, Op},
+    };
+
+    let [top, l1, l2, old] = KEPT_RECORD_PATH;
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let mut ops = vec![an_insert_that_meets_backward_references()];
+        ops.extend(a_full_tree_beside_the_kept_record(Vec::new()));
+        ops.push(Op::Batch(plain_deletes_below_the_kept_record()));
+        // The plain delete that leaves the record puts an item beside
+        // too, so that the batch at the end is the first write of the
+        // case that adds no byte.
+        let leaves = ops
+            .iter_mut()
+            .find(|op| matches!(op, Op::Batch(deletes) if matches!(deletes[..], [BatchOp::Delete { .. }])))
+            .expect("the plain delete");
+        let Op::Batch(deletes) = leaves else {
+            unreachable!()
+        };
+        deletes.push(BatchOp::InsertOrReplace {
+            path: [top, l1, l2].iter().map(|key| key.to_vec()).collect(),
+            key: b"beside".to_vec(),
+            element: grovedb::Element::new_item(vec![3; 8]),
+        });
+        assert!(old != b"beside");
+        let last = ops.len() - 1;
+        let case = Case::of(0x49bd_b21b_5399_93b2, grove_version, ops);
+        for fault in [Fault::None, Fault::AddedByte { when_added: 0 }] {
+            let what = format!("{fault:?} on grove version {number}");
+            let scratch = scratch();
+            let run = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        run(
+                            &case,
+                            &Side::<Reference>::of("RocksDB"),
+                            &StandIn::side(fault),
+                            scratch.path(),
+                            Stored::Every(1),
+                            &|| false,
+                        )
+                    })
+                    .expect("a thread")
+                    .join()
+                    .expect("the case runs")
+            })
+            .expect("the run");
+            assert_eq!(run.ended_at, None, "{what}");
+            match (fault, &run.divergence) {
+                (Fault::None, None) => {
+                    assert_eq!(run.tally.steps as usize, case.ops.len(), "{what}");
+                    assert_eq!(run.failed_steps, [0], "{what}");
+                }
+                (Fault::AddedByte { .. }, Some(divergence)) => {
+                    assert_eq!(divergence.step, last, "{what}: {divergence:?}");
+                    assert_eq!(divergence.parts, [Part::Cost], "{what}: {divergence:?}");
+                    let (was, is) = (
+                        cost_of(&divergence.reference),
+                        cost_of(&divergence.candidate),
+                    );
+                    println!("{what}: RocksDB {was} / the stand-in {is}");
+                    assert_eq!(fields_apart(was, is), [("added".to_string(), 1)], "{what}");
+                }
+                (_, divergence) => panic!("{what}: {divergence:?}"),
+            }
+        }
+    }
+}
+
 /// A shape of the cost of a refused batch that no rule holds
 /// (`docs/lignindb/test-engines.md`, "Shapes of these differences that
-/// no rule holds"), in the ten operations the same case shrinks to
-/// where a difference in the cost alone is taken for the one it ended
-/// at. An insert of an item that keeps backward references is refused
+/// no rule holds"), in the ten operations listed there. An insert of an item that keeps backward references is refused
 /// by both engines, for a path that does not stand; a tree with a sum
 /// tree under `01` is removed by a batch's plain delete and made again
 /// with an item in it; and a batch then removes that tree and deletes
