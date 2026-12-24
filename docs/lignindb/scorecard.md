@@ -142,6 +142,18 @@ A block is late where its time came before the block before it had ended. An eng
 
 A thread that sleeps between its blocks finds its caches cold, so a schedule costs cycles on both engines and hardly an instruction. So no row on a schedule is held against one back to back.
 
+## To sit the rows of the queries again
+
+The same rows can be sat on another build of the engine without a change to the harness, the numbers or the seed:
+
+1. **Take the harness as it is** into the tree of that engine: `lignin-testkit/`, with `bench/card.sh`. Build `lignin-bench` once, for release; one binary holds both engines.
+2. **Load both states with that binary** where the format on disk has changed, or copy the kept ones where it has not. `run --keep --creates 0 --updates 0 --deletes 0` loads the reference state, and with `--index owner-created` the state by time. RocksDB's databases can be copied in any case, with the note `rocksdb.aged` beside them.
+3. **Age them by the same run:** `age --engine lignindb --steps 2000000`, with the options of the load. Its root hash has to be that of RocksDB's aged database, `327e16d7…` for the reference state and `d1e3ba2f…` for the state by time.
+4. **Sit:** `card.sh queries BIN STATE OUT` with `AGED`, `STATE_BY_TIME` and `READ_SEED`. The seed is the one whose digest stands [above](#the-queries); it is given out for the sitting and to nobody who works on the engine. `STEPS` names the sittings, so several can run side by side on `CORES` of their own; those judged on time run alone.
+5. **Read:** `card.sh table OUT`. A row that is not resolved, or void, may be sat once more, and `pair-table --pool` reads the two as one.
+
+A sitting refuses to run where the two engines differ in an answer, a proof, a cost or a root hash. It needs Linux with cgroup v2, `systemd` and `perf`, some 12 GiB of memory for the two copies in tmpfs, and took 13 to 71 minutes on the machine of the scored rows; all 30 of them one behind the other would be about 14 hours.
+
 ## Whether the ruler shows what is there
 
 A build of the engine was given a loop of 500,000 instructions (125,000 rounds of four, counted apart) once in the application of every batch, which is once a transition. That one binary sat the same turns with the loop off and with it on. The engine of the branch has no such loop. From the first sitting to the second, in instructions:
@@ -187,9 +199,9 @@ A ratio that was measured under load is not the ratio of an idle machine and nee
 
 Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 threads (x86-64), with the engine of `63b1cd72`, over the two states aged by 2,000,000 steps. LigninDB over RocksDB; the fifth column gives the least and the most of the ratios at 0, 1, 2 and 3 files in level 0, and the ratio is against their mean. The bars are those of [How a row is judged](#how-a-row-is-judged). **178 rows are missed, 29 not resolved, 5 void and 18 met.** Losses first.
 
-**What stood beside the sittings.** The timed ones (warm, beside commits) were to be sat while no other long run of this project was on the machine. **That did not hold:** from about 06:10 to 10:17 UTC runs of another task were there on and off and used one to two CPUs most of that time, some builds and tests of a few minutes came besides, and work of other projects went on all day. The load for a CPU was 0.4 to 6.3 in the turns, and its median over a sitting 0.6 to 2.8. In the half of a sitting's groups with more CPU pressure, at equal counts of files, RocksDB took 14% longer and LigninDB 12%, on average over the sittings. So the ratios of times hold as far as the paired turns can make them hold, and the instructions, which load does not move, stand beside them.
+**What stood beside the sittings.** The timed ones (warm, beside commits) were to be sat while no other long run of this project was on the machine. **The times were not taken alone although that was the rule:** from about 06:10 to 10:17 UTC runs of another task were there on and off and used one to two CPUs most of that time, some builds and tests of a few minutes came besides, and work of other projects went on all day. The load for a CPU was 0.4 to 6.3 in the turns, and its median over a sitting 0.6 to 2.8. In the half of a sitting's groups with more CPU pressure, at equal counts of files, RocksDB took 14% longer and LigninDB 12%, on average over the sittings. So the ratios of times hold as far as the paired turns can make them hold, and the instructions, which load does not move, stand beside them.
 
-**100 keys beside commits** were sat twice, since rows of the first sitting were not resolved. The two are read as one, by the rule fixed before. No other row was sat again.
+**100 keys beside commits** were sat twice, since rows of the first sitting were not resolved. The two sittings agree, to within 0.03 in the medians and the instructions, and are read as one by the rule fixed before; neither was thrown out. No other row was sat again.
 
 **The state larger than memory** has a limit of 512 MiB for each engine. RocksDB's database is 2.21 times that and LigninDB's 1.82 times; by time 3.18 and 3.23 times. Of the limit RocksDB's process held at most 322 to 400 MiB and LigninDB's 281 to 291, and at most 178 to 369 and 211 to 231 MiB of the files were in memory. At 384 MiB RocksDB was killed on the aged state after ten groups, needing up to 398. On the state as loaded it had run there: over 24 groups, with a pool of 192 MiB, a query for one document took 1.57 times RocksDB's instructions and 1.09 times its bytes, and one for an owner's 100 took 1.53 and 0.94 times. Those are no rows.
 
