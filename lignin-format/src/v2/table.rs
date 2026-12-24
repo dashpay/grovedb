@@ -128,11 +128,9 @@ fn places_page(
     image[0] = kind.code();
     image[2..4].copy_from_slice(&(places.len() as u16).to_le_bytes());
     image[4..8].copy_from_slice(&index.to_le_bytes());
-    for (field, entry) in image[HEADER..]
-        .chunks_exact_mut(Place::ENCODED_LEN)
-        .zip(places)
-    {
-        field.copy_from_slice(&Place::encode_optional(*entry));
+    let fields = image[HEADER..].as_chunks_mut().0;
+    for (field, entry) in fields.iter_mut().zip(places) {
+        *field = Place::encode_optional(*entry);
     }
     seal(&mut image, place);
     Ok(image)

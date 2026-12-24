@@ -478,13 +478,12 @@ impl ValueBuilder {
         if self.entries().any(|other| other.starts_with(&identity)) {
             return Err(fail(Fault::Duplicate));
         }
-        if self.header == OWN_HEADER {
-            if let Some(last) = self.entries().last() {
-                let key = &last[ENTRY_HEAD..ENTRY_HEAD + usize::from(last[5])];
-                if key >= entry.key {
-                    return Err(fail(Fault::Order));
-                }
-            }
+        // In a page of a Merk's own the keys ascend.
+        let last_key = (self.entries().last())
+            .filter(|_| self.header == OWN_HEADER)
+            .map(|last| &last[ENTRY_HEAD..ENTRY_HEAD + usize::from(last[5])]);
+        if last_key.is_some_and(|key| key >= entry.key) {
+            return Err(fail(Fault::Order));
         }
         if len > self.room() || self.count == usize::from(u8::MAX) {
             return Err(Error::PageFull);

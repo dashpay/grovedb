@@ -38,7 +38,7 @@ impl<'a> PageList<'a> {
     /// The list whose numbers are `bytes`, four bytes each, or `None`
     /// where the bytes are not whole numbers.
     pub const fn new(bytes: &'a [u8]) -> Option<Self> {
-        if bytes.len() % PageNumber::ENCODED_LEN != 0 {
+        if !bytes.len().is_multiple_of(PageNumber::ENCODED_LEN) {
             return None;
         }
         Some(Self { bytes })
@@ -64,29 +64,26 @@ impl<'a> PageList<'a> {
         self.bytes
     }
 
+    /// The list's fields, four bytes each.
+    fn fields(&self) -> &'a [[u8; PageNumber::ENCODED_LEN]] {
+        self.bytes.as_chunks().0
+    }
+
     /// The number at `position`, `None` past the end of the list, and an
     /// error where the field holds no page number.
     pub fn get(&self, position: usize) -> Result<Option<PageNumber>, Fault> {
-        let Some(field) = self
-            .bytes
-            .chunks_exact(PageNumber::ENCODED_LEN)
-            .nth(position)
-        else {
+        let Some(field) = self.fields().get(position) else {
             return Ok(None);
         };
-        PageNumber::decode([field[0], field[1], field[2], field[3]])
-            .map(Some)
-            .ok_or(Fault::NoPage)
+        PageNumber::decode(*field).map(Some).ok_or(Fault::NoPage)
     }
 
     /// The numbers in order. A field that holds no page number is an
     /// error.
     pub fn iter(&self) -> impl Iterator<Item = Result<PageNumber, Fault>> + 'a {
-        self.bytes
-            .chunks_exact(PageNumber::ENCODED_LEN)
-            .map(|field| {
-                PageNumber::decode([field[0], field[1], field[2], field[3]]).ok_or(Fault::NoPage)
-            })
+        self.fields()
+            .iter()
+            .map(|field| PageNumber::decode(*field).ok_or(Fault::NoPage))
     }
 
     /// Checks that every field holds a page number.
@@ -276,11 +273,9 @@ pub fn long_index_page(
     image[1] = level;
     image[2..4].copy_from_slice(&(pages.len() as u16).to_le_bytes());
     image[4..8].copy_from_slice(&number.encode());
-    for (field, page) in image[INDEX_HEADER..]
-        .chunks_exact_mut(PageNumber::ENCODED_LEN)
-        .zip(pages)
-    {
-        field.copy_from_slice(&page.encode());
+    let fields = image[INDEX_HEADER..].as_chunks_mut().0;
+    for (field, page) in fields.iter_mut().zip(pages) {
+        *field = page.encode();
     }
     seal(&mut image, place);
     Ok(image)
