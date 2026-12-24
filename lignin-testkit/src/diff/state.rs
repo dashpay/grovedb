@@ -526,6 +526,51 @@ pub fn node_records_below<'db, E: StreamEngine>(
     most: usize,
     grove_version: &GroveVersion,
 ) -> Result<Option<BTreeMap<NodeKey, bool>>, String> {
+    let records = walked_below(db, transaction, path, most, grove_version)?;
+    let keeps_a_merk = |(key, below): (NodeKey, Below)| (key, below.keeps_a_merk);
+    Ok(records.map(|records| records.into_iter().map(keeps_a_merk).collect()))
+}
+
+/// Whether the walk of [`node_records_below`] from `path` came to its
+/// end and met no element that takes part in backward references, on
+/// either side of one (`Element::supports_backward_references`: an item
+/// that keeps them, or a bidirectional reference). It is the walk by
+/// which GroveDB finds such elements in a tree before a batch removes
+/// it, so the records that an engine kept under the prefixes are in it.
+/// Not so where the walk fails, where there are more than `most`
+/// records, or where a record is no element that can be read.
+pub fn none_takes_part_below<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+    most: usize,
+    grove_version: &GroveVersion,
+) -> bool {
+    let walked = walked_below(db, transaction, path, most, grove_version);
+    let none = |records: BTreeMap<NodeKey, Below>| {
+        let mut records = records.into_values();
+        records.all(|below| below.takes_part == Some(false))
+    };
+    walked.ok().flatten().is_some_and(none)
+}
+
+/// What the walk of [`node_records_below`] reads of a node record.
+struct Below {
+    /// Whether the record is the element of a tree that keeps a Merk.
+    keeps_a_merk: bool,
+    /// Whether the record is an element that takes part in backward
+    /// references, where it is an element that can be read.
+    takes_part: Option<bool>,
+}
+
+/// The walk of [`node_records_below`], with what it read of each record.
+fn walked_below<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+    most: usize,
+    grove_version: &GroveVersion,
+) -> Result<Option<BTreeMap<NodeKey, Below>>, String> {
     let mut found = BTreeMap::new();
     let mut queue = vec![path.to_vec()];
     while let Some(path) = queue.pop() {
@@ -540,15 +585,20 @@ pub fn node_records_below<'db, E: StreamEngine>(
             if record.keyspace != Keyspace::Nodes {
                 continue;
             }
-            let element = Element::raw_decode(&record.value, grove_version);
-            let keeps_a_merk =
-                element.is_ok_and(|tree| tree.is_any_tree() && !tree.uses_non_merk_data_storage());
+            let element = Element::raw_decode(&record.value, grove_version).ok();
+            let keeps_a_merk = element
+                .as_ref()
+                .is_some_and(|tree| tree.is_any_tree() && !tree.uses_non_merk_data_storage());
             if keeps_a_merk {
                 let mut below = path.clone();
                 below.push(record.key.clone());
                 queue.push(below);
             }
-            found.insert((path.clone(), record.key), keeps_a_merk);
+            let below = Below {
+                keeps_a_merk,
+                takes_part: element.map(|element| element.supports_backward_references()),
+            };
+            found.insert((path.clone(), record.key), below);
             if found.len() > most {
                 return Ok(None);
             }

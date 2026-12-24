@@ -163,7 +163,10 @@
 //!   that are no references, and, in a case that has met an element
 //!   that takes part in backward references, the write carries no such
 //!   element and the reference reads under a key it names neither one
-//!   nor a tree with elements ([`Known::may_touch_backward_references`]),
+//!   nor a tree with elements, or, where the batch lists plain deletes
+//!   alone, a tree in which GroveDB's look for such elements finds one
+//!   or cannot be followed to its end
+//!   ([`Known::may_touch_backward_references`]),
 //!   so that the Merks the
 //!   batch opens by the element above them are those of its operations
 //!   and the ones above them. That the record is one the
@@ -341,7 +344,7 @@ use super::pair::Part;
 use super::state::Record;
 use super::state::{
     a_node_is_under, a_record_is_under, a_secondary_holds_a_row, node_keys_below,
-    node_records_below, Keyspace, NodeKey,
+    node_records_below, none_takes_part_below, Keyspace, NodeKey,
 };
 use crate::golden::step::{Outcome, Proof, Proved, Step, Value, Verification};
 use crate::workload::{
@@ -1949,7 +1952,20 @@ impl Known {
     /// that it names (a direct insert its own, a batch those its
     /// operations name, [`keyed`]) `reference` reads one, or a tree
     /// that keeps a Merk and holds elements, or cannot read what is
-    /// there. GroveDB plans the upkeep of backward references for a
+    /// there.
+    ///
+    /// A batch that lists plain deletes and nothing else is held to
+    /// what GroveDB's look finds, and not to whether the tree holds
+    /// elements: under a key that it names, a tree that keeps a Merk
+    /// counts only where the walk of that look from the tree
+    /// ([`none_takes_part_below`], up to [`MOST_LISTED_BELOW`] records)
+    /// meets an element that takes part, fails, is cut short, or meets
+    /// a record it cannot read. Such a batch puts nothing, so it plans
+    /// the upkeep only for an element that takes part under a key it
+    /// names, and where it removes a tree in which none does, it has
+    /// looked and opened nothing for one.
+    ///
+    /// GroveDB plans the upkeep of backward references for a
     /// batch, and for a direct insert, only where an element it puts,
     /// or one it finds under the key of an operation, takes part in
     /// them (`grovedb/src/batch/backward_references.rs`,
@@ -1977,6 +1993,8 @@ impl Known {
             places.push(joined(path, key));
         }
         places.extend(op.batch_ops().flat_map(keyed));
+        let deletes_alone = matches!(op, Op::Batch(_) | Op::FlagsBatch(_))
+            && (op.batch_ops()).all(|batch_op| matches!(batch_op, BatchOp::Delete { .. }));
         let (db, transaction) = reference;
         places.iter().any(|place| {
             let Some((key, above)) = place.split_last() else {
@@ -1994,7 +2012,13 @@ impl Known {
                 Ok(Some(element))
                     if element.is_any_tree() && !element.uses_non_merk_data_storage() =>
                 {
-                    holds_elements(db, transaction, place, grove_version)
+                    match deletes_alone {
+                        true => {
+                            let most = MOST_LISTED_BELOW;
+                            !none_takes_part_below(db, transaction, place, most, grove_version)
+                        }
+                        false => holds_elements(db, transaction, place, grove_version),
+                    }
                 }
                 Ok(_) => false,
                 Err(_) => true,
@@ -5708,6 +5732,85 @@ mod tests {
             ]);
             assert!(asked_of(&met, &removes_a_full_tree).is_empty());
             assert_eq!(asked_of(&known, &removes_a_full_tree).len(), 1);
+            // A batch that lists plain deletes alone is held to what
+            // GroveDB's look through a tree it removes finds: with no
+            // element that takes part in `a`, which holds elements, or
+            // in `u`, it has such a subtree as a case that has met none.
+            let removes = |tree: &[u8], flags: bool| {
+                let deletes = vec![
+                    BatchOp::Delete {
+                        path: path(&[b"p", b"t", b"held"]),
+                        key: b"k".to_vec(),
+                    },
+                    BatchOp::Delete {
+                        path: path(&[b"p", b"t"]),
+                        key: b"held".to_vec(),
+                    },
+                    BatchOp::Delete {
+                        path: path(&[b"p"]),
+                        key: tree.to_vec(),
+                    },
+                ];
+                match flags {
+                    true => Op::FlagsBatch(deletes),
+                    false => Op::Batch(deletes),
+                }
+            };
+            for tree in [b"a", b"u"] {
+                for flags in [false, true] {
+                    let op = removes(tree, flags);
+                    assert_eq!(asked_of(&met, &op), [path(&[b"p", b"t", b"held"])]);
+                    assert_eq!(asked_of(&met, &op), asked_of(&known, &op), "{op:?}");
+                }
+            }
+            // The walk of that look, cut short, says nothing.
+            let none_in = |tree: &[u8], most: usize| {
+                let block = on_reference.block();
+                none_takes_part_below(&reference, block, &path(&[b"p", tree]), most, grove_version)
+            };
+            assert!(none_in(b"a", MOST_LISTED_BELOW) && none_in(b"a", 2));
+            assert!(!none_in(b"a", 1));
+            // With an element that takes part in the tree, one level
+            // down in `a` and directly in `u`, it has none, whether or
+            // not the operations declare the check; a case that has met
+            // no such element is not asked.
+            if Known::looks_in_the_order_listed(grove_version) {
+                for planted in [
+                    insert(&[b"p", b"a"], b"y", Element::empty_tree()),
+                    insert(&[b"p", b"a", b"y"], b"j", item.clone()),
+                    insert(&[b"p", b"u"], b"j", item.clone()),
+                ] {
+                    on_reference
+                        .apply(&planted, grove_version)
+                        .unwrap()
+                        .unwrap_or_else(|error| panic!("{planted:?}: {error}"));
+                }
+                let asked = |known: &Known, op: &Op| {
+                    known.named_by_a_kept_record_alone(
+                        (&reference, on_reference.block()),
+                        (&candidate, on_candidate.block()),
+                        op,
+                        grove_version,
+                    )
+                };
+                for tree in [b"a", b"u"] {
+                    let block = on_reference.block();
+                    let at = path(&[b"p", tree]);
+                    let most = MOST_LISTED_BELOW;
+                    assert!(!none_takes_part_below(
+                        &reference,
+                        block,
+                        &at,
+                        most,
+                        grove_version
+                    ));
+                    for flags in [false, true] {
+                        let op = removes(tree, flags);
+                        assert!(asked(&met, &op).is_empty(), "{op:?}");
+                        assert_eq!(asked(&known, &op).len(), 1, "{op:?}");
+                    }
+                }
+            }
             if Known::looks_in_the_order_listed(grove_version) {
                 let over = insert(&[b"p", b"t", b"held"], b"k", item.clone());
                 on_reference
@@ -5724,6 +5827,120 @@ mod tests {
                 };
                 assert!(asked(&met).is_empty());
                 assert_eq!(asked(&known).len(), 1);
+            }
+        }
+    }
+
+    /// The walk that says whether a tree holds an element which takes
+    /// part in backward references ([`none_takes_part_below`]) is held
+    /// to GroveDB's own look by what the reference does with a checked
+    /// batch that removes the tree by a plain delete: GroveDB takes the
+    /// batch where its look finds no such element, and refuses it where
+    /// it finds one that the batch does not delete itself. On every
+    /// grove version the walk says none exactly where the reference
+    /// takes the batch. An element of either side, an item that keeps
+    /// backward references and a bidirectional reference, is tried
+    /// directly in the tree and one level down, bare and wrapped: the
+    /// reference stores a bare one from grove version 4 on, where the
+    /// walk then finds it and the batch is refused for it, and stores
+    /// no wrapped one on any, so that the tree holds none.
+    #[test]
+    fn the_walk_for_elements_that_take_part_says_none_where_a_checked_delete_of_the_tree_is_taken()
+    {
+        use grovedb::reference_path::ReferencePathType;
+
+        let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+            Op::Write(Write::Insert {
+                path: path(at),
+                key: key.to_vec(),
+                element,
+            })
+        };
+        let put = |at: &[&[u8]], key: &[u8], element: Element| {
+            Op::Batch(vec![BatchOp::InsertOrReplace {
+                path: path(at),
+                key: key.to_vec(),
+                element,
+            }])
+        };
+        let item = || Element::new_item_allowing_bidirectional_references(vec![1]);
+        let reference_to_the_target = || {
+            let target = path(&[b"p", b"target"]);
+            Element::new_bidirectional_reference(ReferencePathType::AbsolutePathReference(target))
+        };
+        let wrapped = |element: Element| Element::NonCounted(Box::new(element));
+        let direct: &[&[u8]] = &[b"p", b"t"];
+        let down: &[&[u8]] = &[b"p", b"t", b"s"];
+        // What is tried, where, and whether it is bare.
+        let mut tried: Vec<(String, Option<Op>, bool)> = vec![("nothing".to_string(), None, false)];
+        for (place, at) in [("directly", direct), ("one level down", down)] {
+            for (side, element) in [
+                ("an item that keeps backward references", item()),
+                ("a bidirectional reference", reference_to_the_target()),
+            ] {
+                let bare = insert(at, b"j", element.clone());
+                tried.push((format!("{side}, {place}"), Some(bare), true));
+                let by_an_insert = insert(at, b"j", wrapped(element.clone()));
+                tried.push((
+                    format!("{side}, wrapped, {place}"),
+                    Some(by_an_insert),
+                    false,
+                ));
+                let by_a_batch = put(at, b"j", wrapped(element));
+                let what = format!("{side}, wrapped, by a batch, {place}");
+                tried.push((what, Some(by_a_batch), false));
+            }
+        }
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            let number = number + 1;
+            for (what, planted, bare) in &tried {
+                let what = format!("{what}, on grove version {number}");
+                let dir = scratch();
+                let db: GroveDb<RocksDbEngine> =
+                    GroveDb::open_with_engine(dir.path()).expect("a database");
+                let mut transactions = Transactions::new(&db);
+                for op in [
+                    insert(&[], b"p", Element::empty_tree()),
+                    insert(&[b"p"], b"target", item()),
+                    insert(&[b"p"], b"t", Element::empty_tree()),
+                    insert(&[b"p", b"t"], b"i", Element::new_item(vec![1])),
+                    insert(&[b"p", b"t"], b"s", Element::empty_tree()),
+                    insert(&[b"p", b"t", b"s"], b"i", Element::new_item(vec![2])),
+                    Op::Commit,
+                ] {
+                    // The target is an item that keeps backward
+                    // references, which grove versions 1 to 3 refuse.
+                    let made = transactions.apply(&op, grove_version).unwrap();
+                    let the_target =
+                        matches!(&op, Op::Write(Write::Insert { key, .. }) if key == b"target");
+                    assert_eq!(made.is_ok(), !the_target || number >= 4, "{what}: {op:?}");
+                }
+                let stored = planted
+                    .as_ref()
+                    .is_some_and(|op| transactions.apply(op, grove_version).unwrap().is_ok());
+                assert_eq!(stored, *bare && number >= 4, "{what}");
+                let most = MOST_LISTED_BELOW;
+                let block = transactions.block();
+                let none = none_takes_part_below(&db, block, &path(direct), most, grove_version);
+                assert_eq!(none, !stored, "{what}");
+                let removal = Op::Batch(vec![BatchOp::Delete {
+                    path: path(&[b"p"]),
+                    key: b"t".to_vec(),
+                }]);
+                let removed = transactions.apply(&removal, grove_version).unwrap();
+                assert_eq!(
+                    removed.is_ok(),
+                    none,
+                    "{what}: {:?}",
+                    removed.as_ref().err()
+                );
+                if let Err(refused) = removed {
+                    let words = refused.to_string();
+                    assert!(
+                        words.contains("backward-reference participants"),
+                        "{what}: {words}"
+                    );
+                }
             }
         }
     }
