@@ -997,3 +997,51 @@ fn the_reader_of_a_new_engine_is_off_but_where_a_test_run_asks_for_it() {
     assert_eq!(read(&db), 0);
     assert_eq!(db.engine().reader_counts().passed_on(), 0);
 }
+
+/// What the reader of an engine counted is in the sum of the process
+/// once the engine is closed: the reads it answered, and those it passed
+/// on, by rule. Other tests close engines beside this one, so the sum is
+/// held to have grown by this engine's counts at least.
+#[test]
+fn the_counts_of_an_engine_that_is_closed_are_in_the_sum_of_the_process() {
+    use crate::engine::lignin::reader::counts_of_closed_engines;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
+    let v = GroveVersion::latest();
+    let root: &[&[u8]] = &[];
+    let item = Element::new_item(b"an item".to_vec());
+    db.insert(root, b"key", item.clone(), None, None, v)
+        .unwrap()
+        .expect("an insert");
+    db.insert(root, b"flat", Element::empty_mmr_tree(), None, None, v)
+        .unwrap()
+        .expect("an insert");
+    db.engine().read_with_the_reader(true);
+    let before_these = db.engine().reader_counts();
+    for _ in 0..7 {
+        assert_eq!(db.get(root, b"key", None, v).unwrap().expect("a get"), item);
+    }
+    // A read under a tree that keeps flat records is passed on.
+    let under: &[&[u8]] = &[b"flat"];
+    for _ in 0..3 {
+        let _ = db.get(under, b"key", None, v).unwrap();
+    }
+    let own = db.engine().reader_counts();
+    assert_eq!(own.served - before_these.served, 7);
+    let flat = FLAT_RECORDS.0;
+    let passed = |counts: &ReaderCounts| counts.passed.get(flat).copied().unwrap_or(0);
+    assert_eq!(passed(&own) - passed(&before_these), 3);
+
+    let before = counts_of_closed_engines();
+    drop(db);
+    let after = counts_of_closed_engines();
+    assert!(
+        after.served >= before.served + own.served,
+        "{after:?} after {before:?} and {own:?}"
+    );
+    assert!(
+        passed(&after) >= passed(&before) + passed(&own),
+        "{after:?} after {before:?} and {own:?}"
+    );
+}

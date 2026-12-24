@@ -8,7 +8,9 @@
 //! through Merk, and says `None` for every other, which `GroveDb` then
 //! makes through Merk. Which reads are passed on is a rule of the code
 //! ([`Rule`]), and the engine counts them by rule
-//! ([`LigninEngine::reader_counts`]).
+//! ([`LigninEngine::reader_counts`]). What the engines of a process had
+//! counted when they were closed is kept in one sum
+//! ([`counts_of_closed_engines`]).
 //!
 //! With the reader off every read goes through Merk, as it did before
 //! the reader. It is off on a new engine, but in the tests of this crate
@@ -120,6 +122,59 @@ impl ReaderCounts {
     pub fn passed_on(&self) -> u64 {
         self.passed.values().sum()
     }
+
+    /// Adds what `more` counted.
+    fn add(&mut self, more: &Self) {
+        self.served += more.served;
+        self.queries += more.queries;
+        self.proofs += more.proofs;
+        for (rule, passed) in &more.passed {
+            *self.passed.entry(rule).or_default() += passed;
+        }
+    }
+}
+
+/// What the readers of the engines that this process closed had counted.
+static CLOSED: Mutex<ReaderCounts> = Mutex::new(ReaderCounts {
+    served: 0,
+    queries: 0,
+    proofs: 0,
+    passed: BTreeMap::new(),
+});
+
+/// How many reads the readers of the engines of this process answered
+/// and passed on, summed over the engines that were closed. A program
+/// that opens many engines one after the other, as a comparison of
+/// engines does, reads here what their readers did in all.
+pub fn counts_of_closed_engines() -> ReaderCounts {
+    CLOSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+impl Reader {
+    fn counts(&self) -> ReaderCounts {
+        let passed = self.passed.lock();
+        ReaderCounts {
+            served: self.served.load(Ordering::Relaxed),
+            queries: self.queries.load(Ordering::Relaxed),
+            proofs: self.proofs.load(Ordering::Relaxed),
+            passed: passed.unwrap_or_else(PoisonError::into_inner).clone(),
+        }
+    }
+}
+
+impl Drop for Reader {
+    /// The counts of an engine that is closed go into the sum of the
+    /// process.
+    fn drop(&mut self) {
+        let counts = self.counts();
+        CLOSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(&counts);
+    }
 }
 
 /// What a read is of, by which the reader counts it.
@@ -179,13 +234,7 @@ impl LigninEngine {
     /// How many reads the reader of this engine answered and how many it
     /// passed on, since the engine was made.
     pub fn reader_counts(&self) -> ReaderCounts {
-        let passed = self.reader.passed.lock();
-        ReaderCounts {
-            served: self.reader.served.load(Ordering::Relaxed),
-            queries: self.reader.queries.load(Ordering::Relaxed),
-            proofs: self.reader.proofs.load(Ordering::Relaxed),
-            passed: passed.unwrap_or_else(PoisonError::into_inner).clone(),
-        }
+        self.reader.counts()
     }
 
     /// Counts a read that is passed on by `rule`, and answers for it that

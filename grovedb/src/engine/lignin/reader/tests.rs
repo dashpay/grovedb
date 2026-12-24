@@ -22,6 +22,7 @@ use grovedb_version::version::GroveVersion;
 use super::{
     query::Asked,
     walk::{Halt, Walk},
+    ReaderCounts,
 };
 use crate::{
     element::{query::ElementQueryExtensions, query_options::QueryOptions},
@@ -274,4 +275,30 @@ fn a_key_is_charged_the_open_as_it_is_when_the_key_is_read() {
     let second_after = through_merk(&db, &transaction, one(b"d"), v);
     assert_ne!(second_after, second_before, "the write changed no open");
     assert_eq!(cost, first + second_after);
+}
+
+/// The counts of one reader added to a sum: each number, and each rule
+/// with what the sum had of it.
+#[test]
+fn the_counts_of_a_reader_are_added_to_a_sum_rule_by_rule() {
+    let mut sum = ReaderCounts {
+        served: 5,
+        queries: 2,
+        proofs: 1,
+        passed: [("one rule", 4)].into(),
+    };
+    sum.add(&ReaderCounts {
+        served: 20,
+        queries: 3,
+        proofs: 7,
+        passed: [("one rule", 1), ("another", 6)].into(),
+    });
+    let expected = ReaderCounts {
+        served: 25,
+        queries: 5,
+        proofs: 8,
+        passed: [("another", 6), ("one rule", 5)].into(),
+    };
+    assert_eq!(sum, expected);
+    assert_eq!(sum.passed_on(), 11);
 }
