@@ -10,7 +10,6 @@
 //! documents live.
 
 use grovedb::{element::reference_path::ReferencePathType, Element};
-use grovedb_version::version::GroveVersion;
 
 use super::{
     build::{self, child},
@@ -60,6 +59,8 @@ pub struct Aging {
     live: Vec<u32>,
     /// How many of them each owner has.
     of_owner: Vec<u32>,
+    /// An owner for whom the load made no document, and so no tree.
+    bare_owner: Option<usize>,
     made: u64,
     steps: u64,
     document_flags: usize,
@@ -75,6 +76,7 @@ impl Aging {
         for index in 0..workload.documents {
             of_owner[workload.owner_of(seed, index) as usize] += 1;
         }
+        let bare_owner = of_owner.iter().position(|&documents| documents == 0);
         let mut aging = Self {
             workload,
             seed,
@@ -83,31 +85,26 @@ impl Aging {
                 .map(|index| u32::try_from(index).expect("fewer documents than 2^32"))
                 .collect(),
             of_owner,
+            bare_owner,
             made: 0,
             steps: 0,
             document_flags: 0,
             reference_flags: 0,
         };
-        let version = GroveVersion::latest();
-        let len = |element: Element| element.serialize(version).expect("an element").len();
+        let flags = |element: &Element| element.get_flags().as_ref().map_or(0, Vec::len);
         let (document, reference) = workload.elements(seed, 0);
-        let (document, reference) = (len(document), len(reference));
-        aging.document_flags = (0..128)
-            .find(|&flags| {
-                aging.document_flags = flags;
-                len(aging.document(Doc::Loaded(0), 0)) == document
-            })
-            .expect("flags that give a document its length");
-        aging.reference_flags = (0..128)
-            .find(|&flags| {
-                aging.reference_flags = flags;
-                len(aging.reference(Doc::Loaded(0))) == reference
-            })
-            .expect("flags that give a reference its length");
+        aging.document_flags = flags(&document);
+        aging.reference_flags = flags(&reference);
         for _ in 0..steps {
             aging.next();
         }
         aging
+    }
+
+    /// An owner that the load made no document for, if there is one. The
+    /// run would write below a tree that the owner does not have.
+    pub fn bare_owner(&self) -> Option<usize> {
+        self.bare_owner
     }
 
     /// How many documents live.
@@ -233,12 +230,10 @@ impl Aging {
     /// The element of a document the run writes: `version` 0 where it
     /// creates it, and the count of its replaces after that.
     fn document(&self, doc: Doc, version: u64) -> Element {
-        let mut body = vec![0u8; self.workload.document_size as usize];
-        let mut rng = Rng::derive(
-            self.seed,
-            DOMAIN_AGED_DOCUMENT + 1 + version,
-            self.index(doc),
-        );
+        let (domain, index) = (DOMAIN_AGED_DOCUMENT + 1 + version, self.index(doc));
+        let size = self.workload.body_size(self.seed, domain, index);
+        let mut body = vec![0u8; size as usize];
+        let mut rng = Rng::derive(self.seed, domain, index);
         for chunk in body.chunks_mut(32) {
             chunk.copy_from_slice(&rng.id()[..chunk.len()]);
         }
@@ -285,7 +280,10 @@ impl Aging {
 
 #[cfg(test)]
 mod tests {
+    use grovedb_version::version::GroveVersion;
+
     use super::*;
+    use crate::workload::drive::Sizes;
 
     fn workload(index: Index) -> Documents {
         Documents {
@@ -294,6 +292,47 @@ mod tests {
             index,
             ..Documents::reference()
         }
+    }
+
+    /// The bodies the run writes have the sizes of the workload, and its
+    /// elements the flags of the load's.
+    #[test]
+    fn what_the_run_writes_is_as_long_as_what_the_load_wrote() {
+        let len = |element: &Element| element.serialize(GroveVersion::latest()).unwrap().len();
+        let fixed = Aging::new(workload(Index::Owner), 3, 0);
+        let (document, reference) = fixed.workload.elements(3, 0);
+        assert_eq!(len(&fixed.document(Doc::Made(7), 2)), len(&document));
+        assert_eq!(len(&fixed.reference(Doc::Made(7))), len(&reference));
+
+        let mixed = Documents {
+            sizes: Sizes::Mixed,
+            ..workload(Index::Owner)
+        };
+        let aging = Aging::new(mixed, 0, 100);
+        let mut small = 0;
+        for made in 0..1_000 {
+            let Element::Item(body, Some(flags)) = aging.document(Doc::Made(made), 0) else {
+                panic!("a document is an item with flags");
+            };
+            assert_eq!(flags.len(), aging.document_flags);
+            assert!((32..6_144).contains(&body.len()), "{}", body.len());
+            small += u32::from(body.len() < 128);
+        }
+        assert!((300..500).contains(&small), "{small} of 1000, and not 400");
+    }
+
+    /// An owner without a document of the load has no tree to write below.
+    #[test]
+    fn an_owner_without_a_document_is_named() {
+        assert_eq!(Aging::new(workload(Index::Owner), 3, 0).bare_owner(), None);
+        let sparse = Documents {
+            documents: 20,
+            owners: 100,
+            ..workload(Index::Owner)
+        };
+        let aging = Aging::new(sparse, 0, 0);
+        let bare = aging.bare_owner().unwrap() as u64;
+        assert!((0..20).all(|index| sparse.owner_of(0, index) != bare));
     }
 
     /// The run is the same however it is cut, keeps the number of documents,

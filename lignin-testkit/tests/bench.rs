@@ -1178,11 +1178,25 @@ fn a_sitting_takes_both_engines_in_turns() {
     assert!(again.contains(&printed), "{again}\n{printed}");
     assert!(printed.contains("not resolved"), "{printed}");
     let path = out.display();
-    let line = format!("pair-table --pool --measures cycles,instructions {path} {path}");
+    let other = dir.path().join("other.json");
+    let mut again = sitting.clone();
+    again.turns[0].unit_us[0] += 1.0;
+    std::fs::write(&other, serde_json::to_string(&again).unwrap()).unwrap();
+    let line = format!(
+        "pair-table --pool --measures cycles,instructions {path} {}",
+        other.display()
+    );
     let pooled = cli::main_with(&args(line)).unwrap();
     assert!(
         pooled.contains("pooled\n") && !pooled.contains("wall median"),
         "{pooled}"
+    );
+    let line = format!("pair-table --scored size {path}").replace("size", "size-on-disk");
+    assert!(cli::main_with(&args(line)).is_err());
+    let unscored = cli::main_with(&args(format!("pair-table --scored none {path}"))).unwrap();
+    assert!(
+        unscored.contains("not scored") && !unscored.contains("not resolved"),
+        "{unscored}"
     );
     for (line, message) in [
         (
@@ -1192,6 +1206,10 @@ fn a_sitting_takes_both_engines_in_turns() {
         (
             "pair-table --measures".to_string(),
             "--measures needs a value",
+        ),
+        (
+            format!("pair-table --pool {path} {path}"),
+            "a sitting is pooled with another, and not with itself",
         ),
     ] {
         assert_eq!(

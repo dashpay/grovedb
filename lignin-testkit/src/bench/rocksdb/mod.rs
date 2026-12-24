@@ -334,9 +334,10 @@ impl Engine for RocksDbEngine {
     }
 
     fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError> {
-        let mut ended = CpuClocks::now();
         let deadline = std::time::Instant::now() + BACKGROUND_TIMEOUT;
-        let mut idle_polls = 0;
+        self.read_info_log()?;
+        let mut ended = CpuClocks::now();
+        let (mut last, mut idle_polls) = (self.events, 0);
         while idle_polls < IDLE_POLLS {
             if std::time::Instant::now() > deadline {
                 return Err(BenchError::Check(format!(
@@ -345,12 +346,15 @@ impl Engine for RocksDbEngine {
             }
             std::thread::sleep(IDLE_POLL_INTERVAL);
             self.read_info_log()?;
-            idle_polls = if self.events.idle() {
+            // A job that ended since the last look, or began and ended, was
+            // work up to now.
+            idle_polls = if self.events.idle() && self.events == last {
                 idle_polls + 1
             } else {
                 ended = CpuClocks::now();
                 0
             };
+            last = self.events;
         }
         Ok(ended)
     }

@@ -12,7 +12,7 @@
 //!
 //! The background work counts as idle once a turn of write-back that
 //! began after the wait did has ended, no value waits for its place, and
-//! five readings in a row, each a fifth of the quiet time after the one
+//! fifty readings in a row, each a fiftieth of the quiet time after the one
 //! before, found no turn of write-back under way and the same counts of
 //! what write-back, the cleaner and the reclaimer have written, moved
 //! and given back. The quiet time is a second, or three idle times of

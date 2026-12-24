@@ -118,14 +118,17 @@ pub(super) fn cold<E: Engine>(
                 "the page cache could not be dropped for a cold read".to_string(),
             ));
         }
-        let bytes = || machine::process_io("read_bytes").unwrap_or(0);
-        let (began, mark) = (bytes(), opening.start());
+        let bytes = || {
+            machine::process_io("read_bytes")
+                .ok_or_else(|| BenchError::Check("no count of a process's reads here".to_string()))
+        };
+        let (began, mark) = (bytes()?, opening.start());
         let (opened, elapsed) = timed(|| E::open_with(dir, &settings.engine));
         opening.stop(mark);
         engine = opened?;
         engine.settle()?;
         cold.open_us.push(micros(elapsed));
-        cold.open_bytes += bytes() - began;
+        cold.open_bytes += bytes()? - began;
         let counted = engine.counters()?.page_reads;
         let (own, process) = (thread_bytes(), StorageReads::now());
         let mark = meter.start();

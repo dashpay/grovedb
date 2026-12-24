@@ -89,7 +89,9 @@ tables() {
             [ -s "$out/$name-$shape.json" ] || continue
             [ "$name-$shape" = larger-0 ] && echo "limit 384 MiB, the state 2.7 times that; at 256 RocksDB is killed: it keeps 128 MiB of flushed writes beside the 64 it fills"
             case $name in
-                warm* | after*) "$bin" pair-table "$out/$name-$shape.json" ;;
+                warm) "$bin" pair-table --scored "wall median,$counts" "$out/$name-$shape.json" ;;
+                after) "$bin" pair-table --scored "$counts" "$out/$name-$shape.json" ;;
+                *-512) "$bin" pair-table --scored none "$out/$name-$shape.json" ;;
                 beside) "$bin" pair-table --measures "$beside" "$out/$name-$shape.json" ;;
                 *) "$bin" pair-table --measures "$counts" "$out/$name-$shape.json" ;;
             esac

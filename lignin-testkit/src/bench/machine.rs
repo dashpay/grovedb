@@ -684,8 +684,26 @@ pub struct Perf {
     child: Child,
     control: File,
     acks: mpsc::Receiver<String>,
+    /// The thread that reads what `perf` answers, and the pipe it reads:
+    /// it ends with [`END_OF_ACKS`], and not when `perf` does, since it has
+    /// the pipe open for writing too.
+    reader: Option<(std::thread::JoinHandle<()>, File)>,
     output: PathBuf,
     dir: PathBuf,
+}
+
+/// The line that ends the thread that reads the answers of a [`Perf`].
+const END_OF_ACKS: &str = "end";
+
+impl Drop for Perf {
+    fn drop(&mut self) {
+        if let Some((reader, mut acks)) = self.reader.take() {
+            // `perf` may have left a part of a line there.
+            if write!(acks, "\n{END_OF_ACKS}\n").is_ok() {
+                let _ = reader.join();
+            }
+        }
+    }
 }
 
 const PERF_ACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -837,20 +855,20 @@ impl Perf {
             .spawn()
             .ok()?;
         let (sender, acks) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(ack).lines() {
-                let Ok(line) = line else {
-                    return;
-                };
-                if sender.send(line).is_err() {
+        let end_of_acks = ack.try_clone().ok()?;
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(ack).lines().map_while(Result::ok) {
+                if line == END_OF_ACKS {
                     return;
                 }
+                let _ = sender.send(line);
             }
         });
         let mut perf = Perf {
             child,
             control,
             acks,
+            reader: Some((reader, end_of_acks)),
             output,
             dir: dir.to_path_buf(),
         };
@@ -1434,6 +1452,26 @@ mod tests {
         };
         // The other thread ran 20 million rounds of several each.
         assert!(counts.instructions < 5_000_000, "{}", counts.instructions);
+    }
+
+    /// A counter leaves no thread behind: a sitting makes some hundreds.
+    #[test]
+    fn a_counter_ends_the_thread_that_reads_its_answers() {
+        let (Some(tid), Ok(dir)) = (thread_id(), tempfile::tempdir()) else {
+            return;
+        };
+        let Some(perf) = Perf::attach(tid, &dir.path().join("perf-ends")) else {
+            return;
+        };
+        let (reader, _) = perf.reader.as_ref().unwrap();
+        let (sender, ended) = mpsc::channel();
+        let watched = reader.thread().id();
+        assert!(!reader.is_finished());
+        std::thread::spawn(move || {
+            let _ = perf.finish();
+            let _ = sender.send(watched);
+        });
+        assert_eq!(ended.recv_timeout(Duration::from_secs(60)), Ok(watched));
     }
 
     #[test]

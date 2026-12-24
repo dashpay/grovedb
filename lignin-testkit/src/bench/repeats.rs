@@ -10,6 +10,7 @@
 //! that two runs of one engine are apart, as a share of the smaller.
 
 use super::{
+    machine::ColdMethod,
     pair::{Bar, Verdict, LATE_ALLOWED},
     report::{self, Report, Row},
     run::LATE_SHARE,
@@ -362,6 +363,15 @@ pub fn table(reports: &[Report], times: bool) -> Result<String, BenchError> {
         if values.is_empty() {
             continue;
         }
+        let dropped = first.method.cold_method == ColdMethod::ReopenAndDropFileCache;
+        if *phase == "cold" && !dropped {
+            let _ = writeln!(
+                out,
+                "{name:<32} no row: the database was opened again, and its files were not \
+                 dropped from the page cache"
+            );
+            continue;
+        }
         let row = Repeated::of(&values).filter(|_| values.len() == runs.len());
         let Some(row) = row else {
             let _ = writeln!(out, "{name:<32} no row: too few runs, or a run without it");
@@ -451,6 +461,23 @@ mod tests {
         );
         assert!(!quick.contains("load: wall"), "{quick}");
         assert!(line(&table(&runs, true).unwrap(), "load: wall").ends_with(" missed"));
+
+        // A read behind an opening alone may be of the page cache.
+        let cold = |method: ColdMethod| {
+            let of = |name: &str| {
+                let mut get = row("point_get", "cold", 10.0);
+                get.storage_read_bytes_per_sample = Some(4_096.0);
+                engine(name, vec![get])
+            };
+            let mut one = report(vec![of("rocksdb"), of("lignindb")]);
+            one.method.cold_method = method;
+            line(
+                &table(&[one.clone(), one.clone(), one], false).unwrap(),
+                "cold point get",
+            )
+        };
+        assert!(cold(ColdMethod::Reopen).contains("no row"));
+        assert!(!cold(ColdMethod::ReopenAndDropFileCache).contains("no row"));
 
         // Of an engine that started too many blocks late nothing is judged.
         let mut behind = run(100.0, 20.0);

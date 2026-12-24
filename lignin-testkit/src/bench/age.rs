@@ -23,6 +23,28 @@ fn note<E: Engine>(scratch: &Path) -> PathBuf {
     scratch.join(format!("{}.aged", E::NAME))
 }
 
+/// Removes the note of `E`: the database it was of is there no more.
+pub(super) fn forget<E: Engine>(scratch: &Path) -> Result<(), BenchError> {
+    let path = note::<E>(scratch);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(BenchError::io(
+            format!("removing {}", path.display()),
+            error,
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a run whose load left an owner without a document.
+pub(super) fn check(aging: &Aging) -> Result<(), BenchError> {
+    match aging.bare_owner() {
+        Some(owner) => Err(BenchError::Check(format!(
+            "the state cannot be aged: owner {owner} had no document of the load"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// How many steps the kept database of `E` has been aged by: 0 without a
 /// note. Refused where the note says that an ageing did not end, since what
 /// lives there is not known then.
@@ -74,6 +96,7 @@ pub(super) fn age<E: Engine>(
         ..settings.workload()
     };
     let mut aging = Aging::new(loaded, settings.seed, from);
+    check(&aging)?;
     let path = note::<E>(&settings.scratch);
     let noted = |text: String| {
         std::fs::write(&path, text)
@@ -99,4 +122,25 @@ pub(super) fn age<E: Engine>(
             ", files by level {levels:?}"
         )),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::RocksDbEngine;
+
+    /// The count of an ageing goes with the database it was of.
+    #[test]
+    fn a_new_load_has_no_note_of_the_ageing_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::reference(dir.path().to_path_buf());
+        let steps = || steps_of::<RocksDbEngine>(&settings);
+        forget::<RocksDbEngine>(dir.path()).unwrap();
+        std::fs::write(note::<RocksDbEngine>(dir.path()), "aged=5\n").unwrap();
+        assert_eq!(steps().unwrap(), 5);
+        forget::<RocksDbEngine>(dir.path()).unwrap();
+        assert_eq!(steps().unwrap(), 0);
+        std::fs::write(note::<RocksDbEngine>(dir.path()), "aging from 0 by 5\n").unwrap();
+        assert!(steps().is_err());
+    }
 }

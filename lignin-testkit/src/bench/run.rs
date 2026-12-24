@@ -1198,11 +1198,23 @@ impl Reads {
     }
 
     /// Takes the next `steps` steps of the run that ages the state, and
-    /// gives the writes of each block of them.
-    pub(super) fn age(&mut self, steps: u64) -> Vec<Vec<Op>> {
+    /// gives the writes of each block of them. Refused where no owner is
+    /// left then whose references can be asked for.
+    pub(super) fn age(&mut self, steps: u64) -> Result<Vec<Vec<Op>>, BenchError> {
+        super::age::check(&self.aging)?;
         let blocks = self.aging.blocks(steps).collect();
-        self.full_owners = (self.aging).owners_with(u32::from(REFERENCES_PER_PROOF));
-        blocks
+        self.full_owners = Self::full_owners(&self.aging)?;
+        Ok(blocks)
+    }
+
+    fn full_owners(aging: &Aging) -> Result<Vec<u64>, BenchError> {
+        let owners = aging.owners_with(u32::from(REFERENCES_PER_PROOF));
+        if owners.is_empty() {
+            return Err(BenchError::Check(format!(
+                "no owner has {REFERENCES_PER_PROOF} documents to read through references"
+            )));
+        }
+        Ok(owners)
     }
 
     fn stream(settings: &Settings, stream: u64) -> Rng {
@@ -1218,12 +1230,7 @@ impl Reads {
             ..documents
         };
         let aging = Aging::new(loaded, settings.seed, aged);
-        let full_owners = aging.owners_with(u32::from(REFERENCES_PER_PROOF));
-        if full_owners.is_empty() {
-            return Err(BenchError::Check(format!(
-                "no owner has {REFERENCES_PER_PROOF} documents to read through references"
-            )));
-        }
+        let full_owners = Self::full_owners(&aging)?;
         Ok(Reads {
             documents,
             seed: settings.seed,
@@ -1979,6 +1986,7 @@ pub fn run_engine<E: Engine>(
     grove_version: &GroveVersion,
 ) -> Result<EngineReport, BenchError> {
     settings.check()?;
+    super::age::forget::<E>(&settings.scratch)?;
     let dir = settings.scratch.join(E::NAME);
     if dir.exists() {
         std::fs::remove_dir_all(&dir)

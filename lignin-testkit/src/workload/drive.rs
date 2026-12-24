@@ -401,7 +401,12 @@ impl Documents {
 
     /// The bytes of the body that `domain` and `index` name.
     fn body(&self, seed: u64, domain: u64, index: u64) -> Vec<u8> {
-        let size = match self.sizes {
+        Rng::derive(seed, domain, index).bytes(self.body_size(seed, domain, index))
+    }
+
+    /// How many they are.
+    pub(super) fn body_size(&self, seed: u64, domain: u64, index: u64) -> u32 {
+        match self.sizes {
             Sizes::Fixed => self.document_size,
             Sizes::Mixed => {
                 let mut rng = Rng::derive(seed, DOMAIN_DOCUMENT_SIZE ^ domain, index);
@@ -412,8 +417,7 @@ impl Documents {
                 };
                 least + rng.below(span) as u32
             }
-        };
-        Rng::derive(seed, domain, index).bytes(size)
+        }
     }
 
     fn creation_epoch(&self, index: u64) -> u16 {

@@ -203,7 +203,7 @@ pub struct Turn {
     /// counts them.
     #[serde(default)]
     pub page_reads: Option<u64>,
-    /// The files of each level at the turn's end, for an engine that has
+    /// The files of each level as the turn began, for an engine that has
     /// levels ([`Engine::levels`]).
     #[serde(default)]
     pub levels: Option<Vec<u64>>,
@@ -411,7 +411,7 @@ pub fn worker<E: Engine + Sync>(
             if let [BETWEEN, count, rewarm, flush] = line.split(' ').collect::<Vec<_>>()[..] {
                 let (count, rewarm) = (count.parse::<u64>().ok().zip(rewarm.parse().ok()))
                     .ok_or_else(|| BenchError::Check(format!("no steps to take: {line:?}")))?;
-                age::commit_blocks(&mut engine, reads.age(count), grove_version)?;
+                age::commit_blocks(&mut engine, reads.age(count)?, grove_version)?;
                 if flush == FLUSH {
                     engine.flush()?;
                 }
@@ -434,6 +434,7 @@ pub fn worker<E: Engine + Sync>(
                 units,
                 cpu_between_us: cpu.process.saturating_sub(left.0.process) as f64 / 1e3,
                 between_us: left.1.elapsed().as_secs_f64() * 1e6,
+                levels: engine.levels()?,
                 ..Turn::default()
             };
             let mut unit_meter = Meter::new(settings, &format!("{}-units", E::NAME));
@@ -519,7 +520,6 @@ pub fn worker<E: Engine + Sync>(
             if turn.cold.is_none() {
                 turn.reads = done.totals.storage_reads;
             }
-            turn.levels = engine.levels()?;
             turn.in_memory = InMemory::now(engine.cache_capacity()?, engine.dir());
             turn.memory = CgroupMemory::now();
             turn.file_system = machine::file_system(engine.dir());
@@ -756,6 +756,19 @@ fn root_of_both([first, second]: &mut [Server; 2], after: &str) -> Result<String
     Ok(first)
 }
 
+/// What both engines answer to the first reads of the kind of `phase`, or
+/// an error where they answer differently.
+fn answers_of_both([first, second]: &mut [Server; 2], phase: &str) -> Result<Answers, BenchError> {
+    let asked = format!("{ANSWERS} {phase} {ANSWERED}");
+    let (first, second) = (first.ask::<Answers>(&asked)?, second.ask(&asked)?);
+    if first != second {
+        return Err(BenchError::Check(format!(
+            "{phase}: the engines answer differently: {first:?} and {second:?}"
+        )));
+    }
+    Ok(first)
+}
+
 /// Runs a sitting over two workers, started with `commands`, and hands
 /// every turn to `seen` as it ends. Before each group of reads both engines
 /// do what `between` says: what a read costs RocksDB depends on how many
@@ -779,15 +792,7 @@ pub fn drive(
     let (mut turns, mut answers) = (Vec::new(), Vec::new());
     for phase in &plan {
         if is_read(&phase.phase) {
-            let asked = format!("{ANSWERS} {} {ANSWERED}", phase.phase);
-            let [first, second] = &mut servers;
-            let (first, second) = (first.ask::<Answers>(&asked)?, second.ask(&asked)?);
-            if first != second {
-                return Err(BenchError::Check(format!(
-                    "{}: the engines answer differently: {first:?} and {second:?}",
-                    phase.phase
-                )));
-            }
+            let first = answers_of_both(&mut servers, &phase.phase)?;
             answers.push((phase.phase.clone(), first));
         }
         for group in 0..phase.groups {
@@ -811,6 +816,10 @@ pub fn drive(
                 seen(&turn)?;
                 turns.push(turn);
             }
+        }
+        // The state its last group was read in is not that of the first.
+        if between.steps > 0 && is_read(&phase.phase) {
+            answers_of_both(&mut servers, &phase.phase)?;
         }
         // Both engines wrote the same, in the turns or between them.
         root_of_both(&mut servers, &phase.phase)?;
@@ -1186,7 +1195,8 @@ pub const MEASURES: &[Measure] = &[
     }),
     total("CPU of every thread", |turn| {
         // Beside a writer the faster engine makes more reads, and uses more.
-        turn.beside.is_none().then_some(())?;
+        // Over cold reads no other thread's CPU is measured.
+        (turn.beside.is_none() && turn.cold.is_none()).then_some(())?;
         Some(turn.thread_cpu_us? + turn.background_cpu_us)
     }),
     // Of an aged state that is written on between the groups, so over whole
@@ -1205,6 +1215,7 @@ impl Sitting {
     /// resolved is sat once more at the same size, and the two are read
     /// together. Refused where the two were not asked for the same, and
     /// where one does not say what it was asked or which state it was of.
+    /// A sitting is not its own repeat.
     pub fn pooled(mut self, other: Sitting) -> Result<Sitting, BenchError> {
         let same = self.engines == other.engines
             && self.plan == other.plan
@@ -1214,11 +1225,17 @@ impl Sitting {
             && self.state == other.state
             && !self.asked.is_empty()
             && !self.state.is_empty()
+            && self.stood() == other.stood()
             && self.answers == other.answers;
         if !same {
             return Err(BenchError::Check(
                 "two sittings are pooled only of one state, one plan and one set of options"
                     .to_string(),
+            ));
+        }
+        if self.turns == other.turns {
+            return Err(BenchError::Check(
+                "a sitting is pooled with another, and not with itself".to_string(),
             ));
         }
         for mut turn in other.turns {
@@ -1230,6 +1247,16 @@ impl Sitting {
             phase.groups *= 2;
         }
         Ok(self)
+    }
+
+    /// Where the state of each engine lay, and the limit of its memory.
+    fn stood(&self) -> std::collections::BTreeSet<(&str, Option<&str>, Option<u64>)> {
+        (self.turns.iter())
+            .map(|turn| {
+                let limit = turn.memory.limit;
+                (turn.engine.as_str(), turn.file_system.as_deref(), limit)
+            })
+            .collect()
     }
 
     /// The most bytes the database of `engine` had at the end of a turn of
@@ -1478,12 +1505,17 @@ impl Sitting {
 
 /// The rows of `sitting`, a line each, with what the machine was doing.
 pub fn table(sitting: &Sitting) -> String {
-    table_of(sitting, &|_| true)
+    table_of(sitting, &|_| true, &|_| true)
 }
 
 /// [`table`] with the rows of the measures that `shown` holds for: a
-/// sitting that is not scored on a measure does not print it.
-pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
+/// sitting that is not scored on a measure does not print it, or prints it
+/// without a verdict, where `scored` does not hold.
+pub fn table_of(
+    sitting: &Sitting,
+    shown: &dyn Fn(&str) -> bool,
+    scored: &dyn Fn(&str) -> bool,
+) -> String {
     use std::fmt::Write as _;
     let [first, second] = &sitting.engines;
     let mut out = format!(
@@ -1585,6 +1617,7 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
         "phase", "measure", "ratio", "interval", first, second, "floor", "groups", "bar"
     );
     let interval = |one: &Estimate| format!("{:.3} to {:.3}", one.low, one.high);
+    let rows = sitting.rows();
     for phase in &sitting.plan {
         let (groups, dropped) = sitting.groups(&phase.phase);
         let files: std::collections::BTreeSet<u64> = (groups.iter().flatten())
@@ -1598,15 +1631,11 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
                 phase.phase
             );
         }
-        if stepped
-            && !groups.is_empty()
-            && LEVEL_0
-                .map(|count| files.contains(&count))
-                .any(|seen| !seen)
-        {
+        if stepped && !groups.is_empty() && !rows.iter().any(|row| row.phase == phase.phase) {
             let _ = writeln!(
                 out,
-                "{:<18} no row: not read at every count of files in level 0",
+                "{:<18} no row: not read at every count of files in level 0, or at one \
+                 without a control",
                 phase.phase
             );
         }
@@ -1618,7 +1647,7 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
             );
         }
     }
-    for row in sitting.rows().into_iter().filter(|row| shown(row.measure)) {
+    for row in rows.into_iter().filter(|row| shown(row.measure)) {
         let late = (sitting.engines.iter())
             .find(|engine| sitting.late(&row.phase, engine) > LATE_ALLOWED)
             .map(|engine| format!("no verdict: {engine} did not hold the pace"));
@@ -1635,7 +1664,10 @@ pub fn table_of(sitting: &Sitting, shown: &dyn Fn(&str) -> bool) -> String {
             row.groups,
             row.dropped,
             row.bar().ratio,
-            late.unwrap_or_else(|| row.verdict().to_string()),
+            match scored(row.measure) {
+                true => late.unwrap_or_else(|| row.verdict().to_string()),
+                false => "not scored".to_string(),
+            },
         );
         if !row.levels.is_empty() {
             let at = |level: &AtLevel| {
@@ -1892,6 +1924,23 @@ mod tests {
         assert!(!text.contains(" met"), "{text}");
     }
 
+    /// What the threads beside the reader use is measured around warm reads
+    /// and writes alone.
+    #[test]
+    fn cold_reads_have_no_row_of_the_cpu_of_every_thread() {
+        let cpu = MEASURES
+            .iter()
+            .find(|one| one.name == "CPU of every thread");
+        let mut turn = Turn {
+            thread_cpu_us: Some(2.0),
+            background_cpu_us: 1.0,
+            ..Turn::default()
+        };
+        assert_eq!((cpu.unwrap().value)(&turn), Some(3.0));
+        turn.cold = Some(Cold::default());
+        assert_eq!((cpu.unwrap().value)(&turn), None);
+    }
+
     #[test]
     fn each_row_is_held_to_the_bar_of_its_kind() {
         for (phase, measure, bar) in [
@@ -1901,6 +1950,8 @@ mod tests {
             ("cold_document_proof", BYTES_READ, Bar::READ),
             ("absent_proof", "cycles", Bar::READ),
             ("point_get", "cycles", Bar::READ),
+            ("owner_query", "CPU of every thread", Bar::READ),
+            ("create", "CPU of every thread", Bar::OTHER),
             ("beside_owner_query", "wall 99th percentile", Bar::READ),
             ("beside_document_proof", "cycles", Bar::POINT_PROOF),
             ("beside_document_proof", "commit wall median", Bar::OTHER),
@@ -2091,6 +2142,12 @@ mod tests {
             }
             assert!(silent.clone().pooled(silent).is_err());
         }
+        // Of one with another limit of memory, and of one with itself.
+        let mut limited = sitting(6, 0.5, |_| 2.0);
+        limited.turns[0].memory.limit = Some(1 << 28);
+        assert!(first.clone().pooled(limited).is_err());
+        let refused = first.clone().pooled(first.clone()).unwrap_err();
+        assert!(refused.to_string().contains("not with itself"));
         let refused = first.pooled(sitting(5, 0.5, |_| 1.0)).unwrap_err();
         assert!(refused.to_string().contains("pooled only of one state"));
     }
@@ -2102,7 +2159,7 @@ mod tests {
             turn.size_bytes = 1_000_000 * (30 - at as u64);
             turn.page_reads = (turn.engine == "lignindb").then_some(5);
         }
-        let text = table_of(&all, &|measure| measure == "cycles");
+        let text = table_of(&all, &|measure| measure == "cycles", &|_| true);
         assert!(
             text.contains("8.0 MB at the end, 30.0 MB at most; no count of pages"),
             "{text}"
