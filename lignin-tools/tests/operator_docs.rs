@@ -1153,8 +1153,9 @@ fn every_command_names_what_the_workspace_has() {
                                 // of an option alone (`lignin migrate
                                 // --batch`) is not.
                                 .or_else(|| {
-                                    let whole = rest.iter().skip(1).any(|word| !word.starts_with("--"))
-                                        && !rest.iter().any(|word| word.contains(['…', '|']));
+                                    let whole =
+                                        rest.iter().skip(1).any(|word| !word.starts_with("--"))
+                                            && !rest.iter().any(|word| word.contains(['…', '|']));
                                     whole
                                         .then(|| args::parse(&os(rest)).err())
                                         .flatten()

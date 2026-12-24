@@ -846,7 +846,7 @@ fn soak(
     let secs = |duration: Duration| duration.as_secs_f64();
     let duration = secs(settings.duration);
     let rate = settings.blocks_per_second;
-    let interval = (rate > 0.0).then(|| 1.0 / rate);
+    let interval = (rate > 0.0).then_some(1.0 / rate);
     let mut gathering = Gathering::default();
     let mut window_index = 0;
     let mut next = Due {

@@ -894,8 +894,8 @@ fn run(
     let measured = cpu_seconds > 0.0;
     Run {
         rate: reads / seconds,
-        per_cpu_second: measured.then(|| reads / cpu_seconds),
-        share: measured.then(|| cpu_seconds / seconds / f64::from(readers)),
+        per_cpu_second: measured.then_some(reads / cpu_seconds),
+        share: measured.then_some(cpu_seconds / seconds / f64::from(readers)),
         commits: committed.load(Ordering::Relaxed) as f64 / seconds,
         times: times.into_inner().expect("the times"),
     }

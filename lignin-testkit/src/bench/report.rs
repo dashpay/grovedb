@@ -489,7 +489,7 @@ impl Report {
 
 /// `value / base`, if `base` is not zero.
 pub fn ratio(value: f64, base: f64) -> Option<f64> {
-    (base != 0.0).then(|| value / base)
+    (base != 0.0).then_some(value / base)
 }
 
 /// How one row compares between two runs.
