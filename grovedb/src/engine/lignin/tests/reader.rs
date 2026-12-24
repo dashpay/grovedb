@@ -42,6 +42,7 @@ use crate::{
 
 mod proofs;
 mod queries;
+mod state;
 
 /// Numbers that a seed fixes (xorshift64*).
 struct Random(u64);
