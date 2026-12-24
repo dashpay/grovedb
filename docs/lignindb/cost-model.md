@@ -834,13 +834,13 @@ LigninDB task MERK-03 ([task register 2](https://github.com/dashpay/grovedb/issu
 | nothing | `load_node_value`, on every handle (MERK-06) | no call: the fetch of the node was charged its whole record. A value that is refused, because the node's value hash or key-value hash is no longer the one that was fetched, is charged nothing either. |
 | R1 | `root_key`, `get_aux_record`, `get_meta_record` | `read(found)` with the record's length |
 | R2 | every read through an immediate handle | `read_immediate()` |
-| `W-tx`, `B-part` | a commit, `write_node`, `set_root_key` and the meta writes on a deferred handle that has a batch | `staged_write()`. The writes are charged when `LigninBatch::apply` charges the batch. |
+| `W-tx`, `B-part` | a commit, `write_node`, `set_root_key` and the meta writes on a deferred handle that has a batch | `staged_write()`. The writes are charged when `LigninBatch::settle` charges the batch. |
 | a refused write | the same on a deferred handle with no batch and on a read-only handle | `refused_write()` |
 | W1 | `put_node` with a writer's cost, on both kinds of handle, as the node joins the change set | `complete_new_key_cost(cost, stored_key_len)` |
-| W2, W3, W4, with K | each put of a batch that is applied | `BatchCharge::put` with the keyspace, the stored key's length, the record length, and the sizes and the cost Merk gave. For a node the record length is N1 of the node Merk wrote, taken in `prepare_node`. |
+| W2, W3, W4, with K | each put, where it is staged in a batch, and again where the batch is settled | Where it is staged, `staged_put` with the keyspace, the stored key's length, the record length, and the sizes and the cost Merk gave: the seeks of the put and what K makes of it, kept with the call (section 17, CH1 and CH2). For a node the record length is N1 of the node Merk wrote, taken in `prepare_node`. Where the batch is settled, `BatchCharge::put_staged` with what was kept for the call that stands, in the place the put has in the order of the batch. A put of an immediate handle is `ImmediateBatchCharge::put` (M2). |
 | D1 | each removal with a writer's cost | `BatchCharge::delete(cost)` |
 | D2 | each removal with none | `BatchCharge::delete_uncosted(stored_key_len, committed)`. `committed` is the committed read of the transaction (RD10): for a node, N1 of the cell the committed state holds under the key, and for any other record its length. |
-| B1 | `LigninBatch::apply` | The keyspaces in the order of `batch_order()`, and within one by subtree and then by key, which is the order of stored keys. `finish(written)` once: `written` is whether the transaction took the batch. |
+| B1 | `LigninBatch::settle`, and `LigninSettled::apply` for what was held back | The keyspaces in the order of `batch_order()`, and within one by subtree and then by key, which is the order of stored keys. `into_parts()` at the settle, and `batch_written(pending, written)` at the application: `written` is whether the transaction took the batch. `LigninBatch::apply` is both for one batch. |
 | M1 | `write_node`, `set_root_key` and the meta writes on an immediate handle | `write_immediate()` |
 | M2 | a commit on an immediate handle | An `ImmediateBatchCharge` that each change is added to as it joins the change set, and `finish()` when the change set is committed, whether or not the transaction takes the writes. |
 | C1 to C3 | the cursor of a handle (`LigninCursor`) | `cursor_move()` for each move, `cursor_key` with the stored key's length for `key()` and `valid()`, and for `value()` `cursor_value` with that and N1 of the record, or `cursor_key` alone where it gives no record (node-store.md, "The cursor"). |
@@ -1440,3 +1440,84 @@ What these rules ask of the code that builds stop points and finalize, in the or
     - a write inside each of the five kinds that keep their data flat: `MmrTreeAppend` into an MMR, `BulkAppend` into a bulk append tree, `DenseTreeInsert` into a dense tree, `CommitmentTreeInsert` into a commitment tree, and `PrivateDocumentStoreInsert` into a private document store. Their estimates are `GroveOp::average_case_cost` and `worst_case_cost`, which have the operation's own work and the replacement of the host in one sum; the first is the write's and the second the finalize's (ES3 estimates it, and FZ2 holds the carry of each of the five);
     - a write under each of the five kinds of indexed tree, up to the primary (SP5): the open of the primary, the put of the entry and its level, the rows of each axis, and the reads of each touched entry before and after, which the batch's estimate adds beside `average_case_indexed_secondary_mirror` (`indexed_mirror_entry_read_node_fetches`). What is held here is the estimate of the rows against a difference of two whole batches of grove version 5. That difference also has the read of the host by which grove version 5 opens the secondaries, which SP2 takes away: a secondary is opened from its own entry, and for a tree whose element names its axes GROVE-11 says, with the boundary of a write (8), where the write has them from. And it has the carry of the indexed tree, which is the finalize's (SP5). The acceptance isolates the work up to the primary from both, and has two cases beside the insert of an entry: a write that changes a row that is there, an entry whose count or sum changes, so that in each axis a row goes and a row comes; and a write below an entry of an indexed tree, which carries up to the primary of the outermost one (SP5) and writes the rows of every entry it carries into;
     - the worst case of the rows of an indexed tree, which did not exist and was made under grove version 6 (`GroveDb::worst_case_indexed_secondary_mirror`, with `EstimatedCostsType::WorstCaseCostsTypeWithTreeTypes` to tell a batch's worst case the tree types). The worst-case branch of the batch had the update of the host's node alone, and said that the work in the secondaries is not charged (`grovedb/src/batch/estimated_costs/worst_case_costs.rs`); told no tree type it is so still. Its executor of a level is given a `WorstCaseLayerInformation`, a height or a count: there it has no tree type, so it cannot tell a primary with axes from a plain tree, and no size of a key or a value, so it cannot size a row. The row of the worst size that there is, was built on the average path alone, by `average_case_indexed_secondary_mirror`. The bound that was made says how the axes of a tree are known to a worst case, or bounded (a tree names three at the most); how long a row and its key are at the most, which follow from the longest key of the primary; and the work of each touched entry: its reads before and after, and in each axis the open of the secondary, the row that goes, the row that comes and their levels.
+
+## 17. The order of charges of a batch (PERF-12, unit U2)
+
+This section writes out, step by step, what a batch of a deferred handle is charged, when each part of the charge is worked out, and what comes back when the batch fails. It is read from the code of both engines as it stands for every grove version, and it adds no rule: every step is rule W1 to W4, K, D1, D2 or B1 of section 5, in the order in which the code meets them. It is the contract that a store keeps when it moves the working out of a charge to another moment: every step keeps its inputs, its place in the order, and the call it is returned with.
+
+The code it is read from: `StorageBatch` (`storage/src/storage.rs`), `RocksDbStorage::continue_write_batch`, `fill_write_batch` and `commit_db_write_batch` (`storage/src/rocksdb_storage/storage.rs`), `BatchCharge` and `v0` of `grovedb_costs::cost_model`, `OperationCost::add_key_value_storage_costs` (`costs/src/lib.rs`), `StorageRemovedBytes` (`costs/src/storage_cost/removal.rs`), the batch of LigninDB (`lignindb::batch`, `LigninBatch` and `LigninSettled` of `merk/src/store/lignin/change_set.rs`), `Engine::settle_batch`, `apply_write_group` and `apply_batch` of both engines (`grovedb/src/engine`), and the two callers that settle a batch apart from its application (`grovedb/src/batch/mod.rs`, the partial batch).
+
+### 17.1 The steps
+
+**CH1. Nothing is charged where a write is staged.** A put or a delete through a deferred handle returns the cost of a staged write, which is zero (`staged_write`), and so does a change set of a Merk that is handed to its batch. The one thing that is worked out there is W1: the writer's cost of a put into the data keyspace that has `new_node` set gets the stored key added to its key cost (`complete_new_key_cost`). The completed cost is what the batch holds for the call.
+
+**CH2. Which call stands for a key.** A batch holds one outcome for each keyspace and stored key. Calls are stamped with the operation generation of the batch, which `next_operation` raises.
+
+| The batch holds for the key | A put arrives | A delete arrives |
+| --- | --- | --- |
+| nothing | the put stands | the delete stands |
+| an outcome of an earlier generation | the put stands | the delete stands |
+| a put of the same generation | the later put stands | the put stays |
+| a delete of the same generation | the put stands | the first delete stays, with the cost it came with |
+
+`merge_overwriting` takes each outcome of the other batch as a put or a delete that stands, whatever this batch held for the key, and what is staged after it is a later operation than everything the batch then holds. `take_pending` moves every outcome out with its cost.
+
+**Only the call that stands is charged.** The cost that came with a call which does not stand is dropped with the call: it is not added, and it is not checked (K3). A put whose writer's cost does not match its record refuses nothing if another call takes its place before the batch is settled.
+
+**CH3. The settle takes the outcomes in the order meta, aux, roots, data, and in each keyspace by stored key**, the 32 bytes of the subtree and then the key, as bytes (`batch_order`). That is the order of RocksDB's batch, whose four maps are keyed by stored key, and LigninDB's batch gives its outcomes in the same order (section 15.1). Each outcome adds to two running costs: **at once** (seeks and loaded bytes) and **held back** (the storage cost).
+
+| The outcome | At once | Held back, if the step does not fail | The step fails when |
+| --- | --- | --- | --- |
+| a put whose cost is marked prepaid (W4) | nothing | the key cost and then the value cost of the writer's cost, as for any put with a cost; a prepaid cost has both at zero | as for any put with a cost |
+| a put with a writer's cost | `seek_count += 1` | first the check K3, then the writer's key cost, then its value cost, each added to the running cost as one `StorageCost` | K3 does not hold: `CostError(StorageCostMismatch)` |
+| a put with no writer's cost, data, aux or meta | `seek_count += 1` | `added_bytes += stored_key_len + varint(stored_key_len)`, then `added_bytes +=` the paid length of the value (K2) | never |
+| a put with no writer's cost, roots (W3) | `seek_count += 1` | nothing | never |
+| a delete with a writer's cost (D1) | `seek_count += 1` | `removed_bytes +=` the key's removed bytes plus the value's: the two are added to each other first, and the sum to the running cost | never |
+| a delete with no writer's cost (D2) | `seek_count += 2`, then the read of the committed record, then `storage_loaded_bytes += v` | `removed_bytes +=` a plain removal of `stored_key_len + v + varint(stored_key_len) + varint(v)` | the read of the committed state fails: its error |
+
+The seek of a step is added before the step can fail. The read of D2 is made at this step and at no other: it reads the state that is committed at the moment the settle comes to the delete, whatever the transaction of the batch wrote under the key and whenever the delete was staged ([transactions.md](transactions.md), RD10).
+
+**CH4. A step that fails ends the settle.** The settle returns the error with what was charged at once up to and including the failed step, and nothing of what was held back (`BatchCharge::finish(false)`). The outcomes after the failed step are not looked at: no seek of theirs is charged and no committed record is read for them. Nothing of the batch reaches the transaction.
+
+**CH5. A settle that succeeds returns what was charged at once and keeps what was held back** (`BatchCharge::into_parts`). The at-once part is owed from then on, whether or not the batch is ever applied. Where several batches are settled into one group (the two segments of a partial batch), the held-back parts are added to the pending cost of the group in the order of the settles, as `OperationCost`s. The caller of a partial batch is shown the sum of what it was charged so far and that pending cost between the two settles.
+
+**CH6. The application returns the pending cost if the engine took the writes, and nothing if it did not** (`batch_written`). A group that is dropped unapplied is charged nothing of it. `apply_batch` is a settle and an application: its cost is CH5's at-once part and then CH6's.
+
+**CH7. The order shows in two places.** In what CH4 returns, which is a prefix of the order of CH3. And in the removed bytes: the running `removed_bytes` is none, a plain number or sectioned, and on grove versions 1 to 3 a sectioned removal added to a running plain one drops the section of the default owner where the sectioned one has such a section, while a plain removal added to a running sectioned one keeps it (`removal.rs`, `AddAssign`; the version switch below). Added bytes and replaced bytes add saturating, so their sum does not depend on the order.
+
+**CH8. The charge is part of the outcome it is for, and goes where the outcome goes.** What a batch holds for a call is the call's cost: for a put, the completed writer's cost or what the store made of it (on LigninDB the seeks and the two storage costs of CH3, or K3's refusal, worked out where the put is staged and added where the settle comes to it); for a delete, the writer's cost or none. It is replaced with the outcome (CH2), moved with it (`take_pending`, `merge_overwriting`), and gone with it where an operation of the batch takes the write back: LigninDB's batch cuts what earlier operations staged under a subtree that a later one drops. No sum of a batch is kept beside its outcomes, so nothing is ever taken out of a sum.
+
+Nothing of a charge is kept in a transaction, on either engine. The settle and the application return the cost to their caller, who has it before any rollback: a savepoint or a scope that is rolled back takes writes out of the transaction and no cost out of anything. A store that hands a staged write to its transaction before the settle has to add one rule to these: the charge of such a write is held with its entry in the transaction, in the form of CH3's table, and a rollback of the scope or to the savepoint that takes the entry takes the charge with it; the settle then adds, in the order of CH3, the charges of the entries that are left.
+
+### 17.2 What differs by grove version
+
+No step of 17.1 reads a grove version: a handle and a batch are given none, and every grove version charges by the first storage rules (`storage_cost_model`). Three things around the steps differ.
+
+| Grove version | The arithmetic of removed bytes at the settle | Prepaid puts (W4) | Which operation the batch belongs to |
+| --- | --- | --- | --- |
+| 1, 2, 3 | the shipped arithmetic everywhere (selector 0) | none is issued | every write carries to the root (section 5) |
+| 4, 5 | the corrected arithmetic (selector 1) inside the operations that set the selector: applying a batch, applying a partial batch, and the two deletes with a sectional storage function; the shipped arithmetic inside every other operation, which sets none | the append-only trees issue them (section 7.3) | as 1 to 3 |
+| 6 | as 4 and 5 | as 4 and 5 | a write stops at its stop point and a finalize carries (section 16); each has a batch of its own, charged by 17.1 |
+
+The selector is a value of the thread, set by the operation of GroveDB for as long as it runs (`use_basic_sectioned_removal_addition_version`). The settle and the application of a batch run inside the operation that staged it, so the additions of CH3, CH5 and CH6 are made under the selector of that operation. A charge that is worked out earlier than the settle must therefore make none of these additions: it may check K3 and work out the paid lengths of K1 and K2, which read no selector, and has to leave every addition of removed bytes, the inner sum of D1 among them, to the settle. `StorageCostModel::staged_put` is that working out, and `BatchCharge::put_staged` adds what it gave: the LigninDB store calls the first where a put is staged and the second at the settle (section 15.1). RocksDB's batch keeps the writer's cost and calls `BatchCharge::put` at the settle, which is the two in one.
+
+Merk's `apply` sets the selector too, for as long as it runs. No batch is settled inside it.
+
+On an immediate handle none of this applies: its batch is charged as each call joins it (M2), in the order of the calls, with no outcome for a key and no committed read.
+
+### 17.3 Held by tests
+
+The tests of `merk/src/store/lignin/tests/cost.rs` make each sequence of calls on a batch of each engine and compare every cost and every outcome, under both arithmetics of removed bytes.
+
+| Rule | Test |
+| --- | --- |
+| CH1 | `every_operation_of_the_store_costs_what_it_costs_on_rocksdb`: each staged write costs nothing at its call |
+| CH2, each cell of the table inside one operation and across two, with `next_operation` and with `merge_overwriting`; a cost that does not stand is not checked | `a_batch_is_charged_for_the_call_that_stands_for_each_key`; inside one operation also `every_operation_of_the_store_costs_what_it_costs_on_rocksdb` (the records written twice) and `a_merk_that_two_operations_of_one_batch_write_is_charged_for_what_stands` (`tests/views.rs`) |
+| CH3, the order, by the removed bytes of two orders | `every_operation_of_the_store_costs_what_it_costs_on_rocksdb` (the ordered batch); `the_order_of_a_batch_shows_in_its_removed_bytes` (`costs/src/cost_model/tests.rs`) |
+| CH3, a prepaid put, with and without bytes in its cost | `a_prepaid_put_of_a_batch_is_charged_no_seek_and_the_bytes_its_cost_names`; `a_prepaid_put_is_free` (`costs`) |
+| CH3 and RD10, the committed read is of the moment of the settle | `a_removal_with_no_cost_is_charged_from_what_is_committed_when_its_batch_is_settled`; `a_delete_with_no_cost_is_charged_from_the_committed_record` |
+| CH3, a put that was staged adds what the same put adds unstaged, in every keyspace, with every kind of cost, on a running cost of each form, under both arithmetics | `a_put_that_was_staged_is_charged_as_the_put_it_was_made_of`, `a_staged_put_adds_no_removed_bytes_before_the_settle` (`costs`) |
+| CH4, the cost of a refused put, and that nothing after it is read | `every_operation_of_the_store_costs_what_it_costs_on_rocksdb` (the refused batch); `a_staged_put_that_is_refused_is_refused_at_the_settle_with_its_seek` (`costs`) |
+| CH5 and CH6, batches that are settled apart for one application, taken and not taken, and the order in which what was held back is added | `batches_that_are_settled_apart_are_charged_at_each_settle_and_when_they_are_taken`; a batch that is not taken, in `every_operation_of_the_store_costs_what_it_costs_on_rocksdb`; through the seam of the engines, `a_write_group_settles_what_is_staged_and_keeps_staging` and `a_batch_that_cannot_be_settled_is_not_applied` (`grovedb/src/engine/tests.rs`) and `a_write_group_is_settled_and_applied_as_by_the_engine_that_is_held` (`grovedb/src/engine/either/tests.rs`) |
+| CH8, a charge goes with its outcome: taken out of a batch, merged into another, settled and then applied, and cut with the subtree that a later operation drops | `a_charge_goes_where_its_outcome_goes_and_is_gone_with_it` |
+| every charge of the store is one the cost model handed out | `the_store_reports_what_the_model_hands_out_and_nothing_else` |

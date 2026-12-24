@@ -545,6 +545,156 @@ fn the_order_of_a_batch_shows_in_its_removed_bytes() {
     });
 }
 
+/// Writers' costs of every kind a put can come with: none, prepaid with
+/// and without bytes, one that matches a record of 10 bytes under a stored
+/// key of 35 with and without the key's bytes, two that match neither,
+/// one that is not checked, and costs that remove bytes, plain and
+/// sectioned, in the key, the value and both.
+fn writers_costs() -> Vec<Option<KeyValueStorageCost>> {
+    let mut prepaid_with_bytes = KeyValueStorageCost::prepaid();
+    prepaid_with_bytes.value_storage_cost.replaced_bytes = 9;
+    prepaid_with_bytes.key_storage_cost.removed_bytes = sectioned(0, &[(2, 7)]);
+    let mut costs = vec![
+        None,
+        Some(KeyValueStorageCost::prepaid()),
+        Some(prepaid_with_bytes),
+        Some(info(storage(36, 0, 0), storage(11, 0, 0), true, true)),
+        Some(info(storage(0, 0, 0), storage(4, 7, 0), false, true)),
+        Some(info(storage(35, 0, 0), storage(11, 0, 0), true, true)),
+        Some(info(storage(36, 0, 0), storage(12, 0, 0), true, true)),
+        Some(info(storage(0, 0, 0), storage(3, 500, 0), false, false)),
+        Some(info(storage(0, 0, 0), storage(0, 6, 5), false, false)),
+    ];
+    for removed in [sectioned(0, &[(3, 50)]), sectioned(7, &[(1, 4), (2, 9)])] {
+        let mut in_the_value = info(storage(0, 0, 0), storage(0, 6, 0), false, false);
+        in_the_value.value_storage_cost.removed_bytes = removed.clone();
+        let mut in_the_key = in_the_value.clone();
+        in_the_key.key_storage_cost.removed_bytes = BasicStorageRemoval(3);
+        let mut in_both = in_the_value.clone();
+        in_both.key_storage_cost.removed_bytes = removed;
+        costs.extend([Some(in_the_value), Some(in_the_key), Some(in_both)]);
+    }
+    costs
+}
+
+#[test]
+fn a_put_that_was_staged_is_charged_as_the_put_it_was_made_of() {
+    let keyspaces = [
+        Keyspace::Data,
+        Keyspace::Aux,
+        Keyspace::Roots,
+        Keyspace::Meta,
+    ];
+    // The sizes of a node: none, a node with no child, one in a sum tree
+    // with a child, and one whose links are longer than its record.
+    let sizes = |kind: usize| -> ChildrenSizesWithIsSumTree {
+        let in_sum_tree = (TreeCostType::TreeFeatureUsesVarIntCostAs8Bytes, 2);
+        match kind {
+            0 => None,
+            1 => Some((None, None, None)),
+            2 => Some((Some(in_sum_tree), Some((3, 0)), None)),
+            _ => Some((None, Some((200, 9)), Some((200, 9)))),
+        }
+    };
+    // What the batch was charged before the put: nothing, a plain removal
+    // and a sectioned one, which the removed bytes of a writer's cost meet
+    // in another way under each arithmetic.
+    let before: [&dyn Fn(&mut BatchCharge); 3] = [
+        &|_| {},
+        &|charge| charge.delete(removal(BasicStorageRemoval(21))),
+        &|charge| charge.delete(removal(sectioned(0, &[(3, 50), (UNKNOWN_EPOCH, 8)]))),
+    ];
+    let (mut compared, mut refused) = (0, 0);
+    for version in [0, 1] {
+        with_basic_sectioned_removal_addition_version(version, || {
+            for keyspace in keyspaces {
+                for kind in 0..4 {
+                    for cost in writers_costs() {
+                        for value_len in [10, 300] {
+                            for before in before {
+                                let mut direct = MODEL.batch();
+                                before(&mut direct);
+                                let mut staged = direct.clone();
+                                let put = MODEL.staged_put(
+                                    keyspace,
+                                    35,
+                                    value_len,
+                                    sizes(kind),
+                                    cost.clone(),
+                                );
+                                let direct_result =
+                                    direct.put(keyspace, 35, value_len, sizes(kind), cost.clone());
+                                let staged_result = staged.put_staged(&put);
+                                assert_eq!(staged_result, direct_result, "{keyspace:?} {cost:?}");
+                                assert_eq!(
+                                    staged, direct,
+                                    "{keyspace:?} {kind} {value_len} {cost:?}"
+                                );
+                                // The same put is charged the same a
+                                // second time: a staged put is not used
+                                // up.
+                                let mut again = MODEL.batch();
+                                before(&mut again);
+                                assert_eq!(again.put_staged(&put), direct_result);
+                                assert_eq!(again, direct);
+                                compared += 1;
+                                refused += usize::from(direct_result.is_err());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    assert_eq!(compared, 2 * 4 * 4 * 15 * 2 * 3);
+    assert!(refused > 0 && refused < compared, "{refused} of {compared}");
+}
+
+#[test]
+fn a_staged_put_that_is_refused_is_refused_at_the_settle_with_its_seek() {
+    let mismatched = info(storage(35, 0, 0), storage(11, 0, 0), true, true);
+    // Staging refuses nothing, and charges nothing.
+    let put = MODEL.staged_put(Keyspace::Data, 35, 10, None, Some(mismatched));
+    let mut charge = MODEL.batch();
+    charge.delete(removal(BasicStorageRemoval(21)));
+    let refusal = charge.put_staged(&put).expect_err("refused");
+    assert!(matches!(refusal, Error::StorageCostMismatch { .. }));
+    // The seek of the refused put is charged, and nothing of the storage
+    // cost of the batch.
+    assert_eq!(charge.clone().finish(false), seeks(2));
+    assert_eq!(charge.into_parts(), (seeks(2), stored(storage(0, 0, 21))));
+}
+
+#[test]
+fn a_staged_put_adds_no_removed_bytes_before_the_settle() {
+    // The bytes a writer's cost removes meet the running cost at the
+    // settle, in the order of the batch and under the arithmetic of that
+    // moment: a put that is staged under one and settled under the other
+    // is charged by the one it is settled under.
+    let mut shrinks = info(storage(0, 0, 0), storage(0, 6, 0), false, false);
+    shrinks.value_storage_cost.removed_bytes = sectioned(0, &[(3, 50)]);
+    let settle = |put: &StagedPut| {
+        let mut charge = MODEL.batch();
+        charge.delete_uncosted(33, Ok::<_, ()>(None)).expect("read");
+        charge.put_staged(put).expect("charged");
+        charge.finish(true).storage_cost.removed_bytes
+    };
+    let staged_under = |version| {
+        with_basic_sectioned_removal_addition_version(version, || {
+            MODEL.staged_put(Keyspace::Aux, 35, 10, None, Some(shrinks.clone()))
+        })
+    };
+    for staged in [staged_under(0), staged_under(1)] {
+        assert_eq!(settle(&staged), SectionedStorageRemoval(Default::default()));
+        with_basic_sectioned_removal_addition_version(1, || {
+            assert_eq!(
+                settle(&staged),
+                sectioned(0, &[(3, 50), (UNKNOWN_EPOCH, 35)])
+            );
+        });
+    }
+}
+
 #[test]
 fn the_key_of_a_put_is_charged_before_its_value() {
     let given = KeyValueStorageCost {

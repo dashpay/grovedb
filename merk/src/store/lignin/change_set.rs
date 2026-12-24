@@ -32,7 +32,7 @@ use super::{
     record_len, refused, LigninHost, LigninSubtree, LigninView, Loose, RootLeftBehind, MODEL,
 };
 use crate::{
-    cost_model::{self, BatchCharge, ImmediateBatchCharge, Keyspace},
+    cost_model::{self, BatchCharge, ImmediateBatchCharge, Keyspace, StagedPut},
     merk::defaults::ROOT_KEY_KEY,
     store::{NodeChange, NodeChangeSet, NodeWriteCost},
     tree::{TreeNode, NULL_HASH},
@@ -556,16 +556,36 @@ impl NodeChangeSet for LigninChangeSet {
     }
 }
 
-/// What a staged write is charged by when its batch is applied: the sizes
-/// and the writer's cost that came with the call which stands for its key
-/// (`cost-model.md` B1).
+/// What a staged write is charged when its batch is settled, kept with
+/// the call that stands for its key (`cost-model.md` B1, and section 17
+/// for the order).
+///
+/// The charge of a put rests on nothing but its own sizes and its
+/// writer's cost, and is worked out where the put is staged: its seeks,
+/// the storage cost of its key and of its value, or the refusal of a cost
+/// that does not match the record. The settle adds it in the place the
+/// put has in the order of the batch. A put that another call takes the
+/// place of is never charged, and never refused. A delete keeps the
+/// writer's cost it came with: one that came with none is charged from
+/// the record the committed state holds when the settle comes to it.
 enum Charge {
-    Put {
+    Put(StagedPut),
+    Delete(Option<KeyValueStorageCost>),
+}
+
+impl Charge {
+    /// The charge of a put of `record_len` bytes under `key` in
+    /// `keyspace`, with what its writer gave.
+    fn put(
+        keyspace: Keyspace,
+        key: &[u8],
         record_len: usize,
         children: ChildrenSizesWithIsSumTree,
         cost: Option<KeyValueStorageCost>,
-    },
-    Delete(Option<KeyValueStorageCost>),
+    ) -> Self {
+        let stored_key_len = stored_key_len(key);
+        Self::Put(MODEL.staged_put(keyspace, stored_key_len, record_len, children, cost))
+    }
 }
 
 /// What the application of a [`LigninBatch`] reports.
@@ -908,11 +928,7 @@ impl LigninBatch {
         cost: KeyValueStorageCost,
     ) {
         let cost = MODEL.complete_new_key_cost(Some(cost), stored_key_len(key));
-        let charge = Charge::Put {
-            record_len,
-            children: None,
-            cost,
-        };
+        let charge = Charge::put(Keyspace::Data, key, record_len, None, cost);
         let mut marks = self.marks();
         let at = marks.generation;
         marks.moved.insert((*to, key.to_vec()), (at, charge));
@@ -1097,11 +1113,9 @@ impl LigninBatch {
             (marks.paths.entry(named.prefix)).or_insert_with(|| path.to_vec());
         }
         for (node, sizes) in nodes {
-            let charge = Charge::Put {
-                record_len: sizes.record_len,
-                children: sizes.children,
-                cost: sizes.cost,
-            };
+            let (record_len, children) = (sizes.record_len, sizes.children);
+            let key = node.key.as_slice();
+            let charge = Charge::put(Keyspace::Data, key, record_len, children, sizes.cost);
             self.staged.put_node(subtree, &node_put(&node), charge);
         }
         for (key, cost) in removed {
@@ -1118,6 +1132,10 @@ impl LigninBatch {
             // operations staged in the subtree it drops and in those
             // below it. It is charged by its own key, in the place of
             // that key among the records of the batch (`charge_outcomes`).
+            let charge = match &change.value {
+                Some(value) => Charge::put(change.keyspace, &change.key, value.len(), None, cost),
+                None => Charge::Delete(cost),
+            };
             let (unit, key) = match change.home {
                 Some(home) => {
                     let key = kept_key(&change.subtree, &change.key);
@@ -1127,15 +1145,8 @@ impl LigninBatch {
                 None => (Unit::new(column(change.keyspace), subtree), change.key),
             };
             match &change.value {
-                Some(value) => {
-                    let charge = Charge::Put {
-                        record_len: value.len(),
-                        children: None,
-                        cost,
-                    };
-                    self.staged.put(unit, &key, value, charge);
-                }
-                None => (self.staged).delete(unit, &key, Charge::Delete(cost)),
+                Some(value) => self.staged.put(unit, &key, value, charge),
+                None => self.staged.delete(unit, &key, charge),
             }
         }
         if into_the_subtree {
@@ -1172,9 +1183,9 @@ impl LigninBatch {
         let kept = &marks.kept;
         let settled = (staged.resolve())
             .map_err(|error| fault(TxnError::Batch(error)))
-            .and_then(|mut resolved| {
+            .and_then(|resolved| {
                 let committed = committed.into().0;
-                charge_outcomes(&mut resolved, moved, kept, committed, &mut charge)?;
+                charge_outcomes(&resolved, moved, kept, committed, &mut charge)?;
                 Ok(resolved)
             });
         match settled {
@@ -1636,10 +1647,17 @@ impl LigninSettled {
         // outside its subtree is a write into no subtree for this:
         // neither into the handle's, nor into the one it is kept under.
         let kept = marks.kept;
-        let live: BTreeSet<Prefix> = (resolved.outcomes())
-            .filter(|outcome| !kept_record(&kept, outcome.unit, outcome.key))
-            .map(|outcome| *outcome.unit.subtree.as_bytes())
-            .collect();
+        let live: BTreeSet<Prefix> = match kept.is_empty() {
+            // No record is kept outside its subtree: a subtree is written
+            // into where the batch holds an outcome under it.
+            true => (resolved.units())
+                .map(|unit| *unit.subtree.as_bytes())
+                .collect(),
+            false => (resolved.outcomes())
+                .filter(|outcome| !kept_record(&kept, outcome.unit, outcome.key))
+                .map(|outcome| *outcome.unit.subtree.as_bytes())
+                .collect(),
+        };
         let mut written = marks.written;
         written.retain(|prefix, _| live.contains(prefix));
         let (mut merks, mut paths) = (marks.merks, marks.paths);
@@ -2411,21 +2429,9 @@ pub struct LigninRefused {
 
 /// Feeds `charge` one charge of a moved record: a put or a delete of a
 /// data record, with the writer's cost.
-fn charge_moved(charge: &mut BatchCharge, key: &[u8], attached: Charge) -> Result<(), Error> {
+fn charge_moved(charge: &mut BatchCharge, attached: Charge) -> Result<(), Error> {
     match attached {
-        Charge::Put {
-            record_len,
-            children,
-            cost,
-        } => charge
-            .put(
-                Keyspace::Data,
-                stored_key_len(key),
-                record_len,
-                children,
-                cost,
-            )
-            .map_err(cost_refused),
+        Charge::Put(put) => charge.put_staged(&put).map_err(cost_refused),
         Charge::Delete(Some(cost)) => {
             charge.delete(cost);
             Ok(())
@@ -2437,8 +2443,9 @@ fn charge_moved(charge: &mut BatchCharge, key: &[u8], attached: Charge) -> Resul
 }
 
 /// Feeds `charge` every outcome of the batch: the keyspaces in the order
-/// of the cost rules, and within each the writes by stored key. It takes
-/// what each call attached out of the batch, which is charged once.
+/// of the cost rules, and within each the writes by stored key. A put
+/// adds what was worked out for it where it was staged, a delete is
+/// charged here.
 ///
 /// The charges of moved records (`moved`) are charges of data records
 /// that no outcome of the batch stands for. They take their place among
@@ -2454,20 +2461,12 @@ fn charge_moved(charge: &mut BatchCharge, key: &[u8], attached: Charge) -> Resul
 /// the charge: what a batch is charged before a put that is refused for
 /// its cost, and the sum of the bytes that removals free.
 fn charge_outcomes(
-    resolved: &mut Resolved<Charge>,
+    resolved: &Resolved<Charge>,
     moved: BTreeMap<(Prefix, Vec<u8>), (u64, Charge)>,
     kept: &BTreeMap<Prefix, BTreeSet<Vec<u8>>>,
     access: &dyn Access,
     charge: &mut BatchCharge,
 ) -> Result<(), Error> {
-    let charges: Vec<Charge> = (resolved.tags_mut())
-        .map(|charge| std::mem::replace(charge, Charge::Delete(None)))
-        .collect();
-    if charges.len() != resolved.len() {
-        return Err(Error::CorruptedState(
-            "a batch does not have one charge for each of its outcomes",
-        ));
-    }
     let mut moved = moved.into_iter().peekable();
     // The outcomes come keyspace by keyspace, and in each by the subtree
     // they are staged under and their key, which is the order of a
@@ -2475,7 +2474,7 @@ fn charge_outcomes(
     // A batch in which no such record was staged is charged as it comes.
     // One in which one was staged is put in order, whether or not the
     // record is among its outcomes still.
-    let outcomes = resolved.outcomes().zip(charges);
+    let outcomes = resolved.outcomes();
     let (as_they_come, in_order) = match kept.is_empty() {
         true => (Some(outcomes), Vec::new()),
         false => {
@@ -2485,7 +2484,7 @@ fn charge_outcomes(
             // record is kept under, and then where it came.
             let (mut run, mut last) = (0usize, None);
             let mut placed = Vec::new();
-            for (at, (outcome, attached)) in outcomes.enumerate() {
+            for (at, outcome) in outcomes.enumerate() {
                 let unit = outcome.unit;
                 if last.is_some_and(|last| last != unit.column) {
                     run += 1;
@@ -2496,7 +2495,7 @@ fn charge_outcomes(
                     Keyspace::Roots => [unit.subtree.as_bytes().as_slice(), outcome.key].concat(),
                     Keyspace::Data | Keyspace::Aux | Keyspace::Meta => Vec::new(),
                 };
-                placed.push(((run, stored, at), (outcome, attached)));
+                placed.push(((run, stored, at), outcome));
             }
             placed.sort_by(|(one, _), (other, _)| one.cmp(other));
             (
@@ -2505,7 +2504,7 @@ fn charge_outcomes(
             )
         }
     };
-    for (outcome, attached) in as_they_come.into_iter().flatten().chain(in_order) {
+    for outcome in as_they_come.into_iter().flatten().chain(in_order) {
         let keyspace = keyspace(outcome.unit.column);
         let prefix = outcome.unit.subtree.as_bytes();
         // The data keyspace is the last, and a moved record comes before
@@ -2513,8 +2512,8 @@ fn charge_outcomes(
         let before = |((subtree, key), _): &((Prefix, Vec<u8>), (u64, Charge))| {
             keyspace == Keyspace::Data && (subtree, key.as_slice()) < (prefix, outcome.key)
         };
-        while let Some(((_, key), (_, attached))) = moved.next_if(before) {
-            charge_moved(charge, &key, attached)?;
+        while let Some((_, (_, attached))) = moved.next_if(before) {
+            charge_moved(charge, attached)?;
         }
         // A storage batch keeps one of two writes under one stored key,
         // and nothing here says which of a moved record and a write of
@@ -2527,46 +2526,44 @@ fn charge_outcomes(
                 "a write under the key that a record of a moved subtree is charged at",
             ));
         }
-        let stored_key_len = stored_key_len(match kept_record(kept, outcome.unit, outcome.key) {
-            true => own_key(outcome.key),
-            false => outcome.key,
-        });
-        match (outcome.write, attached) {
-            (
-                Staged::Record(_) | Staged::Node(_),
-                Charge::Put {
-                    record_len,
-                    children,
-                    cost,
-                },
-            ) => charge
-                .put(keyspace, stored_key_len, record_len, children, cost)
-                .map_err(cost_refused)?,
+        // The stored key of a delete that came with no cost: a record
+        // that its handle keeps outside its subtree is charged by its
+        // own key.
+        let stored_key_len = || {
+            stored_key_len(match kept_record(kept, outcome.unit, outcome.key) {
+                true => own_key(outcome.key),
+                false => outcome.key,
+            })
+        };
+        match (outcome.write, outcome.tag) {
+            (Staged::Record(_) | Staged::Node(_), Charge::Put(put)) => {
+                charge.put_staged(put).map_err(cost_refused)?;
+            }
             (Staged::Removed | Staged::NodeRemoved, Charge::Delete(Some(cost))) => {
-                charge.delete(cost);
+                charge.delete(cost.clone());
             }
             (Staged::NodeRemoved, Charge::Delete(None)) => {
                 let committed = access
                     .committed_node(prefix, outcome.key)
                     .and_then(|node| node.as_deref().map(record_len).transpose());
-                charge.delete_uncosted(stored_key_len, committed)?;
+                charge.delete_uncosted(stored_key_len(), committed)?;
             }
             (Staged::Removed, Charge::Delete(None)) => {
                 let committed = access
                     .committed_record(keyspace, prefix, outcome.key)
                     .map(|record| record.map(|record| record.len()));
-                charge.delete_uncosted(stored_key_len, committed)?;
+                charge.delete_uncosted(stored_key_len(), committed)?;
             }
             (Staged::Record(_) | Staged::Node(_), Charge::Delete(_))
-            | (Staged::Removed | Staged::NodeRemoved, Charge::Put { .. }) => {
+            | (Staged::Removed | Staged::NodeRemoved, Charge::Put(_)) => {
                 return Err(Error::CorruptedState(
                     "an outcome of a batch does not have the charge of its call",
                 ));
             }
         }
     }
-    for ((_, key), (_, attached)) in moved {
-        charge_moved(charge, &key, attached)?;
+    for (_, (_, attached)) in moved {
+        charge_moved(charge, attached)?;
     }
     Ok(())
 }

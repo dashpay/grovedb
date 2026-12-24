@@ -10,6 +10,7 @@ use crate::{
     error::Error,
     storage_cost::{
         key_value_cost::KeyValueStorageCost, removal::StorageRemovedBytes::BasicStorageRemoval,
+        StorageCost,
     },
     ChildrenSizesWithIsSumTree, OperationCost,
 };
@@ -132,6 +133,33 @@ pub(super) fn put_storage(
         children_sizes,
         cost_info,
     )
+}
+
+/// What [`put_storage`] adds to a running cost, not added: the storage
+/// cost of the key and then that of the value, or `None` for a put that
+/// adds none.
+pub(super) fn put_storage_costs(
+    keyspace: Keyspace,
+    stored_key_len: usize,
+    value_len: usize,
+    children_sizes: ChildrenSizesWithIsSumTree,
+    cost_info: Option<KeyValueStorageCost>,
+) -> Result<Option<(StorageCost, StorageCost)>, Error> {
+    if keyspace == Keyspace::Roots && cost_info.is_none() {
+        return Ok(None);
+    }
+    let children_sizes = if keyspace == Keyspace::Data {
+        children_sizes
+    } else {
+        None
+    };
+    OperationCost::key_value_storage_costs(
+        stored_key_len as u32,
+        value_len as u32,
+        children_sizes,
+        cost_info,
+    )
+    .map(Some)
 }
 
 pub(super) fn delete_storage(running: &mut OperationCost, cost_info: KeyValueStorageCost) {
