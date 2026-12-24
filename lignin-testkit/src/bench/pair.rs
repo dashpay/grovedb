@@ -647,6 +647,10 @@ pub struct Sitting {
     /// is not in it. A sitting from before it has none.
     #[serde(default)]
     pub asked: String,
+    /// The root hash both engines began with. A sitting from before it has
+    /// none.
+    #[serde(default)]
+    pub state: String,
     /// What both engines answered, alike, to the first reads of each kind
     /// of the plan, which are in no turn. A sitting from before that check
     /// has none.
@@ -740,6 +744,18 @@ impl Drop for Server {
     }
 }
 
+/// The root hash of both engines, or an error that names `after` where they
+/// have different ones.
+fn root_of_both([first, second]: &mut [Server; 2], after: &str) -> Result<String, BenchError> {
+    let (first, second) = (first.ask::<String>(ROOT)?, second.ask::<String>(ROOT)?);
+    if first != second {
+        return Err(BenchError::Check(format!(
+            "{after}: the engines have different root hashes, {first} and {second}"
+        )));
+    }
+    Ok(first)
+}
+
 /// Runs a sitting over two workers, started with `commands`, and hands
 /// every turn to `seen` as it ends. Before each group of reads both engines
 /// do what `between` says: what a read costs RocksDB depends on how many
@@ -759,6 +775,7 @@ pub fn drive(
             return Err(BenchError::Check(format!("a worker began with {line:?}")));
         }
     }
+    let state = root_of_both(&mut servers, "the start")?;
     let (mut turns, mut answers) = (Vec::new(), Vec::new());
     for phase in &plan {
         if is_read(&phase.phase) {
@@ -796,14 +813,7 @@ pub fn drive(
             }
         }
         // Both engines wrote the same, in the turns or between them.
-        let [first, second] = &mut servers;
-        let (first, second) = (first.ask::<String>(ROOT)?, second.ask::<String>(ROOT)?);
-        if first != second {
-            return Err(BenchError::Check(format!(
-                "{}: the engines end on different root hashes, {first} and {second}",
-                phase.phase
-            )));
-        }
+        root_of_both(&mut servers, &phase.phase)?;
     }
     for server in servers {
         server.end()?;
@@ -814,6 +824,7 @@ pub fn drive(
         drop_rule,
         between,
         asked: String::new(),
+        state,
         answers,
         turns,
     })
@@ -976,29 +987,60 @@ fn over_levels(medians: &[[f64; 2]]) -> f64 {
     sum(1) / sum(0)
 }
 
-/// The ratio over the mean of the counts, with its interval from drawing the
-/// groups of each count again.
-fn estimate_over_levels(levels: &[OfLevel]) -> Estimate {
+/// The estimate `of` the groups of each count, with its interval from
+/// drawing the groups of each count again.
+fn estimate_over_levels<T: Copy>(levels: &[Vec<T>], of: impl Fn(&[Vec<T>]) -> f64) -> Estimate {
     let mut rng = Rng::new(0x9A13);
     let mut drawn: Vec<f64> = (0..RESAMPLES)
         .map(|_| {
-            let of_level = |groups: &OfLevel| {
-                let again: OfLevel = (0..groups.len())
+            let mut again = |groups: &Vec<T>| -> Vec<T> {
+                (0..groups.len())
                     .map(|_| groups[rng.below(groups.len() as u64) as usize])
-                    .collect();
-                medians(&again)
+                    .collect()
             };
-            over_levels(&levels.iter().map(of_level).collect::<Vec<_>>())
+            of(&levels.iter().map(&mut again).collect::<Vec<_>>())
         })
         .collect();
     drawn.sort_by(f64::total_cmp);
     let at = |share: f64| drawn[(share * (RESAMPLES - 1) as f64).round() as usize];
-    let of_all: Vec<_> = levels.iter().map(|groups| medians(groups)).collect();
     Estimate {
-        ratio: over_levels(&of_all),
+        ratio: of(levels),
         low: at(0.025),
         high: at(0.975),
     }
+}
+
+/// The ratio over the mean of the counts.
+fn ratio_over_levels(levels: &[OfLevel]) -> f64 {
+    over_levels(
+        &levels
+            .iter()
+            .map(|groups| medians(groups))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The median of a control in which each count weighs the same, as it does in
+/// the ratio, however many groups it has.
+fn control_over_levels(levels: &[Vec<f64>]) -> f64 {
+    let mut weighed: Vec<(f64, f64)> = (levels.iter())
+        .flat_map(|groups| {
+            let weight = 1.0 / (levels.len() * groups.len()) as f64;
+            groups.iter().map(move |value| (*value, weight))
+        })
+        .collect();
+    weighed.sort_by(|one, other| one.0.total_cmp(&other.0));
+    // The first value at which the weights reach `half`, a hair apart: the
+    // two differ only where the half falls between two values.
+    let at = |half: f64| {
+        let mut sum = 0.0;
+        let reached = |one: &&(f64, f64)| {
+            sum += one.1;
+            sum >= half
+        };
+        weighed.iter().find(reached).map_or(f64::NAN, |one| one.0)
+    };
+    (at(0.5 - 1e-9) + at(0.5 + 1e-9)) / 2.0
 }
 
 /// One row of a sitting.
@@ -1161,13 +1203,17 @@ pub const MEASURES: &[Measure] = &[
 impl Sitting {
     /// `self` with the groups of `other` behind its own: a row that was not
     /// resolved is sat once more at the same size, and the two are read
-    /// together. Refused where the two were not asked for the same.
+    /// together. Refused where the two were not asked for the same, and
+    /// where one does not say what it was asked or which state it was of.
     pub fn pooled(mut self, other: Sitting) -> Result<Sitting, BenchError> {
         let same = self.engines == other.engines
             && self.plan == other.plan
             && self.drop_rule == other.drop_rule
             && self.between == other.between
             && self.asked == other.asked
+            && self.state == other.state
+            && !self.asked.is_empty()
+            && !self.state.is_empty()
             && self.answers == other.answers;
         if !same {
             return Err(BenchError::Check(
@@ -1313,6 +1359,7 @@ impl Sitting {
         let mut ratios = Vec::new();
         let mut controls = [Vec::new(), Vec::new()];
         let mut by_level: Vec<OfLevel> = LEVEL_0.map(|_| Vec::new()).collect();
+        let mut controls_by_level = [0, 1].map(|_| vec![Vec::new(); by_level.len()]);
         for group in &groups {
             let mut of_engine = [Vec::new(), Vec::new()];
             for turn in group {
@@ -1329,9 +1376,30 @@ impl Sitting {
             let swapped = usize::from(swapped(group[0].group));
             controls[0].push(vec![(first[1 - swapped], first[swapped])]);
             controls[1].push(vec![(second[1 - swapped], second[swapped])]);
-            let files = (group.iter()).find_map(|turn| turn.levels.as_ref()?.first().copied());
-            if let Some(of_level) = files.and_then(|files| by_level.get_mut(files as usize)) {
-                of_level.push([first[0] + first[1], second[0] + second[1]].map(|sum| sum / 2.0));
+            // Only RocksDB has levels. Where it flushed between its two turns,
+            // beside a writer, each pair of turns is of its own count, and the
+            // controls are of the first.
+            let files: Vec<usize> = (group.iter())
+                .filter_map(|turn| Some(*turn.levels.as_ref()?.first()? as usize))
+                .collect();
+            let [before, after] = files[..] else { continue };
+            let pairs = [[first[0], second[0]], [first[1], second[1]]];
+            let of_group = [0, 1].map(|engine| (pairs[0][engine] + pairs[1][engine]) / 2.0);
+            let seen = match before == after {
+                true => vec![(before, of_group)],
+                false => vec![(before, pairs[0]), (after, pairs[1])],
+            };
+            for (files, values) in seen {
+                if let Some(of_level) = by_level.get_mut(files) {
+                    of_level.push(values);
+                }
+            }
+            for (control, of_level) in controls.iter().zip(&mut controls_by_level) {
+                if let (Some(of_level), Some([(over, under)])) =
+                    (of_level.get_mut(before), control.last().map(Vec::as_slice))
+                {
+                    of_level.push(over / under);
+                }
             }
         }
         // The verdict of such a sitting is against the mean of the counts,
@@ -1341,8 +1409,15 @@ impl Sitting {
             return None;
         }
         let ratio = match stepped {
-            true => estimate_over_levels(&by_level),
+            true => estimate_over_levels(&by_level, ratio_over_levels),
             false => Estimate::of(measure.reading, &ratios)?,
+        };
+        let control = |engine: usize| match stepped {
+            true => Some(estimate_over_levels(
+                &controls_by_level[engine],
+                control_over_levels,
+            )),
+            false => Estimate::of(measure.reading, &controls[engine]),
         };
         let levels = LEVEL_0
             .zip(&by_level)
@@ -1358,10 +1433,7 @@ impl Sitting {
             measure: measure.name,
             ratio,
             levels,
-            controls: [
-                Estimate::of(measure.reading, &controls[0])?,
-                Estimate::of(measure.reading, &controls[1])?,
-            ],
+            controls: [control(0)?, control(1)?],
             groups: groups.len(),
             dropped,
         })
@@ -1619,7 +1691,8 @@ mod tests {
             }],
             drop_rule: DropRule::default(),
             between: Between::default(),
-            asked: String::new(),
+            asked: "options".to_string(),
+            state: "root".to_string(),
             answers: Vec::new(),
             turns,
         }
@@ -1750,6 +1823,44 @@ mod tests {
         }
         assert_eq!(row(&all), None);
         assert!(table(&all).contains("no row: not read at every count of files"));
+    }
+
+    /// RocksDB may flush between its two turns beside a writer: each pair of
+    /// turns is then of the count its turn saw.
+    #[test]
+    fn a_turn_is_of_the_count_of_files_it_saw() {
+        let instructions = MEASURES.iter().find(|one| one.name == "instructions");
+        let mut all = stepped(28);
+        let later = |turn: &Turn| turn.group == 4 && turn.place >= 2;
+        for turn in all.turns.iter_mut().filter(|turn| later(turn)) {
+            if let Some(levels) = &mut turn.levels {
+                levels[0] = 1;
+                turn.instructions = Some(1_200);
+            }
+        }
+        let row = all.row("owner_query", instructions.unwrap()).unwrap();
+        let of: Vec<_> = (row.levels.iter())
+            .map(|level| (level.groups, level.values))
+            .collect();
+        assert_eq!(of[0], (7, [100.0, 65.0]));
+        assert_eq!(of[1], (8, [120.0, 65.0]));
+        assert_eq!((row.groups, row.ratio.ratio), (28, 0.5));
+    }
+
+    /// Each count weighs the same in a control as in the ratio: the noise at
+    /// one that has few groups is in the floor.
+    #[test]
+    fn the_floor_of_a_read_weighs_each_count_alike() {
+        let even = [vec![1.0, 2.0, 4.0], vec![3.0, 5.0, 6.0]];
+        assert_eq!(control_over_levels(&even), 3.5);
+        assert_eq!(control_over_levels(&[vec![1.0, 3.0, 2.0]]), 2.0);
+        // Nine of ten groups are at one count, and are half of the weight.
+        let uneven = [vec![1.0; 9], vec![2.0]];
+        assert_eq!(control_over_levels(&uneven), 1.5);
+        let uneven = [vec![1.0; 30], vec![1.2; 6], vec![1.2; 6], vec![1.2; 6]];
+        assert_eq!(control_over_levels(&uneven), 1.2);
+        let of = estimate_over_levels(&uneven, control_over_levels);
+        assert_eq!((of.low, of.high), (1.2, 1.2));
     }
 
     /// A phase whose blocks have a time each says how many started late, and
@@ -1947,7 +2058,7 @@ mod tests {
         assert!((row.ratio.ratio - 0.6).abs() < 1e-9, "{row:?}");
         assert_eq!(both.plan[0].groups, 12);
         // Of another state, of other options, and of another plan.
-        for other in 0..3 {
+        for other in 0..4 {
             let mut unlike = sitting(if other == 2 { 5 } else { 6 }, 0.5, |_| 1.0);
             if other == 0 {
                 let answers = Answers {
@@ -1959,7 +2070,19 @@ mod tests {
             if other == 1 {
                 unlike.asked = "other".to_string();
             }
+            if other == 3 {
+                unlike.state = "other".to_string();
+            }
             assert!(first.clone().pooled(unlike).is_err(), "{other}");
+        }
+        // Of two that say nothing, nobody knows that they are alike.
+        for no_state in [true, false] {
+            let mut silent = first.clone();
+            match no_state {
+                true => silent.state.clear(),
+                false => silent.asked.clear(),
+            }
+            assert!(silent.clone().pooled(silent).is_err());
         }
         let refused = first.pooled(sitting(5, 0.5, |_| 1.0)).unwrap_err();
         assert!(refused.to_string().contains("pooled only of one state"));
@@ -2075,12 +2198,13 @@ mod tests {
             .unwrap_err()
             .to_string()
         };
-        let idle = "echo ready; cat > /dev/null";
+        let idle = r#"echo ready; read a; echo '"00"'; cat > /dev/null"#;
         assert_eq!(run("exit 0", idle), "a worker ended early");
         assert_eq!(run("echo what", idle), "a worker began with \"what\"");
-        assert!(run("echo ready; read a; echo no", idle).contains("a worker's answer \"no\""));
+        assert!(run(idle, "echo ready; read a; echo no").contains("a worker's answer \"no\""));
         let other = serde_json::to_string(&Turn::default()).unwrap();
-        let other = format!("echo ready; read a; echo '{other}'; cat > /dev/null");
+        let other =
+            format!("echo ready; read a; echo '\"00\"'; read a; echo '{other}'; cat > /dev/null");
         assert_eq!(run(&other, idle), "the worker of rocksdb is of ");
         assert!(Server::start(&[]).is_err());
         // Two engines that answer one read differently are not compared.
@@ -2090,7 +2214,7 @@ mod tests {
                 ..Answers::default()
             });
             shell(&format!(
-                "echo ready; read a; echo '{}'; cat > /dev/null",
+                "echo ready; read a; echo '\"00\"'; read a; echo '{}'; cat > /dev/null",
                 one.unwrap()
             ))
         };
@@ -2107,8 +2231,8 @@ mod tests {
             refused.starts_with("owner_query: the engines answer differently"),
             "{refused}"
         );
-        // Nor two that end on different states.
-        let ending = |root: &str| {
+        // Nor two that begin or end on different states.
+        let ending = |start: &str, root: &str| {
             let turn = |engine: &str| {
                 serde_json::to_string(&Turn {
                     engine: engine.to_string(),
@@ -2118,24 +2242,32 @@ mod tests {
             };
             let engine = if root == "aa" { "rocksdb" } else { "lignindb" };
             shell(&format!(
-                "echo ready; read a; echo '{0}'; read a; echo '{0}'; read a; echo '\"{root}\"'; \
-                 cat > /dev/null",
+                "echo ready; read a; echo '\"{start}\"'; read a; echo '{0}'; read a; echo '{0}'; \
+                 read a; echo '\"{root}\"'; cat > /dev/null",
                 turn(engine)
             ))
         };
-        let refused = drive(
-            ["rocksdb".to_string(), "lignindb".to_string()],
-            [ending("aa"), ending("bb")],
-            vec![parse("create", 20, 1)],
-            DropRule::default(),
-            Between::default(),
-            |_| Ok(()),
-        );
-        let refused = refused.unwrap_err().to_string();
-        assert!(
-            refused.contains("end on different root hashes, aa and bb"),
-            "{refused}"
-        );
+        for (starts, said) in [
+            (
+                ["00", "00"],
+                "create: the engines have different root hashes, aa and bb",
+            ),
+            (
+                ["00", "11"],
+                "the start: the engines have different root hashes, 00 and 11",
+            ),
+        ] {
+            let refused = drive(
+                ["rocksdb".to_string(), "lignindb".to_string()],
+                [ending(starts[0], "aa"), ending(starts[1], "bb")],
+                vec![parse("create", 20, 1)],
+                DropRule::default(),
+                Between::default(),
+                |_| Ok(()),
+            );
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(said), "{refused}");
+        }
     }
 
     fn parse(phase: &str, units: u64, groups: usize) -> Plan {
