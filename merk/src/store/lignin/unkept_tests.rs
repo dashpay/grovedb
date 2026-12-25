@@ -6,7 +6,10 @@ use std::sync::atomic::Ordering;
 
 use grovedb_costs::OperationCost;
 use lignin_tree::node::Lease;
-use lignindb::writer::{Committed, Counts};
+use lignindb::{
+    txn::WriteTxn,
+    writer::{Committed, Counts, WriterError},
+};
 
 use super::{
     access::{
@@ -111,8 +114,13 @@ fn be(n: u64) -> Vec<u8> {
     n.to_be_bytes().to_vec()
 }
 
+/// The value that the put of `round` gives the node with `key`.
+fn value_of(key: u64, round: u64) -> Vec<u8> {
+    [be(key), be(round), vec![7; (key % 40) as usize]].concat()
+}
+
 fn put(key: u64, round: u64) -> (Vec<u8>, Op) {
-    let value = [be(key), be(round), vec![7; (key % 40) as usize]].concat();
+    let value = value_of(key, round);
     (be(key), Op::Put(value, TreeFeatureType::BasicMerkNode))
 }
 
@@ -384,4 +392,166 @@ fn an_access_that_tells_a_handle_nothing_writes_by_key_and_keeps_no_value() {
     assert!(refused.contains("names no handle of the read"), "{refused}");
     assert_eq!(read(view, &root), got.3, "nothing of the batch is taken");
     assert_eq!(unkept.txn().commit(), Ok(Committed::Empty));
+}
+
+/// A transaction of the engine, or one of the writer that keeps nothing:
+/// a sequence of several transactions is made on either.
+enum Side<'a> {
+    Engine(&'a Lignin, WriteTxn<'a>),
+    Writer(LigninUnkept<'a>),
+}
+
+/// How the commit of a [`Side`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Empty,
+    Conflict,
+    Published,
+}
+
+impl Side<'_> {
+    fn view(&self) -> LigninView<'_> {
+        match self {
+            Self::Engine(_, transaction) => transaction.into(),
+            Self::Writer(unkept) => unkept.into(),
+        }
+    }
+
+    fn commit(&self) -> Ended {
+        match self {
+            Self::Engine(lignin, transaction) => match lignin.commit(transaction) {
+                Outcome::Empty => Ended::Empty,
+                Outcome::Conflict => Ended::Conflict,
+                Outcome::Committed(_) => Ended::Published,
+            },
+            Self::Writer(unkept) => match unkept.txn().commit() {
+                Ok(Committed::Empty) => Ended::Empty,
+                Ok(Committed::Published(_)) => Ended::Published,
+                Err(WriterError::Conflict) => Ended::Conflict,
+                Err(refused) => panic!("the transaction commits: {refused:?}"),
+            },
+        }
+    }
+}
+
+/// The value of the node with `key`, as a handle that is opened now
+/// reads it through `view`.
+fn value(view: LigninView<'_>, key: u64) -> Option<Vec<u8>> {
+    let reader = LigninNodeStore::deferred(view, ROOT, None);
+    let node = reader
+        .get_node(&be(key), NO_VALUE_DEFINED_COST, version())
+        .unwrap()
+        .expect("the node is read");
+    node.map(|node| node.value_as_slice().to_vec())
+}
+
+/// Commits a Merk of one node, with the key 1, through the engine.
+fn one_node(lignin: &Lignin) {
+    let transaction = lignin.path().begin();
+    write((&transaction).into(), &mut None, &[put(1, 0)]);
+    let committed = lignin.commit(&transaction);
+    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+}
+
+/// How a write through a handle ended whose node two commits had made
+/// again ([`moved_twice`]).
+#[derive(Debug, PartialEq)]
+struct Moved {
+    /// What the handle's batch cost: Merk's cost and the batch's.
+    cost: OperationCost,
+    /// The refusal of the batch, where it was not applied.
+    applied: Result<(), String>,
+    /// How the commit of the handle's transaction ended.
+    ended: Ended,
+    /// The Merk's nodes as a transaction that is begun afterwards reads
+    /// them, from the root along the links.
+    nodes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The values of the keys 1 and 2 then.
+    values: [Option<Vec<u8>>; 2],
+}
+
+/// Over the Merk of [`one_node`]: a handle of one transaction reads the
+/// node and is held; two other transactions, one after the other, each
+/// remove the node, make it again with a value of their own and commit;
+/// the handle then writes. With `stated` it puts the node with a value of
+/// its own. Without, it puts a second node under the first, so the first
+/// is written with the value that the handle read.
+fn moved_twice<'a>(begin: &dyn Fn() -> Side<'a>, stated: bool) -> Moved {
+    let root = Some(be(1));
+    let mine = begin();
+    let staged = LigninBatch::new();
+    let mut held = open(mine.view(), Some(&staged), root.clone());
+    for round in [1, 2] {
+        let other = begin();
+        let mut theirs = root.clone();
+        let removed = write(other.view(), &mut theirs, &[(be(1), Op::Delete)]);
+        assert!(removed.3.is_empty(), "round {round}: the Merk is empty");
+        write(other.view(), &mut theirs, &[put(1, round)]);
+        assert_eq!(theirs, root, "round {round}");
+        assert_eq!(other.commit(), Ended::Published, "round {round}");
+    }
+    let batch = match stated {
+        true => put(1, 9),
+        false => put(2, 9),
+    };
+    let mut cost = apply(&mut held, &[batch]);
+    assert_eq!(held.root_key(), root);
+    drop(held);
+    let applied = staged.apply(mine.view());
+    cost += applied.cost;
+    let applied = (applied.value.map(drop)).map_err(|refused| format!("{refused:?}"));
+    let ended = mine.commit();
+    let after = begin();
+    Moved {
+        cost,
+        applied,
+        ended,
+        nodes: read(after.view(), &root),
+        values: [1, 2].map(|key| value(after.view(), key)),
+    }
+}
+
+/// A handle reads a node and is held while two commits of other
+/// transactions each remove the node and make it again. A write through
+/// the handle is then a write of the node that the key has now:
+///
+/// - with a value of its own it is committed, and the node has that
+///   value;
+/// - with the value that the handle read, it keeps a value that commits
+///   have written since the read: the commit is refused as a conflict
+///   (`transactions.md` CF2a), and the node stays as the second commit
+///   made it.
+///
+/// The writer that keeps nothing takes the handle's batch by key, and
+/// ends as the engine's transactions end, at the same cost.
+#[test]
+fn a_handle_writes_a_node_that_two_commits_have_removed_and_made_again() {
+    for stated in [true, false] {
+        let engine = Lignin::new();
+        one_node(&engine);
+        let wanted = moved_twice(&|| Side::Engine(&engine, engine.path().begin()), stated);
+
+        let lignin = Lignin::new();
+        one_node(&lignin);
+        let path = lignin.path();
+        let session = path.keep_nothing().expect("a session over the pages");
+        let begin = || {
+            let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+            Side::Writer(LigninUnkept::new(base, session.begin()))
+        };
+        let got = moved_twice(&begin, stated);
+        assert_eq!(got, wanted, "stated: {stated}");
+        assert_eq!(got.applied, Ok(()), "stated: {stated}");
+        let (ended, left) = match stated {
+            true => (Ended::Published, value_of(1, 9)),
+            false => (Ended::Conflict, value_of(1, 2)),
+        };
+        assert_eq!(got.ended, ended, "stated: {stated}");
+        assert_eq!(got.values, [Some(left), None], "stated: {stated}");
+        assert_eq!(got.nodes.len(), 1, "stated: {stated}");
+        // Of the five batches, the handle's alone met a stamp that had
+        // changed since its handle was opened.
+        let (batches, by_key, _) = counted(session.counts());
+        assert_eq!((batches, by_key), (5, 1), "stated: {stated}");
+    }
 }
