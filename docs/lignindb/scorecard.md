@@ -597,6 +597,56 @@ Sat on 24 December 2026 from 14:50 to 22:33 UTC on the machine of the queries, w
 | step: bytes logged | by time, paced, 250 ms | 0.112 [0.111, 0.113] | 0.048 | 95, 1 dropped |
 | delete: bytes logged | larger than memory, 500 ms | 0.083 [0.080, 0.087] | 0.150 | 24 |
 
+## The whole runs, scored
+
+Three runs of both engines each, from 24 December 2026, 17:30 UTC, to 25 December, 10:31 UTC, by the rule of [The rows of whole runs](#the-rows-of-whole-runs). **7 rows are missed, 9 not resolved and 14 met; the 9 of the paced phases have no verdict**, since in each of them LigninDB began more than one block in twenty late in at least one run. The physical bytes of the reference state are scored here, with one wait for the background work at the end of a phase.
+
+- **One run was lost and made again.** The counters of the third run on disk were ended by a signal from outside, about three hours into it. It gave no figure, and none was taken from it.
+- **LigninDB's bytes differ between the two series, and RocksDB's hardly.** Back to back on disk it wrote 24, 19 and 30 KB a create, update and delete, and 36, 32 and 31 KB where a block began every 250 ms, against RocksDB's 67, 58 and 61 KB and 66, 54 and 58 KB. The second series was on tmpfs besides, so this does not show which of the two makes the difference.
+- **A load over the index by time** costs LigninDB three times RocksDB's bytes, where over the reference state it costs a third.
+
+| Row (RocksDB / LigninDB) | Runs | Ratio [interval] | Floor | Bar | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| cold point get: bytes read (52,360 / 226,304) | reference, disk | 4.322 [2.080, 6.565] | 0.456 | 0.5 | missed |
+| load: instructions (2,522,384 / 7,993,825) | by time, disk | 3.169 [3.129, 3.209] | 0.007 | 1.1 | missed |
+| load: physical bytes (49,972 / 149,352) | by time, disk | 2.989 [2.175, 3.802] | 0.216 | 1.1 | missed |
+| cold point proof: bytes read (125,372 / 362,598) | reference, disk | 2.891 [1.730, 4.053] | 0.332 | 0.5 | missed |
+| cold 100 references: bytes read (3,161,156 / 7,934,532) | reference, disk | 2.510 [2.476, 2.544] | 0.023 | 0.5 | missed |
+| load: instructions (2,181,202 / 3,757,528) | reference, disk | 1.723 [1.717, 1.729] | 0.002 | 1.1 | missed |
+| size, flushed (1,303,803,642 / 1,786,519,790) | by time, disk | 1.370 [1.327, 1.414] | 0.012 | 1.1 | missed |
+| load: cycles (2,234,886 / 8,817,453) | by time, disk | 4.125 [1.488, 6.761] | 0.589 | 1.1 | not resolved |
+| load: whole block cycles (2,910,641,326,296 / 10,035,852,134,930) | by time, disk | 3.579 [1.461, 5.698] | 0.536 | 1.1 | not resolved |
+| checkpoint: instructions (509,671 / 1,111,249) | reference, disk | 2.181 [1.318, 3.044] | 0.339 | 1.1 | not resolved |
+| load: cycles (2,296,337 / 4,106,154) | reference, disk | 1.865 [0.806, 2.925] | 0.729 | 1.1 | not resolved |
+| load: commit cycles (13,515,111 / 24,367,985) | by time, disk | 1.834 [1.114, 2.554] | 0.370 | 1.1 | not resolved |
+| load: whole block cycles (2,986,787,050,812 / 4,478,039,780,347) | reference, disk | 1.565 [0.663, 2.467] | 0.711 | 1.1 | not resolved |
+| size, right after the load (1,389,739,080 / 1,786,519,790) | by time, disk | 1.290 [1.062, 1.519] | 0.147 | 1.1 | not resolved |
+| reopen: instructions (79,163,964 / 79,003,542) | reference, disk | 0.997 [0.831, 1.163] | 0.186 | 1.1 | not resolved |
+| load: commit cycles (13,809,003 / 7,437,722) | reference, disk | 0.567 [0.185, 0.949] | 0.745 | 1.1 | not resolved |
+| update: size at its end (1,284,945,186 / 1,258,298,295) | reference, disk | 0.979 [0.975, 0.984] | 0.008 | 1.1 | met |
+| create: size at its end (1,301,872,291 / 1,253,571,709) | reference, disk | 0.963 [0.934, 0.992] | 0.034 | 1.1 | met |
+| size, flushed (1,025,919,049 / 974,233,466) | reference, disk | 0.950 [0.945, 0.954] | 0.009 | 1.1 | met |
+| size, right after the load (1,026,274,529 / 974,233,466) | reference, disk | 0.949 [0.945, 0.954] | 0.009 | 1.1 | met |
+| delete: size at its end (1,236,755,694 / 1,091,330,344) | reference, disk | 0.883 [0.839, 0.926] | 0.028 | 1.1 | met |
+| delete: physical bytes (60,938 / 30,091) | reference, disk | 0.494 [0.422, 0.565] | 0.116 | 1.1 | met |
+| create: physical bytes (67,070 / 23,752) | reference, disk | 0.354 [0.237, 0.470] | 0.329 | 1.1 | met |
+| update: physical bytes (57,840 / 19,142) | reference, disk | 0.331 [0.276, 0.386] | 0.127 | 1.1 | met |
+| load: physical bytes (49,029 / 15,843) | reference, disk | 0.323 [0.310, 0.336] | 0.033 | 1.1 | met |
+| load: bytes logged (20,715 / 4,615) | by time, disk | 0.223 [0.222, 0.224] | 0.003 | 1.1 | met |
+| load: bytes logged (20,995 / 2,733) | reference, disk | 0.130 [0.129, 0.131] | 0.007 | 1.1 | met |
+| create: bytes logged (22,828 / 2,948) | reference, disk | 0.129 [0.120, 0.138] | 0.052 | 1.1 | met |
+| update: bytes logged (21,004 / 2,325) | reference, disk | 0.111 [0.106, 0.116] | 0.035 | 1.1 | met |
+| delete: bytes logged (22,022 / 1,727) | reference, disk | 0.078 [0.075, 0.081] | 0.028 | 1.1 | met |
+| create: size at its end (1,128,143,908 / 1,115,091,183) | reference, tmpfs, paced | 0.988 [0.985, 0.991] | 0.002 | 1.1 | no verdict |
+| update: size at its end (1,196,201,399 / 1,109,262,791) | reference, tmpfs, paced | 0.927 [0.918, 0.936] | 0.007 | 1.1 | no verdict |
+| delete: size at its end (1,221,453,592 / 1,028,395,088) | reference, tmpfs, paced | 0.842 [0.836, 0.848] | 0.005 | 1.1 | no verdict |
+| update: physical bytes (53,722 / 32,309) | reference, tmpfs, paced | 0.601 [0.574, 0.629] | 0.037 | 1.1 | no verdict |
+| create: physical bytes (65,957 / 35,662) | reference, tmpfs, paced | 0.541 [0.530, 0.551] | 0.015 | 1.1 | no verdict |
+| delete: physical bytes (58,426 / 30,733) | reference, tmpfs, paced | 0.526 [0.517, 0.535] | 0.012 | 1.1 | no verdict |
+| create: bytes logged (22,699 / 2,983) | reference, tmpfs, paced | 0.131 [0.131, 0.132] | 0.005 | 1.1 | no verdict |
+| update: bytes logged (20,815 / 2,480) | reference, tmpfs, paced | 0.119 [0.119, 0.119] | 0.001 | 1.1 | no verdict |
+| delete: bytes logged (21,896 / 1,757) | reference, tmpfs, paced | 0.080 [0.080, 0.080] | 0.002 | 1.1 | no verdict |
+
 ## The baseline
 
 The quick card of 23 December 2026, 11:32 to 23:25 UTC, on a shared Linux machine of 32 threads (x86-64): the engine of `f91ba8b9`, with the state and the numbers of turns given above. LigninDB over RocksDB; where a row gives two numbers in brackets, they are RocksDB's and LigninDB's.
