@@ -115,6 +115,10 @@ struct Rows<L: Lower> {
     /// read more than one.
     pass: usize,
     reads_ahead: bool,
+    /// How many rows the query can still take from this range, where its
+    /// budget bounds that, and one more: the row that the cursor is moved
+    /// to when the last of them is taken. A pass reads no row past these.
+    wanted: Option<usize>,
     /// Why the cursor could not be moved, where it could not.
     halt: Option<Halt>,
 }
@@ -139,6 +143,7 @@ impl<L: Lower> Rows<L> {
                 false => 1,
             },
             reads_ahead,
+            wanted: None,
             halt: None,
         }
     }
@@ -214,6 +219,17 @@ fn pass<L: Lower>(
     }
 }
 
+/// How many rows a range can still give the query under `budget`, and
+/// one more ([`Rows::wanted`]): a row gives a result or is skipped for the
+/// offset, so the rows are at most the limit and the offset that are
+/// left. A row that gives no result leaves the bound as it was, and the
+/// next pass reads on.
+fn wanted(budget: &QueryBudget) -> Option<usize> {
+    let limit = usize::from(budget.effective_limit()?);
+    let offset = usize::from(budget.offset.unwrap_or(0));
+    Some(limit + offset + 1)
+}
+
 /// The error that a move of the cursor answers its place with where the
 /// lower half gave no answer. What the lower half said is kept in the
 /// rows, and this is shown to nobody.
@@ -240,7 +256,10 @@ impl<L: Lower> Cursor<'_, L> {
         // A move against the order of the range is a seek that a step
         // back follows: it needs the one row.
         let (most, end) = match ascending == rows.travels_ascending {
-            true => (rows.pass, rows.end.clone()),
+            true => (
+                rows.pass.min(rows.wanted.unwrap_or(usize::MAX)).max(1),
+                rows.end.clone(),
+            ),
             false => (1, None),
         };
         let read = pass(
@@ -636,6 +655,7 @@ impl<'v, L: Lower> Walk<'v, L> {
         let ascending = sized_query.query.left_to_right;
         let reads_ahead = self.lower.reads_one_state();
         let mut rows = Rows::<L>::new(keys, item, ascending, reads_ahead);
+        rows.wanted = wanted(budget);
         let moved = |rows: &mut Rows<L>| match rows.halt.take() {
             Some(halt) => Err(halt),
             None => Ok(()),
@@ -693,6 +713,7 @@ impl<'v, L: Lower> Walk<'v, L> {
             if let Err(halt) = self.push(pushed, asked, budget, results, cost) {
                 lenient(halt, true)?;
             }
+            rows.wanted = wanted(budget);
             {
                 let mut cursor = Cursor {
                     lower: &mut self.lower,
