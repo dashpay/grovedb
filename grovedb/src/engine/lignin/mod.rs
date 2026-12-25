@@ -238,6 +238,13 @@ impl LigninEngine {
         self.unkept.as_ref().map(|(session, _)| session.counts())
     }
 
+    /// The newest view of the writer that keeps nothing, where the engine
+    /// writes through it: whoever holds it reads the version it is of,
+    /// whatever is committed after.
+    pub fn unkept_view(&self) -> Option<std::sync::Arc<lignindb::writer::View>> {
+        self.unkept.as_ref().map(|(session, _)| session.view())
+    }
+
     /// A transaction of the writer that keeps nothing.
     fn unkept_transaction(&self) -> Option<LigninTransaction<'_>> {
         let (session, lease) = self.unkept.as_ref()?;

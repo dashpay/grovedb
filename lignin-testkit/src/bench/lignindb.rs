@@ -678,6 +678,14 @@ fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
     }
 }
 
+/// Whether the bench holds a view of the writer that keeps nothing
+/// across every commit, as a reader that answers queries does:
+/// `LIGNIN_BENCH_HOLDS_VIEW=1`. A commit then finds the view before it
+/// held, and writes to one that shares with it.
+fn holds_view() -> bool {
+    std::env::var_os("LIGNIN_BENCH_HOLDS_VIEW").is_some_and(|value| value == "1")
+}
+
 impl Drop for LigninDbEngine {
     fn drop(&mut self) {
         let Some(counts) = counted(&self.db) else {
@@ -956,7 +964,12 @@ impl Block for LigninDbBlock<'_> {
                     .to_string(),
             ));
         }
+        let held = match holds_view() {
+            true => self.db.engine().unkept_view(),
+            false => None,
+        };
         let committed = self.db.commit_transaction(self.transaction).value;
+        drop(held);
         count_block(self.db, true);
         Ok(committed?)
     }

@@ -264,6 +264,18 @@ impl Session {
     /// it is; where a transaction or a reader holds it, `write` is given
     /// a view that shares with it everything that is not written. The
     /// caller holds the commit lock, and no hold of the newest view.
+    ///
+    /// The change in place cannot be seen by a reader that takes its
+    /// view at the same moment. A view is taken in one of two ways: from
+    /// this session, under the lock of the published view, or by
+    /// cloning the `Arc` of one that is already held. The lock is held
+    /// here from before the view is taken out to after the next is put
+    /// in, so nobody takes one from the session meanwhile. And the view
+    /// is changed only where `Arc::try_unwrap` gave it up, which it does
+    /// when no other `Arc` of it is alive: nobody holds one to clone,
+    /// and no `Weak` of a view is ever made. Wherever it gave nothing
+    /// up, the change is made to a copy, whose nodes are copied on the
+    /// way to each entry while the held view shares them.
     pub(super) fn publish(&self, keys: Arc<Keys>, write: impl FnOnce(&mut View)) -> Arc<View> {
         let mut published = self.published();
         let held = std::mem::take(&mut published.view);
