@@ -613,6 +613,35 @@ fn details(stats: &DbStats) -> Vec<Detail> {
         .collect()
 }
 
+/// Whether the bench writes LigninDB through the writer that keeps
+/// nothing (`lignindb::writer`): `LIGNIN_BENCH_KEEPS_NOTHING=1`.
+fn keeps_nothing() -> bool {
+    std::env::var_os("LIGNIN_BENCH_KEEPS_NOTHING").is_some_and(|value| value == "1")
+}
+
+impl Drop for LigninDbEngine {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(counts) = self.db.engine().unkept_counts() {
+            eprintln!(
+                "KEEPS NOTHING: {} hits, {} misses, {} by key, {} page reads at writes; nodes \
+                 written: {} hashes, {} records, {} made, {} removed; values: {} stated, {} the \
+                 same",
+                counts.hits.load(Relaxed),
+                counts.misses.load(Relaxed),
+                counts.by_key.load(Relaxed),
+                counts.base_reads_at_writes.load(Relaxed),
+                counts.hashes.load(Relaxed),
+                counts.records.load(Relaxed),
+                counts.made.load(Relaxed),
+                counts.removed.load(Relaxed),
+                counts.stated.load(Relaxed),
+                counts.same.load(Relaxed),
+            );
+        }
+    }
+}
+
 impl LigninDbEngine {
     /// The database underneath.
     pub fn grove(&self) -> &GroveDb<LigninEngine> {
@@ -625,8 +654,11 @@ impl LigninDbEngine {
 
     /// Opens the database in `dir` as `tuning` says.
     pub(super) fn open_tuned(dir: &Path, tuning: Tuning) -> Result<Self, BenchError> {
-        let engine =
-            LigninEngine::open_with(dir, &tuning.options).map_err(grovedb::Error::StorageError)?;
+        let engine = match keeps_nothing() {
+            true => LigninEngine::open_keeping_nothing(dir, &tuning.options),
+            false => LigninEngine::open_with(dir, &tuning.options),
+        }
+        .map_err(grovedb::Error::StorageError)?;
         Ok(LigninDbEngine {
             db: GroveDb::from_engine(engine),
             dir: dir.to_path_buf(),
@@ -698,6 +730,8 @@ impl Engine for LigninDbEngine {
         self.stood.look(watch.log_held, watch.unwritten as u64);
         match self.pace {
             Pace::Free => Ok(()),
+            // Nothing is written back where nothing is kept.
+            Pace::Block if keeps_nothing() => Ok(()),
             Pace::Block => self.wait_for_write_back(Instant::now() + BACKGROUND_TIMEOUT),
         }
     }
