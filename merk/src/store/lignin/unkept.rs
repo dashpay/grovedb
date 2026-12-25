@@ -398,7 +398,7 @@ impl Access for LigninUnkept<'_> {
         for part in parts {
             let held = part.held();
             let kept = |subtree: Subtree, key: &[u8]| {
-                let (bytes, read) = held?.value(subtree.as_bytes(), key)?;
+                let (bytes, read) = part.kept(subtree.as_bytes(), key)?;
                 Some(Kept { bytes, read })
             };
             let staged = Staged {

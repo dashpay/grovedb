@@ -626,6 +626,13 @@ pub(super) trait BatchPart {
     fn held(&self) -> Option<&HeldBeside> {
         None
     }
+
+    /// The value that the handle of the batch's put of the node under
+    /// `key` of `subtree` held, of a put that keeps its value, with the
+    /// version the handle read it at where that is not its stamp's.
+    fn kept(&self, subtree: &Prefix, key: &[u8]) -> Option<(&[u8], Option<u64>)> {
+        self.held()?.value(subtree, key)
+    }
 }
 
 /// What the handles that staged a batch held beside it: the stamp they
