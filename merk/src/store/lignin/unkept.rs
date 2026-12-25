@@ -300,7 +300,30 @@ impl<'s> LigninUnkept<'s> {
             return Ok(found);
         }
         let counts = self.txn.session().counts();
+        // The root of the Merk as the pages have it is named by the
+        // Merk's entry there: what the transaction holds of that node
+        // answers with no search.
+        let root = match hint {
+            None => self.base.root_at(subtree, key)?,
+            Some(_) => None,
+        };
+        if let Some(identity) = root.and_then(of_cell)
+            && let Some(Entry::Record(record) | Entry::Hashes(record)) = self.txn.node(identity)
+            && *record.key == *key
+        {
+            counts.hits.fetch_add(1, Ordering::Relaxed);
+            counts.roots.fetch_add(1, Ordering::Relaxed);
+            return self
+                .stored(subtree, identity, &record, with_value)
+                .map(Some);
+        }
         counts.by_key.fetch_add(1, Ordering::Relaxed);
+        let cause = match (hint, root) {
+            (Some(_), _) => &counts.by_key_lost,
+            (None, Some(_)) => &counts.by_key_root,
+            (None, None) => &counts.by_key_unplaced,
+        };
+        cause.fetch_add(1, Ordering::Relaxed);
         match self.txn.noted(of, key).map_err(fault)? {
             Some(None) => return Ok(None),
             Some(Some(identity)) => {

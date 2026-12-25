@@ -82,6 +82,16 @@ pub struct Counts {
     /// Reads of a node by its key that the layer or the pages answered
     /// by a search.
     pub by_key: AtomicU64,
+    /// Of those, the reads that came with a place which did not hold.
+    pub by_key_lost: AtomicU64,
+    /// Of those, the reads with no place of the root of a Merk as the
+    /// pages have it, of which the transaction held no entry.
+    pub by_key_root: AtomicU64,
+    /// Of those, the other reads that came with no place.
+    pub by_key_unplaced: AtomicU64,
+    /// Reads with no place of the root of a Merk that an entry of the
+    /// layer answered by the root's identity.
+    pub roots: AtomicU64,
     /// Reads of the pages that the application of a write made.
     pub base_reads_at_writes: AtomicU64,
     /// Nodes written with their hashes alone changed.

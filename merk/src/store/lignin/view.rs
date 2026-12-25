@@ -239,6 +239,19 @@ impl<'s> LigninSnapshot<'s> {
         }
     }
 
+    /// The cell of the root of the Merk of `subtree`, where that root is
+    /// the node under `key`.
+    pub(super) fn root_at(
+        &self,
+        subtree: &Prefix,
+        key: &[u8],
+    ) -> Result<Option<lignin_format::CellAddress>, Error> {
+        self.reading(subtree, |opened| {
+            let root = opened.entry().root().filter(|root| root.key == key);
+            Ok(root.map(|root| root.address))
+        })
+    }
+
     /// Reads in `subtree`, in an operation of its own. A subtree that is
     /// not entered at the snapshot's version has nothing to read.
     fn reading<T>(
