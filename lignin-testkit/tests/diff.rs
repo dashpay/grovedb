@@ -2492,6 +2492,314 @@ fn a_commit_refused_for_its_undo_scopes_leaves_the_records_of_the_last_commit_kn
     }
 }
 
+/// The conversion of the sum tree at `tree` to its counterpart with a
+/// 128-bit sum in a transaction of its own (`ConvertToBigSumTree`),
+/// which GroveDB commits by itself, beside the block.
+fn a_conversion_that_commits_by_itself(tree: &[&[u8]]) -> lignin_testkit::workload::Op {
+    use lignin_testkit::workload::{Op, Write};
+
+    let (key, above) = tree.split_last().expect("a key");
+    Op::Write(Write::ConvertToBigSumTree {
+        path: above.iter().map(|segment| segment.to_vec()).collect(),
+        key: key.to_vec(),
+        own_transaction: true,
+    })
+}
+
+/// A sum tree that holds a sum item, put at `tree` and committed: a
+/// tree that grove version 5 converts.
+fn a_sum_tree_committed(tree: &[&[u8]]) -> Vec<lignin_testkit::workload::Op> {
+    use lignin_testkit::workload::{BatchOp, Op};
+
+    let (key, above) = tree.split_last().expect("a key");
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: at.iter().map(|segment| segment.to_vec()).collect(),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    vec![
+        put(above, key, grovedb::Element::empty_sum_tree()),
+        put(tree, b"i", grovedb::Element::new_sum_item(3)),
+        Op::Commit,
+    ]
+}
+
+/// A conversion that commits by itself writes the tree it converts and
+/// a node of every tree above that one, and no other tree. A record
+/// that a plain delete left in a tree beside those is one the case
+/// remembers after it: the batch below the kept record of
+/// [`a_tree_made_again_over_a_kept_record_and_committed`] ends the case
+/// for its family after such a conversion as with none before it, on
+/// every grove version. The converted tree is a sum tree under another
+/// tree of the root, or one beside the tree made again. Grove version 5
+/// has the conversion, and both engines take it; on the others both
+/// refuse it alike.
+///
+/// The last history is the shape that the fuzzer's case of seed
+/// 0xb63b2da56f341316 on grove version 5 shrinks to, eight operations
+/// of one block, with other values in its two items: a tree with a sum
+/// tree under `01` is put and removed by a plain delete, a conversion
+/// in a transaction of its own names a path at which nothing stands,
+/// which both engines refuse, the tree is made again with two items,
+/// and a batch puts a sum item below `01`.
+#[test]
+fn a_record_beside_a_conversion_that_commits_by_itself_stays_known() {
+    use lignin_testkit::workload::{BatchOp, Op, Write};
+
+    let [top, l1, l2, _] = KEPT_RECORD_PATH;
+    let committed = a_tree_made_again_over_a_kept_record_and_committed;
+    let below = a_batch_of_plain_deletes_below_the_kept_record;
+    let failed = |lines: &[String]| lines.iter().any(|line| line.starts_with("failed "));
+    let another: [&[u8]; 2] = [b"q", b"s"];
+    let beside: [&[u8]; 4] = [top, l1, l2, b"s"];
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        for (name, tree) in [
+            ("under another tree of the root", &another[..]),
+            ("beside the tree made again", &beside[..]),
+        ] {
+            let what = format!("a sum tree {name} converted, on grove version {number}");
+            let mut ops = committed();
+            if tree.len() == 2 {
+                ops.push(Op::Write(Write::Insert {
+                    path: Vec::new(),
+                    key: tree[0].to_vec(),
+                    element: grovedb::Element::empty_tree(),
+                }));
+            }
+            ops.extend(a_sum_tree_committed(tree));
+            let conversion = ops.len();
+            ops.push(a_conversion_that_commits_by_itself(tree));
+            ops.push(below());
+            // Only grove version 5 has the conversion.
+            let refused_alike = if number == 5 {
+                Vec::new()
+            } else {
+                vec![conversion]
+            };
+            let (reference, candidate) =
+                ended_below_the_kept_record(&what, grove_version, ops, &refused_alike);
+            assert!(!failed(&reference), "{what}: {reference:?}");
+            assert_eq!(candidate[1], REFUSED_BELOW_THE_KEPT_RECORD[1], "{what}");
+            assert_eq!(candidate[3], REFUSED_BELOW_THE_KEPT_RECORD[3], "{what}");
+        }
+
+        let what = format!("the shape of the shrunk case, on grove version {number}");
+        let flags = || Some(vec![0, 0, 4]);
+        let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+            Op::Batch(vec![BatchOp::InsertOrReplace {
+                path: at.iter().map(|segment| segment.to_vec()).collect(),
+                key: key.to_vec(),
+                element,
+            }])
+        };
+        let tree = || grovedb::Element::empty_tree_with_flags(flags());
+        let item = |byte: u8| grovedb::Element::new_item_with_flags(vec![byte; 32], flags());
+        let removed: &[u8] = b"removed-by-a-plain-delete";
+        let old: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let ops = vec![
+            Op::Write(Write::Insert {
+                path: Vec::new(),
+                key: removed.to_vec(),
+                element: grovedb::Element::empty_tree(),
+            }),
+            Op::Batch(vec![
+                BatchOp::InsertOrReplace {
+                    path: vec![removed.to_vec()],
+                    key: old.to_vec(),
+                    element: tree(),
+                },
+                BatchOp::InsertOrReplace {
+                    path: vec![removed.to_vec(), old.to_vec()],
+                    key: vec![1],
+                    element: grovedb::Element::empty_sum_tree_with_flags(flags()),
+                },
+            ]),
+            Op::Batch(vec![BatchOp::Delete {
+                path: vec![removed.to_vec()],
+                key: old.to_vec(),
+            }]),
+            a_conversion_that_commits_by_itself(&[
+                b"conversions",
+                &[b'r', 0, 0, 0, 51],
+                b"count-sum-indexed",
+            ]),
+            put(&[removed], old, tree()),
+            put(&[removed, old], &[0], item(0xc0)),
+            put(&[removed, old], &[2], item(0xe3)),
+            put(
+                &[removed, old, &[1]],
+                &[0xee; 32],
+                grovedb::Element::new_sum_item_with_flags(6, flags()),
+            ),
+        ];
+        let (reference, candidate) = ended_below_the_kept_record(&what, grove_version, ops, &[3]);
+        assert!(!failed(&reference), "{what}: {reference:?}");
+        assert_eq!(candidate[1], "failed InvalidPath", "{what}");
+        assert_eq!(
+            candidate[3],
+            "# failed: invalid path: could not get key for parent of subtree for batch at path \
+             [removed-by-a-plain-delete/0x000000000000000000000000000002] for key 0x01",
+            "{what}"
+        );
+    }
+}
+
+/// A conversion that commits by itself of a sum tree inside the tree
+/// made again writes a node of that tree, in which the kept record of
+/// [`a_tree_made_again_over_a_kept_record_and_committed`] lies: the
+/// case forgets the record, whatever the conversion was answered, and
+/// the batch below it, which RocksDB takes and LigninDB refuses, is of
+/// no family. The run ends there, on every grove version. With the sum
+/// tree put and no conversion, the same batch ends the case for its
+/// family.
+#[test]
+fn a_conversion_that_commits_by_itself_in_the_tree_of_a_kept_record_forgets_the_record() {
+    use lignin_testkit::diff::{Case, Family};
+
+    let [top, l1, l2, old] = KEPT_RECORD_PATH;
+    let inside: [&[u8]; 5] = [top, l1, l2, old, b"s"];
+    let committed = a_tree_made_again_over_a_kept_record_and_committed;
+    let below = a_batch_of_plain_deletes_below_the_kept_record;
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let what = format!("no conversion, on grove version {number}");
+        let with_the_tree = [committed(), a_sum_tree_committed(&inside)].concat();
+        let ops = [with_the_tree.clone(), vec![below()]].concat();
+        ended_below_the_kept_record(&what, grove_version, ops, &[]);
+
+        let what = format!("the sum tree inside converted, on grove version {number}");
+        let conversion = a_conversion_that_commits_by_itself(&inside);
+        let ops = [with_the_tree, vec![conversion, below()]].concat();
+        let last = ops.len() - 1;
+        let case = Case::of(41, grove_version, ops);
+        let run = ran(&case);
+        let divergence = run.divergence.as_ref().unwrap_or_else(|| {
+            panic!(
+                "{what}: the batch ran alike, or ended at {:?}",
+                run.ended_at
+            )
+        });
+        assert_eq!(run.ended_at, None, "{what}");
+        assert_eq!(divergence.step, last, "{what}: {divergence:?}");
+        assert_eq!(divergence.family, Some(Family::BelowPlainDelete), "{what}");
+        for part in [Part::Error, Part::RootHash] {
+            assert!(divergence.parts.contains(&part), "{what}: {divergence:?}");
+        }
+        // Only grove version 5 has the conversion.
+        let refused_alike = if number == 5 {
+            Vec::new()
+        } else {
+            vec![last - 1]
+        };
+        assert_eq!(run.failed_steps, refused_alike, "{what}");
+        assert_eq!(run.tally.families.answers[10], 0, "{what}");
+    }
+}
+
+/// The rule of a conversion that commits by itself hides nothing new. A
+/// tree with a sum tree under `01` is never removed by a plain delete:
+/// an empty tree is put over it, which RocksDB keeps the records of
+/// too, and two items are put into that tree, on either side of `01`:
+/// a Merk with no node reads no key, and one with nodes reads a key
+/// that none of them links by its record. A sum item put below `01` is
+/// then taken by RocksDB, by the
+/// record it kept, and refused by LigninDB. That write is of no family,
+/// and the run ends at it: with no conversion before it, and as well
+/// after a conversion that commits by itself of a tree beside, in a
+/// case that remembers the record a plain delete left elsewhere.
+#[test]
+fn a_write_rocksdb_alone_takes_below_a_tree_written_over_ends_the_run_after_such_a_conversion() {
+    use lignin_testkit::{
+        diff::{Case, Family},
+        workload::{BatchOp, Op, Write},
+    };
+
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: at.iter().map(|segment| segment.to_vec()).collect(),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let top = |key: &[u8]| {
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: key.to_vec(),
+            element: grovedb::Element::empty_tree(),
+        })
+    };
+    let tree = grovedb::Element::empty_tree;
+    let item = || grovedb::Element::new_item(vec![7; 8]);
+    let written_over = vec![
+        top(b"w"),
+        put(&[b"w"], b"t", tree()),
+        put(&[b"w", b"t"], &[1], grovedb::Element::empty_sum_tree()),
+        Op::Commit,
+        // An empty tree over the tree that holds a sum tree, and an
+        // item on either side of the old key.
+        put(&[b"w"], b"t", tree()),
+        put(&[b"w", b"t"], &[0], item()),
+        put(&[b"w", b"t"], &[2], item()),
+        Op::Commit,
+    ];
+    let into_it = put(&[b"w", b"t", &[1]], b"k", grovedb::Element::new_sum_item(4));
+    let converted: [&[u8]; 2] = [b"q", b"s"];
+    let conversion = [
+        vec![top(b"q")],
+        a_sum_tree_committed(&converted),
+        vec![a_conversion_that_commits_by_itself(&converted)],
+    ]
+    .concat();
+    let kept_elsewhere = a_tree_made_again_over_a_kept_record_and_committed;
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        for (name, before) in [
+            ("no conversion", Vec::new()),
+            ("a conversion before it", conversion.clone()),
+        ] {
+            let what = format!("{name}, on grove version {number}");
+            let converts = !before.is_empty();
+            let history = [kept_elsewhere(), written_over.clone(), before];
+            let ops = [history.concat(), vec![into_it.clone()]].concat();
+            let last = ops.len() - 1;
+            let case = Case::of(43, grove_version, ops);
+            let run = ran(&case);
+            let divergence = run.divergence.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "{what}: the write ran alike, or ended at {:?}",
+                    run.ended_at
+                )
+            });
+            assert_eq!(run.ended_at, None, "{what}");
+            assert_eq!(divergence.step, last, "{what}: {divergence:?}");
+            assert_eq!(divergence.family, Some(Family::WrittenOver), "{what}");
+            assert!(
+                divergence.parts.contains(&Part::Error),
+                "{what}: {divergence:?}"
+            );
+            let refused = Some("failed InvalidPath".to_string());
+            let failed = |lines: &[String]| {
+                let mut failed = lines.iter().filter(|line| line.starts_with("failed "));
+                failed.next().cloned()
+            };
+            assert_eq!(failed(&divergence.reference), None, "{what}");
+            assert_eq!(failed(&divergence.candidate), refused, "{what}");
+            // Only grove version 5 has the conversion.
+            let refused_alike = match (converts, number) {
+                (true, 1..=4) => vec![last - 1],
+                _ => Vec::new(),
+            };
+            assert_eq!(run.failed_steps, refused_alike, "{what}");
+            for family in [Family::TakenBelowPlainDelete, Family::WrittenOver] {
+                assert_eq!(run.tally.families.answers_of(family), 0, "{what}");
+            }
+        }
+    }
+}
+
 /// An insert of an item that keeps backward references at a path that
 /// does not stand: both engines refuse it, and the case has met an
 /// element that takes part in backward references from there on.
@@ -3215,18 +3523,28 @@ fn generated_and_run(
     version: u32,
     keeps_the_put_contract: bool,
 ) -> (lignin_testkit::diff::Case, lignin_testkit::diff::Run) {
+    let mut shape = Shape::default()
+        .for_grove_version(version)
+        .expect("a grove version");
+    shape.keeps_the_put_contract = keeps_the_put_contract;
+    shape.scoped = 0;
+    generated_of_and_run(seed, version, &shape)
+}
+
+/// The case of `seed` on grove version `version` as `shape` generates
+/// it, run as [`generated_and_run`] runs one.
+fn generated_of_and_run(
+    seed: u64,
+    version: u32,
+    shape: &Shape,
+) -> (lignin_testkit::diff::Case, lignin_testkit::diff::Run) {
     use lignin_testkit::{
         diff::{run, Case, Stored},
         golden::run::STACK_BYTES,
     };
 
     let scratch = scratch();
-    let mut shape = Shape::default()
-        .for_grove_version(version)
-        .expect("a grove version");
-    shape.keeps_the_put_contract = keeps_the_put_contract;
-    shape.scoped = 0;
-    let case = Case::generate(seed, &shape);
+    let case = Case::generate(seed, shape);
     let ran = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(STACK_BYTES)
@@ -3415,6 +3733,32 @@ fn cases_after_a_savepoint_or_backward_references_end_at_the_write_rocksdb_alone
         let what = format!("{seed:#x} on grove version {version}");
         let (_, ran) = generated_and_run(seed, version, keeps);
         assert_eq!(ran.ended_at, Some(Family::TakenBelowPlainDelete), "{what}");
+    }
+}
+
+/// Two cases of the fuzzer's in which a conversion in a transaction of
+/// its own, which commits by itself, comes between the plain delete
+/// that left a record and a batch below the record that RocksDB takes
+/// and LigninDB refuses, as a run generates them today, with undo
+/// scopes where their seeds have them. The conversion writes no tree of
+/// the record, so the case remembers it: each ends at that batch,
+/// counted for its family, and no run ends.
+#[test]
+fn cases_with_a_conversion_that_commits_by_itself_end_at_the_write_rocksdb_alone_takes() {
+    use lignin_testkit::diff::Family;
+
+    for (seed, step) in [
+        (0xad83_89d9_f11a_e10e_u64, 2792),
+        (0xb63b_2da5_6f34_1316, 1369),
+    ] {
+        let what = format!("{seed:#x} on grove version 5");
+        let shape = Shape::default()
+            .for_grove_version(5)
+            .expect("a grove version");
+        let (_, ran) = generated_of_and_run(seed, 5, &shape);
+        assert_eq!(ran.ended_at, Some(Family::TakenBelowPlainDelete), "{what}");
+        let ended = ran.ended_with.expect("the answers it ended with");
+        assert_eq!(ended.step, step, "{what}");
     }
 }
 
