@@ -17,6 +17,7 @@
 mod base;
 mod error;
 mod session;
+mod set;
 #[cfg(test)]
 mod tests;
 mod txn;
@@ -24,4 +25,4 @@ mod txn;
 pub use base::Base;
 pub use error::WriterError;
 pub use session::{Counts, Session, View};
-pub use txn::{Applied, Committed, Staged, Txn};
+pub use txn::{Applied, Committed, Kept, Staged, Txn};

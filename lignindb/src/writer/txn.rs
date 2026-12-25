@@ -16,11 +16,13 @@ use lignin_tree::{
 use super::{
     base::Base,
     error::WriterError,
-    session::{flat_key, Counts, FlatPart, Keys, Session, View},
+    session::{flat_key, Counts, FlatPart, Session, View},
+    set::{self, Dated, Held, Keys},
 };
 use crate::savepoint::SavepointError;
 use crate::txn::{
-    Batch, LinkPut, MerkWrite, NodePut, RecordWrite, Subtree, SubtreeWrite, Unit, ValuePut,
+    Batch, BatchError, LinkPut, MerkWrite, NodePut, RecordWrite, Subtree, SubtreeWrite, Unit,
+    ValuePut,
 };
 
 /// What the application of a batch reports.
@@ -47,9 +49,20 @@ pub struct Staged<'a> {
     /// it was opened, or `None` where two of them saw different ones or
     /// none was told.
     pub stamp: Option<(u64, u64)>,
-    /// The value of the node under a key of a Merk as its handle held it
-    /// when it staged a put that keeps the value.
-    pub kept: &'a dyn Fn(Subtree, &[u8]) -> Option<&'a [u8]>,
+    /// What the handle of a staged put that keeps the value of the node
+    /// under a key of a Merk held of that value.
+    pub kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
+}
+
+/// The value of a node as the handle held it that staged a put which
+/// keeps it.
+#[derive(Debug, Clone, Copy)]
+pub struct Kept<'a> {
+    /// The value's bytes.
+    pub bytes: &'a [u8],
+    /// The version the handle read the value at, where that is not the
+    /// version of the stamp its batch tells.
+    pub read: Option<u64>,
 }
 
 impl std::fmt::Debug for Staged<'_> {
@@ -60,7 +73,7 @@ impl std::fmt::Debug for Staged<'_> {
     }
 }
 
-fn no_value(_: Subtree, _: &[u8]) -> Option<&'static [u8]> {
+fn no_value(_: Subtree, _: &[u8]) -> Option<Kept<'static>> {
     None
 }
 
@@ -89,28 +102,6 @@ pub enum Committed {
     Published(u64),
 }
 
-/// What a transaction holds of a record key it wrote: when it first wrote
-/// the key, whether a commit outside it wrote the key after that, and its
-/// own newest write of the key.
-#[derive(Debug, Clone, Copy)]
-struct Dated {
-    first: u64,
-    met: bool,
-    newest: Held,
-}
-
-/// The newest write of a record key by a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Held {
-    /// A node, which the transaction holds an entry of under this
-    /// identity.
-    Node(Identity),
-    /// The removal of the node under the key.
-    Removed,
-    /// A flat record, put or removed.
-    Flat,
-}
-
 /// What a write changed, for the rewind that takes it back.
 enum Undo {
     /// What the transaction held of a node before.
@@ -121,26 +112,41 @@ enum Undo {
     Date(Unit, Key),
     /// What its newest write of a record key was before.
     Held(Unit, Key, Held),
+    /// A record key whose kept value it had not taken to be met before
+    /// (`transactions.md` CF2a).
+    Taken(Unit, Key),
     /// What it held of a flat record before.
     Flat((Unit, Box<[u8]>), Option<Option<Arc<[u8]>>>),
 }
 
+/// What a transaction holds.
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     /// The view of the transaction's last operation.
     view: Arc<View>,
+    /// The version through which the commits outside the transaction
+    /// were compared with what it wrote: by the commits themselves as
+    /// they were published, or by an operation of the transaction that
+    /// came before such a comparison.
+    through: u64,
+    /// What the count was when the transaction last ended: a batch
+    /// whose handles were opened before that names reads that cannot be
+    /// dated.
+    since: u64,
     own: Part,
     flat: FlatPart,
-    /// The record keys the transaction wrote, with their dates: by unit,
-    /// and in a unit in the order of the keys.
-    keys: BTreeMap<Unit, BTreeMap<Key, Dated>>,
+    /// The record keys the transaction wrote, with their dates and its
+    /// newest write of each.
+    keys: Keys,
     /// The records that reads of this transaction found in the pages, by
     /// the identity of each node. The pages do not change while the
     /// session lives, so each stands for the page's until the transaction
     /// ends, and the application of a write asks it where it would read
     /// the page.
     seen: IdMap<Arc<Record>>,
-    /// How many of them a commit outside the transaction met.
+    /// How many marks its record keys have that fail its commit: of a
+    /// commit outside the transaction that met a key, and of a kept
+    /// value that is taken to be met.
     met: usize,
     /// Where a node was last found by its key.
     places: HashMap<(Subtree, Key), NodeHandle>,
@@ -161,6 +167,46 @@ struct State {
 }
 
 impl State {
+    /// A transaction that has written nothing and reads `view`, with the
+    /// count `count`.
+    fn fresh(view: Arc<View>, count: u64) -> Self {
+        Self {
+            through: view.version,
+            since: count,
+            count,
+            view,
+            ..Self::default()
+        }
+    }
+
+    /// Takes in the key set `theirs` of the commit `version`, as that
+    /// commit is published: the keys of it that the transaction first
+    /// wrote before are met (`transactions.md` CF2, CF3). A commit that
+    /// an operation of the transaction compared already, and one that
+    /// is not the next, is left to that operation.
+    pub(super) fn meet(&mut self, version: u64, theirs: &Keys) {
+        if version == self.through + 1 {
+            self.met += set::meet(&mut self.keys, version, theirs);
+            self.through = version;
+        }
+    }
+
+    /// Takes the kept value of `key` in `unit`, which the transaction
+    /// wrote, to be met (CF2a).
+    fn take(&mut self, unit: Unit, key: &Key) {
+        let keys = self.keys.get_mut(&unit);
+        let Some(dated) = keys.and_then(|keys| keys.get_mut(key.as_slice())) else {
+            return;
+        };
+        if !dated.taken {
+            dated.taken = true;
+            self.met += 1;
+            if self.marked() {
+                self.undo.push(Undo::Taken(unit, key.clone()));
+            }
+        }
+    }
+
     /// Whether a mark is open: a write then says what it changed.
     fn marked(&self) -> bool {
         !self.savepoints.is_empty() || !self.undo_scopes.is_empty()
@@ -198,6 +244,7 @@ impl State {
                         vacant.insert(Dated {
                             first: version,
                             met: false,
+                            taken: false,
                             newest: *newest,
                         });
                         if marked {
@@ -242,9 +289,7 @@ impl State {
                 Some(Undo::Date(unit, key)) => {
                     let keys = self.keys.get_mut(&unit);
                     let dated = keys.and_then(|keys| keys.remove(key.as_slice()));
-                    if dated.is_some_and(|dated| dated.met) {
-                        self.met -= 1;
-                    }
+                    self.met -= dated.map_or(0, |dated| dated.marks());
                     if self.keys.get(&unit).is_some_and(BTreeMap::is_empty) {
                         self.keys.remove(&unit);
                     }
@@ -255,6 +300,17 @@ impl State {
                     let keys = self.keys.get_mut(&unit);
                     if let Some(dated) = keys.and_then(|keys| keys.get_mut(key.as_slice())) {
                         dated.newest = before;
+                    }
+                }
+                // A rollback that takes the write back forgets its mark
+                // (CF2a, CF4).
+                Some(Undo::Taken(unit, key)) => {
+                    let keys = self.keys.get_mut(&unit);
+                    if let Some(dated) = keys.and_then(|keys| keys.get_mut(key.as_slice()))
+                        && dated.taken
+                    {
+                        dated.taken = false;
+                        self.met -= 1;
                     }
                 }
                 Some(Undo::Flat(at, before)) => {
@@ -281,6 +337,8 @@ struct Planned {
     put: Vec<(Generation, Identity, Entry, bool)>,
     /// The record keys that are written, each with the write.
     dated: Vec<(Unit, Key, Held)>,
+    /// The record keys whose kept value is taken to be met.
+    taken: Vec<(Unit, Key)>,
     /// The places that no longer hold.
     unplaced: Vec<(Subtree, Key)>,
 }
@@ -289,7 +347,43 @@ struct Planned {
 struct Told<'a> {
     /// Whether the transaction is as the handles of the batch read it.
     as_read: bool,
-    kept: &'a dyn Fn(Subtree, &[u8]) -> Option<&'a [u8]>,
+    kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
+    /// The version the handles of the batch read at, where the batch
+    /// tells a stamp of this life of the transaction: the date of a kept
+    /// value whose own read says no other (`transactions.md` CF2a).
+    /// `None` for reads that cannot be dated.
+    read: Option<u64>,
+    /// The version the application reads.
+    now: u64,
+}
+
+/// A written node as the application lays it.
+struct Laid {
+    record: Record,
+    /// Whether the node's value is one the transaction stated itself.
+    stated: bool,
+    /// Whether the node keeps a value of the committed state that a
+    /// commit wrote since its read, or whose read cannot be dated: the
+    /// write is taken to be met (CF2a).
+    taken: bool,
+}
+
+/// Why a written node is not laid.
+enum Stop {
+    /// It keeps its value, and no node is under its key. `by_others`
+    /// says that commits outside the transaction are the cause: the read
+    /// can be dated, a commit since wrote the key, and nothing the
+    /// transaction wrote took the node away.
+    NoValue {
+        by_others: bool,
+    },
+    Error(WriterError),
+}
+
+impl From<WriterError> for Stop {
+    fn from(error: WriterError) -> Self {
+        Self::Error(error)
+    }
 }
 
 /// The change set a written node is of, as far as the application has
@@ -309,7 +403,9 @@ struct Shape<'a, 'b> {
 /// as one group.
 pub struct Txn<'s> {
     session: &'s Session,
-    state: Mutex<State>,
+    /// What the transaction holds. The session knows it too, to compare
+    /// each commit with it (`Session::meet_others`).
+    state: Arc<Mutex<State>>,
 }
 
 impl std::fmt::Debug for Txn<'_> {
@@ -340,14 +436,9 @@ impl Old {
 
 impl<'s> Txn<'s> {
     pub(super) fn new(session: &'s Session) -> Self {
-        let state = State {
-            view: session.view(),
-            ..State::default()
-        };
-        Self {
-            session,
-            state: Mutex::new(state),
-        }
+        let state = Arc::new(Mutex::new(State::fresh(session.view(), 0)));
+        session.register(&state);
+        Self { session, state }
     }
 
     /// The session.
@@ -367,28 +458,26 @@ impl<'s> Txn<'s> {
             return;
         }
         let published = self.session.published();
-        let since = state.view.version;
-        let held_from = published
-            .commits
-            .front()
-            .map_or(u64::MAX, |(version, _)| *version);
-        if held_from > since + 1 {
-            // The keys of a commit since are no longer held: every write
-            // is taken to be met.
+        let newest = published.view.version;
+        // The commits are compared with the transaction as they are
+        // published. One that was published and has not come to that
+        // yet is compared here, from the key sets the session keeps.
+        let kept_from = (published.commits.front()).map_or(u64::MAX, |(version, _)| *version);
+        if newest > state.through && kept_from > state.through + 1 {
+            // The key set of such a commit is no longer kept: every
+            // write is taken to be met.
             for dated in state.keys.values_mut().flat_map(BTreeMap::values_mut) {
-                if !dated.met && dated.first < published.view.version {
+                if !dated.met && dated.first < newest {
                     dated.met = true;
                     state.met += 1;
                 }
             }
         }
-        for (version, theirs) in published
-            .commits
-            .iter()
-            .filter(|(version, _)| *version > since)
-        {
-            meet(state, *version, theirs);
+        let through = state.through;
+        for (version, theirs) in (published.commits.iter()).filter(|(at, _)| *at > through) {
+            state.met += set::meet(&mut state.keys, *version, theirs);
         }
+        state.through = state.through.max(newest);
         state.view = Arc::clone(&published.view);
         state.places.clear();
     }
@@ -450,17 +539,22 @@ impl<'s> Txn<'s> {
     /// the key, and for a transaction that no commit has met: the node
     /// it holds under a key is then the committed node of that key, or
     /// one it made, and it reads by identity.
-    pub fn wrote(&self, subtree: Subtree, key: &[u8]) -> Option<Option<Identity>> {
+    ///
+    /// With it comes the version that this read is made at
+    /// (`transactions.md` RD4).
+    pub fn wrote(&self, subtree: Subtree, key: &[u8]) -> (u64, Option<Option<Identity>>) {
         let mut state = self.lock();
         self.begin(&mut state);
+        let version = state.view.version;
         if state.met == 0 {
-            return None;
+            return (version, None);
         }
-        match state.newest(Unit::data(subtree), key)? {
-            Held::Node(identity) => Some(Some(identity)),
-            Held::Removed => Some(None),
-            Held::Flat => None,
-        }
+        let wrote = match state.newest(Unit::data(subtree), key) {
+            Some(Held::Node { identity, .. }) => Some(Some(identity)),
+            Some(Held::Removed) => Some(None),
+            Some(Held::Flat) | None => None,
+        };
+        (version, wrote)
     }
 
     /// Where the node under `key` of `subtree` was last found by its key
@@ -509,9 +603,14 @@ impl<'s> Txn<'s> {
         if !as_read {
             Counts::add(&self.session.counts().by_key_applications);
         }
+        let since = state.since;
         let told = Told {
             as_read,
             kept: staged.kept,
+            read: (staged.stamp)
+                .filter(|(count, _)| *count >= since)
+                .map(|(_, version)| version),
+            now: state.view.version,
         };
         for subtree in batch.subtrees {
             match subtree {
@@ -551,6 +650,9 @@ impl<'s> Txn<'s> {
             state.places.remove(&place);
         }
         state.date(&planned.dated, version);
+        for (unit, key) in &planned.taken {
+            state.take(*unit, key);
+        }
         for record in batch.records {
             let (unit, key, value) = match *record {
                 RecordWrite::Put { unit, key, value } => {
@@ -579,7 +681,7 @@ impl<'s> Txn<'s> {
         key: &[u8],
     ) -> Result<Option<(Identity, Option<Record>)>, WriterError> {
         match state.newest(Unit::data(subtree), key) {
-            Some(Held::Node(identity)) => return Ok(Some((identity, None))),
+            Some(Held::Node { identity, .. }) => return Ok(Some((identity, None))),
             Some(Held::Removed) => return Ok(None),
             Some(Held::Flat) | None => {}
         }
@@ -720,6 +822,7 @@ impl<'s> Txn<'s> {
             // all the same (ST5).
             planned.dated.push((unit, Key::new(key), Held::Removed));
         }
+        let mut no_value: Option<bool> = None;
         for (at, node) in merk.nodes.iter().enumerate() {
             let (identity, old) = &nodes[at];
             let shape = Shape {
@@ -728,7 +831,25 @@ impl<'s> Txn<'s> {
                 nodes: &nodes,
                 in_order,
             };
-            let record = self.record(state, base, told, &shape, node, old)?;
+            let laid = match self.record(state, base, told, &shape, node, old) {
+                Ok(laid) => laid,
+                Err(Stop::Error(error)) => return Err(error),
+                // The other nodes of the Merk are asked too: the refusal
+                // names commits outside as the cause only where they are
+                // the cause for every node with no value to keep.
+                Err(Stop::NoValue { by_others }) => {
+                    no_value = Some(no_value.unwrap_or(true) && by_others);
+                    continue;
+                }
+            };
+            let Laid {
+                record,
+                stated,
+                taken,
+            } = laid;
+            if taken {
+                planned.taken.push((unit, Key::new(node.key)));
+            }
             let made = matches!(old, Old::None);
             let noted = made || !matches!(record.value, Value::Cell);
             let cell = record.cell;
@@ -743,9 +864,14 @@ impl<'s> Txn<'s> {
                 }
             };
             planned.put.push((generation, *identity, entry, noted));
-            planned
-                .dated
-                .push((unit, Key::new(node.key), Held::Node(*identity)));
+            planned.dated.push((
+                unit,
+                Key::new(node.key),
+                Held::Node {
+                    identity: *identity,
+                    stated,
+                },
+            ));
             let handle = match cell {
                 Some(cell) => cell,
                 None => {
@@ -755,7 +881,11 @@ impl<'s> Txn<'s> {
             };
             applied.nodes.push(handle);
         }
-        Ok(())
+        match no_value {
+            None => Ok(()),
+            Some(true) => Err(WriterError::Batch(BatchError::ValueTaken { subtree })),
+            Some(false) => Err(WriterError::Batch(BatchError::NoValue { subtree })),
+        }
     }
 
     /// The record that `node` is from here on.
@@ -767,7 +897,7 @@ impl<'s> Txn<'s> {
         shape: &Shape<'_, '_>,
         node: &NodePut<'_>,
         old: &Old,
-    ) -> Result<Record, WriterError> {
+    ) -> Result<Laid, Stop> {
         let Shape {
             merk,
             generation,
@@ -853,7 +983,7 @@ impl<'s> Txn<'s> {
                     key,
                     side,
                 })),
-                None => Err(WriterError::NoChild { subtree }),
+                None => Err(WriterError::Batch(BatchError::NoChild { subtree })),
             }
         };
         // Whether the node holds `bytes` as its value now.
@@ -885,7 +1015,13 @@ impl<'s> Txn<'s> {
             let value = Value::Bytes(bytes.into());
             (value, bytes.len() as u32, cell, Brought::default())
         };
-        let (value, value_len, cell, brought) = match (node.value, old.record()) {
+        let unit = Unit::data(subtree);
+        let own = state.newest(unit, node.key);
+        // The value the key has is one the transaction stated where its
+        // newest write of the key says so.
+        let was_stated = matches!(own, Some(Held::Node { stated: true, .. }));
+        let mut taken = false;
+        let ((value, value_len, cell, brought), stated) = match (node.value, old.record()) {
             (ValuePut::Keep, old) => {
                 // Where the batch is applied by key, the value is the one
                 // its handle held, whatever the key has now.
@@ -893,23 +1029,53 @@ impl<'s> Txn<'s> {
                     true => None,
                     false => (told.kept)(subtree, node.key),
                 };
-                match (held, old) {
-                    (None, None) => return Err(WriterError::NoValue { subtree }),
-                    (None, Some(old)) => keeps(old),
-                    (Some(bytes), Some(old)) if holds(old, bytes)? => keeps(old),
-                    (Some(bytes), old) => states(bytes, old),
+                // The date of the value's read (CF2a): its own where
+                // the handle said one, else that of the batch's stamp.
+                let read = match told.as_read {
+                    true => Some(told.now),
+                    false => told.read.and(held.and_then(|held| held.read).or(told.read)),
+                };
+                let written_since =
+                    |read: u64| (self.session).written_since(unit, node.key, read, told.now);
+                let Some(old) = old else {
+                    // No node is under the key: nothing is there to keep
+                    // (CF2a). Commits outside are the cause where the
+                    // read can be dated, one of them wrote the key
+                    // since, the transaction wrote the key not at all,
+                    // and no commit has met it, so that it holds its
+                    // writes as they were made.
+                    let by_others = own.is_none()
+                        && state.met == 0
+                        && read.is_some_and(|read| written_since(read) == Some(true));
+                    return Err(Stop::NoValue { by_others });
+                };
+                // A keep of a value of the committed state names the
+                // read it is of.
+                if !was_stated && node.at.is_none() {
+                    return Err(WriterError::Batch(BatchError::NoRead { subtree }).into());
                 }
+                if !was_stated {
+                    taken = match read {
+                        Some(read) => written_since(read) != Some(false),
+                        None => true,
+                    };
+                }
+                let value = match held {
+                    Some(held) if !holds(old, held.bytes)? => states(held.bytes, Some(old)),
+                    Some(_) | None => keeps(old),
+                };
+                (value, was_stated)
             }
             (ValuePut::Value(bytes), Some(old)) if holds(old, bytes)? => {
                 Counts::add(&counts.same);
-                keeps(old)
+                (keeps(old), true)
             }
             (ValuePut::Value(bytes), old) => {
                 Counts::add(&counts.stated);
-                states(bytes, old)
+                (states(bytes, old), true)
             }
         };
-        Ok(Record {
+        let record = Record {
             key: Key::new(node.key),
             feature: Small::new(node.feature),
             value_hash: *node.value_hash,
@@ -920,6 +1086,11 @@ impl<'s> Txn<'s> {
             value_len,
             cell,
             brought,
+        };
+        Ok(Laid {
+            record,
+            stated,
+            taken,
         })
     }
 
@@ -938,13 +1109,6 @@ impl<'s> Txn<'s> {
         }
         self.begin(&mut state);
         let count = state.count + 1;
-        let taken = std::mem::replace(
-            &mut *state,
-            State {
-                count,
-                ..State::default()
-            },
-        );
         let State {
             view: before,
             own,
@@ -952,29 +1116,30 @@ impl<'s> Txn<'s> {
             keys,
             met,
             ..
-        } = taken;
+        } = std::mem::take(&mut *state);
         if met > 0 {
-            state.view = before;
+            *state = State::fresh(before, count);
             return Err(WriterError::Conflict);
         }
         if own.is_empty() && flat.is_empty() && keys.is_empty() {
-            state.view = before;
+            *state = State::fresh(before, count);
             return Ok(Committed::Empty);
         }
-        let keys: Keys = (keys.into_iter())
-            .map(|(unit, keys)| (unit, keys.into_keys().collect()))
-            .collect();
+        // The record keys the transaction wrote are the key set of its
+        // commit (CF1), as they are.
+        let keys = Arc::new(keys);
         // The transaction lets go of the view it read: where nothing
         // else holds that view, the commit changes it where it is.
         drop(before);
-        let view = self.session.publish(keys, |view| {
+        let view = self.session.publish(Arc::clone(&keys), |view| {
             view.nodes.lay(&own);
             for ((unit, key), value) in &flat {
                 view.flat.insert(&flat_key(*unit, key), value.clone());
             }
         });
         let version = view.version;
-        state.view = view;
+        *state = State::fresh(view, count);
+        self.session.meet_others(&self.state, version, &keys);
         Ok(Committed::Published(version))
     }
 
@@ -983,11 +1148,7 @@ impl<'s> Txn<'s> {
     pub fn rollback(&self) {
         let mut state = self.lock();
         let count = state.count + 1;
-        *state = State {
-            view: self.session.view(),
-            count,
-            ..State::default()
-        };
+        *state = State::fresh(self.session.view(), count);
     }
 
     /// The count that every applied write and every rewind of the
@@ -1093,24 +1254,5 @@ impl<'s> Txn<'s> {
     /// back.
     pub fn is_poisoned(&self) -> bool {
         self.lock().poisoned
-    }
-}
-
-/// Compares the record keys of the commit `version` with what the
-/// transaction wrote before it.
-fn meet(state: &mut State, version: u64, theirs: &Keys) {
-    for (unit, theirs) in theirs {
-        let Some(mine) = state.keys.get_mut(unit) else {
-            continue;
-        };
-        for key in theirs {
-            if let Some(dated) = mine.get_mut(key.as_slice())
-                && !dated.met
-                && dated.first < version
-            {
-                dated.met = true;
-                state.met += 1;
-            }
-        }
     }
 }

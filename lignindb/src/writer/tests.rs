@@ -14,8 +14,8 @@ use lignin_tree::{
 
 use super::{Base, Committed, Session, Staged, Txn, WriterError};
 use crate::txn::{
-    Batch, Column, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut, Subtree, Unit,
-    ValuePut,
+    Batch, BatchError, Column, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut, Subtree,
+    Unit, ValuePut,
 };
 
 const X: Subtree = Subtree::new([7; 32]);
@@ -291,7 +291,10 @@ fn a_removed_node_is_gone_by_its_key_and_a_node_made_under_the_key_is_another() 
         &[put(b"a", &[4; 32], ValuePut::Keep, None)],
         &[],
     );
-    assert_eq!(kept, Err(WriterError::NoValue { subtree: X }));
+    assert_eq!(
+        kept,
+        Err(WriterError::Batch(BatchError::NoValue { subtree: X }))
+    );
 }
 
 #[test]
@@ -507,7 +510,7 @@ fn an_application_that_is_refused_adds_nothing() {
     ];
     assert_eq!(
         apply(&txn, &pages, &nodes, &[b"a"]),
-        Err(WriterError::NoValue { subtree: X })
+        Err(WriterError::Batch(BatchError::NoValue { subtree: X }))
     );
     assert!(txn.is_empty());
     assert_eq!(record_of(&txn, cell(1)), None);
@@ -517,7 +520,7 @@ fn an_application_that_is_refused_adds_nothing() {
     parent.left = link(b"nobody", &[1; 32]);
     assert_eq!(
         apply(&txn, &pages, &[parent], &[]),
-        Err(WriterError::NoChild { subtree: X })
+        Err(WriterError::Batch(BatchError::NoChild { subtree: X }))
     );
     assert!(txn.is_empty());
     assert_eq!(txn.commit(), Ok(Committed::Empty));

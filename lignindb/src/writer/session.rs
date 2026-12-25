@@ -1,23 +1,24 @@
 //! A session of the writer: what its transactions share.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
     },
 };
 
-use lignin_tree::layer::{Generation, Key, Layers, Ordered, Source};
+use lignin_tree::layer::{Generation, Layers, Ordered, Source};
 
-use super::{error::WriterError, txn::Txn};
+use super::{
+    error::WriterError,
+    set::{holds, Keys},
+    txn::{State, Txn},
+};
 use crate::txn::{Column, Subtree, Unit};
 
 /// The flat records that a commit wrote, each put or removed.
 pub(super) type FlatPart = BTreeMap<(Unit, Box<[u8]>), Option<Arc<[u8]>>>;
-
-/// The record keys that a commit wrote, by unit.
-pub(super) type Keys = HashMap<Unit, HashSet<Key>>;
 
 /// The key that the flat record under `key` of `unit` has among the flat
 /// records of a view: the column, the subtree, and the record's key. The
@@ -135,6 +136,10 @@ pub struct Session {
     /// The version of the newest view.
     pub(super) latest: AtomicU64,
     pub(super) commit: Mutex<()>,
+    /// The transactions that are open, each by what it holds: a commit
+    /// compares its key set with each of them when it is published
+    /// (`transactions.md` CF3).
+    open: Mutex<Vec<Weak<Mutex<State>>>>,
     counts: Counts,
 }
 
@@ -146,8 +151,12 @@ impl std::fmt::Debug for Session {
     }
 }
 
-/// How many commits a session keeps the record keys of.
-const KEPT_COMMITS: usize = 1024;
+/// How many commits a session keeps the key sets of: what a write that
+/// keeps a value of the committed state is dated against
+/// (`transactions.md` CF2a, CF3). A read from further back is one that
+/// cannot be dated. The conflict rule itself needs none of them: a commit
+/// is compared with every open transaction when it is published.
+const KEPT_COMMITS: usize = 64;
 
 impl Session {
     /// A session over pages whose numbers are below `pages`.
@@ -161,6 +170,7 @@ impl Session {
             }),
             latest: AtomicU64::new(0),
             commit: Mutex::default(),
+            open: Mutex::default(),
             counts: Counts::default(),
         })
     }
@@ -199,20 +209,69 @@ impl Session {
         Ok(generation)
     }
 
+    /// Takes in that a transaction is open, by what it holds.
+    pub(super) fn register(&self, state: &Arc<Mutex<State>>) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|state| state.strong_count() > 0);
+        open.push(Arc::downgrade(state));
+    }
+
+    /// Compares the key set `keys` of the commit `version`, which is
+    /// published, with what every open transaction but `mine` wrote
+    /// (`transactions.md` CF3): each remembers the keys it met. The
+    /// caller holds the commit lock, and of the locks of transactions
+    /// its own alone; the lock of the published view is not held, so a
+    /// transaction that begins an operation meanwhile, which takes its
+    /// own lock and then that one, waits for nothing this waits for.
+    pub(super) fn meet_others(&self, mine: &Arc<Mutex<State>>, version: u64, keys: &Keys) {
+        let others: Vec<Arc<Mutex<State>>> = {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            open.retain(|state| state.strong_count() > 0);
+            open.iter().filter_map(Weak::upgrade).collect()
+        };
+        for other in others.iter().filter(|other| !Arc::ptr_eq(other, mine)) {
+            let mut state = other.lock().unwrap_or_else(PoisonError::into_inner);
+            state.meet(version, keys);
+        }
+    }
+
+    /// Whether a commit after the version `after` and up to the version
+    /// `through` wrote `key` of `unit`. `None` where the key set of such
+    /// a commit is no longer kept, which a caller takes as written.
+    pub(super) fn written_since(
+        &self,
+        unit: Unit,
+        key: &[u8],
+        after: u64,
+        through: u64,
+    ) -> Option<bool> {
+        if after >= through {
+            return Some(false);
+        }
+        let published = self.published();
+        let kept_from = (published.commits.front()).map_or(u64::MAX, |(version, _)| *version);
+        if kept_from > after + 1 {
+            return None;
+        }
+        let since = (published.commits.iter())
+            .filter(|(version, _)| *version > after && *version <= through);
+        Some(since.into_iter().any(|(_, keys)| holds(keys, unit, key)))
+    }
+
     /// Publishes the version after the newest, whose commit wrote `keys`:
     /// `write` lays the commit's writes over the newest view. It is given
     /// that view itself where nothing else holds it, and changes it where
     /// it is; where a transaction or a reader holds it, `write` is given
     /// a view that shares with it everything that is not written. The
     /// caller holds the commit lock, and no hold of the newest view.
-    pub(super) fn publish(&self, keys: Keys, write: impl FnOnce(&mut View)) -> Arc<View> {
+    pub(super) fn publish(&self, keys: Arc<Keys>, write: impl FnOnce(&mut View)) -> Arc<View> {
         let mut published = self.published();
         let held = std::mem::take(&mut published.view);
         let mut view = Arc::try_unwrap(held).unwrap_or_else(|held| View::clone(&held));
         view.version += 1;
         write(&mut view);
         let view = Arc::new(view);
-        published.commits.push_back((view.version, Arc::new(keys)));
+        published.commits.push_back((view.version, keys));
         if published.commits.len() > KEPT_COMMITS {
             published.commits.pop_front();
         }

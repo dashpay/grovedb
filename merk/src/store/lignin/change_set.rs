@@ -120,6 +120,7 @@ fn prepare(node: &TreeNode, change: NodeChange, holds: bool) -> Result<(NodeWrit
                 }
                 _ => None,
             },
+            read_at: None,
         },
         record_len,
     ))
@@ -290,16 +291,21 @@ impl LigninChangeSet {
         change_set
     }
 
-    /// Takes the hint of each written node from `hints`, and the handle its
-    /// value was read with from `reads`.
+    /// Takes the hint of each written node from `hints`, the handle its
+    /// value was read with from `reads`, and the version of that read
+    /// from `read_at` where the handle noted one.
     pub(super) fn hint(
         &mut self,
         hints: &HashMap<NodeKey, Location>,
         reads: &HashMap<NodeKey, Option<Location>>,
+        read_at: &HashMap<NodeKey, u64>,
     ) {
         for (node, _) in &mut self.nodes {
             node.hint = hints.get(node.key.as_slice()).copied();
             node.read = reads.get(node.key.as_slice()).copied().flatten();
+            if !read_at.is_empty() {
+                node.read_at = read_at.get(node.key.as_slice()).copied();
+            }
         }
     }
 
@@ -1145,7 +1151,9 @@ impl LigninBatch {
         for (mut node, sizes) in nodes {
             let (record_len, children) = (sizes.record_len, sizes.children);
             if let Some(held) = node.held.take() {
-                marks.held.keep(named.prefix, node.key.clone(), held);
+                marks
+                    .held
+                    .keep(named.prefix, node.key.clone(), held, node.read_at);
             }
             let key = node.key.as_slice();
             let charge = Charge::put(Keyspace::Data, key, record_len, children, sizes.cost);

@@ -220,6 +220,9 @@ pub(super) struct NodeWrite {
     /// value, where the change set was asked to hold them
     /// ([`Access::stamp`]).
     pub(super) held: Option<Box<[u8]>>,
+    /// The version the handle first read the node at, where that is not
+    /// the version of its stamp ([`Access::version`]).
+    pub(super) read_at: Option<u64>,
 }
 
 /// What a write does to the key of a Merk's root node.
@@ -461,6 +464,15 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
         false
     }
 
+    /// The version that the last read through this access was made at,
+    /// for an access that tells a stamp ([`Self::stamp`]): a handle
+    /// notes it for a node it reads later than it was opened, and a
+    /// write that keeps the node's value is dated by it
+    /// (`transactions.md` CF2a).
+    fn version(&self) -> Option<u64> {
+        None
+    }
+
     /// The child a link of the node at `parent` leads to.
     fn child(&self, subtree: &Prefix, parent: Location, left: bool) -> Result<Child, Error>;
 
@@ -622,8 +634,9 @@ pub(super) trait BatchPart {
 #[derive(Debug, Default)]
 pub(super) struct HeldBeside {
     stamp: Stamped,
-    /// The values in the order they were staged.
-    values: Vec<(Prefix, NodeKey, Box<[u8]>)>,
+    /// The values in the order they were staged, each with the version
+    /// its handle read it at where that is not the stamp's.
+    values: Vec<(Prefix, NodeKey, Box<[u8]>, Option<u64>)>,
     /// The places of `values` by subtree and key, and for one key in the
     /// order of the staging: made where a value is first asked for.
     order: OnceLock<Vec<u32>>,
@@ -662,9 +675,16 @@ impl HeldBeside {
     }
 
     /// Keeps `value` as what the handle held of the node under `key` of
-    /// `subtree`.
-    pub(super) fn keep(&mut self, subtree: Prefix, key: NodeKey, value: Box<[u8]>) {
-        self.values.push((subtree, key, value));
+    /// `subtree`, which it read at the version `read` where that is not
+    /// its stamp's.
+    pub(super) fn keep(
+        &mut self,
+        subtree: Prefix,
+        key: NodeKey,
+        value: Box<[u8]>,
+        read: Option<u64>,
+    ) {
+        self.values.push((subtree, key, value, read));
         self.order = OnceLock::new();
     }
 
@@ -681,10 +701,11 @@ impl HeldBeside {
     }
 
     /// The value the handle of the latest staged put that keeps the
-    /// value of the node under `key` of `subtree` held.
-    pub(super) fn value(&self, subtree: &Prefix, key: &[u8]) -> Option<&[u8]> {
+    /// value of the node under `key` of `subtree` held, with the version
+    /// it read the value at where that is not its stamp's.
+    pub(super) fn value(&self, subtree: &Prefix, key: &[u8]) -> Option<(&[u8], Option<u64>)> {
         let named = |at: u32| {
-            let (subtree, key, _) = &self.values[at as usize];
+            let (subtree, key, ..) = &self.values[at as usize];
             (subtree, key.as_slice())
         };
         let order = self.order.get_or_init(|| {
@@ -694,8 +715,8 @@ impl HeldBeside {
         });
         let past = order.partition_point(|at| named(*at) <= (subtree, key));
         let latest = *order.get(past.checked_sub(1)?)?;
-        let (_, _, value) = &self.values[latest as usize];
-        (named(latest) == (subtree, key)).then_some(&**value)
+        let (_, _, value, read) = &self.values[latest as usize];
+        (named(latest) == (subtree, key)).then_some((&**value, *read))
     }
 }
 
@@ -1747,6 +1768,7 @@ fn as_it_is(reads: &impl Reads, subtree: Subtree, key: &[u8]) -> Result<Option<N
         read: stored.location,
         hosted: None,
         held: None,
+        read_at: None,
     }))
 }
 

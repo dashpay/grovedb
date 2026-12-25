@@ -13,7 +13,10 @@
 //!
 //! **Nothing that is written through it is kept** (`lignindb::writer`).
 
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use grovedb_storage::Error as StorageError;
 use lignin_tree::{
@@ -22,14 +25,14 @@ use lignin_tree::{
     node::NodeHandle,
 };
 use lignindb::{
-    txn::{Subtree, Unit},
-    writer::{Base, Staged, Txn, WriterError},
+    txn::{Subtree, TxnError, Unit},
+    writer::{Base, Kept, Staged, Txn, WriterError},
 };
 
 use super::{
     access::{
-        column, Access, BatchPart, Child, HeldBeside, LigninEntryRefused, Location, Prefix,
-        StoredLink, StoredNode, StoredParts, SubtreeChange, Walk, Write, Written,
+        column, fault as engine_fault, Access, BatchPart, Child, HeldBeside, LigninEntryRefused,
+        Location, Prefix, StoredLink, StoredNode, StoredParts, SubtreeChange, Walk, Write, Written,
     },
     feature::{decode_aggregate, decode_feature, encode_aggregate, encode_feature},
     flat::{FlatAccess, FlatWalk},
@@ -46,6 +49,9 @@ fn not_yet(what: &str) -> Error {
 fn fault(error: WriterError) -> Error {
     match error {
         WriterError::NotYet(what) => not_yet(what),
+        // A batch that is refused as the engine's transaction refuses
+        // it is told as that refusal is, a conflict among them.
+        WriterError::Batch(error) => engine_fault(TxnError::Batch(error)),
         error => refused(&error.to_string()),
     }
 }
@@ -136,6 +142,8 @@ impl Base for Pages<'_, '_> {
 pub struct LigninUnkept<'s> {
     base: LigninSnapshot<'s>,
     txn: Txn<'s>,
+    /// The version the last read through this view was made at.
+    version: AtomicU64,
 }
 
 impl std::fmt::Debug for LigninUnkept<'_> {
@@ -147,7 +155,11 @@ impl std::fmt::Debug for LigninUnkept<'_> {
 impl<'s> LigninUnkept<'s> {
     /// The store's view of `txn`, over the snapshot `base`.
     pub const fn new(base: LigninSnapshot<'s>, txn: Txn<'s>) -> Self {
-        Self { base, txn }
+        Self {
+            base,
+            txn,
+            version: AtomicU64::new(0),
+        }
     }
 
     /// The transaction.
@@ -294,7 +306,9 @@ impl<'s> LigninUnkept<'s> {
         let of = Subtree::new(*subtree);
         // A transaction that a commit has met reads by record key, its
         // own newest write of the key first.
-        match self.txn.wrote(of, key) {
+        let (version, wrote) = self.txn.wrote(of, key);
+        self.version.store(version, Ordering::Relaxed);
+        match wrote {
             Some(None) => return Ok(None),
             Some(Some(identity)) => {
                 let Some(Entry::Record(record) | Entry::Hashes(record)) = self.txn.node(identity)
@@ -435,6 +449,10 @@ impl Access for LigninUnkept<'_> {
         true
     }
 
+    fn version(&self) -> Option<u64> {
+        Some(self.version.load(Ordering::Relaxed))
+    }
+
     fn child(&self, _subtree: &Prefix, _parent: Location, _left: bool) -> Result<Child, Error> {
         Err(refused(
             "a child is not read apart from its parent over the layer",
@@ -486,7 +504,10 @@ impl Access for LigninUnkept<'_> {
         let mut written = Vec::with_capacity(parts.len());
         for part in parts {
             let held = part.held();
-            let kept = |subtree: Subtree, key: &[u8]| held?.value(subtree.as_bytes(), key);
+            let kept = |subtree: Subtree, key: &[u8]| {
+                let (bytes, read) = held?.value(subtree.as_bytes(), key)?;
+                Some(Kept { bytes, read })
+            };
             let staged = Staged {
                 stamp: held.and_then(HeldBeside::stamp),
                 kept: &kept,

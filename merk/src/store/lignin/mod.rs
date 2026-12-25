@@ -349,6 +349,10 @@ struct Held<'db> {
     /// transaction that holds a waiting batch to one (`Access::stamp`).
     /// Everything the handle knows it read under this stamp or later.
     stamp: Option<(u64, u64)>,
+    /// The version each node was first read at, by key, of the nodes
+    /// that the handle first read at another version than its stamp's
+    /// (`Access::version`).
+    read_at: RefCell<HashMap<NodeKey, u64>>,
 }
 
 /// A root-key record that does not name the root of its Merk: the record
@@ -546,6 +550,7 @@ impl<'db> LigninNodeStore<'db> {
                 root_left_behind: RefCell::new(None),
                 wrote: None,
                 stamp: access.stamp(),
+                read_at: RefCell::new(HashMap::new()),
             }),
         }
     }
@@ -850,6 +855,15 @@ impl<'db> LigninNodeStore<'db> {
                 self.held.loose.set(key, node.unlinked);
                 let mut reads = self.held.reads.borrow_mut();
                 reads.entry(NodeKey::new(key)).or_insert(node.location);
+                // A node that is first read at a later version than the
+                // handle was opened at is dated by that read.
+                if let Some((_, opened)) = self.held.stamp
+                    && let Some(now) = self.held.access.version()
+                    && now != opened
+                {
+                    let mut read_at = self.held.read_at.borrow_mut();
+                    read_at.entry(NodeKey::new(key)).or_insert(now);
+                }
                 self.note_tree(key, node.value.as_deref());
             }
             return Ok(Some(node));
@@ -989,7 +1003,11 @@ impl<'db> LigninNodeStore<'db> {
         // nothing of it.
         let own = change_set.is_of(&self.held.subtree.prefix);
         if own {
-            change_set.hint(&self.held.hints.borrow(), &self.held.reads.borrow());
+            change_set.hint(
+                &self.held.hints.borrow(),
+                &self.held.reads.borrow(),
+                &self.held.read_at.borrow(),
+            );
             change_set.note_trees(&self.held.trees.borrow(), &self.held.reads.borrow());
         }
         if own && self.writes() {

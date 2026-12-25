@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::txn::Subtree;
+use crate::txn::BatchError;
 
 /// A read or a write that the writer did not perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,18 +12,12 @@ pub enum WriterError {
     /// A commit outside the transaction wrote a key that the transaction
     /// had written before (`transactions.md` CF2).
     Conflict,
-    /// A node is written with its value kept, and the transaction holds
-    /// no node under its key.
-    NoValue {
-        /// The Merk of the node.
-        subtree: Subtree,
-    },
-    /// A link of a written node names a child that the transaction holds
-    /// no node of.
-    NoChild {
-        /// The Merk of the node.
-        subtree: Subtree,
-    },
+    /// A batch is refused as the engine's transaction refuses it, with
+    /// the same error: a link that names no node (`NoChild`), a kept
+    /// value with no node to keep it of (`NoValue`, and `ValueTaken`
+    /// where commits outside the transaction are the cause), a kept
+    /// value of the committed state that names no read (`NoRead`).
+    Batch(BatchError),
     /// The base has a page whose number leaves no room for the
     /// identities of new nodes.
     BaseTooLarge,
@@ -44,12 +38,7 @@ impl fmt::Display for WriterError {
         match self {
             Self::Base(error) => write!(f, "the pages under the layer could not be read: {error}"),
             Self::Conflict => f.write_str("a commit outside the transaction wrote one of its keys"),
-            Self::NoValue { subtree } => {
-                write!(f, "a node of {subtree} keeps the value of no node")
-            }
-            Self::NoChild { subtree } => {
-                write!(f, "a link of a node of {subtree} names no node")
-            }
+            Self::Batch(error) => fmt::Display::fmt(error, f),
             Self::BaseTooLarge => f.write_str(
                 "the pages under the layer leave no room for the identities of new nodes",
             ),
@@ -69,6 +58,9 @@ impl WriterError {
     /// Whether the error is a conflict to the caller: it rolls its
     /// transaction back and makes its reads and writes again.
     pub const fn is_conflict(&self) -> bool {
-        matches!(self, Self::Conflict)
+        matches!(
+            self,
+            Self::Conflict | Self::Batch(BatchError::ValueTaken { .. })
+        )
     }
 }
