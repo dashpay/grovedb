@@ -1,0 +1,149 @@
+//! The record of a node as the layer holds it.
+
+use std::sync::Arc;
+
+use super::ids::Identity;
+use crate::{inline::InlineBytes, node::NodeHandle};
+
+/// A hash of Merk: of a value, of a key with its value, or of a child.
+pub type Hash = [u8; 32];
+
+/// The key of a node: in place up to 38 bytes.
+pub type Key = InlineBytes<38>;
+
+/// The feature of a node or the aggregate of a link, as Merk gave the
+/// bytes: in place up to 30 bytes.
+pub type Small = InlineBytes<30>;
+
+/// What a link states of the child it leads to, beside which node that
+/// is: Merk's hash part of the link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Side {
+    /// The child's hash.
+    pub hash: Hash,
+    /// The heights of the child's two subtrees.
+    pub heights: (u8, u8),
+    /// The child's aggregate.
+    pub aggregate: Small,
+}
+
+/// A link of a record: the child by its identity and its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The child's identity.
+    pub child: Identity,
+    /// Where the child's cell was last seen, as a hint: a reader follows
+    /// it only while the cell there has this identity.
+    pub hint: Option<NodeHandle>,
+    /// The child's key.
+    pub key: Key,
+    /// What the link states of the child.
+    pub side: Side,
+}
+
+/// The value of a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    /// The value that the node's cell has: no entry of the layer states
+    /// one.
+    Cell,
+    /// These bytes: an entry states them, this one or an older one of the
+    /// same node, which shares them.
+    Bytes(Arc<[u8]>),
+}
+
+/// The whole record of a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The node's key.
+    pub key: Key,
+    /// The node's feature with its aggregate.
+    pub feature: Small,
+    /// The hash of the node's value.
+    pub value_hash: Hash,
+    /// The hash of the node's key with its value hash.
+    pub kv_hash: Hash,
+    /// The link to the left child.
+    pub left: Option<Link>,
+    /// The link to the right child.
+    pub right: Option<Link>,
+    /// The node's value.
+    pub value: Value,
+    /// The length of the node's value, wherever its bytes are.
+    pub value_len: u32,
+    /// The node's cell in the pages under the layer, if it has one.
+    pub cell: Option<NodeHandle>,
+}
+
+impl Record {
+    /// The link on one side.
+    pub const fn link(&self, left: bool) -> Option<&Link> {
+        match left {
+            true => self.left.as_ref(),
+            false => self.right.as_ref(),
+        }
+    }
+
+    /// Whether this record differs from `page` in its three hashes alone:
+    /// the hash of its value and the hashes of its two children. The hash
+    /// of the key with the value follows from the first and is not asked.
+    /// Such a record is an entry among the hashes; any other change is an
+    /// edit of the record.
+    pub fn differs_in_hashes_alone(&self, page: &Self) -> bool {
+        fn same(ours: Option<&Link>, theirs: Option<&Link>) -> bool {
+            match (ours, theirs) {
+                (None, None) => true,
+                (Some(ours), Some(theirs)) => {
+                    ours.child == theirs.child
+                        && ours.key == theirs.key
+                        && ours.side.heights == theirs.side.heights
+                        && ours.side.aggregate == theirs.side.aggregate
+                }
+                _ => false,
+            }
+        }
+        self.key == page.key
+            && self.feature == page.feature
+            && self.value_len == page.value_len
+            && self.value == page.value
+            && same(self.left.as_ref(), page.left.as_ref())
+            && same(self.right.as_ref(), page.right.as_ref())
+    }
+}
+
+/// What a part or a group holds of one node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// The node's record, which differs from its page's in more than its
+    /// hashes, or has no page.
+    Record(Arc<Record>),
+    /// The node's record, which differs from its page's in its hashes
+    /// alone.
+    Hashes(Arc<Record>),
+    /// The node is gone. Its key, and its cell if it had one.
+    Removed(Arc<(Key, Option<NodeHandle>)>),
+}
+
+impl Entry {
+    /// The record, of a node that is not gone.
+    pub const fn record(&self) -> Option<&Arc<Record>> {
+        match self {
+            Self::Record(record) | Self::Hashes(record) => Some(record),
+            Self::Removed(_) => None,
+        }
+    }
+
+    /// Whether the entry is among the hashes: a reader that asks for no
+    /// hash has no use for it.
+    pub const fn is_hashes(&self) -> bool {
+        matches!(self, Self::Hashes(_))
+    }
+
+    /// The key of the node.
+    pub fn key(&self) -> &[u8] {
+        match self {
+            Self::Record(record) | Self::Hashes(record) => &record.key,
+            Self::Removed(gone) => &gone.0,
+        }
+    }
+}

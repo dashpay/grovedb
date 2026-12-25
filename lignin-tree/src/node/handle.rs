@@ -122,6 +122,10 @@ impl Lease {
     pub const fn get(self) -> u64 {
         self.0.get()
     }
+
+    /// The lease of every handle that names a node which has no cell
+    /// ([`NodeHandle::of_no_cell`]). No lease that is taken has its number.
+    pub const NO_CELL: Self = Self(NonZeroU64::MAX);
 }
 
 impl fmt::Debug for Lease {
@@ -165,6 +169,27 @@ impl NodeHandle {
             departures,
             lease,
         }
+    }
+
+    /// The handle of the cell at `address` as it is read under `lease`
+    /// in a page that `departures` cells have left. A handle is a hint
+    /// that is checked before it is followed, so one that was made here
+    /// and names no cell is not followed.
+    pub const fn of(address: CellAddress, departures: u64, lease: Lease) -> Self {
+        Self::new(address, departures, lease)
+    }
+
+    /// A handle of a node that has no cell: it names the node by the
+    /// address that the node's identity reads as (`layer::cell_of`), which
+    /// is in no page, under the lease [`Lease::NO_CELL`]. No reader of
+    /// pages is given it.
+    pub const fn of_no_cell(address: CellAddress) -> Self {
+        Self::new(address, 0, Lease::NO_CELL)
+    }
+
+    /// Whether the handle is of a node that has no cell.
+    pub const fn has_no_cell(&self) -> bool {
+        self.lease.0.get() == Lease::NO_CELL.0.get()
     }
 
     /// Where the node's cell was when the handle was issued.
