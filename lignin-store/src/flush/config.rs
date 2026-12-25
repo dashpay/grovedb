@@ -62,7 +62,10 @@ pub struct FlushConfig {
     /// ([`WriteBack::wait_for_room`](super::WriteBack::wait_for_room)).
     pub max_unwritten: usize,
     /// Backpressure: the most bytes of pending values that frames may hold
-    /// before a committer is made to wait.
+    /// for a commit or for their place before a committer is made to wait.
+    /// The values of page versions that are kept for readers are not
+    /// counted: they go with the pins that can see them, and a committer
+    /// waits for no pin.
     pub max_pending_bytes: usize,
     /// Backpressure: the most bytes of log that write-back may hold before
     /// a committer is made to wait: the log from the oldest commit that no
@@ -232,7 +235,7 @@ pub struct FlushStats {
     pub steps_put_off: u64,
     /// Page versions that were kept in the pool for their readers instead
     /// of being written: superseded with a pending value, or superseded
-    /// before any reader could ask for them.
+    /// with no pin on a version at which they were the page.
     pub held_for_readers: u64,
     /// Blocks that were written and whose link the page table refused,
     /// because a commit had freed the page meanwhile. They are dead space.

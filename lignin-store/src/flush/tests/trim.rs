@@ -3,6 +3,7 @@
 //! (`transactions.md` RD4, PN5, PN6).
 
 use super::*;
+use crate::flush::trim_bound::TrimBound;
 
 /// A store in which every block is a base image, as every block of a flat
 /// page is, with page 1 committed and written back. Returns the version
@@ -90,11 +91,18 @@ fn a_snapshot_reads_its_version_after_a_pass_wrote_a_newer_image() {
     reads(&db, read_at);
     reads(&db, newer);
     assert_eq!(db.shape(page(1)), "BB");
+    // The page does not wait: its newest image is at the bound of the
+    // pins, and nothing more of its chain can go while the snapshot
+    // stays.
+    assert_eq!(waiting(&db), (0, 0));
 
+    // The image the snapshot was given stays when it has gone, for
+    // whoever cleans segments to trim, as the chain of a freed page does.
     db.versions.unpin();
     db.wb().pass().expect("a pass");
-    assert_eq!(db.shape(page(1)), "B");
+    assert_eq!(db.shape(page(1)), "BB");
     assert_eq!(waiting(&db), (0, 0));
+    db.check_cold();
 }
 
 /// With no operation running, nothing waits: the pass that writes the
@@ -227,55 +235,47 @@ fn a_page_that_gets_an_image_in_every_pass_is_trimmed_under_operations_without_a
     db.check_cold();
 }
 
-/// A page that waits is trimmed each time the version advances that
-/// chains may be trimmed at, and not only once that version has reached
-/// its newest image. Page 1 has images of four versions. While a
-/// snapshot reads the first, all of them stay. Once the oldest snapshot
-/// reads the second, the first has no reader and goes, though the page
-/// still waits for the newest.
+/// A page that waits is trimmed by each answer about the pins as the
+/// operations of before it end, and not only once an answer's bound has
+/// reached the page's newest image. Page 1 gets an image in every pass
+/// while one operation after another runs: the images under the newest
+/// one that an answer speaks of go, though the page still waits for its
+/// newest.
 #[test]
-fn a_page_that_waits_is_trimmed_each_time_the_version_advances() {
+fn a_page_that_waits_is_trimmed_by_each_answer_as_its_operations_end() {
     let db = Db::with(FlushConfig {
         max_chain_deltas: 0,
         ..FlushConfig::new(Db::SIZE)
     });
-    db.commit(&[insert((1, 1), b"k", inline(b"v"))]);
+    let first = db.commit(&[insert((1, 1), b"k", inline(b"v"))]);
+    db.wb().pass().expect("a pass");
+    assert_eq!(waiting(&db), (0, 0));
+
+    // An operation runs while two commits each give the page an image.
     db.versions.hold_guard();
+    db.commit(&[hash((1, 1), 3)]);
     db.wb().pass().expect("a pass");
-    // A snapshot of a version in which page 1 is as the first commit left
-    // it. Every version of the page after it gets an image, since the
-    // snapshot is below the commit that superseded it.
-    let pinned = db.commit(&[insert((2, 1), b"k", inline(b"v"))]);
-    db.versions.pin(pinned);
-    let second = db.commit(&[hash((1, 1), 3)]);
+    let third = db.commit(&[hash((1, 1), 4)]);
     db.wb().pass().expect("a pass");
-    db.commit(&[hash((1, 1), 4)]);
+    assert_eq!(db.shape(page(1)), "BBB");
+    assert_eq!(waiting(&db), (1, 2));
+    reads(&db, first);
+
+    // It ends and another begins, which reads the third image. A pass
+    // writes a fourth: the answers of before the second operation are
+    // ready, the first two images go, and the page waits for the fourth.
+    db.versions.release_guard();
+    db.versions.hold_guard();
     let newest = db.commit(&[hash((1, 1), 5)]);
     db.wb().pass().expect("a pass");
-    assert_eq!(db.shape(page(1)), "BBBB");
+    assert_eq!(db.shape(page(1)), "BB");
+    assert_eq!(db.chain(page(1))[0].version, third);
+    assert_eq!(db.dead_blocks(), 2);
+    assert_eq!(waiting(&db), (1, 1));
+    reads(&db, third);
+    reads(&db, newest);
 
-    // The operation ends, and chains are trimmed at the snapshot's
-    // version: it reads the first image.
     db.versions.release_guard();
-    db.wb().pass().expect("a pass");
-    assert_eq!(db.shape(page(1)), "BBBB");
-    assert_eq!(waiting(&db), (1, 0));
-    reads(&db, pinned);
-
-    // That snapshot goes, and the oldest one left reads the second image.
-    db.versions.pin(second);
-    for _ in 0..2 {
-        db.wb().pass().expect("a pass");
-        assert_eq!(db.shape(page(1)), "BBB");
-        assert_eq!(db.chain(page(1))[0].version, second);
-        assert_eq!(db.dead_blocks(), 1);
-        assert_eq!(waiting(&db), (1, 0));
-    }
-    for at in (second.get()..=newest.get()).map(version) {
-        reads(&db, at);
-    }
-
-    db.versions.unpin();
     db.wb().pass().expect("a pass");
     assert_eq!(db.shape(page(1)), "B");
     assert_eq!(db.chain(page(1))[0].version, newest);
@@ -334,4 +334,132 @@ fn a_pass_makes_one_step_of_the_page_tables_compaction_while_one_is_due() {
     db.wb().pass().expect("a pass");
     assert_eq!(db.stats().table_compaction_steps, 3);
     reads(&db, first);
+}
+
+/// A keeper of pins that answers what a test set, with one operation
+/// guard that the test holds or not.
+struct Scripted {
+    pinned: Mutex<Pinned>,
+    epoch: AtomicU64,
+    guard: AtomicU64,
+}
+
+impl Scripted {
+    fn new() -> Self {
+        Self {
+            pinned: Mutex::new(Pinned::from_oldest(version(0))),
+            epoch: AtomicU64::new(0),
+            guard: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn set(&self, below: &[u64], from: u64) {
+        *self.pinned.lock().expect("the answer") = pinned_on(below, from);
+    }
+
+    fn epochs(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+}
+
+impl Pins for Scripted {
+    fn oldest_pin(&self) -> CommitVersion {
+        self.pinned.lock().expect("the answer").oldest()
+    }
+
+    fn pinned(&self, pinned: &mut Pinned) {
+        pinned.clone_from(&self.pinned.lock().expect("the answer"));
+    }
+
+    fn next_epoch(&self) -> Epoch {
+        Epoch::new(self.epoch.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    fn oldest_guard(&self) -> Epoch {
+        Epoch::new(self.epochs().min(self.guard.load(Ordering::SeqCst)))
+    }
+}
+
+fn pinned_on(below: &[u64], from: u64) -> Pinned {
+    let mut pinned = Pinned::from_oldest(version(from));
+    for pin in below {
+        pinned.add(version(*pin));
+    }
+    pinned
+}
+
+/// What chains are trimmed by ([`TrimBound`]): an answer about the pins
+/// is used once the operations of before its epoch have ended, each
+/// answer rules out what the one before it ruled out, and the last answer
+/// again starts no epoch.
+#[test]
+fn an_answer_about_the_pins_waits_for_its_operations_and_only_narrows() {
+    let pins = Scripted::new();
+    let mut bound = TrimBound::default();
+    let mut ask = |pins: &Scripted| {
+        let answer = bound.ask(pins);
+        let answer = answer.map(|(pinned, turn)| (pinned.clone(), turn));
+        (answer, bound.waiting())
+    };
+
+    // With no operation running an answer is used at once.
+    pins.set(&[2], 5);
+    assert_eq!(ask(&pins), (Some((pinned_on(&[2], 5), 1)), 0));
+    assert_eq!(pins.epochs(), 1);
+    // The same answer again starts no epoch, and is no other answer.
+    assert_eq!(ask(&pins), (Some((pinned_on(&[2], 5), 1)), 0));
+    assert_eq!(pins.epochs(), 1);
+
+    // An operation runs. A later answer waits for it, and the one before
+    // it is used.
+    pins.guard.store(pins.epochs(), Ordering::SeqCst);
+    pins.set(&[2, 5], 7);
+    assert_eq!(ask(&pins), (Some((pinned_on(&[2], 5), 1)), 1));
+    assert_eq!(pins.epochs(), 2);
+    // A reader announced version 4 and did not keep it: an earlier answer
+    // had ruled the version out, and the answer that is kept does not
+    // list it.
+    pins.set(&[2, 4, 5], 8);
+    assert_eq!(ask(&pins), (Some((pinned_on(&[2], 5), 1)), 2));
+    // The pin on version 2 goes.
+    pins.set(&[5], 9);
+    assert_eq!(ask(&pins), (Some((pinned_on(&[2], 5), 1)), 3));
+    assert_eq!(pins.epochs(), 4);
+    // An answer that lists a version the last one ruled out is narrowed to
+    // the last one: version 2 stays ruled out, and no epoch is started.
+    pins.set(&[2, 5], 9);
+    assert_eq!(ask(&pins), (Some((pinned_on(&[2], 5), 1)), 3));
+    assert_eq!(pins.epochs(), 4);
+
+    // The operation ends: the last of the answers that waited is used,
+    // and it is the third answer since the first.
+    pins.guard.store(u64::MAX, Ordering::SeqCst);
+    pins.set(&[5], 9);
+    assert_eq!(ask(&pins), (Some((pinned_on(&[5], 9), 4)), 0));
+    assert_eq!(pins.epochs(), 4);
+}
+
+/// No more than eight answers wait at once: one that has no room starts
+/// no epoch, and a later call asks again.
+#[test]
+fn an_answer_that_has_no_room_to_wait_starts_no_epoch() {
+    let pins = Scripted::new();
+    let mut bound = TrimBound::default();
+    pins.guard.store(0, Ordering::SeqCst);
+    for from in 1..=20 {
+        pins.set(&[], from);
+        assert!(bound.ask(&pins).is_none());
+        assert_eq!(bound.waiting() as u64, from.min(8));
+        assert_eq!(pins.epochs(), from.min(8));
+    }
+    // The eight that waited speak of the versions up to 8, and the call
+    // that finds them ready had no room for its own answer. The next call
+    // asks again, and its answer is the ninth.
+    pins.guard.store(u64::MAX, Ordering::SeqCst);
+    let (answer, turn) = bound.ask(&pins).expect("an answer");
+    assert_eq!((answer.clone(), turn), (pinned_on(&[], 8), 8));
+    assert_eq!((bound.waiting(), pins.epochs()), (0, 8));
+    let (answer, turn) = bound.ask(&pins).expect("an answer");
+    assert_eq!((answer.clone(), turn), (pinned_on(&[], 20), 9));
+    assert_eq!((bound.waiting(), pins.epochs()), (0, 9));
 }

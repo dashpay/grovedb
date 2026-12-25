@@ -11,7 +11,7 @@ use super::{
     chains::{Chains, Compacted},
     error::LinkError,
 };
-use crate::segment::BlockLocation;
+use crate::{alloc::Pinned, segment::BlockLocation};
 
 /// What one link of a chain is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -248,6 +248,32 @@ impl PageTable {
     /// the version of the mark ([`Self::trimmed_free`]).
     pub fn trim(&self, page: PageId, oldest: CommitVersion, removed: &mut Vec<Link>) -> bool {
         self.write_lock().trim(page, oldest, removed).vacant
+    }
+
+    /// Removes from the chain of `page` every link that no reader needs
+    /// while the pins are as `pinned` says, and adds the ones that point
+    /// to a block to `removed`. Returns whether the page is left without a
+    /// link.
+    ///
+    /// **What stays is what a reader can be given** (`page-table.md` T11):
+    /// by a reader on a pinned version, the page version of that version,
+    /// which is one link and the links before it back to its base image;
+    /// and by a reader on [`Pinned::from`] or any later version, the
+    /// newest base image at or before [`Pinned::from`] and everything
+    /// newer. The links between, of page versions that were written back
+    /// after a pin was taken and superseded since, go: no pin can see
+    /// them (`transactions.md` PV3, the exact test). A free link goes only
+    /// with every link older than it, as in [`Self::trim`], or from under
+    /// a newer base image that stays, and the table remembers the newest
+    /// free link it removed ([`Self::trimmed_free`]).
+    ///
+    /// With no pinned version below [`Pinned::from`] this is
+    /// [`Self::trim`] at that version. The caller vouches for `pinned` as
+    /// it does for the version there: it is an answer of
+    /// [`Pins::pinned`](crate::alloc::Pins::pinned), and every operation
+    /// that was running when it was given has ended.
+    pub fn trim_by(&self, page: PageId, pinned: &Pinned, removed: &mut Vec<Link>) -> bool {
+        self.write_lock().trim_pinned(page, pinned, removed).vacant
     }
 
     /// Removes every link with a version above `version`, from every chain,

@@ -20,8 +20,9 @@ use lignin_format::{
 use super::{
     error::LinkError,
     page_table::{Link, LinkKind, Visible},
+    trim::trim_plan,
 };
-use crate::segment::BlockLocation;
+use crate::{alloc::Pinned, segment::BlockLocation};
 
 const CHUNK_BITS: u32 = 12;
 const CHUNK_LEN: usize = 1 << CHUNK_BITS;
@@ -665,6 +666,60 @@ impl Chains {
                 Trimmed { vacant: true }
             }
         }
+    }
+
+    /// The trim of T11 while the pins are as `pinned` says: every link of
+    /// the chain of `page` goes that [`trim_plan`] says goes.
+    pub(super) fn trim_pinned(
+        &mut self,
+        page: PageId,
+        pinned: &Pinned,
+        removed: &mut Vec<Link>,
+    ) -> Trimmed {
+        if pinned.below().is_empty() {
+            return self.trim(page, pinned.from(), removed);
+        }
+        // The chain from its newest link, and the same links oldest first.
+        let nodes: Vec<(Place, Node)> = self.walk(page).collect();
+        let links: Vec<Link> = (nodes.iter().rev())
+            .filter_map(|(_, node)| node.link())
+            .collect();
+        let mut goes = Vec::new();
+        if links.len() != nodes.len() || trim_plan(&links, pinned, &mut goes) == 0 {
+            return Trimmed {
+                vacant: nodes.is_empty(),
+            };
+        }
+        let goes = |at: usize| goes[nodes.len() - 1 - at];
+        if goes(0) {
+            // The newest link goes only where every link goes: it is a
+            // free link, and no pin reads what is older.
+            *self.head_mut(page) = Node::EMPTY;
+            self.pages -= 1;
+            for &(place, node) in &nodes {
+                self.trimmed(node, removed);
+                if let Place::Arena(place) = place {
+                    self.arena_of_mut(page).free(place);
+                }
+            }
+            return Trimmed { vacant: true };
+        }
+        // Each link that stays names the next older one that stays.
+        let mut newer = Place::Head;
+        for (at, &(place, node)) in nodes.iter().enumerate().skip(1) {
+            let Place::Arena(older) = place else {
+                continue;
+            };
+            if goes(at) {
+                self.trimmed(node, removed);
+                self.arena_of_mut(page).free(older);
+            } else {
+                self.node_mut(page, newer).older = older;
+                newer = place;
+            }
+        }
+        self.node_mut(page, newer).older = 0;
+        Trimmed { vacant: false }
     }
 
     /// Takes the links with a version above `version` off the chain of

@@ -18,6 +18,7 @@ use lignin_format::{
 use lignin_io::Vfs;
 
 use super::*;
+use crate::alloc::Pinned;
 use crate::segment::{
     read_manifest,
     tests::{faulty, sim},

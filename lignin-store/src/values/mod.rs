@@ -328,11 +328,12 @@
 //! | Its count is zero and not known to be wrong. | A cell of the latest version points into it (O6). |
 //! | No [`ValueHold`] is on it. | Write-back or the cleaner appended a value to it that a page step will count (FL1). |
 //! | The change that brought the count to zero is durable ([`ValueStore::mark_durable`]). | A crash would recover pages from before that change, which point into the file (CL5). |
-//! | It became empty at a version no later than the oldest version that was pinned when the caller began to wait. | A snapshot pinned before that version reads a page version in which a cell still holds a pointer into it (O8). |
+//! | No pin that was held when the caller began to wait, and none that comes later, is on a version from the one that bore the oldest page version which held a pointer into the file to below the one at which the file became empty. | A snapshot pinned on such a version reads a page version in which a cell still holds a pointer into it (O8). |
 //! | It became empty before the caller began to wait, and every operation that was running then has ended. | An operation may have read a pointer into it and not yet followed it (PN6). |
 //!
 //! The last two are the caller's part, and they are taken together.
-//! [`ValueStore::retire`] is given the oldest pinned version and returns a
+//! [`ValueStore::retire`] is given the pinned versions
+//! ([`Pins::pinned`](crate::alloc::Pins::pinned)) and returns a
 //! [`Retired`]: the files that are empty for every reader from that moment
 //! on. The caller waits until every operation that was running then has
 //! ended, and passes the token to [`ValueStore::drop_empty`].
@@ -340,11 +341,28 @@
 //! Both halves are fixed before the wait. An operation that begins after
 //! [`ValueStore::retire`] reads the latest version or a version that is
 //! pinned then, and neither holds a pointer into a file the token covers.
-//! The oldest pin as it is after the wait would not do: a snapshot of an
+//! The pins as they are after the wait would not do: a snapshot of an
 //! older version can end during the wait, after an operation that the wait
 //! does not include read a pointer through it. A file that became empty
-//! after the token was made, or that an older pin kept out of it, waits for
-//! the next token.
+//! after the token was made, or that a pin kept out of it, waits for the
+//! next token.
+//!
+//! **Which versions can reach a file** is what the store is told with the
+//! pointers it counts. [`ValueStore::apply_born`], [`CountStep::apply_born`]
+//! and [`PointerRewrite::install_born`] take the version that bore the page
+//! version which holds the pointers from then on: a commit's own version,
+//! and for a page step the version of the page version it replaces. The
+//! store keeps the oldest of them for each file, in memory. A page version
+//! takes a pointer over from the one before it, so no page version that was
+//! born earlier holds a pointer into the file, and a pin on an earlier
+//! version reads none: a file that was filled and emptied between two
+//! pinned versions goes while both pins are held. A pointer that is
+//! counted with no version said ([`ValueStore::apply`],
+//! [`PointerRewrite::install`]) makes its file as old as a file can be, for
+//! good, and so is every file that the store is opened or recovered with
+//! live values in: it waits for every pin below the version at which it
+//! became empty. No pin outlives a session, so nothing is lost by that,
+//! and nothing of it is in a file.
 //!
 //! A checkpoint that is being created needs the files of the manifest it
 //! sampled until it has linked them, whatever their counts (CK3). It takes
@@ -420,8 +438,8 @@
 //!   the change that counts the value was applied, or when the value is
 //!   given up.
 //! - It calls [`ValueStore::mark_durable`] once the changes up to a mark
-//!   will survive a crash. It calls [`ValueStore::retire`] with the oldest
-//!   pinned version, and [`ValueStore::drop_empty`] with what that returned
+//!   will survive a crash. It calls [`ValueStore::retire`] with the
+//!   pinned versions, and [`ValueStore::drop_empty`] with what that returned
 //!   once every operation that was running then has ended. After it opened
 //!   or recovered the store, it marks what it opened from durable once it
 //!   is: a log that a killed process left reads back whole and can still be

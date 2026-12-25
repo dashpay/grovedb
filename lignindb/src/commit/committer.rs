@@ -678,8 +678,9 @@ impl<'s> Committer<'s> {
             change.acquire(pointer);
         }
         // The count is the last thing done under the lock on the counts,
-        // which this gives back.
-        let miscounted = counts.apply(&change, version).err();
+        // which this gives back. The pages that hold what the commit
+        // acquires are of its version.
+        let miscounted = counts.apply_born(&change, version, version).err();
         // The values of the loads are counted: the hold on their files
         // ends here. What no cell holds of them is dead space.
         held.release();

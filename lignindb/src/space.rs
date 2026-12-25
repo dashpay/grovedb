@@ -45,9 +45,10 @@
 //!    log files it covers go.
 //! 4. **The cleaner takes its passes**: the segments and the value-log
 //!    files that are all dead go at once, and the live blocks of the
-//!    others are moved while the dead space is above its target. Each
-//!    deletion waits for a table checkpoint, which the cleaner asks for,
-//!    and with which the log before it goes as well.
+//!    others are moved while the dead space is above its target. The
+//!    deletion of a segment that the table checkpoint in force points
+//!    into waits for the next one, which the cleaner asks for, and with
+//!    which the log before it goes as well.
 //! 5. **The writer is taken again** as soon as the cut is made, which is
 //!    after step 3: by the session that was refused, unless a sync of the
 //!    log or of a segment was refused while the device was full. Then the

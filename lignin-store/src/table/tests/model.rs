@@ -22,9 +22,12 @@ use lignin_format::segment::{BlockContent, Compression};
 use lignin_io::sim::SimVfs;
 
 use super::*;
-use crate::segment::{
-    tests::sim::{db_dir, shared},
-    SegmentWriter,
+use crate::{
+    alloc::Pinned,
+    segment::{
+        tests::sim::{db_dir, shared},
+        SegmentWriter,
+    },
 };
 
 const MAX_PAYLOAD: usize = 1 << 16;
@@ -48,6 +51,10 @@ thread_local! {
     pub(super) static RECOVERIES: Cell<Recoveries> = const {
         Cell::new(Recoveries { pages: 0, forgotten: 0, dropped: 0, steps: 0 })
     };
+    /// The trims that the runs of this thread made with a reader pinned
+    /// below the latest version, and those of them that left a link which
+    /// a trim to the latest version removes.
+    pub(super) static PINNED_TRIMS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 pub(super) struct Rng(u64);
@@ -216,6 +223,32 @@ impl ModelTable {
             Some(anchor) => anchor,
         };
         let removed: Vec<Link> = chain.drain(..keep_from).collect();
+        self.took(raw_page, removed)
+    }
+
+    /// Removes what no reader is given while the pins are as `pinned`
+    /// says: neither a reader on a pinned version nor one on the bound of
+    /// `pinned` or on a later version ([`stays_under`]). Returns the links
+    /// removed that point to a block, and whether the page has no link
+    /// left.
+    pub(super) fn trim_by(&mut self, raw_page: u32, pinned: &Pinned) -> (Vec<Link>, bool) {
+        let Some(chain) = self.chains.get_mut(&raw_page) else {
+            return (Vec::new(), true);
+        };
+        let mut stays = stays_under(chain, pinned).into_iter();
+        let (left, removed) = chain
+            .iter()
+            .copied()
+            .partition(|_| stays.next().expect("an answer for each link"));
+        *chain = left;
+        self.took(raw_page, removed)
+    }
+
+    /// Takes note of the links `removed` that a trim took out of the
+    /// chain of `raw_page`, oldest first: the newest free link among them
+    /// is remembered. Returns those that point to a block, and whether the
+    /// page has no link left.
+    fn took(&mut self, raw_page: u32, removed: Vec<Link>) -> (Vec<Link>, bool) {
         let freed = removed
             .iter()
             .filter(|link| link.kind == LinkKind::Free)
@@ -226,7 +259,7 @@ impl ModelTable {
             .into_iter()
             .filter(|link| link.location().is_some())
             .collect();
-        let vacant = chain.is_empty();
+        let vacant = self.chain(raw_page).is_empty();
         if vacant {
             self.chains.remove(&raw_page);
         }
@@ -243,6 +276,59 @@ impl ModelTable {
         });
         discarded
     }
+}
+
+/// Which links of `chain`, the chain of one page from its oldest link, stay
+/// at a trim while the pins are as `pinned` says (T11).
+///
+/// The anchor is the newest link at or below the bound of `pinned` that is
+/// no delta: it stays with every newer link, and with no anchor every link
+/// stays. Below the anchor, what a reader on a pinned version finds stays:
+/// its page version, from the base image on, or the free link that says
+/// there is none where the newest link left below that one is of a page
+/// version. A free anchor goes if nothing is left below it. If the newest
+/// link left below it is a free link, the last base image before the
+/// anchor stays, so that no free link follows another.
+pub(super) fn stays_under(chain: &[Link], pinned: &Pinned) -> Vec<bool> {
+    let is_free = |at: usize| chain[at].kind == LinkKind::Free;
+    let anchor = chain.iter().rposition(|link| {
+        link.version <= pinned.from() && !matches!(link.kind, LinkKind::Delta(_))
+    });
+    let Some(anchor) = anchor else {
+        return vec![true; chain.len()];
+    };
+    let mut stays: Vec<bool> = (0..chain.len()).map(|at| at >= anchor).collect();
+    let left_below = |stays: &[bool], at: usize| stays[..at].iter().rposition(|stays| *stays);
+    for pin in pinned.below() {
+        let found = chain.iter().rposition(|link| link.version <= *pin);
+        let Some(found) = found.filter(|found| *found < anchor) else {
+            continue;
+        };
+        if is_free(found) {
+            let below = left_below(&stays, found);
+            stays[found] |= below.is_some_and(|below| !is_free(below));
+        } else {
+            let image = chain[..=found]
+                .iter()
+                .rposition(|link| matches!(link.kind, LinkKind::Base(_)))
+                .expect("a base image under a delta");
+            stays[image..=found].fill(true);
+        }
+    }
+    if is_free(anchor) {
+        match left_below(&stays, anchor) {
+            None => stays[anchor] = false,
+            Some(below) if is_free(below) => {
+                let image = chain[..anchor]
+                    .iter()
+                    .rposition(|link| matches!(link.kind, LinkKind::Base(_)))
+                    .expect("a base image between two free links");
+                stays[image] = true;
+            }
+            Some(_) => {}
+        }
+    }
+    stays
 }
 
 /// What a checkpoint must hold.
@@ -641,8 +727,13 @@ pub(super) enum Step {
     Consolidate(u32),
     /// The oldest block of the page is copied and its link switched.
     Relocate(u32),
-    /// The chain of the page is trimmed to what the latest version needs.
+    /// The chain of the page is trimmed to what the latest version and
+    /// the readers that stay need.
     Trim(u32),
+    /// A reader takes a pin on the latest version, and stays.
+    Pin,
+    /// The reader that has stayed longest lets go.
+    Unpin,
     /// The segments are synced and the manifest names them.
     Sync,
     /// The log is synced through the last commit.
@@ -679,6 +770,12 @@ pub(super) struct Run {
     rng: Rng,
     session: Option<Session>,
     pub(super) steps: usize,
+    /// The versions that the readers of the session are pinned on, in the
+    /// order they came. A session begins with none.
+    pins: Vec<u64>,
+    /// What draws the readers of a drawn workload: a generator of their
+    /// own, so that the steps a seed draws do not depend on them.
+    readers: Rng,
 }
 
 impl Run {
@@ -689,7 +786,19 @@ impl Run {
             rng: Rng::new(seed),
             session: None,
             steps: 0,
+            pins: Vec::new(),
+            readers: Rng::new(seed ^ 0x5EAD_E125),
         }
+    }
+
+    /// The versions the readers are pinned on, with the latest version for
+    /// the bound from which later pins come.
+    fn pinned(&self) -> Pinned {
+        let mut pinned = Pinned::from_oldest(version(self.model.version));
+        for pin in &self.pins {
+            pinned.add(version(*pin));
+        }
+        pinned
     }
 
     /// Goes on after a crash, on the file system `fs` that the crash left,
@@ -713,6 +822,7 @@ impl Run {
     /// and loads the checkpoint in force, which must be the one the model
     /// has. Then it replays the log on it up to the last commit.
     fn open(&mut self) -> Result<(), PageTableError> {
+        self.pins.clear();
         let db = match Db::open(&self.fs) {
             Err(PageTableError::Store(SegmentStoreError::NoManifest { .. })) => {
                 assert!(self.model.acked.is_none());
@@ -961,13 +1071,26 @@ impl Run {
                 }
             }
             Step::Trim(raw_page) => {
-                let oldest = version(self.model.version);
+                let pinned = self.pinned();
                 let mut removed = Vec::new();
                 let table = &self.session.as_ref().expect("a session").table;
-                let vacant = table.trim(page(raw_page), oldest, &mut removed);
-                let (expected, expected_vacant) = self.model.table.trim(raw_page, oldest);
+                let vacant = table.trim_by(page(raw_page), &pinned, &mut removed);
+                let (expected, expected_vacant) = self.model.table.trim_by(raw_page, &pinned);
                 removed.reverse();
                 assert_eq!((removed, vacant), (expected, expected_vacant));
+                if !pinned.below().is_empty() {
+                    let latest = Pinned::from_oldest(pinned.from());
+                    let left = self.model.table.chain(raw_page);
+                    let kept = stays_under(left, &latest).contains(&false);
+                    let (trims, left_for_a_pin) = PINNED_TRIMS.get();
+                    PINNED_TRIMS.set((trims + 1, left_for_a_pin + usize::from(kept)));
+                }
+            }
+            Step::Pin => self.pins.push(self.model.version),
+            Step::Unpin => {
+                if !self.pins.is_empty() {
+                    self.pins.remove(0);
+                }
             }
             Step::Sync => {
                 let db = &mut self.session.as_mut().expect("a session").db;
@@ -1124,9 +1247,26 @@ impl Run {
         }
     }
 
+    /// The readers of a drawn workload, between two of its steps: one in
+    /// eight times a reader takes a pin on the latest version, if fewer
+    /// than three stay, and one in eight times one of them lets go.
+    fn draw_readers(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        if self.readers.below(8) == 0 && self.pins.len() < 3 {
+            self.pins.push(self.model.version);
+        }
+        if self.readers.below(8) == 0 && !self.pins.is_empty() {
+            let gone = self.readers.below(self.pins.len() as u64) as usize;
+            self.pins.remove(gone);
+        }
+    }
+
     /// Takes drawn steps until `steps` have been taken or one fails.
     pub(super) fn run(&mut self, steps: usize) -> Result<(), PageTableError> {
         while self.steps < steps {
+            self.draw_readers();
             let step = self.draw();
             self.take(step)?;
         }

@@ -6,6 +6,7 @@ mod crash;
 mod disk_faults;
 mod errors;
 mod model;
+mod trim;
 
 use std::{path::Path, sync::Arc};
 

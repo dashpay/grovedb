@@ -5,6 +5,8 @@
 //!   id of a freed page until no reader can reach that page.
 //! - [`Pins`] is what it asks of whoever keeps the version pins and the
 //!   operation guards.
+//! - [`Pinned`] is the versions that pins are on, which a reclaimer of page
+//!   versions asks for beside them.
 //! - [`Recovery`] makes the allocator of a database that is being opened,
 //!   from the page table and the replayed log.
 //!
@@ -143,6 +145,7 @@
 
 mod allocator;
 mod error;
+mod pinned;
 mod recovery;
 mod states;
 
@@ -151,4 +154,5 @@ mod tests;
 
 pub use allocator::{Census, Epoch, PageAllocator, PageState, Pins};
 pub use error::{AllocError, RecoveryError};
+pub use pinned::Pinned;
 pub use recovery::Recovery;

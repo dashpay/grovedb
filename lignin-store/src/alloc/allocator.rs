@@ -8,7 +8,7 @@ use std::{
 
 use lignin_format::{CommitVersion, PageId};
 
-use super::{error::AllocError, states::States};
+use super::{error::AllocError, pinned::Pinned, states::States};
 
 /// A moment of the engine's clock of retirements (`transactions.md` PN6).
 ///
@@ -36,6 +36,10 @@ impl Epoch {
 /// A value that one of these methods returned stays true: the oldest pin
 /// and the oldest guard never go down. The allocator calls them with its
 /// own lock not held.
+///
+/// The allocator asks the first three. [`Self::pinned`] is a fourth
+/// question, for a reclaimer that keeps page versions and goes by the exact
+/// test of PV3: the buffer pool, write-back and the page table's trims.
 pub trait Pins {
     /// The oldest version a pin can reach, *H* of PN3. No version pin that
     /// is held now is on an earlier version, and none that is taken later
@@ -59,6 +63,23 @@ pub trait Pins {
     /// was taken in an earlier epoch, and none that is taken later will be.
     /// When no guard is held it is the current epoch.
     fn oldest_guard(&self) -> Epoch;
+
+    /// Puts into `pinned` the versions that pins are on: every pin that is
+    /// held now, and every pin that is taken later, is on one of the
+    /// versions it lists or on [`Pinned::from`] or a later one. It is asked
+    /// in the place of [`Self::oldest_pin`], before the epoch is started,
+    /// and [`Pinned::oldest`] is then the answer to that question.
+    ///
+    /// Like the oldest pin, it counts no commit that is installed and not
+    /// yet published: [`Pinned::from`] is never above the last published
+    /// version.
+    ///
+    /// What is given here is the answer of whoever knows the oldest pin
+    /// alone ([`Pinned::from_oldest`]), by which a reclaimer keeps the
+    /// simple test of PV3. Whoever keeps the pins one by one lists them.
+    fn pinned(&self, pinned: &mut Pinned) {
+        pinned.reset(self.oldest_pin());
+    }
 }
 
 /// What a page id is to the allocator.

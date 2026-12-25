@@ -5,7 +5,7 @@
 use lignin_format::{
     manifest::{FileState, LiveFile},
     value_log::FIRST_RECORD_OFFSET,
-    FileId,
+    CommitVersion, FileId,
 };
 
 use super::{
@@ -17,6 +17,7 @@ use super::{
     state::{lock, Work},
 };
 use crate::{
+    alloc::Pinned,
     flush::Stores,
     values::{Cleanable, Cleaned, ValueOwners, ValueStore, ValueStoreError, ValueWriter},
 };
@@ -308,17 +309,20 @@ impl<'s> Cleaner<'s> {
                 self.write_back.sync_log()?;
                 work.values_synced = Some(mark);
             }
-            // The three questions, in their order (PN6): the oldest pin,
+            // The questions, in their order (PN6): the pinned versions,
             // then the epoch, and the oldest guard when a later pass looks.
-            let asked = (values.retire(versions.oldest_pin()), mark);
+            let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+            versions.pinned(&mut pinned);
+            let asked = (values.retire(&pinned), mark);
             // The same answer drops what it dropped before, unless a hold
             // on the files was given back meanwhile: it is asked for again
             // now and then, and not in every pass.
-            if work.values_asked == Some(asked) && work.asks_spared + 1 < ASK_AGAIN_AFTER {
+            let same = work.values_asked.as_ref() == Some(&asked);
+            if same && work.asks_spared + 1 < ASK_AGAIN_AFTER {
                 work.asks_spared += 1;
             } else {
                 work.asks_spared = 0;
-                work.values_asked = Some(asked);
+                work.values_asked = Some(asked.clone());
                 work.value_tokens
                     .push_back((asked.0, versions.next_epoch()));
                 // With no operation running, nothing is waited for.
@@ -424,11 +428,26 @@ impl<'s> Cleaner<'s> {
     /// Closes the value-log files that are being filled, by write-back or
     /// with the cleaner's copies, and of which too much is dead: a file is
     /// not cleaned while it is written.
+    ///
+    /// A file is held against the bytes of the files being filled and of
+    /// the closed files that a count lists ([`ValueStore::counts`]). A
+    /// closed file that no count lists holds no live value and waits to be
+    /// deleted, and is left out, as it is where the dead space is held
+    /// against its target ([`Self::value_files_to_clean`]): counted, the
+    /// files that wait for a pin would have a file closed the later, and
+    /// so the longer, the more of them wait.
     fn close_dead_files(&self, work: &mut Work) -> Result<(), CleanerError> {
         let values = self.stores().values;
         let config = &self.state.config;
         let named = values.files_named()?;
-        let all: u64 = named.iter().map(value_bytes).sum();
+        let counted: Vec<FileId> = values.counts().iter().map(|count| count.file).collect();
+        let all: u64 = named
+            .iter()
+            .filter(|file| {
+                file.state() == FileState::Open || counted.binary_search(&file.id()).is_ok()
+            })
+            .map(value_bytes)
+            .sum();
         let own = work.values.as_ref().map(ValueWriter::file_id);
         for file in named.iter().filter(|file| file.state() == FileState::Open) {
             let len = value_bytes(file);

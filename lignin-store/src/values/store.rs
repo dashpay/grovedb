@@ -27,6 +27,7 @@ use super::{
     writer::{ValueHold, ValueWriter},
 };
 use crate::{
+    alloc::Pinned,
     cache::ValueId,
     segment::{create_file, list_or_create_dir, DirSync, FileNames, ManifestStore},
 };
@@ -225,7 +226,7 @@ impl ValueRecovery {
             self.accounts
                 .entry(pointer.file())
                 .or_insert(Account::EMPTY)
-                .acquire(extent, RECOVERED);
+                .acquire(extent, RECOVERED, None);
             if file.is_some_and(|file| !file.contains(pointer)) {
                 first = first.and(miscounted(pointer, Miscount::OutOfBounds));
             }
@@ -405,6 +406,7 @@ impl Counts {
         &mut self,
         change: &ValueChange,
         latest: CommitVersion,
+        born: Option<CommitVersion>,
     ) -> Result<(), ValueStoreError> {
         let (released, acquired) = net(change);
         self.applied += 1;
@@ -445,7 +447,7 @@ impl Counts {
                 continue;
             };
             let extent = pointer.extent_len(counted.file.version());
-            counted.account.acquire(extent, applied);
+            counted.account.acquire(extent, applied, born);
             // A value is acquired once, after it was appended: no listed
             // offset is acquired again, and the list is looked through only
             // for an offset that is not past the highest it has held.
@@ -510,17 +512,28 @@ impl CountStep<'_> {
         change: &ValueChange,
         latest: CommitVersion,
     ) -> Result<(), ValueStoreError> {
-        self.counts.apply(change, latest)
+        self.counts.apply(change, latest, None)
+    }
+
+    /// Applies the change point's change to the counts, as
+    /// [`ValueStore::apply_born`] does, and gives the lock back.
+    pub fn apply_born(
+        mut self,
+        change: &ValueChange,
+        latest: CommitVersion,
+        born: CommitVersion,
+    ) -> Result<(), ValueStoreError> {
+        self.counts.apply(change, latest, Some(born))
     }
 }
 
 /// What [`ValueStore::drop_empty`] may take, once every operation that was
 /// running when this was made has ended: from [`ValueStore::retire`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retired {
     session: u64,
     change: u64,
-    oldest_pin: CommitVersion,
+    pinned: Pinned,
 }
 
 /// A file that could be cleaned, from [`ValueStore::cleanable`].
@@ -944,6 +957,30 @@ impl ValueStore {
         self.step()?.apply(change, latest)
     }
 
+    /// [`Self::apply`], by a caller that says which page versions hold the
+    /// pointers the change acquires: every one of them was born at the
+    /// version `born` or later. For a commit that is its own version. For
+    /// a page step it is the version that bore the page version the step
+    /// replaces, which keeps that version (`transactions.md` PV6).
+    ///
+    /// A page version takes a pointer over from the page version before
+    /// it, so a later page version of the same page that holds one of
+    /// those pointers was born later still. No page version that was born
+    /// before `born` holds one, and a reader on a version below `born` is
+    /// given none of them: that is what lets [`Self::drop_empty`] take a
+    /// file that became empty between two pinned versions. A change that is
+    /// applied without it leaves the files it acquires in as old as a file
+    /// can be, for good: they wait for every pin below the version at which
+    /// they become empty.
+    pub fn apply_born(
+        &self,
+        change: &ValueChange,
+        latest: CommitVersion,
+        born: CommitVersion,
+    ) -> Result<(), ValueStoreError> {
+        self.step()?.apply_born(change, latest, born)
+    }
+
     /// Takes the store's lock on the counts for one page step of the
     /// caller's that changes them: other background work that rewrites a
     /// value pointer takes it, then its lock on the page, installs the
@@ -1090,6 +1127,17 @@ impl ValueStore {
         self.session
     }
 
+    /// The files that hold no live value now and that became empty at a
+    /// version above `version`.
+    #[cfg(test)]
+    pub(super) fn emptied_since(&self, version: CommitVersion) -> Vec<FileId> {
+        let counts = self.counts_mut();
+        let emptied = counts.accounts.iter().filter(|(_, counted)| {
+            !counted.account.is_counted() && counted.account.emptied.version > version
+        });
+        emptied.map(|(&file, _)| file).collect()
+    }
+
     pub(super) fn applied_so_far(&self) -> u64 {
         self.counts_mut().applied
     }
@@ -1230,24 +1278,27 @@ impl ValueStore {
     }
 
     /// Says what [`Self::drop_empty`] may take later: the files that are
-    /// empty now, for every version from `oldest_pin` on.
+    /// empty now, for every version that a reader can be on while the pins
+    /// are as `pinned` says.
     ///
-    /// `oldest_pin` is the oldest commit version that a snapshot, a cursor, a
-    /// write transaction or a checkpoint being created pins now, or the
-    /// latest commit version if nothing is pinned.
+    /// `pinned` is the versions that a snapshot, a cursor, a write
+    /// transaction or a checkpoint being created pins now, with the bound
+    /// from which every later pin comes
+    /// ([`Pins::pinned`](crate::alloc::Pins::pinned)). A caller that knows
+    /// the oldest pin alone gives that ([`Pinned::from_oldest`]).
     ///
     /// The caller then waits until every operation that is running now has
     /// ended, and passes the result to [`Self::drop_empty`]. An operation
     /// that begins after this call reads no pointer into those files: no
-    /// cell of the latest version holds one, and no version before
-    /// `oldest_pin` can be pinned any more. A file that becomes empty later,
-    /// or that only a later, higher `oldest_pin` lets go, waits for the next
-    /// call.
-    pub fn retire(&self, oldest_pin: CommitVersion) -> Retired {
+    /// cell of the latest version holds one, and no pin is, or comes to be,
+    /// on a version at which a cell held one. A file that becomes empty
+    /// later, or that only a later answer about the pins lets go, waits for
+    /// the next call.
+    pub fn retire(&self, pinned: &Pinned) -> Retired {
         Retired {
             session: self.session,
             change: self.applied_so_far(),
-            oldest_pin,
+            pinned: pinned.clone(),
         }
     }
 
@@ -1268,14 +1319,18 @@ impl ValueStore {
     /// - the change that brought its count to zero is durable
     ///   ([`Self::mark_durable`])
     /// - that change had been applied when `retired` was made
-    /// - it became empty at a version no later than the oldest version that
-    ///   was pinned when `retired` was made, so no pin was on a version in
-    ///   which a cell still pointed into it. That version is the highest
-    ///   one that a change had been counted at when the file became empty:
-    ///   a page step that empties a file after a commit has counted what
-    ///   it releases, and before that commit is published, reads a latest
-    ///   version that is one behind, and the file is empty from the
-    ///   commit's version on, not from the one before it
+    /// - no pin that `retired` speaks of can see a value in it
+    ///   (`transactions.md` PV3, the exact test): none is on a version from
+    ///   the one that bore the oldest page version which held a pointer
+    ///   into the file ([`Self::apply_born`]) to below the one at which the
+    ///   file became empty, and that version is not above the bound from
+    ///   which later pins come. A file that was never told a version waits
+    ///   for every pin below the version at which it became empty. That
+    ///   version is the highest one that a change had been counted at when
+    ///   the file became empty: a page step that empties a file after a
+    ///   commit has counted what it releases, and before that commit is
+    ///   published, reads a latest version that is one behind, and the file
+    ///   is empty from the commit's version on, not from the one before it
     ///
     /// Fails with [`ValueStoreError::WrongStore`] for what another store, or
     /// an earlier session, retired.
@@ -1291,9 +1346,11 @@ impl ValueStore {
                 .iter()
                 .filter(|(_, counted)| {
                     let account = &counted.account;
+                    let seen = (retired.pinned)
+                        .sees(account.readable_from(), Some(account.emptied.version));
                     !account.is_counted()
                         && account.emptied.change <= through
-                        && account.emptied.version <= retired.oldest_pin
+                        && !seen
                         && counted.file.is_closed_and_free()
                 })
                 .map(|(&id, _)| id)

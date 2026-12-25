@@ -10,14 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lignin_format::{CommitVersion, FileId};
+use lignin_format::FileId;
 
 use super::{
     config::{CleanerConfig, CleanerStats, Counters},
     space::Space,
 };
 use crate::{
-    alloc::Epoch,
+    alloc::{Epoch, Pinned},
     flush::trim_bound::TrimBound,
     segment::{SegmentWriter, SyncRecord},
     values::{ChangeMark, Retired, ValueWriter},
@@ -36,15 +36,21 @@ pub(super) struct RetiredSegment {
     pub(super) epoch: Epoch,
     /// The bytes of its blocks.
     pub(super) block_bytes: u64,
+    /// The bytes of the copies that were made of its blocks: what the
+    /// store holds twice until the segment is deleted. None for a segment
+    /// whose blocks all died where they were.
+    pub(super) moved_bytes: u64,
 }
 
 /// What told the last pass that it had nothing to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Seen {
     pub(super) links: u64,
     pub(super) pages: u64,
     pub(super) blocks_written: u64,
-    pub(super) oldest_pin: CommitVersion,
+    /// The versions that pins are on: a pin that goes from between two
+    /// others lets links go, with the oldest pin where it was.
+    pub(super) pinned: Pinned,
     pub(super) segments: usize,
     /// The segments that have a writer: one that loses its writer can be
     /// cleaned from then on, with nothing else changed.
@@ -58,8 +64,10 @@ pub(super) struct Work {
     /// The segment that takes the moved blocks.
     pub(super) segment: Option<SegmentWriter>,
     /// The segment that takes the moved blocks of chains that are soon
-    /// to end: those behind a newer base image, and those of a chain that
-    /// has half the delta runs it may have or more. They die together.
+    /// to end: those of a chain that has half the delta runs it may have
+    /// or more, and those behind a newer base image that a trim by the
+    /// pinned versions removes. They die together. A block behind a newer
+    /// base image that a pinned version is given goes to the other one.
     pub(super) dying: Option<SegmentWriter>,
     /// The writers of segments whose sync failed. They are kept so that
     /// the blocks behind what was synced stay readable in this session.
@@ -68,6 +76,10 @@ pub(super) struct Work {
     pub(super) values: Option<ValueWriter>,
     /// The segments that wait to be deleted.
     pub(super) retired: BTreeMap<FileId, RetiredSegment>,
+    /// The bytes of the copies made out of each segment that is not
+    /// retired: of a victim that a pass left with live blocks, at its
+    /// throttle or at a block it could not read.
+    pub(super) moved: BTreeMap<FileId, u64>,
     /// What the value log may drop, each with the epoch that was started
     /// when it was asked (`ValueStore::retire`).
     pub(super) value_tokens: VecDeque<(Retired, Epoch)>,
@@ -86,7 +98,7 @@ pub(super) struct Work {
     /// tried again and how many cleanings in a row moved nothing, counted
     /// up to the number of times its wait is doubled.
     pub(super) busy_files: BTreeMap<FileId, (u64, u32)>,
-    /// The version at which chains are trimmed.
+    /// The pinned versions by which chains are trimmed.
     pub(super) trim_bound: TrimBound,
     /// Where the blocks of each sealed segment end.
     pub(super) blocks_end: BTreeMap<FileId, u64>,

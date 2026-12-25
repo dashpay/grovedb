@@ -129,8 +129,10 @@ fn answers_at(
 /// to the root. A pass after each block adds one link to the chain of each
 /// page that changed: a delta, or a base image once the chain has four
 /// deltas. The chain of a page that got an image is trimmed once no reader
-/// is below the image. So the pages near the root get a link in every
-/// pass, and a page at the bottom one in thousands of passes.
+/// is below the image, as a write-back does that knows the oldest pin
+/// alone: under a reader that stays, that keeps the most links a trim can
+/// keep. So the pages near the root get a link in every pass, and a page
+/// at the bottom one in thousands of passes.
 struct Churn {
     chains: Chains,
     rng: Rng,
@@ -357,8 +359,9 @@ fn what_a_read_of_every_link_costs_around_a_reader_that_stays() {
     }
 }
 
-/// **The acceptance test.** A reader that stays makes the chains long,
-/// and the arena with them. Once it has gone, the chains are trimmed
+/// **The acceptance test.** A reader that stays, under trims by the
+/// oldest pin alone, makes the chains long, and the arena with them. Once
+/// it has gone, the chains are trimmed
 /// back and the steps of the compaction are made, the arena holds no more
 /// places than twice the older links that are left and one chunk, and the
 /// table's memory has fallen with it.

@@ -271,6 +271,80 @@ fn a_file_outlives_the_pins_on_versions_that_reach_it() {
     assert_eq!(store.drop_empty(8), [1]);
 }
 
+/// Two pins, and a file whose values were given to page versions that
+/// were born after the first and released before the second. Neither pin
+/// can see a value in it, and it goes while both are held. A pin on a
+/// version between the two can, and the file waits for it.
+#[test]
+fn a_file_that_was_filled_and_emptied_between_two_pins_goes_while_both_are_held() {
+    let (mut store, pointers) = one_closed_file(&[40, 50]);
+    store.apply_born(&acquired(&pointers[..1]), 4, 4);
+    store.apply_born(&acquired(&pointers[1..]), 6, 5);
+    store.apply(&released(&pointers[..1]), 6);
+    store.apply(&released(&pointers[1..]), 7);
+    store.all_durable();
+    // The file can be read from version 4 on, and is empty from version 7
+    // on: a pin on any version from 4 to 6 keeps it.
+    for seen_by in [4, 5, 6] {
+        assert!(
+            store.drop_under(&[3, seen_by, 7], 9).is_empty(),
+            "a pin on {seen_by}"
+        );
+        assert_eq!(store.read(pointers[1], 2).unwrap(), bytes(50, 1));
+    }
+    // So does a bound below the version at which it became empty: a pin
+    // can still come on a version that reads it.
+    assert!(store.drop_under(&[3], 6).is_empty());
+    // A caller that knows the oldest pin alone waits for it.
+    assert!(store.drop_empty(3).is_empty());
+    assert_eq!(store.drop_under(&[0, 3, 7, 8], 9), [1]);
+    assert!(!store.exists(1));
+}
+
+/// A file that was never told which page versions hold its values waits
+/// for every pin below the version at which it became empty, as it does
+/// under a caller that knows the oldest pin alone. One value that is
+/// counted with no version said makes the file such a file for good.
+#[test]
+fn a_file_that_was_told_no_version_waits_for_every_pin_below_its_emptying() {
+    for told in [false, true] {
+        let (mut store, pointers) = one_closed_file(&[40, 50]);
+        if told {
+            store.apply_born(&acquired(&pointers[..1]), 4, 4);
+        } else {
+            store.apply(&acquired(&pointers[..1]), 4);
+        }
+        store.apply(&acquired(&pointers[1..]), 5);
+        store.apply(&released(&pointers), 7);
+        store.all_durable();
+        for pinned in [0, 3, 6] {
+            assert!(
+                store.drop_under(&[pinned, 7], 9).is_empty(),
+                "a pin on {pinned}, told {told}"
+            );
+        }
+        assert_eq!(store.drop_under(&[7, 8], 9), [1], "told {told}");
+    }
+}
+
+/// A file that is counted again after it was empty can be read from the
+/// oldest version it was ever told, to the version at which it became
+/// empty last.
+#[test]
+fn a_file_that_is_counted_again_keeps_the_oldest_version_it_was_told() {
+    let (mut store, pointers) = one_closed_file(&[40, 50]);
+    let [a, b] = pointers[..] else { unreachable!() };
+    store.apply_born(&acquired(&[a]), 2, 2);
+    store.apply(&released(&[a]), 3);
+    store.apply_born(&acquired(&[b]), 9, 9);
+    store.apply(&released(&[b]), 10);
+    store.all_durable();
+    // A pin on version 2 reads the first value.
+    assert!(store.drop_under(&[2], 11).is_empty());
+    assert!(store.drop_under(&[5, 10], 11).is_empty());
+    assert_eq!(store.drop_under(&[1, 10], 11), [1]);
+}
+
 #[test]
 fn a_file_that_is_counted_again_became_empty_when_it_last_did() {
     let (mut store, pointers) = one_closed_file(&[40, 50]);
@@ -320,7 +394,7 @@ fn a_dropped_file_is_deleted_once_no_durable_manifest_names_it() {
     assert_eq!(
         store
             .values
-            .drop_empty(store.values.retire(version(0)))
+            .drop_empty(store.values.retire(&Pinned::from_oldest(version(0))))
             .unwrap(),
         [file_id(1)]
     );
@@ -348,7 +422,7 @@ fn a_session_that_ends_before_the_manifest_is_replaced_leaves_the_file_to_the_ne
     store.all_durable();
     store
         .values
-        .drop_empty(store.values.retire(version(0)))
+        .drop_empty(store.values.retire(&Pinned::from_oldest(version(0))))
         .unwrap();
     let mut store = store.reopen(&[]);
     assert!(store.exists(1));
@@ -583,7 +657,7 @@ fn recovery_reports_a_release_from_a_count_of_zero() {
     assert_eq!(recovered.counts(), [wrong]);
     recovered.mark_durable(recovered.applied()).unwrap();
     assert!(recovered
-        .drop_empty(recovered.retire(version(9)))
+        .drop_empty(recovered.retire(&Pinned::from_oldest(version(9))))
         .unwrap()
         .is_empty());
 }
@@ -651,7 +725,7 @@ fn the_files_worth_cleaning_are_the_closed_ones_with_the_largest_dead_share() {
 fn a_file_that_became_empty_after_the_caller_stopped_waiting_is_not_dropped() {
     let (mut store, pointers) = one_closed_file(&[40]);
     store.apply(&acquired(&pointers), 1);
-    let waited_for = store.values.retire(version(2));
+    let waited_for = store.values.retire(&Pinned::from_oldest(version(2)));
     store.apply(&released(&pointers), 2);
     store.all_durable();
 
@@ -675,7 +749,7 @@ fn a_checkpoint_holds_the_files_it_sampled_until_it_has_linked_them() {
 
     store
         .values
-        .drop_empty(store.values.retire(version(0)))
+        .drop_empty(store.values.retire(&Pinned::from_oldest(version(0))))
         .unwrap();
     let sampled = store.values.hold_files();
     assert_eq!(
@@ -740,7 +814,7 @@ fn recovery_does_not_remove_a_file_whose_count_was_found_too_low() {
     store.all_durable();
     store
         .values
-        .drop_empty(store.values.retire(version(0)))
+        .drop_empty(store.values.retire(&Pinned::from_oldest(version(0))))
         .unwrap();
     let mut store = store;
     let manifest = store.manifest.manifest().unwrap().clone();
@@ -786,9 +860,15 @@ fn a_file_is_kept_for_the_pins_there_were_when_the_caller_began_to_wait() {
     store.apply(&released(&pointers), 2);
     store.all_durable();
 
-    let pinned_at_1 = store.values.retire(version(1));
-    assert_eq!(pinned_at_1, store.values.retire(version(1)));
-    assert_ne!(pinned_at_1, store.values.retire(version(2)));
+    let pinned_at_1 = store.values.retire(&Pinned::from_oldest(version(1)));
+    assert_eq!(
+        pinned_at_1,
+        store.values.retire(&Pinned::from_oldest(version(1)))
+    );
+    assert_ne!(
+        pinned_at_1,
+        store.values.retire(&Pinned::from_oldest(version(2)))
+    );
     let dropped = store.values.drop_empty(pinned_at_1).unwrap();
     assert!(
         dropped.is_empty(),
@@ -798,7 +878,7 @@ fn a_file_is_kept_for_the_pins_there_were_when_the_caller_began_to_wait() {
     assert_eq!(store.read(pointers[0], 1).unwrap(), bytes(40, 0));
     assert!(store.exists(1));
 
-    let after_the_pin = store.values.retire(version(2));
+    let after_the_pin = store.values.retire(&Pinned::from_oldest(version(2)));
     assert_eq!(
         store.values.drop_empty(after_the_pin).unwrap(),
         [file_id(1)]
@@ -820,14 +900,14 @@ fn a_file_is_not_empty_at_a_version_before_one_that_released_from_it() {
     store.apply(&released(&pointers[1..]), 2);
     store.all_durable();
 
-    let pinned_at_2 = store.values.retire(version(2));
+    let pinned_at_2 = store.values.retire(&Pinned::from_oldest(version(2)));
     assert!(
         store.values.drop_empty(pinned_at_2).unwrap().is_empty(),
         "the snapshot of version 2 reads the first value"
     );
     assert_eq!(store.read(pointers[0], 1).unwrap(), bytes(40, 0));
 
-    let after_the_pin = store.values.retire(version(3));
+    let after_the_pin = store.values.retire(&Pinned::from_oldest(version(3)));
     assert_eq!(
         store.values.drop_empty(after_the_pin).unwrap(),
         [file_id(1)]
@@ -850,14 +930,14 @@ fn a_commit_that_releases_nothing_dates_what_a_step_empties_after_it() {
     store.apply(&released(&pointers), 2);
     store.all_durable();
 
-    let pinned_at_2 = store.values.retire(version(2));
+    let pinned_at_2 = store.values.retire(&Pinned::from_oldest(version(2)));
     assert!(
         store.values.drop_empty(pinned_at_2).unwrap().is_empty(),
         "the snapshot of version 2 reads both values"
     );
     assert_eq!(store.read(pointers[1], 2).unwrap(), bytes(40, 1));
 
-    let after_the_pin = store.values.retire(version(3));
+    let after_the_pin = store.values.retire(&Pinned::from_oldest(version(3)));
     assert_eq!(
         store.values.drop_empty(after_the_pin).unwrap(),
         [file_id(1)]
@@ -943,7 +1023,9 @@ fn recovery_marks_a_file_whose_counted_bytes_a_replayed_release_does_not_fit() {
         }]
     );
     recovered.mark_durable(recovered.applied()).unwrap();
-    let dropped = recovered.drop_empty(recovered.retire(version(9))).unwrap();
+    let dropped = recovered
+        .drop_empty(recovered.retire(&Pinned::from_oldest(version(9))))
+        .unwrap();
     assert!(dropped.is_empty());
 }
 
@@ -1015,7 +1097,7 @@ fn a_checkpoint_takes_its_hold_inside_a_step_while_a_deletion_waits_for_the_step
         manifest, values, ..
     } = store;
     let values = std::sync::Arc::new(values);
-    let retired = values.retire(version(2));
+    let retired = values.retire(&Pinned::from_oldest(version(2)));
 
     let step = values.step().unwrap();
     let dropping = {
@@ -1037,7 +1119,7 @@ fn a_checkpoint_takes_its_hold_inside_a_step_while_a_deletion_waits_for_the_step
     let dropped = dropping.join().expect("the deletion ran").unwrap();
     assert!(dropped.is_empty(), "the checkpoint held the file first");
     drop(hold);
-    let retired = values.retire(version(2));
+    let retired = values.retire(&Pinned::from_oldest(version(2)));
     assert_eq!(values.drop_empty(retired).unwrap(), [file_id(1)]);
     drop(manifest);
 }

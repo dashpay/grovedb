@@ -4,7 +4,7 @@
 use std::fmt;
 
 use lignin_format::CommitVersion;
-use lignin_store::alloc::{Epoch, Pins};
+use lignin_store::alloc::{Epoch, Pinned, Pins};
 
 use super::{
     error::PublishError,
@@ -319,6 +319,18 @@ impl Pins for Versions {
     fn oldest_guard(&self) -> Epoch {
         let epoch = self.epoch.0.load(Ordering::SeqCst);
         Epoch::new(epoch.min(self.guards.min()))
+    }
+
+    /// The latest version is read first and the pins are looked through
+    /// after it, as for the oldest pin. A pin that the look does not find
+    /// was announced after the look had passed its cell, so it has looked
+    /// at the latest version after that read and is on that version or a
+    /// later one. A pin is announced in one cell from the moment it is
+    /// taken until it is given back, and is never moved to another.
+    fn pinned(&self, pinned: &mut Pinned) {
+        let latest = self.latest.0.load(Ordering::SeqCst);
+        pinned.reset(version(latest));
+        self.pins.each(|announced| pinned.add(version(announced)));
     }
 }
 

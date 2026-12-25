@@ -120,10 +120,29 @@ impl Store {
             .expect("the store's own mark");
     }
 
+    /// Applies `change` at `version`, by a caller that says that the page
+    /// versions which hold what it acquires were born at `born`.
+    pub(super) fn apply_born(&self, change: &ValueChange, version: u64, born: u64) {
+        self.values
+            .apply_born(change, super::version(version), super::version(born))
+            .expect("the change is counted");
+    }
+
+    /// Drops what a caller that knows the oldest pin alone may drop.
     pub(super) fn drop_empty(&mut self, oldest_pin: u64) -> Vec<u32> {
+        self.drop_under(&[], oldest_pin)
+    }
+
+    /// Drops what may be dropped while pins are on the versions `pins`
+    /// and every later pin comes on `from` or after it.
+    pub(super) fn drop_under(&mut self, pins: &[u64], from: u64) -> Vec<u32> {
+        let mut pinned = Pinned::from_oldest(version(from));
+        for pin in pins {
+            pinned.add(version(*pin));
+        }
         let dropped = self
             .values
-            .drop_empty(self.values.retire(version(oldest_pin)))
+            .drop_empty(self.values.retire(&pinned))
             .expect("writable");
         self.commit();
         dropped.into_iter().map(FileId::get).collect()
@@ -750,7 +769,7 @@ fn a_read_only_store_reads_and_changes_nothing() {
         Err(ValueStoreError::ReadOnly)
     ));
     assert!(matches!(
-        reader.drop_empty(reader.retire(first)),
+        reader.drop_empty(reader.retire(&Pinned::from_oldest(first))),
         Err(ValueStoreError::ReadOnly)
     ));
     assert!(matches!(reader.step(), Err(ValueStoreError::ReadOnly)));
@@ -1080,7 +1099,7 @@ fn values_are_read_while_they_are_appended_counted_and_synced() {
                 let _ = values.counts();
                 let _ = values.cleanable(0);
                 let dropped = values
-                    .drop_empty(values.retire(CommitVersion::MAX))
+                    .drop_empty(values.retire(&Pinned::from_oldest(CommitVersion::MAX)))
                     .unwrap();
                 assert!(dropped.is_empty(), "every file is held or being written");
             }

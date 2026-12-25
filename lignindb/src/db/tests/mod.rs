@@ -25,6 +25,7 @@ mod open;
 mod open_files;
 mod pacing;
 mod panics;
+mod pins;
 mod power;
 mod quiet;
 mod reads;

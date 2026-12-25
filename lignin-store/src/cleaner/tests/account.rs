@@ -98,9 +98,10 @@ fn what_a_pin_keeps_is_live_and_is_reported() {
     let cleaner = Cleaner::new(db.wb(), &state);
     let space = cleaner.space().expect("the space");
     check_space(&db, &space);
-    // The page has two base images and runs between them. A reader at the
-    // latest version needs the newest image alone.
-    assert_eq!(db.shape(page(1)), "BddBddB");
+    // The page has the image the pin reads and its newest one: write-back
+    // trimmed the versions between them, which no reader is given. A
+    // reader at the latest version needs the newest image alone.
+    assert_eq!(db.shape(page(1)), "BB");
     let newest = db
         .chain(page(1))
         .last()
@@ -114,13 +115,13 @@ fn what_a_pin_keeps_is_live_and_is_reported() {
 
     let done = settle(&cleaner);
     assert_eq!(done.links_trimmed, 0, "{done:?}");
-    assert_eq!(db.shape(page(1)), "BddBddB");
+    assert_eq!(db.shape(page(1)), "BB");
     db.check_cold();
 
-    // Once the pin is gone, the links go, and with them what they kept.
+    // Once the pin is gone, its link goes, and with it what it kept.
     db.versions.unpin();
     let done = settle(&cleaner);
-    assert_eq!(done.links_trimmed, 6, "{done:?}");
+    assert_eq!(done.links_trimmed, 1, "{done:?}");
     assert_eq!(db.shape(page(1)), "B");
     let space = cleaner.space().expect("the space");
     check_space(&db, &space);
@@ -180,7 +181,9 @@ fn the_chain_of_a_freed_page_goes_once_no_reader_can_ask_for_the_page() {
 }
 
 /// A free link under the base image of a page that was made again under
-/// its id goes with what is older, and the newer page stays.
+/// its id goes once no reader is on a version at which the page is free,
+/// and what is older goes with the last reader that is given it. The
+/// newer page stays.
 #[test]
 fn a_free_link_under_a_newer_page_is_trimmed_with_what_is_older() {
     let db = Db::with(small_segments());
@@ -190,10 +193,12 @@ fn a_free_link_under_a_newer_page_is_trimmed_with_what_is_older() {
     db.commit(&[Op::Free { page: page(1) }]);
     db.commit(&[insert((1, 1), b"b", inline(&noise(2, 150)))]);
     db.wb().pass().expect("a pass");
-    assert_eq!(db.shape(page(1)), "BFB");
+    // The pin is below the freeing version, and no reader is between
+    // that version and the one that made the page again.
+    assert_eq!(db.shape(page(1)), "BB");
+    db.check_cold();
     db.versions.unpin();
-    // Write-back's own trim comes with its next pass, for the page it
-    // gave an image. The cleaner's pass comes first here.
+    // What the pin was given is the cleaner's to trim.
     let state = CleanerState::new(moving_only());
     let cleaner = Cleaner::new(db.wb(), &state);
     let pass = cleaner.pass().expect("a pass");
@@ -210,13 +215,14 @@ fn chains_that_an_earlier_session_left_are_trimmed() {
     let db = Db::with(small_segments());
     db.commit(&[insert((1, 1), b"a", inline(&noise(1, 150)))]);
     db.wb().pass().expect("a pass");
-    db.versions.pin(db.latest());
+    // An operation goes on running, and holds every trim back.
+    db.versions.hold_guard();
     for round in 1..=3 {
         db.commit(&[hash((1, 1), round)]);
         db.wb().pass().expect("a pass");
     }
     assert_eq!(db.shape(page(1)), "BddB");
-    // The session ends with its reader, and the next one has none.
+    // The session ends with its operation.
     let db = db.reopen();
     assert_eq!(db.shape(page(1)), "BddB");
     db.wb().pass().expect("a pass");
@@ -234,54 +240,76 @@ fn chains_that_an_earlier_session_left_are_trimmed() {
     db.check_cold();
 }
 
-/// What a trim at a version removes of a chain, link by link.
+/// Two pins, and versions of a page between them that neither is given.
+/// What the accounting calls kept by a pin is the page version each of
+/// them reads, and nothing else is left of the page but what the latest
+/// version reads. When the older pin goes, the cleaner trims what that pin
+/// alone was given, with the newer pin held.
 #[test]
-fn a_trim_is_foretold_as_the_table_makes_it() {
-    use crate::table::PageTable;
-    let at = |offset: u64| BlockLocation {
-        file: FileId::MIN,
-        offset,
-        len: 40,
-    };
-    let chains: [&[Link]; 7] = [
-        &[],
-        &[Link::base(version(1), at(20))],
-        &[
-            Link::base(version(1), at(20)),
-            Link::delta(version(2), at(60)),
-        ],
-        &[
-            Link::base(version(1), at(20)),
-            Link::delta(version(2), at(60)),
-            Link::base(version(2), at(100)),
-            Link::delta(version(4), at(140)),
-        ],
-        &[Link::base(version(1), at(20)), Link::free(version(3))],
-        &[
-            Link::base(version(1), at(20)),
-            Link::free(version(3)),
-            Link::base(version(5), at(60)),
-        ],
-        &[Link::free(version(2))],
-    ];
-    for chain in chains {
-        for oldest in (0..=6).map(version) {
-            let table = PageTable::new();
-            for link in chain {
-                table.push(page(9), *link).expect("a chain");
-            }
-            let mut removed = Vec::new();
-            table.trim(page(9), oldest, &mut removed);
-            let mut left = Vec::new();
-            table.chain(page(9), &mut left);
-            let foretold = super::super::space::trimmable(chain, oldest);
-            assert_eq!(
-                &chain[foretold..],
-                &left[..],
-                "{chain:?} trimmed at {oldest}"
-            );
+fn each_pin_keeps_the_page_version_it_is_given_and_no_other() {
+    let db = Db::with(small_segments());
+    db.commit(&[insert((1, 1), b"a", inline(&noise(1, 150)))]);
+    db.wb().pass().expect("a pass");
+    let churn = |rounds: std::ops::Range<u8>| {
+        for round in rounds {
+            db.commit(&[hash((1, 1), round)]);
+            db.wb().pass().expect("a pass");
         }
-    }
+    };
+    churn(1..3);
+    let first = db.latest();
+    db.versions.pin(first);
+    churn(3..10);
+    let second = db.latest();
+    db.versions.pin_second(second);
+    churn(10..17);
+
+    // The blocks a reader at a version is given, by the table.
+    let given = |at: CommitVersion| {
+        let mut blocks = Vec::new();
+        db.table.read(page(1), at, &mut blocks).expect("a version");
+        blocks
+    };
+    let bytes =
+        |blocks: &[BlockLocation]| -> u64 { blocks.iter().map(|block| u64::from(block.len)).sum() };
+    let (old, mid, new) = (given(first), given(second), given(db.latest()));
+    assert!(old
+        .iter()
+        .all(|block| !mid.contains(block) && !new.contains(block)));
+    assert!(mid.iter().all(|block| !new.contains(block)));
+    // Every link of the chain is one that a reader is given.
+    assert_eq!(db.chain(page(1)).len(), old.len() + mid.len() + new.len());
+    assert!(db.dead_blocks() >= 10, "{}", db.dead_blocks());
+
+    let state = CleanerState::new(moving_only());
+    let cleaner = Cleaner::new(db.wb(), &state);
+    let space = cleaner.space().expect("the space");
+    check_space(&db, &space);
+    assert_eq!(space.pinned_bytes(), bytes(&old) + bytes(&mid));
+    assert_eq!(space.live_bytes(), space.pinned_bytes() + bytes(&new));
+    assert_eq!(space.oldest_pin, Some(first));
+    let done = settle(&cleaner);
+    assert_eq!(done.links_trimmed, 0, "{done:?}");
+    db.check_cold();
+
+    // The older pin goes. What it alone was given is trimmed, and the
+    // newer pin reads what it read.
+    db.versions.unpin();
+    let done = settle(&cleaner);
+    assert_eq!(done.links_trimmed, old.len() as u64, "{done:?}");
+    assert_eq!(db.chain(page(1)).len(), mid.len() + new.len());
+    let space = cleaner.space().expect("the space");
+    check_space(&db, &space);
+    assert_eq!(space.pinned_bytes(), bytes(&given(second)));
+    assert_eq!(space.oldest_pin, Some(second));
+    db.check_cold();
+
+    db.versions.unpin_second();
+    let done = settle(&cleaner);
+    assert_eq!(done.links_trimmed, mid.len() as u64, "{done:?}");
+    assert_eq!(db.chain(page(1)).len(), new.len());
+    assert_eq!(cleaner.space().expect("the space").pinned_bytes(), 0);
+    db.check_cold();
 }
 
 #[test]

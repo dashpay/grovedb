@@ -116,6 +116,7 @@
 //! | [`PageTable::consolidate`] | consolidation | Adds a base image right after the link it was made through, which is named by its location. Later links stay in front of it. |
 //! | [`PageTable::relocate`] | the cleaner | Points one link at a copy of its block. Fails if the link is gone, so a superseded block is never brought back. |
 //! | [`PageTable::trim`] | whoever knows the oldest version a reader can ask for | Removes the links no reader at that version or later needs, and reports them. The table remembers the newest free link it removed. |
+//! | [`PageTable::trim_by`] | whoever knows the versions that pins are on | The same by the exact test: removes the links that neither a reader on a pinned version nor a reader on a later version than the pins' bound is given, also between two pins, and reports them. |
 //! | [`PageTable::discard_after`] | recovery | Removes the links above a version. There are none if the log was kept ahead of the checkpoint. |
 //! | [`PageTable::compact`] | write-back, after the trims of a pass | Changes no chain: one step of the compaction, if one is due or under way, which copies older links to a second arena or gives back the first. |
 //!
@@ -305,6 +306,7 @@ mod chains;
 mod checkpoint;
 mod error;
 mod page_table;
+mod trim;
 
 #[cfg(test)]
 mod tests;
@@ -313,3 +315,4 @@ pub use checkpoint::{CheckpointInfo, CountSample, LogDurable, TableCheckpoints};
 pub use error::{LinkError, PageTableError};
 pub use lignin_format::table::{LogPlace, ValueCount};
 pub use page_table::{Link, LinkKind, PageTable, Visible};
+pub(crate) use trim::trim_plan;

@@ -454,6 +454,9 @@ impl<'s> WriteBack<'s> {
             }
             return self.record_not_written(cause).map(Step::Refused);
         }
+        // The page version that takes the pointer keeps its version: no
+        // page version born before it holds the value.
+        let born = old.born();
         step.replace(&old, blank)
             .map_err(|source| FlushError::StepRefused { page, source })?;
         drop(step);
@@ -461,7 +464,7 @@ impl<'s> WriteBack<'s> {
         acquired.acquire(pointer);
         // The change is applied whatever this returns: an error says that
         // a count was found wrong, and the file is then kept.
-        let _ = counts.apply(&acquired, versions.latest());
+        let _ = counts.apply_born(&acquired, versions.latest(), born);
         values.placed_named(pending);
         Ok(Step::Placed)
     }

@@ -79,8 +79,14 @@ pub struct Watch {
     pub log_held: u64,
     /// Page versions that wait to be written back.
     pub unwritten: usize,
-    /// Bytes of pending values that frames hold.
+    /// Bytes of pending values that frames hold for a commit or for their
+    /// place: what write-back's bound on pending bytes counts.
     pub pending_value_bytes: usize,
+    /// Bytes of values that frames hold for readers on older versions:
+    /// those of page versions that were superseded before their values
+    /// were placed and that a version pin can still see. They hold no log
+    /// and make no committer wait, and they go with the pins.
+    pub held_value_bytes: usize,
     /// Write transactions that are open.
     pub open_writes: usize,
     /// How long the oldest of them has been open.
@@ -237,7 +243,8 @@ impl Stats {
         let watch = Watch {
             log_held: write_back.log_held(),
             unwritten: state.unwritten(),
-            pending_value_bytes: stores.pool.attached_bytes(),
+            pending_value_bytes: stores.pool.pending_bytes(),
+            held_value_bytes: stores.pool.held_bytes(),
             open_writes,
             oldest_write,
             blocked_pages: state.blocked(),

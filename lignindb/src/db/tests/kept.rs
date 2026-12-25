@@ -125,9 +125,10 @@ fn a_reader_that_begins_between_the_handle_and_the_publication_has_its_own_versi
     drop((with, without));
 }
 
-/// A handle goes by the three questions of a reclaimer: not while a pin
-/// is on its version or an older one, and not while a guard is held that
-/// was taken before that was found.
+/// A handle goes by the questions of a reclaimer: not while a pin is on
+/// its version, and not while a guard is held that was taken before that
+/// was found. A pin keeps the handle of its own version, and none of the
+/// versions that were published and superseded after it.
 #[test]
 fn a_kept_handle_goes_when_no_pin_and_no_guard_can_ask_for_it() {
     let dir = temp();
@@ -154,15 +155,44 @@ fn a_kept_handle_goes_when_no_pin_and_no_guard_can_ask_for_it() {
         "the handle of the latest version stays"
     );
 
-    // A pin keeps its version's handle and every later one.
+    // A pin keeps the handle of its version. The handles of the versions
+    // after it go as they are superseded, the pin held or not.
     let pin = versions.pin();
     for raw in 6..=8 {
         kept.set(version(raw), handle.clone());
         versions.publish(version(raw)).expect("the next version");
     }
+    assert_eq!(kept.reclaim(&versions), 2);
+    assert_eq!((kept.len(), pin.version()), (2, version(5)));
+    assert!(kept.at(version(5)).is_some() && kept.at(version(8)).is_some());
+    assert!(kept.at(version(6)).is_none() && kept.at(version(7)).is_none());
+    // A second pin, on 8, and a guard that is held when the handles of 9
+    // and 10 are found unpinned: they wait for the guard, between the two
+    // pinned ones, which stay.
+    let later = versions.pin();
+    for raw in 9..=11 {
+        kept.set(version(raw), handle.clone());
+        versions.publish(version(raw)).expect("the next version");
+    }
+    let guard = versions.guard();
     assert_eq!(kept.reclaim(&versions), 0);
-    assert_eq!((kept.len(), pin.version()), (4, version(5)));
+    drop(guard);
+    assert_eq!(kept.reclaim(&versions), 2);
+    let left: Vec<_> = (5..=11)
+        .filter(|raw| kept.at(version(*raw)).is_some())
+        .collect();
+    assert_eq!(left, [5, 8, 11]);
     drop(pin);
+    assert_eq!(kept.reclaim(&versions), 1);
+    drop(later);
+    assert_eq!(kept.reclaim(&versions), 1);
+    assert_eq!(kept.len(), 1);
+    for raw in 6..=8 {
+        kept.set(version(raw + 6), handle.clone());
+        versions
+            .publish(version(raw + 6))
+            .expect("the next version");
+    }
     assert_eq!(kept.reclaim(&versions), 3);
 
     // A handle that is set for a version that has one replaces it, and

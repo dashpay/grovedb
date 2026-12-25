@@ -41,6 +41,9 @@ pub(super) struct Tally {
     pub(super) moved: u64,
     pub(super) unowned: u64,
     pub(super) dropped: u64,
+    /// Those of them that became empty at a version above the oldest pin
+    /// of the moment they were dropped at.
+    pub(super) dropped_past_a_pin: u64,
     pub(super) flushes: u64,
     pub(super) checkpoints: u64,
     pub(super) pins: u64,
@@ -327,8 +330,9 @@ impl Run {
     }
 
     pub(super) fn drop_empty(&mut self) -> Result<Vec<FileId>, ValueStoreError> {
-        let dropped = self.db().drop_empty()?;
+        let (dropped, past_a_pin) = self.db().drop_empty_past_a_pin()?;
         self.tally.dropped += dropped.len() as u64;
+        self.tally.dropped_past_a_pin += past_a_pin;
         Ok(dropped)
     }
 

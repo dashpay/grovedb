@@ -153,9 +153,11 @@
 //!
 //! **A block is live while a link of the page table points to it, and dead
 //! otherwise** (CL1). The table keeps the link of a block for as long as a
-//! reader at the oldest pinned version or later can be given it, so this
-//! is the liveness of `transactions.md`, by its simple test (PV3): a block
-//! that only a pinned version needs has its link, and is live.
+//! reader on a pinned version or on the latest one can be given it, so
+//! this is the liveness of `transactions.md`, by its exact test (PV3): a
+//! block that only a pinned version needs has its link, and is live, and a
+//! block of a page version that was written and superseded between two
+//! pinned versions has none.
 //!
 //! The accounting is a read of the page table and keeps no count of its
 //! own between passes. A count that is kept up with every write goes
@@ -167,7 +169,8 @@
 //! are found and deleted with no rule of their own. [`Space`] is what one
 //! read found, for each segment: the bytes of its blocks, the live ones
 //! among them, and those of the live ones that a version pin alone keeps
-//! ([`SegmentSpace::pinned_bytes`], the cost of PN7).
+//! ([`SegmentSpace::pinned_bytes`], the cost of PN7): the page version
+//! that each pinned version is given of each page that has changed since.
 //!
 //! **The dead space of a store is the dead bytes in a hundred of the
 //! bytes of all its blocks** ([`Space::dead_percent`]). File headers and
@@ -185,22 +188,24 @@
 //!
 //! A pass trims every chain in which a trim removes a link
 //! (`page-table.md` T11): the chains of freed pages, which go whole once
-//! no reader below the freeing version is left, and the chains an earlier
-//! session left with links under a newer base image. Write-back trims the
-//! chains it gives a base image itself.
+//! no reader is given anything of them, the links that a version pin kept
+//! and that are left when the pin has gone, and the chains an earlier
+//! session left with links under a newer base image. Write-back trims a
+//! chain when it gives it a base image, and until the pins' bound has
+//! reached that image.
 //!
-//! **The version it trims at is one that no version pin and no running
-//! operation reads below.** The oldest pin is not that version by itself:
-//! an operation that holds no pin reads the latest version of its
-//! beginning (RD4), and a link it has not looked up yet is no location it
-//! has read. Were the chain of a page that a commit freed meanwhile
-//! trimmed at once, the operation would find no such page. So the cleaner
-//! asks its three questions here as it does for a file (PN6): the oldest
-//! pin, then an epoch for an answer that is higher than its last and has
-//! room to wait among the eight that can, and such an answer is used
-//! once every operation guard of before its epoch is released. An answer
-//! that is given no epoch is not used. Write-back's own trims go by the
-//! same rule, which is kept in one place.
+//! **What it trims by is an answer about the pinned versions that no
+//! running operation reads against.** The pins are not every reader: an
+//! operation that holds no pin reads the latest version of its beginning
+//! (RD4), and a link it has not looked up yet is no location it has read.
+//! Were the chain of a page that a commit freed meanwhile trimmed at
+//! once, the operation would find no such page. So the cleaner asks its
+//! questions here as it does for a file (PN6): the pinned versions, then
+//! an epoch for an answer that differs from its last and has room to
+//! wait among the eight that can, and such an answer is used once every
+//! operation guard of before its epoch is released. An answer that is
+//! given no epoch is not used. Write-back's own trims go by the same
+//! rule, which is kept in one place.
 //!
 //! The chains are trimmed through [`WriteBack::trim_chains`], between two
 //! passes of write-back. A trim can take the free link of a page away,
@@ -223,20 +228,62 @@
 //! read: what is dead in them stays whatever is moved, and counted, it
 //! would have the blocks of every other segment moved for nothing.
 //!
-//! **A pass works in rounds, and each round moves no more than can wait
-//! for one table checkpoint.** Until a segment is deleted the store holds
-//! what was moved out of it twice, and a segment that the table
-//! checkpoint in force points into is deleted only after the next one.
-//! So a round chooses segments whose blocks, with those of the segments
-//! that wait to be deleted already, are at most
-//! [`CleanerConfig::checkpoint_dead_percent`] of the bytes of all blocks
-//! as the round read them, or one segment if nothing waits. A segment
-//! that does not fit is passed over for one that does. Then it has a
-//! checkpoint taken if that much waits for one, deletes what the
-//! checkpoint sets free, and the next round reads the table again. A pass
-//! ends when a round moves nothing, at the throttle, or after a few
-//! rounds. What waits for a running operation takes that room too: while
-//! it waits, no more is moved than the room allows.
+//! **A pass works in rounds, and the cleaner keeps a charge against the
+//! room for its copies.** Until a segment is deleted the store holds what
+//! was moved out of it twice, and a segment that the table checkpoint in
+//! force points into is deleted only after the next one. A round, when it
+//! has read the table, chooses its segments by four rules, and chooses
+//! none while a segment cannot be made durable
+//! ([`CleanerError::SegmentNotDurable`]):
+//!
+//! 1. **The charge** is the bytes of the copies that the cleaner made out
+//!    of the segments that wait to be deleted, whatever they wait for,
+//!    and for each segment that it has **begun**, the bytes of the copies
+//!    that it made out of the segment and the bytes that live in it. A
+//!    segment is begun when the cleaner has made a copy out of it and it
+//!    is not retired. A begun segment that cannot be read is left out of
+//!    the charge.
+//! 2. The round goes through the segments that take no more blocks and
+//!    hold both live blocks and dead bytes, those that wait to be deleted
+//!    or cannot be read left out, the one with the largest share of dead
+//!    bytes first. It stops where deleting the segments it has chosen
+//!    would bring the dead space within its target.
+//! 3. A segment that is begun is chosen when the round comes to it, and
+//!    the charge stays as it is.
+//! 4. Any other segment is chosen if nothing is charged, or if the charge
+//!    with the bytes that live in the segment is at most
+//!    [`CleanerConfig::checkpoint_dead_percent`] of the bytes of all
+//!    blocks as the round read them, which is **the room**. The bytes
+//!    that live in it are then added to the charge. Otherwise the segment
+//!    is passed over, and the round goes on to the next.
+//!
+//! **A segment is charged what lives in it, not its length.** What is
+//! dead in it takes the room it took before, whether the segment waits to
+//! be deleted or not. So a segment that is large and nearly all dead,
+//! which gives the most back for the fewest copies, is charged little.
+//!
+//! **What the rules give.** While every segment can be read, only rule 4
+//! adds to the charge: the bytes of a copy are added to the copies made
+//! out of its segment, and the block it was made of lives there no more
+//! when the table is next read; and a segment that is retired keeps the
+//! count of its copies until it is deleted. So the charge is at most the
+//! room of the round that last added to it, or the bytes that lived in
+//! one segment that was chosen with nothing charged.
+//!
+//! **What they do not give.** The charge is an account in the cleaner's
+//! state ([`CleanerState`]), not a count of the copies in the store. It
+//! holds no copy that was made under another state, in an earlier session
+//! or by a second cleaner, and none made out of a begun segment that
+//! cannot be read; and it holds copies that have died since. The room is
+//! a share of the blocks as a round reads them: when segments are deleted
+//! afterwards the store is smaller, and what is still charged can be a
+//! larger share of it. And rule 2 can stop a round before it comes to a
+//! segment that is begun: no round has to go on with what was begun.
+//!
+//! Then the round asks for a table checkpoint where
+//! [Deleting](#deleting) says it does, deletes what it may, and the next
+//! round reads the table again. A pass ends when a round moves nothing,
+//! at the throttle, or after a few rounds.
 //!
 //! A block is moved in three steps: it is read, which verifies its
 //! checksum; its payload is appended to the cleaner's segment as a block
@@ -272,11 +319,16 @@
 //! A chain ends whole, base image and runs, when write-back gives its page
 //! a new base image, and it does so once the chain has its most runs
 //! (`FlushConfig::max_chain_deltas`). So the blocks of a chain that has
-//! half of those runs or more, and the blocks behind a newer base image,
-//! which wait only for their trim, die soon after they are copied, and
+//! half of those runs or more, and the blocks behind a newer base image
+//! that wait only for their trim, die soon after they are copied, and
 //! together. Kept apart from the copies of chains that have most of their
 //! life before them, they leave a segment that is nearly all dead instead
 //! of a share of every copy segment, which the cleaner would copy again.
+//! A block behind a newer base image that a pinned version is given waits
+//! for no trim: it lives as long as its pin, and its copy goes with those
+//! of the chains that have their life before them. Which blocks wait for
+//! their trim is what a trim by the pinned versions of the moment would
+//! remove (`page-table.md` T11).
 //! Which segment a copy goes to changes nothing a reader is given.
 //!
 //! # Deleting
@@ -315,14 +367,17 @@
 //!
 //! **Waiting is not enough when nothing takes a table checkpoint.** A
 //! pass asks write-back for one ([`WriteBack::checkpoint`]) when the
-//! segments that only the checkpoint in force keeps hold
-//! [`CleanerConfig::checkpoint_dead_percent`] of the bytes of all blocks,
-//! and when the dead space is above its target and what waits leaves no
-//! room for the segment that is most worth moving. A checkpoint that is
-//! put off, because a write transaction holds back a page that has to be
-//! in it, is not asked for again in the pass. What waits keeps its room
-//! until one is taken: meanwhile only a segment that fits beside it is
-//! moved, as while a running operation keeps what waits.
+//! retired segments that only the second condition keeps hold
+//! [`CleanerConfig::checkpoint_dead_percent`] of the bytes of all blocks
+//! as the round read them; and when there are such segments and the round
+//! passed a segment over for want of room before it chose any
+//! ([Moving](#moving)). It asks for none while a segment cannot be made
+//! durable. A checkpoint that is put off, because a write transaction
+//! holds back a page that has to be in it, is not asked for again in the
+//! pass, and is by a later pass that finds the same. Meanwhile the copies
+//! made out of the segments that wait stay in the charge. However often a
+//! checkpoint is put off, a retired segment that neither the checkpoint
+//! in force nor one in doubt points into waits for none.
 //!
 //! **A segment is not cleaned while it is written.** Each of the two
 //! that write-back fills holds what the pages it wrote first have left
@@ -336,7 +391,44 @@
 //! while it is moved. So a store is held to the target once its blocks
 //! are large against that length, whatever length a segment is sealed at
 //! when nobody asks. A value-log file that is being filled is closed by
-//! the same rule ([`WriteBack::close_value_file`]).
+//! the same rule ([`WriteBack::close_value_file`]), held against the
+//! bytes of the values with those of the closed files that hold no live
+//! value left out. Such a file waits to be deleted, whatever it waits
+//! for, and is left out as well where the dead space of the value log is
+//! held against its target: a file is closed at the same length however
+//! many files wait.
+//!
+//! # How much the segments hold
+//!
+//! The bytes of all blocks ([`Space::block_bytes`]) are four sums:
+//!
+//! | What | How much |
+//! | --- | --- |
+//! | **Live**: the blocks a reader on the latest version is given ([`Space::live_bytes`] less [`Space::pinned_bytes`]). | What the pages hold. |
+//! | **Kept for pins** ([`Space::pinned_bytes`]): the blocks that only a reader on a pinned version is given. | Nothing with no pin below the latest version. Under one, the page versions that the pin can see and the latest version cannot (`transactions.md` PN7), for as long as it is held. |
+//! | **Dead in the segments that are not emptied** ([`Space::dead_bytes`] less [`Space::retired_bytes`]). | A pass moves blocks while it is over [`CleanerConfig::target_dead_percent`] of the bytes of those segments, the segments that cannot be read left out of both, as far as its throttle, the room for copies and the segments that it may choose let it ([Moving](#moving)). |
+//! | **Waiting to be deleted** ([`Space::retired_bytes`]): the segments that were emptied, each as long as it was. | The two conditions of [Deleting](#deleting). Emptying a segment makes no byte dead but the originals of its copies, and the copies that the cleaner made out of the segments that wait are in the charge of [Moving](#moving). |
+//!
+//! So, by what the segments are held to:
+//!
+//! - **At rest**, with no pin below the latest version, no operation
+//!   guard that is held for long, and the table checkpoints that the
+//!   cleaner asks for taken: what is live; the dead bytes of the segments
+//!   that are not emptied, which the passes work down to the target's
+//!   share of those segments; and the emptied segments that only a table
+//!   checkpoint keeps, for which the cleaner asks for one when they hold
+//!   [`CleanerConfig::checkpoint_dead_percent`] of the blocks.
+//! - **Under a pin**, the bytes kept for pins are added.
+//! - **Before a table checkpoint**, the emptied segments that the
+//!   checkpoint in force, or one in doubt, points into are added, until a
+//!   later one is in force. However often that one is put off, no other
+//!   segment waits for it, and a pass asks for it again by the rule of
+//!   [Deleting](#deleting).
+//! - **While commits kill blocks faster than the cleaner moves them**,
+//!   what is dead in the segments that are not emptied is above the
+//!   target until the cleaner has caught up. A round goes through the
+//!   segments in the order of their share of dead bytes, and charges one
+//!   the bytes that live in it.
 //!
 //! # The value log
 //!

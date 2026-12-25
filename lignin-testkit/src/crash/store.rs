@@ -38,7 +38,7 @@ use lignin_format::{
 };
 use lignin_io::{Vfs, VfsLock};
 use lignin_store::{
-    alloc::{Epoch, PageAllocator, PageState, Pins},
+    alloc::{Epoch, PageAllocator, PageState, Pinned, Pins},
     cache::{BufferPool, OwnerId, PageRef, PageStep, PrivateRef},
     cleaner::{Cleaner, CleanerConfig, CleanerState, Pass, ValuePass},
     flush::{
@@ -215,6 +215,20 @@ impl Pins for Versions {
             self.writer.load(Ordering::SeqCst),
         );
         Self::version(snapshot.min(writer).min(latest))
+    }
+
+    fn pinned(&self, pinned: &mut Pinned) {
+        // The latest version first, and the pins after it, as for the
+        // oldest pin: a pin that is taken meanwhile is on that version or
+        // a later one.
+        let latest = self.latest.load(Ordering::SeqCst);
+        pinned.reset(Self::version(latest));
+        for pin in [&self.pin, &self.writer] {
+            let pin = pin.load(Ordering::SeqCst);
+            if pin != NO_PIN {
+                pinned.add(Self::version(pin));
+            }
+        }
     }
 
     fn next_epoch(&self) -> Epoch {
@@ -1853,7 +1867,9 @@ impl ValueOwners for Owners<'_> {
         };
         let guard = session.pool.page_step(page);
         match session.repoint(&guard, &frame, found, from, to) {
-            Ok(Ok(())) => Ok(Rewrite::Installed(step.install(session.latest()))),
+            Ok(Ok(())) => Ok(Rewrite::Installed(
+                step.install_born(session.latest(), found),
+            )),
             Ok(Err(refusal)) => Ok(Rewrite::Refused(refusal)),
             Err(StepError::Log(error)) => {
                 let said = text(&error);

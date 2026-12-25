@@ -193,7 +193,7 @@
 //! | --- | --- |
 //! | is the page's current version and holds a pending value | Places the value if it can (below), and otherwise leaves the page for a later pass. No page version with a pending value reaches a segment (`page-delta.md` PD16): the image is checked, and so is the page at the end of every run. |
 //! | is superseded, and holds a pending value or bytes attached for one | Keeps it in the pool for the readers that can still ask for it ([`BufferPool::hold_for_readers`](crate::cache::BufferPool::hold_for_readers)), and puts its changes into the block of the next version of the page that is written. This is the choice for a superseded version with a pending value (`transactions.md`, choice 25): the version stays in memory, and its value is placed for the version that carries it on. |
-//! | is superseded, and no reader can ask for it: the oldest pin is at or past the version that superseded it | The same: one block for several commits (FL3). A version that a pin can still reach, and that has no pending value and no bytes attached, gets a block of its own. |
+//! | is superseded, and no pin can see it: the commit that superseded it is published, and no pin is on a version from its birth to before that commit's (`transactions.md` PV3, the exact test, on [`Pins::pinned`](crate::alloc::Pins::pinned)) | The same: one block for several commits (FL3). So under a snapshot that is held for long, the versions that are born and superseded after it fold as they do with no snapshot. A version that a pin can see, and that has no pending value and no bytes attached, gets a block of its own. |
 //! | is older than the free link of its page | Nothing. Nothing older than a free link is written back (`page-table.md` T18), and the pool keeps the version until no reader needs it. |
 //! | is of a page that was freed after the pass took the version in hand | Its block may be written, and gets no link. The link is pushed in a page step, and only while the pool still owes that version: a page that was made under an id used before and freed before it had a link has no free link of its own to refuse the block (T18), and its id may name another page by then. |
 //! | is the page's current version, and the pass is a turn of the loop that leaves the page for a later turn | No block ([deferral](#deferral)). A pending value of it is placed and bytes that are attached for no cell are taken off, as for any current version. The versions before it are dealt with as the rows above say. |
@@ -235,29 +235,39 @@
 //! within them by [`WriteBack::consolidate_long_chains`], which builds each
 //! image from the blocks of the chain (`page-table.md` T9).
 //!
-//! Once a page has a new base image and no reader can ask for a version
-//! before it, the pass trims the older links from its chain (T11) and
-//! counts their blocks as dead space of their segments
-//! ([`FlushState::dead_space`]), for whoever cleans segments (STORE-08).
-//! After its trims a pass makes one step of the compaction of the page
-//! table's older links, while one is due or under way (T19,
-//! [`FlushStats::table_compaction_steps`]).
+//! Once a page has a new base image, the pass trims from its chain the
+//! links that no reader is given (T11) and counts their blocks as dead
+//! space of their segments ([`FlushState::dead_space`]), for whoever
+//! cleans segments (STORE-08). After its trims a pass makes one step of
+//! the compaction of the page table's older links, while one is due or
+//! under way (T19, [`FlushStats::table_compaction_steps`]).
 //!
-//! **No reader means no version pin and no running operation.** The table
-//! asks for the oldest version a reader can ask for, and the oldest pin
-//! alone is not it. An operation that holds no pin reads the latest
-//! version of its beginning under its guard, and a link it has not looked
-//! up yet is no location it has read (`transactions.md` RD4, PN5): were
-//! the chain trimmed at once under a commit that superseded the page
-//! meanwhile, the operation would find no version of the page at the
-//! version it reads. So a pass puts the three questions as the cleaner
-//! does for its own trims (PN6, [`crate::cleaner`]): the oldest pin, then
-//! an epoch, and then the oldest guard, which every later pass asks for
-//! again. The first pass that finds no operation guard held from before
-//! that epoch, which can be the pass that asked, trims at that version,
-//! or at a higher answer whose epoch is ready as well. A page waits in a
-//! list that write-back keeps from pass to pass until chains are trimmed
-//! at the version of its newest image or at a later one.
+//! **A reader is a version pin or a running operation.** The table asks
+//! for the versions that readers can be on, and the pinned versions alone
+//! are not it. An operation that holds no pin reads the latest version of
+//! its beginning under its guard, and a link it has not looked up yet is
+//! no location it has read (`transactions.md` RD4, PN5): were the chain
+//! trimmed at once under a commit that superseded the page meanwhile, the
+//! operation would find no version of the page at the version it reads.
+//! So a pass puts its questions as the cleaner does for its own trims
+//! (PN6, [`crate::cleaner`]): the pinned versions
+//! ([`Pins::pinned`](crate::alloc::Pins::pinned)), then an epoch, and
+//! then the oldest guard, which every later pass asks for again. The
+//! first pass that finds no operation guard held from before that epoch,
+//! which can be the pass that asked, trims by that answer, or by a later
+//! one whose epoch is ready as well. A page waits in a list that
+//! write-back keeps from pass to pass until chains are trimmed by an
+//! answer whose bound, which is the latest version of the moment it was
+//! given, is the version of the page's newest image or a later one.
+//!
+//! **A version pin holds no trim back.** The links of the page version
+//! that a pin reads stay in the chain, and the links of every page
+//! version between that one and the next that a reader is given go, with
+//! the pin held (`transactions.md` PV3, the exact test). A page does not
+//! wait for a pin either: once its newest image is at the bound, the page
+//! leaves the list, with what a pin reads still in its chain. Those links
+//! go when the page next gets an image with the pin gone, or when whoever
+//! cleans segments trims them, which reads every chain.
 //!
 //! So a trim waits for the operations that held a guard when the epoch
 //! was started, and for no other. One that began after the oldest pin
@@ -265,8 +275,8 @@
 //! before the pass looks at the guards holds nothing back.
 //!
 //! For a page that a pass gave an image, with the image's commit
-//! published and no pin below it, the answer that the pass gets, or one
-//! that waits already, reaches the image:
+//! published, the answer that the pass gets, or one that waits already,
+//! reaches the image:
 //!
 //! - If the pass finds no guard held from before that answer's epoch, it
 //!   trims the chain itself.
@@ -276,21 +286,20 @@
 //!   one when such an operation goes on through more passes.
 //!
 //! A pass that has as many answers waiting as write-back keeps takes no
-//! new one: a later pass that has room does. A pin below the image holds
-//! the trim back until the pin is gone, and a commit that is not
-//! published yet until it is.
+//! new one: a later pass that has room does. A commit that is not
+//! published yet holds the trim back until it is.
 //!
-//! While a page waits, its chain is trimmed at each version that chains
-//! may be trimmed at, once. So a page that gets an image in every pass,
-//! as a flat page that every commit changes does, keeps the images from
-//! the one that a reader at that version sees and no older ones.
+//! While a page waits, its chain is trimmed by each answer that chains
+//! may be trimmed by, once. So a page that gets an image in every pass,
+//! as a flat page that every commit changes does, keeps the images that
+//! a reader is given under that answer and no others.
 //!
 //! **What bounds the wait is what bounds a guard.** A guard is held for
 //! one operation, and for as long as a node view that the operation
 //! handed out lives (PN5). A guard that is never released stalls these
-//! trims as a pin that is never released does, and as it stalls the
-//! cleaner's trims and the reuse of page ids: the links stay, and their
-//! blocks are not dead space yet, so no segment is cleaned of them.
+//! trims, as it stalls the cleaner's trims and the reuse of page ids: the
+//! links stay, and their blocks are not dead space yet, so no segment is
+//! cleaned of them.
 //! Nothing else waits for a trim. The page is written, no log is held
 //! for a link that waits, and [backpressure](#backpressure) counts none
 //! of it: a committer never waits for a trim, as it never waits for a
@@ -563,7 +572,7 @@
 //! | Bound | Default | What it bounds |
 //! | --- | --- | --- |
 //! | [`max_unwritten`](FlushConfig::max_unwritten) | 4096 | the page versions that wait to be written back, which the pool cannot evict |
-//! | [`max_pending_bytes`](FlushConfig::max_pending_bytes) | 32 MiB | the bytes of pending values that frames hold |
+//! | [`max_pending_bytes`](FlushConfig::max_pending_bytes) | 32 MiB | the bytes of pending values that frames hold for a commit or for their place: those of private copies and of page versions that wait to be written back ([`BufferPool::pending_bytes`](crate::cache::BufferPool::pending_bytes)) |
 //! | [`max_log_held`](FlushConfig::max_log_held) | 256 MiB | the log from the oldest commit that no table checkpoint covers, which is what no log file can be dropped from and what a recovery reads ([`WriteBack::log_held`]) |
 //!
 //! The committer waits for the turns of the background loop
@@ -573,6 +582,20 @@
 //! nothing on ([`Room::Stalled`]): what is left then waits for something
 //! that cannot happen during the wait, such as the end of a transaction
 //! that holds a private copy.
+//!
+//! **No bound counts what a version pin keeps.** A page version that was
+//! superseded with a pending value, or freed before it was written back,
+//! is kept in the pool for the readers that can still see it, and its
+//! value is never placed
+//! ([`BufferPool::held_bytes`](crate::cache::BufferPool::held_bytes)). No
+//! turn lowers those bytes, so no committer waits for them: a pin never
+//! blocks a commit (`transactions.md` PN7). What bounds them is what a pin
+//! can see. The pool keeps such a version only while a pin is on a version
+//! at which it is the page
+//! ([`BufferPool::reclaim`](crate::cache::BufferPool::reclaim)), and that
+//! version was the newest of its page when the pin was taken, with its
+//! value pending then. So for each pinned version they are at most the
+//! pending bytes of that moment, which this bound had counted.
 //!
 //! **Where the committer waits decides what the wait can do.** Before step
 //! 2 of CM3 it holds the copies of its transaction, and what they hold
@@ -709,8 +732,9 @@
 //! [`WriteBack::append_change`] where it would call the log.
 //!
 //! **Whoever cleans segments** ([`crate::cleaner`], STORE-08) takes the
-//! live blocks from the page table. It trims the chains of freed pages and
-//! those an earlier session left, which a pass does not, through
+//! live blocks from the page table. It trims the chains of freed pages,
+//! the links that a version pin kept once the pin has gone, and the
+//! chains an earlier session left, which a pass does not, through
 //! [`WriteBack::trim_chains`], between two passes. It drops a segment that
 //! [`FlushState::checkpoint_segments`] does not list, has the segment and
 //! the value-log file that are being filled closed when they hold too
@@ -725,8 +749,9 @@
 //!
 //! - It does not reclaim the page versions it held for readers:
 //!   [`BufferPool::reclaim`](crate::cache::BufferPool::reclaim) is called
-//!   by whoever knows the pins and the guards. Until then such a version
-//!   counts among the pending bytes.
+//!   by whoever knows the pins and the guards. Such a version counts
+//!   among the pending bytes until a pass has kept it for its readers,
+//!   and not after ([backpressure](#backpressure)).
 //! - It moves no block from one segment to another and deletes no segment
 //!   (STORE-08), and it does not recover ([`crate::recovery`]).
 //! - It does not rescue the blocks of a segment whose sync failed by

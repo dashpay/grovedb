@@ -20,7 +20,7 @@ use ::loom as rt;
 #[cfg(not(loom))]
 use std as rt;
 
-use lignin_store::alloc::Pins;
+use lignin_store::alloc::{Pinned, Pins};
 use rt::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -232,6 +232,43 @@ fn two_readers_pin_beside_a_commit() {
         assert_eq!(world.versions.oldest_pin(), version(2));
         assert_eq!(world.versions.pins_held(), 0);
         checked(world);
+    });
+}
+
+/// A reader pins beside a commit while the pinned versions are asked for
+/// (`Pins::pinned`). The pin is never given back, so whenever the question
+/// is asked it is held or is taken later: the answer names its version, or
+/// its bound is at or below it.
+#[test]
+fn every_pin_is_among_the_pinned_versions_or_at_their_bound() {
+    model(|| {
+        let world = World::new();
+        let reader = thread::spawn({
+            let world = world.clone();
+            move || {
+                let pin = world.versions.pin();
+                let pinned = pin.version();
+                std::mem::forget(pin);
+                pinned
+            }
+        });
+        let asker = thread::spawn({
+            let world = world.clone();
+            move || {
+                let mut answer = Pinned::from_oldest(CommitVersion::EMPTY);
+                world.versions.pinned(&mut answer);
+                answer
+            }
+        });
+        world.commit();
+        let pinned = reader.join().expect("the thread ends");
+        let answer = asker.join().expect("the thread ends");
+        assert!(answer.holds(pinned), "a pin on {pinned} beside {answer:?}");
+        assert!(answer.oldest() <= pinned);
+        assert!(answer.from() <= world.versions.latest());
+        // What version 1 alone saw is unseen only if nothing is on it.
+        let unseen = !answer.sees(version(1), Some(version(2)));
+        assert!(!unseen || pinned == version(2));
     });
 }
 

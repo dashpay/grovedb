@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -25,7 +25,7 @@ use super::{
     sync::lock,
     *,
 };
-use crate::alloc::{Epoch, Pins};
+use crate::alloc::{Epoch, Pinned, Pins};
 
 const FRAME: usize = 64;
 
@@ -269,13 +269,18 @@ fn step_once(pool: &BufferPool, page: u32) {
     drop(step.replace(&current, blank).expect("nothing in the way"));
 }
 
-/// Pins and guards as a test sets them.
+/// Pins and guards as a test sets them. Made with [`Self::at`] it knows
+/// its oldest pin alone, as a keeper of pins that lists none does. Made
+/// with [`Self::on`] it lists every pin.
 #[derive(Debug, Default)]
 struct TestPins {
     oldest: AtomicU64,
     epoch: AtomicU64,
     oldest_guard: AtomicU64,
     asked: AtomicU64,
+    /// The pinned versions, where the pins are listed: `oldest` is then
+    /// the latest version, from which every later pin comes.
+    listed: Mutex<Option<Vec<u64>>>,
 }
 
 impl TestPins {
@@ -285,6 +290,19 @@ impl TestPins {
         pins.oldest.store(oldest, Ordering::SeqCst);
         pins.oldest_guard.store(u64::MAX, Ordering::SeqCst);
         pins
+    }
+
+    /// A pin on each version of `pinned`, the latest version `latest`, and
+    /// no operation running.
+    fn on(pinned: &[u64], latest: u64) -> Self {
+        let pins = Self::at(latest);
+        pins.set_pinned(pinned, latest);
+        pins
+    }
+
+    fn set_pinned(&self, pinned: &[u64], latest: u64) {
+        self.oldest.store(latest, Ordering::SeqCst);
+        *self.listed.lock().expect("the pins") = Some(pinned.to_vec());
     }
 
     fn set_oldest(&self, oldest: u64) {
@@ -305,7 +323,23 @@ impl TestPins {
 impl Pins for TestPins {
     fn oldest_pin(&self) -> CommitVersion {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        version(self.oldest.load(Ordering::SeqCst))
+        let latest = self.oldest.load(Ordering::SeqCst);
+        let listed = self.listed.lock().expect("the pins");
+        let pinned = listed.iter().flatten().copied().min();
+        version(pinned.map_or(latest, |pinned| pinned.min(latest)))
+    }
+
+    fn pinned(&self, pinned: &mut Pinned) {
+        let listed = self.listed.lock().expect("the pins").clone();
+        let Some(listed) = listed else {
+            pinned.reset(self.oldest_pin());
+            return;
+        };
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        pinned.reset(version(self.oldest.load(Ordering::SeqCst)));
+        for raw in listed {
+            pinned.add(version(raw));
+        }
     }
 
     fn next_epoch(&self) -> Epoch {
@@ -354,6 +388,10 @@ impl Rng {
 /// - A page version is unwritten, held or neither, and the lists of
 ///   unwritten and held page versions say the same as the frames.
 /// - A held page version is superseded.
+/// - The attached bytes that are counted for held page versions are those
+///   of the held frames in the table, and with a loose frame at most its
+///   bytes more: a held frame that was dropped is counted until its last
+///   pin goes.
 /// - Every frame beside the fixed ones is in use: it cannot be evicted.
 /// - Every fixed frame is in the table, on the free list, or loose.
 /// - What the pool reports as memory is the fixed part, the frames beside
@@ -362,6 +400,7 @@ impl Rng {
 fn check(pool: &BufferPool, loose: usize) {
     let mut unwritten = BTreeSet::new();
     let mut held = BTreeSet::new();
+    let mut held_with_values = Vec::new();
     let mut linked_fixed = 0;
     let mut overflow = 0;
     for bucket in pool.buckets.iter() {
@@ -397,6 +436,10 @@ fn check(pool: &BufferPool, loose: usize) {
                     if flags & flag::HELD != 0 {
                         assert_ne!(superseded, NO_VERSION, "{frame:?} is held and current");
                         assert!(held.insert((born, page)));
+                        // Pinned, and given back once no part of the
+                        // table is locked.
+                        let frozen = entry.freeze(&pool.arena);
+                        held_with_values.extend(frozen.map(|frozen| PageRef::new(pool, frozen)));
                     }
                 }
                 kind::PRIVATE => {
@@ -418,6 +461,24 @@ fn check(pool: &BufferPool, loose: usize) {
             }
         }
     }
+
+    let held_bytes: usize = held_with_values
+        .iter()
+        .map(crate::cache::flush::attached_len)
+        .sum();
+    drop(held_with_values);
+    match loose {
+        0 => assert_eq!(pool.held_bytes(), held_bytes, "the bytes of held versions"),
+        _ => assert!(
+            pool.held_bytes() >= held_bytes,
+            "the bytes of held versions"
+        ),
+    }
+    assert!(pool.held_bytes() <= pool.attached_bytes());
+    assert_eq!(
+        pool.pending_bytes(),
+        pool.attached_bytes() - pool.held_bytes()
+    );
 
     let lists = lock(&pool.turnover.unwritten);
     let listed: BTreeSet<(u64, u32)> = lists

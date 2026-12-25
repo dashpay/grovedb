@@ -10,7 +10,13 @@ use super::{
     pool::{evictable, published, BufferPool, Held},
     sync::lock,
 };
-use crate::alloc::Pins;
+use crate::alloc::{Pinned, Pins};
+
+/// The bytes of the values attached to `frame`.
+pub(super) fn attached_len(frame: &PageRef<'_>) -> usize {
+    let values = frame.attached_values().iter();
+    values.map(|value| value.bytes.len()).sum()
+}
 
 impl BufferPool {
     /// The oldest commit that bore a page version write-back still owes, if
@@ -115,6 +121,9 @@ impl BufferPool {
         }
         let kept = if hold { flag::HELD } else { 0 };
         header.set_flags((flags & !flag::UNWRITTEN) | kept);
+        if hold {
+            self.count_held(attached_len(frame));
+        }
         // Where this version is written (and not held for readers), at
         // most one version is listed: the one with the greatest birth
         // before this one's among those of the page that are in the pool
@@ -157,19 +166,25 @@ impl BufferPool {
     /// ([`PoolStats::releases`](super::PoolStats::releases)), which the
     /// number it returns does not count.
     ///
-    /// A held page version that was superseded at version *w* goes once no
-    /// version pin is below *w*, and once every operation that was running
-    /// when that was found has ended (`transactions.md` PN6, FL6). The pool
-    /// asks `pins` the three questions in their order, as the page id
-    /// allocator does, and never waits: a page version that does not pass
-    /// stays until a later call.
+    /// A held page version that was born at version *b* and superseded at
+    /// version *w* goes once no version pin can see it, and once every
+    /// operation that was running when that was found has ended
+    /// (`transactions.md` PN6, FL6). **No pin can see it** by the exact test
+    /// of PV3: *w* is published, and no pin is on a version from *b* to
+    /// before *w*. So a page version that was born after a snapshot was
+    /// taken, and superseded since, does not wait for that snapshot. The
+    /// pool asks `pins` for the pinned versions ([`Pins::pinned`]) where
+    /// the page id allocator asks for the oldest pin, then the other two
+    /// questions in their order, and never waits: a page version that does
+    /// not pass stays until a later call. With pins that answer with their
+    /// oldest alone, the test is the simple one: *w* is at or below it.
     ///
     /// A spent page version is one that is superseded and in a segment,
     /// of a page whose later version is in a segment too
     /// ([`Self::mark_written`]) or that was freed ([`Self::free`]). The
-    /// pool keeps it for no one but the readers on a version before the
-    /// one that superseded it, so a listed one is asked the same three
-    /// questions and then leaves its frame to the next page that needs
+    /// pool keeps it for no one but the readers that can see it, so a
+    /// listed one is put to the same test
+    /// and then leaves its frame to the next page that needs
     /// one, where it would otherwise wait for the clock, which cannot tell
     /// it from a page that is read. It is taken out as an eviction takes a
     /// frame out: only with no pin on it. One that has a pin at that
@@ -188,11 +203,16 @@ impl BufferPool {
             }
             std::mem::take(&mut unwritten.gone)
         };
-        let oldest = pins.oldest_pin().get();
+        let mut pinned = Pinned::from_oldest(CommitVersion::EMPTY);
+        pins.pinned(&mut pinned);
         let epoch = pins.next_epoch();
         let guard = pins.oldest_guard();
+        // The epoch of a version is the one that began once no pin was
+        // found to see it: that stays so, whatever a later answer names.
         let behind = |version: &mut Held| {
-            version.superseded <= oldest && *version.epoch.get_or_insert(epoch) <= guard
+            let unseen = CommitVersion::new(version.born)
+                .is_some_and(|born| !pinned.sees(born, CommitVersion::new(version.superseded)));
+            unseen && *version.epoch.get_or_insert(epoch) <= guard
         };
 
         gone.clear();

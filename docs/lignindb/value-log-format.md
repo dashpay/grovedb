@@ -442,9 +442,24 @@ for the latest version only. A snapshot pins an older one, in which a cell
 may hold a pointer that the latest version no longer has: the cell was
 deleted, given another value or moved since, or the cleaner moved its
 value. So a file that becomes empty while the latest commit version is *v*
-is deleted only when no snapshot pinned at a version before *v* is left. A
-checkpoint holds its own hard link to the file (TXN-06) and keeps the file
-for itself.
+is deleted only when no snapshot is left that can reach it: one pinned at
+a version before *v*, and not before *b*, the version that bore the oldest
+page version which ever held a pointer into the file. A page version takes
+a pointer over from the one before it, so no page version born before *b*
+holds one, and a snapshot pinned before *b* reads none. This is the exact
+test of PV3 (`transactions.md`) for the file as a whole: a file that was
+filled and emptied between two pinned versions goes while both are held.
+
+The store learns *b* from whoever counts a pointer into the file (O6): a
+commit says its own version, and a page step the version that bore the
+page version it replaces. It keeps *b* in memory and in no file. A file
+that was counted a pointer with no version said, and every file that an
+earlier session left with live values, is taken to be as old as a file can
+be: it waits for every snapshot pinned before *v*. No snapshot outlives a
+session, so nothing is lost by that.
+
+A checkpoint holds its own hard link to the file (TXN-06) and keeps the
+file for itself.
 
 **O9. Cleaning a file** is then:
 
@@ -590,7 +605,7 @@ All of this is in `lignin-format::value_log`. Run the tests with
 | F6, P7: the pending form | `FileId::RESERVED`, `PendingValue`, `ValuePlace` | `ids::tests::file_id::the_last_number_is_reserved_and_names_no_file`: no `FileId` has it, a field with it is `ReservedFileId`, and counting on from `FileId::MAX` gives no id. `a_pending_value_is_a_place_that_names_no_file`: golden bytes; `ValuePointer::decode` rejects them; an id of zero and a length of zero are rejected, the id first; every id with one bit set is an id. `a_value_place_decodes_only_from_the_bytes_it_encodes_to`: 30,000 random places, each rejected with its error or encoding back to its bytes, and agreeing with `ValuePointer::decode` for every file id but the reserved one. The decoders of the manifest, the page-table checkpoint and the file header reject the reserved id where a file is meant (their own tests). In `lignin-store`: the three allocators run out at `FileId::MAX`, and the name the reserved number would give parses to no id. |
 | O1 to O5: the back pointer finds the owner | `ValueRecord::owner`, `scan`, `ValuePointer::find_in_flat_leaf` | `the_back_pointer_is_enough_to_find_the_owning_cell`: 6,000 random inserts, overwrites, deletes and moves between pages, over tree pages (a model whose slots change on every write) and flat leaves (real FMT-04 images, rebuilt on every write), with page ids reused. A cleaner that sees only a file's bytes, and looks only in the page each back pointer names, finds every cell that points into the file, moves its value, and leaves every logical value unchanged. |
 | O4, O6, O10: the stale case | the same, and `ValuePointer::read` | `a_cell_carried_to_another_page_without_its_value_is_never_dropped`: a cell is moved between pages of each kind without its value. The back pointer misses, the reader gets `WrongOwner`, the cleaner finds fewer owners than the count and keeps the file, and the value's bytes are still there. Appending the value again repairs it, and the file can then be deleted. |
-| O8: snapshots | the same | `a_cleaned_file_outlives_the_snapshots_that_can_reach_it`: a snapshot is taken, then one cell is moved to another page, one overwritten and one deleted, and the cleaner empties the file. The file stays while the snapshot is open and every value reads through it; a snapshot taken after the file became empty does not keep it. |
+| O8: snapshots | the same | `a_cleaned_file_outlives_the_snapshots_that_can_reach_it`: a snapshot is taken, then one cell is moved to another page, one overwritten and one deleted, and the cleaner empties the file. The file stays while the snapshot is open and every value reads through it; a snapshot taken after the file became empty does not keep it. In `values::tests::counts`: `a_file_that_was_filled_and_emptied_between_two_pins_goes_while_both_are_held`, with a pin on each version between the two, which keeps it; `a_file_that_was_told_no_version_waits_for_every_pin_below_its_emptying`; `a_file_that_is_counted_again_keeps_the_oldest_version_it_was_told`. In `values::tests::crash`: a script with two snapshots, a file that is filled and emptied between them and deleted with both held, and one that both read and that waits for the second of them, crashed at each of its 92 crash points, every state of each (1,492 plans, 382 distinct states). The drawn workload of `values::tests::clean` reads every pinned version after every step, and 271 of the files it drops had become empty above a pin that was held. |
 | B10 | `ValueLogError` | Arbitrary bytes and damaged files are rejected or decode to values that encode back to the same bytes; every error's message. |
 
 The golden bytes were computed with an independent bit-at-a-time CRC-32C,

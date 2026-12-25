@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-use lignin_store::alloc::{Epoch, Pins};
+use lignin_store::alloc::{Epoch, Pinned, Pins};
 
 use super::*;
 use crate::snapshot::slots::Slots;
@@ -97,6 +97,64 @@ fn the_oldest_pin_is_the_lowest_pinned_version_or_the_latest() {
     assert_eq!(versions.oldest_pin(), version(3));
     drop(third);
     assert_eq!(versions.oldest_pin(), version(4));
+}
+
+#[test]
+fn the_pinned_versions_are_those_below_the_latest_which_bounds_the_rest() {
+    let versions = published(1);
+    let mut answer = Pinned::from_oldest(CommitVersion::EMPTY);
+    versions.pinned(&mut answer);
+    assert_eq!(answer, Pinned::from_oldest(version(1)));
+
+    let first = versions.pin();
+    versions.publish(version(2)).expect("the next version");
+    versions.publish(version(3)).expect("the next version");
+    let second = versions.pin();
+    let twin = versions.pin();
+    versions.publish(version(4)).expect("the next version");
+    versions.publish(version(5)).expect("the next version");
+    let latest = versions.pin();
+    assert_eq!(latest.version(), version(5));
+
+    // A pin on the latest version is covered by the bound, and two pins
+    // on one version are one version.
+    versions.pinned(&mut answer);
+    assert_eq!(answer.below(), [version(1), version(3)]);
+    assert_eq!(answer.from(), version(5));
+    assert_eq!(answer.oldest(), versions.oldest_pin());
+    // What only version 2 saw, and what only version 4 saw, no pin sees.
+    assert!(!answer.sees(version(2), Some(version(3))));
+    assert!(!answer.sees(version(4), Some(version(5))));
+    assert!(answer.sees(version(1), Some(version(2))));
+    assert!(answer.sees(version(3), Some(version(4))));
+    assert!(answer.sees(version(5), None));
+
+    drop(first);
+    versions.pinned(&mut answer);
+    assert_eq!(answer.below(), [version(3)]);
+    drop(second);
+    versions.pinned(&mut answer);
+    assert_eq!(answer.below(), [version(3)]);
+    assert_eq!(answer.oldest(), versions.oldest_pin());
+    drop(twin);
+    drop(latest);
+    versions.pinned(&mut answer);
+    assert_eq!(answer, Pinned::from_oldest(version(5)));
+}
+
+/// A pin in a chunk that was linked behind the first is listed like any
+/// other, and the announcements that hold nothing back are not.
+#[test]
+fn the_pinned_versions_include_a_pin_behind_the_first_chunk() {
+    let versions = published(2);
+    versions.fill_first_chunk_of_pins();
+    let pin = versions.pin();
+    versions.publish(version(3)).expect("the next version");
+
+    let mut answer = Pinned::from_oldest(CommitVersion::EMPTY);
+    versions.pinned(&mut answer);
+    assert_eq!(answer.below(), [pin.version()]);
+    assert_eq!((pin.version(), answer.from()), (version(2), version(3)));
 }
 
 #[test]

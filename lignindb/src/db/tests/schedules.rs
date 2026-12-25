@@ -119,7 +119,7 @@ use lignin_io::{
     DirEntry, OpenMode, Vfs, VfsFile, VfsLock,
 };
 use lignin_store::{
-    alloc::{Epoch, Pins},
+    alloc::{Epoch, Pinned, Pins},
     cleaner::{BothOwners, Cleaner, CleanerConfig, CleanerState, ValuePass},
     flush::{Published, Stores, WriteBack},
     values::{Cleaned, OwnersError},
@@ -428,6 +428,12 @@ impl Pins for Asked<'_> {
     fn oldest_pin(&self) -> CommitVersion {
         self.gate.point("the oldest pin");
         self.versions.oldest_pin()
+    }
+
+    fn pinned(&self, pinned: &mut Pinned) {
+        // Asked in the place of the oldest pin, and the same point.
+        self.gate.point("the oldest pin");
+        self.versions.pinned(pinned);
     }
 
     fn next_epoch(&self) -> Epoch {

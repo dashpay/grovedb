@@ -54,8 +54,11 @@ fn a_segment_that_nothing_points_into_is_deleted() {
 }
 
 /// A segment that waits for a running operation takes the room of the
-/// copies as one that waits for a table checkpoint does: while it waits,
-/// no more is moved than may wait at once.
+/// copies as one that waits for a table checkpoint does, by the bytes that
+/// were moved out of it. Here the copies that wait come to no more than
+/// the room, or than what lived in the largest segment; a segment is left
+/// whose live bytes do not fit beside them; and the passes move nothing
+/// until the operation ends.
 #[test]
 fn what_waits_for_an_operation_counts_against_the_room_for_copies() {
     let db = churned(13);
@@ -74,7 +77,7 @@ fn what_waits_for_an_operation_counts_against_the_room_for_copies() {
     });
     let cleaner = Cleaner::new(db.wb(), &state);
     let before = cleaner.space().expect("the space");
-    let largest = (before.segments.iter().map(|segment| segment.block_bytes))
+    let largest = (before.segments.iter().map(|segment| segment.live_bytes))
         .max()
         .expect("a segment");
     assert_eq!(before.retired_bytes(), 0);
@@ -86,16 +89,27 @@ fn what_waits_for_an_operation_counts_against_the_room_for_copies() {
     assert_eq!(done.dropped, 0, "an operation is still running");
     let waiting = cleaner.space().expect("the space");
     let room = (waiting.block_bytes() / 10).max(largest);
+    let copies = copies_waiting(&state);
     assert!(
-        waiting.retired_bytes() <= room,
-        "{} bytes wait, and there is room for {room}",
-        waiting.retired_bytes()
+        0 < copies && copies <= room,
+        "copies of {copies} bytes wait, and there is room for {room}"
     );
-    // There was more to move: what is dead is not all in what waits.
-    assert!(
-        waiting.dead_bytes() > 2 * waiting.retired_bytes(),
-        "{waiting:?}"
-    );
+    // What waits is counted by its copies: the segments hold more bytes
+    // than that, the dead ones that they held before they were emptied.
+    assert!(waiting.retired_bytes() > copies, "{waiting:?}");
+    // There was more to move: a segment that does not wait holds dead
+    // bytes beside live ones, and its live bytes do not fit.
+    let left = |segment: &&SegmentSpace| {
+        !segment.retired
+            && !segment.has_writer
+            && segment.live_blocks != 0
+            && segment.dead_bytes() != 0
+    };
+    let least = (waiting.segments.iter().filter(left))
+        .map(|segment| segment.live_bytes)
+        .min()
+        .unwrap_or_else(|| panic!("nothing is left to move: {waiting:?}"));
+    assert!(copies + least > waiting.block_bytes() / 10, "{waiting:?}");
     for _ in 0..3 {
         let pass = cleaner.pass().expect("a pass");
         assert_eq!((pass.blocks_moved, pass.dropped), (0, 0), "{pass:?}");
@@ -114,13 +128,15 @@ fn what_waits_for_an_operation_counts_against_the_room_for_copies() {
 }
 
 /// A table checkpoint that is put off, because a write transaction holds
-/// a page that has to be in it, sets nothing free. What waits keeps its
-/// room: the segment that is most worth moving does not fit beside it,
-/// and one that fits is moved all the same, so that no more waits to be
-/// deleted than may. Once the transaction has ended a checkpoint is
-/// taken, and what waited goes.
+/// a page that has to be in it, sets nothing free, and what waits keeps
+/// its room. The segment that is most worth moving is large and nearly
+/// all dead: its length does not fit beside what waits, and what lives in
+/// it does. It is charged what lives in it, so it is chosen first and
+/// emptied, and the copies that wait then fit in the room, though the
+/// segments that wait hold more bytes than that. Once the transaction has
+/// ended a checkpoint is taken, and what waited goes.
 #[test]
-fn a_checkpoint_that_is_put_off_leaves_the_room_to_a_segment_that_fits() {
+fn a_checkpoint_that_is_put_off_leaves_the_room_to_a_segment_that_is_nearly_dead() {
     use std::collections::BTreeSet;
 
     use crate::{cleaner::clean::victims, flush::tests::crash::free};
@@ -161,49 +177,63 @@ fn a_checkpoint_that_is_put_off_leaves_the_room_to_a_segment_that_fits() {
     db.wb().pass().expect("a pass");
     sweep();
 
-    // A room in which that segment, the one most worth moving, does not
-    // fit beside the one that waits, and a smaller one does.
+    // A room in which the length of that segment, the one most worth
+    // moving, does not fit beside the one that waits, and what lives in
+    // it does.
     let space = Cleaner::new(db.wb(), &first).space().expect("the space");
     let waits: BTreeSet<FileId> = (space.segments.iter())
         .filter(|segment| segment.retired)
         .map(|segment| segment.file)
         .collect();
-    let (waiting, none) = (space.retired_bytes(), BTreeSet::new());
+    let (waiting, none) = (copies_waiting(&first), BTreeSet::new());
     assert!(waits.len() == 1 && waiting > 0, "{space:?}");
-    let choice = |room: u8, waiting| victims(&space, &waits, &none, &with_room(room), waiting);
+    let begun = BTreeMap::new();
+    let choice =
+        |room: u8, waiting| victims(&space, &waits, &none, &begun, &with_room(room), waiting);
     let best = choice(100, 0).segments[0];
+    let large = *space.segment(best).expect("a segment");
     assert!(
-        space.segment(best).expect("a segment").block_bytes > 3000,
+        large.block_bytes > 3000 && large.live_bytes * 10 < large.block_bytes,
         "the best is {best}:{}",
         describe(&db, &space)
     );
-    let (room, chosen) = (1..100u8)
-        .map(|room| (room, choice(room, waiting)))
-        .find(|(_, chosen)| chosen.no_room && !chosen.segments.is_empty())
-        .unwrap_or_else(|| panic!("no room for a smaller segment alone: {space:?}"));
-    assert!(!chosen.segments.contains(&best));
+    let fits = |bytes: u64, room: u8| bytes * 100 <= space.block_bytes() * u64::from(room);
+    let room = (1..100u8)
+        .find(|room| fits(waiting + large.live_bytes, *room))
+        .expect("a room for what lives in it");
+    assert!(
+        !fits(space.retired_bytes() + large.block_bytes, room),
+        "its length fits too, in a room of {room}: {space:?}"
+    );
+    let chosen = choice(room, waiting);
+    assert!(chosen.segments[0] == best && !chosen.no_room, "{chosen:?}");
 
+    // A cleaner with that room goes on with what waits.
     let state = CleanerState::new(with_room(room));
+    hand_over_waiting(&first, &state);
+    assert_eq!(copies_waiting(&state), waiting);
     let cleaner = Cleaner::new(db.wb(), &state);
     let pass = cleaner.pass().expect("a pass");
     assert!(matches!(pass.checkpoint, Some(Checkpointed::PutOff { .. })));
     assert!(pass.blocks_moved > 0 && pass.dropped == 0, "{pass:?}");
     let after = cleaner.space().expect("the space");
     let is_retired = |file: &FileId| after.segment(*file).is_some_and(|segment| segment.retired);
-    assert!(chosen.segments.iter().all(is_retired), "{after:?}");
-    assert!(!is_retired(&best), "{after:?}");
+    assert!(is_retired(&best), "{after:?}");
+    let copies = copies_waiting(&state);
     assert!(
-        after.retired_bytes() * 100 <= after.block_bytes() * u64::from(room),
-        "{} bytes wait, of {}",
-        after.retired_bytes(),
+        copies >= waiting + large.live_bytes && fits(copies, room),
+        "copies of {copies} bytes wait, of {} bytes of blocks",
         after.block_bytes()
     );
+    // More bytes wait than the room is for: beside the blocks that were
+    // copied, what was dead in the segments before.
+    assert!(!fits(after.retired_bytes(), room), "{after:?}");
 
     txn.roll_back();
     db.wb().pass().expect("a pass");
     crate::flush::tests::installed(db.wb().checkpoint().expect("a checkpoint"));
     let rest = settle(&cleaner);
-    assert!(rest.dropped > chosen.segments.len(), "{rest:?}");
+    assert!(rest.dropped >= 2, "{rest:?}");
     assert_eq!(cleaner.space().expect("the space").retired_bytes(), 0);
     db.check_cold();
 }

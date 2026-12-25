@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use lignin_format::{manifest::FileState, CommitVersion, FileId};
 
-use crate::table::{Link, LinkKind};
+use crate::{
+    alloc::Pinned,
+    table::{trim_plan, Link},
+};
 
 /// What one segment holds, as one read of the page table found it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +31,10 @@ pub struct SegmentSpace {
     /// How many such blocks there are.
     pub live_blocks: u64,
     /// Those of the live bytes that a version pin alone keeps: their links
-    /// would be trimmed if the oldest pinned version were the latest one.
+    /// would be trimmed if nothing were pinned, and are not trimmed while
+    /// the pins are as they are (`page-table.md` T11). They are the blocks
+    /// of the page versions that a pin can see and that a reader of the
+    /// latest version is not given.
     pub pinned_bytes: u64,
     /// Whether the page table points into the segment no more and it only
     /// waits to be deleted: for every operation that was running when that
@@ -51,9 +57,9 @@ impl SegmentSpace {
 ///
 /// **A block is live while a link of the page table points to it**, and
 /// dead otherwise (`transactions.md` CL1). The table keeps the link of a
-/// block for as long as a reader at the oldest pinned version or later can
-/// be given the block, so a version pin keeps blocks live, and
-/// [`Self::pinned_bytes`] says how many.
+/// block for as long as a reader on a pinned version or on the latest one
+/// can be given the block, so a version pin keeps the blocks of the page
+/// versions it can see live, and [`Self::pinned_bytes`] says how many.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Space {
     /// The segments, in the order of their ids.
@@ -163,43 +169,41 @@ pub(super) fn is_at_least(part: u64, whole: u64, percent: u8) -> bool {
     part != 0 && u128::from(part) * 100 >= u128::from(whole) * u128::from(percent)
 }
 
-/// How many links of `chain`, from the oldest, a trim at `oldest` removes
-/// (`page-table.md` T11): the links before the newest base image at or
-/// below `oldest`, or, if a free link is newer than that image and at or
-/// below `oldest`, that free link and every link before it.
-pub(super) fn trimmable(chain: &[Link], oldest: CommitVersion) -> usize {
-    let found = chain
-        .iter()
-        .rposition(|link| link.version <= oldest && !matches!(link.kind, LinkKind::Delta(_)));
-    match found {
-        Some(at) if chain[at].kind == LinkKind::Free => at + 1,
-        Some(at) => at,
-        None => 0,
-    }
-}
-
 /// The blocks that links point to, by segment, as a read of the page table
 /// adds them up.
 #[derive(Debug, Default)]
 pub(super) struct Live {
     segments: BTreeMap<FileId, (u64, u64, u64)>,
+    /// Which links of the chain in hand a trim removes now, and which it
+    /// would remove with nothing pinned.
+    goes: Vec<bool>,
+    unpinned: Vec<bool>,
 }
 
 impl Live {
     /// Counts the links of `chain`, the whole chain of one page, oldest
-    /// first. `oldest` and `latest` are the oldest pinned version and the
-    /// latest one.
-    pub(super) fn chain(&mut self, chain: &[Link], oldest: CommitVersion, latest: CommitVersion) {
-        let kept_by_pin = trimmable(chain, oldest)..trimmable(chain, latest.max(oldest));
+    /// first. `pinned` is the versions that pins are on, and `latest` the
+    /// latest version. A link is kept by a pin alone if a trim removes it
+    /// once nothing is pinned and does not remove it now
+    /// (`page-table.md` T11).
+    pub(super) fn chain(&mut self, chain: &[Link], pinned: &Pinned, latest: CommitVersion) {
+        let bound = latest.max(pinned.from());
+        // With one link, or with no pin below the latest version, a pin
+        // keeps nothing that a trim with none removes.
+        let pins = chain.len() > 1 && (!pinned.below().is_empty() || pinned.from() < bound);
+        if pins {
+            trim_plan(chain, pinned, &mut self.goes);
+            trim_plan(chain, &Pinned::from_oldest(bound), &mut self.unpinned);
+        }
         for (at, link) in chain.iter().enumerate() {
             let Some(location) = link.location() else {
                 continue;
             };
-            let (bytes, blocks, pinned) = self.segments.entry(location.file).or_default();
+            let (bytes, blocks, kept) = self.segments.entry(location.file).or_default();
             *bytes += u64::from(location.len);
             *blocks += 1;
-            if kept_by_pin.contains(&at) {
-                *pinned += u64::from(location.len);
+            if pins && self.unpinned[at] && !self.goes[at] {
+                *kept += u64::from(location.len);
             }
         }
     }

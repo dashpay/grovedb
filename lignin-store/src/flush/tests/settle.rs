@@ -231,7 +231,9 @@ fn a_settling_tells_the_value_store_though_a_segment_was_not_deleted() {
     assert_eq!(db.live_values(), 0);
     assert!(db.wb().close_value_file(file).expect("the file is closed"));
     db.wb().sync_log().expect("the log is durable");
-    let retired = db.values.retire(db.versions.oldest_pin());
+    let mut pinned = Pinned::from_oldest(db.versions.oldest_pin());
+    db.versions.pinned(&mut pinned);
+    let retired = db.values.retire(&pinned);
     let dropped = db.values.drop_empty(retired).expect("the file is dropped");
     assert_eq!(dropped, [file]);
     let values = |db: &Db| unnamed_on_disk(db, FileNames::VALUE_LOG, FileKind::ValueLog);
