@@ -2358,10 +2358,19 @@ impl Known {
     ///   block, it wrote in a block that is gone.
     /// - An operation that commits by itself (a conversion in a
     ///   transaction of its own, [`Op::commits_by_itself`]) is no write
-    ///   of the block: it writes into the committed state beside it,
-    ///   and carries its new hash up through a node of every tree above
-    ///   the one it writes. Whatever it is answered, it forgets every
-    ///   record, also those of the last commit.
+    ///   of the block: it writes into the committed state beside it.
+    ///   A conversion writes the nodes of the tree it converts, which
+    ///   Merk reaches by the links from the tree's root and not by the
+    ///   records under its prefix, the element of that tree, and with
+    ///   its new hash a node of every tree above
+    ///   (`GroveDb::convert_to_big_sum_tree`); what it writes of the
+    ///   secondaries of an indexed tree is no node record of the kind
+    ///   the case keeps. Whatever it is answered, it forgets the
+    ///   records of the tree it converts and of every tree on the way
+    ///   from the root to that one, and no other: among the records,
+    ///   among those of the last commit, and among those kept at each
+    ///   savepoint and at each undo scope. The block's transaction is
+    ///   left as it is, so its savepoints and its undo scopes stay.
     /// - A savepoint that the reference set keeps the records as they
     ///   are then. A rollback to a savepoint that the reference took
     ///   returns the case to the records kept at the newest savepoint,
@@ -2372,10 +2381,9 @@ impl Known {
     ///   One that it refused, as GroveDB refuses one where no savepoint
     ///   is set, changes nothing in the block and forgets no record, but
     ///   every savepoint the case knows of. A rollback of the block, an
-    ///   abandoned block, a
-    ///   commit, an operation that commits by itself and a refused
-    ///   commit end every savepoint of the block; a later rollback of
-    ///   the block still returns the records of the last commit.
+    ///   abandoned block, a commit and a refused commit end every
+    ///   savepoint of the block; a later rollback of the block still
+    ///   returns the records of the last commit.
     /// - A commit that both engines refused for the undo scopes of its
     ///   transaction, one still open or the transaction poisoned
     ///   ([`Answer::RefusedForItsUndo`]), returns the case to the
@@ -2426,10 +2434,19 @@ impl Known {
             }
         }
         if op.commits_by_itself() {
-            self.left_records.clear();
-            self.left_at_commit.clear();
-            self.left_at_savepoints.clear();
-            self.left_at_scopes.clear();
+            let converted = match op {
+                Op::Write(Write::ConvertToBigSumTree { path, key, .. }) => Some(joined(path, key)),
+                _ => None,
+            };
+            let written = |(subtree, _): &NodeKey| {
+                (converted.as_ref()).is_none_or(|tree| tree.starts_with(subtree))
+            };
+            self.left_records.retain(|record| !written(record));
+            self.left_at_commit.retain(|record| !written(record));
+            let at_marks = self.left_at_savepoints.iter_mut();
+            for kept in at_marks.chain(&mut self.left_at_scopes) {
+                kept.retain(|record| !written(record));
+            }
             return;
         }
         match op {
@@ -6147,7 +6164,10 @@ mod tests {
     /// the last commit as a rollback does; a rollback
     /// to a savepoint where the case knows of none forgets every
     /// record, and a rollback of the block after it returns those of
-    /// the last commit. A drain forgets,
+    /// the last commit. A conversion that commits by itself forgets,
+    /// also for a rollback after it and whatever it was answered, the
+    /// records of the tree it converts and of every tree above that
+    /// one, and no other. A drain forgets,
     /// also for a rollback after it, the records at or below a path at
     /// which the case came to a flat drop, whatever that was answered,
     /// and no other.
@@ -6274,35 +6294,61 @@ mod tests {
             assert_eq!(left(&known), alone, "{end:?}");
         }
 
-        // An operation that commits by itself forgets every record,
-        // also for a rollback after it, whatever it was answered.
-        let by_itself = |own_transaction: bool| {
+        // A conversion that commits by itself writes the nodes of the
+        // tree it converts and a node of every tree above that one. It
+        // forgets the records of those trees, also among those of the
+        // last commit and whatever it was answered, and no other: the
+        // record of a tree beside them, above none of which the
+        // converted tree is, stays, and so does that of a tree below
+        // the converted one.
+        let converts = |tree: &[&[u8]], own_transaction: bool| {
+            let (key, above) = tree.split_last().expect("a key");
             Op::Write(Write::ConvertToBigSumTree {
-                path: path(&[b"q"]),
-                key: b"elsewhere".to_vec(),
+                path: path(above),
+                key: key.to_vec(),
                 own_transaction,
             })
         };
+        let of_u = vec![of_the_block.clone()];
+        let none: Vec<NodeKey> = Vec::new();
+        // The converted tree, what is left of the two records, and what
+        // a rollback of the block then returns.
+        type Conversion<'a> = (&'a [&'a [u8]], &'a [NodeKey], &'a [NodeKey]);
+        let conversions: [Conversion<'_>; 7] = [
+            (&[b"q", b"elsewhere"], &both, &alone),
+            (&[b"p", b"v"], &both, &alone),
+            (&[b"p"], &both, &alone),
+            (&[b"p", b"t"], &of_u, &none),
+            (&[b"p", b"t", b"s"], &of_u, &none),
+            (&[b"p", b"t", b"s", b"deep"], &of_u, &none),
+            (&[b"p", b"u", b"s"], &alone, &alone),
+        ];
         for (taken, root_changed) in [(true, true), (true, false), (false, false)] {
-            let mut known = committed();
-            known.left_records(vec![of_the_block.clone()]);
-            known.forgets(
-                &by_itself(true),
-                Answer::of_the_reference(taken),
-                root_changed,
-            );
-            assert!(left(&known).is_empty());
-            for end in [&rollback, &abandon, &Op::Commit] {
+            for (tree, stay, at_the_commit) in conversions {
+                let mut known = committed();
+                known.left_records(vec![of_the_block.clone()]);
+                known.forgets(
+                    &converts(tree, true),
+                    Answer::of_the_reference(taken),
+                    root_changed,
+                );
+                assert_eq!(left(&known), stay, "{tree:?}");
+                for end in [&rollback, &abandon] {
+                    let mut ended = known.clone();
+                    ended.forgets(end, Answer::Taken, false);
+                    assert_eq!(left(&ended), at_the_commit, "{tree:?} {end:?}");
+                }
                 let mut ended = known.clone();
-                ended.forgets(end, Answer::Taken, false);
-                assert!(left(&ended).is_empty(), "{end:?}");
+                ended.forgets(&Op::Commit, Answer::Taken, false);
+                ended.forgets(&rollback, Answer::Taken, false);
+                assert_eq!(left(&ended), stay, "{tree:?}");
             }
             // The same conversion in the block's transaction is a write
             // of the block, and forgets what is at or below its subtree.
             let mut known = committed();
             known.left_records(vec![of_the_block.clone()]);
             known.forgets(
-                &by_itself(false),
+                &converts(&[b"q", b"elsewhere"], false),
                 Answer::of_the_reference(taken),
                 root_changed,
             );
@@ -6376,9 +6422,12 @@ mod tests {
     /// the reference refused keeps the records as they are; one that it
     /// took where the case knows of no savepoint forgets them. A refused
     /// rollback and every end of the block (a commit taken or refused, a
-    /// rollback, an abandoned block, an operation that commits by
-    /// itself) forget the savepoints, and a savepoint that the reference
-    /// refused is none. A drain forgets, at each savepoint too, the
+    /// rollback, an abandoned block) forget the savepoints, and a
+    /// savepoint that the reference refused is none. A conversion that
+    /// commits by itself is no end of the block: the savepoints and the
+    /// undo scopes stay, each without the records of the tree it
+    /// converts and of every tree above that one. A drain forgets, at
+    /// each savepoint too, the
     /// records at or below a path at which the case came to a flat drop.
     #[test]
     fn a_rollback_to_a_savepoint_returns_the_records_a_plain_delete_left_to_those_it_kept() {
@@ -6453,18 +6502,48 @@ mod tests {
         known.forgets(&back, Answer::Taken, false);
         assert_eq!(left(&known), std::slice::from_ref(&first));
 
+        // A conversion that commits by itself ends no savepoint and no
+        // undo scope: a rollback to either returns the records kept
+        // there, less those of the tree it converts and of every tree
+        // above that one.
+        let converts = |tree: &[&[u8]]| {
+            let (key, above) = tree.split_last().expect("a key");
+            Op::Write(Write::ConvertToBigSumTree {
+                path: path(above),
+                key: key.to_vec(),
+                own_transaction: true,
+            })
+        };
+        let begin = Op::Transaction(TransactionOp::BeginUndoScope);
+        let undo = Op::Transaction(TransactionOp::RollbackUndoScope);
+        let both = [first.clone(), second.clone()];
+        let stay: [(&[&[u8]], &[NodeKey]); 3] = [
+            (&[b"q", b"elsewhere"], &both),
+            (&[b"p", b"t", b"s"], std::slice::from_ref(&second)),
+            (&[b"p", b"u"], std::slice::from_ref(&first)),
+        ];
+        for (mark, back_to_it) in [(&set, &back), (&begin, &undo)] {
+            for (tree, kept) in stay {
+                for taken in [true, false] {
+                    let mut known = known_with(both.to_vec());
+                    known.forgets(mark, Answer::Taken, false);
+                    known.forgets(&insert_at(&first), Answer::Taken, true);
+                    known.forgets(&insert_at(&second), Answer::Taken, true);
+                    assert!(left(&known).is_empty());
+                    known.forgets(&converts(tree), Answer::of_the_reference(taken), taken);
+                    assert!(left(&known).is_empty());
+                    known.forgets(back_to_it, Answer::Taken, false);
+                    assert_eq!(left(&known), kept, "{tree:?} {mark:?}");
+                }
+            }
+        }
+
         // Every end of the block ends its savepoints.
-        let by_itself = Op::Write(Write::ConvertToBigSumTree {
-            path: path(&[b"q"]),
-            key: b"elsewhere".to_vec(),
-            own_transaction: true,
-        });
         for (end, taken) in [
             (Op::Commit, true),
             (Op::Commit, false),
             (Op::Transaction(TransactionOp::Rollback), true),
             (Op::Transaction(TransactionOp::Abandon), true),
-            (by_itself, true),
         ] {
             let mut known = known_with(vec![first.clone()]);
             known.forgets(&set, Answer::Taken, false);
