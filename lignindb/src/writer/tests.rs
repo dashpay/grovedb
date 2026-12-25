@@ -48,7 +48,7 @@ impl Pages {
     fn cell(&mut self, slot: u16, key: &[u8], value: &[u8], left: Option<(u16, &[u8])>) {
         let at = cell(slot);
         let left = left.map(|(slot, key)| Link {
-            child: of_cell(cell(slot).address()).unwrap(),
+            child: of_cell(cell(slot).address()),
             hint: Some(cell(slot)),
             key: Key::new(key),
             side: side(1),

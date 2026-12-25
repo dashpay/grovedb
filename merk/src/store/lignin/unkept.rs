@@ -66,7 +66,7 @@ fn record_of(key: &[u8], node: &StoredParts) -> Result<Record, String> {
         let child = hint.and_then(|hint| of_cell(hint.address()));
         let key = link.key.as_deref();
         Ok(Some(Link {
-            child: child.ok_or("a link of a page was read with no place of its child")?,
+            child: Some(child.ok_or("a link of a page was read with no place of its child")?),
             hint,
             key: Key::new(key.ok_or("a link of a page was read with no key of its child")?),
             side: Side {
@@ -168,9 +168,12 @@ impl<'s> LigninUnkept<'s> {
             let Some(link) = link else {
                 return Ok(None);
             };
-            let location = match link.hint {
-                Some(hint) => hint,
-                None => no_cell(link.child)?,
+            // A link that names its child by the key alone has no place
+            // of it: the child is looked for by its key.
+            let location = match (link.hint, link.child) {
+                (Some(hint), _) => Some(hint),
+                (None, Some(child)) => Some(no_cell(child)?),
+                (None, None) => None,
             };
             Ok(Some(StoredLink {
                 hash: link.side.hash,
@@ -178,7 +181,7 @@ impl<'s> LigninUnkept<'s> {
                 key_len: link.key.len() as u8,
                 key: Some(link.key.to_vec()),
                 aggregate: decode_aggregate(&link.side.aggregate)?,
-                location: Some(Location::at(location)),
+                location: location.map(Location::at),
             }))
         };
         let value = match (with_value, &record.value) {
@@ -289,6 +292,21 @@ impl<'s> LigninUnkept<'s> {
         with_value: bool,
     ) -> Result<Option<StoredNode>, Error> {
         let of = Subtree::new(*subtree);
+        // A transaction that a commit has met reads by record key, its
+        // own newest write of the key first.
+        match self.txn.wrote(of, key) {
+            Some(None) => return Ok(None),
+            Some(Some(identity)) => {
+                let Some(Entry::Record(record) | Entry::Hashes(record)) = self.txn.node(identity)
+                else {
+                    return Err(refused("a written node has no record"));
+                };
+                return self
+                    .stored(subtree, identity, &record, with_value)
+                    .map(Some);
+            }
+            None => {}
+        }
         if let Some(hint) = hint
             && let Some(found) = self.by_handle(subtree, key, hint.handle(), with_value)?
         {

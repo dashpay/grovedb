@@ -89,12 +89,26 @@ pub enum Committed {
     Published(u64),
 }
 
-/// When a record key was first written, and whether a commit outside the
-/// transaction wrote it after that.
+/// What a transaction holds of a record key it wrote: when it first wrote
+/// the key, whether a commit outside it wrote the key after that, and its
+/// own newest write of the key.
 #[derive(Debug, Clone, Copy)]
 struct Dated {
     first: u64,
     met: bool,
+    newest: Held,
+}
+
+/// The newest write of a record key by a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// A node, which the transaction holds an entry of under this
+    /// identity.
+    Node(Identity),
+    /// The removal of the node under the key.
+    Removed,
+    /// A flat record, put or removed.
+    Flat,
 }
 
 /// What a write changed, for the rewind that takes it back.
@@ -105,6 +119,8 @@ enum Undo {
     Note(Generation, Key, Option<Option<Identity>>),
     /// A record key that it had not written before.
     Date(Unit, Key),
+    /// What its newest write of a record key was before.
+    Held(Unit, Key, Held),
     /// What it held of a flat record before.
     Flat((Unit, Box<[u8]>), Option<Option<Arc<[u8]>>>),
 }
@@ -165,29 +181,47 @@ impl State {
     }
 
     /// Notes that the transaction wrote each of `keys` in an operation
-    /// that read the version `version`. The keys of one unit come
+    /// that read the version `version`, each with the write that is its
+    /// newest of the key from here on. The keys of one unit come
     /// together, so a unit is looked for once.
-    fn date(&mut self, keys: &[(Unit, Key)], version: u64) {
+    fn date(&mut self, keys: &[(Unit, Key, Held)], version: u64) {
         let marked = self.marked();
         let mut at = 0;
         while at < keys.len() {
             let unit = keys[at].0;
-            let same = |(other, _): &&(Unit, Key)| *other == unit;
+            let same = |(other, ..): &&(Unit, Key, Held)| *other == unit;
             let run = keys[at..].iter().take_while(same).count();
             let dated = self.keys.entry(unit).or_default();
-            for (_, key) in &keys[at..at + run] {
-                if let btree_map::Entry::Vacant(vacant) = dated.entry(key.clone()) {
-                    vacant.insert(Dated {
-                        first: version,
-                        met: false,
-                    });
-                    if marked {
-                        self.undo.push(Undo::Date(unit, key.clone()));
+            for (_, key, newest) in &keys[at..at + run] {
+                match dated.entry(key.clone()) {
+                    btree_map::Entry::Vacant(vacant) => {
+                        vacant.insert(Dated {
+                            first: version,
+                            met: false,
+                            newest: *newest,
+                        });
+                        if marked {
+                            self.undo.push(Undo::Date(unit, key.clone()));
+                        }
+                    }
+                    // A key that was written before keeps its first
+                    // date (`transactions.md` WT5).
+                    btree_map::Entry::Occupied(mut held) => {
+                        let before = std::mem::replace(&mut held.get_mut().newest, *newest);
+                        if marked && before != *newest {
+                            self.undo.push(Undo::Held(unit, key.clone(), before));
+                        }
                     }
                 }
             }
             at += run;
         }
+    }
+
+    /// The transaction's newest write of `key` in `unit`, if it wrote
+    /// the key.
+    fn newest(&self, unit: Unit, key: &[u8]) -> Option<Held> {
+        Some(self.keys.get(&unit)?.get(key)?.newest)
     }
 
     fn put_flat(&mut self, unit: Unit, key: &[u8], value: Option<Arc<[u8]>>) {
@@ -215,6 +249,14 @@ impl State {
                         self.keys.remove(&unit);
                     }
                 }
+                // The key was written before the mark: it keeps its
+                // date, and whether a commit met it (WT8, CF4).
+                Some(Undo::Held(unit, key, before)) => {
+                    let keys = self.keys.get_mut(&unit);
+                    if let Some(dated) = keys.and_then(|keys| keys.get_mut(key.as_slice())) {
+                        dated.newest = before;
+                    }
+                }
                 Some(Undo::Flat(at, before)) => {
                     match before {
                         Some(before) => self.flat.insert(at, before),
@@ -237,8 +279,8 @@ struct Planned {
     removed: Vec<(Generation, Identity, Key, Option<NodeHandle>)>,
     /// The nodes that are put: each with whether it is noted.
     put: Vec<(Generation, Identity, Entry, bool)>,
-    /// The record keys that are written.
-    dated: Vec<(Unit, Key)>,
+    /// The record keys that are written, each with the write.
+    dated: Vec<(Unit, Key, Held)>,
     /// The places that no longer hold.
     unplaced: Vec<(Subtree, Key)>,
 }
@@ -400,6 +442,27 @@ impl<'s> Txn<'s> {
         self.lock().seen.get(&identity).cloned()
     }
 
+    /// What a transaction that a commit has met holds of `key` in the
+    /// Merk of `subtree` as its own newest write: the identity of its
+    /// node, or `Some(None)` where it removed the key. Such a
+    /// transaction reads by record key, its own write first
+    /// (`transactions.md` RD3, RD5, WT7b). `None` where it did not write
+    /// the key, and for a transaction that no commit has met: the node
+    /// it holds under a key is then the committed node of that key, or
+    /// one it made, and it reads by identity.
+    pub fn wrote(&self, subtree: Subtree, key: &[u8]) -> Option<Option<Identity>> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        if state.met == 0 {
+            return None;
+        }
+        match state.newest(Unit::data(subtree), key)? {
+            Held::Node(identity) => Some(Some(identity)),
+            Held::Removed => Some(None),
+            Held::Flat => None,
+        }
+    }
+
     /// Where the node under `key` of `subtree` was last found by its key
     /// in this view, if it was.
     pub fn placed(&self, subtree: Subtree, key: &[u8]) -> Option<NodeHandle> {
@@ -497,14 +560,16 @@ impl<'s> Txn<'s> {
                 RecordWrite::DeleteRange { .. } => unreachable!("refused above"),
             };
             state.put_flat(unit, key, value);
-            state.date(&[(unit, Key::new(key))], version);
+            state.date(&[(unit, Key::new(key), Held::Flat)], version);
         }
         state.count += 1;
         Ok(applied)
     }
 
-    /// The node under `key` as the transaction holds it by its key: its
-    /// identity and, where the pages were asked, their record.
+    /// The node under `key` as the transaction holds it by its key
+    /// (`transactions.md` RD3): the node of its own newest write of the
+    /// key, else the committed node under the key. Its identity and,
+    /// where the pages were asked, their record.
     fn by_key(
         &self,
         state: &State,
@@ -513,6 +578,11 @@ impl<'s> Txn<'s> {
         subtree: Subtree,
         key: &[u8],
     ) -> Result<Option<(Identity, Option<Record>)>, WriterError> {
+        match state.newest(Unit::data(subtree), key) {
+            Some(Held::Node(identity)) => return Ok(Some((identity, None))),
+            Some(Held::Removed) => return Ok(None),
+            Some(Held::Flat) | None => {}
+        }
         let noted = state.own.noted(generation, key);
         if let Some(noted) = noted.or_else(|| state.view.nodes.noted(generation, key)) {
             return Ok(noted.map(|identity| (identity, None)));
@@ -646,7 +716,9 @@ impl<'s> Txn<'s> {
                 planned.unplaced.push((subtree, Key::new(key)));
                 Counts::add(&counts.removed);
             }
-            planned.dated.push((unit, Key::new(key)));
+            // A removal of a key that has no node is a write of the key
+            // all the same (ST5).
+            planned.dated.push((unit, Key::new(key), Held::Removed));
         }
         for (at, node) in merk.nodes.iter().enumerate() {
             let (identity, old) = &nodes[at];
@@ -671,7 +743,9 @@ impl<'s> Txn<'s> {
                 }
             };
             planned.put.push((generation, *identity, entry, noted));
-            planned.dated.push((unit, Key::new(node.key)));
+            planned
+                .dated
+                .push((unit, Key::new(node.key), Held::Node(*identity)));
             let handle = match cell {
                 Some(cell) => cell,
                 None => {
@@ -721,7 +795,7 @@ impl<'s> Txn<'s> {
                 let (child, old) = &nodes[at];
                 let hint = old.record().and_then(|record| record.cell);
                 return Ok(Some(Link {
-                    child: *child,
+                    child: Some(*child),
                     hint,
                     key,
                     side,
@@ -737,7 +811,8 @@ impl<'s> Txn<'s> {
                     .record()
                     .map(|old| [old.left.as_ref(), old.right.as_ref()]);
                 let mut links = links.into_iter().flatten().flatten();
-                links.find(|link| *link.key == *put.key).cloned()
+                let names = |link: &&Link| *link.key == *put.key && link.child.is_some();
+                links.find(names).cloned()
             };
             let had = match told.as_read {
                 true => linked(old).or_else(|| nodes.iter().find_map(|(_, old)| linked(old))),
@@ -762,12 +837,22 @@ impl<'s> Txn<'s> {
                         }
                     };
                     Ok(Some(Link {
-                        child,
+                        child: Some(child),
                         hint,
                         key,
                         side,
                     }))
                 }
+                // No node is under the key. A transaction that a commit
+                // has met lays the record as it was staged, the link by
+                // its key (`transactions.md` WT7b): whoever follows it
+                // finds no node. Any other is refused.
+                None if state.met > 0 => Ok(Some(Link {
+                    child: None,
+                    hint: None,
+                    key,
+                    side,
+                })),
                 None => Err(WriterError::NoChild { subtree }),
             }
         };

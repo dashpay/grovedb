@@ -30,8 +30,10 @@ pub struct Side {
 /// A link of a record: the child by its identity and its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
-    /// The child's identity.
-    pub child: Identity,
+    /// The child's identity, or `None` for a link that names its child
+    /// by the key alone: no node was under that key when the record was
+    /// written, and whoever follows the link looks for the key.
+    pub child: Option<Identity>,
     /// Where the child's cell was last seen, as a hint: a reader follows
     /// it only while the cell there has this identity.
     pub hint: Option<NodeHandle>,
