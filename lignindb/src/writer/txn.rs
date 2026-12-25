@@ -161,7 +161,7 @@ enum Undo {
     Root(Generation, Option<Option<Key>>),
     /// A subtree that it found not entered under a node. It is kept
     /// outside the entry, which stays as small as the others make it.
-    Look(Box<(Subtree, Subtree, Key)>),
+    Look(Box<Look>),
     /// It kept under the second Merk what it kept under the first.
     Renoted(Generation, Generation),
     /// What it had stated anew of a subtree before.
@@ -245,7 +245,7 @@ pub(super) struct State {
     /// drop if entered that took nothing, and a statement that the
     /// subtree is not under the node. The commit is refused where one is
     /// entered under its node then (`transactions.md` CV9a).
-    looks: Vec<(Subtree, Subtree, Key)>,
+    looks: Vec<Look>,
     /// Whether the subtrees of a batch are being applied: each change
     /// says what it was, so that a batch that is refused after them
     /// leaves nothing of them.
@@ -1071,14 +1071,45 @@ impl State {
         }
     }
 
-    /// Notes that a batch found `subtree` not entered under the node
-    /// `key` of `host`.
-    fn look(&mut self, subtree: Subtree, host: Subtree, key: &[u8]) {
-        self.looks.push((subtree, host, Key::new(key)));
-        if self.marked() {
-            let found = (subtree, host, Key::new(key));
-            self.undo.push(Undo::Look(Box::new(found)));
+    /// The node that hosts the Merk which stands under `subtree` for
+    /// the transaction. What the pages hold of the subtree was asked
+    /// before.
+    fn host_of(
+        &self,
+        session: &Session,
+        subtree: Subtree,
+    ) -> Result<Option<HostName>, WriterError> {
+        if self.quiet() {
+            let pages = session.cached(subtree).flatten();
+            return Ok(pages.and_then(|pages| pages.host.clone()));
         }
+        let stood = self.stood(session, subtree)?;
+        Ok(stood.merk().and_then(|merk| merk.host.clone()))
+    }
+
+    /// Notes that a batch found `subtree` not entered under the node
+    /// `key` of `host`. What the pages hold of the subtree was asked
+    /// before.
+    fn look(&mut self, session: &Session, subtree: Subtree, host: Subtree, key: &[u8]) {
+        // A subtree that is committed under the node, and that the
+        // transaction took before this batch, is out of the way
+        // wherever its writes are laid out in their order.
+        let committed = self.committed_under(session, subtree);
+        let taken = committed.filter(|committed| {
+            let under = committed.host.as_ref();
+            let hangs = under.is_some_and(|under| under.subtree == host && *under.key == *key);
+            hangs && !self.stands(committed, true)
+        });
+        let found = Look {
+            subtree,
+            host,
+            key: Key::new(key),
+            over: taken.map(|taken| taken.name),
+        };
+        if self.marked() {
+            self.undo.push(Undo::Look(Box::new(found.clone())));
+        }
+        self.looks.push(found);
     }
 
     /// Whether the Merk that the transaction reads and writes as
@@ -1360,6 +1391,8 @@ struct Planned<'a> {
     taken: Vec<(Unit, Key)>,
     /// The Merks whose root the batch states as another than it was.
     roots: Vec<(Generation, Option<Key>)>,
+    /// The subtrees of those Merks.
+    rooted: Vec<Subtree>,
     /// The places that no longer hold.
     unplaced: Vec<(Subtree, Key)>,
     /// The Merks that the batch writes by key, or as one that is not
@@ -1371,6 +1404,11 @@ struct Planned<'a> {
     /// batch names them, and what the node's record said of them
     /// before.
     hosts: Vec<(usize, Option<&'a [Subtree]>, Hosts)>,
+    /// The nodes whose put says nothing of what their element hosts,
+    /// and that host a Merk which the batch enters or whose root it
+    /// moves: where each is among the puts, the Merks by position, and
+    /// what the node's record said of them before.
+    owed: Vec<(usize, Vec<Subtree>, Hosts)>,
 }
 
 /// What an application was told of its batch.
@@ -1697,6 +1735,18 @@ fn flat_of(merk: &Standing, column: Column) -> (Generation, Option<Subtree>) {
         Column::Data => (merk.generation, merk.pages),
         Column::Aux | Column::Roots | Column::Meta => (merk.flat, merk.flat_pages),
     }
+}
+
+/// A subtree that a batch found not entered under a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Look {
+    subtree: Subtree,
+    /// The subtree and the key of the node.
+    host: Subtree,
+    key: Key,
+    /// The name of the subtree that was committed under the node when
+    /// the batch looked, where the transaction had taken it by then.
+    over: Option<Name>,
 }
 
 /// Checks that `entered`, the Merk that stands under `subtree`, has the
@@ -2444,7 +2494,7 @@ impl<'s> Txn<'s> {
             if hangs(&stood, host.subtree, host.key) {
                 return Err(WriterError::Batch(BatchError::EnteredSince { subtree }));
             }
-            state.look(subtree, host.subtree, host.key);
+            state.look(self.session, subtree, host.subtree, host.key);
         }
         // A move is dated at the read of the node that hosts its
         // subtree before the batch.
@@ -2517,7 +2567,7 @@ impl<'s> Txn<'s> {
                     let stood = state.stood(self.session, subtree)?;
                     match hangs(&stood, host.subtree, host.key) {
                         true => state.take_out(self.session, subtree, &stood, version, false)?,
-                        false => state.look(subtree, host.subtree, host.key),
+                        false => state.look(self.session, subtree, host.subtree, host.key),
                     }
                 }
                 _ => {}
@@ -3248,6 +3298,9 @@ impl<'s> Txn<'s> {
             }
             self.plan_merk(state, merk, base, &told, &mut planned, &mut applied)?;
         }
+        if !batch.subtrees.is_empty() || !planned.rooted.is_empty() {
+            self.plan_owed(state, batch, base, &told, &mut planned)?;
+        }
         // A host that the batch puts states the root of each Merk it
         // hosts as the whole batch leaves it, wherever the host stands
         // in the batch: so after every change set is planned.
@@ -3256,6 +3309,20 @@ impl<'s> Txn<'s> {
             if let (_, _, Entry::Record(record) | Entry::Hashes(record), _) = &mut planned.put[at] {
                 Arc::make_mut(record).hosts = hosts;
             }
+        }
+        for (at, hosted, before) in std::mem::take(&mut planned.owed) {
+            let hosted = Some(hosted.as_slice());
+            let hosts = self.state_hosts(state, base, hosted, &before, &planned, &told)?;
+            let (_, _, entry, noted) = &mut planned.put[at];
+            // A record that states what its element hosts is a record,
+            // and is noted under its key.
+            if let Entry::Hashes(record) = entry {
+                *entry = Entry::Record(Arc::clone(record));
+            }
+            if let Entry::Record(record) = entry {
+                Arc::make_mut(record).hosts = hosts;
+            }
+            *noted = true;
         }
         // A flat record is written under a subtree that is entered.
         for record in batch.records {
@@ -3552,6 +3619,7 @@ impl<'s> Txn<'s> {
             let known = self.root_under(state, subtree, &under)?;
             if known.as_deref() != root {
                 planned.roots.push((generation, root.map(Key::new)));
+                planned.rooted.push(subtree);
             }
         }
         // A change set has its nodes in the order of their keys, each
@@ -4067,6 +4135,110 @@ impl<'s> Txn<'s> {
         })
     }
 
+    /// Finds the puts that owe a statement of what their node hosts: a
+    /// Merk that the batch enters under a node, and one whose root a
+    /// change set of the batch moves, is stated by the put of the node
+    /// that hosts it, also where that put says nothing of what its node
+    /// hosts. A handle that stages its change set as it is says
+    /// nothing, and nothing else writes the record of the host: this
+    /// writer has no directory that names the root of a Merk.
+    ///
+    /// What the batch says itself of a node stands. Where the batch
+    /// does not put the node, nothing is stated: its record is behind
+    /// until a write of the node, which a caller makes before it
+    /// commits. The Merk takes its position among those that the
+    /// record named before; a position beyond the next free one is not
+    /// stated.
+    fn plan_owed<'a>(
+        &self,
+        state: &State,
+        batch: &Batch<'a>,
+        base: &dyn Base,
+        told: &Told<'_, '_>,
+        planned: &mut Planned<'a>,
+    ) -> Result<(), WriterError> {
+        let mut under: Vec<(Subtree, HostName)> = Vec::new();
+        for write in batch.subtrees {
+            let (subtree, host) = match *write {
+                SubtreeWrite::Enter {
+                    subtree,
+                    host: Some(host),
+                    ..
+                }
+                | SubtreeWrite::EnterIfAbsent {
+                    subtree,
+                    host: Some(host),
+                    ..
+                } => (subtree, host),
+                _ => continue,
+            };
+            let host = HostName {
+                subtree: host.subtree,
+                key: host.key.into(),
+                position: host.position,
+            };
+            under.push((subtree, host));
+        }
+        for subtree in std::mem::take(&mut planned.rooted) {
+            if under.iter().any(|(known, _)| *known == subtree) {
+                continue;
+            }
+            if let Some(host) = state.host_of(self.session, subtree)? {
+                under.push((subtree, host));
+            }
+        }
+        for (subtree, host) in under {
+            let puts = |merk: &MerkWrite<'_>| {
+                merk.subtree == host.subtree && merk.nodes.iter().any(|node| *node.key == *host.key)
+            };
+            if !batch.merks.iter().any(puts) {
+                continue;
+            }
+            let above = self.written_under(state, base, host.subtree, told)?.own;
+            let of_host = |(merk, _, entry, _): &(Generation, Identity, Entry, bool)| {
+                *merk == above && *entry.key() == *host.key
+            };
+            let Some(at) = planned.put.iter().position(of_host) else {
+                continue;
+            };
+            let position = usize::from(host.position);
+            if let Some((_, hosted, _)) = planned.owed.iter_mut().find(|(put, ..)| *put == at) {
+                match position.cmp(&hosted.len()) {
+                    std::cmp::Ordering::Less => hosted[position] = subtree,
+                    std::cmp::Ordering::Equal => hosted.push(subtree),
+                    std::cmp::Ordering::Greater => {}
+                }
+                continue;
+            }
+            let said = planned.hosts.iter().position(|(put, ..)| *put == at);
+            if said.is_some_and(|said| planned.hosts[said].1.is_some()) {
+                continue;
+            }
+            let before = match said {
+                Some(said) => planned.hosts.remove(said).2,
+                None => match planned.put[at].2.record() {
+                    Some(record) => record.hosts.clone(),
+                    None => continue,
+                },
+            };
+            let mut hosted: Vec<Subtree> = match &before {
+                Hosts::These(named) => (named.iter())
+                    .map(|merk| Subtree::new(merk.subtree))
+                    .collect(),
+                Hosts::Cell => Vec::new(),
+            };
+            match position.cmp(&hosted.len()) {
+                std::cmp::Ordering::Less => hosted[position] = subtree,
+                std::cmp::Ordering::Equal => hosted.push(subtree),
+                // What was carried is stated again as it was.
+                std::cmp::Ordering::Greater if said.is_some() => {}
+                std::cmp::Ordering::Greater => continue,
+            }
+            planned.owed.push((at, hosted, before));
+        }
+        Ok(())
+    }
+
     /// What the record of a host states of the Merks that its element
     /// hosts, by position: `hosted` where the batch names them, and
     /// those that `before` named where it does not. Of each it states
@@ -4462,7 +4634,10 @@ impl<'s> Txn<'s> {
     ///   commit is refused where the Merk of the host has no node under
     ///   the host's key.
     /// - A subtree that a batch found not entered under a node, and
-    ///   that is entered under that node now, refuses the commit.
+    ///   that a commit has entered under that node since, refuses the
+    ///   commit. One that the transaction entered there itself after
+    ///   it looked does not, and neither does one that it had taken
+    ///   before it looked.
     fn settle(&self, state: &State) -> Result<Vec<(Subtree, Generation, Generation)>, WriterError> {
         let mut merged = Vec::new();
         for (subtree, held) in &state.subtrees.stands {
@@ -4495,11 +4670,18 @@ impl<'s> Txn<'s> {
                 return Err(WriterError::Batch(BatchError::HostAbsent { subtree }));
             }
         }
-        for (subtree, host, key) in &state.looks {
-            let stood = state.stood(self.session, *subtree)?;
-            let under = stood.merk().and_then(|merk| merk.host.as_ref());
-            if under.is_some_and(|under| under.subtree == *host && *under.key == **key) {
-                let subtree = *subtree;
+        // A look is held against what is committed under its prefix,
+        // and not against what the transaction entered there itself
+        // after it looked: where its writes are laid out in their
+        // order, the batch that looked comes before that enter.
+        for look in &state.looks {
+            let subtree = look.subtree;
+            let Some(now) = state.committed_under(self.session, subtree) else {
+                continue;
+            };
+            let under = now.host.as_ref();
+            let hangs = under.is_some_and(|at| at.subtree == look.host && *at.key == *look.key);
+            if hangs && look.over != Some(now.name) {
                 return Err(WriterError::Batch(BatchError::EnteredSince { subtree }));
             }
         }

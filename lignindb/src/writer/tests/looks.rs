@@ -173,6 +173,44 @@ fn a_subtree_that_a_commit_enters_under_a_removed_node_is_a_conflict_for_the_rem
     assert_eq!(remover.commit(), Ok(Committed::Published(3)));
 }
 
+/// A transaction drops the subtree that is committed under a node,
+/// finds nothing under that node and under another, and then enters a
+/// subtree under each itself. Its commit is taken: what it entered
+/// after it looked is no subtree that was entered since, and neither is
+/// the committed one that it had taken before it looked. Where its
+/// writes are laid out in their order, the batch that looked finds
+/// nothing under either node.
+#[test]
+fn a_subtree_that_the_transaction_enters_after_it_looked_is_not_entered_since() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let dropped = [SubtreeWrite::Drop { subtree: Z }];
+    apply(&txn, &pages, &dropped, &[], &[]).expect("a drop");
+    let drop_if = |subtree, key| SubtreeWrite::DropIfEntered {
+        subtree,
+        host: node(X, key),
+    };
+    let looks = [drop_if(Z, b"h"), drop_if(Y, b"g")];
+    apply(&txn, &pages, &looks, &[], &[]).expect("nothing hangs under either node");
+    assert!(!entered(&txn, &pages, Z) && !entered(&txn, &pages, Y));
+
+    let enter = |subtree, key| SubtreeWrite::EnterIfAbsent {
+        subtree,
+        tree_type: &[0],
+        host: host(key, 0),
+    };
+    let records = [
+        RecordWrite::put(Column::Aux, Y, b"k", b"v"),
+        RecordWrite::put(Column::Aux, Z, b"k", b"v"),
+    ];
+    let enters = [enter(Y, b"g"), enter(Z, b"h")];
+    apply(&txn, &pages, &enters, &[], &records).expect("both are entered");
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    let reader = session.begin();
+    assert!(entered(&reader, &pages, Y) && entered(&reader, &pages, Z));
+}
+
 /// A batch that says a subtree is not entered under a node is refused
 /// where it is, before anything of it is taken, and so is the commit
 /// where a commit beside the transaction entered it there since.
@@ -814,6 +852,69 @@ fn a_commit_that_leaves_a_host_behind_the_root_of_its_merk_is_caught_in_a_debug_
     let txn = session.begin();
     rooted_alone(&txn, &pages);
     let _ = txn.commit();
+}
+
+/// A batch enters a subtree under a node and puts that node with
+/// nothing said of what it hosts, as a handle that stages its change
+/// set as it is does: the record of the node states the Merk and its
+/// root all the same. So does the put of a host beside a change set
+/// that moves the root of a Merk of the pages. Both commits hold in a
+/// debug build.
+#[cfg(debug_assertions)]
+#[test]
+fn a_put_that_says_nothing_of_its_hosts_states_the_merk_under_its_node() {
+    use lignin_tree::layer::HostedRoot;
+
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let enter = [SubtreeWrite::EnterIfAbsent {
+        subtree: Y,
+        tree_type: &[0],
+        host: host(b"g", 0),
+    }];
+    let made = [put(b"q", &[7; 32], ValuePut::Value(b"v"), None)];
+    let above = [put(b"g", &[8; 32], ValuePut::Value(b"tree"), Some(cell(2)))];
+    let merks = [
+        merk(X, &above, &[]),
+        MerkWrite {
+            root: RootPut::Set(Some(b"q")),
+            ..merk(Y, &made, &[])
+        },
+    ];
+    apply(&txn, &pages, &enter, &merks, &[]).expect("the subtree is entered and written");
+    let named = txn.hosted_root(X, b"g", Y).unwrap();
+    assert!(
+        matches!(&named, Some(HostedRoot::Node(root)) if *root.key == *b"q"),
+        "{named:?}"
+    );
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+
+    // The Merk of the pages under `h`: its root moves, and the batch
+    // puts the node `h` with nothing said of what it hosts.
+    let txn = session.begin();
+    let made = [put(b"q", &[7; 32], ValuePut::Value(b"v"), None)];
+    let above = [put(b"h", &[9; 32], ValuePut::Value(b"tree"), Some(cell(1)))];
+    let merks = [
+        merk(X, &above, &[]),
+        MerkWrite {
+            root: RootPut::Set(Some(b"q")),
+            ..merk(Z, &made, &[])
+        },
+    ];
+    apply(&txn, &pages, &[], &merks, &[]).expect("the Merk is written with its host");
+    let named = txn.hosted_root(X, b"h", Z).unwrap();
+    assert!(
+        matches!(&named, Some(HostedRoot::Node(root)) if *root.key == *b"q"),
+        "{named:?}"
+    );
+    assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+    let later = session.begin();
+    let named = later.hosted_root(X, b"h", Z).unwrap();
+    assert!(
+        matches!(&named, Some(HostedRoot::Node(root)) if *root.key == *b"q"),
+        "{named:?}"
+    );
 }
 
 /// A write of the host that comes after the root moved states the root,

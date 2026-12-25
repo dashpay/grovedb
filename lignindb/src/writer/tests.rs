@@ -719,10 +719,11 @@ fn an_application_that_is_refused_adds_nothing() {
 
 /// The record of a host states the Merks its element hosts from the
 /// batch on that changes one of them: one that enters the subtree, or
-/// whose change set of the Merk states its root. Until then the record
-/// says what the node's cell says, and is one among the hashes where its
-/// hashes alone change. From then on every put of the host carries what
-/// was stated, and a batch that states another root changes that alone.
+/// whose change set of the Merk states another root than the Merk had.
+/// Until then the record says what the node's cell says, and is one
+/// among the hashes where its hashes alone change. From then on it is a
+/// record, every put of the host carries what was stated, and a batch
+/// that states another root changes that alone.
 #[test]
 fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     let session = Session::over(2).unwrap();
@@ -778,9 +779,11 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     assert_eq!(hosts(), (false, Hosts::Cell));
     assert_eq!(txn.hosted_root(X, b"h", Z).unwrap(), None);
 
-    // A change set of the Merk states its root, as every commit of a
-    // Merk does, and the hashes of the host alone change: the host
-    // stays an entry among the hashes, and states nothing.
+    // A change set of the Merk states another root than the Merk had,
+    // and the hashes of the host alone change: the record of the host
+    // states the Merk with that root all the same, and is a record from
+    // here on. A store that finds a root through its host alone opens
+    // the Merk by it.
     const ALREADY: &[NodePut<'static>] = &[NodePut {
         key: b"q",
         feature: FEATURE,
@@ -795,11 +798,30 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     }];
     let below = merk(Z, ALREADY, &[], RootPut::Set(Some(b"q")));
     apply(&[7; 32], BEFORE, Some(below), &[]);
-    assert_eq!(hosts(), (false, Hosts::Cell));
-    assert_eq!(txn.hosted_root(X, b"h", Z).unwrap(), None);
+    let (true, Hosts::These(stated)) = hosts() else {
+        panic!("the host states the Merk whose root moved");
+    };
+    assert!(
+        matches!(&stated[..], [HostedMerk { root: HostedRoot::Node(root), .. }] if *root.key == *b"q"),
+        "{stated:?}"
+    );
+    let named = txn.hosted_root(X, b"h", Z).unwrap();
+    assert!(matches!(named, Some(HostedRoot::Node(_))), "{named:?}");
     let below = merk(Z, &[], &[b"q"], RootPut::Set(None));
     apply(&[8; 32], BEFORE, Some(below), &[]);
-    assert_eq!(hosts(), (false, Hosts::Cell));
+    let (true, Hosts::These(stated)) = hosts() else {
+        panic!("the host states the Merk that was left with no node");
+    };
+    assert!(
+        matches!(
+            &stated[..],
+            [HostedMerk {
+                root: HostedRoot::Empty,
+                ..
+            }]
+        ),
+        "{stated:?}"
+    );
 
     // A change set of a subtree that is not entered is refused.
     let below = merk(Y, ALREADY, &[], RootPut::Set(Some(b"q")));
