@@ -48,6 +48,13 @@ pub struct Link {
 pub enum Value {
     /// The value that the node's cell has: no entry of the layer states
     /// one.
+    ///
+    /// It is read from the page, so it says what the node's value is
+    /// only while that page holds the cell as it was. Whoever writes
+    /// pages again under entries has to make such a value bytes first,
+    /// in every entry that keeps it: also in one that a transaction
+    /// holds, and in one that an undo list holds behind a newer entry of
+    /// the same node, which a rewind brings back.
     Cell,
     /// These bytes: an entry states them, this one or an older one of the
     /// same node, which shares them.
