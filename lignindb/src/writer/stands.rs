@@ -29,7 +29,7 @@ use std::{
     sync::Arc,
 };
 
-use lignin_tree::layer::{Generation, Ordered, Small};
+use lignin_tree::layer::{Generation, Key, Ordered, Small};
 
 use crate::txn::{HostName, Subtree};
 
@@ -67,6 +67,29 @@ pub struct PagesEntry {
     /// The element that hosts the subtree, or `None` for a Merk that
     /// stands alone.
     pub host: Option<HostName>,
+    /// The key of the root node of its Merk, or `None` for a Merk with
+    /// no node and for a tree that keeps its data flat.
+    pub root_key: Option<Vec<u8>>,
+}
+
+/// What a transaction has entered under a prefix
+/// ([`Txn::entry`](super::Txn::entry)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entered {
+    /// What the pages have there, or nothing where they have nothing:
+    /// the layer holds nothing of the subtree.
+    Pages,
+    /// Nothing, whatever the pages hold.
+    Nothing,
+    /// This subtree.
+    This {
+        /// The tree type, as the bytes it was entered with.
+        tree_type: Vec<u8>,
+        /// The element that hosts it.
+        host: Option<HostName>,
+        /// The key of the root node of its Merk.
+        root_key: Option<Vec<u8>>,
+    },
 }
 
 /// A Merk as it is entered under a prefix.
@@ -87,11 +110,22 @@ pub(super) struct Standing {
     pub(super) flat_pages: Option<Subtree>,
     pub(super) tree_type: Small,
     pub(super) host: Option<HostName>,
+    /// The key of its root where it was entered: what the pages have
+    /// for a Merk of theirs, and none for one that was made. A root
+    /// that a change set stated since is kept by the Merk's generation.
+    pub(super) root: Option<Key>,
     /// Whether an enter if absent made it: it is held to its host where
     /// its transaction commits (`transactions.md` CV9a), and it stands
     /// beside a Merk that a commit outside entered under the prefix
     /// since.
     pub(super) if_absent: bool,
+    /// Whether it is what a clear of its transaction left of a subtree
+    /// that the transaction did not enter itself. It stands for the
+    /// transaction only while a subtree is committed under its prefix:
+    /// a commit that drops the subtree takes it, as it takes every
+    /// record that the transaction wrote under the prefix. Once it is
+    /// committed it is the subtree's Merk as any other.
+    pub(super) cleared: bool,
     /// For a Merk that an enter if absent made under a host: whether
     /// the pages have a node under the host's key, in the Merk that the
     /// host is in. `None` where that was not asked: the transaction's
@@ -112,7 +146,9 @@ impl Standing {
             flat_pages: Some(subtree),
             tree_type: Small::new(&entry.tree_type),
             host: entry.host,
+            root: entry.root_key.as_deref().map(Key::new),
             if_absent: false,
+            cleared: false,
             host_in_pages: None,
         }
     }
@@ -133,6 +169,10 @@ pub(super) struct Subtrees {
     pub(super) stands: Ordered<Option<Arc<Standing>>>,
     /// The names that the commits left.
     pub(super) gone: Ordered<()>,
+    /// The key of the root of a Merk, by its generation, where a commit
+    /// stated another than the Merk was entered with: `None` for a Merk
+    /// that was left with no node.
+    pub(super) roots: Ordered<Option<Key>>,
 }
 
 impl Subtrees {
@@ -147,12 +187,18 @@ impl Subtrees {
 pub(super) struct OwnUnder {
     /// The Merk that it entered there itself.
     pub(super) merk: Option<Arc<Standing>>,
-    /// Whether it dropped the subtree under the prefix. Nothing that is
-    /// committed there is read by it from then on, whatever a commit
-    /// enters there since: its own enter over its own drop is its own
-    /// Merk, and its commit leaves under the prefix what it has there
-    /// itself.
+    /// Whether it dropped the subtree under the prefix, or cleared its
+    /// Merk. Nothing that is committed there is read by it from then on,
+    /// whatever a commit enters there since: its own enter over its own
+    /// drop is its own Merk, and its commit leaves under the prefix what
+    /// it has there itself.
     pub(super) taken: bool,
+    /// Whether the first thing it stated of the prefix was an enter of
+    /// a subtree that is new. Its commit is refused while a subtree is
+    /// committed under the prefix, which a commit beside it entered
+    /// since: whatever it did under the prefix afterwards, its writes
+    /// begin with an enter that the committed state does not take.
+    pub(super) made_first: bool,
 }
 
 /// What a transaction holds of the subtrees: what it entered, took out
@@ -161,6 +207,9 @@ pub(super) struct OwnUnder {
 pub(super) struct Own {
     pub(super) stands: BTreeMap<Subtree, OwnUnder>,
     pub(super) gone: BTreeSet<Name>,
+    /// The key of the root of a Merk, by its generation, where the
+    /// transaction stated another than it read.
+    pub(super) roots: BTreeMap<Generation, Option<Key>>,
 }
 
 impl Own {
@@ -207,12 +256,13 @@ pub(super) struct Took {
     /// Whether a commit outside the transaction wrote under it after
     /// that.
     pub(super) met: bool,
-    /// The prefixes that it took whole.
+    /// The prefixes that it took whole: every key of every column.
     pub(super) prefixes: Vec<Subtree>,
-    /// The names of the committed Merks that it took out: what was
-    /// entered below one of them went with it.
+    /// The prefixes whose data column alone it took: a clear.
+    pub(super) cleared: Vec<Subtree>,
+    /// The names of the committed Merks whose nodes it took: what was
+    /// entered below one of them went with it, whole.
     pub(super) names: Vec<Name>,
-    /// Those names, and the names of the Merks that those Merks were
-    /// below.
-    pub(super) below: Vec<Name>,
+    /// The names of the Merks that those Merks were below.
+    pub(super) above: Vec<Name>,
 }

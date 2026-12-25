@@ -1,0 +1,411 @@
+//! What a batch says its writer found of a subtree, held where the
+//! batch is applied and at the commit (`transactions.md` CV9a): the
+//! cases of the engine's own tests of them
+//! (`crate::txn::tests::looks`), as far as this writer reaches.
+//!
+//! The pages have the Merk of `X` with the nodes `g` and `h`, and the
+//! subtree `Z` under the node `h`. Nothing is entered under `Y`.
+
+use lignin_tree::node::NodeHandle;
+
+use super::{cell, put, Asked, Pages, X, Y, Z};
+use crate::{
+    txn::{
+        Batch, BatchError, Column, Differs, HostName, HostNode, HostPut, MerkWrite, NodePut,
+        RecordWrite, RootPut, Subtree, SubtreeWrite, ValuePut,
+    },
+    writer::{Committed, Entered, Session, Staged, Txn, WriterError},
+};
+
+fn pages() -> Pages {
+    let mut pages = Pages::default();
+    pages.cell(1, b"h", b"tree", None);
+    pages.cell(2, b"g", b"item", None);
+    pages
+}
+
+fn node(subtree: Subtree, key: &'static [u8]) -> HostNode<'static> {
+    HostNode { subtree, key }
+}
+
+fn host(key: &'static [u8], position: u8) -> Option<HostPut<'static>> {
+    Some(HostPut {
+        subtree: X,
+        key,
+        position,
+    })
+}
+
+fn merk<'a>(subtree: Subtree, nodes: &'a [NodePut<'a>], removed: &'a [&'a [u8]]) -> MerkWrite<'a> {
+    MerkWrite {
+        subtree,
+        nodes,
+        removed,
+        root: RootPut::Keep,
+        anchored: false,
+        whole: false,
+    }
+}
+
+/// Applies the subtree writes, the change sets and the records as one
+/// batch whose handles saw the transaction as it is.
+fn apply(
+    txn: &Txn<'_>,
+    pages: &Pages,
+    subtrees: &[SubtreeWrite<'_>],
+    merks: &[MerkWrite<'_>],
+    records: &[RecordWrite<'_>],
+) -> Result<(), WriterError> {
+    let batch = Batch {
+        records,
+        merks,
+        subtrees,
+    };
+    let staged = Staged::at(txn.stamp());
+    txn.apply(&batch, &staged, pages).map(drop)
+}
+
+fn refusal(refused: Result<impl std::fmt::Debug, WriterError>) -> BatchError {
+    match refused {
+        Err(WriterError::Batch(refused)) => refused,
+        other => panic!("a batch error: {other:?}"),
+    }
+}
+
+/// Whether the transaction has a subtree entered under `subtree`.
+fn entered(txn: &Txn<'_>, pages: &Pages, subtree: Subtree) -> bool {
+    match txn.entry(&Asked(pages), subtree).unwrap() {
+        Entered::Pages => pages.entered(subtree).is_some(),
+        Entered::Nothing => false,
+        Entered::This { .. } => true,
+    }
+}
+
+/// A drop of a subtree if it is entered takes the subtree where it
+/// hangs under the node the drop names, and is nothing elsewhere: no
+/// refusal, and no write. A transaction whose drops took nothing commits
+/// nothing.
+#[test]
+fn a_drop_if_entered_takes_what_hangs_under_the_node_it_names_and_refuses_nothing() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let drop_if = |subtree, host| SubtreeWrite::DropIfEntered { subtree, host };
+    for nothing in [
+        drop_if(Z, node(X, b"g")),
+        drop_if(Z, node(Y, b"h")),
+        drop_if(Y, node(X, b"h")),
+        // A subtree that is entered with no host hangs under no node.
+        drop_if(X, node(X, b"h")),
+    ] {
+        apply(&txn, &pages, &[nothing], &[], &[]).expect("nothing is refused");
+        assert!(entered(&txn, &pages, Z));
+        assert!(entered(&txn, &pages, X));
+    }
+    assert!(txn.is_empty());
+    assert_eq!(txn.commit(), Ok(Committed::Empty));
+
+    // The drop with the removal of its node.
+    let taken = [drop_if(Z, node(X, b"h"))];
+    apply(&txn, &pages, &taken, &[merk(X, &[], &[b"h"])], &[]).expect("the subtree leaves");
+    assert!(!entered(&txn, &pages, Z));
+    let written = [put(b"k", &[1; 32], ValuePut::Value(b"v"), None)];
+    let refused = apply(&txn, &pages, &[], &[merk(Z, &written, &[])], &[]);
+    assert_eq!(refusal(refused), BatchError::NotEntered { subtree: Z });
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    let reader = session.begin();
+    assert!(!entered(&reader, &pages, Z));
+}
+
+/// A transaction removes a node and drops, if it is entered, the subtree
+/// that would hang under it: nothing does. A commit beside it enters
+/// that subtree under the node, with no key in common. The commit of
+/// the remover is refused, as a conflict, and leaves it as it was; once
+/// the subtree has left again, it commits.
+#[test]
+fn a_subtree_that_a_commit_enters_under_a_removed_node_is_a_conflict_for_the_remover() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let remover = session.begin();
+    let drop_if = [SubtreeWrite::DropIfEntered {
+        subtree: Y,
+        host: node(X, b"g"),
+    }];
+    apply(&remover, &pages, &drop_if, &[merk(X, &[], &[b"g"])], &[])
+        .expect("nothing hangs under the node");
+
+    let enterer = session.begin();
+    let enter = [SubtreeWrite::Enter {
+        subtree: Y,
+        tree_type: &[0],
+        host: host(b"g", 0),
+    }];
+    let record = [RecordWrite::put(Column::Aux, Y, b"k", b"v")];
+    apply(&enterer, &pages, &enter, &[], &record).expect("the subtree is entered");
+    assert_eq!(enterer.commit(), Ok(Committed::Published(1)));
+
+    // No write of the remover was met: it reads what the commit left.
+    assert!(entered(&remover, &pages, Y));
+    let refused = remover.commit();
+    assert!(
+        matches!(&refused, Err(error) if error.is_conflict()),
+        "{refused:?}"
+    );
+    assert_eq!(refusal(refused), BatchError::EnteredSince { subtree: Y });
+    assert!(!remover.is_empty(), "the transaction is as it was");
+
+    // The subtree leaves again.
+    let other = session.begin();
+    apply(
+        &other,
+        &pages,
+        &[SubtreeWrite::Drop { subtree: Y }],
+        &[],
+        &[],
+    )
+    .expect("a drop");
+    assert_eq!(other.commit(), Ok(Committed::Published(2)));
+    assert_eq!(remover.commit(), Ok(Committed::Published(3)));
+}
+
+/// A batch that says a subtree is not entered under a node is refused
+/// where it is, before anything of it is taken, and so is the commit
+/// where a commit beside the transaction entered it there since.
+#[test]
+fn a_subtree_that_a_batch_states_as_not_under_a_node_refuses_the_batch_where_it_is() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let not_under = |subtree, key| SubtreeWrite::NotUnder {
+        subtree,
+        host: node(X, key),
+    };
+    let record = [RecordWrite::put(Column::Aux, X, b"k", b"v")];
+    let refused = apply(&txn, &pages, &[not_under(Z, b"h")], &[], &record);
+    assert!(matches!(&refused, Err(error) if error.is_conflict()));
+    assert_eq!(refusal(refused), BatchError::EnteredSince { subtree: Z });
+    assert!(txn.is_empty(), "nothing of the batch is taken");
+
+    // Under another node, and of a subtree that is not entered, it is
+    // so: the batch is taken.
+    apply(&txn, &pages, &[not_under(Z, b"g")], &[], &record).expect("it hangs elsewhere");
+    apply(&txn, &pages, &[not_under(Y, b"g")], &[], &[]).expect("nothing is entered");
+
+    // A commit beside it enters the subtree under that node.
+    let enterer = session.begin();
+    let enter = [SubtreeWrite::Enter {
+        subtree: Y,
+        tree_type: &[0],
+        host: host(b"g", 0),
+    }];
+    apply(&enterer, &pages, &enter, &[], &[]).expect("the subtree is entered");
+    assert_eq!(enterer.commit(), Ok(Committed::Published(1)));
+    let refused = txn.commit();
+    assert_eq!(refusal(refused), BatchError::EnteredSince { subtree: Y });
+    assert!(!txn.is_empty(), "the transaction is as it was");
+}
+
+/// A drop under a node is the drop where the subtree hangs under that
+/// node, and is refused where it hangs under another, under none, or is
+/// not entered. One that names the read of its node is dated at it: a
+/// commit that wrote the node since is a conflict for the drop.
+#[test]
+fn a_drop_under_a_node_is_held_to_the_node_and_dated_at_its_read() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let drop_under = |subtree, host, read: Option<NodeHandle>| SubtreeWrite::DropUnder {
+        subtree,
+        host,
+        read,
+    };
+    let refused = apply(
+        &txn,
+        &pages,
+        &[drop_under(Y, node(X, b"h"), None)],
+        &[],
+        &[],
+    );
+    assert_eq!(refusal(refused), BatchError::NotEntered { subtree: Y });
+    for (subtree, under) in [(Z, node(X, b"g")), (Z, node(Y, b"h")), (X, node(X, b"h"))] {
+        let refused = apply(&txn, &pages, &[drop_under(subtree, under, None)], &[], &[]);
+        assert_eq!(refusal(refused), BatchError::HungOtherwise { subtree });
+    }
+    assert!(txn.is_empty());
+
+    // The handles of a batch read the node; a commit writes it; the
+    // batch is applied.
+    let stamp = txn.stamp();
+    let other = session.begin();
+    let written = [put(
+        b"h",
+        &[5; 32],
+        ValuePut::Value(b"other"),
+        Some(cell(1)),
+    )];
+    apply(&other, &pages, &[], &[merk(X, &written, &[])], &[]).expect("a put");
+    assert_eq!(other.commit(), Ok(Committed::Published(1)));
+    let dated = [drop_under(Z, node(X, b"h"), Some(cell(1)))];
+    let batch = Batch {
+        subtrees: &dated,
+        ..Batch::default()
+    };
+    let refused = txn.apply(&batch, &Staged::at(stamp), &pages);
+    assert!(matches!(&refused, Err(error) if error.is_conflict()));
+    assert_eq!(refusal(refused), BatchError::ValueTaken { subtree: Z });
+    assert!(entered(&txn, &pages, Z));
+
+    // Read again, it is the drop; and so is one that names no read.
+    apply(&txn, &pages, &dated, &[], &[]).expect("the subtree leaves");
+    assert!(!entered(&txn, &pages, Z));
+    txn.rollback();
+    let undated = [drop_under(Z, node(X, b"h"), None)];
+    let batch = Batch {
+        subtrees: &undated,
+        ..Batch::default()
+    };
+    (txn.apply(&batch, &Staged::at(stamp), &pages)).expect("a drop that is not dated");
+    assert!(!entered(&txn, &pages, Z));
+}
+
+/// What a batch removes under a subtree if it is entered is a write of
+/// its keys where the subtree is not entered, and nothing else: no
+/// refusal, and a commit that writes one of the keys afterwards meets
+/// it. A batch that puts under such a subtree is refused.
+#[test]
+fn what_is_removed_if_entered_is_a_write_of_its_keys_where_the_subtree_is_not_entered() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let removing = [SubtreeWrite::RemoveIfEntered { subtree: Y }];
+    let record = [RecordWrite::delete(Column::Aux, Y, b"k")];
+    apply(&txn, &pages, &removing, &[merk(Y, &[], &[b"n"])], &record).expect("no refusal");
+    assert!(!txn.is_empty());
+    assert!(!entered(&txn, &pages, Y));
+
+    let written = [put(b"n", &[1; 32], ValuePut::Value(b"v"), None)];
+    let refused = apply(&txn, &pages, &removing, &[merk(Y, &written, &[])], &[]);
+    assert_eq!(refusal(refused), BatchError::IfEntered { subtree: Y });
+    let puts = [RecordWrite::put(Column::Aux, Y, b"k", b"v")];
+    let refused = apply(&txn, &pages, &removing, &[], &puts);
+    assert_eq!(refusal(refused), BatchError::IfEntered { subtree: Y });
+
+    // A commit enters the subtree and puts the node.
+    let other = session.begin();
+    let enter = [SubtreeWrite::Enter {
+        subtree: Y,
+        tree_type: &[0],
+        host: None,
+    }];
+    apply(&other, &pages, &enter, &[merk(Y, &written, &[])], &[]).expect("the node is put");
+    assert_eq!(other.commit(), Ok(Committed::Published(1)));
+    assert_eq!(txn.commit(), Err(WriterError::Conflict));
+
+    // Where the subtree is entered, the removals are removals.
+    let record = [RecordWrite::delete(Column::Aux, Y, b"k")];
+    apply(&txn, &pages, &removing, &[merk(Y, &[], &[b"n"])], &record).expect("removed");
+    assert_eq!(txn.noted(Y, b"n").unwrap(), Some(None));
+    assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+    assert_eq!(session.begin().noted(Y, b"n").unwrap(), Some(None));
+}
+
+/// A subtree that a transaction entered if it was absent is held to its
+/// host at the commit: where the Merk of the host has no node under the
+/// host's key, the commit is refused, as a conflict, and the
+/// transaction is as it was. It commits once the node is there.
+#[test]
+fn the_host_of_a_subtree_entered_if_absent_is_asked_for_at_the_commit() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let enter = |key| {
+        [SubtreeWrite::EnterIfAbsent {
+            subtree: Y,
+            tree_type: &[0],
+            host: host(key, 0),
+        }]
+    };
+    // Under a key that never held a node.
+    let txn = session.begin();
+    apply(&txn, &pages, &enter(b"q"), &[], &[]).expect("the subtree is entered");
+    assert!(entered(&txn, &pages, Y));
+    let refused = txn.commit();
+    assert!(matches!(&refused, Err(error) if error.is_conflict()));
+    assert_eq!(refusal(refused), BatchError::HostAbsent { subtree: Y });
+    assert!(entered(&txn, &pages, Y), "the transaction is as it was");
+    let node = [put(b"q", &[1; 32], ValuePut::Value(b"tree"), None)];
+    apply(&txn, &pages, &[], &[merk(X, &node, &[])], &[]).expect("the host is put");
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+
+    // Under a node of the pages that a commit beside it removes.
+    let txn = session.begin();
+    apply(&txn, &pages, &[SubtreeWrite::Drop { subtree: Y }], &[], &[]).expect("a drop");
+    assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+    let txn = session.begin();
+    apply(&txn, &pages, &enter(b"g"), &[], &[]).expect("the subtree is entered");
+    let other = session.begin();
+    apply(&other, &pages, &[], &[merk(X, &[], &[b"g"])], &[]).expect("the node is removed");
+    assert_eq!(other.commit(), Ok(Committed::Published(3)));
+    assert_eq!(refusal(txn.commit()), BatchError::HostAbsent { subtree: Y });
+    // And under one that stays.
+    txn.rollback();
+    apply(&txn, &pages, &enter(b"h"), &[], &[]).expect("the subtree is entered");
+    assert_eq!(txn.commit(), Ok(Committed::Published(4)));
+}
+
+/// An enter of a subtree if it is absent leaves a subtree that is
+/// entered as it is, where it has the tree type and the host that the
+/// enter states, and is refused where it has another.
+#[test]
+fn an_enter_if_absent_of_a_subtree_that_is_entered_otherwise_is_refused() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let enter = |tree_type, host| {
+        [SubtreeWrite::EnterIfAbsent {
+            subtree: Z,
+            tree_type,
+            host,
+        }]
+    };
+    apply(&txn, &pages, &enter(&[0], host(b"h", 0)), &[], &[]).expect("as it is entered");
+    assert!(txn.is_empty());
+    let named = |key: &[u8], position| HostName {
+        subtree: X,
+        key: key.into(),
+        position,
+    };
+    let refused = apply(&txn, &pages, &enter(&[9], host(b"h", 0)), &[], &[]);
+    let differs = Box::new(Differs::TreeType {
+        entered: [0][..].into(),
+        stated: [9][..].into(),
+    });
+    let subtree = Z;
+    assert_eq!(
+        refusal(refused),
+        BatchError::EnteredOtherwise { subtree, differs }
+    );
+    for stated in [Some((&b"g"[..], 0)), Some((&b"h"[..], 1)), None] {
+        let stated_host = stated.and_then(|(key, position)| match key {
+            b"g" => host(b"g", position),
+            _ => host(b"h", position),
+        });
+        let refused = apply(&txn, &pages, &enter(&[0], stated_host), &[], &[]);
+        let differs = Box::new(Differs::Host {
+            entered: Some(named(b"h", 0)),
+            stated: stated.map(|(key, position)| named(key, position)),
+        });
+        assert_eq!(
+            refusal(refused),
+            BatchError::EnteredOtherwise { subtree, differs }
+        );
+    }
+    // An enter of it as new is refused.
+    let new = [SubtreeWrite::Enter {
+        subtree: Z,
+        tree_type: &[0],
+        host: host(b"h", 0),
+    }];
+    let refused = apply(&txn, &pages, &new, &[], &[]);
+    assert_eq!(refusal(refused), BatchError::Entered { subtree: Z });
+    assert!(txn.is_empty());
+}

@@ -886,3 +886,296 @@ fn a_merk_under_an_element_is_opened_through_the_record_of_its_host() {
     let by_host = session.counts().roots_by_host.load(Ordering::Relaxed);
     assert!(by_host > 0, "no root was read through its host's record");
 }
+
+/// How a subtree is dropped and made again ([`made_again`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// One batch drops the subtree, enters it and writes its Merk.
+    OneBatch,
+    /// One batch of a transaction drops it, and a later batch of the
+    /// same transaction enters it and writes its Merk.
+    TwoBatches,
+    /// One transaction drops it and commits, and another enters it,
+    /// writes its Merk and commits.
+    TwoCommits,
+}
+
+/// The subtree that the tests of a subtree made again write: under the
+/// element with the key 50 of the Merk of `ROOT`.
+fn hosted() -> LigninSubtree {
+    LigninSubtree {
+        prefix: [222; 32],
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(50),
+            hosted: vec![[222; 32]],
+        }),
+    }
+}
+
+/// Commits through the engine: the element with the key 50 in the Merk
+/// of `ROOT`, and under it the Merk of [`hosted`] with the keys 0 to 8.
+/// Gives back the roots of the two Merks.
+fn hosted_in_the_pages(lignin: &Lignin) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let child = hosted();
+    let transaction = lignin.path().begin();
+    let view: LigninView<'_> = (&transaction).into();
+    let staged = LigninBatch::new();
+    staged.enter(&child, b"tree").expect("the enter is staged");
+    let mut upper = open_in(view, &ROOT, Some(&staged), None);
+    apply(&mut upper, &[put(50, 0)]);
+    let above = upper.root_key();
+    drop(upper);
+    let mut lower = open_in(view, &child, Some(&staged), None);
+    let nodes: Vec<_> = (0..9).map(|key| put(key, 0)).collect();
+    apply(&mut lower, &nodes);
+    let below = lower.root_key();
+    drop(lower);
+    staged.apply(view).value.expect("the batch is applied");
+    let committed = lignin.commit(&transaction);
+    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    (above, below)
+}
+
+/// Every node of the Merk of `subtree` that a handle which is opened
+/// now reaches from the node under `root`, through `view`: none where
+/// no node is under that key.
+fn reached(
+    view: LigninView<'_>,
+    subtree: &LigninSubtree,
+    root: &Option<Vec<u8>>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let reader = LigninNodeStore::deferred(view, subtree.clone(), None);
+    let mut found = Vec::new();
+    let mut ahead: Vec<Vec<u8>> = root.clone().into_iter().collect();
+    while let Some(key) = ahead.pop() {
+        let node = reader.get_node(&key, NO_VALUE_DEFINED_COST, version());
+        let Some(node) = node.unwrap().expect("the node is read") else {
+            continue;
+        };
+        for left in [true, false] {
+            ahead.extend(node.link(left).map(|link| link.key().to_vec()));
+        }
+        found.push((key, node.encode()));
+    }
+    found.sort();
+    found
+}
+
+/// What [`made_again`] cost and left.
+#[derive(Debug, PartialEq)]
+struct MadeAgain {
+    /// What each batch cost: Merk's cost and the batch's.
+    costs: Vec<OperationCost>,
+    /// The nodes that a transaction which was opened before the drop
+    /// reaches from the root that the Merk had then: when it is opened,
+    /// while the drop is applied and not committed, and once everything
+    /// is committed.
+    beside: [Vec<(Vec<u8>, Vec<u8>)>; 3],
+    /// What the transaction that makes the subtree again reads there
+    /// once it has: the nodes from the new root, and whether a key has a
+    /// node that the Merk before had and the new one has not.
+    made: (Vec<(Vec<u8>, Vec<u8>)>, bool),
+    /// The same for a transaction that begins once everything is
+    /// committed.
+    later: (Vec<(Vec<u8>, Vec<u8>)>, bool),
+    /// What a handle reads under the subtree between the drop and the
+    /// enter, where the two are not one batch: whether the old root has
+    /// a node.
+    between: Option<bool>,
+    /// How the commits ended.
+    ended: Vec<Ended>,
+}
+
+/// Over the pages of [`hosted_in_the_pages`], whose roots are `above`
+/// and `below`. A transaction writes one node of the hosted Merk and
+/// commits, so that nodes of that Merk are held outside the pages, its
+/// root among them. A second is opened and reads the Merk. A third
+/// drops the subtree and makes it again as `how` says, with one node
+/// under the key that the root of the Merk before had.
+fn made_again<'a>(
+    begin: &dyn Fn() -> Side<'a>,
+    how: Again,
+    above: Option<Vec<u8>>,
+    below: Option<Vec<u8>>,
+) -> MadeAgain {
+    let child = hosted();
+    let (mut above, old_root) = (above, below);
+    let root_key = old_root.clone().expect("the Merk in the pages has a root");
+    let root_number = u64::from_be_bytes(root_key.clone().try_into().expect("eight bytes"));
+    // A key that the Merk before has, and the new one has not.
+    let other = be((root_number + 1) % 9);
+    let has = |view: LigninView<'_>, key: &[u8]| {
+        let reader = LigninNodeStore::deferred(view, child.clone(), None);
+        reader
+            .has_node(key)
+            .unwrap()
+            .expect("the key is looked for")
+    };
+    let mut costs = Vec::new();
+    let mut ended = Vec::new();
+
+    // The element and one node of the Merk it hosts, in one batch.
+    let first = begin();
+    let view = first.view();
+    let staged = LigninBatch::new();
+    let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+    let mut cost = apply(&mut upper, &[put(50, 1)]);
+    above = upper.root_key();
+    drop(upper);
+    let mut lower = open_in(view, &child, Some(&staged), old_root.clone());
+    cost += apply(&mut lower, &[put(3, 1)]);
+    assert_eq!(lower.root_key(), old_root, "the root stays");
+    drop(lower);
+    let applied = staged.apply(view);
+    cost += applied.cost;
+    applied.value.expect("the batch is applied");
+    costs.push(cost);
+    ended.push(first.commit());
+    drop(first);
+
+    let beside = begin();
+    let at_first = reached(beside.view(), &child, &old_root);
+
+    // The element without the subtree, and the drop of the subtree.
+    let dropped = |view: LigninView<'_>, above: &mut Option<Vec<u8>>| {
+        let staged = LigninBatch::new();
+        staged.drop_subtree(&LigninSubtree {
+            prefix: child.prefix,
+            host: Some(LigninHost {
+                subtree: ROOT.prefix,
+                key: be(50),
+                hosted: Vec::new(),
+            }),
+        });
+        let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+        let mut cost = apply(&mut upper, &[put(50, 4)]);
+        *above = upper.root_key();
+        drop(upper);
+        let applied = staged.apply(view);
+        cost += applied.cost;
+        applied.value.expect("the drop is applied");
+        cost
+    };
+    // The element with the subtree, the enter, and the one node of the
+    // new Merk, after the drop where `with_the_drop` says so.
+    let entered = |view: LigninView<'_>, above: &mut Option<Vec<u8>>, with_the_drop: bool| {
+        let staged = LigninBatch::new();
+        if with_the_drop {
+            staged.drop_subtree(&child);
+        }
+        staged.enter(&child, b"tree").expect("the enter is staged");
+        let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+        let mut cost = apply(&mut upper, &[put(50, 5)]);
+        *above = upper.root_key();
+        drop(upper);
+        let mut lower = open_in(view, &child, Some(&staged), None);
+        cost += apply(&mut lower, &[put(root_number, 5)]);
+        assert_eq!(
+            lower.root_key(),
+            old_root,
+            "the new root has the key of the old"
+        );
+        drop(lower);
+        let applied = staged.apply(view);
+        cost += applied.cost;
+        applied.value.expect("the subtree is made again");
+        cost
+    };
+
+    let mut maker = begin();
+    let mut between = None;
+    match how {
+        Again::OneBatch => costs.push(entered(maker.view(), &mut above, true)),
+        Again::TwoBatches => {
+            costs.push(dropped(maker.view(), &mut above));
+            between = Some(has(maker.view(), &root_key));
+            costs.push(entered(maker.view(), &mut above, false));
+        }
+        Again::TwoCommits => {
+            costs.push(dropped(maker.view(), &mut above));
+            between = Some(has(maker.view(), &root_key));
+            ended.push(maker.commit());
+            drop(maker);
+            maker = begin();
+            costs.push(entered(maker.view(), &mut above, false));
+        }
+    }
+    let made = (
+        reached(maker.view(), &child, &old_root),
+        has(maker.view(), &other),
+    );
+    // The other transaction reads what is committed: the drop and the
+    // new Merk are not, but for the drop that was committed alone.
+    let meanwhile = reached(beside.view(), &child, &old_root);
+    ended.push(maker.commit());
+    drop(maker);
+    let at_last = reached(beside.view(), &child, &old_root);
+    let later = begin();
+    MadeAgain {
+        costs,
+        beside: [at_first, meanwhile, at_last],
+        made,
+        later: (
+            reached(later.view(), &child, &old_root),
+            has(later.view(), &other),
+        ),
+        between,
+        ended,
+    }
+}
+
+/// A subtree whose Merk is in the pages is dropped and made again, with
+/// one node under the key that its root had. The Merk that is read under
+/// the prefix from then on is the new one: one node, and no node under a
+/// key that only the Merk before had, although the pages still hold that
+/// Merk, name its root under the same key, and the writer holds records
+/// of its nodes. A transaction that was opened before the drop reads the
+/// Merk as it was for as long as the drop is not committed, and what is
+/// committed afterwards.
+///
+/// The writer that keeps nothing reads, charges and ends as the engine's
+/// transactions do, whether the drop and the enter are one batch, two
+/// batches of one transaction, or two commits.
+#[test]
+fn a_subtree_of_the_pages_that_is_dropped_and_made_again_is_read_as_the_new_one() {
+    for how in [Again::OneBatch, Again::TwoBatches, Again::TwoCommits] {
+        let engine = Lignin::new();
+        let (above, below) = hosted_in_the_pages(&engine);
+        let begin = || Side::Engine(&engine, engine.path().begin());
+        let wanted = made_again(&begin, how, above, below);
+
+        let lignin = Lignin::new();
+        let (above, below) = hosted_in_the_pages(&lignin);
+        let path = lignin.path();
+        let session = path.keep_nothing().expect("a session over the pages");
+        let begin = || {
+            let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+            Side::Writer(LigninUnkept::new(base, session.begin()))
+        };
+        let got = made_again(&begin, how, above, below);
+        assert_eq!(got, wanted, "{how:?}");
+
+        assert!(
+            got.ended.iter().all(|ended| *ended == Ended::Published),
+            "{how:?}"
+        );
+        // The Merk of nine nodes, as it was written.
+        assert_eq!(got.beside[0].len(), 9, "{how:?}");
+        // The new Merk: one node, under the key of the old root.
+        for (nodes, other) in [&got.made, &got.later] {
+            assert_eq!(nodes.len(), 1, "{how:?}");
+            assert!(!other, "{how:?}: a key of the Merk before is read");
+        }
+        assert_eq!(got.beside[2], got.later.0, "{how:?}");
+        match how {
+            // Nothing of the drop is committed while it is applied.
+            Again::OneBatch | Again::TwoBatches => assert_eq!(got.beside[1], got.beside[0]),
+            // The drop is committed, and the enter is not.
+            Again::TwoCommits => assert!(got.beside[1].is_empty()),
+        }
+        if how != Again::OneBatch {
+            assert_eq!(got.between, Some(false), "{how:?}");
+        }
+    }
+}

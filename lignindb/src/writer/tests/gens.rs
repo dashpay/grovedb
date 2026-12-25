@@ -113,6 +113,7 @@ impl Under {
             above: Vec::new(),
             tree_type: vec![0],
             host: None,
+            root_key: Some(vec![0]),
         })
     }
 }
@@ -178,6 +179,8 @@ enum Step {
     /// The transaction drops the subtree and makes it again, in one
     /// batch.
     Remake(usize, usize),
+    /// The transaction clears the Merk of the subtree.
+    Clear(usize, usize),
     /// The transaction 0 stages a put that waits in its batch.
     Stage(usize, u8),
     /// The transaction 0 applies what waits.
@@ -206,6 +209,8 @@ enum Did {
     /// Entered the prefix as a subtree that is new.
     Make(usize),
     Drop(usize),
+    /// Cleared the Merk under the prefix.
+    Clear(usize),
 }
 
 /// What a transaction wrote since it last ended, as the conflict rule
@@ -264,6 +269,16 @@ impl Committed_ {
                 self.host[p] = None;
             }
             Did::Drop(p) => self.drop(p),
+            // The subtree stays, with no record, and what its Merk
+            // hosted goes.
+            Did::Clear(p) => {
+                self.records.retain(|(of, _), _| *of != p);
+                for below in 0..3 {
+                    if self.entered[below] && self.host[below] == Some(p) {
+                        self.drop(below);
+                    }
+                }
+            }
         }
     }
 }
@@ -362,11 +377,13 @@ impl<'s> Case<'s> {
             stale: Stale::NONE,
             at,
         }];
+        // The Merk has a node from here on: its change set says so, as
+        // every change set of a Merk states its root.
         let merks = [MerkWrite {
             subtree: subtree(p),
             nodes: &nodes,
             removed: &[],
-            root: RootPut::Keep,
+            root: RootPut::Set(Some(&key_bytes)),
             anchored: false,
             whole: false,
         }];
@@ -427,7 +444,7 @@ impl<'s> Case<'s> {
         let staged = Staged::at(self.txns[t].stamp());
         self.txns[t].apply(&batch, &staged, self.under)?;
         for did in did {
-            if let Did::Drop(p) = did {
+            if let Did::Drop(p) | Did::Clear(p) = did {
                 self.entries[t].drops.push((*p, self.version));
             }
         }
@@ -521,6 +538,12 @@ impl<'s> Case<'s> {
                 let did = [Did::Drop(p), Did::Make(p)];
                 (self.subtrees(t, &[drop(p), make(p)], &did)).expect("the subtree is made again");
             }
+            Step::Clear(t, p) => {
+                let clear = SubtreeWrite::Clear {
+                    subtree: subtree(p),
+                };
+                (self.subtrees(t, &[clear], &[Did::Clear(p)])).expect("the Merk is cleared");
+            }
             Step::Commit(t) => {
                 let ended = self.txns[t].commit();
                 match self.did[t].is_empty() {
@@ -558,7 +581,7 @@ impl<'s> Case<'s> {
     /// and what is committed under a subtree that it took out is not
     /// there for it.
     fn owed(&self, t: Option<usize>, p: usize, key: u8) -> Option<u8> {
-        let (committed, own_merk, _) = self.stands(t, p);
+        let (committed, own_merk, records) = self.stands(t, p);
         // Its newest write of the key since it last took the subtree
         // out: a put, or a removal.
         let mut newest = None;
@@ -570,14 +593,16 @@ impl<'s> Case<'s> {
                 Did::Del(of, of_key) if (of, of_key) == (p, key) => newest = Some(None),
                 // What it wrote under a subtree that it took out since
                 // went with the subtree.
-                Did::Drop(of) if of == p || self.committed.host[p] == Some(of) => newest = None,
+                Did::Drop(of) | Did::Clear(of) if of == p || self.committed.host[p] == Some(of) => {
+                    newest = None;
+                }
                 _ => {}
             }
         }
         match (committed || own_merk, newest) {
             (false, _) => None,
             (true, Some(newest)) => newest,
-            (true, None) if committed => self.committed.records.get(&(p, key)).copied(),
+            (true, None) if committed && records => self.committed.records.get(&(p, key)).copied(),
             (true, None) => None,
         }
     }
@@ -585,24 +610,38 @@ impl<'s> Case<'s> {
     /// What stands under the prefix for the transaction `t`: whether
     /// what is committed there shows, which it does until the
     /// transaction takes it out itself; whether the transaction entered
-    /// a Merk there where it found none; and whether it did so as a
-    /// subtree that is new.
+    /// a Merk there where it found none; and whether the committed
+    /// records show, which they do until it clears the Merk.
     fn stands(&self, t: Option<usize>, p: usize) -> (bool, bool, bool) {
-        let (mut committed, mut own_merk, mut as_new) = (self.committed.entered[p], false, false);
+        let (mut committed, mut own_merk, mut records) = (self.committed.entered[p], false, true);
         for did in t.map_or(&[][..], |t| &self.did[t]) {
             match *did {
-                Did::Enter(of, _) if of == p => own_merk |= !committed,
-                Did::Make(of) if of == p => (own_merk, as_new) = (own_merk || !committed, true),
-                Did::Drop(of) if of == p => (committed, own_merk, as_new) = (false, false, false),
-                // A subtree below a Merk that is dropped goes with it,
-                // where the transaction did not enter it itself.
-                Did::Drop(of) if !own_merk && self.committed.host[p] == Some(of) => {
+                Did::Enter(of, _) | Did::Make(of) if of == p => own_merk |= !committed,
+                Did::Drop(of) if of == p => (committed, own_merk) = (false, false),
+                Did::Clear(of) if of == p => records = false,
+                // A subtree below a Merk that is dropped or cleared goes
+                // with it, where the transaction did not enter it itself.
+                Did::Drop(of) | Did::Clear(of)
+                    if !own_merk && self.committed.host[p] == Some(of) =>
+                {
                     committed = false;
                 }
                 _ => {}
             }
         }
-        (committed, own_merk, as_new)
+        (committed, own_merk, records)
+    }
+
+    /// Whether the first thing the transaction `t` did to the subtree
+    /// under the prefix was to make it as new: its commit is refused
+    /// while a subtree is committed there, which a commit beside it
+    /// entered since.
+    fn made_first(&self, t: usize, p: usize) -> bool {
+        let of_p = |did: &&Did| match **did {
+            Did::Enter(of, _) | Did::Make(of) | Did::Drop(of) | Did::Clear(of) => of == p,
+            Did::Put(..) | Did::Del(..) => false,
+        };
+        matches!(self.did[t].iter().find(of_p), Some(Did::Make(_)))
     }
 
     /// Whether a commit that was published after the transaction `t`
@@ -644,7 +683,7 @@ impl<'s> Case<'s> {
 /// The sequences, by the model's numbers and titles.
 fn sequences() -> Vec<(&'static str, Vec<Step>)> {
     use Step::{
-        Apply, ApplyRefused, Commit, Conflict, Drop, Enter, EnterUnder, Make, Put, Remake,
+        Apply, ApplyRefused, Clear, Commit, Conflict, Drop, Enter, EnterUnder, Make, Put, Remake,
         Rollback, SpBack, SpSet, Stage,
     };
     vec![
@@ -756,6 +795,41 @@ fn sequences() -> Vec<(&'static str, Vec<Step>)> {
                 Commit(0),
             ],
         ),
+        // Not of the model: a clear, which keeps the subtree entered.
+        (
+            "a Merk written and committed, then cleared and written again",
+            vec![
+                Put(0, 0, 0),
+                Commit(0),
+                Clear(1, 0),
+                Put(1, 0, 1),
+                Commit(1),
+            ],
+        ),
+        (
+            "a transaction writes into a Merk, then clears it: it reads nothing of it",
+            vec![Put(0, 0, 0), Clear(0, 0), Commit(0)],
+        ),
+        (
+            "a transaction wrote into a Merk that a foreign commit clears: it reads its own \
+             record, and its commit is refused",
+            vec![Put(0, 0, 0), Clear(1, 0), Commit(1), Conflict(0)],
+        ),
+        (
+            "a transaction cleared a Merk that a foreign commit writes into: its commit is \
+             refused",
+            vec![Clear(0, 0), Put(1, 0, 1), Commit(1), Conflict(0)],
+        ),
+        (
+            "a clear of a Merk that a subtree hangs under takes that subtree",
+            vec![
+                EnterUnder(0, 2, 1),
+                Put(0, 2, 0),
+                Commit(0),
+                Clear(1, 1),
+                Commit(1),
+            ],
+        ),
         (
             "30: the transaction that asked first rolls back while another holds what it was \
              given",
@@ -815,6 +889,7 @@ struct Tally {
     refused: usize,
     drops: usize,
     remakes: usize,
+    clears: usize,
     /// Reads of a transaction's own record under a subtree that a commit
     /// outside made again.
     own_under_remade: usize,
@@ -877,8 +952,9 @@ impl Case<'_> {
             14..=16 => "rollback",
             17..=24 => "enter",
             25..=32 => "make",
-            33..=41 if droppable => "drop",
-            42..=53 if droppable => "remake",
+            33..=39 if droppable => "drop",
+            40..=49 if droppable => "remake",
+            50..=53 if entered => "clear",
             54..=57 if !entered => "drop of nothing",
             58..=65 => "removal",
             _ => "put",
@@ -910,14 +986,25 @@ impl Case<'_> {
                 tally.refused += usize::from(entered);
                 held("a make", self.subtrees(t, &[make], &[Did::Make(p)]), owed)?;
             }
-            33..=41 if droppable => {
+            33..=39 if droppable => {
                 tally.drops += 1;
                 held("a drop", self.subtrees(t, &[drop], &[Did::Drop(p)]), Ok(()))?;
             }
-            42..=53 if droppable => {
+            40..=49 if droppable => {
                 tally.remakes += 1;
                 let did = [Did::Drop(p), Did::Make(p)];
                 held("a remake", self.subtrees(t, &[drop, make], &did), Ok(()))?;
+            }
+            50..=53 if entered => {
+                tally.clears += 1;
+                let clear = SubtreeWrite::Clear {
+                    subtree: subtree_of,
+                };
+                held(
+                    "a clear",
+                    self.subtrees(t, &[clear], &[Did::Clear(p)]),
+                    Ok(()),
+                )?;
             }
             54..=57 if !entered => {
                 tally.refused += 1;
@@ -951,10 +1038,7 @@ impl Case<'_> {
         let ended = self.txns[t].commit();
         // A subtree that the transaction entered as new, where a commit
         // entered one since and the transaction did not take that out.
-        let entered_since = (0..3).find(|p| {
-            let (committed, _, as_new) = self.stands(Some(t), *p);
-            committed && as_new
-        });
+        let entered_since = (0..3).find(|p| self.made_first(t, *p) && self.committed.entered[*p]);
         let nothing = self.did[t].is_empty();
         let owed = match (self.conflicts(t), entered_since) {
             (true, _) => Err(WriterError::Conflict),
@@ -1081,6 +1165,7 @@ fn random_histories_of_subtrees_read_as_the_map_and_end_as_the_conflict_rule_has
         tally.refused,
         tally.drops,
         tally.remakes,
+        tally.clears,
         tally.own_under_remade,
     ];
     assert!(counted.iter().all(|count| *count >= floor), "{tally:?}");

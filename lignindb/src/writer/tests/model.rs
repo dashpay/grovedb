@@ -265,6 +265,7 @@ impl World {
                 key: key.into(),
                 position: 0,
             }),
+            root_key: None,
         })
     }
 }

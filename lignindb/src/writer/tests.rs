@@ -1,6 +1,7 @@
 //! The writer held to small Merks whose pages are a map.
 
 mod gens;
+mod looks;
 mod model;
 
 use std::{
@@ -135,6 +136,7 @@ impl Pages {
                 key: b"h"[..].into(),
                 position: 0,
             }),
+            root_key: None,
         });
         below.or_else(|| {
             (subtree == X).then(|| PagesEntry {
@@ -142,6 +144,7 @@ impl Pages {
                 above: Vec::new(),
                 tree_type: vec![0],
                 host: None,
+                root_key: None,
             })
         })
     }

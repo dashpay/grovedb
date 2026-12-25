@@ -605,7 +605,7 @@ pub enum LigninEntryRefused {
     NoRoom,
 }
 
-fn entry_refused(error: &TxnError) -> Option<LigninEntryRefused> {
+pub(super) fn entry_refused(error: &TxnError) -> Option<LigninEntryRefused> {
     match error {
         TxnError::Fragment(FragmentError::NoRoom { .. }) => Some(LigninEntryRefused::NoRoom),
         TxnError::Batch(BatchError::NotEntered { subtree }) => {
@@ -1369,7 +1369,7 @@ fn link_put<'a>(link: Option<LinkPut<'a>>, held: &'a Option<CryptoHash>) -> Opti
     })
 }
 
-fn subtree_write(change: &SubtreeChange) -> SubtreeWrite<'_> {
+pub(super) fn subtree_write(change: &SubtreeChange) -> SubtreeWrite<'_> {
     match change {
         SubtreeChange::Enter {
             subtree,

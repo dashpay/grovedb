@@ -16,7 +16,17 @@ pub enum WriterError {
     /// the same error: a link that names no node (`NoChild`), a kept
     /// value with no node to keep it of (`NoValue`, and `ValueTaken`
     /// where commits outside the transaction are the cause), a kept
-    /// value of the committed state that names no read (`NoRead`).
+    /// value of the committed state that names no read (`NoRead`), a
+    /// write under a subtree that is not entered (`NotEntered`), an
+    /// enter of one that is (`Entered`, `EnteredOtherwise`), a drop
+    /// under another node than the subtree hangs under
+    /// (`HungOtherwise`).
+    ///
+    /// A commit is refused with one too, and the transaction is then as
+    /// it was: where a commit beside it entered a subtree that it had
+    /// entered as new (`Entered`) or found not entered under a node
+    /// (`EnteredSince`), and where the host of a subtree that it
+    /// entered if absent has no node (`HostAbsent`).
     Batch(BatchError),
     /// The base has a page whose number leaves no room for the
     /// identities of new nodes.
@@ -58,9 +68,7 @@ impl WriterError {
     /// Whether the error is a conflict to the caller: it rolls its
     /// transaction back and makes its reads and writes again.
     pub const fn is_conflict(&self) -> bool {
-        matches!(
-            self,
-            Self::Conflict | Self::Batch(BatchError::ValueTaken { .. })
-        )
+        matches!(self, Self::Conflict)
+            || matches!(self, Self::Batch(refused) if refused.is_conflict())
     }
 }

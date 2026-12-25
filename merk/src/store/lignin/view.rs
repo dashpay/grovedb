@@ -271,6 +271,7 @@ impl<'s> LigninSnapshot<'s> {
                     key: host.key.into(),
                     position: host.position,
                 }),
+                root_key: entry.root().map(|root| root.key.to_vec()),
             }))
         })
     }

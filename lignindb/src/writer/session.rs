@@ -345,20 +345,18 @@ impl Session {
             .filter(|(version, _)| *version > after && *version <= through);
         // A commit that took the subtree out whole wrote every key
         // under it.
+        let data = unit.column == Column::Data;
         let wrote = |wrote: &Wrote| {
             holds(&wrote.keys, unit, key)
-                || wrote
-                    .took
-                    .iter()
-                    .any(|took| took.covers(&unit.subtree, &[]))
+                || (wrote.took.iter()).any(|took| took.covers(&unit.subtree, data, &[]))
         };
         Some(since.into_iter().any(|(_, theirs)| wrote(theirs)))
     }
 
     /// Whether a commit after the version `after` and up to the version
     /// `through` took out the subtree under `subtree` as a whole, or a
-    /// Merk among `names`. `false` where what such a commit wrote is no
-    /// longer kept.
+    /// Merk among `names`, which the subtree is below. `false` where
+    /// what such a commit wrote is no longer kept.
     pub(super) fn took_since(
         &self,
         subtree: Subtree,
@@ -370,7 +368,7 @@ impl Session {
         let since = (published.commits.iter())
             .filter(|(version, _)| *version > after && *version <= through);
         let mut took = since.flat_map(|(_, theirs)| theirs.took.iter());
-        took.any(|took| took.covers(&subtree, names))
+        took.any(|took| took.covers(&subtree, false, names))
     }
 
     /// Publishes the version after the newest, whose commit wrote `keys`:

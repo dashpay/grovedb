@@ -25,18 +25,21 @@ use lignin_tree::{
     node::NodeHandle,
 };
 use lignindb::{
-    txn::{Subtree, TxnError, Unit},
-    writer::{Base, Flat, Kept, Pages as WriterPages, PagesEntry, Read, Staged, Txn, WriterError},
+    txn::{Batch, Subtree, SubtreeWrite, TxnError, Unit},
+    writer::{
+        Base, Entered, Flat, Kept, Pages as WriterPages, PagesEntry, Read, Staged, Txn, WriterError,
+    },
 };
 
 use super::{
     access::{
-        column, fault as engine_fault, Access, BatchPart, Child, HeldBeside, LigninEntryRefused,
-        Location, Prefix, StoredLink, StoredNode, StoredParts, SubtreeChange, Walk, Write, Written,
+        column, entry_refused, fault as engine_fault, subtree_write, with_enters, Access,
+        BatchPart, Child, HeldBeside, LigninEntryRefused, Location, Prefix, StoredLink, StoredNode,
+        StoredParts, SubtreeChange, Walk, Write, Written,
     },
     feature::{decode_aggregate, decode_feature, encode_aggregate, encode_feature},
     flat::{FlatAccess, FlatWalk},
-    refused, LigninEntry, LigninHost, LigninSnapshot,
+    refused, LigninEntry, LigninHost, LigninHosted, LigninSnapshot,
 };
 use crate::{cost_model::Keyspace, Error};
 
@@ -376,7 +379,24 @@ impl Access for LigninUnkept<'_> {
     }
 
     fn subtree(&self, subtree: &Prefix) -> Result<Option<LigninEntry>, Error> {
-        self.base.subtree(subtree)
+        let entered = (self.txn).entry(&Under(&self.base), Subtree::new(*subtree))?;
+        Ok(match entered {
+            Entered::Pages => return self.base.subtree(subtree),
+            Entered::Nothing => None,
+            Entered::This {
+                tree_type,
+                host,
+                root_key,
+            } => Some(LigninEntry {
+                root_key,
+                tree_type,
+                host: host.map(|host| LigninHosted {
+                    subtree: *host.subtree.as_bytes(),
+                    key: host.key.into_vec(),
+                    position: host.position,
+                }),
+            }),
+        })
     }
 
     fn record(
@@ -411,14 +431,20 @@ impl Access for LigninUnkept<'_> {
         &self,
         parts: &[&dyn BatchPart],
         enters: &[(usize, SubtreeChange)],
-        _entry: &mut Option<LigninEntryRefused>,
+        entry: &mut Option<LigninEntryRefused>,
     ) -> Result<Vec<Written>, Error> {
-        if !enters.is_empty() {
-            return Err(not_yet("subtrees entered beside a batch"));
+        if enters.iter().any(|(part, _)| *part >= parts.len()) {
+            return Err(refused("subtrees were to be entered with no batch"));
         }
         let pages = Pages(&self.base);
         let mut written = Vec::with_capacity(parts.len());
-        for part in parts {
+        for (at, part) in parts.iter().enumerate() {
+            // The subtrees that are entered or stated anew with this
+            // batch, besides those it enters itself.
+            let beside: Vec<SubtreeWrite<'_>> = (enters.iter())
+                .filter(|(part, _)| *part == at)
+                .map(|(_, change)| subtree_write(change))
+                .collect();
             let held = part.held();
             let kept = |subtree: Subtree, key: &[u8]| {
                 let (bytes, read, stamp) = part.kept(subtree.as_bytes(), key)?;
@@ -432,7 +458,25 @@ impl Access for LigninUnkept<'_> {
                 tight: part.tight(),
             };
             written.push(part.with_batch(&mut |batch| {
-                let applied = self.txn.apply(batch, &staged, &pages).map_err(fault)?;
+                let subtrees;
+                let with_them;
+                let batch = match beside.is_empty() {
+                    true => batch,
+                    false => {
+                        subtrees = with_enters(batch.subtrees, &beside);
+                        with_them = Batch {
+                            subtrees: &subtrees,
+                            ..*batch
+                        };
+                        &with_them
+                    }
+                };
+                let applied = self.txn.apply(batch, &staged, &pages).map_err(|error| {
+                    if let WriterError::Batch(error) = &error {
+                        *entry = entry_refused(&TxnError::Batch(error.clone()));
+                    }
+                    fault(error)
+                })?;
                 let mut handles = applied.nodes.into_iter().map(|at| Some(Location::at(at)));
                 let locations = (batch.merks.iter())
                     .map(|merk| handles.by_ref().take(merk.nodes.len()).collect())

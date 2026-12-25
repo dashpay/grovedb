@@ -63,18 +63,42 @@ pub(super) struct Wrote {
     pub(super) keys: Keys,
     /// What it took out as a whole: every key under each.
     pub(super) took: Vec<Took>,
-    /// For each subtree it wrote a key under, the names of the Merks
-    /// that the subtree was below as the commit had them, with the name
-    /// of its own: what a transaction that took one of them out is met
-    /// by.
-    pub(super) under: Vec<(Subtree, Box<[Name]>)>,
+    /// The subtrees it wrote a key under: what a transaction that took
+    /// one of them out, or a Merk above one, is met by.
+    pub(super) under: Vec<WroteUnder>,
+}
+
+/// A subtree that a commit wrote a key under.
+#[derive(Debug)]
+pub(super) struct WroteUnder {
+    pub(super) subtree: Subtree,
+    /// Whether it wrote a key of the data column there.
+    pub(super) data: bool,
+    /// Whether it wrote a key of another column there.
+    pub(super) other: bool,
+    /// The names of the Merks that the subtree was below, as the commit
+    /// had them.
+    pub(super) above: Box<[Name]>,
 }
 
 impl Took {
-    /// Whether what was taken out covers the keys under `subtree`,
-    /// which is below the Merks `names`, its own among them.
-    pub(super) fn covers(&self, subtree: &Subtree, names: &[Name]) -> bool {
-        self.prefixes.contains(subtree) || names.iter().any(|name| self.names.contains(name))
+    /// Whether what was taken out covers the keys of a column under
+    /// `subtree`, which is below the Merks `above`: of the data column
+    /// where `data` says so, and of another otherwise.
+    pub(super) fn covers(&self, subtree: &Subtree, data: bool, above: &[Name]) -> bool {
+        self.prefixes.contains(subtree)
+            || (data && self.cleared.contains(subtree))
+            || above.iter().any(|name| self.names.contains(name))
+    }
+
+    /// Whether this and `other` took something that both name: one
+    /// prefix, or a subtree of the one below a Merk of the other.
+    pub(super) fn meets(&self, other: &Self) -> bool {
+        let named =
+            |subtree: &Subtree| other.prefixes.contains(subtree) || other.cleared.contains(subtree);
+        self.prefixes.iter().chain(&self.cleared).any(named)
+            || self.above.iter().any(|name| other.names.contains(name))
+            || other.above.iter().any(|name| self.names.contains(name))
     }
 }
 

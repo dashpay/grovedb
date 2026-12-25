@@ -29,5 +29,5 @@ pub use base::Base;
 pub use error::WriterError;
 pub use read::{Flat, Pages, Read};
 pub use session::{Counts, Session, View};
-pub use stands::{Name, PagesEntry};
+pub use stands::{Entered, Name, PagesEntry};
 pub use txn::{Applied, Committed, Kept, Staged, Txn};
