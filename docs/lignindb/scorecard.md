@@ -190,6 +190,7 @@ A change can fit the inputs it was made on. So these are named before the tuning
    **Met:** the ratio is at most the bar, and the upper end of its interval plus the floor at most the upper bound. **Missed:** the lower end less the floor is above the bar. **Everything else is not resolved**; so is a row of fewer than six groups. Only a row that is met counts for the engine.
 3. **A row is void in a sitting** where the whole interval of a control lies more than 0.03 from 1.0. That is a drift or an effect of the order, not noise: its cause is looked for and the row is measured again, and nothing is widened for it.
 4. The table prints the floor and both controls beside every ratio, also where the row is met.
+5. **A row in the bytes of a cold read whose verdict would turn with 15% more or less is sat twice**, each time over a new copy of the database, and both figures are given. LigninDB's cold bytes differ between two sittings by more than their intervals say: a proof of one document read 332 KB in one and 379 in another, and RocksDB's 152 KB in both. In every group the two sittings loaded the same number of pages, 11.5 for a proof on average, and what a page read differed, 29 and 34 KB. Both copies were of the same files; what makes the same pages dearer to read in one of them is not known.
 
 **The bars were changed after the baseline had been measured.** Until then one rule held for every row, fixed before the first scored sitting: **win** where the upper end plus the floor is at most 0.90, **ahead, not clearly** where the two are below 1.0, **loss** where the lower end less the floor is above 1.0. The aim then became an engine whose reads and queries take half of what RocksDB's take, whose writes may take a little more. The baseline's ratios, intervals and floors are untouched by that, and it gives the verdict of the first rule beside that of the new.
 
@@ -466,7 +467,18 @@ Sat on 24 December 2026 from 14:50 to 22:33 UTC on the machine of the queries, w
 - **The state by time** was not held at 250 ms: 11.0% of LigninDB's blocks began late and 3.3% of RocksDB's. The same steps back to back have their verdicts.
 - **The state larger than memory** was held in the updates alone. RocksDB began 6.5% of the creates and 10.1% of the deletes late, LigninDB 2.4% and 5.1%. Its control with 4 GiB read about as much from storage, 149 to 184 KB a transition on RocksDB and 223 to 296 on LigninDB, though neither engine came near that limit. So the reads of storage are the machine's shortage and not the limit's, as in the baseline. The instructions of all three stand, create and delete too, though the rule gives those no verdict. **Times are not shown on this machine** for this state, for the reason of the control.
 - **The physical bytes of the state by time** contain the end of every turn. LigninDB alone wrote 277 KB a step over 36,000 steps in one go, 282 on the state as loaded, and 365 cut into turns of 600 steps with the wait for the background work behind each. In the sittings it wrote 371 back to back and 386 on the schedule, and RocksDB 73 and 74. So the bytes of this state in the sittings above are no measure of a run in one go.
-- **In one go**, 6 groups of 36,000 steps back to back with one counted wait at the end of each turn, LigninDB wrote 3.01 times RocksDB's bytes [2.87, 3.17], 220 KB a step against 73: **missed**. LigninDB's bytes follow the time a step takes, 203 to 206 KB at 1.6 ms and 241 at 5.4 ms (the correlation over its 12 turns is 0.97), and RocksDB's do not, 68 to 77 KB. The load made the steps slow, so on a quieter machine the ratio is lower.
+- **In one go**, 6 groups of 36,000 steps back to back with one counted wait at the end of each turn, LigninDB wrote 3.01 times RocksDB's bytes [2.87, 3.17], 220 KB a step against 73: **missed**. RocksDB's **73 KB [68 to 77 over its 12 turns] is what later cards hold the bytes of this state against.** The time a step took stands beside each figure, apply and commit without the waits, since LigninDB writes back by time:
+
+| State by time | RocksDB: KB a step, ms a step | LigninDB: KB a step, ms a step |
+| --- | --- | --- |
+| 6 groups of 36,000 steps in one go | 73 at 0.95 (68 to 77 at 0.53 to 1.23) | 220 at 3.33 (203 to 241 at 1.61 to 5.42) |
+| one engine alone, 36,000 steps in one go | 71 at 0.77 | 277 at 5.41 |
+| the same on the state as loaded | not sat | 282 at 5.58 |
+| the same in 60 turns of 600 steps, a wait behind each | not sat | 365 at 5.21 |
+| turns of 600 steps, back to back | 73 at 1.46 | 371 at 5.66 |
+| turns of 600 steps, one block every 250 ms | 74 at 2.14 | 386 at 5.04 |
+
+  In the first row LigninDB's bytes rise with the time a step takes (the correlation over its 12 turns is 0.97) and RocksDB's do not. The time is not all of it: 241 and 277 KB were written at the same 5.4 ms. An earlier measurement with another driver gave 83 KB for RocksDB and 193 for LigninDB; what makes the difference is not known.
 
 ### Writes missed
 
@@ -603,8 +615,8 @@ Sat on 24 December 2026 from 14:50 to 22:33 UTC on the machine of the queries, w
 Three runs of both engines each, from 24 December 2026, 17:30 UTC, to 25 December, 10:31 UTC, by the rule of [The rows of whole runs](#the-rows-of-whole-runs). **7 rows are missed, 9 not resolved and 14 met; the 9 of the paced phases have no verdict**, since in each of them LigninDB began more than one block in twenty late in at least one run. The physical bytes of the reference state are scored here, with one wait for the background work at the end of a phase.
 
 - **One run was lost and made again.** The counters of the third run on disk were ended by a signal from outside, about three hours into it. It gave no figure, and none was taken from it.
-- **LigninDB's bytes differ between the two series, and RocksDB's hardly.** Back to back on disk it wrote 24, 19 and 30 KB a create, update and delete, and 36, 32 and 31 KB where a block began every 250 ms, against RocksDB's 67, 58 and 61 KB and 66, 54 and 58 KB. The second series was on tmpfs besides, so this does not show which of the two makes the difference.
-- **A load over the index by time** costs LigninDB three times RocksDB's bytes, where over the reference state it costs a third.
+- **LigninDB's bytes differ between the two series, and RocksDB's hardly.** Back to back on disk it wrote 24, 19 and 30 KB a create, update and delete, and 36, 32 and 31 KB where a block began every 250 ms, against RocksDB's 67, 58 and 61 KB and 66, 54 and 58 KB. The second series was on tmpfs besides, so this does not show which of the two makes the difference. A create, update and delete took LigninDB 2.2 to 4.9 ms on disk and 1.4 to 5.4 in the paced runs, and RocksDB 0.7 to 2.9 and 0.8 to 1.9.
+- **A load over the index by time** costs LigninDB three times RocksDB's bytes, where over the reference state it costs a third: 138, 142 and 168 KB a document at 6.0, 6.0 and 10.1 ms, against 50 at 0.6 to 1.8, and 16 KB at 1.8 to 3.2 ms against 49 at 0.6 to 1.6.
 
 | Row (RocksDB / LigninDB) | Runs | Ratio [interval] | Floor | Bar | Verdict |
 | --- | --- | --- | --- | --- | --- |
@@ -650,23 +662,23 @@ Three runs of both engines each, from 24 December 2026, 17:30 UTC, to 25 Decembe
 
 ## What a filter in RocksDB would change
 
-GroveDB sets no filter in RocksDB, so the rows of this card are against RocksDB without one. The sittings below are not scored. RocksDB had a **Bloom filter of 10 bits a key**, over whole keys, one for a table file (not the block-based one, not partitioned), on the column family of the nodes (`default`) alone and not on `aux`, `roots` and `meta`. The filter blocks were not put into the block cache (`cache_index_and_filter_blocks` is off, as RocksDB has it by default), so an open table holds them in memory. Nothing else differed. Both states were loaded and aged with the filter, 2,000,000 steps each, and end on the root hashes of the scored ones.
+GroveDB sets no filter in RocksDB, so the rows of this card are against RocksDB without one. The sittings below are not scored. RocksDB had a **Bloom filter of 10 bits a key**, over whole keys, one for a table file (not the block-based one, not partitioned), on the column family of the nodes (`default`) alone and not on `aux`, `roots` and `meta`. The filter blocks were not put into the block cache (`cache_index_and_filter_blocks` is off, as RocksDB has it by default), so an open table holds them in memory. **They take 3.0 MiB on the reference state and 6.0 MiB on the state by time**, 10.0 bits for each of 2.5 and 5.0 million nodes, by the properties of the table files as the ageing left them. That memory is RocksDB's own and under the same limit of the process as everything else: at the middle of its turns the process held 2 to 3 MiB more of its own than without the filter, of some 315. No row makes the engines hold the same amount, only the same limit. So against a comparison at equal memory the filtered figures favour RocksDB by those 3 and 6 MiB. Nothing else differed. Both states were loaded and aged with the filter, 2,000,000 steps each, and end on the root hashes of the scored ones.
 
-Each cell is a query and then the same with a proof. The last two columns are of RocksDB alone, both of its databases in one sitting.
+The owner's 100 by time was sat on the state by time, all others on the reference state, both aged. Each cell is a query and then the same with a proof. The last two columns are of RocksDB alone, both of its databases in one sitting.
 
 | | LigninDB over RocksDB with the filter: warm, instructions | cold, bytes read | RocksDB with the filter over without: warm, instructions | cold, bytes read |
 | --- | --- | --- | --- | --- |
-| one document | 1.02 / 0.76 | 8.58 / 2.58 | 0.75 / 0.84 | 0.58 / 0.97 |
-| an absent key | 1.18 / 0.74 | 12.96 / 2.18 | 0.61 / 0.82 | 0.36 / 0.98 |
-| 100 keys | 1.04 / 0.67 | 9.19 / 1.54 | 0.75 / 0.75 | 0.34 / 0.94 |
-| a range of 100 | 1.22 / 0.64 | 5.76 / 3.36 | 0.99 / 0.61 | 0.97 / 1.00 |
-| an owner's 100 | 1.05 / 0.88 | 8.66 / 8.14 | 0.76 / 0.73 | 0.36 / 0.37 |
-| an owner's 100 by time | 1.62 / 1.60 | 2.87 / 4.81 | 0.88 / 0.61 | 0.66 / 0.34 |
-| one document, right after writes | 1.87 / 0.90 | | 0.75 / 0.85 | |
+| one document (reference) | 1.02 / 0.76 | 8.58 / 2.58 | 0.75 / 0.84 | 0.58 / 0.97 |
+| an absent key (reference) | 1.18 / 0.75 | 12.96 / 2.18 | 0.61 / 0.82 | 0.36 / 0.98 |
+| 100 keys (reference) | 1.04 / 0.67 | 9.19 / 1.54 | 0.75 / 0.75 | 0.34 / 0.94 |
+| a range of 100 (reference) | 1.22 / 0.64 | 5.76 / 3.36 | 0.99 / 0.61 | 0.97 / 1.00 |
+| an owner's 100 (reference) | 1.05 / 0.88 | 8.66 / 8.14 | 0.76 / 0.73 | 0.36 / 0.37 |
+| an owner's 100 by time (by time) | 1.63 / 1.60 | 2.87 / 4.81 | 0.88 / 0.62 | 0.66 / 0.34 |
+| one document, right after writes (reference) | 1.87 / 0.90 | | 0.75 / 0.85 | |
 
 - **With the filter RocksDB's reads hardly depend on level 0 any more**, since a file that does not hold a key is not searched. A range without a proof gains nothing, and its proof does.
 - **A transition does not pay for it.** Over 24 groups of 600 steps on the reference state it took 0.91 times the instructions with the filter, a whole block 0.92 times, and the same bytes logged. The databases differ by less than their compactions do: 1,030,610,862 bytes with the filter and 1,056,227,592 without, after the same steps.
-- **LigninDB's cold bytes move between sittings.** For the proof of one document they were 332 KB in the scored sitting and 379 here, for the same documents over copies of the same database, while RocksDB without the filter read 152 KB in both of its sittings. The interval of the scored row, 4%, does not hold that. So the effect of the filter is to be taken from the last two columns, and not from two ratios to LigninDB.
+- **LigninDB's cold bytes move between sittings.** For the proof of one document they were 332 KB in the scored sitting and 379 here, for the same documents over copies of the same database, while RocksDB without the filter read 152 KB in both of its sittings. The interval of the scored row, 4%, does not hold that. The [rule](#how-a-row-is-judged) for such rows follows from it. So the effect of the filter is to be taken from the last two columns, and not from two ratios to LigninDB.
 - The times of these sittings were taken beside a run on disk for the most part, and are not given.
 
 ## The baseline
