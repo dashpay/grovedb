@@ -173,6 +173,7 @@ mod place;
 pub mod reader;
 #[cfg(all(test, feature = "rocksdb_storage"))]
 mod tests;
+mod unkept;
 mod view;
 
 use std::{
@@ -204,6 +205,7 @@ pub use self::{
     },
     flat::{LigninFlatCursor, LigninKeyspace},
     left::left_behind_key,
+    unkept::LigninUnkept,
     view::{LigninSnapshot, LigninView},
 };
 use super::{NodeChange, NodeStore};

@@ -59,6 +59,11 @@ impl Location {
     pub(super) const fn handle(self) -> NodeHandle {
         self.0
     }
+
+    /// The location that `handle` names.
+    pub(super) const fn at(handle: NodeHandle) -> Self {
+        Self(handle)
+    }
 }
 
 /// A link of a node as it is stored.
