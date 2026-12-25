@@ -1768,4 +1768,11 @@ impl Engine for EitherEngine {
             None
         )
     }
+
+    fn kept_view<'a>(
+        &'a self,
+        transaction: &'a EitherTransaction<'_>,
+    ) -> Option<Box<dyn super::KeptView + 'a>> {
+        with_its_own!(self, transaction, |engine, own| engine.kept_view(own), None)
+    }
 }

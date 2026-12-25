@@ -12,7 +12,7 @@ pub use run_path_query::{AxisAggregateValue, PathQueryRun};
 #[cfg(feature = "estimated_costs")]
 mod worst_case;
 
-use std::collections::HashSet;
+use std::{cell::OnceCell, collections::HashSet};
 
 use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_into, cost_return_on_error_no_add, CostResult,
@@ -30,6 +30,7 @@ use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
 
 use crate::bidirectional_references::BidirectionalReference;
 use crate::{
+    engine::{KeptReads, KeptView},
     reference_path::{path_from_reference_path_type, path_from_reference_qualified_path_type},
     util::{validate_path_segment_lengths, TxRef},
     Element, Engine, Error, GroveDb, Transaction, TransactionArg,
@@ -37,6 +38,64 @@ use crate::{
 
 /// Limit of possible indirections
 pub const MAX_REFERENCE_HOPS: usize = 10;
+
+/// Where a loop over the rows of a query holds what the engine keeps for
+/// its reads ([`Engine::kept_view`]): empty until the loop follows its
+/// first reference, so that a loop which follows none asks the engine
+/// nothing.
+pub(crate) type KeptViewCell<'v> = OnceCell<Option<Box<dyn KeptView + 'v>>>;
+
+/// The follower of the references of one loop over the rows of a query
+/// ([`GroveDb::follower`]). The loop follows its rows in their order and
+/// stops at the first that fails; each row is followed as
+/// `GroveDb::follow_reference_with_max_hop` follows it, by the same rules
+/// (`GroveDb::follow_chain`), with the same answer and the same cost.
+pub(crate) struct Follower<'f, 'v, 'db, E: Engine> {
+    grove: &'db GroveDb<E>,
+    /// What the engine keeps for the loop's reads, asked for when the
+    /// first reference is followed.
+    view: &'f KeptViewCell<'v>,
+    /// The reads of `view`, made when the first reference is followed.
+    reads: Option<Box<dyn KeptReads + 'f>>,
+    allow_cache: bool,
+    transaction: &'v Transaction<'db, E>,
+    grove_version: &'f GroveVersion,
+}
+
+impl<'v, 'db: 'v, E: Engine> Follower<'_, 'v, 'db, E> {
+    /// `GroveDb::follow_reference_with_max_hop` from the qualified path
+    /// `path`. With nothing kept by the engine it is that function.
+    pub(crate) fn follow(
+        &mut self,
+        path: Vec<Vec<u8>>,
+        max_hop: Option<u8>,
+    ) -> CostResult<Element, Error> {
+        let (grove, allow_cache, grove_version) =
+            (self.grove, self.allow_cache, self.grove_version);
+        let transaction = self.transaction;
+        let view = (self.view).get_or_init(|| (grove.db).kept_view(transaction));
+        let Some(view) = view.as_deref() else {
+            return grove.follow_reference_with_max_hop(
+                path.as_slice().into(),
+                max_hop,
+                allow_cache,
+                Some(transaction),
+                grove_version,
+            );
+        };
+        let reads = (self.reads).get_or_insert_with(|| view.reads(grove_version));
+        GroveDb::<E>::follow_chain(path, max_hop, HashSet::new(), |path, key| {
+            grove.get_raw_of_kept_reads(
+                reads.as_mut(),
+                path,
+                key,
+                allow_cache,
+                transaction,
+                grove_version,
+            )
+        })
+    }
+}
 
 impl GroveDb {
     /// Select the terminal representation bound by an existing reference.
@@ -551,6 +610,20 @@ impl<E: Engine> GroveDb<E> {
         {
             return read;
         }
+        self.get_raw_through_merk(path, key, allow_cache, transaction, grove_version)
+    }
+
+    /// [`Self::get_raw_on_transaction_caching_optional`] for a read that
+    /// the engine does not answer itself: the function's own way through
+    /// Merk.
+    fn get_raw_through_merk<'db, B: AsRef<[u8]>>(
+        &'db self,
+        path: SubtreePath<B>,
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Element, Error> {
         let mut cost = OperationCost::default();
 
         let merk_to_get_from = cost_return_on_error!(
@@ -568,6 +641,64 @@ impl<E: Engine> GroveDb<E> {
             .add_context_with(|| format!("path is {}", path))
             .map_err(|e| e.into())
             .add_cost(cost)
+    }
+
+    /// The follower of the references of one loop over the rows of a
+    /// query, in `transaction`, the one view of the loop's operation.
+    /// `view` is the loop's own, empty: it takes what the engine keeps
+    /// for the loop's reads ([`Engine::kept_view`]) when the first
+    /// reference is followed, and the loop drops it when it ends.
+    pub(crate) fn follower<'f, 'v, 'db: 'v>(
+        &'db self,
+        view: &'f KeptViewCell<'v>,
+        allow_cache: bool,
+        transaction: &'v Transaction<'db, E>,
+        grove_version: &'f GroveVersion,
+    ) -> Follower<'f, 'v, 'db, E> {
+        Follower {
+            grove: self,
+            view,
+            reads: None,
+            allow_cache,
+            transaction,
+            grove_version,
+        }
+    }
+
+    /// [`Self::get_raw_caching_optional`] in the view `transaction`, with
+    /// the read of the element asked of `reads`, the reads that the engine
+    /// keeps for the loop which asks, and made on the function's own way
+    /// through Merk where they leave it.
+    fn get_raw_of_kept_reads<'db>(
+        &'db self,
+        reads: &mut dyn KeptReads,
+        path: &[Vec<u8>],
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Element, Error> {
+        check_grovedb_v0_with_cost!(
+            "get_raw_caching_optional",
+            grove_version
+                .grovedb_versions
+                .operations
+                .get
+                .get_raw_caching_optional
+        );
+
+        let read = match reads.read_element(path, key, allow_cache) {
+            Some(read) => read,
+            None => {
+                self.get_raw_through_merk(path.into(), key, allow_cache, transaction, grove_version)
+            }
+        };
+        read.map_ok(|mut element| {
+            if let Some(referrers) = element.backward_references_mut() {
+                referrers.clear();
+            }
+            element
+        })
     }
 
     /// Get tree item without following references

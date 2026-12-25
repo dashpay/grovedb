@@ -440,15 +440,26 @@ impl<'v, L: Lower> Walk<'v, L> {
         allow_cache: bool,
         cost: &mut OperationCost,
     ) -> Walked<Element> {
-        self.point_read_is_said()?;
-        let at = match self.open(path, cost) {
-            Err(Halt::Failed(Error::InvalidParentLayerPath(text))) => {
-                return Err(Halt::Failed(Error::PathParentLayerNotFound(text)));
-            }
-            opened => opened?,
-        };
+        let at = self.open_to_get(path, cost)?;
         let found = self.get_in(&at, path, shown, key, allow_cache, cost)?;
         found.map_err(Halt::Failed)
+    }
+
+    /// The open that `GroveDb::get_raw_on_transaction_caching_optional`
+    /// makes of the Merk at `path`, with what it is charged and with the
+    /// error that function gives for a host that is not read.
+    pub(super) fn open_to_get<S: AsRef<[u8]>>(
+        &mut self,
+        path: &[S],
+        cost: &mut OperationCost,
+    ) -> Walked<OpenMerk<L>> {
+        self.point_read_is_said()?;
+        match self.open(path, cost) {
+            Err(Halt::Failed(Error::InvalidParentLayerPath(text))) => {
+                Err(Halt::Failed(Error::PathParentLayerNotFound(text)))
+            }
+            opened => opened,
+        }
     }
 
     /// `Element::get` on the Merk `at`, the Merk at `path`, that was just

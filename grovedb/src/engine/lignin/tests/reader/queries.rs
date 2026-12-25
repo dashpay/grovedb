@@ -10,7 +10,9 @@
 //! grove version serves them, every result type and every setting of the
 //! options. Each query is made with the reader off and with it on,
 //! through `Element::get_path_query` and through `GroveDb::query_raw`,
-//! `query` and `query_item_value`, and the answers are compared as they
+//! `query`, `query_item_value`, `query_item_value_or_sum`, `query_sums`
+//! and `query_encoded_many`, of which the last five follow the reference
+//! of each row, and the answers are compared as they
 //! print, with their costs: with no transaction, in a snapshot, in a
 //! write transaction with writes of its own and through a write scope of
 //! it, after a savepoint and an undo scope and after each is rolled back,
@@ -29,6 +31,11 @@
 //! A second test asks queries that end in an error which the reader makes
 //! itself, and queries that it passes on by a rule which the drawn ones do
 //! not meet, on every grove version.
+//!
+//! A third holds the order in which the references of rows are followed:
+//! in the order of the rows and no further than the first that fails,
+//! with the cost up to there, through each of the five functions, on
+//! every grove version.
 
 use std::collections::BTreeMap;
 
@@ -40,8 +47,73 @@ use crate::{
     element::{query::ElementQueryExtensions, query_options::QueryOptions},
     engine::{lignin::reader::ReaderCounts, Engine},
     query_result_type::QueryResultType,
+    reference_path::ReferencePathType,
     Element, PathQuery, SizedQuery, TransactionArg,
 };
+
+/// The functions of `GroveDb` that follow the reference of each row of a
+/// query, after the ways of a query that follow none.
+const FOLLOWING: [&str; 5] = [
+    "query",
+    "query_item_value",
+    "query_item_value_or_sum",
+    "query_sums",
+    "query_encoded_many",
+];
+
+/// One of [`FOLLOWING`], by its place there, as it prints, with its cost.
+#[allow(deprecated, clippy::too_many_arguments)]
+fn followed(
+    db: &Lignin,
+    function: usize,
+    path_query: &PathQuery,
+    allow_cache: bool,
+    decrease: bool,
+    errors: bool,
+    result_type: QueryResultType,
+    transaction: TransactionArg<'_, '_, super::super::LigninEngine>,
+    v: &GroveVersion,
+) -> (String, grovedb_costs::OperationCost) {
+    match function {
+        0 => {
+            let got = db.query(
+                path_query,
+                allow_cache,
+                decrease,
+                errors,
+                result_type,
+                transaction,
+                v,
+            );
+            (format!("{:?}", got.value), got.cost)
+        }
+        1 => {
+            let got =
+                db.query_item_value(path_query, allow_cache, decrease, errors, transaction, v);
+            (format!("{:?}", got.value), got.cost)
+        }
+        2 => {
+            let got = db.query_item_value_or_sum(
+                path_query,
+                allow_cache,
+                decrease,
+                errors,
+                transaction,
+                v,
+            );
+            (format!("{:?}", got.value), got.cost)
+        }
+        3 => {
+            let got = db.query_sums(path_query, allow_cache, decrease, errors, transaction, v);
+            (format!("{:?}", got.value), got.cost)
+        }
+        _ => {
+            let got =
+                db.query_encoded_many(&[path_query], allow_cache, decrease, errors, transaction, v);
+            (format!("{:?}", got.value), got.cost)
+        }
+    }
+}
 
 /// A key: one that the tree at `under` holds, where it holds one and the
 /// numbers say so, and a drawn one otherwise.
@@ -247,27 +319,22 @@ fn same(
                 );
                 (format!("{:?}", got.value), got.cost)
             }
-            2 => {
-                let got = db.query(
-                    path_query,
-                    allow_cache,
-                    decrease,
-                    errors,
-                    result_type,
-                    transaction,
-                    v,
-                );
-                (format!("{:?}", got.value), got.cost)
-            }
-            _ => {
-                let got =
-                    db.query_item_value(path_query, allow_cache, decrease, errors, transaction, v);
-                (format!("{:?}", got.value), got.cost)
-            }
+            following => followed(
+                db,
+                following - 2,
+                path_query,
+                allow_cache,
+                decrease,
+                errors,
+                result_type,
+                transaction,
+                v,
+            ),
         }
     };
-    for (way, name) in ["get_path_query", "query_raw", "query", "query_item_value"]
+    for (way, name) in ["get_path_query", "query_raw"]
         .into_iter()
+        .chain(FOLLOWING)
         .enumerate()
     {
         engine.read_with_the_reader(false);
@@ -617,4 +684,244 @@ fn a_query_that_ends_in_an_error_of_the_reader_or_that_it_passes_on_is_as_throug
     }
     let rules: Vec<&str> = passed_by.keys().copied().collect();
     assert_eq!(rules, [a_read_mode, an_aggregate], "{passed_by:?}");
+}
+
+/// The references of the rows of a query are followed in the order of
+/// the rows, and no further than the first that fails: the answer is the
+/// error of that row, and the cost is that of the query and of the rows
+/// followed up to it. It is so through each of the five functions that
+/// follow rows, in both orders, with and without the cache, with no
+/// transaction and in a write transaction, on every grove version, and
+/// the reader answers as Merk's path does.
+///
+/// The rows of a second tree lead into twenty Merks, more than the reads
+/// of one loop keep open, two rows after another into each and then into
+/// each again, and one row leads through a reference of the first tree.
+///
+/// What the reads of one loop kept ends with the loop: the rows of a
+/// third tree are followed, the element that one of them leads to is
+/// replaced, and they are followed again. The second answer shows the
+/// new element, through Merk and through the reader alike.
+#[test]
+fn the_references_of_rows_are_followed_in_their_order_up_to_the_first_that_fails() {
+    let reference = |to: &[&[u8]]| {
+        ReferencePathType::AbsolutePathReference(to.iter().map(|s| s.to_vec()).collect())
+    };
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
+        let put = |path: &[&[u8]], key: &[u8], element: Element| {
+            (db.insert(path, key, element, None, None, v).unwrap()).expect("an element is put");
+        };
+        put(&[], b"refs", Element::empty_tree());
+        put(&[], b"wide", Element::empty_tree());
+        put(&[], b"sums", Element::empty_sum_tree());
+        put(&[], b"far", Element::empty_tree());
+        for (key, sum) in [
+            (b"one".as_slice(), 1),
+            (b"two", 2),
+            (b"gone-b", 3),
+            (b"gone-c", 4),
+        ] {
+            put(&[b"sums"], key, Element::new_sum_item(sum));
+        }
+        let rows: [(&[u8], &[u8]); 4] = [
+            (b"a", b"one"),
+            (b"b", b"gone-b"),
+            (b"c", b"gone-c"),
+            (b"d", b"two"),
+        ];
+        for (key, to) in rows {
+            put(
+                &[b"refs"],
+                key,
+                Element::new_reference(reference(&[b"sums", to])),
+            );
+        }
+        for key in [b"gone-b".as_slice(), b"gone-c"] {
+            (db.delete(&[b"sums".as_slice()], key, None, None, v)
+                .unwrap())
+            .expect("a sum item is deleted");
+        }
+        let far: Vec<Vec<u8>> = (0..20).map(|n| format!("t{n:02}").into_bytes()).collect();
+        for (n, tree) in far.iter().enumerate() {
+            put(&[b"far"], tree, Element::empty_sum_tree());
+            put(&[b"far", tree], b"x", Element::new_sum_item(n as i64));
+        }
+        for row in 0..80 {
+            let to = reference(&[b"far", &far[(row / 2) % 20], b"x"]);
+            put(
+                &[b"wide"],
+                format!("r{row:02}").as_bytes(),
+                Element::new_reference(to),
+            );
+        }
+        put(
+            &[b"wide"],
+            b"z",
+            Element::new_reference(reference(&[b"refs", b"a"])),
+        );
+
+        let engine = db.engine();
+        engine.read_with_the_reader(false);
+        let before = engine.reader_counts();
+        let write = db.start_transaction();
+        let both_ways = |function: usize, path_query: &PathQuery, allow_cache: bool, own: bool| {
+            let transaction = own.then_some(&write);
+            let seen = || {
+                let elements = QueryResultType::QueryElementResultType;
+                followed(
+                    &db,
+                    function,
+                    path_query,
+                    allow_cache,
+                    true,
+                    true,
+                    elements,
+                    transaction,
+                    v,
+                )
+            };
+            engine.read_with_the_reader(false);
+            let through_merk = seen();
+            engine.read_with_the_reader(true);
+            let through_the_reader = seen();
+            engine.read_with_the_reader(false);
+            assert_eq!(
+                through_the_reader, through_merk,
+                "grove version {}, {}, cache {allow_cache}, in a write transaction {own}:\n{path_query}",
+                number + 1,
+                FOLLOWING[function],
+            );
+            through_merk
+        };
+        let all = |tree: &[u8], ascending: bool| {
+            let mut all = grovedb_merk::proofs::Query::new_with_direction(ascending);
+            all.insert_all();
+            PathQuery::new(vec![tree.to_vec()], SizedQuery::new(all, None, None))
+        };
+        for (ascending, followed_rows, fails, never) in [
+            (
+                true,
+                [b"one".as_slice(), b"gone-b"],
+                b"gone-b".as_slice(),
+                b"gone-c".as_slice(),
+            ),
+            (
+                false,
+                [b"two".as_slice(), b"gone-c"],
+                b"gone-c".as_slice(),
+                b"gone-b".as_slice(),
+            ),
+        ] {
+            let path_query = all(b"refs", ascending);
+            for allow_cache in [true, false] {
+                // What the rows and the two references cost by themselves,
+                // through Merk.
+                let elements = QueryResultType::QueryElementResultType;
+                let mut expected =
+                    (db.query_raw(&path_query, allow_cache, true, true, elements, None, v)).cost;
+                for to in followed_rows {
+                    let to = vec![b"sums".to_vec(), to.to_vec()];
+                    let follow = db.follow_reference_with_max_hop(
+                        to.as_slice().into(),
+                        None,
+                        allow_cache,
+                        None,
+                        v,
+                    );
+                    expected += follow.cost;
+                }
+                for (function, name) in FOLLOWING.into_iter().enumerate() {
+                    for own in [false, true] {
+                        let (answer, cost) = both_ways(function, &path_query, allow_cache, own);
+                        let said = format!(
+                            "grove version {}, {name}, ascending {ascending}: {answer}",
+                            number + 1,
+                        );
+                        assert!(
+                            answer.starts_with("Err(CorruptedReferencePathKeyNotFound("),
+                            "{said}"
+                        );
+                        assert!(answer.contains(&hex::encode(fails)), "{said}");
+                        assert!(!answer.contains(&hex::encode(never)), "{said}");
+                        assert_eq!(cost, expected, "{said}");
+                    }
+                }
+            }
+        }
+        for ascending in [true, false] {
+            let path_query = all(b"wide", ascending);
+            for allow_cache in [true, false] {
+                for (function, name) in FOLLOWING.into_iter().enumerate() {
+                    for own in [false, true] {
+                        let (answer, _) = both_ways(function, &path_query, allow_cache, own);
+                        assert!(
+                            answer.starts_with("Ok("),
+                            "grove version {}, {name}: {answer}",
+                            number + 1,
+                        );
+                    }
+                }
+            }
+        }
+        let counts = engine.reader_counts();
+        println!(
+            "grove version {}: the reader answered {} reads, {} of them path queries, and \
+             passed on {:?}",
+            number + 1,
+            counts.served - before.served,
+            counts.queries - before.queries,
+            counts.passed,
+        );
+        // The loops with no transaction: two orders and two settings of
+        // the cache for each function, the two rows followed of the
+        // first tree and the eighty-one of the second with its chain of
+        // two. Those in the write transaction follow as many, one read
+        // at a time.
+        let followed_reads = FOLLOWING.len() as u64 * 2 * 2 * (2 + 82);
+        assert_eq!(
+            counts.served - before.served - (counts.queries - before.queries),
+            2 * followed_reads,
+            "grove version {}: {counts:?}",
+            number + 1,
+        );
+        assert_eq!(
+            counts.passed_on(),
+            before.passed_on(),
+            "grove version {}",
+            number + 1
+        );
+
+        put(&[], b"again", Element::empty_tree());
+        for (key, to) in [(b"f1", b"one"), (b"f2", b"two")] {
+            put(
+                &[b"again"],
+                key,
+                Element::new_reference(reference(&[b"sums", to])),
+            );
+        }
+        let path_query = all(b"again", true);
+        let followed_all = || -> Vec<String> {
+            (0..FOLLOWING.len())
+                .map(|function| both_ways(function, &path_query, true, false).0)
+                .collect()
+        };
+        let first = followed_all();
+        put(&[b"sums"], b"one", Element::new_sum_item(100));
+        let second = followed_all();
+        for (name, (first, second)) in FOLLOWING.into_iter().zip(first.iter().zip(&second)) {
+            assert!(
+                first.starts_with("Ok("),
+                "grove version {}, {name}: {first}",
+                number + 1
+            );
+            assert_ne!(
+                first,
+                second,
+                "grove version {}, {name}: the element that was replaced between two loops",
+                number + 1,
+            );
+        }
+    }
 }

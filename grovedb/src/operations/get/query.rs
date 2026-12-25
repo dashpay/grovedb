@@ -1,6 +1,8 @@
 //! Query operations
 
 #[cfg(feature = "engine_generic")]
+use super::{Follower, KeptViewCell};
+#[cfg(feature = "engine_generic")]
 use crate::element::SumValue;
 #[cfg(feature = "engine_generic")]
 use crate::Engine;
@@ -95,6 +97,8 @@ impl<E: Engine> GroveDb<E> {
                 grove_version
             )
         );
+        let view = KeptViewCell::new();
+        let mut follower = self.follower(&view, allow_cache, tx.as_ref(), grove_version);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| match result_item {
@@ -126,14 +130,8 @@ impl<E: Engine> GroveDb<E> {
                                 // even if `collect` will end in `Err`, so we'll use
                                 // external costs accumulator instead of
                                 // returning costs from `map` call.
-                                let maybe_item = self
-                                    .follow_reference_with_max_hop(
-                                        absolute_path.as_slice().into(),
-                                        bidirectional_edge_budget,
-                                        allow_cache,
-                                        transaction,
-                                        grove_version,
-                                    )
+                                let maybe_item = follower
+                                    .follow(absolute_path, bidirectional_edge_budget)
                                     .unwrap_add_cost(&mut cost)?;
 
                                 // Same treatment for the resolved value.
@@ -269,12 +267,11 @@ where {
         }
     }
 
-    fn follow_element<'db>(
-        &'db self,
+    fn follow_element<'v, 'db: 'v>(
+        &self,
         element: Element,
-        allow_cache: bool,
+        follower: &mut Follower<'_, 'v, 'db, E>,
         cost: &mut OperationCost,
-        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> Result<Element, Error> {
         check_grovedb_v0!(
@@ -317,14 +314,8 @@ where {
                         // `ReferenceWithSumItem` follows the same resolution
                         // path; the sum carried on the source element does
                         // not affect what `follow_reference` returns.
-                        let maybe_item = self
-                            .follow_reference_with_max_hop(
-                                absolute_path.as_slice().into(),
-                                bidirectional_edge_budget,
-                                allow_cache,
-                                transaction,
-                                grove_version,
-                            )
+                        let maybe_item = follower
+                            .follow(absolute_path, bidirectional_edge_budget)
                             .unwrap_add_cost(cost)?
                             .into_underlying();
 
@@ -416,11 +407,13 @@ where {
             )
         );
 
+        let view = KeptViewCell::new();
+        let mut follower = self.follower(&view, allow_cache, tx.as_ref(), grove_version);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| {
                 result_item.map_element(|element| {
-                    self.follow_element(element, allow_cache, &mut cost, transaction, grove_version)
+                    self.follow_element(element, &mut follower, &mut cost, grove_version)
                 })
             })
             .collect::<Result<Vec<QueryResultElement>, Error>>();
@@ -467,6 +460,8 @@ where {
             )
         );
 
+        let view = KeptViewCell::new();
+        let mut follower = self.follower(&view, allow_cache, tx.as_ref(), grove_version);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| match result_item {
@@ -502,14 +497,8 @@ where {
                                     // end in `Err`, so we'll use
                                     // external costs accumulator instead of
                                     // returning costs from `map` call.
-                                    let maybe_item = self
-                                        .follow_reference_with_max_hop(
-                                            absolute_path.as_slice().into(),
-                                            bidirectional_edge_budget,
-                                            allow_cache,
-                                            transaction,
-                                            grove_version,
-                                        )
+                                    let maybe_item = follower
+                                        .follow(absolute_path, bidirectional_edge_budget)
                                         .unwrap_add_cost(&mut cost)?;
 
                                     match maybe_item.into_underlying() {
@@ -624,6 +613,8 @@ where {
             )
         );
 
+        let view = KeptViewCell::new();
+        let mut follower = self.follower(&view, allow_cache, tx.as_ref(), grove_version);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| match result_item {
@@ -659,14 +650,8 @@ where {
                                     // end in `Err`, so we'll use
                                     // external costs accumulator instead of
                                     // returning costs from `map` call.
-                                    let maybe_item = self
-                                        .follow_reference_with_max_hop(
-                                            absolute_path.as_slice().into(),
-                                            bidirectional_edge_budget,
-                                            allow_cache,
-                                            transaction,
-                                            grove_version,
-                                        )
+                                    let maybe_item = follower
+                                        .follow(absolute_path, bidirectional_edge_budget)
                                         .unwrap_add_cost(&mut cost)?;
 
                                     match maybe_item.into_underlying() {
@@ -1398,6 +1383,8 @@ where {
             )
         );
 
+        let view = KeptViewCell::new();
+        let mut follower = self.follower(&view, allow_cache, tx.as_ref(), grove_version);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| match result_item {
@@ -1434,14 +1421,8 @@ where {
                                     // end in `Err`, so we'll use
                                     // external costs accumulator instead of
                                     // returning costs from `map` call.
-                                    let maybe_item = self
-                                        .follow_reference_with_max_hop(
-                                            absolute_path.as_slice().into(),
-                                            bidirectional_edge_budget,
-                                            allow_cache,
-                                            transaction,
-                                            grove_version,
-                                        )
+                                    let maybe_item = follower
+                                        .follow(absolute_path, bidirectional_edge_budget)
                                         .unwrap_add_cost(&mut cost)?;
 
                                     match maybe_item.into_underlying() {

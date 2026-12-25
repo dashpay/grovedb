@@ -780,4 +780,44 @@ pub trait Engine: PendingPrefixDrops + Sized + Send + Sync + 'static {
     ) -> Option<CostResult<crate::operations::proof::GroveDBProof, crate::Error>> {
         None
     }
+
+    /// What the engine keeps for the reads of one loop of `GroveDb` over
+    /// the rows of a query. The loop follows the reference of each row in
+    /// `transaction`, the one view of its operation. It asks this when it
+    /// comes to the first reference it follows, and then asks the reads
+    /// of what is kept ([`KeptView::reads`]) for each element where it
+    /// would ask [`Self::read_element`]. It drops what is kept when it
+    /// ends. `None` for a loop whose reads the engine answers one by one
+    /// or not at all, which is what this says for every loop.
+    fn kept_view<'a>(
+        &'a self,
+        _transaction: &'a Self::Transaction<'_>,
+    ) -> Option<Box<dyn KeptView + 'a>> {
+        None
+    }
+}
+
+/// What an engine keeps for the reads of one loop of `GroveDb`
+/// ([`Engine::kept_view`]).
+pub trait KeptView {
+    /// The reads of the loop, on `grove_version`.
+    fn reads<'v>(
+        &'v self,
+        grove_version: &'v grovedb_version::version::GroveVersion,
+    ) -> Box<dyn KeptReads + 'v>;
+}
+
+/// The reads of elements of one loop of `GroveDb`, one after another in
+/// one view ([`KeptView::reads`]).
+pub trait KeptReads {
+    /// What [`Engine::read_element`] answers for the element under `key`
+    /// of the subtree at `path`, a path by its segments from the root:
+    /// the same element or error with the same cost, or `None` for a
+    /// read that is left to Merk.
+    fn read_element(
+        &mut self,
+        path: &[Vec<u8>],
+        key: &[u8],
+        allow_cache: bool,
+    ) -> Option<CostResult<crate::Element, crate::Error>>;
 }

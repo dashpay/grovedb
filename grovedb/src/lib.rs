@@ -201,8 +201,6 @@ pub use element::Element;
 pub use element::ElementFlags;
 #[cfg(any(feature = "rocksdb_storage", feature = "lignin_storage"))]
 use engine::DefaultEngine;
-#[cfg(feature = "engine_generic")]
-pub use engine::Engine;
 #[cfg(feature = "lignin_storage")]
 pub use engine::LigninEngine;
 #[cfg(all(
@@ -214,6 +212,8 @@ use engine::NoEngine;
 pub use engine::RocksDbEngine;
 #[cfg(all(feature = "rocksdb_storage", feature = "lignin_storage"))]
 pub use engine::{EitherEngine, EngineChoice, EngineKind};
+#[cfg(feature = "engine_generic")]
+pub use engine::{Engine, KeptReads, KeptView};
 #[cfg(any(feature = "engine_generic", feature = "verify"))]
 pub use grovedb_bulk_append_tree::RangePage;
 #[cfg(feature = "engine_generic")]

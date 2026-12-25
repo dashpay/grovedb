@@ -34,6 +34,21 @@
 //! on no other read by a rule of its own. A grove that a restore is
 //! writing, or one that holds the mark of a restore which did not finish
 //! (`GroveDb::has_incomplete_restore`), is read as any other.
+//!
+//! # The reads of one loop
+//!
+//! `GroveDb` follows the references of a query's rows one after another,
+//! in the one view of its operation, and stops at the first that fails.
+//! For such a loop in a snapshot the engine keeps one operation of that
+//! snapshot ([`Engine::kept_view`](crate::Engine::kept_view)): a Merk
+//! that one read of the loop opened is found open by the next, and its
+//! open is charged again at each use, as Merk's path opens it again. The
+//! rules of a chain of references stay `GroveDb`'s
+//! (`GroveDb::follow_chain`): what is kept answers the read of one
+//! element. It ends with the loop. A loop in a write transaction or in a
+//! scope keeps nothing, because such a view takes in the commits of
+//! other writers between two reads: each of its reads is made at its
+//! turn, as before.
 
 mod charge;
 mod prove;
@@ -43,6 +58,7 @@ mod tests;
 mod walk;
 
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -51,19 +67,24 @@ use std::{
 };
 
 use grovedb_costs::{CostResult, CostsExt, OperationCost};
-use grovedb_merk::store::lignin::reader::{Keyed, Lower, Pages, Rule};
+use grovedb_merk::store::lignin::{
+    reader::{Keyed, Lower, Pages, Rule},
+    LigninSnapshot,
+};
 use grovedb_path::SubtreePath;
 use grovedb_storage::flat::pending_prefix_drops_namespace;
 use grovedb_version::version::GroveVersion;
+use lignindb::snapshot::Operation;
 
 use self::{
     prove::{Follow, Proving},
     query::Asked,
-    walk::{Halt, Walk},
+    walk::{Halt, OpenMerk, Walk, Walked},
 };
 use super::{Kind, LigninEngine, LigninTransaction};
 use crate::{
     element::query_options::QueryOptions,
+    engine::{KeptReads, KeptView},
     operations::proof::{GroveDBProof, ProveOptions},
     query_result_type::{QueryResultElements, QueryResultType},
     Element, Error, PathQuery, SizedQuery,
@@ -190,6 +211,113 @@ enum Of {
     Proof,
 }
 
+/// How many Merks the reads of one loop keep open: the latest that they
+/// opened.
+const KEPT_MERKS: usize = 16;
+
+/// What the engine keeps for the reads of one loop of `GroveDb` in a
+/// snapshot: one operation of the snapshot, begun when the first read
+/// asks for it.
+struct KeptOperation<'a, 't> {
+    engine: &'a LigninEngine,
+    snapshot: &'a LigninSnapshot<'t>,
+    operation: OnceCell<Operation<'a>>,
+}
+
+impl KeptView for KeptOperation<'_, '_> {
+    fn reads<'v>(&'v self, grove_version: &'v GroveVersion) -> Box<dyn KeptReads + 'v> {
+        Box::new(Kept {
+            held: self,
+            grove_version,
+            walk: None,
+            opened: Vec::new(),
+        })
+    }
+}
+
+/// The reads of one loop in its kept operation.
+struct Kept<'v, 'a, 't> {
+    held: &'v KeptOperation<'a, 't>,
+    grove_version: &'v GroveVersion,
+    /// The walk of the reads, made when the first asks for it.
+    walk: Option<Walk<'v, Pages<'v, 'a>>>,
+    /// The Merks that the reads opened, each with its path and with what
+    /// its open is charged, the latest last. A snapshot reads one state,
+    /// in which a second open of a Merk finds what the first found and
+    /// is charged what the first was.
+    opened: Vec<(Vec<Vec<u8>>, OpenMerk<Pages<'v, 'a>>, OperationCost)>,
+}
+
+impl<'v, 'a> Kept<'v, 'a, '_> {
+    /// `Walk::get`, with the open of a Merk that an earlier read opened
+    /// taken from that read.
+    fn get(
+        &mut self,
+        path: &[Vec<u8>],
+        key: &[u8],
+        allow_cache: bool,
+        cost: &mut OperationCost,
+    ) -> Walked<Element> {
+        let held: &'v KeptOperation<'a, '_> = self.held;
+        let walk = match &mut self.walk {
+            Some(walk) => walk,
+            unmade => {
+                let operation =
+                    (held.operation).get_or_init(|| held.snapshot.snapshot().operation());
+                let lower = Pages::new(held.snapshot, operation)?;
+                let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
+                unmade.insert(Walk::new(lower, self.grove_version))
+            }
+        };
+        let opened = &mut self.opened;
+        let at = match opened
+            .iter()
+            .rposition(|(kept, ..)| kept.as_slice() == path)
+        {
+            Some(kept) => {
+                let (_, at, charged) = &opened[kept];
+                *cost += charged.clone();
+                at
+            }
+            None => {
+                let mut charged = OperationCost::default();
+                let at = walk.open_to_get(path, &mut charged);
+                *cost += charged.clone();
+                let at = at?;
+                if opened.len() == KEPT_MERKS {
+                    opened.remove(0);
+                }
+                opened.push((path.to_vec(), at, charged));
+                &opened[opened.len() - 1].1
+            }
+        };
+        let shown = SubtreePath::from(path);
+        let found = walk.get_in(at, path, &shown, key, allow_cache, cost)?;
+        found.map_err(Halt::Failed)
+    }
+}
+
+impl KeptReads for Kept<'_, '_, '_> {
+    fn read_element(
+        &mut self,
+        path: &[Vec<u8>],
+        key: &[u8],
+        allow_cache: bool,
+    ) -> Option<CostResult<Element, Error>> {
+        let engine = self.held.engine;
+        if !engine.reader.on.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(test)]
+        if crate::tests::faultable_reads::a_read_is_armed() {
+            return engine.pass_on(FAULT_ARMED);
+        }
+        let mut cost = OperationCost::default();
+        let answer = self.get(path, key, allow_cache, &mut cost);
+        engine.answered(Of::Elements, answer, cost)
+    }
+}
+
 /// One read of `GroveDb` as the upper half makes it, on whichever lower
 /// half its transaction has.
 trait Read {
@@ -228,7 +356,11 @@ fn segments<'p, B: AsRef<[u8]>>(path: &'p SubtreePath<'_, B>) -> Vec<&'p [u8]> {
 
 impl LigninEngine {
     /// Switches the reader on or off for the reads of this engine. With
-    /// it off, every read goes through Merk.
+    /// it off, every read goes through Merk. An operation that is under
+    /// way on another thread may see the switch change between two of
+    /// its reads: a loop that follows the references of a query's rows
+    /// looks at it when it follows its first reference and at each read
+    /// of an element after that.
     pub fn read_with_the_reader(&self, on: bool) {
         self.reader.on.store(on, Ordering::Relaxed);
     }
@@ -284,18 +416,51 @@ impl LigninEngine {
                 read.run(&mut Walk::new(lower, grove_version), &mut cost)
             }
         };
+        self.answered(R::OF, answer, cost)
+    }
+
+    /// Counts a read `of` its kind that the reader made, and answers what
+    /// the read answers through Merk, or `None` for one that the reader
+    /// passed on.
+    fn answered<T>(
+        &self,
+        of: Of,
+        answer: Result<T, Halt>,
+        cost: OperationCost,
+    ) -> Option<CostResult<T, Error>> {
         let answer = match answer {
             Ok(answer) => Ok(answer),
             Err(Halt::Failed(error)) => Err(error),
             Err(Halt::Passed(rule)) => return self.pass_on(rule),
         };
         self.reader.served.fetch_add(1, Ordering::Relaxed);
-        match R::OF {
+        match of {
             Of::Elements => {}
             Of::Query => drop(self.reader.queries.fetch_add(1, Ordering::Relaxed)),
             Of::Proof => drop(self.reader.proofs.fetch_add(1, Ordering::Relaxed)),
         }
         Some(answer.wrap_with_cost(cost))
+    }
+
+    /// [`Engine::kept_view`](crate::Engine::kept_view) of this engine:
+    /// an operation of the snapshot that the loop reads in. A loop in a
+    /// write transaction or in a scope is given nothing, and each of its
+    /// reads is made at its turn ([`Self::element_read`]).
+    pub(super) fn view_kept<'a>(
+        &'a self,
+        transaction: &'a LigninTransaction<'_>,
+    ) -> Option<Box<dyn KeptView + 'a>> {
+        if !self.reader.on.load(Ordering::Relaxed) {
+            return None;
+        }
+        match &transaction.kind {
+            Kind::Snapshot(snapshot, _) => Some(Box::new(KeptOperation {
+                engine: self,
+                snapshot,
+                operation: OnceCell::new(),
+            })),
+            Kind::Write(_) | Kind::Scope(_) => None,
+        }
     }
 
     /// [`Engine::read_element`](crate::Engine::read_element) of this
