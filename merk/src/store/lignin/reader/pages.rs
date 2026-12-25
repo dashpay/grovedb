@@ -31,7 +31,7 @@ use lignin_tree::{
 };
 use lignindb::{
     snapshot::{Opened, Operation, OperationGuard},
-    txn::{Column, Subtree},
+    txn::{Column, StandIns, Subtree},
 };
 
 use super::{
@@ -39,6 +39,7 @@ use super::{
         access::fault,
         directory::keeps_flat_records,
         feature::{decode_aggregate, decode_feature, encode_aggregate, encode_feature, Tp12},
+        left::Left,
         refused, LigninSnapshot, MODEL,
     },
     seam::{Answer, HashOf, Lower, Record, Rule, Span, Stop, Visit},
@@ -109,6 +110,15 @@ const fn side(left: bool) -> Side {
 #[derive(Debug, Clone, Copy)]
 pub struct PageMerk {
     root: Option<CellAddress>,
+}
+
+/// A walk of the keys of a Merk on pages: the root it goes down from, and
+/// the prefix of the Merk's subtree, by which the store says what lies
+/// beside it.
+#[derive(Debug, Clone, Copy)]
+pub struct PageKeys {
+    root: Option<CellAddress>,
+    prefix: [u8; 32],
 }
 
 /// The record of a node on pages: the node's cell in its pinned page.
@@ -195,6 +205,9 @@ pub struct Pages<'a, 'o> {
     page: Option<PinnedPage<'a>>,
     buffers: LoadBuffers,
     value: ValueBuf,
+    /// The subtree whose aux keyspace keeps the marks of flat drops, where
+    /// the lower half was told one ([`Self::left_behind_in`]).
+    left_behind: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Pages<'_, '_> {
@@ -213,6 +226,34 @@ impl<'a, 'o> Pages<'a, 'o> {
             page: None,
             buffers: LoadBuffers::new(),
             value: ValueBuf::new(),
+            left_behind: None,
+        })
+    }
+
+    /// The same lower half, which counts beside a Merk what flat drops
+    /// left behind, by the marks kept in the aux keyspace of `home`, as a
+    /// cursor of a handle that was told the same does
+    /// (`LigninNodeStore::left_behind_in`).
+    #[must_use]
+    pub fn left_behind_in(mut self, home: [u8; 32]) -> Self {
+        self.left_behind = Some(home);
+        self
+    }
+
+    /// A walk of the keys of the subtree `prefix`, from the root that the
+    /// subtree directory has for it, for a test that names a subtree with
+    /// no host.
+    #[cfg(test)]
+    pub(in crate::store::lignin) fn keys_of(&mut self, prefix: [u8; 32]) -> Result<PageKeys, Stop> {
+        let opened = (self.operation.open(Subtree::new(prefix))).map_err(unread)?;
+        if let Some(opened) = &opened
+            && opened.holds_unlinked().map_err(unread)?
+        {
+            return Err(Stop::Passed(UNLINKED));
+        }
+        Ok(PageKeys {
+            root: opened.and_then(|opened| opened.root()),
+            prefix,
         })
     }
 
@@ -330,9 +371,14 @@ impl<'a, 'o> Pages<'a, 'o> {
 }
 
 impl<'a, 'o> Lower for Pages<'a, 'o> {
+    type Keys = PageKeys;
     type Link = CellAddress;
     type Merk = PageMerk;
     type Record = PageRecord<'a>;
+
+    fn reads_one_state(&self) -> bool {
+        true
+    }
 
     fn base(&mut self) -> Result<PageMerk, Stop> {
         let base = self.base.as_ref().ok_or(Stop::Passed(NO_BASE))?;
@@ -451,19 +497,45 @@ impl<'a, 'o> Lower for Pages<'a, 'o> {
         Self::value_of(self.base.as_ref(), &record.0, &mut self.value)
     }
 
-    fn values<S: AsRef<[u8]>>(
+    fn keys<S: AsRef<[u8]>>(
         &mut self,
-        merk: &PageMerk,
+        merk: Option<&PageMerk>,
         path: &[S],
+    ) -> Result<PageKeys, Stop> {
+        match merk {
+            // A cursor shows the unlinked records of the subtree among
+            // the nodes.
+            Some(_) => self.no_unlinked(path)?,
+            // And the records of a subtree that no element hosts.
+            None => self.none_at(path)?,
+        }
+        Ok(PageKeys {
+            root: merk.and_then(|merk| merk.root),
+            prefix: build_prefix(path.into()).value,
+        })
+    }
+
+    fn values(
+        &mut self,
+        keys: &mut PageKeys,
         span: Span<'_>,
         visit: &mut Visit<'_, PageRecord<'a>>,
     ) -> Result<bool, Stop> {
-        // A cursor shows the unlinked records of the subtree among the
-        // nodes.
-        self.no_unlinked(path)?;
-        match merk.root {
+        match keys.root {
             Some(root) => self.visit_from(root, span.from, &span, visit),
             None => Ok(true),
+        }
+    }
+
+    fn beside(&mut self, keys: &mut PageKeys, back: bool, limit: usize) -> Result<usize, Stop> {
+        let subtree = Subtree::new(keys.prefix);
+        let count = |marks: Option<StandIns<'_>>| {
+            let beside = (self.operation).beside_with(Column::Data, subtree, back, limit, marks);
+            beside.map_err(unread)
+        };
+        match Left::of(self.left_behind, cost_model::Keyspace::Data, &keys.prefix) {
+            Some(left) => left.beside(back, |marks| count(Some(marks))),
+            None => count(None),
         }
     }
 }

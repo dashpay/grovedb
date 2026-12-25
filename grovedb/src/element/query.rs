@@ -1037,6 +1037,19 @@ pub(crate) fn get_path_query_internal<'db, E: Engine>(
         .iter()
         .map(|x| x.as_slice())
         .collect::<Vec<_>>();
+    if let Some(transaction) = transaction
+        && let Some(read) = storage.read_query(
+            path_slices.as_slice(),
+            &path_query.query,
+            inherited_instance_limit,
+            query_options,
+            result_type,
+            transaction,
+            grove_version,
+        )
+    {
+        return read;
+    }
     get_query_apply_function_internal(
         storage,
         path_slices.as_slice(),

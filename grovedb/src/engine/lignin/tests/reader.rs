@@ -40,6 +40,11 @@ use crate::{
     Element, TransactionArg,
 };
 
+mod proofs;
+mod queries;
+mod restore;
+mod state;
+
 /// Numbers that a seed fixes (xorshift64*).
 struct Random(u64);
 
@@ -419,6 +424,8 @@ fn same_at(
 
 fn add(total: &mut ReaderCounts, counts: ReaderCounts) {
     total.served += counts.served;
+    total.queries += counts.queries;
+    total.proofs += counts.proofs;
     for (rule, passed) in counts.passed {
         *total.passed.entry(rule).or_default() += passed;
     }
@@ -595,19 +602,56 @@ fn a_small_grove(v: &GroveVersion) -> (tempfile::TempDir, Lignin) {
     (dir, db)
 }
 
-/// A point read on a grove version one of whose functions on its way is
-/// another than the reader says is passed on, and is what it is through
-/// Merk.
+/// A read on a grove version one of whose functions on its way is another
+/// than the reader says is passed on, and is what it is through Merk: a
+/// point read, a path query and its proof where an element is read
+/// otherwise, and a path query where a row is pushed otherwise.
 #[test]
 fn a_grove_version_that_the_reader_does_not_say_is_read_through_merk() {
+    use grovedb_merk::proofs::Query;
+
+    use crate::{query_result_type::QueryResultType, PathQuery, SizedQuery};
+
     const VERSION: &str = "a grove version whose read the reader does not say";
     let (_dir, db) = a_small_grove(GroveVersion::latest());
     let mut unknown = GroveVersion::latest().clone();
     unknown.grovedb_versions.element.get_optional_from_storage = 2;
+    let mut pushed_otherwise = GroveVersion::latest().clone();
+    pushed_otherwise.grovedb_versions.element.path_query_push = 3;
     let engine = db.engine();
     let before = engine.reader_counts();
     let at = vec![b"tree".to_vec()];
     same_at(&db, &at, b"key", None, &unknown, "on another grove version");
+
+    let mut all = Query::new();
+    all.insert_all();
+    let path_query = PathQuery::new(at, SizedQuery::new(all, None, None));
+    let pairs = QueryResultType::QueryKeyElementPairResultType;
+    let rows = |v: &GroveVersion| {
+        let rows = db.query_raw(&path_query, true, true, true, pairs, None, v);
+        (format!("{:?}", rows.value), rows.cost)
+    };
+    let proof = |v: &GroveVersion| {
+        let proof = db.prove_query(&path_query, None, v);
+        (format!("{:?}", proof.value), proof.cost)
+    };
+    type Ask<'a> = &'a dyn Fn(&GroveVersion) -> (String, OperationCost);
+    let asked: [(Ask<'_>, &GroveVersion); 3] = [
+        (&rows, &unknown),
+        (&proof, &unknown),
+        (&rows, &pushed_otherwise),
+    ];
+    for (n, (ask, v)) in asked.into_iter().enumerate() {
+        engine.read_with_the_reader(false);
+        let through_merk = ask(v);
+        engine.read_with_the_reader(true);
+        let through_the_reader = ask(v);
+        engine.read_with_the_reader(false);
+        assert_eq!(through_the_reader, through_merk, "read {n}");
+        let passed = engine.reader_counts().passed.get(VERSION).copied();
+        assert!(passed > Some(n as u64), "read {n}: {passed:?}");
+    }
+
     let after = engine.reader_counts();
     assert_eq!(after.served, before.served);
     let passed = after.passed.get(VERSION).copied().unwrap_or(0);
@@ -844,65 +888,20 @@ fn a_read_through_an_element_of_every_kind_is_as_through_merk() {
     }
 }
 
-/// A read on a snapshot of a grove that holds the mark of a restore which
-/// did not finish is passed on, and counted under its rule. A read in a
-/// write transaction of that grove is answered by the reader, and so is a
-/// read on a snapshot once the mark is gone.
-#[test]
-fn a_grove_with_the_mark_of_a_restore_is_read_through_merk_on_a_snapshot() {
-    const RESTORING: &str = "a grove whose restore has not finished";
-    let dir = tempfile::tempdir().expect("a directory");
-    let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
-    let v = GroveVersion::latest();
-    let root: &[&[u8]] = &[];
-    let item = Element::new_item(b"an item".to_vec());
-    db.insert(root, b"key", item.clone(), None, None, v)
-        .unwrap()
-        .expect("an insert");
-    let engine = db.engine();
-    // The read with the reader off and with it on, and what the reader
-    // counted for the second.
-    let read = |transaction: TransactionArg<'_, '_, super::LigninEngine>| {
-        engine.read_with_the_reader(false);
-        let through_merk = seen(db.get(root, b"key", transaction, v));
-        engine.read_with_the_reader(true);
-        let before = engine.reader_counts();
-        let through_the_reader = seen(db.get(root, b"key", transaction, v));
-        engine.read_with_the_reader(false);
-        assert_eq!(through_the_reader, through_merk);
-        let after = engine.reader_counts();
-        let restoring = |counts: &ReaderCounts| counts.passed.get(RESTORING).copied();
-        (
-            after.served - before.served,
-            restoring(&after).unwrap_or(0) - restoring(&before).unwrap_or(0),
-            after.passed_on() - before.passed_on(),
-        )
-    };
-    assert_eq!(read(None), (1, 0, 0));
-
-    let mark = crate::replication::INCOMPLETE_RESTORE_AUX_KEY;
-    (db.put_aux(mark, b"a root hash", None, None).unwrap()).expect("the mark is put");
-    assert!(db.has_incomplete_restore().expect("a read of the mark"));
-    assert_eq!(read(None), (0, 1, 1));
-    let transaction = db.start_transaction();
-    assert_eq!(read(Some(&transaction)), (1, 0, 0));
-    drop(transaction);
-
-    (db.delete_aux(mark, None, None).unwrap()).expect("the mark is removed");
-    assert_eq!(read(None), (1, 0, 0));
-}
-
 /// The source files of the reader's upper half, and the seam they are
 /// written against, from the root of the workspace.
-const UPPER_HALF: [&str; 3] = [
+const UPPER_HALF: [&str; 6] = [
     "grovedb/src/engine/lignin/reader/walk.rs",
     "grovedb/src/engine/lignin/reader/charge.rs",
+    "grovedb/src/engine/lignin/reader/query.rs",
+    "grovedb/src/engine/lignin/reader/prove.rs",
     "merk/src/store/lignin/reader/seam.rs",
+    "merk/src/store/lignin/reader/prove.rs",
 ];
 
 /// What no file of the upper half names: the crates of the store, and
 /// what a lower half is made of.
-const OF_A_STORE: [&str; 30] = [
+const OF_A_STORE: [&str; 32] = [
     "lignin_format",
     "lignin_tree",
     "lignin_store",
@@ -922,7 +921,9 @@ const OF_A_STORE: [&str; 30] = [
     "Pages",
     "PageMerk",
     "PageRecord",
+    "PageKeys",
     "Keyed",
+    "KeyedKeys",
     "KeyedMerk",
     "KeyedLink",
     "KeyedRecord",
@@ -972,8 +973,10 @@ fn the_upper_half_names_nothing_of_a_store() {
     );
 }
 
+/// The reader of a new engine is on, but in a test run that has it off,
+/// and the switch of the engine turns it either way.
 #[test]
-fn the_reader_of_a_new_engine_is_off_but_where_a_test_run_asks_for_it() {
+fn the_reader_of_a_new_engine_is_on_but_where_a_test_run_has_it_off() {
     let dir = tempfile::tempdir().expect("a directory");
     let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
     let v = GroveVersion::latest();
@@ -982,17 +985,65 @@ fn the_reader_of_a_new_engine_is_off_but_where_a_test_run_asks_for_it() {
     db.insert(root, b"key", item.clone(), None, None, v)
         .unwrap()
         .expect("an insert");
-    let asked_for = std::env::var_os("GROVEDB_TEST_READER").is_some();
+    let off = std::env::var_os("GROVEDB_TEST_READER").is_some_and(|reader| reader == "off");
     let read = |db: &Lignin| {
         let before = db.engine().reader_counts().served;
         assert_eq!(db.get(root, b"key", None, v).unwrap().expect("a get"), item);
         db.engine().reader_counts().served - before
     };
-    println!("the reader of a new engine is on: {asked_for}");
-    assert_eq!(read(&db), u64::from(asked_for));
+    println!("the reader of a new engine is on: {}", !off);
+    assert_eq!(read(&db), u64::from(!off));
     db.engine().read_with_the_reader(true);
     assert_eq!(read(&db), 1);
     db.engine().read_with_the_reader(false);
     assert_eq!(read(&db), 0);
     assert_eq!(db.engine().reader_counts().passed_on(), 0);
+}
+
+/// What the reader of an engine counted is in the sum of the process
+/// once the engine is closed: the reads it answered, and those it passed
+/// on, by rule. Other tests close engines beside this one, so the sum is
+/// held to have grown by this engine's counts at least.
+#[test]
+fn the_counts_of_an_engine_that_is_closed_are_in_the_sum_of_the_process() {
+    use crate::engine::lignin::reader::counts_of_closed_engines;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
+    let v = GroveVersion::latest();
+    let root: &[&[u8]] = &[];
+    let item = Element::new_item(b"an item".to_vec());
+    db.insert(root, b"key", item.clone(), None, None, v)
+        .unwrap()
+        .expect("an insert");
+    db.insert(root, b"flat", Element::empty_mmr_tree(), None, None, v)
+        .unwrap()
+        .expect("an insert");
+    db.engine().read_with_the_reader(true);
+    let before_these = db.engine().reader_counts();
+    for _ in 0..7 {
+        assert_eq!(db.get(root, b"key", None, v).unwrap().expect("a get"), item);
+    }
+    // A read under a tree that keeps flat records is passed on.
+    let under: &[&[u8]] = &[b"flat"];
+    for _ in 0..3 {
+        let _ = db.get(under, b"key", None, v).unwrap();
+    }
+    let own = db.engine().reader_counts();
+    assert_eq!(own.served - before_these.served, 7);
+    let flat = FLAT_RECORDS.0;
+    let passed = |counts: &ReaderCounts| counts.passed.get(flat).copied().unwrap_or(0);
+    assert_eq!(passed(&own) - passed(&before_these), 3);
+
+    let before = counts_of_closed_engines();
+    drop(db);
+    let after = counts_of_closed_engines();
+    assert!(
+        after.served >= before.served + own.served,
+        "{after:?} after {before:?} and {own:?}"
+    );
+    assert!(
+        passed(&after) >= passed(&before) + passed(&own),
+        "{after:?} after {before:?} and {own:?}"
+    );
 }

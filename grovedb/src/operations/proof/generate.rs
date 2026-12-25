@@ -1228,6 +1228,18 @@ impl<E: Engine> GroveDb<E> {
 
         let mut limit = path_query.query.limit;
 
+        let follow =
+            |path: &[Vec<u8>]| self.follow_reference(path.into(), true, None, grove_version);
+        if let Some(proved) = (self.db).read_proof(
+            path_query,
+            &prove_options,
+            &follow,
+            &snapshot_transaction,
+            grove_version,
+        ) {
+            return proved.add_cost(cost);
+        }
+
         let root_layer = cost_return_on_error!(
             &mut cost,
             self.prove_subqueries(
@@ -2315,6 +2327,19 @@ impl<E: Engine> GroveDb<E> {
                 "proved path queries can not be for limit 0",
             ))
             .wrap_with_cost(cost);
+        }
+
+        let follow = |path: &[Vec<u8>]| {
+            self.follow_reference_with_max_hop(path.into(), None, true, None, grove_version)
+        };
+        if let Some(proved) = (self.db).read_proof(
+            path_query,
+            &prove_options,
+            &follow,
+            &snapshot_transaction,
+            grove_version,
+        ) {
+            return proved.add_cost(cost);
         }
 
         let mut limit_state = super::V1LimitState::new(path_query.query.limit);

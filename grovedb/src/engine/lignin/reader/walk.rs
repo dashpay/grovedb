@@ -14,7 +14,7 @@ use grovedb_merk::{
     element::tree_type::ElementTreeTypeExtensions,
     error::MerkErrorLazyExt,
     store::lignin::reader::{Lower, Record, Rule, Stop},
-    Error as MerkError, MerkType,
+    Error as MerkError, MerkType, TreeType,
 };
 use grovedb_version::version::GroveVersion;
 use grovedb_visualize::DebugByteVectors;
@@ -61,9 +61,38 @@ impl From<Stop> for Halt {
 
 pub(super) type Walked<T> = Result<T, Halt>;
 
+/// Which caller of `open_merk` an open is made for, by which the error
+/// of a host that is not read is worded (`OpenMerkErrorsCompat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenFor {
+    /// `GroveDb::open_transactional_merk_at_path`.
+    AtPath,
+    /// `compat::merk_optional_tx`.
+    OptionalTx,
+}
+
+/// A Merk that the walk has come to, from which a Merk below it is gone
+/// down to without the way from the base.
+pub(super) struct Near<L: Lower> {
+    /// The Merk.
+    pub(super) merk: L::Merk,
+    /// How many segments its path has: it is the Merk at the first
+    /// `depth` segments of every path that is gone down to from it.
+    pub(super) depth: usize,
+}
+
+impl<L: Lower> Clone for Near<L> {
+    fn clone(&self) -> Self {
+        Self {
+            merk: self.merk.clone(),
+            depth: self.depth,
+        }
+    }
+}
+
 /// What a lower half could not say of a record it gave: passed on, as a
 /// read that failed.
-fn said<T>(of_the_record: Result<T, MerkError>) -> Walked<T> {
+pub(super) fn said<T>(of_the_record: Result<T, MerkError>) -> Walked<T> {
     of_the_record.map_err(|_| Halt::Passed(FAILED))
 }
 
@@ -71,7 +100,7 @@ fn undecoded(error: impl std::fmt::Display) -> MerkError {
     MerkError::CorruptedData(format!("unable to deserialize element: {error}"))
 }
 
-fn lens<S: AsRef<[u8]>>(path: &[S]) -> impl Iterator<Item = usize> + '_ {
+pub(super) fn lens<S: AsRef<[u8]>>(path: &[S]) -> impl Iterator<Item = usize> + '_ {
     path.iter().map(|segment| segment.as_ref().len())
 }
 
@@ -84,8 +113,22 @@ pub(super) struct OpenMerk<L: Lower> {
     /// the root-key record names for the Merk that no element hosts.
     /// `None` for a Merk that is opened with no node.
     pub(super) root: Option<L::Record>,
-    /// Whether Merk opens it as the base Merk or as a layered one.
-    pub(super) kind: MerkType,
+    /// Whether Merk opens it as a layered Merk, and not as the base Merk.
+    pub(super) layered: bool,
+    /// The type of tree that Merk opens it as: that of the element which
+    /// hosts it, and a plain tree for the Merk that no element hosts.
+    pub(super) tree_type: TreeType,
+}
+
+impl<L: Lower> Clone for OpenMerk<L> {
+    fn clone(&self) -> Self {
+        Self {
+            merk: self.merk.clone(),
+            root: self.root.clone(),
+            layered: self.layered,
+            tree_type: self.tree_type,
+        }
+    }
 }
 
 /// One read of the upper half, on a lower half that was made for it.
@@ -105,7 +148,7 @@ impl<'v, L: Lower> Walk<'v, L> {
     /// Passes a point read on that a function of another version than the
     /// reader says would make: the open of a Merk by its path
     /// (`open_merk_v0`) and the functions of `Element` under it.
-    fn point_read_is_said(&self) -> Walked<()> {
+    pub(super) fn point_read_is_said(&self) -> Walked<()> {
         let element = &self.grove_version.grovedb_versions.element;
         let carries_at_the_write = matches!(
             crate::propagation::rules(self.grove_version).map(|rules| rules.carrier()),
@@ -124,7 +167,7 @@ impl<'v, L: Lower> Walk<'v, L> {
 
     /// The element in `record`, a record of `merk`, or the error of an
     /// element that does not decode.
-    fn element(
+    pub(super) fn element(
         &mut self,
         merk: &L::Merk,
         record: &L::Record,
@@ -138,17 +181,25 @@ impl<'v, L: Lower> Walk<'v, L> {
     ///
     /// Merk's path finds the Merk by the name of its path and reads no
     /// element on the way. A lower half that names a Merk so is asked for
-    /// it. One that names a Merk from its host goes down from the base,
-    /// through the element under each segment.
-    fn way_down<S: AsRef<[u8]>>(&mut self, path: &[S]) -> Walked<Option<L::Merk>> {
+    /// it. One that names a Merk from its host goes down through the
+    /// element under each segment: from `near`, a Merk on the path that
+    /// the walk has come to already, or from the base.
+    pub(super) fn way_down<S: AsRef<[u8]>>(
+        &mut self,
+        path: &[S],
+        near: Option<&Near<L>>,
+    ) -> Walked<Option<L::Merk>> {
         if path.is_empty() {
             return Ok(Some(self.lower.base()?));
         }
         if let Some(merk) = self.lower.at(path)? {
             return Ok(Some(merk));
         }
-        let mut merk = self.lower.base()?;
-        for depth in 0..path.len() {
+        let (mut merk, from) = match near {
+            Some(near) if near.depth <= path.len() => (near.merk.clone(), near.depth),
+            _ => (self.lower.base()?, 0),
+        };
+        for depth in from..path.len() {
             let key = path[depth].as_ref();
             let found = self.lower.find(&merk, &path[..depth], key)?;
             let element = match &found {
@@ -207,7 +258,8 @@ impl<'v, L: Lower> Walk<'v, L> {
         Ok(OpenMerk {
             merk,
             root,
-            kind: MerkType::BaseMerk,
+            layered: false,
+            tree_type: TreeType::NormalTree,
         })
     }
 
@@ -266,6 +318,19 @@ impl<'v, L: Lower> Walk<'v, L> {
         path: &[S],
         cost: &mut OperationCost,
     ) -> Walked<OpenMerk<L>> {
+        self.open_for(path, OpenFor::AtPath, None, cost)
+    }
+
+    /// The open of the Merk at `path` for a read, with what it is
+    /// charged: `open_merk_v0`, as the caller `of` calls it. The way down
+    /// to the host of the Merk begins at `near` where one is given.
+    pub(super) fn open_for<S: AsRef<[u8]>>(
+        &mut self,
+        path: &[S],
+        of: OpenFor,
+        near: Option<&Near<L>>,
+        cost: &mut OperationCost,
+    ) -> Walked<OpenMerk<L>> {
         if lens(path).any(|len| len > MAX_SEGMENT_LEN) {
             return Err(Halt::Failed(Error::InvalidInput(
                 "path segment length must be at most 255 bytes",
@@ -277,17 +342,23 @@ impl<'v, L: Lower> Walk<'v, L> {
         };
         let key = key.as_ref();
         *cost += MODEL.open_by_path(lens(above));
-        let host_merk = self.way_down(above)?;
+        let host_merk = self.way_down(above, near)?;
         let (record, element) = match self.host(host_merk.as_ref(), above, key, cost)? {
             Ok(host) => host,
             Err(error) => {
                 let above = above.iter().map(|segment| segment.as_ref().to_vec());
-                return Err(Halt::Failed(Error::InvalidParentLayerPath(format!(
-                    "could not get key {} for parent {:?} of subtree: {}",
-                    hex::encode(key),
-                    DebugByteVectors(above.collect()),
-                    Error::from(error)
-                ))));
+                return Err(Halt::Failed(match of {
+                    OpenFor::AtPath => Error::InvalidParentLayerPath(format!(
+                        "could not get key {} for parent {:?} of subtree: {}",
+                        hex::encode(key),
+                        DebugByteVectors(above.collect()),
+                        Error::from(error)
+                    )),
+                    OpenFor::OptionalTx => Error::PathParentLayerNotFound(format!(
+                        "could not get key for parent of subtree optional on tx: {}",
+                        Error::from(error)
+                    )),
+                }));
             }
         };
         let Some((root_key, tree_type)) = element.root_key_and_tree_type() else {
@@ -315,7 +386,8 @@ impl<'v, L: Lower> Walk<'v, L> {
         Ok(OpenMerk {
             merk,
             root,
-            kind: MerkType::LayeredMerk,
+            layered: true,
+            tree_type,
         })
     }
 
@@ -326,7 +398,7 @@ impl<'v, L: Lower> Walk<'v, L> {
     ///
     /// It follows `Merk::get` (`get_node_fn`, `get_node_direct_fn`) of
     /// `merk/src/merk/get.rs`.
-    fn element_under<S: AsRef<[u8]>>(
+    pub(super) fn element_under<S: AsRef<[u8]>>(
         &mut self,
         at: &OpenMerk<L>,
         path: &[S],
@@ -375,8 +447,23 @@ impl<'v, L: Lower> Walk<'v, L> {
             }
             opened => opened?,
         };
-        // `Element::get`, and the context that the caller gives its error.
-        let found = self.element_under(&at, path, key, allow_cache, cost)?;
+        let found = self.get_in(&at, path, shown, key, allow_cache, cost)?;
+        found.map_err(Halt::Failed)
+    }
+
+    /// `Element::get` on the Merk `at`, the Merk at `path`, that was just
+    /// opened, with the context that its caller gives the error of a key
+    /// that holds no element: the path, as `shown` names it.
+    pub(super) fn get_in<S: AsRef<[u8]>>(
+        &mut self,
+        at: &OpenMerk<L>,
+        path: &[S],
+        shown: &dyn std::fmt::Display,
+        key: &[u8],
+        allow_cache: bool,
+        cost: &mut OperationCost,
+    ) -> Walked<Result<Element, Error>> {
+        let found = self.element_under(at, path, key, allow_cache, cost)?;
         let found = found.and_then(|element| {
             element.ok_or_else(|| {
                 let key_single_byte = match key {
@@ -389,14 +476,36 @@ impl<'v, L: Lower> Walk<'v, L> {
                     hex::encode(key),
                     key_single_byte,
                     root_key.unwrap_or("None".to_string()),
-                    at.kind,
+                    match at.layered {
+                        true => MerkType::LayeredMerk,
+                        false => MerkType::BaseMerk,
+                    },
                 ))
             })
         });
         let found = found
             .wrap_with_cost(OperationCost::default())
             .add_context_with(|| format!("path is {shown}"));
-        found.value.map_err(|error| Halt::Failed(error.into()))
+        Ok(found.value.map_err(Error::from))
+    }
+
+    /// `Element::get_optional` on the Merk `at`, the Merk at `path`, that
+    /// was just opened, with the path added to its error as `shown` names
+    /// it.
+    pub(super) fn get_optional_in<S: AsRef<[u8]>>(
+        &mut self,
+        at: &OpenMerk<L>,
+        path: &[S],
+        shown: &dyn std::fmt::Display,
+        key: &[u8],
+        allow_cache: bool,
+        cost: &mut OperationCost,
+    ) -> Walked<Result<Option<Element>, Error>> {
+        let found = self.element_under(at, path, key, allow_cache, cost)?;
+        let found = found
+            .wrap_with_cost(OperationCost::default())
+            .add_context_with(|| format!("path is {shown}"));
+        Ok(found.value.map_err(Error::from))
     }
 
     /// `GroveDb::get_raw_optional_on_transaction_caching_optional`: the

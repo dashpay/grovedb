@@ -22,26 +22,39 @@
 //! A second test holds each rule by which a lower half leaves a read to
 //! Merk's path, and what the lower half on a view that reads by key does
 //! where the location of a cell ends under it.
+//!
+//! A third holds the proof that the reader makes of a list of query items
+//! in one Merk ([`prove`]) to the one a Merk makes on a handle of the same
+//! view: the same operations, the same limit left and the same cost.
 
+use std::collections::BTreeMap;
+
+use grovedb_costs::OperationCost;
+use grovedb_element::{
+    reference_path::ReferencePathType, BackwardReference, BackwardReferences, Element,
+};
 use grovedb_storage::{prefix::build_prefix, FlatStore};
+use grovedb_version::version::GROVE_VERSIONS;
 
 use super::{
-    apply, basic, be, commit, key, open, random_batch, version, views::Facade, Lignin, Outcome,
-    Random, Unsteady, NO_VALUE_DEFINED_COST, ROOT, TREE_TYPES,
+    apply, basic, be, commit, feature, key, open, proof::elements, random_batch, version,
+    views::Facade, Lignin, Outcome, Random, Unsteady, NO_VALUE_DEFINED_COST, ROOT, TREE_TYPES,
 };
 use crate::{
+    proofs::{query::QueryItem, Node, Op as ProofOp, Query},
     store::{
         lignin::{
             reader::{
-                Answer, HashOf, Keyed, Lower, Pages, Record, Rule, Span, Stop, FLAT_RECORDS,
-                NOT_HOSTED, NO_BASE, SECONDARY, UNLINKED,
+                prove, prove_aggregate, root_hash, Answer, HashOf, Keyed, Lower, Over, Pages, Paid,
+                Record, Rule, Span, Stop, FLAT_RECORDS, NOT_HOSTED, NO_BASE, NO_PROOF, SECONDARY,
+                UNLINKED,
             },
             LigninNodeStore, LigninSnapshot, LigninSubtree, LigninView, LigninWriter,
         },
         NodeChange, NodeStore,
     },
     tree::TreeNode,
-    TreeFeatureType, TreeType,
+    Merk, Op, TreeFeatureType, TreeType,
 };
 
 const NO_PATH: &[&[u8]] = &[];
@@ -159,8 +172,13 @@ fn held_to<L: Lower>(lower: &mut L, nodes: &[TreeNode], random: &mut Random, at:
         assert!(found.is_none(), "a node under {absent:?}, {at}");
     }
 
-    // The values from key to key.
+    // The values from key to key, in a walk that goes on from one span to
+    // the next and is begun again now and then.
+    let mut keys = lower.keys(Some(&merk), NO_PATH).expect("a walk");
     for _ in 0..60 {
+        if random.below(4) == 0 {
+            keys = lower.keys(Some(&merk), NO_PATH).expect("a walk");
+        }
         let bound = |random: &mut Random| match random.below(4) {
             0 => None,
             1 if !nodes.is_empty() => {
@@ -214,7 +232,7 @@ fn held_to<L: Lower>(lower: &mut L, nodes: &[TreeNode], random: &mut Random, at:
         let mut seen: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         let mut shown: Vec<L::Record> = Vec::new();
         let went_through = lower
-            .values(&merk, NO_PATH, span, &mut |record, value| {
+            .values(&mut keys, span, &mut |record, value| {
                 seen.push((record.key().to_vec(), value.map(<[u8]>::to_vec)));
                 shown.push(record.clone());
                 Ok(seen.len() < most)
@@ -360,8 +378,11 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
     let merk = keyed.base().expect("the base Merk");
     let by_key = keyed.find(&merk, NO_PATH, b"a record");
     assert_eq!(passed(by_key, "a flat record by its key"), FLAT_RECORDS);
-    let range = keyed.values(&merk, NO_PATH, WHOLE, &mut |_, _| Ok(true));
+    let mut keys = keyed.keys(Some(&merk), NO_PATH).expect("a walk");
+    let range = keyed.values(&mut keys, WHOLE, &mut |_, _| Ok(true));
     assert_eq!(passed(range, "a range over a flat record"), FLAT_RECORDS);
+    assert_eq!(format!("{keys:?}"), "KeyedKeys { .. }");
+    drop(keys);
     assert_eq!(format!("{keyed:?}"), "Keyed { .. }");
     drop(transaction);
 
@@ -427,9 +448,11 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
         assert_eq!(passed(record, "the key of the record"), UNLINKED);
         let miss = pages.find(&merk, NO_PATH, &be(50));
         assert_eq!(passed(miss, "a key that holds nothing"), UNLINKED);
-        let range = pages.values(&merk, NO_PATH, WHOLE, &mut |_, _| Ok(true));
+        let range = pages.keys(Some(&merk), NO_PATH);
         assert_eq!(passed(range, "a range"), UNLINKED);
         assert_eq!(passed(pages.none_at(stray), "a path"), NOT_HOSTED);
+        let walk = pages.keys(None, stray);
+        assert_eq!(passed(walk, "a walk of the path"), NOT_HOSTED);
         let nothing: &[&[u8]] = &[b"no subtree"];
         pages.none_at(nothing).expect("a path with no subtree");
     }
@@ -443,7 +466,8 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
     let value = keyed.value(&merk, &record).expect("a value").to_vec();
     assert_eq!(value, unlinked.value_as_slice());
     let mut shown = Vec::new();
-    let through = keyed.values(&merk, NO_PATH, WHOLE, &mut |record, _| {
+    let mut keys = keyed.keys(Some(&merk), NO_PATH).expect("a walk");
+    let through = keyed.values(&mut keys, WHOLE, &mut |record, _| {
         shown.push(record.key().to_vec());
         Ok(true)
     });
@@ -549,4 +573,483 @@ fn the_lower_half_by_key_gives_no_value_of_a_node_that_changed_since_its_record(
     failed(&mut keyed, &left, written);
     let removed = "a node was removed before its value was read";
     failed(&mut keyed, &right, removed);
+}
+
+/// A query item over the keys a test Merk holds and keys it does not.
+fn an_item(random: &mut Random) -> QueryItem {
+    let a_key = |random: &mut Random| match random.below(8) {
+        // A node whose value is an element of GroveDB.
+        0 | 1 => vec![0xe0, random.below(12) as u8],
+        2 => Vec::new(),
+        3 => vec![0xff; 9],
+        4 => {
+            let mut between = key(random.below(300));
+            between.push(0);
+            between
+        }
+        _ => key(random.below(300)),
+    };
+    let (a, b) = (a_key(random), a_key(random));
+    let (low, high) = match a <= b {
+        true => (a, b),
+        false => (b, a),
+    };
+    match random.below(12) {
+        0..=2 => QueryItem::Key(low),
+        3 => QueryItem::Range(low..high),
+        4 => QueryItem::RangeInclusive(low..=high),
+        5 => QueryItem::RangeFull(..),
+        6 => QueryItem::RangeFrom(low..),
+        7 => QueryItem::RangeTo(..high),
+        8 => QueryItem::RangeToInclusive(..=high),
+        9 => QueryItem::RangeAfter(low..),
+        10 => QueryItem::RangeAfterTo(low..high),
+        _ => QueryItem::RangeAfterToInclusive(low..=high),
+    }
+}
+
+/// The key of the node that holds an item with a referrer.
+const REFERRED: [u8; 2] = [0xe0, 11];
+
+/// An item with a referrer in its list: the value it is stored with, and
+/// the value a proof shows it with, which has the list emptied.
+fn referred_item() -> (Vec<u8>, Vec<u8>) {
+    let referrer = BackwardReference {
+        inverted_reference: ReferencePathType::AbsolutePathReference(vec![vec![4], vec![5]]),
+        cascade_on_update: false,
+    };
+    let item = |referrers| {
+        Element::ItemWithBackwardsReferences(vec![8; 30], referrers, None)
+            .serialize(version())
+            .expect("an element")
+    };
+    let stored = item(BackwardReferences::new(3, vec![referrer]));
+    let shown = item(BackwardReferences::with_max_incoming(3));
+    assert_ne!(stored, shown);
+    (stored, shown)
+}
+
+/// Holds the proofs that the reader makes through `lower` of lists of
+/// query items in the Merk that no element hosts to those of `merk`, a
+/// Merk on a handle of the same view, on every grove version: three lists
+/// that are named here, then drawn ones. It answers how many proofs were
+/// compared and how many nodes they found.
+fn proves_as<'db, L: Lower, S: NodeStore<'db>>(
+    lower: &mut L,
+    merk: impl Fn() -> Merk<S>,
+    tree_type: TreeType,
+    random: &mut Random,
+    at: &str,
+) -> (usize, usize) {
+    let base = lower.base().expect("the base Merk");
+    let Some(root) = lower.root(&base).expect("a root") else {
+        return (0, 0);
+    };
+    let Answer::Record(root) = lower.record(&base, &root).expect("a record") else {
+        panic!("the root is removed, {at}");
+    };
+    let (mut proofs, mut found) = (0, 0);
+    // The lists that are asked on every grove version before the drawn
+    // ones: the item with a referrer, and a range that begins after the
+    // key of the root with nothing left of the limit, in both orders.
+    let after_the_root = || vec![QueryItem::RangeAfter(root.key().to_vec()..)];
+    let named: [(Vec<QueryItem>, Option<u16>, bool); 3] = [
+        (vec![QueryItem::Key(REFERRED.to_vec())], None, true),
+        (after_the_root(), Some(0), true),
+        (after_the_root(), Some(0), false),
+    ];
+    for round in 0..named.len() * GROVE_VERSIONS.len() + 40 {
+        let grove_version = &GROVE_VERSIONS[round % GROVE_VERSIONS.len()];
+        let (items, limit, left_to_right) = match named.get(round / GROVE_VERSIONS.len()) {
+            Some(named) => named.clone(),
+            None => {
+                let mut query = Query::new();
+                for _ in 0..1 + random.below(3) {
+                    query.insert_item(an_item(random));
+                }
+                let limit = match random.below(5) {
+                    0 | 1 => None,
+                    2 => Some(1),
+                    _ => Some(1 + random.below(7) as u16),
+                };
+                (query.items, limit, random.below(3) != 0)
+            }
+        };
+        let asked = format!(
+            "{items:?} with the limit {limit:?}, left to right {left_to_right}, round {round}, \
+             {at}"
+        );
+
+        // A Merk that was opened for this proof alone: it has its root
+        // in memory and fetches every other node it goes to.
+        let mut through_merk = OperationCost::default();
+        let expected = merk()
+            .prove_unchecked_query_items(&items, limit, left_to_right, grove_version)
+            .unwrap_add_cost(&mut through_merk);
+        let (expected, left) = expected.unwrap_or_else(|error| panic!("{asked}: {error}"));
+        let expected: Vec<ProofOp> = expected.into_iter().collect();
+        let nodes = || {
+            expected.iter().filter_map(|op| match op {
+                ProofOp::Push(node) | ProofOp::PushInverted(node) => Some(node),
+                _ => None,
+            })
+        };
+        match round / GROVE_VERSIONS.len() {
+            // The item is shown with its list of referrers emptied.
+            0 => {
+                let shown: Vec<_> = nodes().filter_map(Node::key_and_value).collect();
+                let (_, emptied) = referred_item();
+                assert_eq!(shown, [(&REFERRED[..], &emptied[..])], "{asked}");
+            }
+            // With nothing left of the limit the root is shown with its
+            // key, as the bound of the range, by a proof of version 0 and
+            // by no later one.
+            1 | 2 => {
+                let proof = &grove_version.grovedb_versions.operations.proof;
+                let version_0 = proof.prove_query_non_serialized == 0;
+                let shows_a_bound = nodes().any(|node| node.key().is_some());
+                assert_eq!(shows_a_bound, version_0, "{asked}");
+            }
+            _ => {}
+        }
+
+        let mut cost = OperationCost::default();
+        let proved = prove(
+            lower,
+            &base,
+            &root,
+            &items,
+            limit,
+            left_to_right,
+            None,
+            grove_version,
+            &mut cost,
+        );
+        let proved = proved.unwrap_or_else(|stop| panic!("{asked}: {stop}"));
+        assert_eq!(proved.ops, expected, "{asked}");
+        assert_eq!(proved.limit, left, "{asked}");
+        assert_eq!(cost, through_merk, "{asked}");
+
+        // The nodes the query found are those the proof shows with a
+        // value, and in a tree whose hashes hold an aggregate the proof
+        // shows nodes with one.
+        let with_a_value = |node: &Node| {
+            matches!(
+                node,
+                Node::KV(..)
+                    | Node::KVValueHash(..)
+                    | Node::KVValueHashFeatureType(..)
+                    | Node::KVCount(..)
+                    | Node::KVSum(..)
+                    | Node::KVCountSum(..)
+                    | Node::KVCountBigSum(..)
+                    | Node::KVBigSum(..)
+            )
+        };
+        let shown = expected.iter().filter(|op| match op {
+            ProofOp::Push(node) | ProofOp::PushInverted(node) => with_a_value(node),
+            _ => false,
+        });
+        proofs += 1;
+        found += shown.count();
+        // One Merk that makes the proof and then a shorter one is charged
+        // for a node once, and so is the reader that is told what the
+        // first proof paid for.
+        if let Some(limit) = limit.filter(|limit| *limit > 1) {
+            let one = merk();
+            let prove_with = |limit: u16, cost: &mut OperationCost| {
+                one.prove_unchecked_query_items(&items, Some(limit), left_to_right, grove_version)
+                    .unwrap_add_cost(cost)
+                    .unwrap_or_else(|error| panic!("{asked}: {error}"))
+            };
+            let (mut first, mut second) = (OperationCost::default(), OperationCost::default());
+            prove_with(limit, &mut first);
+            let (again, _) = prove_with(limit - 1, &mut second);
+            let mut paid = Paid::default();
+            let (mut first_read, mut second_read) =
+                (OperationCost::default(), OperationCost::default());
+            let mut prove_through = |limit: u16, cost: &mut OperationCost| {
+                let proved = prove(
+                    lower,
+                    &base,
+                    &root,
+                    &items,
+                    Some(limit),
+                    left_to_right,
+                    Some(&mut paid),
+                    grove_version,
+                    cost,
+                );
+                proved.unwrap_or_else(|stop| panic!("{asked}: {stop}"))
+            };
+            prove_through(limit, &mut first_read);
+            let shorter = prove_through(limit - 1, &mut second_read);
+            assert_eq!(
+                shorter.ops,
+                again.into_iter().collect::<Vec<_>>(),
+                "{asked}"
+            );
+            assert_eq!((first_read, second_read), (first, second), "{asked}");
+        }
+        // The root hash of the Merk, as a tree that is a row of a proof
+        // is shown with it.
+        let mut through_merk = OperationCost::default();
+        let expected = merk().root_hash().unwrap_add_cost(&mut through_merk);
+        let mut cost = OperationCost::default();
+        let hash = root_hash(lower, &base, &root, tree_type, &mut cost);
+        let hash = hash.unwrap_or_else(|stop| panic!("the root hash, {at}: {stop}"));
+        assert_eq!(
+            (hash, cost),
+            (expected, through_merk),
+            "the root hash, {at}"
+        );
+    }
+    (proofs, found)
+}
+
+/// The proof of a list of query items in one Merk, through each lower
+/// half and on every grove version, is the proof a Merk makes on a handle
+/// of the same view and costs what that costs: for a Merk of each tree
+/// type that holds elements of the kinds a proof tells apart, written by
+/// random batches, in the transaction that wrote it and in a snapshot of
+/// what is committed. So is the root hash of the Merk.
+#[test]
+fn the_reader_proves_a_list_of_query_items_as_a_merk_does() {
+    let (mut proofs, mut found) = (0, 0);
+    for (number, tree_type) in TREE_TYPES.into_iter().enumerate() {
+        let lignin = Lignin::with_stated_value_hashes();
+        let path = lignin.path();
+        let mut random = Random(0x0c0f_fee0 + number as u64);
+        let mut model = BTreeMap::new();
+        let mut transaction = path.begin();
+        for round in 0..6 {
+            let at = format!("round {round} of {tree_type:?}");
+            let mut batch: BTreeMap<Vec<u8>, _> =
+                (random_batch(&mut random, tree_type, &mut model, true).into_iter()).collect();
+            if round == 0 {
+                batch.extend(elements(tree_type));
+                let (stored, _) = referred_item();
+                batch.insert(REFERRED.to_vec(), Op::Put(stored, feature(tree_type, 71)));
+            }
+            let batch: Vec<_> = batch.into_iter().collect();
+            let mut merk = open(LigninNodeStore::immediate(&transaction, ROOT), tree_type);
+            apply(&mut merk, &batch);
+            drop(merk);
+
+            let mut keyed = Keyed::new(LigninView::from(&transaction));
+            let opened = || open(LigninNodeStore::read_only(&transaction, ROOT), tree_type);
+            let at_view = format!("in the transaction, {at}");
+            let compared = proves_as(&mut keyed, opened, tree_type, &mut random, &at_view);
+            (proofs, found) = (proofs + compared.0, found + compared.1);
+
+            if round % 2 == 1 {
+                assert!(matches!(lignin.commit(&transaction), Outcome::Committed(_)));
+                transaction = path.begin();
+            }
+            let snapshot = LigninSnapshot::new(path.snapshot());
+            let operation = snapshot.snapshot().operation();
+            let mut pages = Pages::new(&snapshot, &operation).expect("the pages of a snapshot");
+            // Before the first commit the Merk has no node, and nothing is
+            // proved.
+            let opened = || open(LigninNodeStore::read_only(&snapshot, ROOT), tree_type);
+            let at_view = format!("on pages, {at}");
+            let compared = proves_as(&mut pages, opened, tree_type, &mut random, &at_view);
+            (proofs, found) = (proofs + compared.0, found + compared.1);
+        }
+    }
+    assert!(proofs > 3_000, "{proofs} proofs");
+    assert!(found > 6_000, "{found} nodes found");
+}
+
+/// Merk's five proofs of an aggregate over a range.
+const OVER: [Over; 5] = [
+    Over::Count,
+    Over::Sum,
+    Over::BigSum,
+    Over::CountAndSum,
+    Over::CountAndBigSum,
+];
+
+/// Holds the proofs that the reader makes through `lower` of an aggregate
+/// over each of `ranges` in the Merk that no element hosts to those of
+/// `merk`, a Merk on a handle of the same view, by each of Merk's five
+/// proofs of one and on the grove versions in turn. Where the Merk makes
+/// a proof the reader makes the same operations at the same cost, and
+/// where the Merk ends in an error the reader passes the proof on. It
+/// answers how many proofs of each of the five were made, and how many
+/// were passed on.
+fn aggregates_as<'db, L: Lower, S: NodeStore<'db>>(
+    lower: &mut L,
+    merk: impl Fn() -> Merk<S>,
+    tree_type: TreeType,
+    ranges: &[QueryItem],
+    at: &str,
+) -> ([usize; 5], usize) {
+    let base = lower.base().expect("the base Merk");
+    let root = match lower.root(&base).expect("a root") {
+        None => None,
+        Some(root) => match lower.record(&base, &root).expect("a record") {
+            Answer::Record(root) => Some(root),
+            Answer::Removed => panic!("the root is removed, {at}"),
+        },
+    };
+    let (mut made, mut passed_on) = ([0; 5], 0);
+    for (round, range) in ranges.iter().enumerate() {
+        let grove_version = &GROVE_VERSIONS[round % GROVE_VERSIONS.len()];
+        for (number, over) in OVER.into_iter().enumerate() {
+            let asked = format!("{over:?} over {range:?}, {at}");
+            // A Merk that was opened for this proof alone.
+            let one = merk();
+            let mut through_merk = OperationCost::default();
+            let ops = |ops: std::collections::LinkedList<ProofOp>| -> Vec<ProofOp> {
+                ops.into_iter().collect()
+            };
+            let expected = match over {
+                Over::Count => one
+                    .prove_aggregate_count_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, _)| ops(proof)),
+                Over::Sum => one
+                    .prove_aggregate_sum_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, _)| ops(proof)),
+                Over::BigSum => one
+                    .prove_aggregate_big_sum_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, _)| ops(proof)),
+                Over::CountAndSum => one
+                    .prove_aggregate_count_and_sum_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, ..)| ops(proof)),
+                Over::CountAndBigSum => one
+                    .prove_aggregate_count_and_big_sum_on_range(range, grove_version)
+                    .unwrap_add_cost(&mut through_merk)
+                    .map(|(proof, ..)| ops(proof)),
+            };
+            let mut cost = OperationCost::default();
+            let proved = prove_aggregate(
+                lower,
+                &base,
+                root.as_ref(),
+                range,
+                over,
+                tree_type,
+                &mut cost,
+            );
+            match (expected, proved) {
+                (Ok(expected), Ok(proved)) => {
+                    assert_eq!(proved, expected, "{asked}");
+                    assert_eq!(cost, through_merk, "{asked}");
+                    made[number] += 1;
+                }
+                (Err(_), Err(Stop::Passed(rule))) => {
+                    assert_eq!(rule, NO_PROOF, "{asked}");
+                    passed_on += 1;
+                }
+                (expected, proved) => {
+                    panic!("{asked}: a Merk answers {expected:?} and the reader {proved:?}")
+                }
+            }
+        }
+    }
+    (made, passed_on)
+}
+
+/// The proof of an aggregate over a range in one Merk, through each lower
+/// half, is the proof a Merk makes on a handle of the same view and costs
+/// what that costs, and the reader passes on what a Merk makes no proof
+/// of: for a Merk of each tree type before it has a node and as random
+/// batches write it, in the transaction that wrote it and in a snapshot
+/// of what is committed, over drawn ranges and over all keys. So it is
+/// in a tree whose sum fits 64 bits over a range whose sum does not.
+#[test]
+fn the_reader_proves_an_aggregate_over_a_range_as_a_merk_does() {
+    let (mut made, mut passed_on) = ([0; 5], 0);
+    let mut counted = |compared: ([usize; 5], usize)| {
+        for (all, here) in made.iter_mut().zip(compared.0) {
+            *all += here;
+        }
+        passed_on += compared.1;
+        compared
+    };
+    for (number, tree_type) in TREE_TYPES.into_iter().enumerate() {
+        let lignin = Lignin::with_stated_value_hashes();
+        let path = lignin.path();
+        let mut random = Random(0x0a66_7e60 + number as u64);
+        let mut model = BTreeMap::new();
+        let mut transaction = path.begin();
+        for round in 0..5 {
+            let at = format!("before round {round} of {tree_type:?}");
+            let mut ranges: Vec<QueryItem> = (0..9).map(|_| an_item(&mut random)).collect();
+            ranges.push(QueryItem::RangeFull(..));
+            {
+                let mut keyed = Keyed::new(LigninView::from(&transaction));
+                let opened = || open(LigninNodeStore::read_only(&transaction, ROOT), tree_type);
+                let at_view = format!("in the transaction, {at}");
+                counted(aggregates_as(
+                    &mut keyed, opened, tree_type, &ranges, &at_view,
+                ));
+            }
+            {
+                let snapshot = LigninSnapshot::new(path.snapshot());
+                let operation = snapshot.snapshot().operation();
+                let mut pages = Pages::new(&snapshot, &operation).expect("the pages of a snapshot");
+                let opened = || open(LigninNodeStore::read_only(&snapshot, ROOT), tree_type);
+                let at_view = format!("on pages, {at}");
+                counted(aggregates_as(
+                    &mut pages, opened, tree_type, &ranges, &at_view,
+                ));
+            }
+
+            let mut batch: BTreeMap<Vec<u8>, _> =
+                (random_batch(&mut random, tree_type, &mut model, true).into_iter()).collect();
+            if round == 0 {
+                batch.extend(elements(tree_type));
+            }
+            let batch: Vec<_> = batch.into_iter().collect();
+            let mut merk = open(LigninNodeStore::immediate(&transaction, ROOT), tree_type);
+            apply(&mut merk, &batch);
+            drop(merk);
+            if round % 2 == 1 {
+                assert!(matches!(lignin.commit(&transaction), Outcome::Committed(_)));
+                transaction = path.begin();
+            }
+        }
+    }
+
+    // Seven keys in a tree whose every subtree has a sum of 64 bits, and
+    // two keys beside each other whose sum has more: Merk makes no proof
+    // of a sum of 64 bits over the two, and makes one over all seven.
+    let sums = [-i64::MAX, 0, i64::MAX, i64::MAX, 0, 0, -i64::MAX];
+    let the_two = QueryItem::RangeInclusive(vec![3]..=vec![4]);
+    let ranges = [the_two, QueryItem::RangeFull(..)];
+    for (tree_type, expected) in [
+        (TreeType::ProvableSumTree, ([0, 1, 0, 0, 0], 9)),
+        (TreeType::ProvableCountProvableSumTree, ([2, 1, 0, 1, 0], 6)),
+    ] {
+        let lignin = Lignin::with_stated_value_hashes();
+        let path = lignin.path();
+        let transaction = path.begin();
+        let feature = |sum: i64| match tree_type {
+            TreeType::ProvableSumTree => TreeFeatureType::ProvableSummedMerkNode(sum),
+            _ => TreeFeatureType::ProvableCountedAndProvableSummedMerkNode(1, sum),
+        };
+        let batch: Vec<_> = (sums.iter().zip(1u8..))
+            .map(|(sum, key)| (vec![key], Op::Put(vec![7; 5], feature(*sum))))
+            .collect();
+        let mut merk = open(LigninNodeStore::immediate(&transaction, ROOT), tree_type);
+        apply(&mut merk, &batch);
+        drop(merk);
+        let mut keyed = Keyed::new(LigninView::from(&transaction));
+        let opened = || open(LigninNodeStore::read_only(&transaction, ROOT), tree_type);
+        let at = format!("a sum that leaves 64 bits, {tree_type:?}");
+        let compared = counted(aggregates_as(&mut keyed, opened, tree_type, &ranges, &at));
+        assert_eq!(compared, expected, "{at}");
+    }
+
+    // Each of the five proofs was made, a count most often: four of the
+    // twelve tree types bear one.
+    assert!(made.iter().all(|made| *made > 60), "{made:?} proofs made");
+    assert!(made[0] > 300, "{made:?} proofs made");
+    assert!(passed_on > 3_000, "{passed_on} proofs passed on");
 }

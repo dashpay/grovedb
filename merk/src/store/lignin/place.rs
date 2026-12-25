@@ -24,7 +24,7 @@ use super::{
 use crate::Error;
 
 /// The two calls of a cursor of the engine that a place is kept by.
-pub(super) trait Line {
+pub trait Line {
     /// Moves the cursor among the keys of its subtree. `key` takes the key
     /// it then stands on, and the answer is whether it stands on one.
     fn go(&mut self, to: Seek<'_>, key: &mut Vec<u8>) -> Result<bool, Error>;
@@ -89,19 +89,19 @@ enum Stand {
 /// The place of a cursor: the key of its subtree it stands on, or where
 /// beside the subtree it stands.
 #[derive(Debug, Default)]
-pub(super) struct Place {
+pub struct Place {
     key: Vec<u8>,
     stand: Stand,
 }
 
 impl Place {
     /// The key of its subtree the cursor stands on, if it stands on one.
-    pub(super) fn key(&self) -> Option<&[u8]> {
+    pub fn key(&self) -> Option<&[u8]> {
         (self.stand == Stand::On).then_some(self.key.as_slice())
     }
 
     /// Takes the cursor off every record.
-    pub(super) fn leave(&mut self) {
+    pub fn leave(&mut self) {
         self.stand = Stand::Nowhere;
     }
 
@@ -112,7 +112,7 @@ impl Place {
     /// key, and by no other move: a seek, and a step from a key, move
     /// among the subtree's keys and ask nothing, also where they leave
     /// them.
-    pub(super) fn go<L: Line + ?Sized>(&mut self, line: &mut L, to: Seek<'_>) -> Result<(), Error> {
+    pub fn go<L: Line + ?Sized>(&mut self, line: &mut L, to: Seek<'_>) -> Result<(), Error> {
         let step_back = match to {
             Seek::Next => false,
             Seek::Prev => true,

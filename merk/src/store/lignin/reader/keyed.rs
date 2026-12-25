@@ -21,8 +21,12 @@ use grovedb_storage::prefix::build_prefix;
 
 use super::{
     super::{
-        access::{read_by_key, Access, Child, Location, Prefix, Seek, StoredNode, StoredParts},
+        access::{
+            read_by_key, Access, Child, Location, Prefix, Seek, StoredNode, StoredParts, Walk,
+        },
         hash::refuse_stale,
+        left::Left,
+        place::{Line, Marked},
         record_len, refused, LigninView,
     },
     pages::FLAT_RECORDS,
@@ -123,11 +127,28 @@ impl Record for KeyedRecord {
     }
 }
 
+/// A walk of the keys of a Merk on a view that reads by key: a cursor of
+/// the view over the nodes of the Merk, which keeps the committed state of
+/// the moment it was opened, and what it knows of the marks of flat drops.
+pub struct KeyedKeys<'v> {
+    walk: Box<dyn Walk + 'v>,
+    left: Option<Left>,
+}
+
+impl std::fmt::Debug for KeyedKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyedKeys").finish_non_exhaustive()
+    }
+}
+
 /// The lower half of the reader on a view that reads by key.
 pub struct Keyed<'v> {
     access: &'v (dyn Access + 'v),
     /// The value that was last read apart from its node.
     value: Vec<u8>,
+    /// The subtree whose aux keyspace keeps the marks of flat drops, where
+    /// the lower half was told one ([`Self::left_behind_in`]).
+    left_behind: Option<Prefix>,
 }
 
 impl std::fmt::Debug for Keyed<'_> {
@@ -142,7 +163,27 @@ impl<'v> Keyed<'v> {
         Self {
             access: view.0,
             value: Vec::new(),
+            left_behind: None,
         }
+    }
+
+    /// The same lower half, which counts beside a Merk what flat drops
+    /// left behind, by the marks kept in the aux keyspace of `home`, as a
+    /// cursor of a handle that was told the same does
+    /// (`LigninNodeStore::left_behind_in`).
+    #[must_use]
+    pub fn left_behind_in(mut self, home: Prefix) -> Self {
+        self.left_behind = Some(home);
+        self
+    }
+
+    /// A walk of the keys of the subtree `prefix`.
+    pub(in crate::store::lignin) fn keys_of(&self, prefix: Prefix) -> Result<KeyedKeys<'v>, Stop> {
+        let access: &'v (dyn Access + 'v) = self.access;
+        Ok(KeyedKeys {
+            walk: access.cursor(&prefix)?,
+            left: Left::of(self.left_behind, Keyspace::Data, &prefix),
+        })
     }
 
     /// The node under `key` of `prefix` with the key of each child in its
@@ -188,7 +229,8 @@ impl<'v> Keyed<'v> {
     }
 }
 
-impl Lower for Keyed<'_> {
+impl<'v> Lower for Keyed<'v> {
+    type Keys = KeyedKeys<'v>;
     type Link = KeyedLink;
     type Merk = KeyedMerk;
     type Record = KeyedRecord;
@@ -282,14 +324,24 @@ impl Lower for Keyed<'_> {
         Ok(&self.value)
     }
 
-    fn values<S: AsRef<[u8]>>(
+    fn keys<S: AsRef<[u8]>>(
         &mut self,
-        merk: &KeyedMerk,
-        _path: &[S],
+        merk: Option<&KeyedMerk>,
+        path: &[S],
+    ) -> Result<KeyedKeys<'v>, Stop> {
+        self.keys_of(match merk {
+            Some(merk) => merk.prefix,
+            None => build_prefix(path.into()).value,
+        })
+    }
+
+    fn values(
+        &mut self,
+        keys: &mut KeyedKeys<'v>,
         span: Span<'_>,
         visit: &mut Visit<'_, KeyedRecord>,
     ) -> Result<bool, Stop> {
-        let mut walk = self.access.cursor(&merk.prefix)?;
+        let walk = &mut keys.walk;
         let mut key = Vec::new();
         let mut to = match (span.from, span.ascending) {
             (Some(from), true) => Seek::From(from),
@@ -325,5 +377,18 @@ impl Lower for Keyed<'_> {
                 return Ok(false);
             }
         }
+    }
+
+    fn beside(
+        &mut self,
+        keys: &mut KeyedKeys<'v>,
+        back: bool,
+        limit: usize,
+    ) -> Result<usize, Stop> {
+        let mut line = Marked {
+            walk: &mut *keys.walk,
+            left: keys.left,
+        };
+        Ok(line.beside(back, limit)?)
     }
 }

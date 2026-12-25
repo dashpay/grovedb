@@ -319,7 +319,7 @@ pub(super) struct Written {
 
 /// Where a cursor goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Seek<'k> {
+pub enum Seek<'k> {
     /// To the first node.
     First,
     /// To the last node.

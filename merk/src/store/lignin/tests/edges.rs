@@ -23,7 +23,11 @@ use lignindb::{
 };
 
 use super::{
-    super::{left_behind_key, LigninSnapshot, MODEL},
+    super::{
+        left_behind_key,
+        reader::{Keyed, Line as PlaceLine, Lower, Pages, Place, Record, Rule, Seek, Span, Stop},
+        LigninSnapshot, MODEL,
+    },
     *,
 };
 use crate::{cost_model::Keyspace, merk::KVIterator};
@@ -840,6 +844,174 @@ fn assert_same_answers(found: &Answers, expected: &Answers, grove: &str, view: &
     }
 }
 
+/// A cursor kept through a lower half of the reader, as the reader's
+/// upper half keeps one: a [`Place`] that the values of a walk move
+/// ([`Lower::values`]), and that is stepped from no key by what the lower
+/// half says lies beside the Merk ([`Lower::beside`]).
+struct Through<'l, L: Lower> {
+    lower: &'l mut L,
+    keys: L::Keys,
+    stop: Option<Stop>,
+}
+
+impl<L: Lower> Through<'_, L> {
+    fn stopped(&mut self, stop: Stop) -> crate::Error {
+        self.stop = Some(stop);
+        crate::Error::CorruptedState("the lower half gave no answer")
+    }
+}
+
+impl<L: Lower> PlaceLine for Through<'_, L> {
+    fn go(&mut self, to: Seek<'_>, key: &mut Vec<u8>) -> Result<bool, crate::Error> {
+        let (from, ascending, after) = match to {
+            Seek::First => (None, true, false),
+            Seek::Last => (None, false, false),
+            Seek::From(from) => (Some(from.to_vec()), true, false),
+            Seek::Back(from) => (Some(from.to_vec()), false, false),
+            Seek::Next => (Some(key.clone()), true, true),
+            Seek::Prev => (Some(key.clone()), false, true),
+        };
+        let span = Span {
+            from: from.as_deref(),
+            to: None,
+            ascending,
+        };
+        let mut found = None;
+        let walked = self.lower.values(&mut self.keys, span, &mut |record, _| {
+            if after && Some(record.key()) == from.as_deref() {
+                return Ok(true);
+            }
+            found = Some(record.key().to_vec());
+            Ok(false)
+        });
+        key.clear();
+        match walked {
+            Ok(_) => {
+                key.extend(found.iter().flatten());
+                Ok(found.is_some())
+            }
+            Err(stop) => Err(self.stopped(stop)),
+        }
+    }
+
+    fn beside(&mut self, back: bool, limit: usize) -> Result<usize, crate::Error> {
+        match self.lower.beside(&mut self.keys, back, limit) {
+            Ok(beside) => Ok(beside),
+            Err(stop) => Err(self.stopped(stop)),
+        }
+    }
+}
+
+/// The key that a cursor kept through `lower` stands on after each of
+/// `moves`, or the rule by which the lower half leaves the walk to Merk's
+/// path.
+fn through<L: Lower>(
+    lower: &mut L,
+    keys: L::Keys,
+    moves: &[Move],
+) -> Result<Vec<Option<Vec<u8>>>, Rule> {
+    let mut line = Through {
+        lower,
+        keys,
+        stop: None,
+    };
+    let mut place = Place::default();
+    let mut shown = Vec::new();
+    for to in moves {
+        let to = match to {
+            Move::First => Seek::First,
+            Move::Last => Seek::Last,
+            Move::From(key) => Seek::From(key),
+            Move::Back(key) => Seek::Back(key),
+            Move::Next => Seek::Next,
+            Move::Prev => Seek::Prev,
+        };
+        if place.go(&mut line, to).is_err() {
+            match line.stop.take() {
+                Some(Stop::Passed(rule)) => return Err(rule),
+                stop => panic!("a move through the lower half failed: {stop:?}"),
+            }
+        }
+        shown.push(place.key().map(<[u8]>::to_vec));
+    }
+    Ok(shown)
+}
+
+/// The keys that the cursors of handles stand on, of `cursors`, over the
+/// nodes of `prefix` on the walk `name`.
+fn stands(cursors: &Answers, prefix: Prefix, name: &str) -> Vec<Option<Vec<u8>>> {
+    let shown = &cursors[&(prefix, Space::Nodes, name.to_owned())];
+    shown.iter().map(|shown| shown.key.clone()).collect()
+}
+
+/// The subtrees of `model` whose nodes a cursor walks: those that keep no
+/// flat data, and the three that were never entered.
+fn merks(model: &Model) -> impl Iterator<Item = Prefix> + '_ {
+    let readings = readings(model).into_iter();
+    readings.filter_map(|(prefix, space)| {
+        let flat = model.subtrees.get(&prefix) == Some(&true);
+        (space == Space::Nodes && !flat).then_some(prefix)
+    })
+}
+
+/// Holds the lower half of the reader on a view that reads by key to the
+/// cursors of handles on the same view, whose answers are `cursors`: over
+/// the nodes of each subtree, a cursor kept through it stands after every
+/// move of every walk where the cursor of a handle stands.
+fn keyed_stands_as<'db>(
+    view: impl Into<LigninView<'db>> + Copy,
+    model: &Model,
+    home: Option<Prefix>,
+    cursors: &Answers,
+    at: &str,
+) {
+    let mut compared = 0;
+    for prefix in merks(model) {
+        for (name, moves) in walks() {
+            let keyed = Keyed::new(view.into());
+            let mut keyed = match home {
+                Some(home) => keyed.left_behind_in(home),
+                None => keyed,
+            };
+            let keys = keyed.keys_of(prefix).expect("a walk");
+            let shown = through(&mut keyed, keys, &moves);
+            let shown = shown.unwrap_or_else(|rule| panic!("{at}: {rule}"));
+            let stands = stands(cursors, prefix, &name);
+            assert_eq!(shown, stands, "{at}: the nodes of {:?}, {name}", prefix[0]);
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "{at}");
+}
+
+/// The same for the lower half on the pages of `snapshot`.
+fn pages_stand_as(
+    snapshot: &LigninSnapshot<'_>,
+    model: &Model,
+    home: Option<Prefix>,
+    cursors: &Answers,
+    at: &str,
+) {
+    let mut compared = 0;
+    for prefix in merks(model) {
+        for (name, moves) in walks() {
+            let operation = snapshot.snapshot().operation();
+            let pages = Pages::new(snapshot, &operation).expect("the pages of a snapshot");
+            let mut pages = match home {
+                Some(home) => pages.left_behind_in(home),
+                None => pages,
+            };
+            let keys = pages.keys_of(prefix).expect("a walk");
+            let shown = through(&mut pages, keys, &moves);
+            let shown = shown.unwrap_or_else(|rule| panic!("{at}: {rule}"));
+            let stands = stands(cursors, prefix, &name);
+            assert_eq!(shown, stands, "{at}: the nodes of {:?}, {name}", prefix[0]);
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "{at}");
+}
+
 /// D-189: a cursor of the store stands where the cursor of RocksDB stands
 /// after every move, a step from no key among them, shows the same record
 /// and is charged the same. So it is for the nodes of a Merk and for each
@@ -848,6 +1020,10 @@ fn assert_same_answers(found: &Answers, expected: &Answers, grove: &str, view: &
 /// the order of the prefixes; and with neighbours that are committed,
 /// written by the transaction, entered and empty, never entered, dropped,
 /// cleared, and flat.
+///
+/// On each view the lower half of the reader for that view is held to
+/// the cursors of the store's handles: a cursor kept through it over the
+/// nodes of a subtree stands after every move where theirs stands.
 #[test]
 fn a_step_from_no_key_goes_where_it_goes_on_rocksdb() {
     for (name, steps) in groves() {
@@ -858,18 +1034,31 @@ fn a_step_from_no_key_goes_where_it_goes_on_rocksdb() {
 
         let found = lignin_answers(&transaction, &model);
         assert_same_answers(&found, &open, name, "the transaction");
+        let at = format!("{name}, the transaction");
+        keyed_stands_as(&transaction, &model, None, &found, &at);
         let writer = LigninWriter::new(transaction.scope().expect("a scope"));
         let found = lignin_answers(&writer, &model);
         assert_same_answers(&found, &open, name, "a writer's scope");
+        let at = format!("{name}, a writer's scope");
+        keyed_stands_as(&writer, &model, None, &found, &at);
         writer.into_scope().merge();
         facade.commit(&transaction);
 
         let transaction = facade.db.begin();
         let found = lignin_answers(&transaction, &model);
         assert_same_answers(&found, &committed, name, "the next transaction");
+        let at = format!("{name}, the next transaction");
+        keyed_stands_as(&transaction, &model, None, &found, &at);
         let snapshot = LigninSnapshot::new(facade.db.snapshot());
         let found = lignin_answers(&snapshot, &model);
         assert_same_answers(&found, &committed, name, "a snapshot");
+        pages_stand_as(
+            &snapshot,
+            &model,
+            None,
+            &found,
+            &format!("{name}, a snapshot"),
+        );
     }
 }
 
@@ -1786,7 +1975,9 @@ impl Held {
 /// cursors answer as on RocksDB with the two subtrees gone.
 ///
 /// In the transaction that drops the subtrees, in a writer's scope of
-/// it, in the next transaction and in a snapshot.
+/// it, in the next transaction and in a snapshot, and on each of them
+/// through the lower half of the reader that was told where the marks
+/// are kept.
 #[test]
 fn what_a_flat_drop_left_is_counted_as_one_record_of_its_keyspace() {
     let beside = |held: Option<(Held, &[u64])>| -> Vec<Step> {
@@ -1870,9 +2061,13 @@ fn what_a_flat_drop_left_is_counted_as_one_record_of_its_keyspace() {
         let counting = |view: LigninView<'_>| lignin_answers_counting(view, &model, Some(HOME));
         let found = counting((&transaction).into());
         same(&found, &expected, case, "the transaction");
+        let at = format!("{case}, the transaction");
+        keyed_stands_as(&transaction, &model, Some(HOME), &found, &at);
         let writer = LigninWriter::new(transaction.scope().expect("a scope"));
         let found = counting((&writer).into());
         same(&found, &expected, case, "a writer's scope");
+        let at = format!("{case}, a writer's scope");
+        keyed_stands_as(&writer, &model, Some(HOME), &found, &at);
         writer.into_scope().merge();
         // A handle that was told nothing counts no mark.
         let untold = lignin_answers(&transaction, &model);
@@ -1892,9 +2087,13 @@ fn what_a_flat_drop_left_is_counted_as_one_record_of_its_keyspace() {
         let transaction = facade.db.begin();
         let found = counting((&transaction).into());
         same(&found, &expected, case, "the next transaction");
+        let at = format!("{case}, the next transaction");
+        keyed_stands_as(&transaction, &model, Some(HOME), &found, &at);
         let snapshot = LigninSnapshot::new(facade.db.snapshot());
         let found = counting((&snapshot).into());
         same(&found, &expected, case, "a snapshot");
+        let at = format!("{case}, a snapshot");
+        pages_stand_as(&snapshot, &model, Some(HOME), &found, &at);
         drop(snapshot);
 
         // The marks are records of the aux keyspace of the subtree that
