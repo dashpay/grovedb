@@ -368,6 +368,17 @@ impl<L: Lower> RawIterator for Cursor<'_, L> {
     }
 }
 
+/// A path as `query_item` names it in an error. The text is made where
+/// an error shows it: Merk's path makes it for every key, and drops it
+/// for a key that is read.
+struct Shown<'p>(&'p [&'p [u8]]);
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&path_as_slices_hex_to_ascii(self.0))
+    }
+}
+
 /// The Merk at the path of a frame, as the frame's key items open it.
 struct Place<'p, L: Lower> {
     path: &'p [&'p [u8]],
@@ -578,12 +589,13 @@ impl<'v, L: Lower> Walk<'v, L> {
                 Err(halt) => return Err(halt),
             };
             // `Element::get`, with the path as `query_item` names it in an
-            // error.
-            let shown = path_as_slices_hex_to_ascii(path);
-            let found = self.get_in(&at, path, &shown, key, options.allow_cache, cost)?;
+            // error. A key that the Merk does not hold is no row: its
+            // error is not made, since the item would drop it.
+            let shown = Shown(path);
+            let found = self.get_optional_in(&at, path, &shown, key, options.allow_cache, cost)?;
             let element = match found {
-                Ok(element) => element,
-                Err(Error::PathKeyNotFound(_)) => return Ok(()),
+                Ok(Some(element)) => element,
+                Ok(None) | Err(Error::PathKeyNotFound(_)) => return Ok(()),
                 Err(error) => return lenient(Halt::Failed(error), false),
             };
             let (subquery_path, subquery) =
@@ -828,7 +840,7 @@ impl<'v, L: Lower> Walk<'v, L> {
             path_vec.extend(front_keys.iter().map(|segment| segment.as_slice()));
             // `merk_optional_tx` and `Element::get_optional_with_absolute_refs`.
             let at = self.open_for(&path_vec, OpenFor::OptionalTx, near.as_ref(), cost)?;
-            let shown = path_as_slices_hex_to_ascii(&path_vec);
+            let shown = Shown(&path_vec);
             let found =
                 self.get_optional_in(&at, &path_vec, &shown, last_key, allow_cache, cost)?;
             let found = match found {
