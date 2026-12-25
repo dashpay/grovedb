@@ -429,6 +429,27 @@ struct Waiting {
     flat: Vec<(Unit, Vec<u8>, Option<Vec<u8>>)>,
     /// How many operations staged into it.
     operations: u32,
+    /// The keys it puts through a handle that read a node under them,
+    /// each with how often commits had made the key's node anew by
+    /// that read.
+    moved: Vec<(M, u8, u32)>,
+}
+
+/// A handle that a transaction keeps of a node it read.
+#[derive(Debug, Clone)]
+struct HeldNode {
+    m: M,
+    key: u8,
+    /// The stamp of the transaction before the read, and which life of
+    /// the transaction the read was made in.
+    stamp: (u64, u64),
+    life: u64,
+    at: NodeHandle,
+    /// The version the read was made at, and the value it found.
+    read: u64,
+    value: Vec<u8>,
+    /// How often commits had made the key's node anew by then.
+    lives: u32,
 }
 
 /// The most batches of one transaction that wait at once: one that is
@@ -497,6 +518,7 @@ impl Waiting {
             }
         }
         merged.operations += later.operations;
+        merged.moved.extend(later.moved.iter().copied());
         *self = merged;
         true
     }
@@ -593,6 +615,7 @@ fn stage(
         changes: Vec::new(),
         flat: Vec::new(),
         operations: 1,
+        moved: Vec::new(),
     };
     let made = |m: M, made: Made, waiting: &mut Waiting| {
         if let Some(root) = made.root {
@@ -689,6 +712,8 @@ struct Mine {
     life: u64,
     /// The batches that wait, in the order they were staged.
     waiting: Vec<Waiting>,
+    /// The handle it keeps of a node it read.
+    held: Option<HeldNode>,
 }
 
 impl Mine {
@@ -702,9 +727,11 @@ impl Mine {
 
     fn end(&mut self) {
         let (life, waiting) = (self.life + 1, std::mem::take(&mut self.waiting));
+        let held = self.held.take();
         *self = Self {
             life,
             waiting,
+            held,
             ..Self::default()
         };
     }
@@ -754,6 +781,16 @@ enum Step {
     ApplyNewest(usize),
     /// The oldest batch that waits is given up.
     DropStaged(usize),
+    /// The transaction reads a node and keeps the handle of it.
+    Hold(usize, M, u8),
+    /// The transaction writes the node through the handle it keeps, as
+    /// a batch of that handle: with `true` it states a value, with
+    /// `false` it keeps the value the handle read, with new hashes.
+    WriteHeld(usize, bool),
+    /// The transaction removes a node, makes one under the key again
+    /// and commits: the node of a key that another transaction keeps a
+    /// handle of, where one does, and of the key named otherwise.
+    Remake(usize, M, u8),
     Commit(usize),
     Rollback(usize),
     SpSet(usize),
@@ -787,6 +824,10 @@ struct Tally {
     beside_waiting: u32,
     /// The batches of more than one operation that were applied.
     of_operations: u32,
+    /// The writes through a handle whose key's node a commit had made
+    /// anew since the handle's read, and those where two commits had.
+    moved: u32,
+    moved_twice: u32,
 }
 
 impl Tally {
@@ -812,6 +853,8 @@ impl Tally {
             (&mut self.published, other.published),
             (&mut self.beside_waiting, other.beside_waiting),
             (&mut self.of_operations, other.of_operations),
+            (&mut self.moved, other.moved),
+            (&mut self.moved_twice, other.moved_twice),
         ];
         for (mine, theirs) in pairs {
             *mine += theirs;
@@ -830,6 +873,9 @@ struct Case<'s> {
     committed: Vec<(Records, BTreeSet<At>)>,
     /// Every handle that a read gave for a key.
     hints: BTreeMap<(M, u8), Vec<NodeHandle>>,
+    /// How often a commit made the node of a key anew: under a key that
+    /// had none, or after it removed the one the key had.
+    lives: BTreeMap<(M, u8), u32>,
     tally: Tally,
     /// How each application of a waiting batch and each commit ended.
     log: Vec<(Step, Result<Applied, Ended>)>,
@@ -847,6 +893,7 @@ impl<'s> Case<'s> {
             mine: (0..TXNS).map(|_| Mine::default()).collect(),
             committed: vec![(world.records.clone(), BTreeSet::new())],
             hints: BTreeMap::new(),
+            lives: BTreeMap::new(),
             tally: Tally::default(),
             log: Vec::new(),
             values: 0,
@@ -1062,6 +1109,11 @@ impl<'s> Case<'s> {
             Applied::Taken => {
                 self.tally.applied += 1;
                 self.tally.changed_stamp += u32::from(changed);
+                for (m, key, then) in &waiting.moved {
+                    let now = self.lives.get(&(*m, *key)).copied().unwrap_or(0);
+                    self.tally.moved += u32::from(now > *then);
+                    self.tally.moved_twice += u32::from(now >= *then + 2);
+                }
                 if changed && self.mine[t].met() {
                     self.tally.unlinked += u32::from(self.has_unlinked(t));
                 }
@@ -1103,7 +1155,75 @@ impl<'s> Case<'s> {
     /// where a removal finds none.
     fn stage(&mut self, t: usize, m: M, key: u8, put: bool) -> Result<Option<Waiting>, String> {
         let new = put.then(|| self.value());
-        stage(&self.txns[t], self.world, self.mine[t].life, m, key, new)
+        let lives = self.lives.get(&(m, key)).copied().unwrap_or(0);
+        let staged = stage(&self.txns[t], self.world, self.mine[t].life, m, key, new)?;
+        Ok(staged.map(|mut waiting| {
+            let through_a_handle = |change: &Change| {
+                let read = |put: &Put| put.key == [key] && put.at.is_some();
+                change.m == m && change.puts.iter().any(read)
+            };
+            if put && waiting.changes.iter().any(through_a_handle) {
+                waiting.moved.push((m, key, lives));
+            }
+            waiting
+        }))
+    }
+
+    /// The transaction `t` reads the node `key` of `m` and keeps the
+    /// handle, where the key has a node.
+    fn hold(&mut self, t: usize, m: M, key: u8) -> Result<(), String> {
+        let stamp = self.txns[t].stamp();
+        let walked = walk(&self.txns[t], self.world, m)?;
+        let shown = walked.chain.into_iter().find(|shown| shown.key == key);
+        let (life, lives) = (self.mine[t].life, self.lives.get(&(m, key)).copied());
+        self.mine[t].held = shown.map(|shown| HeldNode {
+            m,
+            key,
+            stamp,
+            life,
+            at: shown.at,
+            read: shown.version,
+            value: shown.rec.value,
+            lives: lives.unwrap_or(0),
+        });
+        Ok(())
+    }
+
+    /// The transaction `t` writes the node it keeps a handle of, in a
+    /// batch of that handle: staged under the stamp the handle was
+    /// opened under, with the handle's place and the version of its
+    /// read, and the nodes above as they are read now.
+    fn write_held(&mut self, step: &Step, t: usize, stated: bool) -> Result<(), String> {
+        let Some(held) = self.mine[t].held.clone() else {
+            return Ok(());
+        };
+        let value = match stated {
+            true => self.value(),
+            false => held.value.clone(),
+        };
+        let life = self.mine[t].life;
+        let staged = stage(
+            &self.txns[t],
+            self.world,
+            life,
+            held.m,
+            held.key,
+            Some(value),
+        )?;
+        let Some(mut waiting) = staged else {
+            return Ok(());
+        };
+        (waiting.stamp, waiting.life) = (held.stamp, held.life);
+        let own = (waiting.changes.iter_mut()).filter(|change| change.m == held.m);
+        for put in own.flat_map(|change| change.puts.iter_mut()) {
+            if put.key == [held.key] {
+                (put.at, put.read, put.keep) = (Some(held.at), held.read, !stated);
+            }
+        }
+        waiting.moved = vec![(held.m, held.key, held.lives)];
+        let applied = self.apply(t, &waiting)?;
+        self.log.push((step.clone(), Ok(applied)));
+        Ok(())
     }
 
     fn stage_flat(&mut self, t: usize, which: usize, put: bool) -> Waiting {
@@ -1115,6 +1235,7 @@ impl<'s> Case<'s> {
             changes: Vec::new(),
             flat: vec![(unit, key, put.then(|| self.value()))],
             operations: 1,
+            moved: Vec::new(),
         }
     }
 
@@ -1155,6 +1276,19 @@ impl<'s> Case<'s> {
             Step::Flat(t, which, put) | Step::StageFlat(t, which, put) => {
                 let waiting = self.stage_flat(t, which, put);
                 self.staged(step, t, Some(waiting))
+            }
+            Step::Hold(t, m, key) => self.hold(t, m, key),
+            Step::WriteHeld(t, stated) => self.write_held(step, t, stated),
+            Step::Remake(t, m, key) => {
+                let others = (1..TXNS).map(|by| &self.mine[(t + by) % TXNS]);
+                let held = others.filter_map(|other| other.held.as_ref()).next();
+                let (m, key) = held.map_or((m, key), |held| (held.m, held.key));
+                // The host of `Y` stays.
+                if (m, key) == (M::X, HOST) {
+                    return Ok(());
+                }
+                let steps = [Step::Del(t, m, key), Step::Put(t, m, key), Step::Commit(t)];
+                steps.iter().try_for_each(|step| self.step(step))
             }
             Step::Apply(t) | Step::ApplyNewest(t) => {
                 let waits = &mut self.mine[t].waiting;
@@ -1315,14 +1449,21 @@ impl<'s> Case<'s> {
             Ended::Published => {
                 let mut records = self.latest().clone();
                 let mut keys = BTreeSet::new();
+                // The keys whose node the commit makes anew: a node put
+                // where the key had none, before the commit or after a
+                // removal of the same commit.
+                let mut anew = BTreeSet::new();
                 for wrote in &self.mine[t].writes {
                     keys.insert(wrote.at.clone());
                     match (&wrote.at, &wrote.what) {
                         (At::Node(m, key), What::Node(rec, _)) => {
-                            records.nodes.insert((*m, *key), rec.clone());
+                            if records.nodes.insert((*m, *key), rec.clone()).is_none() {
+                                anew.insert((*m, *key));
+                            }
                         }
                         (At::Node(m, key), _) => {
                             records.nodes.remove(&(*m, *key));
+                            anew.remove(&(*m, *key));
                         }
                         (At::Flat(unit, key), What::Flat(value)) => {
                             records.flat.insert((*unit, key.clone()), value.clone());
@@ -1343,6 +1484,9 @@ impl<'s> Case<'s> {
                 }
                 self.committed.push((records, keys));
                 self.tally.published += 1;
+                for made in anew {
+                    *self.lives.entry(made).or_default() += 1;
+                }
             }
         }
         Ok(())
@@ -1506,23 +1650,26 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
         };
         let which = rng.below(4) as usize;
         steps.push(match rng.below(100) {
-            0..22 => Step::Put(t, m, key),
-            22..32 => Step::Del(t, m, goes),
-            32..37 => Step::Flat(t, which, rng.below(3) > 0),
-            37..43 => Step::Stage(t, m, key, true),
-            43..47 => Step::StageMore(t, m, key, true),
-            47..50 => Step::Stage(t, m, goes, false),
-            50..52 => Step::StageMore(t, m, goes, false),
-            52..55 => Step::StageFlat(t, which, rng.below(2) > 0),
-            55..63 => Step::Apply(t),
-            63..67 => Step::ApplyNewest(t),
-            67..69 => Step::DropStaged(t),
-            69..81 => Step::Commit(t),
-            81..84 => Step::Rollback(t),
-            84..89 => Step::SpSet(t),
-            89..92 => Step::SpBack(t),
-            92..94 => Step::SpPop(t),
-            94..97 => Step::UndoOpen(t),
+            0..18 => Step::Put(t, m, key),
+            18..22 => Step::Remake(t, m, goes),
+            22..31 => Step::Del(t, m, goes),
+            31..36 => Step::Flat(t, which, rng.below(3) > 0),
+            36..41 => Step::Stage(t, m, key, true),
+            41..45 => Step::StageMore(t, m, key, true),
+            45..48 => Step::Stage(t, m, goes, false),
+            48..50 => Step::StageMore(t, m, goes, false),
+            50..53 => Step::StageFlat(t, which, rng.below(2) > 0),
+            53..61 => Step::Apply(t),
+            61..65 => Step::ApplyNewest(t),
+            65..67 => Step::DropStaged(t),
+            67..69 => Step::Hold(t, m, key),
+            69..72 => Step::WriteHeld(t, rng.below(3) > 0),
+            72..83 => Step::Commit(t),
+            83..86 => Step::Rollback(t),
+            86..90 => Step::SpSet(t),
+            90..93 => Step::SpBack(t),
+            93..95 => Step::SpPop(t),
+            95..97 => Step::UndoOpen(t),
             97..98 => Step::UndoFinish(t),
             _ => Step::UndoBack(t),
         });
@@ -1605,6 +1752,14 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
             tally.beside_waiting,
         ),
         ("a batch of more than one operation", tally.of_operations),
+        (
+            "a write through a handle whose key's node a commit made anew",
+            tally.moved,
+        ),
+        (
+            "a write through a handle whose key's node two commits made anew",
+            tally.moved_twice,
+        ),
     ];
     for (what, count) in made {
         assert!(count > 0, "no case made {what}: {tally:?}");
@@ -1929,5 +2084,332 @@ fn the_staging_sequences_of_the_protocol_s_model_end_as_the_model_has_them() {
     }
     assert!(tally.removal_of_nothing >= 2, "{tally:?}");
     assert!(tally.laid_to_no_node >= 1, "{tally:?}");
+    assert!(tally.kept_value_met >= 1, "{tally:?}");
+}
+
+/// The sequences of the protocol's model for savepoints, undo scopes and
+/// three transactions, by its own titles, with how the last commit of
+/// each transaction named ends. Its scopes of section 9 and its pending
+/// marks have no counterpart here yet, and its `Seal` and `HandOver`
+/// have none: nothing is written back. A handle that the model holds
+/// across commits is one here too, and the write through it is a batch
+/// of that handle. The first two are the shortest of two rules for
+/// rewinds: an entry that comes back from behind a newer one of its
+/// node reads as the transaction wrote it, and a transaction that a
+/// commit met before a mark is met after the rollback to the mark.
+fn marks() -> Vec<(&'static str, Vec<Step>, Vec<(usize, Ended)>)> {
+    use Ended::{Conflict, Published};
+    use Step::{
+        Commit, Del, Flat, Hold, Put, Rollback, SpBack, SpSet, UndoBack, UndoFinish, UndoOpen,
+        WriteHeld,
+    };
+    let (x, y) = (M::X, M::Y);
+    let aux = Flat(0, 0, true);
+    vec![
+        (
+            "an older entry of a node comes back from behind a newer one after a foreign commit \
+             wrote its key",
+            vec![
+                Put(0, y, 1),
+                Put(1, x, 1),
+                SpSet(0),
+                Put(0, x, 1),
+                Commit(1),
+                SpBack(0),
+                Commit(0),
+            ],
+            vec![(1, Published), (0, Conflict)],
+        ),
+        (
+            "a commit met a write from before a savepoint; the rollback to it leaves the \
+             transaction met",
+            vec![
+                Put(0, x, 1),
+                Del(1, x, 1),
+                Put(1, x, 1),
+                Commit(1),
+                SpSet(0),
+                SpBack(0),
+                Commit(0),
+            ],
+            vec![(1, Published), (0, Conflict)],
+        ),
+        (
+            "a savepoint, an undo scope opened and finished, the rollback to the savepoint",
+            vec![
+                Put(0, x, 1),
+                SpSet(0),
+                UndoOpen(0),
+                Put(0, y, 1),
+                UndoFinish(0),
+                SpBack(0),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "a savepoint, an undo scope opened and rolled back, the rollback to the savepoint",
+            vec![
+                Put(0, x, 1),
+                SpSet(0),
+                aux.clone(),
+                UndoOpen(0),
+                Put(0, y, 1),
+                UndoBack(0),
+                SpBack(0),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "two savepoints with an undo scope between them, both rolled back to",
+            vec![
+                SpSet(0),
+                Put(0, x, 1),
+                UndoOpen(0),
+                Put(0, y, 1),
+                UndoFinish(0),
+                SpSet(0),
+                Put(0, y, 2),
+                SpBack(0),
+                SpBack(0),
+                Put(0, y, 1),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "a foreign commit between the savepoint and the undo scope",
+            vec![
+                Put(0, x, 1),
+                SpSet(0),
+                Put(1, y, 1),
+                Commit(1),
+                UndoOpen(0),
+                Put(0, y, 2),
+                UndoBack(0),
+                SpBack(0),
+                Commit(0),
+            ],
+            vec![(0, Conflict)],
+        ),
+        (
+            "case A4: a savepoint, a put, a foreign put of the key, the rollback, the commit",
+            vec![
+                SpSet(0),
+                Put(0, x, 1),
+                Put(1, x, 1),
+                Commit(1),
+                SpBack(0),
+                aux.clone(),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "case A5: a put, a savepoint, a put again, a foreign put, the rollback: the commit \
+             is refused by the first put",
+            vec![
+                Put(0, x, 1),
+                SpSet(0),
+                Put(0, x, 1),
+                Put(1, x, 1),
+                Commit(1),
+                SpBack(0),
+                Commit(0),
+            ],
+            vec![(0, Conflict)],
+        ),
+        (
+            "case A5b: a savepoint, a put, a foreign put, the rollback, a put again, the commit",
+            vec![
+                SpSet(0),
+                Put(0, x, 1),
+                Put(1, x, 1),
+                Commit(1),
+                SpBack(0),
+                Put(0, x, 1),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "a foreign commit between the undo scope's end and the rollback: the older entry \
+             of a node, behind the scope's, is hash-only when the commit writes its key",
+            vec![
+                Put(0, y, 1),
+                SpSet(0),
+                UndoOpen(0),
+                Put(0, y, 1),
+                UndoFinish(0),
+                Put(1, x, 1),
+                Commit(1),
+                SpBack(0),
+                Commit(0),
+            ],
+            vec![(0, Conflict)],
+        ),
+        (
+            "a rollback to a savepoint after a commit met a write from before it",
+            vec![
+                Put(0, x, 1),
+                SpSet(0),
+                aux.clone(),
+                Del(1, x, 1),
+                Put(1, x, 1),
+                Commit(1),
+                SpBack(0),
+                Commit(0),
+            ],
+            vec![(0, Conflict)],
+        ),
+        (
+            "aux written behind a savepoint",
+            vec![SpSet(0), aux, SpBack(0), Put(0, x, 1), Commit(0)],
+            vec![(0, Published)],
+        ),
+        (
+            "staged costs behind a savepoint",
+            vec![Put(0, x, 1), SpSet(0), Put(0, y, 1), SpBack(0), Commit(0)],
+            vec![(0, Published)],
+        ),
+        (
+            "a savepoint asked for inside an undo scope poisons; the rollback of the whole \
+             clears it",
+            vec![
+                Put(0, x, 1),
+                UndoOpen(0),
+                SpSet(0),
+                Rollback(0),
+                Put(0, y, 1),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "a write of a poisoned transaction",
+            vec![Put(0, x, 1), UndoOpen(0), SpSet(0), Put(0, y, 1), Commit(0)],
+            vec![(0, Ended::Poisoned)],
+        ),
+        (
+            "a handle read before a savepoint, a write of the node behind it, the rollback, \
+             the write through the handle",
+            vec![
+                Hold(0, y, 1),
+                SpSet(0),
+                Put(0, y, 1),
+                SpBack(0),
+                WriteHeld(0, true),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "three: two commits in a row by two writers under an open transaction",
+            vec![
+                Put(0, y, 1),
+                Put(1, x, 1),
+                Commit(1),
+                Put(2, x, 1),
+                Commit(2),
+                Commit(0),
+            ],
+            vec![(1, Published), (2, Published), (0, Conflict)],
+        ),
+        (
+            "three: a value replaced by one and the node removed by another under an open \
+             transaction",
+            vec![
+                Put(0, y, 1),
+                Put(1, x, 1),
+                Commit(1),
+                Del(2, x, 1),
+                Commit(2),
+                Commit(0),
+            ],
+            vec![(1, Published), (2, Published), (0, Conflict)],
+        ),
+        (
+            "three: a key removed by one, made again by another, written through a handle by \
+             the third",
+            vec![
+                Hold(0, y, 1),
+                Del(1, y, 1),
+                Commit(1),
+                Put(2, y, 1),
+                Commit(2),
+                WriteHeld(0, true),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "three: the identity a write takes when two commits have moved it",
+            vec![
+                Hold(0, y, 1),
+                Del(1, y, 1),
+                Put(1, y, 1),
+                Commit(1),
+                Del(2, y, 1),
+                Put(2, y, 1),
+                Commit(2),
+                WriteHeld(0, true),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "three: the same with the value kept: the commit is refused",
+            vec![
+                Hold(0, y, 1),
+                Del(1, y, 1),
+                Put(1, y, 1),
+                Commit(1),
+                Del(2, y, 1),
+                Put(2, y, 1),
+                Commit(2),
+                WriteHeld(0, false),
+                Commit(0),
+            ],
+            vec![(0, Conflict)],
+        ),
+        (
+            "three: a transaction that a commit met rolls back to its savepoint and commits; \
+             its commit meets the third",
+            vec![
+                SpSet(0),
+                Put(0, y, 1),
+                Put(2, y, 2),
+                Put(1, x, 1),
+                Commit(1),
+                SpBack(0),
+                Put(0, x, 1),
+                Commit(0),
+                Commit(2),
+            ],
+            vec![(1, Published), (0, Published), (2, Conflict)],
+        ),
+    ]
+}
+
+#[test]
+fn the_sequences_of_marks_and_rewinds_end_as_the_protocol_s_model_has_them() {
+    let mut tally = Tally::default();
+    for (title, steps, ended) in marks() {
+        let (made, log) = match run(&steps, None) {
+            Ok(ran) => ran,
+            Err(error) => panic!("{title}:\n{steps:#?}\n{error}"),
+        };
+        tally.add(&made);
+        for (t, wanted) in ended {
+            let commit = log.iter().rev().find(|(step, _)| *step == Step::Commit(t));
+            let got = commit.and_then(|(_, how)| how.err());
+            assert_eq!(got, Some(wanted), "the last commit of {t} in: {title}");
+        }
+    }
+    // The two writes through a handle whose key's node two commits made
+    // anew, one that states its value and one that keeps it, and the
+    // one whose node one commit made anew.
+    assert_eq!((tally.moved, tally.moved_twice), (3, 2), "{tally:?}");
     assert!(tally.kept_value_met >= 1, "{tally:?}");
 }
