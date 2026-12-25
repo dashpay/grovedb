@@ -147,6 +147,10 @@ pub struct LigninEngine {
     /// How many groups were applied as planned, and how many took the
     /// looks ([`Self::names_taken`]).
     taken: named::Taken,
+    /// The session of the writer that keeps nothing, where the engine
+    /// writes through it ([`Self::open_keeping_nothing`]), and the lease
+    /// that every snapshot under its layer reads under.
+    unkept: Option<(lignindb::writer::Session, lignin_tree::node::Lease)>,
 }
 
 impl LigninEngine {
@@ -186,6 +190,7 @@ impl LigninEngine {
             vfs: None,
             reader: reader::Reader::default(),
             taken: named::Taken::default(),
+            unkept: None,
         };
         engine.enter_hostless()?;
         Ok(engine)
@@ -213,6 +218,38 @@ impl LigninEngine {
         let mut engine = Self::new(Db::open(path, options).map_err(failed)?)?;
         engine.vfs = Some(options.vfs.clone());
         Ok(engine)
+    }
+
+    /// As [`Self::open_with`], with every write from here on made through
+    /// the writer that keeps nothing (`lignindb::writer`): **what is
+    /// written is in memory alone and is gone when the engine is
+    /// dropped.** The database's pages are read and not written.
+    pub fn open_keeping_nothing<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
+        let mut engine = Self::open_with(path, options)?;
+        let session = engine.db.keep_nothing();
+        let session = session.map_err(|error| failed(&error.to_string()))?;
+        engine.unkept = Some((session, lignin_tree::node::Lease::take()));
+        Ok(engine)
+    }
+
+    /// What the writer that keeps nothing counted, where the engine
+    /// writes through it.
+    pub fn unkept_counts(&self) -> Option<&lignindb::writer::Counts> {
+        self.unkept.as_ref().map(|(session, _)| session.counts())
+    }
+
+    /// A transaction of the writer that keeps nothing.
+    fn unkept_transaction(&self) -> Option<LigninTransaction<'_>> {
+        let (session, lease) = self.unkept.as_ref()?;
+        let base = LigninSnapshot::new(self.db.snapshot().under(*lease));
+        let unkept = grovedb_merk::store::lignin::LigninUnkept::new(base, session.begin());
+        Some(LigninTransaction {
+            kind: Kind::Write(Box::new(unkept)),
+            db: &self.db,
+            scope_of: 0,
+            known: Mutex::new(named::Known::never(Looked::Scope)),
+            wrote_at_once: AtomicBool::new(false),
+        })
     }
 
     /// How many groups of batches this engine applied on what the
@@ -728,6 +765,63 @@ impl WriteView for WriteTxn<'_> {
     fn lend(&self, to: &mut dyn FnMut(&WriteTxn<'_>)) {
         to(self)
     }
+}
+
+impl WriteView for grovedb_merk::store::lignin::LigninUnkept<'_> {
+    fn view(&self) -> LigninView<'_> {
+        self.into()
+    }
+
+    fn commit(&self, _db: &Db) -> Result<(), Error> {
+        match self.txn().commit() {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_conflict() => {
+                Err(Error::Commit(grovedb_storage::error::CommitError::Conflict))
+            }
+            Err(error) => Err(failed(&error.to_string())),
+        }
+    }
+
+    fn rollback(&self, _db: &Db) -> Result<(), Error> {
+        self.txn().rollback();
+        Ok(())
+    }
+
+    fn set_savepoint(&self) -> Result<(), Error> {
+        error::savepoint_asked(self.txn().set_savepoint())
+    }
+
+    fn rollback_to_savepoint(&self) -> Result<(), Error> {
+        (self.txn().rollback_to_savepoint()).map_err(error::savepoint_error)
+    }
+
+    fn begin_undo_scope(&self) -> Result<(), Error> {
+        (self.txn().begin_undo_scope()).map_err(error::savepoint_error)
+    }
+
+    fn finish_undo_scope(&self) -> Result<(), Error> {
+        (self.txn().finish_undo_scope()).map_err(error::savepoint_error)
+    }
+
+    fn rollback_undo_scope(&self) -> Result<(), Error> {
+        (self.txn().rollback_undo_scope()).map_err(error::savepoint_error)
+    }
+
+    fn undo_scope_depth(&self) -> usize {
+        self.txn().undo_scope_depth()
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.txn().is_poisoned()
+    }
+
+    fn scope(&self) -> Result<Box<dyn ScopeView + '_>, Error> {
+        Err(not_supported(
+            "a write scope of the writer that keeps nothing",
+        ))
+    }
+
+    fn lend(&self, _to: &mut dyn FnMut(&WriteTxn<'_>)) {}
 }
 
 enum Kind<'db> {
@@ -1434,6 +1528,9 @@ impl Engine for LigninEngine {
     fn start_transaction(&self) -> LigninTransaction<'_> {
         // The version is read before the transaction begins: what a
         // handle of the transaction reads is read after it.
+        if let Some(unkept) = self.unkept_transaction() {
+            return unkept;
+        }
         let began_at = self.db.version().get();
         LigninTransaction {
             kind: Kind::Write(Box::new(self.db.begin())),
@@ -1445,10 +1542,16 @@ impl Engine for LigninEngine {
     }
 
     fn start_snapshot_read_transaction(&self) -> LigninTransaction<'_> {
+        if let Some(unkept) = self.unkept_transaction() {
+            return unkept;
+        }
         LigninTransaction::snapshot(&self.db)
     }
 
     fn start_read_transaction(&self) -> LigninTransaction<'_> {
+        if let Some(unkept) = self.unkept_transaction() {
+            return unkept;
+        }
         LigninTransaction::snapshot(&self.db)
     }
 
@@ -1735,6 +1838,12 @@ impl Engine for LigninEngine {
         // before it does.
         if transaction.is_snapshot_read() {
             return LigninSettled::apply(parts, view, &[]).map_err(merk_error);
+        }
+        // The writer that keeps nothing has no directory to be told of:
+        // each batch is applied by what its records say.
+        if self.unkept.is_some() {
+            let applied = LigninSettled::apply_kept(&mut parts, view, &[]);
+            return applied.map_err(|refused| merk_error(refused.error));
         }
         // A batch that lands an element which names data where the walk
         // of its move found no subtree is refused: the directory does not
