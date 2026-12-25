@@ -852,35 +852,44 @@ impl<'s> Txn<'s> {
             return Err(WriterError::UndoScopeOpen);
         }
         self.begin(&mut state);
-        let (view, count) = (Arc::clone(&state.view), state.count + 1);
-        let state = std::mem::replace(
+        let count = state.count + 1;
+        let taken = std::mem::replace(
             &mut *state,
             State {
-                view,
                 count,
                 ..State::default()
             },
         );
-        if state.met > 0 {
+        let State {
+            view: before,
+            own,
+            flat,
+            keys,
+            met,
+            ..
+        } = taken;
+        if met > 0 {
+            state.view = before;
             return Err(WriterError::Conflict);
         }
-        if state.own.is_empty() && state.flat.is_empty() && state.keys.is_empty() {
+        if own.is_empty() && flat.is_empty() && keys.is_empty() {
+            state.view = before;
             return Ok(Committed::Empty);
         }
-        let keys: Keys = (state.keys.into_iter())
+        let keys: Keys = (keys.into_iter())
             .map(|(unit, keys)| (unit, keys.into_keys().collect()))
             .collect();
-        let version = state.view.version + 1;
-        let mut flat = state.view.flat.clone();
-        for ((unit, key), value) in &state.flat {
-            flat.insert(&flat_key(*unit, key), value.clone());
-        }
-        let view = View {
-            version,
-            nodes: state.view.nodes.with(&state.own),
-            flat,
-        };
-        self.session.publish(view, keys);
+        // The transaction lets go of the view it read: where nothing
+        // else holds that view, the commit changes it where it is.
+        drop(before);
+        let view = self.session.publish(keys, |view| {
+            view.nodes.lay(&own);
+            for ((unit, key), value) in &flat {
+                view.flat.insert(&flat_key(*unit, key), value.clone());
+            }
+        });
+        let version = view.version;
+        state.view = view;
         Ok(Committed::Published(version))
     }
 

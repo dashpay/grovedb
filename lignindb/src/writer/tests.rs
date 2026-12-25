@@ -522,3 +522,46 @@ fn an_application_that_is_refused_adds_nothing() {
     assert!(txn.is_empty());
     assert_eq!(txn.commit(), Ok(Committed::Empty));
 }
+
+#[test]
+fn a_view_that_is_held_reads_what_it_read_whatever_is_committed_after_it() {
+    let session = Session::over(2).unwrap();
+    let pages = Pages::default();
+    let unit = Unit::new(Column::Meta, X);
+    let commit = |hash: u8, value: &'static [u8], also: Option<&'static [u8]>| {
+        let txn = session.begin();
+        let hashes = [hash; 32];
+        let mut nodes = vec![put(b"a", &hashes, ValuePut::Value(value), None)];
+        nodes.extend(also.map(|key| put(key, &hashes, ValuePut::Value(value), None)));
+        let made = apply(&txn, &pages, &nodes, &[]).unwrap();
+        let record = [RecordWrite::put(Column::Meta, X, b"k", value)];
+        let flat = Batch {
+            records: &record,
+            ..Batch::default()
+        };
+        txn.apply(&flat, &Staged::at(txn.stamp()), &pages).unwrap();
+        assert!(matches!(txn.commit(), Ok(Committed::Published(_))));
+        of_cell(made[0].address()).unwrap()
+    };
+    let hash_of = |view: &super::View, node| {
+        let entry = view.nodes().get(node).expect("the view holds the node");
+        entry.record().unwrap().value_hash[0]
+    };
+    let flat_of = |view: &super::View| view.flat(unit, b"k").flatten().map(|value| value.to_vec());
+    let node = commit(1, b"one", None);
+    // Nothing holds the first view: the second commit changes it where
+    // it is, and the view after it reads the second.
+    assert_eq!(commit(2, b"two", None), node, "a key keeps its node");
+    let held = session.view();
+    assert_eq!((held.version(), hash_of(&held, node)), (2, 2));
+    // The second view is held: the third commit leaves it as it was.
+    assert_eq!(commit(3, b"three", Some(b"b")), node);
+    let newest = session.view();
+    assert_eq!((newest.version(), hash_of(&newest, node)), (3, 3));
+    assert_eq!(flat_of(&newest), Some(b"three".to_vec()));
+    assert_eq!((held.version(), hash_of(&held, node)), (2, 2));
+    assert_eq!(flat_of(&held), Some(b"two".to_vec()));
+    let generation = session.generation(X).unwrap();
+    assert_eq!(held.nodes().noted(generation, b"b"), None);
+    assert!(newest.nodes().noted(generation, b"b").is_some());
+}

@@ -199,15 +199,25 @@ impl Session {
         Ok(generation)
     }
 
-    /// Publishes `view` as the newest, whose commit wrote `keys`. The
-    /// caller holds the commit lock.
-    pub(super) fn publish(&self, view: View, keys: Keys) {
+    /// Publishes the version after the newest, whose commit wrote `keys`:
+    /// `write` lays the commit's writes over the newest view. It is given
+    /// that view itself where nothing else holds it, and changes it where
+    /// it is; where a transaction or a reader holds it, `write` is given
+    /// a view that shares with it everything that is not written. The
+    /// caller holds the commit lock, and no hold of the newest view.
+    pub(super) fn publish(&self, keys: Keys, write: impl FnOnce(&mut View)) -> Arc<View> {
         let mut published = self.published();
+        let held = std::mem::take(&mut published.view);
+        let mut view = Arc::try_unwrap(held).unwrap_or_else(|held| View::clone(&held));
+        view.version += 1;
+        write(&mut view);
+        let view = Arc::new(view);
         published.commits.push_back((view.version, Arc::new(keys)));
         if published.commits.len() > KEPT_COMMITS {
             published.commits.pop_front();
         }
         self.latest.store(view.version, Ordering::Release);
-        published.view = Arc::new(view);
+        published.view = Arc::clone(&view);
+        view
     }
 }

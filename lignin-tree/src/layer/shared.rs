@@ -130,6 +130,47 @@ impl<V> Shared<V> {
 }
 
 impl<V: Clone> Shared<V> {
+    /// The value of `identity`, to change: `first()` where the map holds
+    /// none of it. A node on the way that a clone of the map holds too
+    /// is copied first, so the clone keeps what it had.
+    pub fn slot(&mut self, identity: Identity, first: impl FnOnce() -> V) -> &mut V {
+        fn slot<'a, V: Clone>(
+            node: &'a mut Arc<Node<V>>,
+            key: u64,
+            shift: u32,
+            first: impl FnOnce() -> V,
+            added: &mut bool,
+        ) -> &'a mut V {
+            match Arc::make_mut(node) {
+                Node::Inner { map, below } => {
+                    let (bit, at) = place(*map, key, shift);
+                    let next = shift.saturating_sub(BITS);
+                    if *map & bit == 0 {
+                        below.insert(at, Arc::new(Node::empty(next)));
+                        *map |= bit;
+                    }
+                    slot(&mut below[at], key, next, first, added)
+                }
+                Node::Last { map, values } => {
+                    let (bit, at) = place(*map, key, shift);
+                    if *map & bit == 0 {
+                        values.insert(at, first());
+                        *map |= bit;
+                        *added = true;
+                    }
+                    &mut values[at]
+                }
+            }
+        }
+        let root = (self.root).get_or_insert_with(|| Arc::new(Node::empty(TOP)));
+        let mut added = false;
+        let value = slot(root, identity.get(), TOP, first, &mut added);
+        if added {
+            self.len += 1;
+        }
+        value
+    }
+
     /// Puts `value` as the value of `identity` and gives back what the
     /// map held. A node on the way that a clone of the map holds too is
     /// copied first, so the clone keeps what it had.
@@ -214,6 +255,26 @@ mod tests {
         shared.each(&mut |identity, value| seen.push((identity, *value)));
         let model: Vec<_> = model.into_iter().collect();
         assert_eq!(seen, model, "every identity once, in their order");
+    }
+
+    #[test]
+    fn a_value_is_changed_in_its_place_and_a_clone_keeps_what_it_had() {
+        let mut shared = Shared::default();
+        let one = identity((3 << 16) | 1);
+        *shared.slot(one, || 5) += 1;
+        assert_eq!((shared.get(one), shared.len()), (Some(&6), 1));
+        let kept = shared.clone();
+        *shared.slot(one, || 0) += 1;
+        *shared.slot(identity((3 << 16) | 2), || 40) += 1;
+        assert_eq!((shared.get(one), shared.len()), (Some(&7), 2));
+        assert_eq!((kept.get(one), kept.len()), (Some(&6), 1));
+        // With no clone alive, the nodes are changed where they are.
+        drop(kept);
+        let root = Arc::as_ptr(shared.root.as_ref().unwrap());
+        *shared.slot(one, || 0) += 1;
+        shared.insert(identity((3 << 16) | 3), 9);
+        assert_eq!(Arc::as_ptr(shared.root.as_ref().unwrap()), root);
+        assert_eq!(shared.get(one), Some(&8));
     }
 
     #[test]
