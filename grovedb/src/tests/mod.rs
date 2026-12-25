@@ -60,6 +60,7 @@ mod pcpsit_sum_item_children_tests;
 mod per_instance_gate_coverage_tests;
 mod per_instance_limit_tests;
 mod private_document_store_tests;
+mod reference_chain_rules_tests;
 mod reference_cycle_on_overwrite_tests;
 mod reference_to_tree_terminal_tests;
 mod repeated_keyless_appends_tests;

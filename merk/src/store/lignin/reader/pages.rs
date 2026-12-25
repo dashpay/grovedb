@@ -283,12 +283,20 @@ impl<'a, 'o> Pages<'a, 'o> {
     /// Refuses a read of the Merk at `path` that an unlinked record of its
     /// subtree could answer.
     fn no_unlinked<S: AsRef<[u8]>>(&self, path: &[S]) -> Result<(), Stop> {
+        match path.is_empty() {
+            true => self.no_unlinked_under(None),
+            false => self.no_unlinked_under(Some(build_prefix(path.into()).value)),
+        }
+    }
+
+    /// [`Self::no_unlinked`] of the Merk whose subtree has the prefix
+    /// `prefix`, or of the root Merk with none.
+    fn no_unlinked_under(&self, prefix: Option<[u8; 32]>) -> Result<(), Stop> {
         let holds = |opened: &Opened<'_, '_>| opened.holds_unlinked().map_err(unread);
-        let holds = match (path.is_empty(), &self.base) {
-            (true, Some(base)) => holds(base)?,
-            (true, None) => return Err(Stop::Passed(NO_BASE)),
-            (false, _) => {
-                let prefix = build_prefix(path.into()).value;
+        let holds = match (prefix, &self.base) {
+            (None, Some(base)) => holds(base)?,
+            (None, None) => return Err(Stop::Passed(NO_BASE)),
+            (Some(prefix), _) => {
                 let opened = (self.operation.open(Subtree::new(prefix))).map_err(unread)?;
                 // A tree that nothing was written into is in no directory,
                 // and holds no record of any kind.
@@ -301,6 +309,16 @@ impl<'a, 'o> Pages<'a, 'o> {
         match holds {
             true => Err(Stop::Passed(UNLINKED)),
             false => Ok(()),
+        }
+    }
+
+    /// Refuses the read of a subtree with the prefix `prefix` that no
+    /// element hosts, where the subtree directory has it.
+    fn none_under(&self, prefix: [u8; 32]) -> Result<(), Stop> {
+        let opened = (self.operation.open(Subtree::new(prefix))).map_err(unread)?;
+        match opened {
+            Some(_) => Err(Stop::Passed(NOT_HOSTED)),
+            None => Ok(()),
         }
     }
 
@@ -423,12 +441,7 @@ impl<'a, 'o> Lower for Pages<'a, 'o> {
     }
 
     fn none_at<S: AsRef<[u8]>>(&mut self, path: &[S]) -> Result<(), Stop> {
-        let prefix = build_prefix(path.into()).value;
-        let opened = (self.operation.open(Subtree::new(prefix))).map_err(unread)?;
-        match opened {
-            Some(_) => Err(Stop::Passed(NOT_HOSTED)),
-            None => Ok(()),
-        }
+        self.none_under(build_prefix(path.into()).value)
     }
 
     fn root(&mut self, merk: &PageMerk) -> Result<Option<CellAddress>, Stop> {
@@ -502,16 +515,19 @@ impl<'a, 'o> Lower for Pages<'a, 'o> {
         merk: Option<&PageMerk>,
         path: &[S],
     ) -> Result<PageKeys, Stop> {
+        // The prefix is hashed once, for the check of the subtree and for
+        // what the store says lies beside it.
+        let prefix = build_prefix(path.into()).value;
         match merk {
             // A cursor shows the unlinked records of the subtree among
             // the nodes.
-            Some(_) => self.no_unlinked(path)?,
+            Some(_) => self.no_unlinked_under((!path.is_empty()).then_some(prefix))?,
             // And the records of a subtree that no element hosts.
-            None => self.none_at(path)?,
+            None => self.none_under(prefix)?,
         }
         Ok(PageKeys {
             root: merk.and_then(|merk| merk.root),
-            prefix: build_prefix(path.into()).value,
+            prefix,
         })
     }
 

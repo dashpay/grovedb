@@ -2230,4 +2230,11 @@ impl Engine for LigninEngine {
             grove_version,
         )
     }
+
+    fn kept_view<'a>(
+        &'a self,
+        transaction: &'a LigninTransaction<'_>,
+    ) -> Option<Box<dyn super::KeptView + 'a>> {
+        self.view_kept(transaction)
+    }
 }

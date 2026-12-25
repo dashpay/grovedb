@@ -12,7 +12,7 @@ pub use run_path_query::{AxisAggregateValue, PathQueryRun};
 #[cfg(feature = "estimated_costs")]
 mod worst_case;
 
-use std::collections::HashSet;
+use std::{cell::OnceCell, collections::HashSet};
 
 use grovedb_costs::{
     cost_return_on_error, cost_return_on_error_into, cost_return_on_error_no_add, CostResult,
@@ -30,6 +30,7 @@ use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
 
 use crate::bidirectional_references::BidirectionalReference;
 use crate::{
+    engine::{KeptReads, KeptView},
     reference_path::{path_from_reference_path_type, path_from_reference_qualified_path_type},
     util::{validate_path_segment_lengths, TxRef},
     Element, Engine, Error, GroveDb, Transaction, TransactionArg,
@@ -37,6 +38,64 @@ use crate::{
 
 /// Limit of possible indirections
 pub const MAX_REFERENCE_HOPS: usize = 10;
+
+/// Where a loop over the rows of a query holds what the engine keeps for
+/// its reads ([`Engine::kept_view`]): empty until the loop follows its
+/// first reference, so that a loop which follows none asks the engine
+/// nothing.
+pub(crate) type KeptViewCell<'v> = OnceCell<Option<Box<dyn KeptView + 'v>>>;
+
+/// The follower of the references of one loop over the rows of a query
+/// ([`GroveDb::follower`]). The loop follows its rows in their order and
+/// stops at the first that fails; each row is followed as
+/// `GroveDb::follow_reference_with_max_hop` follows it, by the same rules
+/// (`GroveDb::follow_chain`), with the same answer and the same cost.
+pub(crate) struct Follower<'f, 'v, 'db, E: Engine> {
+    grove: &'db GroveDb<E>,
+    /// What the engine keeps for the loop's reads, asked for when the
+    /// first reference is followed.
+    view: &'f KeptViewCell<'v>,
+    /// The reads of `view`, made when the first reference is followed.
+    reads: Option<Box<dyn KeptReads + 'f>>,
+    allow_cache: bool,
+    transaction: &'v Transaction<'db, E>,
+    grove_version: &'f GroveVersion,
+}
+
+impl<'v, 'db: 'v, E: Engine> Follower<'_, 'v, 'db, E> {
+    /// `GroveDb::follow_reference_with_max_hop` from the qualified path
+    /// `path`. With nothing kept by the engine it is that function.
+    pub(crate) fn follow(
+        &mut self,
+        path: Vec<Vec<u8>>,
+        max_hop: Option<u8>,
+    ) -> CostResult<Element, Error> {
+        let (grove, allow_cache, grove_version) =
+            (self.grove, self.allow_cache, self.grove_version);
+        let transaction = self.transaction;
+        let view = (self.view).get_or_init(|| (grove.db).kept_view(transaction));
+        let Some(view) = view.as_deref() else {
+            return grove.follow_reference_with_max_hop(
+                path.as_slice().into(),
+                max_hop,
+                allow_cache,
+                Some(transaction),
+                grove_version,
+            );
+        };
+        let reads = (self.reads).get_or_insert_with(|| view.reads(grove_version));
+        GroveDb::<E>::follow_chain(path, max_hop, HashSet::new(), |path, key| {
+            grove.get_raw_of_kept_reads(
+                reads.as_mut(),
+                path,
+                key,
+                allow_cache,
+                transaction,
+                grove_version,
+            )
+        })
+    }
+}
 
 impl GroveDb {
     /// Select the terminal representation bound by an existing reference.
@@ -325,22 +384,40 @@ impl<E: Engine> GroveDb<E> {
         &'db self,
         path: SubtreePath<B>,
         max_hop: Option<u8>,
-        mut visited: HashSet<Vec<Vec<u8>>>,
+        visited: HashSet<Vec<Vec<u8>>>,
         allow_cache: bool,
         transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<Element, Error> {
-        let mut cost = OperationCost::default();
         let tx = TxRef::for_read(&self.db, transaction);
         let transaction = Some(tx.as_ref());
+
+        // TODO, still have to do because of references handling
+        Self::follow_chain(path.to_vec(), max_hop, visited, |path, key| {
+            self.get_raw_caching_optional(path.into(), key, allow_cache, transaction, grove_version)
+        })
+    }
+
+    /// The walk of [`Self::follow_reference_with_max_hop_visiting`] from
+    /// the qualified path `current_path`, over `fetch`: the read of the
+    /// element under a key of the subtree at a path, as
+    /// [`Self::get_raw_caching_optional`] answers it. The rules of a
+    /// chain are here and nowhere else: the budget of hops with the cap
+    /// of each bidirectional edge, the paths visited, the errors of a
+    /// broken chain, and the end of the chain in its logical form.
+    pub(crate) fn follow_chain(
+        mut current_path: Vec<Vec<u8>>,
+        max_hop: Option<u8>,
+        mut visited: HashSet<Vec<Vec<u8>>>,
+        mut fetch: impl FnMut(&[Vec<u8>], &[u8]) -> CostResult<Element, Error>,
+    ) -> CostResult<Element, Error> {
+        let mut cost = OperationCost::default();
 
         let mut hops_left = max_hop
             .map(|m| m as usize)
             .unwrap_or(MAX_REFERENCE_HOPS)
             .min(MAX_REFERENCE_HOPS);
         let mut current_element;
-        // TODO, still have to do because of references handling
-        let mut current_path = path.to_vec();
 
         while hops_left > 0 {
             if visited.contains(&current_path) {
@@ -349,14 +426,7 @@ impl<E: Engine> GroveDb<E> {
             if let Some((key, path_slice)) = current_path.split_last() {
                 current_element = cost_return_on_error!(
                     &mut cost,
-                    self.get_raw_caching_optional(
-                        path_slice.into(),
-                        key,
-                        allow_cache,
-                        transaction,
-                        grove_version
-                    )
-                    .map_err(|e| match e {
+                    fetch(path_slice, key).map_err(|e| match e {
                         Error::PathParentLayerNotFound(p) => {
                             Error::CorruptedReferencePathParentLayerNotFound(p)
                         }
@@ -372,7 +442,6 @@ impl<E: Engine> GroveDb<E> {
             } else {
                 return Err(Error::CorruptedPath("empty path".to_string())).wrap_with_cost(cost);
             }
-            visited.insert(current_path.clone());
             // Look through `NonCounted` so a chain that hops via a wrapped
             // reference is followed instead of being returned as a value.
             // `ReferenceWithSumItem` is also followed — the carried sum is
@@ -402,19 +471,25 @@ impl<E: Engine> GroveDb<E> {
                     if let Some(edge_budget) = edge_budget {
                         hops_left = hops_left.min(edge_budget as usize + 1);
                     }
-                    current_path = cost_return_on_error_into!(
+                    let next_path = cost_return_on_error_into!(
                         &mut cost,
                         path_from_reference_qualified_path_type(reference_path, &current_path)
                             .wrap_with_cost(OperationCost::default())
-                    )
+                    );
+                    // The path that was just read is visited once the
+                    // chain goes on from it: the end of a chain is checked
+                    // against no later path.
+                    visited.insert(std::mem::replace(&mut current_path, next_path));
                 }
                 None => {
                     // The referrer list is internal bookkeeping; reads return
                     // the logical (stripped) form, matching what proofs carry
                     // and what forward references commit to. For every other
                     // element this is the stored element unchanged.
-                    return Ok(current_element.stripped_of_backward_references())
-                        .wrap_with_cost(cost);
+                    if let Some(referrers) = current_element.backward_references_mut() {
+                        referrers.clear();
+                    }
+                    return Ok(current_element).wrap_with_cost(cost);
                 }
             }
             hops_left -= 1;
@@ -535,6 +610,20 @@ impl<E: Engine> GroveDb<E> {
         {
             return read;
         }
+        self.get_raw_through_merk(path, key, allow_cache, transaction, grove_version)
+    }
+
+    /// [`Self::get_raw_on_transaction_caching_optional`] for a read that
+    /// the engine does not answer itself: the function's own way through
+    /// Merk.
+    fn get_raw_through_merk<'db, B: AsRef<[u8]>>(
+        &'db self,
+        path: SubtreePath<B>,
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Element, Error> {
         let mut cost = OperationCost::default();
 
         let merk_to_get_from = cost_return_on_error!(
@@ -552,6 +641,64 @@ impl<E: Engine> GroveDb<E> {
             .add_context_with(|| format!("path is {}", path))
             .map_err(|e| e.into())
             .add_cost(cost)
+    }
+
+    /// The follower of the references of one loop over the rows of a
+    /// query, in `transaction`, the one view of the loop's operation.
+    /// `view` is the loop's own, empty: it takes what the engine keeps
+    /// for the loop's reads ([`Engine::kept_view`]) when the first
+    /// reference is followed, and the loop drops it when it ends.
+    pub(crate) fn follower<'f, 'v, 'db: 'v>(
+        &'db self,
+        view: &'f KeptViewCell<'v>,
+        allow_cache: bool,
+        transaction: &'v Transaction<'db, E>,
+        grove_version: &'f GroveVersion,
+    ) -> Follower<'f, 'v, 'db, E> {
+        Follower {
+            grove: self,
+            view,
+            reads: None,
+            allow_cache,
+            transaction,
+            grove_version,
+        }
+    }
+
+    /// [`Self::get_raw_caching_optional`] in the view `transaction`, with
+    /// the read of the element asked of `reads`, the reads that the engine
+    /// keeps for the loop which asks, and made on the function's own way
+    /// through Merk where they leave it.
+    fn get_raw_of_kept_reads<'db>(
+        &'db self,
+        reads: &mut dyn KeptReads,
+        path: &[Vec<u8>],
+        key: &[u8],
+        allow_cache: bool,
+        transaction: &Transaction<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<Element, Error> {
+        check_grovedb_v0_with_cost!(
+            "get_raw_caching_optional",
+            grove_version
+                .grovedb_versions
+                .operations
+                .get
+                .get_raw_caching_optional
+        );
+
+        let read = match reads.read_element(path, key, allow_cache) {
+            Some(read) => read,
+            None => {
+                self.get_raw_through_merk(path.into(), key, allow_cache, transaction, grove_version)
+            }
+        };
+        read.map_ok(|mut element| {
+            if let Some(referrers) = element.backward_references_mut() {
+                referrers.clear();
+            }
+            element
+        })
     }
 
     /// Get tree item without following references
