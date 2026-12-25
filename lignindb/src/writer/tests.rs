@@ -4,7 +4,8 @@ mod model;
 
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, OnceLock},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use lignin_format::{CellAddress, PageId, SlotId};
@@ -14,7 +15,10 @@ use lignin_tree::{
     node::{Lease, NodeHandle},
 };
 
-use super::{Base, Committed, Session, Staged, Txn, WriterError};
+use super::{
+    fault::{plant, Fault},
+    Base, Committed, Session, Staged, Txn, WriterError,
+};
 use crate::txn::{
     Batch, BatchError, Column, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut, Subtree,
     Unit, ValuePut,
@@ -579,8 +583,7 @@ fn a_view_that_is_held_reads_what_it_read_whatever_is_committed_after_it() {
     };
     let flat_of = |view: &super::View| view.flat(unit, b"k").flatten().map(|value| value.to_vec());
     let node = commit(1, b"one", None);
-    // Nothing holds the first view: the second commit changes it where
-    // it is, and the view after it reads the second.
+    // The view after the second commit reads the second.
     assert_eq!(commit(2, b"two", None), node, "a key keeps its node");
     let held = session.view();
     assert_eq!((held.version(), hash_of(&held, node)), (2, 2));
@@ -594,6 +597,53 @@ fn a_view_that_is_held_reads_what_it_read_whatever_is_committed_after_it() {
     let generation = session.generation(X).unwrap();
     assert_eq!(held.nodes().noted(generation, b"b"), None);
     assert!(newest.nodes().noted(generation, b"b").is_some());
+}
+
+/// A commit that ends in the middle of its lay, after its nodes and
+/// before its flat records, leaves the published view and its version as
+/// they were: a view that is taken afterwards is the one from before, a
+/// transaction reads nothing of the failed commit, and the next commit
+/// takes the next version.
+#[test]
+fn a_commit_that_fails_in_its_lay_leaves_the_published_view_as_it_was() {
+    let session = Session::over(2).unwrap();
+    let pages = Pages::default();
+    let unit = Unit::new(Column::Meta, X);
+    let stage = |txn: &Txn<'_>, key: &'static [u8], value: &'static [u8]| {
+        let nodes = [put(key, &[7; 32], ValuePut::Value(value), None)];
+        let made = apply(txn, &pages, &nodes, &[]).unwrap();
+        let record = [RecordWrite::put(Column::Meta, X, b"k", value)];
+        let flat = Batch {
+            records: &record,
+            ..Batch::default()
+        };
+        txn.apply(&flat, &Staged::at(txn.stamp()), &pages).unwrap();
+        of_cell(made[0].address()).unwrap()
+    };
+    let first = session.begin();
+    stage(&first, b"a", b"one");
+    assert_eq!(first.commit(), Ok(Committed::Published(1)));
+    let before = session.view();
+    let failing = session.begin();
+    let lost = stage(&failing, b"b", b"two");
+    plant(Some(Fault::CommitFailsInItsLay));
+    let ended = catch_unwind(AssertUnwindSafe(|| failing.commit()));
+    plant(None);
+    assert!(ended.is_err(), "the commit ended in its lay");
+    // The published view is the very view from before.
+    let after = session.view();
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(after.version(), 1);
+    assert!(after.nodes().get(lost).is_none());
+    let flat = after.flat(unit, b"k").flatten().map(|value| value.to_vec());
+    assert_eq!(flat, Some(b"one".to_vec()));
+    // Another transaction reads nothing of it, and commits the version
+    // after the one that stands.
+    let other = session.begin();
+    assert_eq!(other.noted(X, b"b").unwrap(), None);
+    stage(&other, b"c", b"three");
+    assert_eq!(other.commit(), Ok(Committed::Published(2)));
+    assert!(session.view().nodes().get(lost).is_none());
 }
 
 /// A transaction removes a record that is not there, a commit outside it

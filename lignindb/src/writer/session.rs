@@ -290,36 +290,38 @@ impl Session {
     }
 
     /// Publishes the version after the newest, whose commit wrote `keys`:
-    /// `write` lays the commit's writes over the newest view. It is given
-    /// that view itself where nothing else holds it, and changes it where
-    /// it is; where a transaction or a reader holds it, `write` is given
-    /// a view that shares with it everything that is not written. The
-    /// caller holds the commit lock, and no hold of the newest view.
+    /// `write` lays the commit's writes over a view that shares with the
+    /// newest everything it does not write. The caller holds the commit
+    /// lock, so the newest view is the same one from the copy to the
+    /// swap.
     ///
-    /// The change in place cannot be seen by a reader that takes its
-    /// view at the same moment. A view is taken in one of two ways: from
-    /// this session, under the lock of the published view, or by
-    /// cloning the `Arc` of one that is already held. The lock is held
-    /// here from before the view is taken out to after the next is put
-    /// in, so nobody takes one from the session meanwhile. And the view
-    /// is changed only where `Arc::try_unwrap` gave it up, which it does
-    /// when no other `Arc` of it is alive: nobody holds one to clone,
-    /// and no `Weak` of a view is ever made. Wherever it gave nothing
-    /// up, the change is made to a copy, whose nodes are copied on the
-    /// way to each entry while the held view shares them.
+    /// The new view is made beside the published one, always. Nobody
+    /// who takes a view waits for a lay, and a `write` that does not
+    /// come to its end leaves the published view and its version as
+    /// they were. The lock of the published view is held for the swap
+    /// alone, and what the swap takes out is let go of after the lock is
+    /// released: the view before, and the key set of the commit that is
+    /// kept no longer.
     pub(super) fn publish(&self, keys: Arc<Keys>, write: impl FnOnce(&mut View)) -> Arc<View> {
-        let mut published = self.published();
-        let held = std::mem::take(&mut published.view);
-        let mut view = Arc::try_unwrap(held).unwrap_or_else(|held| View::clone(&held));
+        let before = self.view();
+        let mut view = View::clone(&before);
         view.version += 1;
         write(&mut view);
         let view = Arc::new(view);
-        published.commits.push_back((view.version, keys));
-        if published.commits.len() > KEPT_COMMITS {
-            published.commits.pop_front();
-        }
-        self.latest.store(view.version, Ordering::Release);
-        published.view = Arc::clone(&view);
+        let taken_out = {
+            let mut published = self.published();
+            published.commits.push_back((view.version, keys));
+            let oldest = match published.commits.len() > KEPT_COMMITS {
+                true => published.commits.pop_front(),
+                false => None,
+            };
+            self.latest.store(view.version, Ordering::Release);
+            (
+                std::mem::replace(&mut published.view, Arc::clone(&view)),
+                oldest,
+            )
+        };
+        drop((taken_out, before));
         view
     }
 }

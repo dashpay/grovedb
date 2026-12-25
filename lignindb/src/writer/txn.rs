@@ -16,7 +16,7 @@ use lignin_tree::{
 use super::{
     base::Base,
     error::WriterError,
-    fault::{planted, Fault},
+    fault::{fail_where_planted, planted, Fault},
     session::{flat_key, Counts, FlatPart, Session, View},
     set::{self, Dated, Held, Keys},
 };
@@ -1204,15 +1204,16 @@ impl<'s> Txn<'s> {
         // The record keys the transaction wrote are the key set of its
         // commit (CF1), as they are.
         let keys = Arc::new(keys);
-        // The transaction lets go of the view it read: where nothing
-        // else holds that view, the commit changes it where it is.
-        drop(before);
         let view = self.session.publish(Arc::clone(&keys), |view| {
             view.nodes.lay(own);
+            fail_where_planted(Fault::CommitFailsInItsLay);
             for ((unit, key), value) in flat {
                 view.flat.insert(&flat_key(unit, &key), value);
             }
         });
+        // The view the transaction read is let go of once the new one is
+        // published: no commit and no reader waits for what that frees.
+        drop(before);
         let version = view.version;
         *state = State::fresh(view, count);
         self.session.meet_others(&self.state, version, &keys);

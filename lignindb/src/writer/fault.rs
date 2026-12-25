@@ -39,6 +39,9 @@ pub(super) enum Fault {
     NoChildLaid,
     /// A commit is not compared with what open transactions wrote.
     CommitsNotCompared,
+    /// No rule: a commit ends where it has laid its nodes and not yet
+    /// its flat records ([`fail_where_planted`]).
+    CommitFailsInItsLay,
 }
 
 #[cfg(test)]
@@ -59,6 +62,18 @@ pub(super) const fn planted(_fault: Fault) -> bool {
     false
 }
 
+/// Ends the call that asks, where `fault` is planted in this thread: how
+/// a test makes a call fail in its middle.
+#[cfg(test)]
+pub(super) fn fail_where_planted(fault: Fault) {
+    assert!(!planted(fault), "planted: {fault:?}");
+}
+
+/// Ends no call outside a test build.
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) const fn fail_where_planted(_fault: Fault) {}
+
 /// Plants `fault` in this thread, or with `None` takes out what is
 /// planted.
 #[cfg(test)]
@@ -68,7 +83,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 
 #[cfg(test)]
 impl Fault {
-    /// Every fault.
+    /// Every fault that takes a rule out.
     pub(super) const ALL: [Self; 14] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
