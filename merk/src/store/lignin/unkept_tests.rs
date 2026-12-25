@@ -733,3 +733,156 @@ fn a_batch_that_removes_a_node_and_links_it_in_a_transaction_that_a_commit_met()
     assert_eq!(got.ended, Ended::Conflict);
     assert_eq!(got.nodes.len(), 3);
 }
+
+/// A Merk of `subtree`, opened with `root` through `view`.
+fn open_in<'db>(
+    view: LigninView<'db>,
+    subtree: &LigninSubtree,
+    staged: Option<&'db LigninBatch>,
+    root: Option<Vec<u8>>,
+) -> Merk<LigninNodeStore<'db>> {
+    let store = LigninNodeStore::deferred(view, subtree.clone(), staged);
+    let tree_type = TreeType::NormalTree;
+    Merk::open_layered_with_root_key(store, root, tree_type, NO_VALUE_DEFINED_COST, version())
+        .unwrap()
+        .expect("the Merk opens")
+}
+
+/// Every node of the Merk of `subtree` under `root`, as a handle that is
+/// opened now reads it through `view`, from the root along the links.
+fn read_in(
+    view: LigninView<'_>,
+    subtree: &LigninSubtree,
+    root: &Option<Vec<u8>>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let reader = LigninNodeStore::deferred(view, subtree.clone(), None);
+    let mut found = Vec::new();
+    let mut ahead: Vec<Vec<u8>> = root.clone().into_iter().collect();
+    while let Some(key) = ahead.pop() {
+        let node = reader
+            .get_node(&key, NO_VALUE_DEFINED_COST, version())
+            .unwrap()
+            .expect("the node is read")
+            .expect("a node that is linked is stored");
+        for left in [true, false] {
+            ahead.extend(node.link(left).map(|link| link.key().to_vec()));
+        }
+        found.push((key, node.encode()));
+    }
+    found.sort();
+    found
+}
+
+/// What the writes of [`hosted_merk`] cost and left.
+#[derive(Debug, PartialEq)]
+struct UnderAnElement {
+    /// What each of the three batches cost: Merk's cost and the batch's.
+    costs: [OperationCost; 3],
+    /// The root of the hosted Merk after its two batches.
+    roots: [Option<Vec<u8>>; 2],
+    /// The nodes of the hosted Merk as the second transaction reads them
+    /// when it begins, as it reads them after its batch, and as a
+    /// transaction reads them that begins after both commits.
+    nodes: [Vec<(Vec<u8>, Vec<u8>)>; 3],
+    /// How the two commits ended.
+    ended: [Ended; 2],
+}
+
+/// A Merk under an element of the Merk of `ROOT`. One transaction enters
+/// it with the put of that element, then writes its first nodes and the
+/// element in one batch, and commits. A second opens it, reads it,
+/// writes more nodes and the element, reads it again, and commits.
+fn hosted_merk<'a>(begin: &dyn Fn() -> Side<'a>) -> UnderAnElement {
+    let child = LigninSubtree {
+        prefix: [222; 32],
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(50),
+            hosted: vec![[222; 32]],
+        }),
+    };
+    // The element, and the nodes of the Merk it hosts, in one batch.
+    let both = |view: LigninView<'_>,
+                above: &mut Option<Vec<u8>>,
+                below: &mut Option<Vec<u8>>,
+                round: u64,
+                keys: std::ops::Range<u64>| {
+        let staged = LigninBatch::new();
+        let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+        let mut cost = apply(&mut upper, &[put(50, round)]);
+        *above = upper.root_key();
+        drop(upper);
+        let mut lower = open_in(view, &child, Some(&staged), below.clone());
+        let nodes: Vec<_> = keys.map(|key| put(key, round)).collect();
+        cost += apply(&mut lower, &nodes);
+        *below = lower.root_key();
+        drop(lower);
+        let applied = staged.apply(view);
+        cost += applied.cost;
+        applied.value.expect("the batch is applied");
+        cost
+    };
+    let (mut above, mut below) = (None, None);
+
+    let first = begin();
+    let view = first.view();
+    // The batch that writes the element enters the Merk it hosts, which
+    // has no node yet.
+    let staged = LigninBatch::new();
+    staged.enter(&child, b"tree").expect("the enter is staged");
+    let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+    let mut entered = apply(&mut upper, &[put(50, 0)]);
+    above = upper.root_key();
+    drop(upper);
+    let applied = staged.apply(view);
+    entered += applied.cost;
+    applied.value.expect("the batch is applied");
+    let written = both(view, &mut above, &mut below, 1, 0..9);
+    let after_first = below.clone();
+    let ended_first = first.commit();
+    drop(first);
+
+    let second = begin();
+    let view = second.view();
+    let at_first = read_in(view, &child, &below);
+    let more = both(view, &mut above, &mut below, 2, 100..109);
+    let after = read_in(view, &child, &below);
+    let ended_second = second.commit();
+    drop(second);
+
+    let later = begin();
+    UnderAnElement {
+        costs: [entered, written, more],
+        roots: [after_first, below.clone()],
+        nodes: [at_first, after, read_in(later.view(), &child, &below)],
+        ended: [ended_first, ended_second],
+    }
+}
+
+/// A Merk under an element is entered, written and opened again through
+/// the writer that keeps nothing as through the engine's transactions:
+/// the same costs, roots and nodes, and both commits published. The
+/// writer finds the root of the Merk through the record of the element
+/// that hosts it, which states it from the batch on that entered the
+/// Merk.
+#[test]
+fn a_merk_under_an_element_is_opened_through_the_record_of_its_host() {
+    let engine = Lignin::new();
+    let wanted = hosted_merk(&|| Side::Engine(&engine, engine.path().begin()));
+
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        Side::Writer(LigninUnkept::new(base, session.begin()))
+    };
+    let got = hosted_merk(&begin);
+    assert_eq!(got, wanted);
+    assert_eq!(got.ended, [Ended::Published; 2]);
+    assert_eq!(got.nodes[0].len(), 9);
+    assert_eq!(got.nodes[1].len(), 18);
+    assert_eq!(got.nodes[2], got.nodes[1]);
+    let by_host = session.counts().roots_by_host.load(Ordering::Relaxed);
+    assert!(by_host > 0, "no root was read through its host's record");
+}

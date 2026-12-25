@@ -399,7 +399,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::layer::record::{Brought, Record, Small, Value};
+    use crate::layer::record::{Brought, Hosts, Record, Small, Value};
 
     fn identity(raw: u64) -> Identity {
         Identity::new(raw).unwrap()
@@ -417,6 +417,7 @@ mod tests {
             value_len: 3,
             cell: None,
             brought: Brought::default(),
+            hosts: Hosts::Cell,
         })
     }
 

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::ids::Identity;
+use super::ids::{Generation, Identity};
 use crate::{inline::InlineBytes, node::NodeHandle};
 
 /// A hash of Merk: of a value, of a key with its value, or of a child.
@@ -61,6 +61,69 @@ pub enum Value {
     Bytes(Arc<[u8]>),
 }
 
+/// The root of a Merk, as the record of its host names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// The identity of the root node.
+    pub identity: Identity,
+    /// Where its cell was last seen, as a hint.
+    pub hint: Option<NodeHandle>,
+    /// Its key.
+    pub key: Key,
+}
+
+/// What the record of a host says of the root of a Merk it hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostedRoot {
+    /// No entry states it: the root is the one that the pages under the
+    /// layer have for the Merk.
+    Pages,
+    /// The Merk has no node.
+    Empty,
+    /// This node.
+    Node(Root),
+}
+
+/// A Merk that the element of a node hosts, as the node's record states
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedMerk {
+    /// The 32 bytes that name the Merk's subtree.
+    pub subtree: [u8; 32],
+    /// The Merk's generation.
+    pub generation: Generation,
+    /// Its tree type, as the bytes that the write which entered it gave,
+    /// where an entry entered it: `None` for a Merk that the pages
+    /// under the layer have.
+    pub tree_type: Option<Small>,
+    /// Its root.
+    pub root: HostedRoot,
+    /// Whether the Merk may hold a record that its tree does not reach.
+    pub unreached: bool,
+}
+
+/// The Merks that the element of a node hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hosts {
+    /// Those that the node's cell has, and none for a node with no cell:
+    /// no entry states them.
+    ///
+    /// It is read from the page, as [`Value::Cell`] is, and whoever
+    /// writes pages again under entries has the same to do for it.
+    Cell,
+    /// These, by position. They are behind one pointer: a record is
+    /// allocated for every written node, and few state any
+    /// ([`Record`], on its size).
+    These(Arc<Vec<HostedMerk>>),
+}
+
+impl Hosts {
+    /// The Merks `hosted`, by position, as a record states them.
+    pub fn these(hosted: Vec<HostedMerk>) -> Self {
+        Self::These(Arc::new(hosted))
+    }
+}
+
 /// The bytes of the value that a node's cell has, once a reader brought
 /// them from the page: a note beside a record, and no part of what the
 /// record states. It is equal to every other, so two records are compared
@@ -90,6 +153,16 @@ impl PartialEq for Brought {
 impl Eq for Brought {}
 
 /// The whole record of a node.
+///
+/// A record is allocated for every node that a transaction writes, and
+/// lives as long as the layer holds it. With the two counts of its
+/// `Arc` it is 520 bytes: a size that the buffers of 512 bytes which a
+/// writer frees all the time are allocated at, so a new record takes
+/// the place one of them left. Sixteen bytes more put it into a size
+/// that nothing frees, and each record was then cut from fresh memory:
+/// 26 thousand instructions more for a document created on Linux with
+/// glibc, measured. A field that grows the record is weighed against
+/// that ([`tests::a_record_with_its_counts_is_allocated_at_520_bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     /// The node's key.
@@ -113,6 +186,8 @@ pub struct Record {
     /// The bytes of the cell's value, where the value is the cell's and a
     /// reader brought them.
     pub brought: Brought,
+    /// The Merks the node's element hosts.
+    pub hosts: Hosts,
 }
 
 impl Record {
@@ -130,6 +205,7 @@ impl Record {
     /// Such a record is an entry among the hashes; any other change is an
     /// edit of the record.
     pub fn differs_in_hashes_alone(&self, page: &Self) -> bool {
+        #[inline]
         fn same(ours: Option<&Link>, theirs: Option<&Link>) -> bool {
             match (ours, theirs) {
                 (None, None) => true,
@@ -146,6 +222,7 @@ impl Record {
             && self.feature == page.feature
             && self.value_len == page.value_len
             && self.value == page.value
+            && self.hosts == page.hosts
             && same(self.left.as_ref(), page.left.as_ref())
             && same(self.right.as_ref(), page.right.as_ref())
     }
@@ -185,5 +262,19 @@ impl Entry {
             Self::Record(record) | Self::Hashes(record) => &record.key,
             Self::Removed(gone) => &gone.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The size that the allocation of a record is measured at
+    /// ([`Record`]).
+    #[test]
+    fn a_record_with_its_counts_is_allocated_at_520_bytes() {
+        let counts = 2 * std::mem::size_of::<usize>();
+        assert_eq!(std::mem::size_of::<Record>() + counts, 520);
+        assert_eq!(std::mem::size_of::<Hosts>(), std::mem::size_of::<usize>());
     }
 }

@@ -50,6 +50,10 @@ pub(super) enum Fault {
     /// A link to a child that the same change set removes is taken as
     /// the node had it before.
     RemovedChildLinked,
+    /// The root that the record of a host names is taken for the Merk's
+    /// root whatever the layer holds of that node: where the node is
+    /// gone, the key is read as one with no node.
+    RootByHostUnchecked,
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
@@ -95,7 +99,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 17] = [
+    pub(super) const ALL: [Self; 18] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -113,5 +117,6 @@ impl Fault {
         Self::MadeWhateverTheStamp,
         Self::MadeWhateverCameBefore,
         Self::RemovedChildLinked,
+        Self::RootByHostUnchecked,
     ];
 }

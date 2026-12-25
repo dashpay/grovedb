@@ -437,6 +437,21 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
         with_value: bool,
     ) -> Result<Option<StoredNode>, Error>;
 
+    /// As [`Self::node`], from a handle that names the element which
+    /// hosts the Merk of `subtree`. An access that keeps what such an
+    /// element's record says of the Merk can find the Merk's root through
+    /// it; the node it gives is the one [`Self::node`] gives.
+    fn node_under(
+        &self,
+        subtree: &Prefix,
+        _host: Option<&LigninHost>,
+        key: &[u8],
+        hint: Option<Location>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        self.node(subtree, key, hint, with_value)
+    }
+
     /// The node under `key` as the committed state has it, whatever the
     /// transaction wrote there, without its value's bytes.
     fn committed_node(&self, subtree: &Prefix, key: &[u8]) -> Result<Option<StoredNode>, Error>;

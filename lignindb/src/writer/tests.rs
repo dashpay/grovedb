@@ -1,5 +1,6 @@
 //! The writer held to small Merks whose pages are a map.
 
+mod gens;
 mod model;
 
 use std::{
@@ -11,7 +12,10 @@ use std::{
 use lignin_format::{CellAddress, PageId, SlotId};
 use lignin_tree::{
     hash::Stale,
-    layer::{of_cell, Brought, Entry, Key, Link, Record, Side, Small, Value},
+    layer::{
+        of_cell, Brought, Entry, HostedMerk, HostedRoot, Hosts, Key, Link, Record, Root, Side,
+        Small, Value,
+    },
     node::{Lease, NodeHandle},
 };
 
@@ -20,11 +24,13 @@ use super::{
     Base, Committed, Session, Staged, Txn, WriterError,
 };
 use crate::txn::{
-    Batch, BatchError, Column, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut, Subtree,
-    Unit, ValuePut,
+    Batch, BatchError, Column, HostPut, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut,
+    Subtree, SubtreeWrite, Unit, ValuePut,
 };
 
 const X: Subtree = Subtree::new([7; 32]);
+/// A subtree that the node `h` of `X` hosts.
+const Y: Subtree = Subtree::new([8; 32]);
 
 /// Pages that are a map: each node at a cell of page 1, with its value.
 #[derive(Default)]
@@ -70,6 +76,7 @@ impl Pages {
             value_len: value.len() as u32,
             cell: Some(at),
             brought: Brought::default(),
+            hosts: Hosts::Cell,
         };
         self.nodes
             .insert((X, key.to_vec()), (record, value.to_vec()));
@@ -602,6 +609,187 @@ fn an_application_that_is_refused_adds_nothing() {
     );
     assert!(txn.is_empty());
     assert_eq!(txn.commit(), Ok(Committed::Empty));
+}
+
+/// The record of a host states the Merks its element hosts from the
+/// batch on that changes one of them: one that enters the subtree, or
+/// whose change set of the Merk states its root. Until then the record
+/// says what the node's cell says, and is one among the hashes where its
+/// hashes alone change. From then on every put of the host carries what
+/// was stated, and a batch that states another root changes that alone.
+#[test]
+fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    pages.cell(1, b"h", b"tree", None);
+    let txn = session.begin();
+    let hosted = [Y];
+    let host = |hash: &'static [u8; 32], names: bool| {
+        let mut host = put(b"h", hash, ValuePut::Keep, Some(cell(1)));
+        if names {
+            host.hosted = Hosted::Set(&hosted);
+        }
+        host
+    };
+    type Removed = &'static [&'static [u8]];
+    let merk = |subtree, nodes: &'static [NodePut<'static>], removed: Removed, root| MerkWrite {
+        subtree,
+        nodes,
+        removed,
+        root,
+        anchored: false,
+        whole: false,
+    };
+    let apply = |hash, names, below: Option<MerkWrite<'_>>, enters: &[SubtreeWrite<'_>]| {
+        let host = [host(hash, names)];
+        let above = MerkWrite {
+            subtree: X,
+            nodes: &host,
+            removed: &[],
+            root: RootPut::Keep,
+            anchored: false,
+            whole: false,
+        };
+        // The host stands before its Merk in the batch.
+        let merks: Vec<MerkWrite<'_>> = [above].into_iter().chain(below).collect();
+        let batch = Batch {
+            merks: &merks,
+            subtrees: enters,
+            ..Batch::default()
+        };
+        txn.apply(&batch, &Staged::at(txn.stamp()), &pages).unwrap()
+    };
+    let hosts = || match record_of(&txn, cell(1)) {
+        Some(Entry::Record(record)) => (true, record.hosts.clone()),
+        Some(Entry::Hashes(record)) => (false, record.hosts.clone()),
+        other => panic!("the host has a record: {other:?}"),
+    };
+
+    // The host names the Merk, and the batch changes nothing of it.
+    apply(&[2; 32], true, None, &[]);
+    assert_eq!(hosts(), (false, Hosts::Cell));
+    assert_eq!(txn.hosted_root(X, b"h", Y).unwrap(), None);
+
+    // A change set of the Merk states its root, as every commit of a
+    // Merk does, and the hashes of the host alone change: the host
+    // stays an entry among the hashes, and states nothing.
+    const ALREADY: &[NodePut<'static>] = &[NodePut {
+        key: b"q",
+        feature: FEATURE,
+        value_hash: &[9; 32],
+        kv_hash: &[9; 32],
+        left: None,
+        right: None,
+        hosted: Hosted::Keep,
+        value: ValuePut::Value(b"zero"),
+        stale: Stale::NONE,
+        at: None,
+    }];
+    let below = merk(Y, ALREADY, &[], RootPut::Set(Some(b"q")));
+    apply(&[7; 32], true, Some(below), &[]);
+    assert_eq!(hosts(), (false, Hosts::Cell));
+    assert_eq!(txn.hosted_root(X, b"h", Y).unwrap(), None);
+    let below = merk(Y, &[], &[b"q"], RootPut::Set(None));
+    apply(&[8; 32], true, Some(below), &[]);
+    assert_eq!(hosts(), (false, Hosts::Cell));
+
+    // The batch enters the subtree: it has a tree type and no node.
+    let enter = SubtreeWrite::Enter {
+        subtree: Y,
+        tree_type: &[5],
+        host: Some(HostPut {
+            subtree: X,
+            key: b"h",
+            position: 0,
+        }),
+    };
+    apply(&[3; 32], true, None, &[enter]);
+    let entered = HostedMerk {
+        subtree: *Y.as_bytes(),
+        generation: session.generation(Y).unwrap(),
+        tree_type: Some(Small::new(&[5])),
+        root: HostedRoot::Empty,
+        unreached: false,
+    };
+    assert_eq!(hosts(), (true, Hosts::these(vec![entered.clone()])));
+    assert_eq!(
+        txn.hosted_root(X, b"h", Y).unwrap(),
+        Some(HostedRoot::Empty)
+    );
+
+    // The Merk's first node is its root.
+    const FIRST: &[NodePut<'static>] = &[NodePut {
+        key: b"r",
+        feature: FEATURE,
+        value_hash: &[4; 32],
+        kv_hash: &[4; 32],
+        left: None,
+        right: None,
+        hosted: Hosted::Keep,
+        value: ValuePut::Value(b"one"),
+        stale: Stale::NONE,
+        at: None,
+    }];
+    let below = merk(Y, FIRST, &[], RootPut::Set(Some(b"r")));
+    let applied = apply(&[4; 32], true, Some(below), &[]);
+    let root = Root {
+        identity: of_cell(applied.nodes[1].address()).unwrap(),
+        hint: None,
+        key: Key::new(b"r"),
+    };
+    let rooted = HostedMerk {
+        root: HostedRoot::Node(root.clone()),
+        ..entered.clone()
+    };
+    assert_eq!(hosts(), (true, Hosts::these(vec![rooted.clone()])));
+
+    // A put of the host that names nothing carries what was stated.
+    apply(&[5; 32], false, None, &[]);
+    assert_eq!(hosts(), (true, Hosts::these(vec![rooted.clone()])));
+    assert_eq!(
+        txn.hosted_root(X, b"h", Y).unwrap(),
+        Some(HostedRoot::Node(root))
+    );
+
+    // And it takes a root that a change set of the batch states into
+    // what was stated: the record names its Merks itself.
+    const SECOND: &[NodePut<'static>] = &[NodePut {
+        key: b"s",
+        feature: FEATURE,
+        value_hash: &[5; 32],
+        kv_hash: &[5; 32],
+        left: None,
+        right: None,
+        hosted: Hosted::Keep,
+        value: ValuePut::Value(b"two"),
+        stale: Stale::NONE,
+        at: None,
+    }];
+    let below = merk(Y, SECOND, &[], RootPut::Set(Some(b"s")));
+    let applied = apply(&[5; 32], false, Some(below), &[]);
+    let moved = HostedMerk {
+        root: HostedRoot::Node(Root {
+            identity: of_cell(applied.nodes[1].address()).unwrap(),
+            hint: None,
+            key: Key::new(b"s"),
+        }),
+        ..rooted
+    };
+    assert_eq!(hosts(), (true, Hosts::these(vec![moved])));
+
+    // The Merk loses its node: it has no root.
+    let below = merk(Y, &[], &[b"r"], RootPut::Set(None));
+    apply(&[6; 32], true, Some(below), &[]);
+    assert_eq!(hosts(), (true, Hosts::these(vec![entered])));
+
+    // What the record states is committed with it, and a transaction
+    // that begins afterwards finds it by the host's key.
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    let later = session.begin();
+    assert_eq!(
+        later.hosted_root(X, b"h", Y).unwrap(),
+        Some(HostedRoot::Empty)
+    );
 }
 
 /// A change set that removes a node and puts another with a link to it

@@ -781,7 +781,14 @@ impl<'db> LigninNodeStore<'db> {
         let prefix = &self.held.subtree.prefix;
         let mut hint = self.take_hint(key);
         'node: loop {
-            let Some(mut node) = self.held.access.node(prefix, key, hint, with_value)? else {
+            // The host is asked only for a node that the read has no
+            // place of.
+            let host = match hint {
+                None => self.held.subtree.host.as_ref(),
+                Some(_) => None,
+            };
+            let read = (self.held.access).node_under(prefix, host, key, hint, with_value)?;
+            let Some(mut node) = read else {
                 if self.writes() {
                     self.held.loose.set(key, false);
                 }

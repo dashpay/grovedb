@@ -1791,6 +1791,10 @@ impl BatchPart for LigninSettled {
         // batch, of which it has none: every statement that changes what
         // is handed over puts them into it first ([`Self::unlay`]).
         if !self.laid.is_empty() {
+            // A put names no Merk here: what a record states of the
+            // Merks its element hosts is kept, and a root that one of
+            // these change sets states is taken into it where it is
+            // applied.
             let nodes: Vec<Vec<NodePut<'_>>> = (self.laid.iter())
                 .map(|laid| laid.nodes.iter().map(|(node, _)| node_put(node)).collect())
                 .collect();

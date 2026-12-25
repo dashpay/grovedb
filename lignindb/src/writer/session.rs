@@ -97,6 +97,10 @@ pub struct Counts {
     /// Reads with no place of the root of a Merk that an entry of the
     /// layer answered by the root's identity.
     pub roots: AtomicU64,
+    /// Reads with no place of the root of a Merk that the record of its
+    /// host named, where the pages' entry of the Merk did not: no key
+    /// was looked for.
+    pub roots_by_host: AtomicU64,
     /// Reads of the pages that the application of a write made.
     pub base_reads_at_writes: AtomicU64,
     /// Nodes written with their hashes alone changed.

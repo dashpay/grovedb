@@ -24,5 +24,8 @@ mod shared;
 pub use ids::{cell_of, of_cell, page_of, Counter, Generation, IdMap, Identity, Seeded, Source};
 pub use ordered::{Ordered, Walk};
 pub use part::{Bits, Group, Layers, Part};
-pub use record::{Brought, Entry, Hash, Key, Link, Record, Side, Small, Value};
+pub use record::{
+    Brought, Entry, Hash, HostedMerk, HostedRoot, Hosts, Key, Link, Record, Root, Side, Small,
+    Value,
+};
 pub use shared::Shared;

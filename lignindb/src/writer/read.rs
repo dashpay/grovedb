@@ -15,11 +15,16 @@ use std::sync::Arc;
 
 use lignin_format::CellAddress;
 use lignin_tree::{
-    layer::{cell_of, Entry, Identity, Record, Value},
+    layer::{cell_of, Entry, HostedRoot, Identity, Record, Value},
     node::NodeHandle,
 };
 
-use super::{error::WriterError, session::Counts, txn::Txn};
+use super::{
+    error::WriterError,
+    fault::{planted, Fault},
+    session::Counts,
+    txn::Txn,
+};
 use crate::txn::Subtree;
 
 /// The pages under a layer, as a read goes to them: at the one version
@@ -70,10 +75,19 @@ impl Txn<'_> {
     /// Reads the node under `key` in the Merk of `subtree`, through
     /// `hint` where the caller has a place of the node, and gives the
     /// version the read is made at with it (`transactions.md` RD4).
+    ///
+    /// `host` is the element that hosts the Merk, where the caller knows
+    /// it: the subtree of its Merk and its key. A read with no place asks
+    /// the pages' own entry of the Merk for the root first, which answers
+    /// for a Merk whose root is the one the pages have. Where it does not,
+    /// the record of the host is asked, and where that states the node
+    /// under `key` as the root, the node is read by its identity and no
+    /// key is looked for.
     pub fn read<P: Pages>(
         &self,
         pages: &P,
         subtree: Subtree,
+        host: Option<(Subtree, &[u8])>,
         key: &[u8],
         hint: Option<NodeHandle>,
         with_value: bool,
@@ -122,6 +136,36 @@ impl Txn<'_> {
             Counts::add(&counts.hits);
             Counts::add(&counts.roots);
             return found(Read::Entry(identity, record));
+        }
+        // The pages' entry did not answer: the root of the Merk as the
+        // record of its host states it, where it states one. The record
+        // may be older than the Merk, where a write of the Merk did not
+        // write its host: the node it names is taken only while it is a
+        // node under the asked key.
+        if hint.is_none()
+            && let Some((host, host_key)) = host
+            && let Some(HostedRoot::Node(root)) = self.hosted_root(host, host_key, subtree)?
+            && *root.key == *key
+        {
+            match self.node(root.identity) {
+                Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
+                    Counts::add(&counts.hits);
+                    Counts::add(&counts.roots_by_host);
+                    return found(Read::Entry(root.identity, record));
+                }
+                Some(_) if planted(Fault::RootByHostUnchecked) => return found(Read::None),
+                // The node is gone, or it is under another key: the
+                // asked key is looked for as any other.
+                Some(_) => {}
+                None => {
+                    if let Some(at) = root.hint
+                        && let Some(read) = self.by_handle(pages, subtree, key, at, with_value)?
+                    {
+                        Counts::add(&counts.roots_by_host);
+                        return found(read);
+                    }
+                }
+            }
         }
         Counts::add(&counts.by_key);
         Counts::add(match (hint, root) {

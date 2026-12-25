@@ -28,7 +28,7 @@ use std::{
 use lignin_format::CellAddress;
 use lignin_tree::{
     hash::Stale,
-    layer::{cell_of, of_cell, Brought, Identity, Key, Link, Record, Side, Small, Value},
+    layer::{cell_of, of_cell, Brought, Hosts, Identity, Key, Link, Record, Side, Small, Value},
     node::NodeHandle,
 };
 
@@ -79,6 +79,15 @@ impl M {
     /// The flat record that names the Merk's root.
     fn root(self) -> (Unit, Vec<u8>) {
         (Unit::new(Column::Roots, self.subtree()), ROOT.to_vec())
+    }
+
+    /// The element that hosts the Merk: the node `HOST` of `X` hosts
+    /// `Y`, and nothing hosts `X`.
+    fn host(self) -> Option<(Subtree, &'static [u8])> {
+        match self {
+            Self::X => None,
+            Self::Y => Some((Self::X.subtree(), &[HOST])),
+        }
     }
 }
 
@@ -201,6 +210,7 @@ impl World {
             value_len: rec.value.len() as u32,
             cell: self.cells.get(&(m, key)).copied(),
             brought: Brought::default(),
+            hosts: Hosts::Cell,
         })
     }
 
@@ -306,7 +316,7 @@ fn show(
     key: u8,
     hint: Option<NodeHandle>,
 ) -> Result<Option<Shown>, String> {
-    let read = txn.read(world, m.subtree(), &[key], hint, true);
+    let read = txn.read(world, m.subtree(), m.host(), &[key], hint, true);
     let (version, read) = read.map_err(|error| format!("a read of {m:?}{key} failed: {error}"))?;
     let (record, at, identity) = match read {
         Read::None => return Ok(None),
@@ -416,6 +426,9 @@ struct Change {
     m: M,
     puts: Vec<Put>,
     removed: Vec<[u8; 1]>,
+    /// The root that the Merk has after the change, where that is
+    /// another than its handle read.
+    root: Option<Option<[u8; 1]>>,
 }
 
 /// A batch between its staging and its application.
@@ -506,6 +519,8 @@ impl Waiting {
             }
             held.puts.sort_by_key(|put| put.key);
             held.removed.sort_unstable();
+            // The later operation's statement of the root stands.
+            held.root = change.root.or(held.root);
         }
         for (unit, key, value) in &later.flat {
             let held = merged
@@ -590,7 +605,12 @@ fn make(
     puts.reverse();
     let root = next.map(|(root, _)| root);
     Some(Made {
-        change: Change { m, puts, removed },
+        change: Change {
+            m,
+            puts,
+            removed,
+            root: (root != walked.root).then_some(root.map(|root| [root])),
+        },
         root: (root != walked.root).then_some(root),
         root_hash: next.map_or([0; 32], |(_, hash)| hash),
     })
@@ -828,6 +848,9 @@ struct Tally {
     /// anew since the handle's read, and those where two commits had.
     moved: u32,
     moved_twice: u32,
+    /// The reads of the root of `Y` that the record of its host
+    /// answered.
+    roots_by_host: u32,
 }
 
 impl Tally {
@@ -855,6 +878,7 @@ impl Tally {
             (&mut self.of_operations, other.of_operations),
             (&mut self.moved, other.moved),
             (&mut self.moved_twice, other.moved_twice),
+            (&mut self.roots_by_host, other.roots_by_host),
         ];
         for (mine, theirs) in pairs {
             *mine += theirs;
@@ -1029,6 +1053,7 @@ impl<'s> Case<'s> {
     /// Applies `waiting` to the transaction `t`, in the writer and in
     /// the map, and holds the two outcomes against each other.
     fn apply(&mut self, t: usize, waiting: &Waiting) -> Result<Applied, String> {
+        let hosted = [M::Y.subtree()];
         let nodes: Vec<Vec<NodePut<'_>>> = (waiting.changes.iter())
             .map(|change| {
                 let puts = change.puts.iter().map(|put| NodePut {
@@ -1043,7 +1068,11 @@ impl<'s> Case<'s> {
                         heights: (0, 0),
                         aggregate: &[0],
                     }),
-                    hosted: Hosted::Keep,
+                    // The host of `Y` names it wherever it is put.
+                    hosted: match (change.m, put.key) {
+                        (M::X, [HOST]) => Hosted::Set(&hosted),
+                        _ => Hosted::Keep,
+                    },
                     value: match put.keep {
                         true => ValuePut::Keep,
                         false => ValuePut::Value(&put.rec.value),
@@ -1062,7 +1091,10 @@ impl<'s> Case<'s> {
                 subtree: change.m.subtree(),
                 nodes,
                 removed,
-                root: RootPut::Keep,
+                root: match &change.root {
+                    None => RootPut::Keep,
+                    Some(root) => RootPut::Set(root.as_ref().map(|root| &root[..])),
+                },
                 anchored: false,
                 whole: false,
             })
@@ -1625,6 +1657,8 @@ fn run(
             let made = case.step(step).and_then(|()| case.check_all());
             made.map_err(|error| format!("step {} of {}, {step:?}: {error}", at + 1, steps.len()))?;
         }
+        let by_host = &session.counts().roots_by_host;
+        case.tally.roots_by_host = by_host.load(std::sync::atomic::Ordering::Relaxed) as u32;
         Ok((case.tally, case.log))
     }));
     plant(None);
@@ -1669,7 +1703,11 @@ impl Rng {
 /// - a waiting put of the first node of a Merk, while the transaction
 ///   removes that node, and a put of it again after the application;
 /// - a waiting batch that keeps a value which its transaction put
-///   behind a savepoint, and the rollback to that savepoint.
+///   behind a savepoint, and the rollback to that savepoint;
+/// - a write of the host of `Y` by a transaction that writes nothing of
+///   `Y`, between two commits that each make the root of `Y` again: the
+///   record of the host that the transaction holds names a root that
+///   is gone.
 ///
 /// The transactions, the Merk and the keys of such a sequence are
 /// drawn, and so is what the transactions hold when it begins.
@@ -1842,6 +1880,24 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
                 ]);
                 continue;
             }
+            9 => {
+                steps.extend([
+                    Step::Rollback(other),
+                    Step::Del(other, M::Y, 1),
+                    Step::Put(other, M::Y, 1),
+                    Step::Commit(other),
+                ]);
+                if rng.below(2) > 0 {
+                    steps.push(Step::Rollback(t));
+                }
+                steps.extend([
+                    Step::Put(t, M::X, 3),
+                    Step::Del(other, M::Y, 1),
+                    Step::Put(other, M::Y, 1),
+                    Step::Commit(other),
+                ]);
+                continue;
+            }
             _ => {}
         }
         steps.push(match rng.below(100) {
@@ -1958,6 +2014,10 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
         (
             "a write through a handle whose key's node two commits made anew",
             tally.moved_twice,
+        ),
+        (
+            "a root read through the record of its host",
+            tally.roots_by_host,
         ),
     ];
     for (what, count) in made {

@@ -21,7 +21,7 @@ use std::sync::{
 use grovedb_storage::Error as StorageError;
 use lignin_tree::{
     hash::Stale,
-    layer::{cell_of, of_cell, Brought, Identity, Key, Link, Record, Side, Small, Value},
+    layer::{cell_of, of_cell, Brought, Hosts, Identity, Key, Link, Record, Side, Small, Value},
     node::NodeHandle,
 };
 use lignindb::{
@@ -96,6 +96,7 @@ fn record_of(key: &[u8], node: &StoredParts) -> Result<Record, String> {
         value_len: node.value_len,
         cell: node.location.map(Location::handle),
         brought: Brought::default(),
+        hosts: Hosts::Cell,
     })
 }
 
@@ -228,14 +229,16 @@ impl<'s> LigninUnkept<'s> {
     fn read(
         &self,
         subtree: &Prefix,
+        host: Option<&LigninHost>,
         key: &[u8],
         hint: Option<Location>,
         with_value: bool,
     ) -> Result<Option<StoredNode>, Error> {
         let of = Subtree::new(*subtree);
+        let host = host.map(|host| (Subtree::new(host.subtree), host.key.as_slice()));
         let hint = hint.map(Location::handle);
         let pages = Under(&self.base);
-        let (version, read) = self.txn.read(&pages, of, key, hint, with_value)?;
+        let (version, read) = (self.txn).read(&pages, of, host, key, hint, with_value)?;
         self.version.store(version, Ordering::Relaxed);
         match read {
             Read::None => Ok(None),
@@ -320,7 +323,18 @@ impl Access for LigninUnkept<'_> {
         hint: Option<Location>,
         with_value: bool,
     ) -> Result<Option<StoredNode>, Error> {
-        self.read(subtree, key, hint, with_value)
+        self.read(subtree, None, key, hint, with_value)
+    }
+
+    fn node_under(
+        &self,
+        subtree: &Prefix,
+        host: Option<&LigninHost>,
+        key: &[u8],
+        hint: Option<Location>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        self.read(subtree, host, key, hint, with_value)
     }
 
     fn committed_node(&self, _subtree: &Prefix, _key: &[u8]) -> Result<Option<StoredNode>, Error> {
