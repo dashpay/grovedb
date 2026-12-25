@@ -32,6 +32,11 @@
 //! itself, and queries that it passes on by a rule which the drawn ones do
 //! not meet, on every grove version.
 //!
+//! A fourth reads ranges that are longer than the first pass of a range,
+//! whose later rows the reader takes where it visits them: to the end of
+//! the tree, to a limit, to the end of the range, past an offset, with
+//! trees among the rows, in both orders, on every grove version.
+//!
 //! A third holds the order in which the references of rows are followed:
 //! in the order of the rows and no further than the first that fails,
 //! with the cost up to there, through each of the five functions, on
@@ -923,5 +928,186 @@ fn the_references_of_rows_are_followed_in_their_order_up_to_the_first_that_fails
                 number + 1,
             );
         }
+    }
+}
+
+/// A range that is longer than its first pass is read with the reader off
+/// and on, on every grove version, and the answers and costs are equal.
+/// The first pass of a range reads eight rows, and the reader takes the
+/// rows of a later pass where it visits them. The ranges here end in such
+/// a pass in every way one can: at the end of the tree, at a limit, at
+/// the end of the range, and at a tree among the rows, which the reader
+/// does not take. Each is read in both orders, and the count of its rows
+/// is held to what the tree holds.
+#[test]
+fn a_range_longer_than_its_first_pass_is_read_as_through_merk() {
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
+        let put = |path: &[&[u8]], key: &[u8], element: Element| {
+            (db.insert(path, key, element, None, None, v).unwrap()).expect("an element is put");
+        };
+        put(&[], b"long", Element::empty_tree());
+        put(&[], b"mixed", Element::empty_tree());
+        let key = |n: usize| format!("k{n:02}").into_bytes();
+        for n in 0..40 {
+            put(&[b"long"], &key(n), Element::new_item(key(n)));
+        }
+        // Twenty rows, of which the eleventh and the sixteenth are trees
+        // with one item each.
+        for n in 0..20 {
+            let name = format!("m{n:02}").into_bytes();
+            match n {
+                10 | 15 => {
+                    put(&[b"mixed"], &name, Element::empty_tree());
+                    put(
+                        &[b"mixed", &name],
+                        b"in",
+                        Element::new_item(b"below".to_vec()),
+                    );
+                }
+                _ => put(&[b"mixed"], &name, Element::new_item(name.clone())),
+            }
+        }
+
+        let engine = db.engine();
+        engine.read_with_the_reader(false);
+        let before = engine.reader_counts();
+        let mut asked = 0;
+        let mut rows_of = |tree: &[u8],
+                           item: QueryItem,
+                           below: bool,
+                           limit: Option<u16>,
+                           offset: Option<u16>,
+                           expected: usize| {
+            for ascending in [true, false] {
+                let mut query = Query::new_with_direction(ascending);
+                query.insert_item(item.clone());
+                if below {
+                    let mut all = Query::new();
+                    all.insert_all();
+                    query.set_subquery(all);
+                }
+                let path_query =
+                    PathQuery::new(vec![tree.to_vec()], SizedQuery::new(query, limit, offset));
+                let seen = || {
+                    let pairs = QueryResultType::QueryKeyElementPairResultType;
+                    let got = db.query_raw(&path_query, true, true, true, pairs, None, v);
+                    let rows = got.value.as_ref().map(|(rows, _)| rows.len()).ok();
+                    (format!("{:?}", got.value), got.cost, rows)
+                };
+                engine.read_with_the_reader(false);
+                let through_merk = seen();
+                engine.read_with_the_reader(true);
+                let through_the_reader = seen();
+                engine.read_with_the_reader(false);
+                assert_eq!(
+                    through_the_reader,
+                    through_merk,
+                    "grove version {}, ascending {ascending}:\n{path_query}",
+                    number + 1,
+                );
+                assert_eq!(
+                    through_merk.2,
+                    Some(expected),
+                    "grove version {}, ascending {ascending}:\n{path_query}",
+                    number + 1,
+                );
+                asked += 1;
+            }
+        };
+        let all = || QueryItem::RangeFull(..);
+        // To the end of the tree, which a pass after the first reaches.
+        rows_of(b"long", all(), false, None, None, 40);
+        // To a limit: inside the first pass, at its end, one row past
+        // it, inside a later pass, and at the end of the tree.
+        for (limit, expected) in [
+            (3, 3),
+            (8, 8),
+            (9, 9),
+            (20, 20),
+            (39, 39),
+            (40, 40),
+            (41, 40),
+        ] {
+            rows_of(b"long", all(), false, Some(limit), None, expected);
+        }
+        // Past an offset, which a row uses up as it is pushed.
+        rows_of(b"long", all(), false, Some(10), Some(5), 10);
+        rows_of(b"long", all(), false, Some(10), Some(35), 5);
+        rows_of(b"long", all(), false, None, Some(40), 0);
+        // To the end of the range, which is inside the tree.
+        rows_of(
+            b"long",
+            QueryItem::RangeInclusive(key(5)..=key(30)),
+            false,
+            None,
+            None,
+            26,
+        );
+        rows_of(
+            b"long",
+            QueryItem::Range(key(5)..key(30)),
+            false,
+            None,
+            None,
+            25,
+        );
+        rows_of(
+            b"long",
+            QueryItem::RangeFrom(key(35)..),
+            false,
+            None,
+            None,
+            5,
+        );
+        rows_of(
+            b"long",
+            QueryItem::RangeAfter(key(10)..),
+            false,
+            None,
+            None,
+            29,
+        );
+        rows_of(
+            b"long",
+            QueryItem::RangeTo(..key(10)),
+            false,
+            None,
+            None,
+            10,
+        );
+        rows_of(
+            b"long",
+            QueryItem::RangeToInclusive(..=key(38)),
+            false,
+            None,
+            None,
+            39,
+        );
+        rows_of(
+            b"long",
+            QueryItem::RangeInclusive(key(12)..=key(30)),
+            false,
+            Some(15),
+            None,
+            15,
+        );
+        // Trees among the rows: as rows of their own, and with the rows
+        // below them.
+        rows_of(b"mixed", all(), false, None, None, 20);
+        rows_of(b"mixed", all(), true, None, None, 20);
+        rows_of(b"mixed", all(), true, Some(12), None, 12);
+        rows_of(b"mixed", all(), false, Some(17), Some(2), 17);
+
+        let counts = engine.reader_counts();
+        assert_eq!(
+            counts.queries - before.queries,
+            asked,
+            "grove version {}: the reader answered {} of {asked} queries; passed on {:?}",
+            number + 1,
+            counts.queries - before.queries,
+            counts.passed,
+        );
     }
 }

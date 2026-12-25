@@ -8,35 +8,49 @@
 //! inside: the lower half they hand the upper half is the one by key, with
 //! a call of the test before each of its reads of a walk's values and of a
 //! node by its key.
+//!
+//! A third test hands the upper half the lower half of a snapshot, which
+//! reads one state, with the value of one row replaced by bytes that hold
+//! no element: the range passes the read on, whether the row is in its
+//! first pass or in a later one, whose rows it takes as it visits them.
 
 use std::cell::Cell;
 
 use grovedb_costs::OperationCost;
 use grovedb_merk::{
     proofs::Query,
-    store::lignin::reader::{Answer, HashOf, Keyed, Lower, Span, Stop, Visit},
+    store::lignin::reader::{Answer, HashOf, Keyed, Lower, Pages, Record, Span, Stop, Visit},
     CryptoHash,
 };
 use grovedb_version::version::GroveVersion;
 
 use super::{
     query::Asked,
-    walk::{Halt, Walk},
+    walk::{Halt, Walk, FAILED},
     ReaderCounts,
 };
 use crate::{
     element::{query::ElementQueryExtensions, query_options::QueryOptions},
-    engine::lignin::{LigninEngine, LigninTransaction},
+    engine::{
+        lignin::{Kind, LigninEngine, LigninTransaction},
+        Engine,
+    },
     query_result_type::{QueryResultElement, QueryResultType},
     Element, GroveDb, PathQuery, SizedQuery,
 };
 
 /// The lower half `lower`, with `before` called before each read of the
 /// values of a walk, with `None`, and of a node by its key, with the key.
+/// Where `garbled` names a key, a walk is shown the row under it with
+/// bytes that hold no element for its value.
 struct Told<'t, L: Lower> {
     lower: L,
     before: &'t dyn Fn(Option<&[u8]>),
+    garbled: Option<&'t [u8]>,
 }
+
+/// Bytes that no element decodes from.
+const NO_ELEMENT: &[u8] = &[0xff, 0xff];
 
 impl<L: Lower> Lower for Told<'_, L> {
     type Keys = L::Keys;
@@ -114,7 +128,14 @@ impl<L: Lower> Lower for Told<'_, L> {
         visit: &mut Visit<'_, L::Record>,
     ) -> Result<bool, Stop> {
         (self.before)(None);
-        self.lower.values(keys, span, visit)
+        let garbled = self.garbled;
+        self.lower.values(keys, span, &mut |record, value| {
+            let value = match garbled {
+                Some(key) if record.key() == key => value.map(|_| NO_ELEMENT),
+                _ => value,
+            };
+            visit(record, value)
+        })
     }
 
     fn beside(&mut self, keys: &mut L::Keys, back: bool, limit: usize) -> Result<usize, Stop> {
@@ -160,6 +181,7 @@ fn through_the_reader(
     let lower = Told {
         lower: Keyed::new(transaction.view()),
         before,
+        garbled: None,
     };
     let mut walk = Walk::new(lower, v);
     let asked = Asked {
@@ -275,6 +297,68 @@ fn a_key_is_charged_the_open_as_it_is_when_the_key_is_read() {
     let second_after = through_merk(&db, &transaction, one(b"d"), v);
     assert_ne!(second_after, second_before, "the write changed no open");
     assert_eq!(cost, first + second_after);
+}
+
+/// A row of a range whose record holds no element is Merk's to answer
+/// for: the reader passes the read on, and takes no such row. It is so
+/// for a row that the first pass of the range reads, which the loop of
+/// the range looks at, and for a row of a later pass, which is taken
+/// where the pass visits it if it can be. Without the row replaced the
+/// same read answers the twelve rows.
+#[test]
+fn a_range_passes_on_at_a_record_that_holds_no_element_in_any_pass() {
+    let v = GroveVersion::latest();
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = Lignin::open_with_engine(dir.path()).expect("a database is made");
+    let root: &[&[u8]] = &[];
+    (db.insert(root, b"tree", Element::empty_tree(), None, None, v)
+        .unwrap())
+    .expect("a tree");
+    let keys: Vec<Vec<u8>> = (b'a'..=b'l').map(|byte| vec![byte]).collect();
+    for key in &keys {
+        let item = Element::new_item(key.clone());
+        (db.insert(TREE, key, item, None, None, v).unwrap()).expect("an item");
+    }
+    let transaction = db.engine().start_read_transaction();
+    let Kind::Snapshot(snapshot, _) = &transaction.kind else {
+        panic!("a read transaction of the engine is a snapshot");
+    };
+    let read = |garbled: Option<&[u8]>, ascending: bool| {
+        let operation = snapshot.snapshot().operation();
+        let lower = Told {
+            lower: Pages::new(snapshot, &operation).expect("the pages of the snapshot"),
+            before: &|_| {},
+            garbled,
+        };
+        assert!(lower.reads_one_state());
+        let mut walk = Walk::new(lower, v);
+        let asked = Asked {
+            options: options(),
+            result_type: QueryResultType::QueryKeyElementPairResultType,
+        };
+        let mut all = Query::new_with_direction(ascending);
+        all.insert_all();
+        let sized = SizedQuery::new(all, None, None);
+        let mut cost = OperationCost::default();
+        match walk.query(TREE, &sized, None, asked, None, &mut cost) {
+            Ok((rows, ..)) => Ok(rows.len()),
+            Err(Halt::Passed(rule)) => Err(rule.0),
+            Err(Halt::Failed(error)) => panic!("the query failed: {error}"),
+        }
+    };
+    for ascending in [true, false] {
+        assert_eq!(read(None, ascending), Ok(12));
+        // The third row of either order is in the first pass, of eight
+        // rows, and the tenth in the pass after it.
+        for garbled in [b"c", b"j"] {
+            assert_eq!(
+                read(Some(garbled), ascending),
+                Err(FAILED.0),
+                "the row {} garbled, ascending {ascending}",
+                garbled[0] as char,
+            );
+        }
+    }
 }
 
 /// The counts of one reader added to a sum: each number, and each rule
