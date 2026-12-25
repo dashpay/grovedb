@@ -1,6 +1,7 @@
 //! The writer held to small Merks whose pages are a map.
 
 mod gens;
+mod group;
 mod looks;
 mod model;
 mod scopes;
@@ -81,6 +82,7 @@ impl Pages {
             cell: Some(at),
             brought: Brought::default(),
             hosts: Hosts::Cell,
+            changed: Default::default(),
         };
         self.nodes
             .insert((X, key.to_vec()), (record, value.to_vec()));

@@ -132,6 +132,10 @@ pub struct Counts {
     /// with nothing looked up, while another Merk than theirs may hold
     /// a record that its tree does not reach.
     pub made_beside_unreached: AtomicU64,
+    /// Commits that were stated as a group of the log.
+    pub groups: AtomicU64,
+    /// The bytes of those groups.
+    pub group_bytes: AtomicU64,
 }
 
 impl Counts {
@@ -169,6 +173,12 @@ pub struct Session {
     /// The version of the newest view.
     pub(super) latest: AtomicU64,
     pub(super) commit: Mutex<()>,
+    /// The group of the newest commit, as the log of the new store
+    /// would hold it (`super::group`): kept until the next commit.
+    pub(super) group: Mutex<Vec<u8>>,
+    /// The prefix of the base Merk of the store, where the session was
+    /// told it: the log names that Merk as what it is.
+    pub(super) base: Option<Subtree>,
     /// The transactions that are open, each by what it holds: a commit
     /// compares its key set with each of them when it is published
     /// (`transactions.md` CF3).
@@ -205,6 +215,8 @@ impl Session {
             }),
             latest: AtomicU64::new(0),
             commit: Mutex::default(),
+            group: Mutex::default(),
+            base: None,
             open: Mutex::default(),
             counts: Counts::default(),
         })
@@ -253,9 +265,30 @@ impl Session {
         Arc::clone(&self.published().view)
     }
 
+    /// The first page number that no cell under the layer has.
+    pub(super) const fn pages(&self) -> u32 {
+        self.pages
+    }
+
     /// The version of the newest view.
     pub fn version(&self) -> u64 {
         self.latest.load(Ordering::Acquire)
+    }
+
+    /// The session, told that the Merk under `base` is the base Merk of
+    /// the store: the one that no element hosts and that every other
+    /// hangs below.
+    #[must_use]
+    pub fn with_base(mut self, base: Subtree) -> Self {
+        self.base = Some(base);
+        self
+    }
+
+    /// The group of the newest commit, as the log of the new store
+    /// would hold it: no bytes before the first commit.
+    pub fn group(&self) -> Vec<u8> {
+        let group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
+        group.clone()
     }
 
     /// What the session counted.

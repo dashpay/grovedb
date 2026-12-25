@@ -62,6 +62,14 @@ pub(super) enum Fault {
     /// the transaction is open: a rewind of that mark leaves what the
     /// scope wrote.
     MergeForgetsItsWrites,
+    /// What a write changes of a node is noted as that write's alone:
+    /// what the transaction's writes before changed of the node is not
+    /// in the group of its commit.
+    ChangeOfTheNewestWriteAlone,
+    /// A rewind puts a record back as one that the transaction changed
+    /// nothing of: what it had changed of the node before the mark is
+    /// not in the group of its commit.
+    RewindForgetsWhatChanged,
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
@@ -107,7 +115,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 19] = [
+    pub(super) const ALL: [Self; 21] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -127,6 +135,8 @@ impl Fault {
         Self::RemovedChildLinked,
         Self::RootByHostUnchecked,
         Self::MergeForgetsItsWrites,
+        Self::ChangeOfTheNewestWriteAlone,
+        Self::RewindForgetsWhatChanged,
     ];
 
     /// Every fault that takes out a rule of what stands under a prefix:

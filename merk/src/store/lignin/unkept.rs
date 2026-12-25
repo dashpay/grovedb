@@ -113,6 +113,7 @@ fn record_of(key: &[u8], node: &StoredParts) -> Result<Record, String> {
         cell: node.location.map(Location::handle),
         brought: Brought::default(),
         hosts: Hosts::Cell,
+        changed: Default::default(),
     })
 }
 

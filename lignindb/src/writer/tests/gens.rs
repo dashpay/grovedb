@@ -88,6 +88,7 @@ impl Under {
                 cell: Some(cell(slot as u16 + 1)),
                 brought: Brought::default(),
                 hosts: Hosts::Cell,
+                changed: Default::default(),
             };
             nodes.insert((subtree(p), key), (record, value));
         }

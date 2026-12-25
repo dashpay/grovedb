@@ -184,6 +184,15 @@ impl World {
         }
     }
 
+    /// The node whose cell has the address that `identity` is the
+    /// identity of.
+    fn page(&self, identity: Identity) -> Option<Record> {
+        let address = cell_of(identity)?;
+        let mut cells = self.cells.iter();
+        let ((m, key), _) = cells.find(|(_, cell)| cell.address() == address)?;
+        self.record(*m, *key)
+    }
+
     /// The node of a cell as a record of the layer reads.
     fn record(&self, m: M, key: u8) -> Option<Record> {
         let rec = self.records.nodes.get(&(m, key))?;
@@ -212,6 +221,7 @@ impl World {
             cell: self.cells.get(&(m, key)).copied(),
             brought: Brought::default(),
             hosts: Hosts::Cell,
+            changed: Default::default(),
         })
     }
 
@@ -1671,12 +1681,20 @@ impl<'s> Case<'s> {
             () if mine.writes.is_empty() => Ended::Empty,
             () => Ended::Published,
         };
+        let before = self.session.view();
         let got = match self.txns[t].commit() {
             Ok(Committed::Empty) => Ended::Empty,
             Ok(Committed::Published(version)) => {
                 if version != self.version() + 1 {
                     return Err(format!("a commit made the version {version}"));
                 }
+                // The group of the commit, applied to the view before
+                // it, is the view it published.
+                let (after, group) = (self.session.view(), self.session.group());
+                let counter = self.session.source.given();
+                let page = |identity| self.world.page(identity);
+                super::group::holds(&before, &after, &group, counter, &page)
+                    .map_err(|error| format!("the group of the version {version}: {error}"))?;
                 Ended::Published
             }
             Err(WriterError::Conflict) => Ended::Conflict,
@@ -2379,6 +2397,21 @@ fn each_rule_that_is_taken_out_fails_against_the_map() {
     for fault in std::mem::take(&mut missed) {
         match run(&rewound, Some(fault)) {
             Err(_) => println!("{fault:?}: the case of a rewind under a kept value fails"),
+            Ok(_) => missed.push(fault),
+        }
+    }
+    // A rewind puts back a node that was written before its mark and
+    // again behind it, and the commit states what was changed of the
+    // node before the mark.
+    let written_again = {
+        use Step::{Commit, Put, SpBack, SpSet};
+        let (t, y) = (0, M::Y);
+        [Put(t, y, 1), SpSet(t), Put(t, y, 1), SpBack(t), Commit(t)]
+    };
+    assert!(run(&written_again, None).is_ok());
+    for fault in std::mem::take(&mut missed) {
+        match run(&written_again, Some(fault)) {
+            Err(_) => println!("{fault:?}: the case of a node written again behind a mark fails"),
             Ok(_) => missed.push(fault),
         }
     }

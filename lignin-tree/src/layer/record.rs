@@ -153,6 +153,74 @@ impl PartialEq for Brought {
 
 impl Eq for Brought {}
 
+/// What a transaction changed of a node since the record that its commit
+/// is laid over: the fields that a change entry of the log can name
+/// (`docs/lignindb/v2-log.md`, 4.4), or the whole record, and whether
+/// the value. It is the union over every write of the transaction to
+/// the node, and a note beside the record as [`Brought`] is: it is
+/// equal to every other, and says nothing once the record is committed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Changed(u16);
+
+impl Changed {
+    /// Nothing.
+    pub const NOTHING: Self = Self(0);
+    /// The hash of the left child.
+    pub const LEFT_HASH: Self = Self(1);
+    /// The hash of the right child.
+    pub const RIGHT_HASH: Self = Self(1 << 1);
+    /// The hash of the node's value.
+    pub const VALUE_HASH: Self = Self(1 << 2);
+    /// The heights of the left child's subtrees.
+    pub const LEFT_HEIGHTS: Self = Self(1 << 3);
+    /// The heights of the right child's subtrees.
+    pub const RIGHT_HEIGHTS: Self = Self(1 << 4);
+    /// The aggregate under the left child.
+    pub const LEFT_AGGREGATE: Self = Self(1 << 5);
+    /// The aggregate under the right child.
+    pub const RIGHT_AGGREGATE: Self = Self(1 << 6);
+    /// The node's feature.
+    pub const FEATURE: Self = Self(1 << 7);
+    /// More than a change entry names: the record is written whole.
+    pub const WHOLE: Self = Self(1 << 8);
+    /// The value, with which the record is written whole.
+    pub const VALUE: Self = Self(1 << 8 | 1 << 9);
+
+    /// Both.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether everything of `other` is of this.
+    pub const fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether nothing changed.
+    pub const fn is_nothing(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether the record is written whole.
+    pub const fn is_whole(self) -> bool {
+        self.has(Self::WHOLE)
+    }
+
+    /// Whether the three hashes alone changed, or nothing.
+    pub const fn is_hashes_alone(self) -> bool {
+        self.0 & !(Self::LEFT_HASH.0 | Self::RIGHT_HASH.0 | Self::VALUE_HASH.0) == 0
+    }
+}
+
+impl PartialEq for Changed {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Changed {}
+
 /// The whole record of a node.
 ///
 /// A record is allocated for every node that a transaction writes, and
@@ -189,6 +257,8 @@ pub struct Record {
     pub brought: Brought,
     /// The Merks the node's element hosts.
     pub hosts: Hosts,
+    /// What the transaction that holds the record changed of the node.
+    pub changed: Changed,
 }
 
 impl Record {
@@ -200,32 +270,74 @@ impl Record {
         }
     }
 
-    /// Whether this record differs from `page` in its three hashes alone:
-    /// the hash of its value and the hashes of its two children. The hash
-    /// of the key with the value follows from the first and is not asked.
-    /// Such a record is an entry among the hashes; any other change is an
-    /// edit of the record.
-    pub fn differs_in_hashes_alone(&self, page: &Self) -> bool {
+    /// What this record differs from `before` in, which is a record of
+    /// the same node: the fields that a change entry names, or the whole
+    /// record where it differs in more, and the value where it differs in
+    /// that. The hash of the key with the value follows from the hash of
+    /// the value and is not asked.
+    pub fn changed_since(&self, before: &Self) -> Changed {
+        /// What a link differs in, of the three bits that are given for
+        /// its hash, its heights and its aggregate: `None` where it is a
+        /// link to another child, or one of the two is none.
         #[inline]
-        fn same(ours: Option<&Link>, theirs: Option<&Link>) -> bool {
+        fn side(ours: Option<&Link>, theirs: Option<&Link>, bits: [Changed; 3]) -> Option<Changed> {
             match (ours, theirs) {
-                (None, None) => true,
-                (Some(ours), Some(theirs)) => {
-                    ours.child == theirs.child
-                        && ours.key == theirs.key
-                        && ours.side.heights == theirs.side.heights
-                        && ours.side.aggregate == theirs.side.aggregate
+                (None, None) => Some(Changed::NOTHING),
+                (Some(ours), Some(theirs))
+                    if ours.child == theirs.child && ours.key == theirs.key =>
+                {
+                    let mut changed = Changed::NOTHING;
+                    if ours.side.hash != theirs.side.hash {
+                        changed = changed.with(bits[0]);
+                    }
+                    if ours.side.heights != theirs.side.heights {
+                        changed = changed.with(bits[1]);
+                    }
+                    if ours.side.aggregate != theirs.side.aggregate {
+                        changed = changed.with(bits[2]);
+                    }
+                    Some(changed)
                 }
-                _ => false,
+                _ => None,
             }
         }
-        self.key == page.key
-            && self.feature == page.feature
-            && self.value_len == page.value_len
-            && self.value == page.value
-            && self.hosts == page.hosts
-            && same(self.left.as_ref(), page.left.as_ref())
-            && same(self.right.as_ref(), page.right.as_ref())
+        if self.value_len != before.value_len || self.value != before.value {
+            return Changed::VALUE;
+        }
+        if self.key != before.key || self.hosts != before.hosts {
+            return Changed::WHOLE;
+        }
+        const LEFT: [Changed; 3] = [
+            Changed::LEFT_HASH,
+            Changed::LEFT_HEIGHTS,
+            Changed::LEFT_AGGREGATE,
+        ];
+        const RIGHT: [Changed; 3] = [
+            Changed::RIGHT_HASH,
+            Changed::RIGHT_HEIGHTS,
+            Changed::RIGHT_AGGREGATE,
+        ];
+        let left = side(self.left.as_ref(), before.left.as_ref(), LEFT);
+        let right = side(self.right.as_ref(), before.right.as_ref(), RIGHT);
+        let (Some(left), Some(right)) = (left, right) else {
+            return Changed::WHOLE;
+        };
+        let mut changed = left.with(right);
+        if self.value_hash != before.value_hash {
+            changed = changed.with(Changed::VALUE_HASH);
+        }
+        if self.feature != before.feature {
+            changed = changed.with(Changed::FEATURE);
+        }
+        changed
+    }
+
+    /// Whether this record differs from `page` in its three hashes alone:
+    /// the hash of its value and the hashes of its two children. Such a
+    /// record is an entry among the hashes; any other change is an edit
+    /// of the record.
+    pub fn differs_in_hashes_alone(&self, page: &Self) -> bool {
+        self.changed_since(page).is_hashes_alone()
     }
 }
 

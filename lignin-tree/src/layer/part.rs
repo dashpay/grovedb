@@ -245,6 +245,13 @@ impl Group {
         self.records.is_empty() && self.hashes.is_empty() && self.keys.is_empty()
     }
 
+    /// Every node that the group holds an entry of, in no order. One
+    /// that got a record after it was among the hashes is seen twice.
+    pub fn each(&self, seen: &mut dyn FnMut(Identity)) {
+        self.records.each(&mut |identity, _| seen(identity));
+        self.hashes.each(&mut |identity, _| seen(identity));
+    }
+
     /// What the group holds of the node `identity`: its record, its
     /// record as one that differs in hashes alone, or that it is gone.
     #[inline]
@@ -433,6 +440,7 @@ mod tests {
             cell: None,
             brought: Brought::default(),
             hosts: Hosts::Cell,
+            changed: Default::default(),
         })
     }
 

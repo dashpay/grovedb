@@ -8,8 +8,8 @@ use std::{
 
 use lignin_tree::{
     layer::{
-        cell_of, Brought, Entry, Generation, HostedMerk, HostedRoot, Hosts, IdMap, Identity, Key,
-        Link, Part, Record, Root, Side, Small, Value,
+        cell_of, Brought, Changed, Entry, Generation, HostedMerk, HostedRoot, Hosts, IdMap,
+        Identity, Key, Link, Part, Record, Root, Side, Small, Value,
     },
     node::NodeHandle,
 };
@@ -18,6 +18,7 @@ use super::{
     base::Base,
     error::WriterError,
     fault::{fail_where_planted, planted, Fault},
+    group,
     read::{Flat, Pages},
     session::{flat_key, Counts, FlatPart, Session, View},
     set::{self, Dated, Held, Keys, Wrote, WroteUnder},
@@ -302,6 +303,11 @@ pub(super) struct State {
     /// the transaction applied a batch to each by key, or one that was
     /// not tight.
     unreached: BTreeSet<Generation>,
+    /// The nodes that the transaction holds an entry of, each with the
+    /// generation of the Merk it was written into, in the order of
+    /// their first writes: what its commit states, Merk by Merk
+    /// (`super::group`).
+    laid: Vec<(Generation, Identity)>,
     /// The write scopes of the transaction: which are open, and what
     /// each claims (`transactions.md` section 9).
     scopes: Scopes,
@@ -873,6 +879,11 @@ impl State {
             self.reach_no_more(to);
         }
         self.own.renote(from, to);
+        for (merk, _) in &mut self.laid {
+            if *merk == from {
+                *merk = to;
+            }
+        }
         if let Some(root) = self.subtrees.roots.remove(&from) {
             self.subtrees.roots.insert(to, root);
         }
@@ -1180,11 +1191,27 @@ impl State {
             || !self.undo_scopes.is_empty()
     }
 
-    fn put(&mut self, identity: Identity, entry: Entry) {
+    fn put(&mut self, merk: Generation, identity: Identity, entry: Entry) {
         let before = self.own.put(identity, entry);
+        if before.is_none() {
+            self.laid.push((merk, identity));
+        }
         if self.marked() {
             self.undo.push(Undo::Node(identity, before));
         }
+    }
+
+    /// Puts back what the transaction held of the node `identity`
+    /// before a write that is taken back.
+    fn put_back(&mut self, identity: Identity, before: Option<Entry>) {
+        // The writes of two write scopes come in any order: each takes
+        // back its own.
+        if before.is_none()
+            && let Some(at) = self.laid.iter().rposition(|(_, laid)| *laid == identity)
+        {
+            self.laid.remove(at);
+        }
+        self.own.put_back(identity, before);
     }
 
     fn note(&mut self, merk: Generation, key: &[u8], identity: Option<Identity>) {
@@ -1281,7 +1308,24 @@ impl State {
                 Some(Undo::Note(..)) if planted(Fault::RewindKeepsNotes) => {}
                 Some(Undo::Date(..) | Undo::Held(..)) if planted(Fault::RewindKeepsDates) => {}
                 Some(Undo::Flat(..)) if planted(Fault::RewindKeepsFlat) => {}
-                Some(Undo::Node(identity, before)) => self.own.put_back(identity, before),
+                Some(Undo::Node(identity, before)) => {
+                    let before = match before {
+                        Some(Entry::Record(mut record))
+                            if planted(Fault::RewindForgetsWhatChanged) =>
+                        {
+                            Arc::make_mut(&mut record).changed = Changed::NOTHING;
+                            Some(Entry::Record(record))
+                        }
+                        Some(Entry::Hashes(mut record))
+                            if planted(Fault::RewindForgetsWhatChanged) =>
+                        {
+                            Arc::make_mut(&mut record).changed = Changed::NOTHING;
+                            Some(Entry::Hashes(record))
+                        }
+                        before => before,
+                    };
+                    self.put_back(identity, before)
+                }
                 Some(Undo::Note(merk, key, before)) => self.own.note_back(merk, &key, before),
                 Some(Undo::Date(unit, key)) => {
                     let keys = self.keys.get_mut(&unit);
@@ -1354,6 +1398,11 @@ impl State {
                 // the first.
                 Some(Undo::Renoted(from, to)) => {
                     self.own.renote(to, from);
+                    for (merk, _) in &mut self.laid {
+                        if *merk == to {
+                            *merk = from;
+                        }
+                    }
                     if let Some(root) = self.subtrees.roots.remove(&to) {
                         self.subtrees.roots.insert(from, root);
                     }
@@ -3307,7 +3356,12 @@ impl<'s> Txn<'s> {
         for (at, hosted, before) in std::mem::take(&mut planned.hosts) {
             let hosts = self.state_hosts(state, base, hosted, &before, &planned, &told)?;
             if let (_, _, Entry::Record(record) | Entry::Hashes(record), _) = &mut planned.put[at] {
-                Arc::make_mut(record).hosts = hosts;
+                let record = Arc::make_mut(record);
+                // What a node hosts is stated by its whole record.
+                if hosts != before {
+                    record.changed = record.changed.with(Changed::WHOLE);
+                }
+                record.hosts = hosts;
             }
         }
         for (at, hosted, before) in std::mem::take(&mut planned.owed) {
@@ -3320,7 +3374,11 @@ impl<'s> Txn<'s> {
                 *entry = Entry::Record(Arc::clone(record));
             }
             if let Entry::Record(record) = entry {
-                Arc::make_mut(record).hosts = hosts;
+                let record = Arc::make_mut(record);
+                if hosts != before {
+                    record.changed = record.changed.with(Changed::WHOLE);
+                }
+                record.hosts = hosts;
             }
             *noted = true;
         }
@@ -3346,7 +3404,11 @@ impl<'s> Txn<'s> {
         let mut ranged = ranged.into_iter();
         // Everything was read: from here nothing fails.
         for (generation, identity, key, cell) in planned.removed {
-            state.put(identity, Entry::Removed(Arc::new((key.clone(), cell))));
+            state.put(
+                generation,
+                identity,
+                Entry::Removed(Arc::new((key.clone(), cell))),
+            );
             state.note(generation, &key, None);
         }
         for (generation, identity, entry, noted) in planned.put {
@@ -3354,7 +3416,7 @@ impl<'s> Txn<'s> {
                 let key = Key::new(entry.key());
                 state.note(generation, &key, Some(identity));
             }
-            state.put(identity, entry);
+            state.put(generation, identity, entry);
         }
         for place in planned.unplaced {
             state.places.remove(&place);
@@ -3792,8 +3854,25 @@ impl<'s> Txn<'s> {
                 }
                 Some(Hosts::Cell) | None => false,
             };
-            let hashes_alone =
-                matches!(old, Old::Page(page) if record.differs_in_hashes_alone(page));
+            // What the transaction changed of the node since the record
+            // that its commit is laid over: what this write changes of
+            // the record it replaces, and where that is the
+            // transaction's own, what its writes before changed.
+            let (now, before) = match old {
+                Old::None => (Changed::VALUE, Changed::NOTHING),
+                Old::Record(was) | Old::Page(was) => {
+                    let before = match state.own.get(*identity) {
+                        _ if planted(Fault::ChangeOfTheNewestWriteAlone) => Changed::NOTHING,
+                        Some(Entry::Record(own) | Entry::Hashes(own)) if Arc::ptr_eq(own, was) => {
+                            own.changed
+                        }
+                        _ => Changed::NOTHING,
+                    };
+                    (record.changed_since(was), before)
+                }
+            };
+            record.changed = now.with(before);
+            let hashes_alone = matches!(old, Old::Page(_)) && now.is_hashes_alone();
             let states = match node.hosted {
                 Hosted::Keep => carried.then_some(None),
                 Hosted::Set(hosted) => {
@@ -4127,6 +4206,7 @@ impl<'s> Txn<'s> {
             cell,
             brought,
             hosts: Hosts::Cell,
+            changed: Default::default(),
         };
         Ok(Laid {
             record,
@@ -4531,6 +4611,27 @@ impl<'s> Txn<'s> {
             }
             same
         });
+        // The Merks that stand under the prefixes whose nodes the
+        // transaction wrote, each as the log names it.
+        let mut merks: Vec<(Generation, group::Kind)> = Vec::with_capacity(under.len());
+        for wrote in under.iter().filter(|wrote| wrote.data) {
+            let subtree = wrote.subtree;
+            let stand = match state.quiet() {
+                true => [self.session.cached(subtree).flatten(), None],
+                false => {
+                    let stood = state.stood(self.session, subtree)?;
+                    [stood.committed, stood.own]
+                }
+            };
+            for merk in stand.into_iter().flatten() {
+                let kind = match (&merk.host, self.session.base == Some(subtree)) {
+                    (Some(_), _) => group::Kind::Hosted,
+                    (None, true) => group::Kind::Base,
+                    (None, false) => group::Kind::Unhosted(subtree),
+                };
+                merks.push((merk.generation, kind));
+            }
+        }
         let State {
             view: before,
             mut own,
@@ -4539,6 +4640,7 @@ impl<'s> Txn<'s> {
             subtrees,
             took,
             unreached,
+            mut laid,
             ..
         } = std::mem::take(&mut *state);
         // The records of a Merk that the transaction entered where a
@@ -4557,6 +4659,30 @@ impl<'s> Txn<'s> {
             merged.map_or(merk, |(.., to)| *to)
         };
         let unreached: Vec<Generation> = unreached.into_iter().map(now).collect();
+        for (merk, _) in &mut laid {
+            *merk = now(*merk);
+        }
+        // The commit is stated as its group before anything of it is
+        // published: one that cannot be stated publishes nothing.
+        {
+            let mut out = (self.session.group.lock()).unwrap_or_else(PoisonError::into_inner);
+            out.clear();
+            let stated = group::Commit {
+                version: before.version + 1,
+                counter: self.session.source.given(),
+                before: &before.nodes,
+                pages: self.session.pages(),
+                own: &own,
+                laid: &laid,
+                merks: &merks,
+                flat: &flat,
+                flat_under: &flat_under,
+            };
+            let len = group::encode(&stated, &mut out)?;
+            let counts = self.session.counts();
+            Counts::add(&counts.groups);
+            (counts.group_bytes).fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // The record keys the transaction wrote are the key set of its
         // commit (CF1), as they are, with what it took out as a whole
         // (CF5).
