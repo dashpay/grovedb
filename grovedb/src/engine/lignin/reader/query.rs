@@ -916,10 +916,14 @@ fn basic_push(
     budget: &mut QueryBudget,
     results: &mut Vec<QueryResultElement>,
 ) -> Walked<()> {
-    let element = element
+    let mut element = element
         .convert_if_reference_to_absolute_reference(path, key)
         .map_err(|error| Halt::Failed(error.into()))?;
-    let element = element.stripped_of_backward_references();
+    // `Element::stripped_of_backward_references`, on the element itself:
+    // that function makes a copy of the element to take them out of.
+    if let Some(backward) = element.backward_references_mut() {
+        backward.clear();
+    }
     if budget.offset.unwrap_or(0) != 0 {
         if let Some(offset) = budget.offset.as_mut() {
             *offset = offset.saturating_sub(1);
