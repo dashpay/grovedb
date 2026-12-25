@@ -684,6 +684,7 @@ pub struct Perf {
     child: Child,
     control: File,
     acks: Acks,
+    silent: bool,
     output: PathBuf,
     dir: PathBuf,
 }
@@ -888,6 +889,7 @@ impl Perf {
             child,
             control,
             acks,
+            silent: false,
             output,
             dir: dir.to_path_buf(),
         };
@@ -914,7 +916,18 @@ impl Perf {
         perf.finish().is_some() && switched
     }
 
+    /// Whether a command was not answered: `perf` ended, or an answer that
+    /// comes late would be taken for that of the next.
+    pub fn is_silent(&self) -> bool {
+        self.silent
+    }
+
     fn command(&mut self, command: &str) -> bool {
+        self.silent = self.silent || !self.answered(command);
+        !self.silent
+    }
+
+    fn answered(&mut self, command: &str) -> bool {
         if writeln!(self.control, "{command}").is_err() {
             return false;
         }
@@ -979,6 +992,8 @@ fn parse_perf_csv(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -1471,6 +1486,24 @@ mod tests {
         };
         // The other thread ran 20 million rounds of several each.
         assert!(counts.instructions < 5_000_000, "{}", counts.instructions);
+    }
+
+    /// A `perf` that something ended is waited for once and no more.
+    #[test]
+    fn a_counter_whose_perf_was_ended_is_silent() {
+        let (Some(tid), Ok(dir)) = (thread_id(), tempfile::tempdir()) else {
+            return;
+        };
+        let Some(mut perf) = Perf::attach(tid, &dir.path().join("perf-ended")) else {
+            return;
+        };
+        assert!(perf.enable() && perf.disable() && !perf.is_silent());
+        perf.child.kill().unwrap();
+        perf.child.wait().unwrap();
+        assert!(!perf.enable() && perf.is_silent());
+        let asked = Instant::now();
+        assert!((0..100).all(|_| !perf.disable()));
+        assert!(asked.elapsed() < PERF_ACK_TIMEOUT / 2);
     }
 
     /// A counter leaves no thread behind: a sitting makes some hundreds.

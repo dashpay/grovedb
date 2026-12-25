@@ -88,6 +88,7 @@ pub(super) fn warm<E: Engine>(
         unit_us.push(micros(elapsed));
     }
     meter.stop(mark);
+    meter.check()?;
     Ok(Made {
         units: unit_us.len() as u64,
         unit_us,
@@ -125,6 +126,7 @@ pub(super) fn cold<E: Engine>(
         let (began, mark) = (bytes()?, opening.start());
         let (opened, elapsed) = timed(|| E::open_with(dir, &settings.engine));
         opening.stop(mark);
+        opening.check()?;
         engine = opened?;
         engine.settle()?;
         cold.open_us.push(micros(elapsed));
@@ -134,6 +136,7 @@ pub(super) fn cold<E: Engine>(
         let mark = meter.start();
         let (elapsed, _) = request.make(&engine, grove_version)?;
         meter.stop(mark);
+        meter.check()?;
         let read = thread_bytes().zip(own).map(|(now, then)| now - then);
         seen = seen.and(&StorageReads::now().since(&process));
         cold.read_bytes.push(
@@ -210,6 +213,7 @@ pub(super) fn beside<E: Engine + Sync>(
                             .map(|(elapsed, _)| times.push(micros(elapsed)));
                     }
                     meter.stop(mark);
+                    meter.check()?;
                     let written = (writer.join())
                         .map_err(|_| BenchError::Check("the writer panicked".to_string()))?;
                     read.and(written)

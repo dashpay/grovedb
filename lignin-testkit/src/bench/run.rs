@@ -307,6 +307,17 @@ impl Meter {
         }
     }
 
+    /// Refuses to go on where `perf` began to count and answers no more: what
+    /// is measured then has no count, and each command would wait for one.
+    pub(super) fn check(&self) -> Result<(), BenchError> {
+        match self.perf.as_ref().is_some_and(Perf::is_silent) {
+            true => Err(BenchError::Check(
+                "`perf` stopped answering, or was ended, while it counted".to_string(),
+            )),
+            false => Ok(()),
+        }
+    }
+
     pub(super) fn start(&mut self) -> Mark {
         if let Some(perf) = &mut self.perf {
             self.perf_failed |= !perf.enable();
@@ -709,6 +720,8 @@ impl OpenPhase {
         commit_meter.stop(mark);
         self.ended = Instant::now();
         committed?;
+        apply_meter.check()?;
+        commit_meter.check()?;
         engine.settle()?;
 
         totals.logical_bytes += ops
@@ -1384,6 +1397,7 @@ impl ReadKind {
         let mark = meter.start();
         let read = request.make(engine, grove_version);
         meter.stop(mark);
+        meter.check()?;
         read
     }
 
@@ -1514,6 +1528,7 @@ fn checkpoints<E: Engine>(engine: &E, settings: &Settings, phase: &str) -> Resul
         let mark = meter.start();
         let (result, elapsed) = timed(|| engine.checkpoint(&target));
         meter.stop(mark);
+        meter.check()?;
         result?;
         samples.push(Unit::Millis.of(elapsed));
         remove(&target)?;
@@ -2147,6 +2162,7 @@ fn measure<E: Engine>(
         let mark = reopen_meter.start();
         let (opened, elapsed) = timed(|| E::open_with(dir, &settings.engine));
         reopen_meter.stop(mark);
+        reopen_meter.check()?;
         engine = opened?;
         engine.settle()?;
         reopen_ms.push(Unit::Millis.of(elapsed));
@@ -2200,6 +2216,7 @@ fn measure<E: Engine>(
             let mark = cold_open_meter.start();
             let (opened, elapsed) = timed(|| E::open_with(dir, &settings.engine));
             cold_open_meter.stop(mark);
+            cold_open_meter.check()?;
             engine = opened?;
             engine.settle()?;
             cold_open_ms.push(Unit::Millis.of(elapsed));
