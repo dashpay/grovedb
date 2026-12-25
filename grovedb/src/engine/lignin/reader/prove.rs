@@ -393,9 +393,12 @@ impl<'v, L: Lower> Walk<'v, L> {
                 (as_committed.unwrap_add_cost(cost)?, Some(reference_hash))
             }
         };
-        let serialized = referenced
-            .stripped_of_backward_references()
-            .serialize(self.grove_version);
+        // `Element::stripped_of_backward_references`, on the element itself.
+        let mut referenced = referenced;
+        if let Some(backward) = referenced.backward_references_mut() {
+            backward.clear();
+        }
+        let serialized = referenced.serialize(self.grove_version);
         let serialized = serialized.map_err(|_| {
             Halt::Failed(Error::CorruptedData(String::from(
                 "unable to serialize element",

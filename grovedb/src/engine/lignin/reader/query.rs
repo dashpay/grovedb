@@ -115,6 +115,14 @@ struct Rows<L: Lower> {
     /// read more than one.
     pass: usize,
     reads_ahead: bool,
+    /// How many rows the query can still take from this range, where its
+    /// budget bounds that, and one more: the row that the cursor is moved
+    /// to when the last of them is taken. A pass reads no row past these.
+    wanted: Option<usize>,
+    /// Whether the row under the cursor was taken by the pass that read
+    /// it ([`Take`]): it is in the result and charged, and what is left
+    /// of it is the move from it. Its value is not kept.
+    taken: bool,
     /// Why the cursor could not be moved, where it could not.
     halt: Option<Halt>,
 }
@@ -139,6 +147,8 @@ impl<L: Lower> Rows<L> {
                 false => 1,
             },
             reads_ahead,
+            wanted: None,
+            taken: false,
             halt: None,
         }
     }
@@ -169,10 +179,32 @@ impl<L: Lower> Rows<L> {
     }
 }
 
-/// Reads at most `most` rows of the Merk of `keys`, from `from` on in the
-/// order `ascending`, without the row under `from` itself with `after`,
-/// and with no value past `end`. It answers the rows and whether the Merk
-/// may hold more in that order.
+/// What the caller of a pass says of a row that the pass shows it.
+enum Took {
+    /// The row is taken: it is in the result, and charged.
+    Taken,
+    /// The row is the caller's to look at after the pass: the pass keeps
+    /// it, and the rows after it.
+    Kept,
+    /// The caller's loop ends at the row: the pass keeps it and reads no
+    /// further.
+    Last,
+}
+
+/// A caller that takes rows as a pass visits them, in place of the copy
+/// that the pass keeps of a row: it is shown the row's key, its value
+/// where it has one, the length of Merk's record of it, and whether it
+/// took the row before this one in the pass. A pass shows it a row while
+/// it has taken every row of the pass before.
+type Take<'t> = dyn FnMut(&[u8], Option<&[u8]>, usize, bool) -> Took + 't;
+
+/// Reads the rows of the Merk of `keys` from `from` on in the order
+/// `ascending`, without the row under `from` itself with `after`, and with
+/// no value past `end`. A row that `take` takes is not kept; of the rows
+/// that are kept the pass reads at most `most`. It answers the rows it
+/// kept, whether the Merk may hold more in that order, and the key of the
+/// row that was taken last.
+#[allow(clippy::too_many_arguments)]
 fn pass<L: Lower>(
     lower: &mut L,
     keys: &mut L::Keys,
@@ -181,18 +213,23 @@ fn pass<L: Lower>(
     ascending: bool,
     end: Option<&[u8]>,
     most: usize,
-) -> Walked<(VecDeque<Row>, bool)> {
+    mut take: Option<&mut Take<'_>>,
+) -> Walked<(VecDeque<Row>, bool, Option<Vec<u8>>)> {
     let mut rows = VecDeque::new();
     let mut unmeasured = false;
+    let mut seen = false;
+    let mut taken: Option<Vec<u8>> = None;
+    let mut last = false;
     let span = Span {
         from,
         to: end,
         ascending,
     };
     let through = lower.values(keys, span, &mut |record, value| {
-        if after && rows.is_empty() && Some(record.key()) == from {
+        if after && !seen && Some(record.key()) == from {
             return Ok(true);
         }
+        seen = true;
         let record_len = match (value, record.record_len()) {
             (None, _) => 0,
             (Some(_), Ok(len)) => len,
@@ -201,17 +238,89 @@ fn pass<L: Lower>(
                 return Ok(false);
             }
         };
+        if rows.is_empty()
+            && let Some(take) = take.as_deref_mut()
+        {
+            match take(record.key(), value, record_len, taken.is_some()) {
+                Took::Taken => {
+                    let key = taken.get_or_insert_with(Vec::new);
+                    key.clear();
+                    key.extend_from_slice(record.key());
+                    return Ok(true);
+                }
+                Took::Kept => {}
+                Took::Last => last = true,
+            }
+        }
         rows.push_back(Row {
             key: record.key().to_vec(),
             value: value.map(<[u8]>::to_vec),
             record_len,
         });
-        Ok(rows.len() < most)
+        Ok(!last && rows.len() < most)
     })?;
     match unmeasured {
         true => Err(Halt::Passed(FAILED)),
-        false => Ok((rows, !through)),
+        false => Ok((rows, !through, taken)),
     }
+}
+
+/// A row that a pass shows its caller, as the cursor that the check of a
+/// range's item is asked with: it stands on the row, and is charged as
+/// the cursor of the range is ([`Rows::valid`], [`Rows::key`]). It makes
+/// no move.
+struct Under<'r> {
+    key: &'r [u8],
+    charge: OperationCost,
+}
+
+impl RawIterator for Under<'_> {
+    fn seek_to_first(&mut self) -> CostContext<()> {
+        ().wrap_with_cost(OperationCost::default())
+    }
+
+    fn seek_to_last(&mut self) -> CostContext<()> {
+        ().wrap_with_cost(OperationCost::default())
+    }
+
+    fn seek<K: AsRef<[u8]>>(&mut self, _: K) -> CostContext<()> {
+        ().wrap_with_cost(OperationCost::default())
+    }
+
+    fn seek_for_prev<K: AsRef<[u8]>>(&mut self, _: K) -> CostContext<()> {
+        ().wrap_with_cost(OperationCost::default())
+    }
+
+    fn next(&mut self) -> CostContext<()> {
+        ().wrap_with_cost(OperationCost::default())
+    }
+
+    fn prev(&mut self) -> CostContext<()> {
+        ().wrap_with_cost(OperationCost::default())
+    }
+
+    fn value(&self) -> CostContext<Option<&[u8]>> {
+        None.wrap_with_cost(OperationCost::default())
+    }
+
+    fn key(&self) -> CostContext<Option<&[u8]>> {
+        Some(self.key).wrap_with_cost(self.charge.clone())
+    }
+
+    fn valid(&self) -> CostContext<bool> {
+        true.wrap_with_cost(self.charge.clone())
+    }
+}
+
+/// How many rows a range can still give the query under `budget`, and
+/// one more ([`Rows::wanted`]): a row gives a result or is skipped for the
+/// offset, so the rows are at most the limit and the offset that are
+/// left. A row that gives no result leaves the bound as it was, and the
+/// next pass reads on.
+fn wanted(budget: &QueryBudget) -> Option<usize> {
+    let limit = usize::from(budget.effective_limit()?);
+    let offset = usize::from(budget.offset.unwrap_or(0));
+    Some(limit + offset + 1)
 }
 
 /// The error that a move of the cursor answers its place with where the
@@ -222,10 +331,13 @@ fn halted() -> MerkError {
 }
 
 /// The cursor of a range for the length of one move: the rows, and the
-/// lower half that the move reads through.
+/// lower half that the move reads through. Where the move is given a
+/// taker, a pass that the move reads in the order of the range shows it
+/// the rows it visits.
 struct Cursor<'c, L: Lower> {
     lower: &'c mut L,
     rows: &'c mut Rows<L>,
+    take: Option<&'c mut Take<'c>>,
 }
 
 impl<L: Lower> Cursor<'_, L> {
@@ -234,14 +346,19 @@ impl<L: Lower> Cursor<'_, L> {
     fn read(&mut self, from: Option<&[u8]>, after: bool, ascending: bool) {
         let rows = &mut *self.rows;
         rows.at = None;
+        rows.taken = false;
         rows.ahead.clear();
         rows.more = false;
         rows.ascending = ascending;
         // A move against the order of the range is a seek that a step
-        // back follows: it needs the one row.
-        let (most, end) = match ascending == rows.travels_ascending {
-            true => (rows.pass, rows.end.clone()),
-            false => (1, None),
+        // back follows: it needs the one row, and takes none.
+        let (most, end, take) = match ascending == rows.travels_ascending {
+            true => (
+                rows.pass.min(rows.wanted.unwrap_or(usize::MAX)).max(1),
+                rows.end.clone(),
+                self.take.as_deref_mut(),
+            ),
+            false => (1, None, None),
         };
         let read = pass(
             self.lower,
@@ -251,10 +368,23 @@ impl<L: Lower> Cursor<'_, L> {
             ascending,
             end.as_deref(),
             most,
+            take,
         );
         match read {
-            Ok((mut read, more)) => {
+            Ok((mut read, more, taken)) => {
                 rows.at = read.pop_front();
+                if rows.at.is_none()
+                    && let Some(key) = taken
+                {
+                    // Every row of the pass was taken: the cursor stands
+                    // on the last of them.
+                    rows.at = Some(Row {
+                        key,
+                        value: None,
+                        record_len: 0,
+                    });
+                    rows.taken = true;
+                }
                 rows.ahead = read;
                 rows.more = more;
                 if rows.reads_ahead {
@@ -365,6 +495,17 @@ impl<L: Lower> RawIterator for Cursor<'_, L> {
 
     fn valid(&self) -> CostContext<bool> {
         self.rows.valid()
+    }
+}
+
+/// A path as `query_item` names it in an error. The text is made where
+/// an error shows it: Merk's path makes it for every key, and drops it
+/// for a key that is read.
+struct Shown<'p>(&'p [&'p [u8]]);
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&path_as_slices_hex_to_ascii(self.0))
     }
 }
 
@@ -578,12 +719,13 @@ impl<'v, L: Lower> Walk<'v, L> {
                 Err(halt) => return Err(halt),
             };
             // `Element::get`, with the path as `query_item` names it in an
-            // error.
-            let shown = path_as_slices_hex_to_ascii(path);
-            let found = self.get_in(&at, path, &shown, key, options.allow_cache, cost)?;
+            // error. A key that the Merk does not hold is no row: its
+            // error is not made, since the item would drop it.
+            let shown = Shown(path);
+            let found = self.get_optional_in(&at, path, &shown, key, options.allow_cache, cost)?;
             let element = match found {
-                Ok(element) => element,
-                Err(Error::PathKeyNotFound(_)) => return Ok(()),
+                Ok(Some(element)) => element,
+                Ok(None) | Err(Error::PathKeyNotFound(_)) => return Ok(()),
                 Err(error) => return lenient(Halt::Failed(error), false),
             };
             let (subquery_path, subquery) =
@@ -624,6 +766,7 @@ impl<'v, L: Lower> Walk<'v, L> {
         let ascending = sized_query.query.left_to_right;
         let reads_ahead = self.lower.reads_one_state();
         let mut rows = Rows::<L>::new(keys, item, ascending, reads_ahead);
+        rows.wanted = wanted(budget);
         let moved = |rows: &mut Rows<L>| match rows.halt.take() {
             Some(halt) => Err(halt),
             None => Ok(()),
@@ -632,65 +775,130 @@ impl<'v, L: Lower> Walk<'v, L> {
             let mut cursor = Cursor {
                 lower: &mut self.lower,
                 rows: &mut rows,
+                take: None,
             };
             (item.seek_for_iter(&mut cursor, ascending)).unwrap_add_cost(cost);
         }
         moved(&mut rows)?;
+        let grove_version = self.grove_version;
         loop {
-            let valid = {
-                let cursor = Cursor {
-                    lower: &mut self.lower,
-                    rows: &mut rows,
+            // A row that the pass took is in the result: the move from it
+            // is what is left of it.
+            if !std::mem::take(&mut rows.taken) {
+                let valid = {
+                    let cursor = Cursor {
+                        lower: &mut self.lower,
+                        rows: &mut rows,
+                        take: None,
+                    };
+                    item.iter_is_valid_for_type(&cursor, budget.effective_limit(), None, ascending)
+                        .unwrap_add_cost(cost)
                 };
-                item.iter_is_valid_for_type(&cursor, budget.effective_limit(), None, ascending)
-                    .unwrap_add_cost(cost)
-            };
-            if !valid {
-                break;
+                if !valid {
+                    break;
+                }
+                // The value under the cursor and its key, each as the
+                // cursor is asked for it.
+                *cost += rows.value_cost();
+                let _ = rows.key().unwrap_add_cost(cost);
+                let Some(at) = rows.at.as_ref() else {
+                    break;
+                };
+                let Some(value) = at.value.as_deref() else {
+                    // A record past the end of the range is one the
+                    // range's check ends at.
+                    return Err(Halt::Passed(FAILED));
+                };
+                let element = match Element::deserialize(value, grove_version) {
+                    Ok(element) => element,
+                    // What `Element::raw_decode` says of a record that
+                    // holds no element is Merk's to say.
+                    Err(_) => return Err(Halt::Passed(FAILED)),
+                };
+                let (subquery_path, subquery) =
+                    Element::subquery_paths_and_value_for_sized_query(sized_query, &at.key);
+                let key = at.key.clone();
+                let pushed = Pushed {
+                    path,
+                    key: &key,
+                    element,
+                    of: merk.as_ref(),
+                    subquery_path,
+                    subquery,
+                    add_parent_tree_on_subquery: sized_query.query.add_parent_tree_on_subquery,
+                };
+                if let Err(halt) = self.push(pushed, asked, budget, results, cost) {
+                    lenient(halt, true)?;
+                }
             }
-            // The value under the cursor and its key, each as the cursor
-            // is asked for it.
-            *cost += rows.value_cost();
-            let _ = rows.key().unwrap_add_cost(cost);
-            let Some(at) = rows.at.as_ref() else {
-                break;
-            };
-            let Some(value) = at.value.as_deref() else {
-                // A record past the end of the range is one the range's
-                // check ends at.
-                return Err(Halt::Passed(FAILED));
-            };
-            let element = match Element::deserialize(value, self.grove_version) {
-                Ok(element) => element,
-                // What `Element::raw_decode` says of a record that holds
-                // no element is Merk's to say.
-                Err(_) => return Err(Halt::Passed(FAILED)),
-            };
-            let (subquery_path, subquery) =
-                Element::subquery_paths_and_value_for_sized_query(sized_query, &at.key);
-            let key = at.key.clone();
-            let pushed = Pushed {
-                path,
-                key: &key,
-                element,
-                of: merk.as_ref(),
-                subquery_path,
-                subquery,
-                add_parent_tree_on_subquery: sized_query.query.add_parent_tree_on_subquery,
-            };
-            if let Err(halt) = self.push(pushed, asked, budget, results, cost) {
-                lenient(halt, true)?;
-            }
-            {
+            rows.wanted = wanted(budget);
+            let stepped = {
+                // The rows that the move's pass visits are taken where
+                // they are shown, each as this loop takes a row: the move
+                // that came to it from the row before, the item's check
+                // of it, its charges, its push. A row that the loop does
+                // more with than push it is left to the loop, with
+                // nothing charged for it but the move that came to it: a
+                // row with no value, one that the item's check ends at,
+                // one that holds no element, a tree, and a row whose push
+                // fails. Where the reads are not of one state a row is
+                // read at the move that comes to it, and none is taken.
+                let mut take = |key: &[u8],
+                                value: Option<&[u8]>,
+                                record_len: usize,
+                                moved: bool| {
+                    if moved {
+                        *cost += MODEL.cursor_move();
+                        cost.seek_count += 1;
+                    }
+                    let Some(value) = value else {
+                        return Took::Kept;
+                    };
+                    let key_len = MODEL.stored_key_len(key.len());
+                    let under = Under {
+                        key,
+                        charge: MODEL.cursor_key(Some(key_len)),
+                    };
+                    let valid = item.iter_is_valid_for_type(
+                        &under,
+                        budget.effective_limit(),
+                        None,
+                        ascending,
+                    );
+                    if !valid.value {
+                        return Took::Last;
+                    }
+                    let Ok(element) = Element::deserialize(value, grove_version) else {
+                        return Took::Kept;
+                    };
+                    if element.is_any_tree() {
+                        return Took::Kept;
+                    }
+                    let pushed =
+                        basic_push(asked.result_type, path, Some(key), element, budget, results);
+                    if pushed.is_err() {
+                        return Took::Kept;
+                    }
+                    *cost += valid.cost;
+                    *cost += MODEL.cursor_value(Some((key_len, record_len)));
+                    *cost += MODEL.cursor_key(Some(key_len));
+                    Took::Taken
+                };
+                let take: Option<&mut Take<'_>> = match reads_ahead {
+                    true => Some(&mut take),
+                    false => None,
+                };
                 let mut cursor = Cursor {
                     lower: &mut self.lower,
                     rows: &mut rows,
+                    take,
                 };
                 match ascending {
-                    true => cursor.next().unwrap_add_cost(cost),
-                    false => cursor.prev().unwrap_add_cost(cost),
+                    true => cursor.next(),
+                    false => cursor.prev(),
                 }
-            }
+            };
+            stepped.unwrap_add_cost(cost);
             moved(&mut rows)?;
             cost.seek_count += 1;
         }
@@ -828,7 +1036,7 @@ impl<'v, L: Lower> Walk<'v, L> {
             path_vec.extend(front_keys.iter().map(|segment| segment.as_slice()));
             // `merk_optional_tx` and `Element::get_optional_with_absolute_refs`.
             let at = self.open_for(&path_vec, OpenFor::OptionalTx, near.as_ref(), cost)?;
-            let shown = path_as_slices_hex_to_ascii(&path_vec);
+            let shown = Shown(&path_vec);
             let found =
                 self.get_optional_in(&at, &path_vec, &shown, last_key, allow_cache, cost)?;
             let found = match found {
@@ -883,10 +1091,14 @@ fn basic_push(
     budget: &mut QueryBudget,
     results: &mut Vec<QueryResultElement>,
 ) -> Walked<()> {
-    let element = element
+    let mut element = element
         .convert_if_reference_to_absolute_reference(path, key)
         .map_err(|error| Halt::Failed(error.into()))?;
-    let element = element.stripped_of_backward_references();
+    // `Element::stripped_of_backward_references`, on the element itself:
+    // that function makes a copy of the element to take them out of.
+    if let Some(backward) = element.backward_references_mut() {
+        backward.clear();
+    }
     if budget.offset.unwrap_or(0) != 0 {
         if let Some(offset) = budget.offset.as_mut() {
             *offset = offset.saturating_sub(1);
