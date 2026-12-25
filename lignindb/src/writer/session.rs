@@ -253,6 +253,11 @@ impl Session {
         Arc::clone(&self.published().view)
     }
 
+    /// The version of the newest view.
+    pub fn version(&self) -> u64 {
+        self.latest.load(Ordering::Acquire)
+    }
+
     /// What the session counted.
     pub const fn counts(&self) -> &Counts {
         &self.counts

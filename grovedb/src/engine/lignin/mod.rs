@@ -248,15 +248,28 @@ impl LigninEngine {
     /// A transaction of the writer that keeps nothing.
     fn unkept_transaction(&self) -> Option<LigninTransaction<'_>> {
         let (session, lease) = self.unkept.as_ref()?;
+        // The version is read before the transaction begins, as
+        // [`Self::start_transaction`] reads it.
+        let began_at = session.version();
         let base = LigninSnapshot::new(self.db.snapshot().under(*lease));
         let unkept = grovedb_merk::store::lignin::LigninUnkept::new(base, session.begin());
         Some(LigninTransaction {
             kind: Kind::Write(Box::new(unkept)),
             db: &self.db,
             scope_of: 0,
-            known: Mutex::new(named::Known::never(Looked::Scope)),
+            known: Mutex::new(named::Known::beginning_at(began_at)),
             wrote_at_once: AtomicBool::new(false),
         })
+    }
+
+    /// The latest version that a transaction of this engine reads: the
+    /// one of the database, or the one of the newest view of the writer
+    /// that keeps nothing, where the engine writes through it.
+    fn latest(&self) -> u64 {
+        match &self.unkept {
+            Some((session, _)) => session.version(),
+            None => self.db.version().get(),
+        }
     }
 
     /// How many groups of batches this engine applied on what the
@@ -282,7 +295,7 @@ impl LigninEngine {
         if transaction.wrote_at_once.load(Ordering::SeqCst) {
             known.turn_off(Looked::WrittenPast);
         }
-        known.may_plan(self.db.version().get())?;
+        known.may_plan(self.latest())?;
         #[cfg(test)]
         if a_look_is_waited_for() {
             return Err(Looked::Waited);
@@ -303,7 +316,7 @@ impl LigninEngine {
         // have met and the handles of the batch have not: the plan is
         // given up, and the looks are made for this group and for every
         // group of the transaction after it.
-        let made_at = self.db.version().get();
+        let made_at = self.latest();
         known.may_plan(made_at)?;
         Ok((planned, made_at))
     }
@@ -1620,7 +1633,7 @@ impl Engine for LigninEngine {
                 let rolled_back = written.rollback(&self.db);
                 // The transaction holds no write: it is as one that
                 // begins here.
-                let began_at = self.db.version().get();
+                let began_at = self.latest();
                 *transaction.known() = named::Known::beginning_at(began_at);
                 transaction.wrote_at_once.store(false, Ordering::SeqCst);
                 rolled_back
@@ -1875,12 +1888,6 @@ impl Engine for LigninEngine {
         if transaction.is_snapshot_read() {
             return LigninSettled::apply(parts, view, &[]).map_err(merk_error);
         }
-        // The writer that keeps nothing has no directory to be told of:
-        // each batch is applied by what its records say.
-        if self.unkept.is_some() {
-            let applied = LigninSettled::apply_kept(&mut parts, view, &[]);
-            return applied.map_err(|refused| merk_error(refused.error));
-        }
         // A batch that lands an element which names data where the walk
         // of its move found no subtree is refused: the directory does not
         // hold what that element says.
@@ -1960,7 +1967,7 @@ impl Engine for LigninEngine {
             LOOKS_MADE.set(LOOKS_MADE.get() + 1);
             // A commit that is published from here on is one the look may
             // not have read.
-            let before = self.db.version();
+            let before = self.latest();
             // What leaves by a removed node is looked for first: nothing
             // is entered on account of a write that is left out. Where
             // an element is written over a tree and its look states a
@@ -2158,7 +2165,7 @@ impl Engine for LigninEngine {
             // unless a commit was published since it was made: the looks
             // can have read what the plan did not.
             if let Some((planned, at)) = held_to.take() {
-                if self.db.version().get() != at {
+                if self.latest() != at {
                     why = Some(Looked::CommitBeside);
                     self.taken.look(Looked::CommitBeside);
                 } else if let Some(differs) = named::differs(&planned, &stated) {
@@ -2249,7 +2256,7 @@ impl Engine for LigninEngine {
                 let own_doing = left.own_doing(entry) && !gone.leaves_out(entry);
                 found_otherwise && !own_doing
             });
-            if !stale || own || self.db.version() == before {
+            if !stale || own || self.latest() == before {
                 return applied.map_err(|refused| merk_error(refused.error));
             }
         }
