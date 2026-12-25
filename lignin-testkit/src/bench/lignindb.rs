@@ -620,7 +620,7 @@ fn keeps_nothing() -> bool {
 }
 
 /// The names of the writer's counts, in the order [`counted`] gives them.
-const COUNTED: [&str; 17] = [
+const COUNTED: [&str; 19] = [
     "hits",
     "misses",
     "by_key",
@@ -638,10 +638,12 @@ const COUNTED: [&str; 17] = [
     "by_key_unplaced",
     "roots",
     "roots_by_host",
+    "groups",
+    "group_bytes",
 ];
 
 /// What the writer that keeps nothing has counted so far.
-fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 17]> {
+fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 19]> {
     use std::sync::atomic::Ordering::Relaxed;
     let counts = db.engine().unkept_counts()?;
     Some([
@@ -662,6 +664,8 @@ fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 17]> {
         counts.by_key_unplaced.load(Relaxed),
         counts.roots.load(Relaxed),
         counts.roots_by_host.load(Relaxed),
+        counts.groups.load(Relaxed),
+        counts.group_bytes.load(Relaxed),
     ])
 }
 
@@ -669,7 +673,7 @@ fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 17]> {
 /// them when it was committed, in the order of the blocks: kept in memory
 /// and printed when the engine is dropped, so that a block prints
 /// nothing.
-static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 17])>> = std::sync::Mutex::new(Vec::new());
+static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 19])>> = std::sync::Mutex::new(Vec::new());
 
 fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
     if let Some(counts) = counted(db) {
@@ -793,7 +797,7 @@ impl Drop for LigninDbEngine {
         let blocks = BLOCKS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let row = |counts: &[u64; 17]| {
+        let row = |counts: &[u64; 19]| {
             let row: Vec<String> = counts.iter().map(u64::to_string).collect();
             row.join(" ")
         };
