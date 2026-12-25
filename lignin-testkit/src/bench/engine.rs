@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use lignin_store::stats::StoreStats;
 
-use super::BenchError;
+use super::{machine::CpuClocks, BenchError};
 use crate::workload::Op;
 
 /// A database the harness can measure.
@@ -86,6 +86,15 @@ pub trait Engine: Sized {
     /// [`crate::workload::apply()`].
     fn read(&self, op: &Op, grove_version: &GroveVersion) -> Result<OperationCost, BenchError>;
 
+    /// The values that `query` finds in the committed state, references
+    /// followed: `GroveDb::query_item_value` as Drive calls it for a query
+    /// without a proof.
+    fn query(
+        &self,
+        query: &PathQuery,
+        grove_version: &GroveVersion,
+    ) -> Result<(Vec<Vec<u8>>, OperationCost), BenchError>;
+
     /// Proves `query` against the committed state.
     fn prove(
         &self,
@@ -109,7 +118,12 @@ pub trait Engine: Sized {
     /// size on disk or a phase's background bytes depend less on when a
     /// background job ran. They still do: their rows are
     /// [`RowKind::Measured`](super::RowKind::Measured).
-    fn wait_for_background(&mut self) -> Result<(), BenchError>;
+    ///
+    /// Gives the CPU clocks at the last look that found work going on, or
+    /// at the first where none did: what the engine's threads run after it,
+    /// while the wait makes sure that they are idle, is no work of what came
+    /// before.
+    fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError>;
 
     /// The engine's running totals since it was opened.
     fn counters(&mut self) -> Result<Counters, BenchError>;
@@ -128,6 +142,19 @@ pub trait Engine: Sized {
     /// own id, as it is and not per transition.
     fn gauges(&mut self) -> Result<Vec<Detail>, BenchError> {
         Ok(Vec::new())
+    }
+
+    /// How many files each level of the engine holds of the nodes of every
+    /// Merk, for an engine that has levels: what a read costs it depends on
+    /// how many files lie in the first.
+    fn levels(&mut self) -> Result<Option<Vec<u64>>, BenchError> {
+        Ok(None)
+    }
+
+    /// The most bytes the engine's own cache of its files may hold, where it
+    /// can tell: LigninDB's pool, RocksDB's block cache.
+    fn cache_capacity(&mut self) -> Result<Option<u64>, BenchError> {
+        Ok(None)
     }
 
     /// What the engine's files hold now, live and in all, for an engine

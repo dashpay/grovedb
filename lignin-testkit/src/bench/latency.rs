@@ -2432,6 +2432,14 @@ mod tests {
             Ok(Default::default())
         }
 
+        fn query(
+            &self,
+            _query: &grovedb::PathQuery,
+            _grove_version: &GroveVersion,
+        ) -> Result<(Vec<Vec<u8>>, grovedb_costs::OperationCost), BenchError> {
+            Ok(Default::default())
+        }
+
         fn prove(
             &self,
             _query: &grovedb::PathQuery,
@@ -2453,8 +2461,8 @@ mod tests {
             Ok(())
         }
 
-        fn wait_for_background(&mut self) -> Result<(), BenchError> {
-            Ok(())
+        fn wait_for_background(&mut self) -> Result<machine::CpuClocks, BenchError> {
+            Ok(machine::CpuClocks::now())
         }
 
         fn counters(&mut self) -> Result<crate::bench::Counters, BenchError> {

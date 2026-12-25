@@ -207,7 +207,16 @@ pub fn thread_id() -> Option<u32> {
 /// A counter of `/proc/self/io` (Linux only), such as `read_bytes`: bytes
 /// the process caused to be read from storage.
 pub fn process_io(field: &str) -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/self/io").ok()?;
+    io_count("/proc/self/io", field)
+}
+
+/// The same counter of the calling thread alone.
+pub fn thread_io(field: &str) -> Option<u64> {
+    io_count("/proc/thread-self/io", field)
+}
+
+fn io_count(path: &str, field: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
     text.lines()
         .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
         .and_then(|value| value.trim().parse().ok())
@@ -242,6 +251,16 @@ pub struct StorageReads {
 }
 
 impl StorageReads {
+    /// No read, counted.
+    pub fn nothing() -> StorageReads {
+        StorageReads {
+            process_bytes: Some(0),
+            process_calls: Some(0),
+            device_reads: Some(0),
+            device_bytes: Some(0),
+        }
+    }
+
     /// The counts now.
     pub fn now() -> StorageReads {
         let device = cgroup_io_stat().map(|text| device_reads(&text));
@@ -250,6 +269,17 @@ impl StorageReads {
             process_calls: process_io("syscr"),
             device_reads: device.map(|(reads, _)| reads),
             device_bytes: device.map(|(_, bytes)| bytes),
+        }
+    }
+
+    /// The counts of both, a count that either lacks `None`.
+    pub fn and(&self, other: &StorageReads) -> StorageReads {
+        let sum = |one: Option<u64>, two: Option<u64>| Some(one? + two?);
+        StorageReads {
+            process_bytes: sum(self.process_bytes, other.process_bytes),
+            process_calls: sum(self.process_calls, other.process_calls),
+            device_reads: sum(self.device_reads, other.device_reads),
+            device_bytes: sum(self.device_bytes, other.device_bytes),
         }
     }
 
@@ -274,12 +304,18 @@ impl StorageReads {
 /// named: a mount that covers a directory above that one gives a file of
 /// the same path that is another's.
 fn cgroup_io_stat() -> Option<String> {
+    cgroup_file("io.stat")
+}
+
+/// The file `name` of the cgroup this process runs in, as
+/// `cgroup_io_stat` says of its own.
+fn cgroup_file(name: &str) -> Option<String> {
     use std::{io::Read, os::fd::AsRawFd};
 
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     let (mount, dir) = cgroup_dir(&mounts, membership(&groups)?)?;
-    let mut file = std::fs::File::open(dir.join("io.stat")).ok()?;
+    let mut file = std::fs::File::open(dir.join(name)).ok()?;
     let opened = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
     if mount_of(&opened)? != mount {
         return None;
@@ -293,6 +329,114 @@ fn cgroup_io_stat() -> Option<String> {
 /// text of `/proc/self/cgroup`: what follows `0::` in its line, to the
 /// line feed and no further, since a group's name can end in a carriage
 /// return.
+/// The memory of the process's cgroup at one moment, in bytes (Linux,
+/// cgroup v2 with the `memory` controller).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupMemory {
+    /// `memory.max`; none where there is no limit.
+    pub limit: Option<u64>,
+    /// `memory.peak`: the most it held since it was made, clean file cache
+    /// among it.
+    pub peak: Option<u64>,
+    /// What cannot be taken back where no swap is allowed: `anon` and
+    /// `shmem` of `memory.stat`.
+    pub held: Option<u64>,
+}
+
+/// Where the memory of an engine's process lies, for a reader who judges
+/// whether two engines had alike.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InMemory {
+    /// The most its own cache of its files may hold
+    /// ([`Engine::cache_capacity`](super::Engine::cache_capacity)).
+    pub cache: Option<u64>,
+    /// The memory of the process that is no file, its cache among it:
+    /// `RssAnon` of `/proc/self/status`.
+    pub process: Option<u64>,
+    /// What of its files is in memory: all of them on tmpfs, and elsewhere
+    /// the file cache that its cgroup is charged for.
+    pub files: Option<u64>,
+}
+
+impl InMemory {
+    /// The memory now of a process whose database is in `dir`.
+    pub fn now(cache: Option<u64>, dir: &Path) -> InMemory {
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        let files = match file_system(dir).as_deref() {
+            Some("tmpfs") => files_under(dir).ok().map(|files| {
+                let length = |path: PathBuf| std::fs::metadata(path).map_or(0, |one| one.len());
+                files.into_iter().map(length).sum()
+            }),
+            _ => cgroup_file("memory.stat").and_then(|text| cached_bytes(&text)),
+        };
+        InMemory {
+            cache,
+            process: status.as_deref().and_then(anonymous_bytes),
+            files,
+        }
+    }
+}
+
+/// The bytes of the line `RssAnon:    1234 kB`.
+fn anonymous_bytes(status: &str) -> Option<u64> {
+    let line = (status.lines()).find_map(|line| line.strip_prefix("RssAnon:"))?;
+    let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kilobytes * 1024)
+}
+
+/// The file cache of a `memory.stat` that has a file on a disk behind it.
+fn cached_bytes(stat: &str) -> Option<u64> {
+    let of = |name: &str| -> Option<u64> {
+        let line = (stat.lines()).find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))?;
+        line.parse().ok()
+    };
+    Some(of("file")?.saturating_sub(of("shmem")?))
+}
+
+impl CgroupMemory {
+    /// The memory now.
+    pub fn now() -> CgroupMemory {
+        let number = |name| cgroup_file(name)?.trim().parse().ok();
+        CgroupMemory {
+            limit: number("memory.max"),
+            peak: number("memory.peak"),
+            held: cgroup_file("memory.stat").and_then(|text| held_bytes(&text)),
+        }
+    }
+}
+
+/// `anon` and `shmem` of a `memory.stat`, both or none.
+fn held_bytes(stat: &str) -> Option<u64> {
+    let of = |name: &str| -> Option<u64> {
+        let line = stat
+            .lines()
+            .find(|line| line.split(' ').next() == Some(name))?;
+        line.split(' ').nth(1)?.parse().ok()
+    };
+    of("anon")?.checked_add(of("shmem")?)
+}
+
+/// The type of the file system that `path` is on, such as `tmpfs`.
+pub fn file_system(path: &Path) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    file_system_of(&std::fs::read_to_string("/proc/self/mounts").ok()?, &path)
+}
+
+fn file_system_of(mounts: &str, path: &Path) -> Option<String> {
+    let mut found: Option<(usize, &str)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split(' ').skip(1);
+        let (Some(at), Some(kind)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        // A later mount on the same place covers the earlier.
+        if path.starts_with(at) && found.is_none_or(|(length, _)| at.len() >= length) {
+            found = Some((at.len(), kind));
+        }
+    }
+    found.map(|(_, kind)| kind.to_string())
+}
+
 fn membership(groups: &str) -> Option<&str> {
     groups.split('\n').find_map(|line| line.strip_prefix("0::"))
 }
@@ -539,9 +683,63 @@ pub fn drop_dir_cache(dir: &Path) -> bool {
 pub struct Perf {
     child: Child,
     control: File,
-    acks: mpsc::Receiver<String>,
+    acks: Acks,
+    silent: bool,
     output: PathBuf,
     dir: PathBuf,
+}
+
+impl Drop for Perf {
+    /// Leaves no `perf` behind, whatever became of the measurement.
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+/// What `perf` answers, line by line, read by a thread of its own. The
+/// thread ends with this and not when `perf` does, since it has the pipe
+/// open for writing too.
+struct Acks {
+    lines: mpsc::Receiver<String>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    pipe: File,
+}
+
+/// The line that ends the thread of [`Acks`].
+const END_OF_ACKS: &str = "end";
+
+impl Acks {
+    /// Reads `pipe`, which is open for reading and writing. None where there
+    /// is no thread for it.
+    fn read(pipe: File) -> Option<Acks> {
+        let (sender, lines) = mpsc::channel();
+        let from = pipe.try_clone().ok()?;
+        let reader = std::thread::Builder::new()
+            .spawn(move || {
+                for line in BufReader::new(from).lines().map_while(Result::ok) {
+                    if line == END_OF_ACKS {
+                        return;
+                    }
+                    let _ = sender.send(line);
+                }
+            })
+            .ok()?;
+        Some(Acks {
+            lines,
+            reader: Some(reader),
+            pipe,
+        })
+    }
+}
+
+impl Drop for Acks {
+    fn drop(&mut self) {
+        // `perf` may have left a part of a line there.
+        let ended = write!(self.pipe, "\n{END_OF_ACKS}\n").is_ok();
+        if let Some(reader) = self.reader.take().filter(|_| ended) {
+            let _ = reader.join();
+        }
+    }
 }
 
 const PERF_ACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -607,9 +805,39 @@ fn instructions_beside_more(text: &str) -> Option<u64> {
     (alone && named).then(|| parse_perf_csv(text)).flatten()
 }
 
+/// What a [`Perf`] counted while it was enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerfCounts {
+    /// `instructions:u`.
+    pub instructions: u64,
+    /// `cycles:u` and `cycles:k` together, where [`MORE_EVENTS`] names both.
+    pub cycles: Option<u64>,
+}
+
+/// The two events whose sum is a row's cycles: the thread's own and the
+/// kernel's for it.
+const CYCLES: [&str; 2] = ["cycles:u", "cycles:k"];
+
+/// The cycles of what `perf` printed (`text`) while it counted the events
+/// `more` beside the instructions: the sum of [`CYCLES`], where `more`
+/// names each of them and `text` has exactly one line of each, with a
+/// count. None otherwise, so that a part of the cycles is never taken for
+/// all of them.
+fn cycles_beside(more: &str, text: &str) -> Option<u64> {
+    CYCLES.into_iter().try_fold(0u64, |sum, event| {
+        more.split(',').find(|named| named.trim() == event)?;
+        let mut of_event = (text.lines()).filter(|line| line.split(',').nth(2) == Some(event));
+        let line = of_event.next()?;
+        if of_event.next().is_some() {
+            return None;
+        }
+        sum.checked_add(line.split(',').next()?.trim().parse().ok()?)
+    })
+}
+
 /// What is written to standard error for a counter that finished while
 /// [`MORE_EVENTS`] names events: a line `# counter NAME`, where `NAME` is
-/// the name of the counter's directory (`perf-load-apply`, `perf-probe`),
+/// the name of the counter's directory (`perf-load-apply-PID`, `perf-probe-PID`),
 /// then `text`, which is what `perf stat -x ,` printed for it, ending in
 /// a line break.
 fn counter_output(dir: &Path, text: &str) -> String {
@@ -645,8 +873,11 @@ impl Perf {
             .write(true)
             .open(&ack_path)
             .ok()?;
+        // Whatever can fail is done before there is a process to leave behind.
+        let acks = Acks::read(ack)?;
         let child = Command::new("perf")
-            .args(["stat", "-x", ",", "-e"])
+            // Else a thread that the measured one starts is counted with it.
+            .args(["stat", "--no-inherit", "-x", ",", "-e"])
             .arg(perf_events(more_events().as_deref()))
             .arg("--delay=-1")
             .arg(format!(
@@ -661,21 +892,11 @@ impl Perf {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let (sender, acks) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(ack).lines() {
-                let Ok(line) = line else {
-                    return;
-                };
-                if sender.send(line).is_err() {
-                    return;
-                }
-            }
-        });
         let mut perf = Perf {
             child,
             control,
             acks,
+            silent: false,
             output,
             dir: dir.to_path_buf(),
         };
@@ -692,20 +913,45 @@ impl Perf {
         let Some(tid) = thread_id() else {
             return false;
         };
-        let Some(mut perf) = Perf::attach(tid, &scratch.join("perf-probe")) else {
+        let Some(mut perf) = Perf::attach(
+            tid,
+            &scratch.join(format!("perf-probe-{}", std::process::id())),
+        ) else {
             return false;
         };
         let switched = perf.enable() && perf.disable();
         perf.finish().is_some() && switched
     }
 
+    /// Whether nothing is to be had of this `perf` any more: it ended though
+    /// nobody stopped it, or it did not answer a command, so that an answer
+    /// that comes late would be taken for that of the next.
+    pub fn is_lost(&mut self) -> bool {
+        self.silent = self.silent || !matches!(self.child.try_wait(), Ok(None));
+        self.silent
+    }
+
+    /// Ends `perf` as something else on the machine would.
+    #[cfg(test)]
+    pub(super) fn end(&mut self) {
+        let mut end = Command::new("kill");
+        end.arg(self.child.id().to_string());
+        assert!(end.status().unwrap().success());
+        self.child.wait().unwrap();
+    }
+
     fn command(&mut self, command: &str) -> bool {
+        self.silent = self.silent || !self.answered(command);
+        !self.silent
+    }
+
+    fn answered(&mut self, command: &str) -> bool {
         if writeln!(self.control, "{command}").is_err() {
             return false;
         }
         // perf writes each "ack\n" with its C string terminator.
         matches!(
-            self.acks.recv_timeout(PERF_ACK_TIMEOUT),
+            self.acks.lines.recv_timeout(PERF_ACK_TIMEOUT),
             Ok(line) if line.trim_matches(|c: char| c.is_whitespace() || c == '\0') == "ack"
         )
     }
@@ -720,8 +966,8 @@ impl Perf {
         self.command("disable")
     }
 
-    /// Stops `perf` and returns the instructions counted while enabled.
-    pub fn finish(mut self) -> Option<u64> {
+    /// Stops `perf` and returns what it counted while enabled.
+    pub fn finish(mut self) -> Option<PerfCounts> {
         let stopped = Command::new("kill")
             .args(["-INT", &self.child.id().to_string()])
             .status()
@@ -734,12 +980,18 @@ impl Perf {
         let text = std::fs::read_to_string(&self.output).ok();
         let _ = std::fs::remove_dir_all(&self.dir);
         let text = text?;
-        if more_events().is_none() {
-            return parse_perf_csv(&text);
-        }
+        let Some(more) = more_events() else {
+            return parse_perf_csv(&text).map(|instructions| PerfCounts {
+                instructions,
+                cycles: None,
+            });
+        };
         let shown = counter_output(&self.dir, &text);
         let _ = std::io::stderr().write_all(shown.as_bytes());
-        instructions_beside_more(&text)
+        instructions_beside_more(&text).map(|instructions| PerfCounts {
+            instructions,
+            cycles: cycles_beside(&more, &text),
+        })
     }
 
     fn abandon(&mut self) {
@@ -758,6 +1010,8 @@ fn parse_perf_csv(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -971,6 +1225,36 @@ mod tests {
     }
 
     #[test]
+    fn the_file_system_is_of_the_nearest_mount_and_what_is_held_is_both_counts() {
+        let mounts =
+            "/dev/a / xfs rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n/dev/b /dev/shm ext4 rw 0 0\n";
+        let of = |path: &str| file_system_of(mounts, Path::new(path));
+        assert_eq!(of("/work/x").as_deref(), Some("xfs"));
+        assert_eq!(of("/dev/shmem").as_deref(), Some("xfs"));
+        assert_eq!(of("/dev/shm/x").as_deref(), Some("ext4"));
+        assert_eq!(file_system_of("", Path::new("/")), None);
+        assert_eq!(held_bytes("anon 5\nfile 9\nshmem 7\n"), Some(12));
+        assert_eq!(held_bytes("anon 5\nanon_thp 9\n"), None);
+    }
+
+    /// The cycles of a row are the thread's own and the kernel's, or none:
+    /// never one of the two alone.
+    #[test]
+    fn the_cycles_are_both_counts_or_none() {
+        let both = "9,,instructions:u,1,100.00,,\n5,,cycles:u,1,100.00,,\n2,,cycles:k,1,100.00,,\n";
+        assert_eq!(cycles_beside("cycles:u,cycles:k", both), Some(7));
+        assert_eq!(
+            cycles_beside("cycles:k, task-clock ,cycles:u", both),
+            Some(7)
+        );
+        assert_eq!(cycles_beside("cycles:u", both), None);
+        let uncounted = "5,,cycles:u,1,100.00,,\n<not counted>,,cycles:k,0,0.00,,\n";
+        assert_eq!(cycles_beside("cycles:u,cycles:k", uncounted), None);
+        let twice = format!("{both}1,,cycles:u,1,100.00,,\n");
+        assert_eq!(cycles_beside("cycles:u,cycles:k", &twice), None);
+    }
+
+    #[test]
     fn what_perf_printed_is_shown_under_the_counters_name() {
         let dir = Path::new("/scratch/perf-load-apply");
         assert_eq!(
@@ -1180,6 +1464,103 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_of_a_process_is_told_apart_from_its_files() {
+        let status = "Name:\tx\nRssAnon:\t  300 kB\nRssFile:\t 10 kB\n";
+        assert_eq!(anonymous_bytes(status), Some(300 * 1024));
+        assert_eq!(anonymous_bytes("VmRSS: 1 kB"), None);
+        let stat = "anon 5\nfile 1000\nfile_mapped 7\nshmem 400\n";
+        assert_eq!(cached_bytes(stat), Some(600));
+        assert_eq!(cached_bytes("file 1000"), None);
+        if cfg!(target_os = "linux") {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a"), [1; 5_000]).unwrap();
+            let now = InMemory::now(Some(3), dir.path());
+            assert_eq!(now.cache, Some(3));
+            assert!(now.process.unwrap() > 100_000, "{now:?}");
+            if file_system(dir.path()).as_deref() == Some("tmpfs") {
+                assert_eq!(now.files, Some(5_000));
+            }
+        }
+    }
+
+    /// A thread that the measured one starts while it is counted, as an
+    /// engine does that is opened then, is not in the count.
+    #[test]
+    fn a_counter_counts_no_thread_that_the_measured_one_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let spin = |rounds: u64| (0..rounds).fold(1u64, |sum, one| std::hint::black_box(sum ^ one));
+        let Some(mut perf) =
+            thread_id().and_then(|tid| Perf::attach(tid, &dir.path().join("perf-own")))
+        else {
+            println!("`perf` counts nothing here");
+            return;
+        };
+        assert!(perf.enable());
+        std::thread::spawn(move || spin(20_000_000)).join().unwrap();
+        assert!(perf.disable());
+        let Some(counts) = perf.finish() else {
+            println!("`perf` gave no count here");
+            return;
+        };
+        // The other thread ran 20 million rounds of several each.
+        assert!(counts.instructions < 5_000_000, "{}", counts.instructions);
+    }
+
+    /// A `perf` that something ended is seen without a command, also after
+    /// its last answer, and is waited for no more.
+    #[test]
+    fn a_counter_whose_perf_was_ended_is_lost() {
+        let (Some(tid), Ok(dir)) = (thread_id(), tempfile::tempdir()) else {
+            return;
+        };
+        let Some(mut perf) = Perf::attach(tid, &dir.path().join("perf-ended")) else {
+            return;
+        };
+        assert!(perf.enable() && perf.disable() && !perf.is_lost());
+        perf.end();
+        assert!(perf.is_lost());
+        let asked = Instant::now();
+        assert!((0..100).all(|_| !perf.enable()));
+        assert!(asked.elapsed() < PERF_ACK_TIMEOUT / 2);
+    }
+
+    /// A measurement that ends in an error leaves no `perf` running.
+    #[test]
+    fn a_counter_that_is_dropped_ends_its_perf() {
+        let (Some(tid), Ok(dir)) = (thread_id(), tempfile::tempdir()) else {
+            return;
+        };
+        let files = dir.path().join("perf-dropped");
+        let Some(perf) = Perf::attach(tid, &files) else {
+            return;
+        };
+        let process = PathBuf::from(format!("/proc/{}", perf.child.id()));
+        assert!(process.exists() && files.exists());
+        drop(perf);
+        assert!(!process.exists() && !files.exists());
+    }
+
+    /// A counter leaves no thread behind: a sitting makes some hundreds.
+    #[test]
+    fn a_counter_ends_the_thread_that_reads_its_answers() {
+        let (Some(tid), Ok(dir)) = (thread_id(), tempfile::tempdir()) else {
+            return;
+        };
+        let Some(perf) = Perf::attach(tid, &dir.path().join("perf-ends")) else {
+            return;
+        };
+        let reader = perf.acks.reader.as_ref().unwrap();
+        let (sender, ended) = mpsc::channel();
+        let watched = reader.thread().id();
+        assert!(!reader.is_finished());
+        std::thread::spawn(move || {
+            let _ = perf.finish();
+            let _ = sender.send(watched);
+        });
+        assert_eq!(ended.recv_timeout(Duration::from_secs(60)), Ok(watched));
+    }
+
+    #[test]
     fn perf_counts_only_enabled_sections_where_it_works() {
         let (Some(tid), Ok(dir)) = (thread_id(), tempfile::tempdir()) else {
             return;
@@ -1193,7 +1574,7 @@ mod tests {
             sum = std::hint::black_box(sum.wrapping_add(n * n));
         }
         assert!(perf.disable());
-        let count = perf.finish().expect("perf counted");
+        let count = perf.finish().expect("perf counted").instructions;
         assert!(
             count > 1_000_000,
             "{count} instructions for a million steps"

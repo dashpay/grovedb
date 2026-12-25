@@ -50,6 +50,9 @@ fn small(scratch: std::path::PathBuf) -> Settings {
         seed: 3,
         documents: 2_000,
         owners: 10,
+        index: Default::default(),
+        read_seed: None,
+        sizes: Default::default(),
         churn: 0,
         measured_creates: 200,
         updates: 100,
@@ -62,7 +65,9 @@ fn small(scratch: std::path::PathBuf) -> Settings {
         reopens: 2,
         perf,
         scratch,
+        copies: None,
         keep: false,
+        every_ms: 0,
         engine: Default::default(),
     }
 }
@@ -1113,4 +1118,395 @@ fn a_run_of_lignindb_with_settings_splits_its_bytes() {
         "{table}"
     );
     assert!(table.contains("\nlignindb  load     segment_bytes_per_transition"));
+}
+
+/// A sitting over a kept database through the program itself: both engines
+/// serve every turn in a process of their own, write the same grove, and
+/// the table is made again from the raw turns.
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn a_sitting_takes_both_engines_in_turns() {
+    use lignin_testkit::bench::pair::{order, Sitting};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
+    let sizes = "--seed 3 --documents 1000 --owners 5 --warmup-reads 3";
+    let args =
+        |line: String| -> Vec<String> { line.split_whitespace().map(str::to_string).collect() };
+    cli::main_with(&args(format!(
+        "run --engine rocksdb --engine lignindb --keep --creates 0 --updates 0 --deletes 0 \
+         --point-reads 1 --reference-reads 1 --cold-reads 0 --checkpoints 0 --reopens 0 \
+         {sizes} --scratch {} --out {}",
+        scratch.display(),
+        dir.path().join("load.json").display(),
+    )))
+    .unwrap();
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
+        .args(args(format!(
+            "pair {sizes} --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
+             --every-ms 30 --scratch {} --out {}",
+            scratch.display(),
+            out.display()
+        )))
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let printed = String::from_utf8(ran.stdout).unwrap();
+    let sitting: Sitting = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let raw = std::fs::read_to_string(out.with_extension("turns.jsonl")).unwrap();
+    assert_eq!((sitting.turns.len(), raw.lines().count()), (16, 16));
+    for (index, turn) in sitting.turns.iter().enumerate() {
+        assert_eq!(turn.engine, sitting.engines[order(turn.group)[turn.place]]);
+        assert_eq!(turn.place, index % 4);
+        let blocks = turn.units / 20;
+        match turn.phase.as_str() {
+            "point_get" => assert_eq!((turn.unit_us.len(), turn.blocks), (4, 0)),
+            _ => {
+                assert_eq!((turn.unit_us.len() as u64, turn.blocks), (blocks, blocks));
+                assert_eq!(turn.commit_us.len() as u64, blocks);
+                assert!(turn.logged_bytes > 0 && turn.physical_bytes >= turn.logged_bytes);
+            }
+        }
+        assert!(turn.process_cpu_us > 0.0 && turn.size_bytes > 0);
+        assert_eq!(turn.late.is_some(), turn.phase != "point_get");
+    }
+    let again = cli::main_with(&args(format!("pair-table {}", out.display()))).unwrap();
+    assert!(again.contains(&printed), "{again}\n{printed}");
+    assert!(printed.contains("not resolved"), "{printed}");
+    let path = out.display();
+    let other = dir.path().join("other.json");
+    let mut again = sitting.clone();
+    again.turns[0].unit_us[0] += 1.0;
+    std::fs::write(&other, serde_json::to_string(&again).unwrap()).unwrap();
+    let line = format!(
+        "pair-table --pool --measures cycles,instructions {path} {}",
+        other.display()
+    );
+    let pooled = cli::main_with(&args(line)).unwrap();
+    assert!(
+        pooled.contains("pooled\n") && !pooled.contains("wall median"),
+        "{pooled}"
+    );
+    let line = format!("pair-table --scored size {path}").replace("size", "size-on-disk");
+    assert!(cli::main_with(&args(line)).is_err());
+    let unscored = cli::main_with(&args(format!("pair-table --scored none {path}"))).unwrap();
+    assert!(
+        unscored.contains("not scored") && !unscored.contains("not resolved"),
+        "{unscored}"
+    );
+    for (line, message) in [
+        (
+            format!("pair-table --measures speed {path}"),
+            "no measure \"speed\"",
+        ),
+        (
+            "pair-table --measures".to_string(),
+            "--measures needs a value",
+        ),
+        (
+            format!("pair-table --pool {path} {path}"),
+            "a sitting is pooled with another, and not with itself",
+        ),
+    ] {
+        assert_eq!(
+            cli::main_with(&args(line)).unwrap_err().to_string(),
+            message
+        );
+    }
+    assert!(
+        !scratch.join("rocksdb-writes").exists(),
+        "each copy is removed"
+    );
+}
+
+/// Ages a small kept state with either index on both engines and sits reads
+/// over it that step through the files in RocksDB's level 0. The reads ask
+/// for what lives after the steps, which the check of the answers holds
+/// both engines to.
+#[cfg(grovedb_engine_seam)]
+fn an_aged_state_is_read_at_every_count_of_files(index: &str, phase: &str) {
+    use lignin_testkit::bench::pair::Sitting;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
+    let args =
+        |line: String| -> Vec<String> { line.split_whitespace().map(str::to_string).collect() };
+    let state = format!(
+        "--seed 3 --documents 1000 --owners 5 --index {index} --scratch {}",
+        scratch.display()
+    );
+    cli::main_with(&args(format!(
+        "run --engine rocksdb --engine lignindb --keep --creates 0 --updates 0 --deletes 0 \
+         --point-reads 1 --reference-reads 1 --warmup-reads 3 --cold-reads 0 --checkpoints 0 \
+         --reopens 0 {state} --out {}",
+        dir.path().join("load.json").display(),
+    )))
+    .unwrap();
+    // In two parts, the second of which goes on from the note of the first.
+    let age = |steps: u64| {
+        let line = format!("age --engine rocksdb --engine lignindb --steps {steps} {state}");
+        let said = cli::main_with(&args(line)).unwrap();
+        let roots: Vec<String> = (said.lines())
+            .map(|line| line.split("root hash ").nth(1).unwrap()[..64].to_string())
+            .collect();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0], roots[1], "{said}");
+        said
+    };
+    age(150);
+    let said = age(250);
+    assert!(
+        said.contains("rocksdb: 400 steps since the load, 1000 documents live"),
+        "{said}"
+    );
+    assert!(said.contains("files by level ["), "{said}");
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
+        .args(args(format!(
+            "pair {state} --warmup-reads 3 --between 40 --rewarm 3 --plan {phase}:2:5 \
+             --plan step:40:1 --out {}",
+            out.display()
+        )))
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let sitting: Sitting = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let files: Vec<u64> = (sitting.turns.iter())
+        .filter(|turn| turn.engine == "rocksdb" && turn.place < 2 && turn.phase == phase)
+        .map(|turn| turn.levels.as_ref().unwrap()[0])
+        .collect();
+    assert_eq!(files.len(), 5);
+    // The steps are written on from where the reads left the state, and the
+    // two engines end on one root.
+    let steps: Vec<_> = (sitting.turns.iter())
+        .filter(|turn| turn.phase == "step")
+        .collect();
+    assert_eq!(steps.len(), 4);
+    for turn in steps {
+        assert_eq!((turn.units, turn.blocks), (40, 2));
+        assert!(turn.logged_bytes > 0 && turn.physical_bytes >= turn.logged_bytes);
+    }
+    assert!(
+        files.windows(2).all(|two| two[1] == (two[0] + 1) % 4),
+        "{files:?}"
+    );
+    let printed = String::from_utf8(ran.stdout).unwrap();
+    assert!(
+        printed.contains("files in level 0 of rocksdb: {0, 1, 2, 3}"),
+        "{printed}"
+    );
+    assert!(printed.contains("wall median"), "{printed}");
+    // A database that an ageing left in its middle is not read.
+    std::fs::write(scratch.join("rocksdb.aged"), "aging from 400 by 20\n").unwrap();
+    let again = args(format!(
+        "reads --engine rocksdb --creates 0 --updates 0 --deletes 0 {state}"
+    ));
+    let refused = cli::main_with(&again).unwrap_err().to_string();
+    assert!(refused.contains("in the middle of an ageing"), "{refused}");
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn an_aged_state_by_owner_is_read_at_every_count_of_files() {
+    an_aged_state_is_read_at_every_count_of_files("owner", "owner_query");
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn an_aged_state_by_time_is_read_at_every_count_of_files() {
+    an_aged_state_is_read_at_every_count_of_files("owner-created", "dated_query");
+}
+
+/// Loads a small state with the index `index` on both engines and sits
+/// `phases` over it, two reads a turn. What a refused sitting said is the
+/// error.
+#[cfg(grovedb_engine_seam)]
+fn sitting_of_queries(
+    index: &str,
+    phases: &[&str],
+) -> Result<lignin_testkit::bench::pair::Sitting, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
+    let args =
+        |line: String| -> Vec<String> { line.split_whitespace().map(str::to_string).collect() };
+    let sizes = format!(
+        "--seed 3 --documents 1000 --owners 5 --warmup-reads 3 --index {index} --scratch {}",
+        scratch.display()
+    );
+    cli::main_with(&args(format!(
+        "run --engine rocksdb --engine lignindb --keep --creates 0 --updates 0 --deletes 0 \
+         --point-reads 1 --reference-reads 1 --cold-reads 1 --checkpoints 0 --reopens 0 \
+         {sizes} --out {}",
+        dir.path().join("load.json").display(),
+    )))
+    .unwrap();
+    let plan: String = (phases.iter())
+        .map(|phase| format!(" --plan {phase}:2:1"))
+        .collect();
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
+        .args(args(format!(
+            "pair {sizes} --read-seed 9 {plan} --plan create:20:1 --out {}",
+            out.display()
+        )))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    if !ran.status.success() {
+        return Err(said.into_owned());
+    }
+    Ok(serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap())
+}
+
+/// A turn of cold reads has the bytes of each read, and its openings apart.
+/// Where a file dropped from the page cache is not read from storage again,
+/// as in a file system in memory, the sitting is refused.
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn a_cold_read_is_made_on_a_database_just_opened() {
+    use lignin_testkit::bench::ColdMethod;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sat = sitting_of_queries("owner", &["cold_document_query", "cold_owner_proof"]);
+    if ColdMethod::detect(dir.path()) == ColdMethod::Reopen {
+        let refused = sat.unwrap_err();
+        assert!(refused.contains("no read is cold there"), "{refused}");
+        return;
+    }
+    let sitting = sat.unwrap();
+    assert_eq!(sitting.answers.len(), 2);
+    let cold = (sitting.turns.iter()).filter(|turn| turn.phase.starts_with("cold_"));
+    assert_eq!(cold.clone().count(), 8);
+    for turn in cold {
+        let of = turn.cold.as_ref().unwrap();
+        assert_eq!((turn.unit_us.len(), of.open_us.len()), (2, 2));
+        assert_eq!(of.read_bytes.len(), 2);
+        assert!(of.open_bytes > 0, "{turn:?}");
+        let own: u64 = of.read_bytes.iter().sum();
+        assert!(turn.reads.process_bytes.unwrap() >= own, "{turn:?}");
+        assert_eq!(turn.page_reads.is_some(), turn.engine == "lignindb");
+    }
+    let written = (sitting.turns.iter()).filter(|turn| turn.phase == "create");
+    assert!(written.clone().all(|turn| turn.cold.is_none()));
+    assert_eq!(written.count(), 4);
+    let table = lignin_testkit::bench::pair::table(&sitting);
+    assert!(table.contains("not scored: an opening took"), "{table}");
+    assert!(table.contains(" bytes read "), "{table}");
+}
+
+/// Both engines answered every kind of read of `phases` alike, and each
+/// kind found what it asks for.
+#[cfg(grovedb_engine_seam)]
+fn answered(sitting: &lignin_testkit::bench::pair::Sitting, phases: &[&str]) {
+    let named: Vec<&str> = (sitting.answers.iter())
+        .map(|(phase, _)| phase.as_str())
+        .collect();
+    assert_eq!(named, phases);
+    for (phase, answers) in &sitting.answers {
+        let least = match phase.split('_').next().unwrap() {
+            "point" | "document" => 16,
+            "absent" => 0,
+            // A range that begins at one of the last ids finds fewer.
+            "range" => 800,
+            _ => 1_600,
+        };
+        assert_eq!(answers.reads, 16);
+        assert!(answers.results >= least, "{phase}: {answers:?}");
+        assert!(answers.results <= least * 2, "{phase}: {answers:?}");
+        assert!(answers.proof_bytes > 0);
+        let turns = sitting.turns.iter().filter(|turn| turn.phase == *phase);
+        assert!(turns.clone().all(|turn| turn.unit_us.len() == 2));
+        assert_eq!(turns.count(), 4);
+    }
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn both_engines_answer_reads_of_one_document_alike() {
+    let phases = [
+        "point_get",
+        "point_query_proof",
+        "document_query",
+        "document_proof",
+        "absent_query",
+        "absent_proof",
+    ];
+    answered(&sitting_of_queries("owner", &phases).unwrap(), &phases);
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn both_engines_answer_queries_for_many_ids_alike() {
+    let phases = ["keys_query", "keys_proof", "range_query", "range_proof"];
+    answered(&sitting_of_queries("owner", &phases).unwrap(), &phases);
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn both_engines_answer_queries_through_the_owners_index_alike() {
+    let phases = ["references_proof", "owner_query", "owner_proof"];
+    answered(&sitting_of_queries("owner", &phases).unwrap(), &phases);
+}
+
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn both_engines_answer_queries_through_an_index_by_time_alike() {
+    let phases = [
+        "document_query",
+        "references_proof",
+        "dated_query",
+        "dated_proof",
+    ];
+    answered(
+        &sitting_of_queries("owner-created", &phases).unwrap(),
+        &phases,
+    );
+}
+
+/// Beside the reads of a turn a writer commits its blocks at the pace, and
+/// the turn has the times of both. The creates are the stream's next, so a
+/// write phase goes on behind them.
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn reads_are_made_while_blocks_are_committed_beside_them() {
+    let sitting = sitting_of_queries("owner-created", &["beside_dated_query"]).unwrap();
+    let beside = (sitting.turns.iter()).filter(|turn| turn.phase == "beside_dated_query");
+    assert_eq!(beside.clone().count(), 4);
+    for turn in beside {
+        let of = turn.beside.as_ref().unwrap();
+        assert_eq!(
+            (turn.blocks, of.block_us.len(), turn.commit_us.len()),
+            (2, 2, 2)
+        );
+        assert!(turn.units >= 2 && !turn.unit_us.is_empty(), "{turn:?}");
+        assert!(turn.unit_us.is_sorted() && turn.logged_bytes > 0);
+        assert!(of.reading_us >= 480_000.0, "{turn:?}");
+        assert!(of.process_cpu_us > 0.0 && turn.late.unwrap() <= 1);
+        // The second block is due 250 ms behind the first: it is late only
+        // where the first took about that long, however long the reads go on.
+        if of.block_us[0] < 150_000.0 {
+            assert_eq!(turn.late, Some(0), "{turn:?}");
+        }
+        for (block, commit) in of.block_us.iter().zip(&turn.commit_us) {
+            assert!(block > commit, "{turn:?}");
+        }
+    }
+    let table = lignin_testkit::bench::pair::table(&sitting);
+    for part in [
+        "beside commits: ",
+        " wall 99th percentile ",
+        " commit wall median ",
+    ] {
+        assert!(table.contains(part), "{table}");
+    }
+    assert!(
+        !table.contains("beside_dated_query CPU of every thread"),
+        "{table}"
+    );
 }

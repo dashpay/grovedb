@@ -12,7 +12,7 @@
 //!
 //! The background work counts as idle once a turn of write-back that
 //! began after the wait did has ended, no value waits for its place, and
-//! five readings in a row, each a fifth of the quiet time after the one
+//! fifty readings in a row, each a fiftieth of the quiet time after the one
 //! before, found no turn of write-back under way and the same counts of
 //! what write-back, the cleaner and the reclaimer have written, moved
 //! and given back. The quiet time is a second, or three idle times of
@@ -139,6 +139,7 @@ use lignindb::{db::DbStats, Options};
 
 use super::{
     engine::{Block, Counters, Detail, Engine, EngineSettings, Space},
+    machine::CpuClocks,
     BenchError,
 };
 use crate::workload::{apply, Op, Outcome, TransactionOp};
@@ -148,6 +149,8 @@ use crate::workload::{apply, Op, Outcome, TransactionOp};
 pub struct LigninDbEngine {
     db: GroveDb<LigninEngine>,
     dir: PathBuf,
+    /// The bytes of the pool.
+    cache_size: usize,
     pace: Pace,
     /// How long the background work must have done nothing to be idle.
     quiet: Duration,
@@ -215,7 +218,7 @@ pub const GAUGE_IDS: [&str; 4] = [
 const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Readings of the stats, evenly spaced over the quiet time, that must all
 /// find nothing waiting and nothing done since the reading before.
-const IDLE_POLLS: u32 = 5;
+const IDLE_POLLS: u32 = 50;
 /// The shortest quiet time.
 const QUIET: Duration = Duration::from_secs(1);
 /// How long a paced commit sleeps between two looks at write-back.
@@ -392,7 +395,10 @@ impl Tuning {
 /// What of the stats moves while the background work has something to
 /// do: whether a turn of write-back is under way, the values that wait
 /// for their place, and everything that write-back, the cleaner and the
-/// reclaimer have written, moved and given back.
+/// reclaimer have written, moved and given back. How often the reclaimer
+/// found a page that the latest commit wrote is not in it: it frees such a
+/// page after the next commit, and until then it looks again and again and
+/// does nothing. What else held a page back passes without a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Background {
     waiting: (bool, usize),
@@ -426,12 +432,20 @@ impl Background {
                 cleaner.value_files_closed,
                 cleaner.value_files_dropped,
             ],
-            reclaimed: (stats.reclaimed, stats.ids_released),
+            reclaimed: (work_of(stats.reclaimed), stats.ids_released),
         }
     }
 
     fn waits(&self) -> bool {
         self.waiting != (false, 0)
+    }
+}
+
+/// What of `reclaimed` was work.
+fn work_of(reclaimed: lignindb::db::ReclaimStats) -> lignindb::db::ReclaimStats {
+    lignindb::db::ReclaimStats {
+        blocked_by_newborn: 0,
+        ..reclaimed
     }
 }
 
@@ -616,6 +630,7 @@ impl LigninDbEngine {
         Ok(LigninDbEngine {
             db: GroveDb::from_engine(engine),
             dir: dir.to_path_buf(),
+            cache_size: tuning.options.cache_size,
             pace: tuning.pace,
             quiet: tuning.quiet(),
             read: None,
@@ -693,6 +708,16 @@ impl Engine for LigninDbEngine {
         Ok(cost)
     }
 
+    fn query(
+        &self,
+        query: &PathQuery,
+        grove_version: &GroveVersion,
+    ) -> Result<(Vec<Vec<u8>>, OperationCost), BenchError> {
+        let CostContext { value, cost } =
+            (self.db).query_item_value(query, false, true, true, None, grove_version);
+        Ok((value?.0, cost))
+    }
+
     fn prove(
         &self,
         query: &PathQuery,
@@ -714,14 +739,20 @@ impl Engine for LigninDbEngine {
         Ok(self.db.flush()?)
     }
 
-    fn wait_for_background(&mut self) -> Result<(), BenchError> {
+    fn cache_capacity(&mut self) -> Result<Option<u64>, BenchError> {
+        Ok(Some(self.cache_size as u64))
+    }
+
+    fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError> {
         let deadline = Instant::now() + BACKGROUND_TIMEOUT;
         // A turn of write-back first, so that what the last commit left
         // to do is not taken for nothing to do before a loop has seen it.
         self.wait_for_write_back(deadline)?;
+        let mut ended = CpuClocks::now();
         let first = self.stats();
         no_failure(&first)?;
         let mut last = Background::of(&first);
+        let mut moved = None;
         let mut idle_polls = 0;
         // A reading counts for the quiet time only after a whole interval,
         // so the wait ends where the bound leaves no room for one.
@@ -729,7 +760,8 @@ impl Engine for LigninDbEngine {
         while idle_polls < IDLE_POLLS {
             if deadline.saturating_duration_since(Instant::now()) < interval {
                 return Err(BenchError::Check(format!(
-                    "LigninDB's background work did not go idle in {BACKGROUND_TIMEOUT:?}"
+                    "LigninDB's background work did not go idle in {BACKGROUND_TIMEOUT:?}; what \
+                     moved last: {moved:?}"
                 )));
             }
             std::thread::sleep(interval);
@@ -739,11 +771,13 @@ impl Engine for LigninDbEngine {
             idle_polls = if !now.waits() && now == last {
                 idle_polls + 1
             } else {
+                ended = CpuClocks::now();
+                moved = Some((last, now));
                 0
             };
             last = now;
         }
-        Ok(())
+        Ok(ended)
     }
 
     fn counters(&mut self) -> Result<Counters, BenchError> {
@@ -844,6 +878,27 @@ mod tests {
             key: key.to_vec(),
             element,
         })
+    }
+
+    /// A page that waits for the next commit is looked at again and again,
+    /// which is no work: the wait for the background work ends. A page that
+    /// anything else held back is one the reclaimer can still free.
+    #[test]
+    fn a_page_that_waits_for_the_next_commit_is_no_work() {
+        let before = lignindb::db::ReclaimStats {
+            waiting: 1,
+            ..Default::default()
+        };
+        let stands_still = |change: fn(&mut lignindb::db::ReclaimStats)| {
+            let mut stats = before;
+            change(&mut stats);
+            work_of(stats) == work_of(before)
+        };
+        assert!(stands_still(|stats| stats.blocked_by_newborn += 1));
+        assert!(!stands_still(|stats| stats.blocked_by_copies += 1));
+        assert!(!stands_still(|stats| stats.blocked_by_contention += 1));
+        assert!(!stands_still(|stats| stats.merks += 1));
+        assert!(!stands_still(|stats| stats.waiting += 1));
     }
 
     #[test]

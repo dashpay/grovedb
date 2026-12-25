@@ -79,6 +79,7 @@
 //! events and show what it printed ([`machine::MORE_EVENTS`]); nothing of
 //! them goes into a report.
 
+pub mod age;
 pub mod batches;
 pub mod cli;
 pub mod engine;
@@ -86,6 +87,10 @@ pub mod latency;
 #[cfg(grovedb_engine_seam)]
 pub mod lignindb;
 pub mod machine;
+pub mod pair;
+pub mod queries;
+pub mod reading;
+pub mod repeats;
 pub mod report;
 pub mod rocksdb;
 pub mod run;
@@ -268,6 +273,30 @@ pub fn writes(options: &RunOptions) -> Result<Report, BenchError> {
     on_the_benchmark_thread(options, Rows::Writes)
 }
 
+/// Ages the databases that a run with `keep` left in the scratch directory by
+/// `steps` steps more ([`mod@age`]), those of every engine of `options`, and
+/// says what each was left as.
+pub fn age(options: &RunOptions, steps: u64) -> Result<String, BenchError> {
+    options.check_engine_settings()?;
+    let options = options.clone();
+    std::thread::Builder::new()
+        .name("lignin-bench".to_string())
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            let (settings, version) = (&options.settings, options.grove_version);
+            (options.engines.iter())
+                .map(|engine| match engine {
+                    EngineChoice::RocksDb => age::age::<RocksDbEngine>(settings, steps, version),
+                    #[cfg(grovedb_engine_seam)]
+                    EngineChoice::LigninDb => age::age::<LigninDbEngine>(settings, steps, version),
+                })
+                .collect()
+        })
+        .map_err(|error| BenchError::io("starting the benchmark thread", error))?
+        .join()
+        .map_err(|_| BenchError::Check("the benchmark thread panicked".to_string()))?
+}
+
 /// Which rows a call measures.
 #[derive(Clone, Copy)]
 enum Rows {
@@ -340,6 +369,16 @@ fn counts_instructions(
     }
 }
 
+/// Refuses settings that ask for counts where `perf` gives none.
+fn perf_counts_for(settings: &Settings) -> Result<(), BenchError> {
+    let more = settings.perf.then(machine::more_events).flatten();
+    std::fs::create_dir_all(&settings.scratch)
+        .map_err(|error| BenchError::io("creating the scratch directory", error))?;
+    counts_instructions(settings.perf, more.as_deref(), || {
+        machine::Perf::works(&settings.scratch)
+    })
+}
+
 fn run_here(options: &RunOptions, rows: Rows) -> Result<Report, BenchError> {
     options.settings.check()?;
     // A measurement of the warm reads alone writes nothing, reads nothing
@@ -371,10 +410,7 @@ fn run_here(options: &RunOptions, rows: Rows) -> Result<Report, BenchError> {
         Rows::WarmReads => &warm_only,
         Rows::Writes => &writes_only,
     };
-    let more = settings.perf.then(machine::more_events).flatten();
-    counts_instructions(settings.perf, more.as_deref(), || {
-        machine::Perf::works(&settings.scratch)
-    })?;
+    perf_counts_for(settings)?;
     let cold_method = match rows {
         Rows::All => ColdMethod::detect(&settings.scratch),
         Rows::WarmReads | Rows::Writes => ColdMethod::Reopen,

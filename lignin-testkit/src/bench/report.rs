@@ -55,6 +55,16 @@ pub struct WorkloadSpec {
     pub owners: u64,
     /// Bytes of a document body.
     pub document_size: u32,
+    /// Whether the bodies are of a mix of sizes
+    /// ([`crate::workload::drive::Sizes::Mixed`]), of which
+    /// `document_size` says nothing. A report from before the mix has none.
+    #[serde(default)]
+    pub mixed_sizes: bool,
+    /// Whether the index is that of the owner and the time of creation
+    /// ([`crate::workload::drive::Index::OwnerCreated`]). A report from
+    /// before that index has none.
+    #[serde(default)]
+    pub index_by_time: bool,
     /// State transitions per block.
     pub transitions_per_block: u32,
     /// Documents created after the load as the phase `churn`, before the
@@ -95,6 +105,10 @@ pub struct Method {
     /// from before there were settings.
     #[serde(default)]
     pub engine_settings: Vec<String>,
+    /// The time from the start of a block of a write phase to that of the
+    /// next, in milliseconds, the same for every engine. 0 is back to back.
+    #[serde(default)]
+    pub every_ms: u32,
 }
 
 /// What one engine measured.
@@ -238,6 +252,11 @@ pub struct Row {
     pub summary: Option<Summary>,
     /// User-space instructions per sample, where `perf` counted them.
     pub instructions_per_sample: Option<f64>,
+    /// Cycles per sample, the thread's own and the kernel's for it, where
+    /// `perf` was asked for `cycles:u` and `cycles:k` and counted both. A
+    /// report from before the field has none.
+    #[serde(default)]
+    pub cycles_per_sample: Option<f64>,
     /// Thread CPU time per sample in the row's unit, where the system
     /// reports it.
     pub cpu_per_sample: Option<f64>,
@@ -647,6 +666,7 @@ pub(crate) mod tests {
             samples: vec![value],
             summary: Summary::of(&[value]),
             instructions_per_sample: None,
+            cycles_per_sample: None,
             cpu_per_sample: None,
             storage_read_bytes_per_sample: None,
             recorded: recorded(id, phase),
@@ -683,6 +703,8 @@ pub(crate) mod tests {
                 documents: 1,
                 owners: 1,
                 document_size: 1,
+                mixed_sizes: false,
+                index_by_time: false,
                 transitions_per_block: 1,
                 churn: 0,
                 measured_creates: 0,
@@ -700,6 +722,7 @@ pub(crate) mod tests {
                 perf_instructions: false,
                 thread_cpu_time: false,
                 engine_settings: Vec::new(),
+                every_ms: 0,
             },
             engines,
         }

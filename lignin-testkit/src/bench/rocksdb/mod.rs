@@ -44,6 +44,7 @@ use self::{
 };
 use super::{
     engine::{Block, Counters, Engine, NodeAnatomy},
+    machine::CpuClocks,
     BenchError,
 };
 use crate::workload::{apply, Op, Outcome, TransactionOp};
@@ -65,8 +66,8 @@ pub struct RocksDbEngine {
 const BACKGROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 /// Polls of the info log, this far apart, that must all find no flush or
 /// compaction running: a finished job can start the next one.
-const IDLE_POLLS: u32 = 5;
-const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+const IDLE_POLLS: u32 = 50;
+const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The length of a subtree prefix at the front of every node record's key.
 const PREFIX_LEN: usize = 32;
@@ -271,6 +272,16 @@ impl Engine for RocksDbEngine {
         Ok(cost)
     }
 
+    fn query(
+        &self,
+        query: &PathQuery,
+        grove_version: &GroveVersion,
+    ) -> Result<(Vec<Vec<u8>>, OperationCost), BenchError> {
+        let CostContext { value, cost } =
+            (self.db).query_item_value(query, false, true, true, None, grove_version);
+        Ok((value?.0, cost))
+    }
+
     fn prove(
         &self,
         query: &PathQuery,
@@ -292,9 +303,41 @@ impl Engine for RocksDbEngine {
         Ok(self.db.flush()?)
     }
 
-    fn wait_for_background(&mut self) -> Result<(), BenchError> {
+    fn cache_capacity(&mut self) -> Result<Option<u64>, BenchError> {
+        self.read_info_log()?;
+        Ok(self.info_log.block_cache())
+    }
+
+    fn levels(&mut self) -> Result<Option<Vec<u64>>, BenchError> {
+        self.read_info_log()?;
+        if let Some(levels) = self.info_log.levels() {
+            return Ok(Some(levels.to_vec()));
+        }
+        // Nothing was flushed since the database was opened, which put the
+        // log of the last opening aside.
+        let mut logs: Vec<PathBuf> = (std::fs::read_dir(&self.dir))
+            .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect())
+            .map_err(|error| BenchError::io("listing the database", error))?;
+        logs.retain(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("LOG.old.")
+        });
+        logs.sort();
+        for path in logs.iter().rev() {
+            let mut tail = InfoLogTail::default();
+            tail.read(&read_from(path, 0)?, &mut EventTotals::default());
+            if let Some(levels) = tail.levels() {
+                return Ok(Some(levels.to_vec()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn wait_for_background(&mut self) -> Result<CpuClocks, BenchError> {
         let deadline = std::time::Instant::now() + BACKGROUND_TIMEOUT;
-        let mut idle_polls = 0;
+        self.read_info_log()?;
+        let mut ended = CpuClocks::now();
+        let (mut last, mut idle_polls) = (self.events, 0);
         while idle_polls < IDLE_POLLS {
             if std::time::Instant::now() > deadline {
                 return Err(BenchError::Check(format!(
@@ -303,13 +346,17 @@ impl Engine for RocksDbEngine {
             }
             std::thread::sleep(IDLE_POLL_INTERVAL);
             self.read_info_log()?;
-            idle_polls = if self.events.idle() {
+            // A job that ended since the last look, or began and ended, was
+            // work up to now.
+            idle_polls = if self.events.idle() && self.events == last {
                 idle_polls + 1
             } else {
+                ended = CpuClocks::now();
                 0
             };
+            last = self.events;
         }
-        Ok(())
+        Ok(ended)
     }
 
     fn counters(&mut self) -> Result<Counters, BenchError> {
