@@ -41,6 +41,14 @@
 //! in the order of the rows and no further than the first that fails,
 //! with the cost up to there, through each of the five functions, on
 //! every grove version.
+//!
+//! A fifth asks a key, as an item and as the last of a subquery path, at
+//! a record that holds no element: the error names the path of the Merk,
+//! and the text is that of Merk's path.
+//!
+//! A sixth follows a row whose reference leads under a tree that keeps
+//! flat records: the read of the loop in the view that the engine keeps
+//! for it is passed on, and the loop makes it through Merk.
 
 use std::collections::BTreeMap;
 
@@ -1109,5 +1117,225 @@ fn a_range_longer_than_its_first_pass_is_read_as_through_merk() {
             counts.queries - before.queries,
             counts.passed,
         );
+    }
+}
+
+/// A key, as an item of a query and as the last of a subquery path, at a
+/// record that holds no element: an item cut short, which no write of
+/// `GroveDb` leaves. The read ends in the error of the element, and the
+/// error names the path of the Merk. The reader makes that text only
+/// where a read fails, so it is held here: each way of a query answers as
+/// with the reader off, with the text and the cost, with no transaction
+/// and in a write transaction, on every grove version. The reader passes
+/// none of them on, and the text holds the path as Merk's path prints it.
+#[test]
+fn a_key_at_a_record_that_holds_no_element_ends_in_the_error_of_merks_path_with_its_path() {
+    use grovedb_merk::{Op, TreeFeatureType};
+
+    // A segment that prints as hexadecimal digits, after one that prints
+    // as it is.
+    const SUB: &[u8] = &[0x00, 0xff];
+    const NAMED: &str = "path is tree/0x00ff";
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        let (_dir, db) = super::a_small_grove(v);
+        let at: &[&[u8]] = &[b"tree"];
+        let below: &[&[u8]] = &[b"tree", SUB];
+        (db.insert(at, SUB, Element::empty_tree(), None, None, v)
+            .unwrap())
+        .expect("a tree");
+        let item = Element::new_item(b"an item".to_vec());
+        (db.insert(below, b"key", item.clone(), None, None, v)
+            .unwrap())
+        .expect("an item");
+        {
+            let mut cut_short = item.serialize(v).expect("the bytes of an item");
+            cut_short.truncate(cut_short.len() / 2);
+            let transaction = db.start_transaction();
+            let batch = <super::super::LigninEngine as Engine>::Batch::default();
+            {
+                let mut merk = db
+                    .open_transactional_merk_at_path(below.into(), &transaction, Some(&batch), v)
+                    .unwrap()
+                    .expect("the Merk of the tree");
+                let put = Op::Put(cut_short, TreeFeatureType::BasicMerkNode);
+                (merk.apply::<_, Vec<u8>>(&[(b"key".to_vec(), put)], &[], None, v))
+                    .unwrap()
+                    .expect("a change of the Merk");
+            }
+            (db.db.apply_batch(batch, &transaction).unwrap()).expect("the batch is applied");
+            (db.commit_transaction(transaction).unwrap()).expect("a commit");
+        }
+        // A close of LigninDB in a debug build checks the hashes of every
+        // Merk in use, and would find the record.
+        db.engine().database().unchecked_at_close();
+        let mut an_item = Query::new();
+        an_item.insert_key(b"key".to_vec());
+        let an_item = PathQuery::new(
+            vec![b"tree".to_vec(), SUB.to_vec()],
+            SizedQuery::new(an_item, None, None),
+        );
+        let mut the_last_of_a_path = Query::new();
+        the_last_of_a_path.insert_key(SUB.to_vec());
+        the_last_of_a_path.set_subquery_path(vec![b"key".to_vec()]);
+        let the_last_of_a_path = PathQuery::new(
+            vec![b"tree".to_vec()],
+            SizedQuery::new(the_last_of_a_path, None, None),
+        );
+
+        let engine = db.engine();
+        let mut random = Random(0x0e77_5407 + number as u64);
+        let mut had = Had::default();
+        for (asked, path_query) in [("an item", &an_item), ("a path", &the_last_of_a_path)] {
+            for in_a_writer in [false, true] {
+                let writer = in_a_writer.then(|| db.start_transaction());
+                let transaction = writer.as_ref();
+                let stage = format!(
+                    "{asked}, in a write transaction: {in_a_writer}, grove version {}",
+                    number + 1
+                );
+                let before = engine.reader_counts();
+                for _ in 0..4 {
+                    let with = options(&mut random);
+                    same(
+                        &db,
+                        path_query,
+                        with,
+                        &mut random,
+                        transaction,
+                        v,
+                        &stage,
+                        &mut had,
+                    );
+                }
+                let after = engine.reader_counts();
+                assert_eq!(after.passed_on(), before.passed_on(), "{stage}: {after:?}");
+                // Seven ways, four times.
+                assert!(
+                    after.queries - before.queries >= 28,
+                    "{stage}: {after:?} after {before:?}"
+                );
+                let elements = QueryResultType::QueryElementResultType;
+                let seen = |on: bool| {
+                    engine.read_with_the_reader(on);
+                    let got = db.query_raw(path_query, true, true, true, elements, transaction, v);
+                    engine.read_with_the_reader(false);
+                    (format!("{:?}", got.value), got.cost)
+                };
+                let through_merk = seen(false);
+                let through_the_reader = seen(true);
+                assert_eq!(through_the_reader, through_merk, "{stage}");
+                let text = &through_the_reader.0;
+                assert!(
+                    text.starts_with("Err(") && text.contains(NAMED),
+                    "{stage}: {text}"
+                );
+                println!("{stage}: {text}");
+            }
+        }
+        let errors: usize = had.errors.values().sum();
+        assert_eq!(errors, had.queries, "{:?}", had.errors);
+    }
+}
+
+/// A row whose reference leads under a tree that keeps flat records,
+/// where a tree with an item stood when the reference was put. A
+/// function that follows rows reads in the view which the engine keeps
+/// for its loop, and the reader passes that read on by its rule: the
+/// loop then makes the read on its own way through Merk. Each of the five
+/// functions answers as with the reader off, with the cost, with and
+/// without the cache, on every grove version. The reader answered the
+/// query of each and passed on one read, by that rule. Asked of the view
+/// that the engine keeps for a snapshot, the read is passed on as well.
+#[test]
+fn a_row_whose_reference_leads_under_a_tree_of_flat_records_is_followed_as_through_merk() {
+    let flat = FLAT_RECORDS.0;
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        let (_dir, db) = super::a_small_grove(v);
+        let put = |path: &[&[u8]], key: &[u8], element: Element| {
+            (db.insert(path, key, element, None, None, v).unwrap()).expect("an element is put");
+        };
+        let root: &[&[u8]] = &[];
+        put(root, b"spot", Element::empty_tree());
+        put(&[b"spot"], b"key", Element::new_item(b"an item".to_vec()));
+        let to = vec![b"spot".to_vec(), b"key".to_vec()];
+        let to = ReferencePathType::AbsolutePathReference(to);
+        put(&[b"tree"], b"row", Element::new_reference(to));
+        (db.delete(&[b"spot".as_slice()], b"key", None, None, v)
+            .unwrap())
+        .expect("the item is deleted");
+        (db.delete(root, b"spot", None, None, v).unwrap()).expect("the tree is deleted");
+        put(root, b"spot", Element::empty_mmr_tree());
+
+        let mut row = Query::new();
+        row.insert_key(b"row".to_vec());
+        let path_query = PathQuery::new(vec![b"tree".to_vec()], SizedQuery::new(row, None, None));
+        let engine = db.engine();
+        let passed = |counts: &ReaderCounts| counts.passed.get(flat).copied().unwrap_or(0);
+        {
+            engine.read_with_the_reader(true);
+            let snapshot = engine.start_snapshot_read_transaction();
+            let view = engine.kept_view(&snapshot).expect("a view is kept");
+            let mut reads = view.reads(v);
+            let before = engine.reader_counts();
+            let read = reads.read_element(&[b"spot".to_vec()], b"key", true);
+            let after = engine.reader_counts();
+            engine.read_with_the_reader(false);
+            assert!(read.is_none(), "grove version {}", number + 1);
+            assert_eq!(passed(&after) - passed(&before), 1, "{after:?}");
+            assert_eq!(after.served, before.served, "{after:?}");
+        }
+        for (function, name) in FOLLOWING.into_iter().enumerate() {
+            for allow_cache in [true, false] {
+                let elements = QueryResultType::QueryElementResultType;
+                let seen = |on: bool| {
+                    engine.read_with_the_reader(on);
+                    let seen = followed(
+                        &db,
+                        function,
+                        &path_query,
+                        allow_cache,
+                        true,
+                        true,
+                        elements,
+                        None,
+                        v,
+                    );
+                    engine.read_with_the_reader(false);
+                    seen
+                };
+                let stage = format!(
+                    "{name}, with the cache: {allow_cache}, grove version {}",
+                    number + 1
+                );
+                let through_merk = seen(false);
+                let before = engine.reader_counts();
+                let through_the_reader = seen(true);
+                let after = engine.reader_counts();
+                assert_eq!(through_the_reader, through_merk, "{stage}");
+                assert!(
+                    through_merk.0.starts_with("Err("),
+                    "{stage}: {}",
+                    through_merk.0
+                );
+                assert_eq!(
+                    after.queries - before.queries,
+                    1,
+                    "{stage}: {after:?} after {before:?}"
+                );
+                assert_eq!(
+                    passed(&after) - passed(&before),
+                    1,
+                    "{stage}: {after:?} after {before:?}"
+                );
+                assert_eq!(
+                    after.passed_on() - before.passed_on(),
+                    1,
+                    "{stage}: {after:?} after {before:?}"
+                );
+                if allow_cache {
+                    println!("{stage}: {}", through_merk.0);
+                }
+            }
+        }
     }
 }
