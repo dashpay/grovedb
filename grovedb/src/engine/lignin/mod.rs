@@ -228,6 +228,8 @@ impl LigninEngine {
         let mut engine = Self::open_with(path, options)?;
         let session = engine.db.keep_nothing();
         let session = session.map_err(|error| failed(&error.to_string()))?;
+        // The Merk at the root of a grove is the base Merk of the store.
+        let session = session.with_base(lignindb::txn::Subtree::new(ROOT));
         engine.unkept = Some((session, lignin_tree::node::Lease::take()));
         Ok(engine)
     }
