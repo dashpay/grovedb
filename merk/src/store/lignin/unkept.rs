@@ -143,6 +143,15 @@ impl Base for Pages<'_, '_> {
         let entry = self.0.entered(subtree.as_bytes());
         entry.map_err(|error| error.to_string())
     }
+
+    fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
+        let below = self.0.entered_below(subtree.as_bytes());
+        let below = below.map_err(|error| error.to_string())?;
+        Ok(below
+            .into_iter()
+            .map(|(prefix, entry)| (Subtree::new(prefix), entry))
+            .collect())
+    }
 }
 
 /// A transaction of the writer that keeps nothing, over the snapshot

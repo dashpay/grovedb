@@ -129,7 +129,14 @@ impl Txn<'_> {
             wrote,
             under,
             places,
+            moved,
         } = self.reading(pages, subtree, asked, key)?;
+        // A transaction that a commit has met does not answer for what
+        // a move of it decides (`transactions.md` MV7).
+        if moved {
+            let refused = crate::txn::BatchError::MovedByKey { subtree };
+            return Err(WriterError::Batch(refused).into());
+        }
         let found = |read| Ok((version, read));
         // Nothing is entered under the prefix for this transaction: no
         // record is read there, whatever the pages hold and whatever it
@@ -179,7 +186,8 @@ impl Txn<'_> {
             None => None,
         };
         if let Some(identity) = root
-            && let Some(Entry::Record(record) | Entry::Hashes(record)) = self.node(identity)
+            && let Some(Entry::Record(record) | Entry::Hashes(record)) =
+                self.committed_node(identity)
             && *record.key == *key
         {
             Counts::add(&counts.hits);
@@ -196,7 +204,7 @@ impl Txn<'_> {
             && let Some(HostedRoot::Node(root)) = self.hosted_root(host, host_key, subtree)?
             && *root.key == *key
         {
-            match self.node(root.identity) {
+            match self.committed_node(root.identity) {
                 Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
                     Counts::add(&counts.hits);
                     Counts::add(&counts.roots_by_host);
@@ -225,7 +233,8 @@ impl Txn<'_> {
         match self.noted_under(&under, key) {
             Some(None) => return found(Read::None),
             Some(Some(identity)) => {
-                let Some(Entry::Record(record) | Entry::Hashes(record)) = self.node(identity)
+                let Some(Entry::Record(record) | Entry::Hashes(record)) =
+                    self.committed_node(identity)
                 else {
                     return Err(WriterError::Base("a noted node has no record".to_owned()).into());
                 };
@@ -252,7 +261,7 @@ impl Txn<'_> {
         let Some(identity) = self.session().identity_at(at)? else {
             return found(Read::None);
         };
-        match self.node(identity) {
+        match self.committed_node(identity) {
             // The page was read for the search: it is not read again.
             None => {
                 self.saw_in(pages, identity, key, &node);
@@ -281,7 +290,7 @@ impl Txn<'_> {
             return Ok(None);
         };
         let counts = self.session().counts();
-        match self.node(identity) {
+        match self.committed_node(identity) {
             Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
                 Counts::add(&counts.hits);
                 Ok(Some(Read::Entry(identity, record)))
@@ -347,7 +356,11 @@ impl Txn<'_> {
         let cell = record
             .cell
             .ok_or_else(|| no_value("a kept value has no cell"))?;
-        let node = pages.node(subtree, &record.key, Some(cell), true)?;
+        // The cell is of the Merk as the pages have it: under another
+        // prefix than the Merk's own, once it was moved.
+        let prefix = self.pages_prefix(pages, subtree)?;
+        let prefix = prefix.ok_or_else(|| no_value("a kept value is of no Merk of the pages"))?;
+        let node = pages.node(prefix, &record.key, Some(cell), true)?;
         let read = node.and_then(|node| pages.record(&record.key, &node));
         let value = read.and_then(|read| read.brought.get().cloned());
         let value = value.ok_or_else(|| no_value("a cell under the layer has no value"))?;

@@ -121,6 +121,12 @@ impl Base for Pages {
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
         Ok(self.entered(subtree))
     }
+
+    fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
+        // `Z` is below `X`, and nothing else is below anything.
+        let below = (subtree == X).then(|| self.entered(Z)).flatten();
+        Ok(below.map(|entry| (Z, entry)).into_iter().collect())
+    }
 }
 
 impl Pages {

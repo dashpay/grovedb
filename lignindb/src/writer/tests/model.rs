@@ -246,6 +246,16 @@ impl Base for World {
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
         Ok(Self::entered(subtree))
     }
+
+    fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
+        let y = M::Y.subtree();
+        let below = (subtree == M::X.subtree()).then(|| Self::entered(y));
+        Ok(below
+            .flatten()
+            .map(|entry| (y, entry))
+            .into_iter()
+            .collect())
+    }
 }
 
 impl World {

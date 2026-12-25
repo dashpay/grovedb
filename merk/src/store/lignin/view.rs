@@ -276,6 +276,43 @@ impl<'s> LigninSnapshot<'s> {
         })
     }
 
+    /// Every subtree that is entered below the Merk of `subtree` at
+    /// the snapshot's version, at any depth, as the writer that keeps
+    /// nothing asks it for a move of that Merk. It walks every entry of
+    /// the subtree directory: what a move costs there grows with the
+    /// subtrees of the store, and not with what is below the moved one.
+    pub(super) fn entered_below(
+        &self,
+        subtree: &Prefix,
+    ) -> Result<Vec<(Prefix, lignindb::writer::PagesEntry)>, Error> {
+        let operation = self.snapshot.operation();
+        let Some(opened) = self.open(&operation, subtree)? else {
+            return Ok(Vec::new());
+        };
+        let above = opened.entry().id();
+        let mut below = Vec::new();
+        let mut entries = operation.entries().map_err(unread)?;
+        while let Some(listed) = entries.next().map_err(unread)? {
+            let entry = &listed.entry;
+            if !listed.live || !entry.lineage().any(|id| id == above) {
+                continue;
+            }
+            let entered = lignindb::writer::PagesEntry {
+                id: entry.id().get(),
+                above: entry.lineage().map(|id| id.get()).collect(),
+                tree_type: entry.tree_type().to_vec(),
+                host: entry.host().map(|host| lignindb::txn::HostName {
+                    subtree: lignindb::txn::Subtree::new(*host.parent),
+                    key: host.key.into(),
+                    position: host.position,
+                }),
+                root_key: entry.root().map(|root| root.key.to_vec()),
+            };
+            below.push((*listed.subtree.as_bytes(), entered));
+        }
+        Ok(below)
+    }
+
     /// Reads in `subtree`, in an operation of its own. A subtree that is
     /// not entered at the snapshot's version has nothing to read.
     fn reading<T>(

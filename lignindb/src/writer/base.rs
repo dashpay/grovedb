@@ -31,4 +31,11 @@ pub trait Base: Sync {
     /// `subtree`, or `None` where none is entered there: an entry that a
     /// drop of the pages' own left behind is none.
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String>;
+
+    /// Every subtree that the pages have entered below the Merk of
+    /// `subtree`, at any depth, each with what they hold of it: what a
+    /// move of that Merk has to name, or to find with no node
+    /// (`transactions.md` MV2). None where nothing is entered under
+    /// `subtree`.
+    fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String>;
 }

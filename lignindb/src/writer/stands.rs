@@ -265,4 +265,7 @@ pub(super) struct Took {
     pub(super) names: Vec<Name>,
     /// The names of the Merks that those Merks were below.
     pub(super) above: Vec<Name>,
+    /// Whether it is the moves of a batch: its prefixes are those the
+    /// moves name, on either side (`transactions.md` MV6).
+    pub(super) moved: bool,
 }
