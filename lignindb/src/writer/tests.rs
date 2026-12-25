@@ -604,6 +604,37 @@ fn an_application_that_is_refused_adds_nothing() {
     assert_eq!(txn.commit(), Ok(Committed::Empty));
 }
 
+/// A change set that removes a node and puts another with a link to it
+/// names a child that is no node once it is applied, whatever the pages
+/// have under the key: it is refused, and nothing of it is taken.
+#[test]
+fn a_link_to_a_node_that_its_change_set_removes_is_refused() {
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    pages.cell(2, b"a", b"one", None);
+    pages.cell(1, b"b", b"two", Some((2, b"a")));
+    let txn = session.begin();
+    // The parent keeps its value and the link it had; the child goes.
+    let mut parent = put(b"b", &[2; 32], ValuePut::Keep, Some(cell(1)));
+    parent.left = link(b"a", &[1; 32]);
+    for removed in [
+        &[&b"a"[..]][..],
+        &[&b"0"[..], &b"a"[..]][..],
+        &[&b"z"[..], &b"a"[..]][..],
+    ] {
+        assert_eq!(
+            apply(&txn, &pages, std::slice::from_ref(&parent), removed),
+            Err(WriterError::Batch(BatchError::NoChild { subtree: X }))
+        );
+        assert!(txn.is_empty());
+        assert_eq!(record_of(&txn, cell(1)), None);
+        assert_eq!(record_of(&txn, cell(2)), None);
+    }
+    // With the child left where it is, the same put is taken.
+    apply(&txn, &pages, &[parent], &[]).unwrap();
+    assert!(!txn.is_empty());
+}
+
 #[test]
 fn a_view_that_is_held_reads_what_it_read_whatever_is_committed_after_it() {
     let session = Session::over(2).unwrap();

@@ -47,6 +47,9 @@ pub(super) enum Fault {
     /// no lookup also after an application that was made by key or was
     /// not tight.
     MadeWhateverCameBefore,
+    /// A link to a child that the same change set removes is taken as
+    /// the node had it before.
+    RemovedChildLinked,
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
@@ -92,7 +95,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 16] = [
+    pub(super) const ALL: [Self; 17] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -109,5 +112,6 @@ impl Fault {
         Self::CommitsNotCompared,
         Self::MadeWhateverTheStamp,
         Self::MadeWhateverCameBefore,
+        Self::RemovedChildLinked,
     ];
 }

@@ -978,7 +978,10 @@ impl<'s> Case<'s> {
                 }
                 if let Some([child]) = put.child {
                     let written = change.puts.iter().any(|put| put.key == [child]);
-                    if !written && self.node(t, m, child).is_none() {
+                    // A child that the same change set removes is no
+                    // node, whatever is under its key until then.
+                    let goes = change.removed.contains(&[child]);
+                    if !written && (goes || self.node(t, m, child).is_none()) {
                         if !met {
                             return Applied::NoChild;
                         }
@@ -1643,7 +1646,25 @@ impl Rng {
     }
 }
 
-/// The steps of the case `seed`.
+/// The steps of the case `seed`. Most are drawn one at a time. Some
+/// shapes come about seldom that way, so now and then a short sequence
+/// that leads to one is drawn whole:
+///
+/// - a waiting put of one of two nodes, while a commit of another
+///   transaction removes the other: the node above, whose value the
+///   batch keeps, or the node below, which the put links;
+/// - a write through a handle whose node other transactions removed, or
+///   removed and made again twice, since the handle read it;
+/// - a waiting removal whose node a commit of another transaction
+///   removes first, and another commit then makes again;
+/// - the removal of a flat record that another transaction then puts
+///   and commits;
+/// - a waiting batch of two operations, of which the first removes a
+///   node and the second puts the node above it, with the link to the
+///   removed node as its handle read it.
+///
+/// The transactions, the Merk and the keys of such a sequence are
+/// drawn, and so is what the transactions hold when it begins.
 fn steps_of(seed: u64, len: usize) -> Vec<Step> {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     for _ in 0..4 {
@@ -1660,6 +1681,108 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
             (_, key) => key,
         };
         let which = rng.below(4) as usize;
+        let other = (t + 1 + rng.below(TXNS as u64 - 1) as usize) % TXNS;
+        let third = (0..TXNS).find(|by| ![t, other].contains(by));
+        let third = third.unwrap_or(other);
+        match rng.below(250) {
+            0 => {
+                let (low, high) = match rng.below(3) {
+                    0 => (2, 3),
+                    1 => (1, 2),
+                    _ => (1, 3),
+                };
+                // Which of the two the batch puts: the commit removes
+                // the other. The host of `Y` stays.
+                let (put, gone) = match (m, low, high, rng.below(3)) {
+                    (M::X, _, HOST, _) => (high, low),
+                    (M::X, HOST, ..) | (.., 0) => (low, high),
+                    _ => (high, low),
+                };
+                steps.extend([
+                    Step::Rollback(other),
+                    Step::Put(other, m, low),
+                    Step::Put(other, m, high),
+                    Step::Commit(other),
+                    Step::Rollback(t),
+                    Step::Stage(t, m, put, true),
+                    Step::Del(other, m, gone),
+                    Step::Commit(other),
+                    Step::ApplyNewest(t),
+                ]);
+                continue;
+            }
+            1 => {
+                steps.extend([
+                    Step::Rollback(other),
+                    Step::Rollback(third),
+                    Step::Put(other, m, goes),
+                    Step::Commit(other),
+                ]);
+                if rng.below(2) > 0 {
+                    steps.push(Step::Rollback(t));
+                }
+                steps.extend([Step::Hold(t, m, goes), Step::Del(other, m, goes)]);
+                if rng.below(3) > 0 {
+                    steps.extend([
+                        Step::Put(other, m, goes),
+                        Step::Commit(other),
+                        Step::Del(third, m, goes),
+                        Step::Put(third, m, goes),
+                        Step::Commit(third),
+                    ]);
+                } else {
+                    steps.push(Step::Commit(other));
+                }
+                steps.push(Step::WriteHeld(t, rng.below(2) > 0));
+                continue;
+            }
+            2 => {
+                steps.extend([
+                    Step::Rollback(other),
+                    Step::Stage(t, m, goes, false),
+                    Step::Del(other, m, goes),
+                    Step::Commit(other),
+                    Step::ApplyNewest(t),
+                    Step::Put(other, m, goes),
+                    Step::Commit(other),
+                ]);
+                continue;
+            }
+            3 => {
+                steps.extend([
+                    Step::Rollback(other),
+                    Step::Rollback(t),
+                    Step::Flat(t, which, false),
+                    Step::Flat(other, which, true),
+                    Step::Commit(other),
+                    Step::Commit(t),
+                ]);
+                continue;
+            }
+            4 => {
+                // The host of `Y` stays.
+                let (low, high) = match (m, rng.below(2)) {
+                    (M::Y, 0) => (1, 2),
+                    _ => (2, 3),
+                };
+                steps.extend([
+                    Step::Rollback(other),
+                    Step::Put(other, m, low),
+                    Step::Put(other, m, high),
+                    Step::Commit(other),
+                ]);
+                if rng.below(2) > 0 {
+                    steps.push(Step::Rollback(t));
+                }
+                steps.extend([
+                    Step::Stage(t, m, high, false),
+                    Step::StageMore(t, m, low, true),
+                    Step::ApplyNewest(t),
+                ]);
+                continue;
+            }
+            _ => {}
+        }
         steps.push(match rng.below(100) {
             0..18 => Step::Put(t, m, key),
             18..22 => Step::Remake(t, m, goes),
@@ -1685,6 +1808,7 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
             _ => Step::UndoBack(t),
         });
     }
+    steps.truncate(len);
     steps
 }
 
@@ -1736,7 +1860,10 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
         }
     }
     println!("{cases} cases: {tally:?}");
-    // The cases are worth what they make: each of these at least once.
+    // The cases are worth what they make: each of these some twenty
+    // times in the 600 cases, so that a small change of the steps does
+    // not bring one to none.
+    let floor = (cases / 30).max(1) as u32;
     let made = [
         ("an application under a changed stamp", tally.changed_stamp),
         ("a record that no link leads to", tally.unlinked),
@@ -1773,7 +1900,10 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
         ),
     ];
     for (what, count) in made {
-        assert!(count > 0, "no case made {what}: {tally:?}");
+        assert!(
+            count >= floor,
+            "{count} cases made {what}, of {floor}: {tally:?}"
+        );
     }
 }
 

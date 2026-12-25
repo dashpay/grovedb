@@ -450,6 +450,8 @@ struct Shape<'a, 'b> {
     nodes: &'a [(Identity, Old)],
     /// Whether the nodes come in the order of their keys.
     in_order: bool,
+    /// Whether the removed keys come in their order.
+    removed_in_order: bool,
 }
 
 /// A transaction of a [`Session`]: it reads its own writes and otherwise
@@ -855,6 +857,7 @@ impl<'s> Txn<'s> {
         // A change set has its nodes in the order of their keys, each
         // once. One that has not is searched node by node.
         let in_order = merk.nodes.windows(2).all(|pair| pair[0].key < pair[1].key);
+        let removed_in_order = merk.removed.windows(2).all(|pair| pair[0] < pair[1]);
         // The identity of each written node, as its key has it now, and
         // what the node replaces.
         let mut nodes: Vec<(Identity, Old)> = Vec::with_capacity(merk.nodes.len());
@@ -946,6 +949,7 @@ impl<'s> Txn<'s> {
                 generation,
                 nodes: &nodes,
                 in_order,
+                removed_in_order,
             };
             let laid = match self.record(state, base, told, &shape, node, old) {
                 Ok(laid) => laid,
@@ -1020,6 +1024,7 @@ impl<'s> Txn<'s> {
             generation,
             nodes,
             in_order,
+            removed_in_order,
         } = *shape;
         let subtree = merk.subtree;
         let counts = self.session.counts();
@@ -1033,6 +1038,29 @@ impl<'s> Txn<'s> {
                 aggregate: Small::new(put.aggregate),
             };
             let key = Key::new(put.key);
+            // A child that the change set removes is no node from here
+            // on, whatever the node linked before. A batch of several
+            // operations can hold both: the put of a node with the link
+            // that one of its handles read, and the removal of the
+            // child by another. A transaction that a commit has met
+            // lays such a link by its key, as it lays every link to no
+            // node; any other is refused.
+            let goes = !merk.removed.is_empty()
+                && match removed_in_order {
+                    true => merk.removed.binary_search(&put.key).is_ok(),
+                    false => merk.removed.contains(&put.key),
+                };
+            if goes && !planted(Fault::RemovedChildLinked) {
+                return match state.met > 0 || planted(Fault::NoChildLaid) {
+                    true => Ok(Some(Link {
+                        child: None,
+                        hint: None,
+                        key,
+                        side,
+                    })),
+                    false => Err(WriterError::Batch(BatchError::NoChild { subtree })),
+                };
+            }
             // A child that the node had under the same key before is the
             // same node, whether the change set writes it or not, while
             // the transaction is as the handle read it: a key is put or

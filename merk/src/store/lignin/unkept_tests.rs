@@ -555,3 +555,122 @@ fn a_handle_writes_a_node_that_two_commits_have_removed_and_made_again() {
         assert_eq!((batches, by_key), (5, 1), "stated: {stated}");
     }
 }
+
+/// How a batch that removes a node and links it ended
+/// ([`removed_and_linked`]).
+#[derive(Debug, PartialEq)]
+struct Linked {
+    /// What the two operations and the refused batch cost.
+    cost: OperationCost,
+    /// Whether the batch was refused.
+    refused: bool,
+    /// The values of the keys 2, 4 and 6 after it.
+    values: [Option<Vec<u8>>; 3],
+    /// What the put of the root afterwards cost, with its batch.
+    after: OperationCost,
+    /// How the commit ended.
+    ended: Ended,
+    /// The Merk's nodes as a transaction that is begun afterwards reads
+    /// them.
+    nodes: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Over a Merk of the keys 2, 4 and 6, with 4 as its root: one batch of
+/// two operations, each through a handle of its own that reads the Merk
+/// as it was before the batch. The first removes 6. The second puts 2,
+/// and with it writes the root with the links its handle read, the one
+/// to 6 among them. The batch holds one outcome for each key
+/// (`transactions.md` GM0): the root of the second operation, and the
+/// removal of 6. Then the root is put through a handle that reads now,
+/// and the transaction is committed. The refusal of the batch is given
+/// back as text.
+fn removed_and_linked<'a>(begin: &dyn Fn() -> Side<'a>) -> (Linked, String) {
+    let root = Some(be(4));
+    let mine = begin();
+    let view = mine.view();
+    let staged = LigninBatch::new();
+    let mut cost = OperationCost::default();
+    for batch in [vec![(be(6), Op::Delete)], vec![put(2, 1)]] {
+        let mut merk = open(view, Some(&staged), root.clone());
+        cost += apply(&mut merk, &batch);
+        assert_eq!(merk.root_key(), root);
+        drop(merk);
+        staged.next_operation();
+    }
+    let applied = staged.apply(view);
+    cost += applied.cost;
+    let refusal = applied.value.err().map(|refused| format!("{refused:?}"));
+    let values = [2, 4, 6].map(|key| value(view, key));
+    let staged = LigninBatch::new();
+    let mut merk = open(view, Some(&staged), root.clone());
+    let mut after = apply(&mut merk, &[put(4, 2)]);
+    drop(merk);
+    let applied = staged.apply(view);
+    after += applied.cost;
+    applied.value.expect("the put of the root is applied");
+    let ended = mine.commit();
+    let later = begin();
+    let linked = Linked {
+        cost,
+        refused: refusal.is_some(),
+        values,
+        after,
+        ended,
+        nodes: read(later.view(), &root),
+    };
+    (linked, refusal.unwrap_or_default())
+}
+
+/// A batch whose operations together remove a node and put its parent
+/// with the link to it is refused, and nothing of it is taken: the tree
+/// it would leave links a key with no node. So it is on the engine's
+/// transaction, which finds a pointer at a cell that the write removes,
+/// and on the writer that keeps nothing, which finds a link to a child
+/// that the change set removes. Both charge the same, and the Merk is
+/// written and committed afterwards as if the batch had not been.
+#[test]
+fn a_batch_that_removes_a_node_and_links_it_is_refused_and_takes_nothing() {
+    let three = |lignin: &Lignin| {
+        let transaction = lignin.path().begin();
+        let mut root = None;
+        let nodes = [put(2, 0), put(4, 0), put(6, 0)];
+        write((&transaction).into(), &mut root, &nodes);
+        assert_eq!(root, Some(be(4)));
+        let committed = lignin.commit(&transaction);
+        assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    };
+    let engine = Lignin::new();
+    three(&engine);
+    let (wanted, by_the_engine) =
+        removed_and_linked(&|| Side::Engine(&engine, engine.path().begin()));
+    assert!(
+        by_the_engine.contains("which the write removes"),
+        "{by_the_engine}"
+    );
+
+    let lignin = Lignin::new();
+    three(&lignin);
+    let path = lignin.path();
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        Side::Writer(LigninUnkept::new(base, session.begin()))
+    };
+    let (got, by_the_writer) = removed_and_linked(&begin);
+    assert!(
+        by_the_writer.contains("a link names a child the Merk"),
+        "{by_the_writer}"
+    );
+    assert_eq!(got, wanted);
+    assert!(got.refused);
+    assert_eq!(
+        got.values,
+        [
+            Some(value_of(2, 0)),
+            Some(value_of(4, 0)),
+            Some(value_of(6, 0))
+        ]
+    );
+    assert_eq!(got.ended, Ended::Published);
+    assert_eq!(got.nodes.len(), 3);
+}
