@@ -1,0 +1,371 @@
+//! A Merk over the writer that keeps nothing (`lignindb::writer`), beside
+//! the same Merk over the engine's transaction: with what the writer's
+//! access tells a handle, and with an access that tells it nothing.
+
+use std::sync::atomic::Ordering;
+
+use grovedb_costs::OperationCost;
+use lignin_tree::node::Lease;
+use lignindb::writer::{Committed, WriterError};
+
+use super::{
+    access::{
+        Access, BatchPart, Child, LigninEntryRefused, Location, Prefix, StoredNode, SubtreeChange,
+        Walk, Write, Written,
+    },
+    flat::{FlatAccess, FlatWalk},
+    tests::{apply, version, Lignin, Outcome, NO_VALUE_DEFINED_COST},
+    LigninBatch, LigninEntry, LigninHost, LigninNodeStore, LigninSettled, LigninSnapshot,
+    LigninSubtree, LigninUnkept, LigninView,
+};
+use crate::{
+    cost_model::Keyspace, store::NodeStore, CryptoHash, Error, Merk, Op, TreeFeatureType, TreeType,
+};
+
+const ROOT: LigninSubtree = LigninSubtree::alone([0; 32]);
+
+/// The writer's access with none of the methods overridden that have a
+/// default: it tells a handle no stamp, does not say that the places it
+/// states name the children, gives no version of a read, and takes no
+/// place that a handle tells it.
+struct Plain<'a, 's>(&'a LigninUnkept<'s>);
+
+impl FlatAccess for Plain<'_, '_> {
+    fn records<'a>(
+        &'a self,
+        keyspace: Keyspace,
+        subtree: &Prefix,
+    ) -> Result<Box<dyn FlatWalk + 'a>, Error> {
+        self.0.records(keyspace, subtree)
+    }
+}
+
+impl Access for Plain<'_, '_> {
+    fn cursor<'a>(&'a self, subtree: &Prefix) -> Result<Box<dyn Walk + 'a>, Error> {
+        self.0.cursor(subtree)
+    }
+
+    fn node(
+        &self,
+        subtree: &Prefix,
+        key: &[u8],
+        hint: Option<Location>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        self.0.node(subtree, key, hint, with_value)
+    }
+
+    fn committed_node(&self, subtree: &Prefix, key: &[u8]) -> Result<Option<StoredNode>, Error> {
+        self.0.committed_node(subtree, key)
+    }
+
+    fn child(&self, subtree: &Prefix, parent: Location, left: bool) -> Result<Child, Error> {
+        self.0.child(subtree, parent, left)
+    }
+
+    fn subtree(&self, subtree: &Prefix) -> Result<Option<LigninEntry>, Error> {
+        self.0.subtree(subtree)
+    }
+
+    fn record(
+        &self,
+        keyspace: Keyspace,
+        subtree: &Prefix,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Access::record(self.0, keyspace, subtree, key)
+    }
+
+    fn committed_record(
+        &self,
+        keyspace: Keyspace,
+        subtree: &Prefix,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.0.committed_record(keyspace, subtree, key)
+    }
+
+    fn apply(&self, write: &Write) -> Result<Written, Error> {
+        self.0.apply(write)
+    }
+
+    fn apply_parts(
+        &self,
+        parts: &[&dyn BatchPart],
+        enters: &[(usize, SubtreeChange)],
+        entry: &mut Option<LigninEntryRefused>,
+    ) -> Result<Vec<Written>, Error> {
+        self.0.apply_parts(parts, enters, entry)
+    }
+
+    fn name_hosted(&self, hosts: &[LigninHost]) -> Result<(), Error> {
+        self.0.name_hosted(hosts)
+    }
+
+    fn set_pending(&self, subtree: &Prefix, key: &[u8], pending: bool) -> Result<(), Error> {
+        self.0.set_pending(subtree, key, pending)
+    }
+}
+
+fn be(n: u64) -> Vec<u8> {
+    n.to_be_bytes().to_vec()
+}
+
+fn put(key: u64, round: u64) -> (Vec<u8>, Op) {
+    let value = [be(key), be(round), vec![7; (key % 40) as usize]].concat();
+    (be(key), Op::Put(value, TreeFeatureType::BasicMerkNode))
+}
+
+fn open<'db>(
+    view: LigninView<'db>,
+    staged: Option<&'db LigninBatch>,
+    root: Option<Vec<u8>>,
+) -> Merk<LigninNodeStore<'db>> {
+    let store = LigninNodeStore::deferred(view, ROOT, staged);
+    let tree_type = TreeType::NormalTree;
+    Merk::open_layered_with_root_key(store, root, tree_type, NO_VALUE_DEFINED_COST, version())
+        .unwrap()
+        .expect("the Merk opens")
+}
+
+/// What a batch left: the root's key and hash, what the batch cost, and
+/// every node of the Merk as a handle that is opened after it reads it,
+/// from the root along the links.
+type Left = (
+    Option<Vec<u8>>,
+    CryptoHash,
+    OperationCost,
+    Vec<(Vec<u8>, Vec<u8>)>,
+);
+
+/// Applies `batch` to the Merk under `root` through `view`, in one
+/// batch of the store, and reads the Merk again. The cost is Merk's and
+/// the batch's.
+fn write(view: LigninView<'_>, root: &mut Option<Vec<u8>>, batch: &[(Vec<u8>, Op)]) -> Left {
+    let staged = LigninBatch::new();
+    let mut merk = open(view, Some(&staged), root.clone());
+    let mut cost = apply(&mut merk, batch);
+    let hash = merk.root_hash().unwrap();
+    *root = merk.root_key();
+    drop(merk);
+    let applied = staged.apply(view);
+    cost += applied.cost;
+    applied.value.expect("the batch is applied");
+    (root.clone(), hash, cost, read(view, root))
+}
+
+/// Every node of the Merk under `root`, as a handle that is opened now
+/// reads it through `view`, from the root along the links.
+fn read(view: LigninView<'_>, root: &Option<Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let reader = LigninNodeStore::deferred(view, ROOT, None);
+    let mut found = Vec::new();
+    let mut ahead: Vec<Vec<u8>> = root.clone().into_iter().collect();
+    while let Some(key) = ahead.pop() {
+        let node = reader
+            .get_node(&key, NO_VALUE_DEFINED_COST, version())
+            .unwrap()
+            .expect("the node is read")
+            .expect("a node that is linked is stored");
+        for left in [true, false] {
+            ahead.extend(node.link(left).map(|link| link.key().to_vec()));
+        }
+        found.push((key, node.encode()));
+    }
+    found.sort();
+    found
+}
+
+/// The Merk of 150 nodes that these tests write over, committed, with
+/// the key of its root.
+fn grown(lignin: &Lignin) -> Option<Vec<u8>> {
+    let mut root = None;
+    let transaction = lignin.path().begin();
+    let first: Vec<_> = (0..150).map(|key| put(key * 2, 0)).collect();
+    write((&transaction).into(), &mut root, &first);
+    let committed = lignin.commit(&transaction);
+    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    root
+}
+
+/// Two operations of one batch write one Merk, each through a handle of
+/// its own that reads the Merk as it was before the batch: for each key
+/// the later operation's write stands, as in a storage batch. The second
+/// change set meets the first in the batch, so neither is kept beside the
+/// engine's batch, and what the writer that keeps nothing is left with
+/// is what the engine's transaction is left with, at the same cost.
+#[test]
+fn a_merk_that_two_operations_of_one_batch_write_is_left_as_the_engine_s_batch_has_it() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let root = grown(&lignin);
+    // Values are replaced and no key is made or removed, so every link
+    // of either change set leads to a node that is there.
+    let first: Vec<_> = (0..20).map(|at| put(at * 14, 1)).collect();
+    let second: Vec<_> = (0..13).map(|at| put(at * 22, 2)).collect();
+    let twice = |view: LigninView<'_>| {
+        let staged = LigninBatch::new();
+        let mut cost = OperationCost::default();
+        for batch in [&first, &second] {
+            let mut merk = open(view, Some(&staged), root.clone());
+            cost += apply(&mut merk, batch);
+            drop(merk);
+            staged.next_operation();
+        }
+        let applied = staged.apply(view);
+        cost += applied.cost;
+        applied.value.expect("the batch is applied");
+        (cost, read(view, &root))
+    };
+    let wanted = {
+        let transaction = path.begin();
+        twice((&transaction).into())
+    };
+    let session = path.keep_nothing().expect("a session over the pages");
+    let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+    let unkept = LigninUnkept::new(base, session.begin());
+    let got = twice((&unkept).into());
+    assert_eq!(got.0, wanted.0, "the cost");
+    assert_eq!(got.1, wanted.1, "the nodes");
+    let ended = unkept.txn().commit();
+    assert!(matches!(ended, Ok(Committed::Published(_))), "{ended:?}");
+}
+
+/// A batch of the writer that keeps nothing holds the change set of a
+/// Merk beside its resolved batch. A statement of whoever applies the
+/// batch that changes what is handed over puts the change set into the
+/// resolved batch, and the batch is applied to the same Merk at the same
+/// cost.
+#[test]
+fn a_statement_after_the_settle_takes_the_change_set_into_the_resolved_batch() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let root = grown(&lignin);
+    let batch: Vec<_> = (0..12)
+        .map(|at| put(at * 26, 1))
+        .chain((0..6).map(|at| put(at * 34 + 1, 1)))
+        .collect();
+    let mut batch = batch;
+    batch.sort_by(|one, other| one.0.cmp(&other.0));
+    let through = |stated: bool| {
+        let session = path.keep_nothing().expect("a session over the pages");
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        let unkept = LigninUnkept::new(base, session.begin());
+        let view: LigninView<'_> = (&unkept).into();
+        let staged = LigninBatch::new();
+        let mut merk = open(view, Some(&staged), root.clone());
+        let mut cost = apply(&mut merk, &batch);
+        let root = merk.root_key();
+        drop(merk);
+        let settled = staged.settle(view);
+        cost += settled.cost;
+        let mut settled = settled.value.expect("the batch is settled");
+        assert_eq!(settled.kept_beside(), 1);
+        if stated {
+            settled.host(&LigninHost {
+                subtree: [9; 32],
+                key: b"host".to_vec(),
+                hosted: vec![ROOT.prefix],
+            });
+            assert_eq!(settled.kept_beside(), 0);
+        }
+        let applied = LigninSettled::apply(vec![settled], view, &[]);
+        cost += applied.cost;
+        applied.value.expect("the batch is applied");
+        (cost, read(view, &root), unkept.txn().commit())
+    };
+    let plain = through(false);
+    assert!(
+        matches!(plain.2, Ok(Committed::Published(_))),
+        "{:?}",
+        plain.2
+    );
+    assert_eq!(through(true), plain);
+}
+
+/// Six batches over a Merk of 150 nodes: each replaces values, makes
+/// nodes among the old ones and after them.
+fn rounds(view: LigninView<'_>, mut root: Option<Vec<u8>>) -> Vec<Left> {
+    let batch = |round: u64| -> Vec<(Vec<u8>, Op)> {
+        let replaced = (0..12).map(|at| put((round * 37 + at * 11) % 150 * 2, round));
+        let among = (0..6).map(|at| put((round * 53 + at * 17) % 150 * 2 + 1, round));
+        let after = (0..4).map(|at| put(1000 + round * 10 + at, round));
+        let mut batch: Vec<_> = replaced.chain(among).chain(after).collect();
+        batch.sort_by(|one, other| one.0.cmp(&other.0));
+        batch.dedup_by(|one, other| one.0 == other.0);
+        batch
+    };
+    (1..=6)
+        .map(|round| write(view, &mut root, &batch(round)))
+        .collect()
+}
+
+#[test]
+fn an_access_that_tells_a_handle_nothing_gives_the_same_merk_by_key() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let root = grown(&lignin);
+    // What the engine's transaction makes of the batches.
+    let wanted = {
+        let transaction = path.begin();
+        rounds((&transaction).into(), root.clone())
+    };
+    let lease = Lease::take();
+    // Each pass has a session of its own over the same pages: the first
+    // commits its batches, and nothing of a session is kept.
+    let through = |plain: bool| {
+        let session = path.keep_nothing().expect("a session over the pages");
+        let counts = session.counts();
+        let counted = || {
+            let of = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
+            (
+                of(&counts.applications),
+                of(&counts.by_key_applications),
+                of(&counts.by_key),
+            )
+        };
+        let before = counted();
+        let base = LigninSnapshot::new(path.snapshot().under(lease));
+        let unkept = LigninUnkept::new(base, session.begin());
+        let told_nothing = Plain(&unkept);
+        let got = match plain {
+            true => rounds(LigninView(&told_nothing), root.clone()),
+            false => rounds((&unkept).into(), root.clone()),
+        };
+        assert_eq!(got.len(), wanted.len());
+        for (round, (got, wanted)) in got.iter().zip(&wanted).enumerate() {
+            assert_eq!(
+                got.0, wanted.0,
+                "the root after batch {round}, plain: {plain}"
+            );
+            assert_eq!(
+                got.1, wanted.1,
+                "the root hash after batch {round}, plain: {plain}"
+            );
+            assert_eq!(got.2, wanted.2, "the cost of batch {round}, plain: {plain}");
+            assert_eq!(
+                got.3, wanted.3,
+                "the nodes after batch {round}, plain: {plain}"
+            );
+        }
+        let after = counted();
+        let made = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        (made, unkept.txn().commit())
+    };
+    // With what the writer's access tells: each batch is applied as its
+    // handle read, and the commit is taken.
+    let ((batches, by_key, reads_by_key), ended) = through(false);
+    assert_eq!((batches, by_key), (6, 0));
+    assert!(matches!(ended, Ok(Committed::Published(_))), "{ended:?}");
+    // With nothing told: every batch is applied by key and the children
+    // are found by key, to the same Merk at the same costs. A node that
+    // keeps its value then names a read that cannot be dated, so the
+    // commit is refused as a conflict (`transactions.md` CF2a): slower,
+    // and nothing wrong is written.
+    let ((batches, by_key, more_reads_by_key), ended) = through(true);
+    assert_eq!((batches, by_key), (6, 6));
+    assert!(
+        more_reads_by_key > reads_by_key,
+        "{more_reads_by_key} reads by key with nothing told, {reads_by_key} with it"
+    );
+    assert_eq!(ended, Err(WriterError::Conflict));
+}

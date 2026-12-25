@@ -174,6 +174,8 @@ pub mod reader;
 #[cfg(all(test, feature = "rocksdb_storage"))]
 mod tests;
 mod unkept;
+#[cfg(all(test, feature = "rocksdb_storage"))]
+mod unkept_tests;
 mod view;
 
 use std::{
