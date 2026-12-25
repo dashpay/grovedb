@@ -7,8 +7,8 @@ use std::{
 
 use lignin_tree::{
     layer::{
-        cell_of, of_cell, Brought, Entry, Generation, IdMap, Identity, Key, Link, Part, Record,
-        Side, Small, Value,
+        cell_of, Brought, Entry, Generation, IdMap, Identity, Key, Link, Part, Record, Side, Small,
+        Value,
     },
     node::NodeHandle,
 };
@@ -746,7 +746,10 @@ impl<'s> Txn<'s> {
         let Some(record) = base.find(subtree, key).map_err(WriterError::Base)? else {
             return Ok(None);
         };
-        let identity = record.cell.and_then(|cell| of_cell(cell.address()));
+        let identity = match record.cell {
+            Some(cell) => self.session.identity_at(cell)?,
+            None => None,
+        };
         let identity = identity.ok_or(WriterError::BaseTooLarge)?;
         Ok(Some((identity, Some(record))))
     }
@@ -815,7 +818,8 @@ impl<'s> Txn<'s> {
             // The handle's place of the node names it only while the
             // transaction is as the handle read it.
             let named = node.at.filter(|_| told.as_read);
-            let hinted = match named.and_then(|at| of_cell(at.address())) {
+            let named = named.map(|at| self.session.identity_at(at));
+            let hinted = match named.transpose()?.flatten() {
                 Some(identity) => {
                     let old = self.old(state, base, subtree, node.key, identity, node.at, None)?;
                     old.map(|old| (identity, old))
@@ -842,10 +846,11 @@ impl<'s> Txn<'s> {
             // transaction is as its handle read it, the place the handle
             // told of the node names it.
             let placed = (state.places.get(&(subtree, Key::new(key)))).filter(|_| told.as_read);
-            let placed = match placed.and_then(|at| of_cell(at.address())) {
+            let placed = placed.copied();
+            let named = placed.map(|at| self.session.identity_at(at));
+            let placed = match named.transpose()?.flatten() {
                 Some(identity) => {
-                    let old =
-                        self.old(state, base, subtree, key, identity, placed.copied(), None)?;
+                    let old = self.old(state, base, subtree, key, identity, placed, None)?;
                     old.map(|_| (identity, None))
                 }
                 None => None,

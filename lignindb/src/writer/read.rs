@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use lignin_format::CellAddress;
 use lignin_tree::{
-    layer::{cell_of, of_cell, Entry, Identity, Record, Value},
+    layer::{cell_of, Entry, Identity, Record, Value},
     node::NodeHandle,
 };
 
@@ -111,7 +111,11 @@ impl Txn<'_> {
             None => pages.root_at(subtree, key)?,
             Some(_) => None,
         };
-        if let Some(identity) = root.and_then(of_cell)
+        let root = match root {
+            Some(root) => self.session().of_base(root)?,
+            None => None,
+        };
+        if let Some(identity) = root
             && let Some(Entry::Record(record) | Entry::Hashes(record)) = self.node(identity)
             && *record.key == *key
         {
@@ -149,7 +153,7 @@ impl Txn<'_> {
             return found(Read::Page(node));
         };
         self.place(subtree, key, at);
-        let Some(identity) = of_cell(at.address()) else {
+        let Some(identity) = self.session().identity_at(at)? else {
             return found(Read::None);
         };
         match self.node(identity) {
@@ -177,7 +181,7 @@ impl Txn<'_> {
         at: NodeHandle,
         with_value: bool,
     ) -> Result<Option<Read<P::Node>>, P::Error> {
-        let Some(identity) = of_cell(at.address()) else {
+        let Some(identity) = self.session().identity_at(at)? else {
             return Ok(None);
         };
         let counts = self.session().counts();

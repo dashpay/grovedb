@@ -8,7 +8,11 @@ use std::{
     },
 };
 
-use lignin_tree::layer::{Generation, Layers, Ordered, Source};
+use lignin_format::CellAddress;
+use lignin_tree::{
+    layer::{of_cell, Generation, Identity, Layers, Ordered, Source},
+    node::NodeHandle,
+};
 
 use super::{
     error::WriterError,
@@ -131,6 +135,8 @@ pub(super) struct Published {
 /// the newest view, and the lock that one commit holds at a time.
 pub struct Session {
     pub(super) source: Source,
+    /// The first page number that no cell under the layer has.
+    pages: u32,
     generations: Mutex<HashMap<Subtree, Generation>>,
     published: Mutex<Published>,
     /// The version of the newest view.
@@ -163,6 +169,7 @@ impl Session {
     pub fn over(pages: u32) -> Result<Self, WriterError> {
         Ok(Self {
             source: Source::above(pages).ok_or(WriterError::BaseTooLarge)?,
+            pages: pages.max(1),
             generations: Mutex::default(),
             published: Mutex::new(Published {
                 view: Arc::default(),
@@ -178,6 +185,30 @@ impl Session {
     /// A transaction of the session.
     pub fn begin(&self) -> Txn<'_> {
         Txn::new(self)
+    }
+
+    /// The identity of the node whose cell the pages under the layer
+    /// have at `address` ([`of_cell`]). A cell of a page that the session
+    /// was not made over is refused: its identity is one that the
+    /// session gives, or has given, to a node it makes.
+    pub(super) fn of_base(&self, address: CellAddress) -> Result<Option<Identity>, WriterError> {
+        let page = address.page().get();
+        if page >= self.pages {
+            return Err(WriterError::Base(format!(
+                "a cell of the page {page} is read, and the layer was made over the pages below {}",
+                self.pages
+            )));
+        }
+        Ok(of_cell(address))
+    }
+
+    /// The identity of the node that the handle `at` names: of a node
+    /// that has no cell its own, and of a cell that of [`Self::of_base`].
+    pub(super) fn identity_at(&self, at: NodeHandle) -> Result<Option<Identity>, WriterError> {
+        match at.has_no_cell() {
+            true => Ok(of_cell(at.address())),
+            false => self.of_base(at.address()),
+        }
     }
 
     /// The newest view.

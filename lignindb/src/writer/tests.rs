@@ -499,6 +499,31 @@ fn undo_scopes_are_a_second_stack_and_a_savepoint_inside_one_poisons() {
 }
 
 #[test]
+fn a_cell_of_a_page_that_the_session_was_not_made_over_is_refused() {
+    // The session lies over no page, so the cell of page 1 has an
+    // identity that the session gives to a node it makes.
+    let session = Session::over(1).unwrap();
+    let mut pages = Pages::default();
+    pages.cell(1, b"a", b"one", None);
+    let txn = session.begin();
+    let stated = || put(b"a", &[2; 32], ValuePut::Value(b"eins"), None);
+    let by_key = apply(&txn, &pages, &[stated()], &[]);
+    assert!(matches!(by_key, Err(WriterError::Base(_))), "{by_key:?}");
+    let mut hinted = stated();
+    hinted.at = Some(cell(1));
+    let by_handle = apply(&txn, &pages, &[hinted], &[]);
+    assert!(
+        matches!(by_handle, Err(WriterError::Base(_))),
+        "{by_handle:?}"
+    );
+    assert!(txn.is_empty());
+    // Over the page, both are taken.
+    let session = Session::over(2).unwrap();
+    let txn = session.begin();
+    assert!(apply(&txn, &pages, &[stated()], &[]).is_ok());
+}
+
+#[test]
 fn an_application_that_is_refused_adds_nothing() {
     let session = Session::over(2).unwrap();
     let mut pages = Pages::default();

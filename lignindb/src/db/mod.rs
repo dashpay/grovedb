@@ -1702,8 +1702,13 @@ impl Db {
     /// over the pages of this database: the identities of the nodes it
     /// makes lie above every page the database has had.
     pub fn keep_nothing(&self) -> Result<crate::writer::Session, crate::writer::WriterError> {
-        let high = self.shared.store.table.high_water();
-        let pages = high.map_or(1, |page| page.get().saturating_add(1));
+        // Every page id that was ever in use counts: the page of a
+        // commit that is not written back yet has no link in the table,
+        // and a snapshot reads its cells all the same.
+        let store = &self.shared.store;
+        let high = [store.ids.census().high_water, store.table.high_water()];
+        let high = high.into_iter().flatten().map(|page| page.get()).max();
+        let pages = high.map_or(1, |page| page.saturating_add(1));
         crate::writer::Session::over(pages)
     }
 
