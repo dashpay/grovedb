@@ -325,9 +325,21 @@ impl<'s> LigninUnkept<'s> {
             return Ok(Some(node));
         };
         self.txn.place(of, key, at);
-        match self.by_handle(subtree, key, at, with_value)? {
-            Some(found) => Ok(found),
-            None => Ok(None),
+        let Some(identity) = of_cell(at.address()) else {
+            return Ok(None);
+        };
+        match self.txn.node(identity) {
+            // The page was read for the search: it is not read again.
+            None => {
+                self.saw(identity, key, &node);
+                Ok(Some(node))
+            }
+            Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
+                counts.hits.fetch_add(1, Ordering::Relaxed);
+                self.stored(subtree, identity, &record, with_value)
+                    .map(Some)
+            }
+            Some(_) => Ok(None),
         }
     }
 }
@@ -376,6 +388,10 @@ impl Access for LigninUnkept<'_> {
 
     fn stamp(&self) -> Option<(u64, u64)> {
         Some(self.txn.stamp())
+    }
+
+    fn names_children(&self) -> bool {
+        true
     }
 
     fn child(&self, _subtree: &Prefix, _parent: Location, _left: bool) -> Result<Child, Error> {

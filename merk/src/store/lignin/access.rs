@@ -452,6 +452,15 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
         None
     }
 
+    /// Whether the place that a read of a node states for each child
+    /// names that child for as long as it is a node, whatever is written
+    /// meanwhile: a handle then keeps it for its read of the child from
+    /// every read, and not only from the fetch of a walk. `false` for an
+    /// access whose places are of cells, which a write can move.
+    fn names_children(&self) -> bool {
+        false
+    }
+
     /// The child a link of the node at `parent` leads to.
     fn child(&self, subtree: &Prefix, parent: Location, left: bool) -> Result<Child, Error>;
 

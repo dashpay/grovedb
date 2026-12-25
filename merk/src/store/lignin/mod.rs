@@ -818,6 +818,15 @@ impl<'db> LigninNodeStore<'db> {
                     seen_at(&mut hints, child, location);
                 }
             }
+            if self.held.access.names_children() {
+                // The place a link states names the child, so the read
+                // of the child goes there and looks for no key.
+                for link in [&node.left, &node.right].into_iter().flatten() {
+                    if let (Some(child), Some(location)) = (link.key.as_deref(), link.location) {
+                        seen_at(&mut hints, child, location);
+                    }
+                }
+            }
             if walked {
                 // Where the read said the cells of the children are, for
                 // the reads of them, in the place of what the walk's last
