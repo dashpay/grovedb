@@ -58,6 +58,10 @@ pub(super) enum Fault {
     /// there: a Merk that was dropped, cleared or moved away is read
     /// still, under one that was made again too.
     EntryWhateverItsGeneration,
+    /// A write scope that merges lets its undo list go whatever mark of
+    /// the transaction is open: a rewind of that mark leaves what the
+    /// scope wrote.
+    MergeForgetsItsWrites,
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
@@ -103,7 +107,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 18] = [
+    pub(super) const ALL: [Self; 19] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -122,6 +126,7 @@ impl Fault {
         Self::MadeWhateverCameBefore,
         Self::RemovedChildLinked,
         Self::RootByHostUnchecked,
+        Self::MergeForgetsItsWrites,
     ];
 
     /// Every fault that takes out a rule of what stands under a prefix:

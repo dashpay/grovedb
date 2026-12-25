@@ -41,7 +41,8 @@ use crate::{
     },
     writer::{
         fault::{plant, Fault},
-        Base, Committed, Flat, Kept, Pages, PagesEntry, Read, Session, Staged, Txn, WriterError,
+        Base, Committed, Flat, Kept, Pages, PagesEntry, Read, Scope, Session, Staged, Txn,
+        WriterError,
     },
 };
 
@@ -774,7 +775,15 @@ struct Wrote {
     /// Whether a commit outside wrote the key after that (CF2), or the
     /// entry keeps a value that is taken to be met (CF2a).
     met: bool,
+    /// The write scope it was made through, while that one is open.
+    scope: Option<usize>,
 }
+
+/// The write scopes that a transaction of a case opens: while the first
+/// is open its writes of nodes, with the roots, are made and read
+/// through it, and while the second is open its writes of the other
+/// flat records. The two never ask for one unit.
+const SCOPES: usize = 2;
 
 /// A transaction as the map has it.
 #[derive(Default)]
@@ -782,6 +791,8 @@ struct Mine {
     writes: Vec<Wrote>,
     savepoints: Vec<usize>,
     undo_scopes: Vec<usize>,
+    /// Which of its write scopes are open.
+    open: [bool; SCOPES],
     poisoned: bool,
     /// How often it ended.
     life: u64,
@@ -830,6 +841,7 @@ enum Ended {
     Conflict,
     Poisoned,
     UndoScopeOpen,
+    ScopesOpen,
 }
 
 /// One step of a case.
@@ -874,6 +886,13 @@ enum Step {
     UndoOpen(usize),
     UndoFinish(usize),
     UndoBack(usize),
+    /// A write scope of the transaction is opened: the first or the
+    /// second ([`SCOPES`]).
+    ScopeOpen(usize, usize),
+    /// That scope merges, where it is open.
+    ScopeMerge(usize, usize),
+    /// That scope is rolled back, where it is open.
+    ScopeBack(usize, usize),
 }
 
 /// What a case came to, counted.
@@ -906,6 +925,17 @@ struct Tally {
     /// The reads of the root of `Y` that the record of its host
     /// answered.
     roots_by_host: u32,
+    /// The write scopes that were rolled back with a write of theirs.
+    scopes_back: u32,
+    /// Those that merged with a write of theirs while a savepoint or an
+    /// undo scope of their transaction was open.
+    merged_under_a_mark: u32,
+    /// The batches that were applied while both write scopes of their
+    /// transaction were open.
+    beside_a_scope: u32,
+    /// The marks, commits and rollbacks that an open write scope
+    /// refused.
+    scopes_open: u32,
 }
 
 impl Tally {
@@ -934,6 +964,10 @@ impl Tally {
             (&mut self.moved, other.moved),
             (&mut self.moved_twice, other.moved_twice),
             (&mut self.roots_by_host, other.roots_by_host),
+            (&mut self.scopes_back, other.scopes_back),
+            (&mut self.merged_under_a_mark, other.merged_under_a_mark),
+            (&mut self.beside_a_scope, other.beside_a_scope),
+            (&mut self.scopes_open, other.scopes_open),
         ];
         for (mine, theirs) in pairs {
             *mine += theirs;
@@ -946,6 +980,8 @@ struct Case<'s> {
     world: &'s World,
     session: &'s Session,
     txns: Vec<Txn<'s>>,
+    /// The write scopes of each transaction that are open.
+    scopes: Vec<[Option<Scope<'s>>; SCOPES]>,
     mine: Vec<Mine>,
     /// The committed records of each version, the first at 0, and the
     /// record keys that the commit of each version wrote.
@@ -969,6 +1005,7 @@ impl<'s> Case<'s> {
             world,
             session,
             txns: (0..TXNS).map(|_| session.begin()).collect(),
+            scopes: (0..TXNS).map(|_| Default::default()).collect(),
             mine: (0..TXNS).map(|_| Mine::default()).collect(),
             committed: vec![(world.records.clone(), BTreeSet::new())],
             hints: BTreeMap::new(),
@@ -976,6 +1013,16 @@ impl<'s> Case<'s> {
             tally: Tally::default(),
             log: Vec::new(),
             values: 0,
+        }
+    }
+
+    /// The handle that the transaction `t` reads and writes through: its
+    /// flat records with `flat`, and its nodes without. That is the
+    /// write scope of it that takes them, while that one is open.
+    fn through(&self, t: usize, flat: bool) -> &Txn<'s> {
+        match &self.scopes[t][usize::from(flat)] {
+            Some(scope) => scope.txn(),
+            None => &self.txns[t],
         }
     }
 
@@ -1072,6 +1119,7 @@ impl<'s> Case<'s> {
                     what: What::Node(put.rec.clone(), !put.keep || stated),
                     first: now,
                     met: taken,
+                    scope: None,
                 });
             }
             match no_value {
@@ -1086,6 +1134,7 @@ impl<'s> Case<'s> {
                     what: What::Gone,
                     first: now,
                     met: false,
+                    scope: None,
                 });
             }
         }
@@ -1095,12 +1144,21 @@ impl<'s> Case<'s> {
                 what: value.clone().map_or(What::NoFlat, What::Flat),
                 first: now,
                 met: false,
+                scope: None,
             });
         }
         self.tally.kept_value_met += wrote.iter().filter(|wrote| wrote.met).count() as u32;
         self.tally.laid_to_no_node += laid_to_no_node;
         self.tally.removal_of_nothing += of_nothing;
         self.tally.brought_back += brought_back;
+        // An entry is its scope's while the scope is open.
+        let flat = waiting.changes.is_empty();
+        let scope = Some(usize::from(flat)).filter(|which| self.mine[t].open[*which]);
+        for wrote in &mut wrote {
+            wrote.scope = scope;
+        }
+        let both = self.mine[t].open == [true; SCOPES];
+        self.tally.beside_a_scope += u32::from(both && !wrote.is_empty());
         self.mine[t].writes.extend(wrote);
         Applied::Taken
     }
@@ -1191,8 +1249,9 @@ impl<'s> Case<'s> {
             made: &made,
             tight: waiting.operations == 1,
         };
-        let changed = self.txns[t].stamp() != waiting.stamp;
-        let got = match self.txns[t].apply(&batch, &staged, self.world) {
+        let through = self.through(t, waiting.changes.is_empty());
+        let changed = through.stamp() != waiting.stamp;
+        let got = match through.apply(&batch, &staged, self.world) {
             Ok(_) => Applied::Taken,
             Err(WriterError::Batch(BatchError::NoChild { .. })) => Applied::NoChild,
             Err(WriterError::Batch(BatchError::NoValue { .. })) => Applied::NoValue,
@@ -1257,7 +1316,8 @@ impl<'s> Case<'s> {
     fn stage(&mut self, t: usize, m: M, key: u8, put: bool) -> Result<Option<Waiting>, String> {
         let new = put.then(|| self.value());
         let lives = self.lives.get(&(m, key)).copied().unwrap_or(0);
-        let staged = stage(&self.txns[t], self.world, self.mine[t].life, m, key, new)?;
+        let through = self.through(t, false);
+        let staged = stage(through, self.world, self.mine[t].life, m, key, new)?;
         Ok(staged.map(|mut waiting| {
             let through_a_handle = |change: &Change| {
                 let read = |put: &Put| put.key == [key] && put.at.is_some();
@@ -1273,8 +1333,8 @@ impl<'s> Case<'s> {
     /// The transaction `t` reads the node `key` of `m` and keeps the
     /// handle, where the key has a node.
     fn hold(&mut self, t: usize, m: M, key: u8) -> Result<(), String> {
-        let stamp = self.txns[t].stamp();
-        let walked = walk(&self.txns[t], self.world, m)?;
+        let stamp = self.through(t, false).stamp();
+        let walked = walk(self.through(t, false), self.world, m)?;
         let shown = walked.chain.into_iter().find(|shown| shown.key == key);
         let (life, lives) = (self.mine[t].life, self.lives.get(&(m, key)).copied());
         self.mine[t].held = shown.map(|shown| HeldNode {
@@ -1304,7 +1364,7 @@ impl<'s> Case<'s> {
         };
         let life = self.mine[t].life;
         let staged = stage(
-            &self.txns[t],
+            self.through(t, false),
             self.world,
             life,
             held.m,
@@ -1331,7 +1391,7 @@ impl<'s> Case<'s> {
         let all = flats();
         let (unit, key) = all[which % all.len()].clone();
         Waiting {
-            stamp: self.txns[t].stamp(),
+            stamp: self.through(t, true).stamp(),
             life: self.mine[t].life,
             changes: Vec::new(),
             flat: vec![(unit, key, put.then(|| self.value()))],
@@ -1359,9 +1419,84 @@ impl<'s> Case<'s> {
         self.tally.rewinds += 1;
     }
 
+    /// A call on the marks of the transaction `t` while a write scope of
+    /// it is open: refused, with nothing changed and nothing poisoned
+    /// (`transactions.md` SC8).
+    fn marks_beside_a_scope(&mut self, step: &Step, t: usize) -> Result<(), String> {
+        let txn = &self.txns[t];
+        let got = match step {
+            Step::SpSet(_) => txn.set_savepoint(),
+            Step::SpBack(_) => txn.rollback_to_savepoint(),
+            Step::SpPop(_) => txn.pop_savepoint(),
+            Step::UndoOpen(_) => txn.begin_undo_scope(),
+            Step::UndoFinish(_) => txn.finish_undo_scope(),
+            _ => txn.rollback_undo_scope(),
+        };
+        self.tally.scopes_open += 1;
+        self.marks(t, got, Err(SavepointError::ScopesOpen))
+    }
+
     /// Makes one step in the writer and in the map.
     fn step(&mut self, step: &Step) -> Result<(), String> {
+        if let Step::SpSet(t)
+        | Step::SpBack(t)
+        | Step::SpPop(t)
+        | Step::UndoOpen(t)
+        | Step::UndoFinish(t)
+        | Step::UndoBack(t) = *step
+            && self.mine[t].open.contains(&true)
+        {
+            return self.marks_beside_a_scope(step, t);
+        }
         match *step {
+            Step::ScopeOpen(t, which) => {
+                let which = which % SCOPES;
+                if self.mine[t].open[which] {
+                    return Ok(());
+                }
+                match (self.txns[t].scope(), self.mine[t].poisoned) {
+                    (Ok(scope), false) => {
+                        self.scopes[t][which] = Some(scope);
+                        self.mine[t].open[which] = true;
+                        Ok(())
+                    }
+                    (Err(WriterError::Poisoned), true) => Ok(()),
+                    (got, poisoned) => Err(format!(
+                        "a scope of {t} is opened as {:?}, and the map has it poisoned: \
+                         {poisoned}",
+                        got.map(drop)
+                    )),
+                }
+            }
+            Step::ScopeMerge(t, which) | Step::ScopeBack(t, which) => {
+                let which = which % SCOPES;
+                let Some(scope) = self.scopes[t][which].take() else {
+                    return Ok(());
+                };
+                let mine = &mut self.mine[t];
+                mine.open[which] = false;
+                let wrote = mine.writes.iter().any(|wrote| wrote.scope == Some(which));
+                match step {
+                    // What it wrote is the transaction's, where it
+                    // stands: behind every mark that is open.
+                    Step::ScopeMerge(..) => {
+                        scope.merge();
+                        let marked = !mine.savepoints.is_empty() || !mine.undo_scopes.is_empty();
+                        self.tally.merged_under_a_mark += u32::from(wrote && marked);
+                        let its = |wrote: &&mut Wrote| wrote.scope == Some(which);
+                        for wrote in mine.writes.iter_mut().filter(its) {
+                            wrote.scope = None;
+                        }
+                    }
+                    _ => {
+                        scope.rollback();
+                        mine.writes.retain(|wrote| wrote.scope != Some(which));
+                        self.tally.scopes_back += u32::from(wrote);
+                        self.tally.rewinds += 1;
+                    }
+                }
+                Ok(())
+            }
             Step::Put(t, m, key)
             | Step::Stage(t, m, key, true)
             | Step::StageMore(t, m, key, true) => {
@@ -1418,8 +1553,16 @@ impl<'s> Case<'s> {
             }
             Step::Commit(t) => self.commit(step, t),
             Step::Rollback(t) => {
-                self.txns[t].rollback();
-                self.mine[t].end();
+                let open = self.mine[t].open.contains(&true);
+                match (self.txns[t].rollback(), open) {
+                    (Ok(()), false) => self.mine[t].end(),
+                    (Err(WriterError::ScopesOpen), true) => self.tally.scopes_open += 1,
+                    (got, _) => {
+                        return Err(format!(
+                            "the rollback of {t} ended as {got:?}, with a scope open: {open}"
+                        ));
+                    }
+                }
                 Ok(())
             }
             Step::SpSet(t) => {
@@ -1516,6 +1659,7 @@ impl<'s> Case<'s> {
     fn commit(&mut self, step: &Step, t: usize) -> Result<(), String> {
         let mine = &self.mine[t];
         let wanted = match () {
+            () if mine.open.contains(&true) => Ended::ScopesOpen,
             () if mine.poisoned => Ended::Poisoned,
             () if !mine.undo_scopes.is_empty() => Ended::UndoScopeOpen,
             () if mine.met() => Ended::Conflict,
@@ -1533,6 +1677,7 @@ impl<'s> Case<'s> {
             Err(WriterError::Conflict) => Ended::Conflict,
             Err(WriterError::Poisoned) => Ended::Poisoned,
             Err(WriterError::UndoScopeOpen) => Ended::UndoScopeOpen,
+            Err(WriterError::ScopesOpen) => Ended::ScopesOpen,
             Err(error) => return Err(format!("a commit failed: {error}")),
         };
         if got != wanted {
@@ -1543,6 +1688,7 @@ impl<'s> Case<'s> {
         self.log.push((step.clone(), Err(got)));
         match got {
             Ended::Poisoned | Ended::UndoScopeOpen => {}
+            Ended::ScopesOpen => self.tally.scopes_open += 1,
             Ended::Conflict | Ended::Empty => {
                 self.tally.conflict += u32::from(got == Ended::Conflict);
                 self.mine[t].end();
@@ -1593,9 +1739,10 @@ impl<'s> Case<'s> {
         Ok(())
     }
 
-    /// Holds what `txn` reads of every record key against `nodes` and
-    /// `flat`, which give what the map has: by the key alone, and by
-    /// every handle that a read ever gave for the key. A key has one
+    /// Holds what `txn` reads of every node and root, and `flats` of
+    /// every other flat record, against `nodes` and `flat`, which give
+    /// what the map has: by the key alone, and by every handle that a
+    /// read ever gave for the key. A key has one
     /// node, by whatever handle it is read. With `sound`, the view is
     /// one that no commit has met, and each link in it names the node
     /// that its key has.
@@ -1603,7 +1750,7 @@ impl<'s> Case<'s> {
         &mut self,
         who: &str,
         sound: bool,
-        txn: &Txn<'_>,
+        (txn, flats): (&Txn<'_>, &Txn<'_>),
         node: &dyn Fn(&Self, M, u8) -> Option<Rec>,
         flat: &dyn Fn(&Self, Unit, &[u8]) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
@@ -1651,9 +1798,11 @@ impl<'s> Case<'s> {
                 ));
             }
         }
-        let roots = M::BOTH.into_iter().map(M::root);
-        for (unit, key) in roots.chain(flats()) {
-            let (got, wanted) = (flat_of(txn, self.world, unit, &key), flat(self, unit, &key));
+        let roots = M::BOTH.into_iter().map(|m| (txn, m.root()));
+        let others = self::flats().into_iter().map(|at| (flats, at));
+        for (through, (unit, key)) in roots.chain(others) {
+            let got = flat_of(through, self.world, unit, &key);
+            let wanted = flat(self, unit, &key);
             if got != wanted {
                 return Err(format!(
                     "{who} reads the flat record {key:?} of {unit} as {got:?} where the map has \
@@ -1669,14 +1818,18 @@ impl<'s> Case<'s> {
     fn check_all(&mut self) -> Result<(), String> {
         let session = self.session;
         for t in 0..TXNS {
+            // Each kind of record through the handle that takes it.
             let txn = std::mem::replace(&mut self.txns[t], session.begin());
+            let scopes = std::mem::take(&mut self.scopes[t]);
+            let through = |which: usize| scopes[which].as_ref().map_or(&txn, Scope::txn);
             let checked = self.check(
                 &format!("the transaction {t}"),
                 !self.mine[t].met(),
-                &txn,
+                (through(0), through(1)),
                 &|case, m, key| case.node(t, m, key),
                 &|case, unit, key| case.flat(t, unit, key),
             );
+            self.scopes[t] = scopes;
             self.txns[t] = txn;
             checked?;
         }
@@ -1684,7 +1837,7 @@ impl<'s> Case<'s> {
         self.check(
             "a new transaction",
             true,
-            &new,
+            (&new, &new),
             &|case, m, key| case.latest().nodes.get(&(m, key)).cloned(),
             &|case, unit, key| case.latest().flat.get(&(unit, key.to_vec())).cloned(),
         )
@@ -1935,6 +2088,66 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
                 ]);
                 continue;
             }
+            // A write scope of `t` with what is made beside it: a write
+            // through it, a commit outside, a second scope with a write
+            // of its own, what an open scope refuses. It ends by its
+            // merge or its rollback, sometimes behind a mark that is
+            // then rewound or let go.
+            10..=17 => {
+                let first = rng.below(2) as usize;
+                let mark = rng.below(6);
+                match mark {
+                    0 | 1 => steps.push(Step::SpSet(t)),
+                    2 => steps.push(Step::UndoOpen(t)),
+                    _ => {}
+                }
+                steps.push(Step::ScopeOpen(t, first));
+                let mut second = false;
+                for _ in 0..1 + rng.below(4) {
+                    let key = KEYS[rng.below(3) as usize];
+                    let goes = match (m, key) {
+                        (M::X, HOST) => 3,
+                        (_, key) => key,
+                    };
+                    let step = match rng.below(20) {
+                        0..6 => Step::Put(t, m, key),
+                        6..8 => Step::Del(t, m, goes),
+                        8..11 => Step::Flat(t, which, rng.below(3) > 0),
+                        11 => Step::Stage(t, m, key, true),
+                        12 => Step::Apply(t),
+                        13 | 14 => {
+                            steps.push(Step::Put(other, m, key));
+                            Step::Commit(other)
+                        }
+                        15 | 16 => {
+                            second = true;
+                            Step::ScopeOpen(t, 1 - first)
+                        }
+                        17 => Step::Commit(t),
+                        18 => Step::SpSet(t),
+                        _ => Step::Rollback(t),
+                    };
+                    steps.push(step);
+                }
+                let ends = |rng: &mut Rng, which| match rng.below(5) {
+                    0 | 1 => Step::ScopeBack(t, which),
+                    _ => Step::ScopeMerge(t, which),
+                };
+                let (one, two) = (ends(&mut rng, first), ends(&mut rng, 1 - first));
+                match (second, rng.below(2)) {
+                    (false, _) => steps.push(one),
+                    (true, 0) => steps.extend([one, two]),
+                    (true, _) => steps.extend([two, one]),
+                }
+                match (mark, rng.below(3)) {
+                    (0 | 1, 0) => steps.push(Step::SpPop(t)),
+                    (0 | 1, _) => steps.push(Step::SpBack(t)),
+                    (2, 0) => steps.push(Step::UndoFinish(t)),
+                    (2, _) => steps.push(Step::UndoBack(t)),
+                    _ => {}
+                }
+                continue;
+            }
             9 => {
                 steps.extend([
                     Step::Rollback(other),
@@ -2074,6 +2287,19 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
             "a root read through the record of its host",
             tally.roots_by_host,
         ),
+        (
+            "a write scope rolled back with a write of its own",
+            tally.scopes_back,
+        ),
+        (
+            "a write scope merged behind a mark with a write of its own",
+            tally.merged_under_a_mark,
+        ),
+        (
+            "a batch applied while two write scopes are open",
+            tally.beside_a_scope,
+        ),
+        ("a call that an open write scope refuses", tally.scopes_open),
     ];
     for (what, count) in made {
         assert!(
@@ -2446,12 +2672,58 @@ fn the_staging_sequences_of_the_protocol_s_model_end_as_the_model_has_them() {
 fn marks() -> Vec<(&'static str, Vec<Step>, Vec<(usize, Ended)>)> {
     use Ended::{Conflict, Published};
     use Step::{
-        Commit, Del, Flat, Hold, Put, Rollback, SpBack, SpSet, UndoBack, UndoFinish, UndoOpen,
-        WriteHeld,
+        Commit, Del, Flat, Hold, Put, Rollback, ScopeBack, ScopeMerge, ScopeOpen, SpBack, SpSet,
+        UndoBack, UndoFinish, UndoOpen, WriteHeld,
     };
     let (x, y) = (M::X, M::Y);
     let aux = Flat(0, 0, true);
     vec![
+        (
+            "a foreign commit between a write in a write scope and the scope's rollback: the \
+             older entry of a node, behind the scope's, is hash-only when the commit writes \
+             its key",
+            vec![
+                Put(0, y, 1),
+                ScopeOpen(0, 0),
+                Put(0, y, 1),
+                Put(1, x, 1),
+                Commit(1),
+                ScopeBack(0, 0),
+                Commit(0),
+            ],
+            vec![(1, Published), (0, Conflict)],
+        ),
+        (
+            "a write scope merged after a savepoint, the rollback to the savepoint",
+            vec![
+                SpSet(0),
+                ScopeOpen(0, 0),
+                Put(0, y, 1),
+                ScopeMerge(0, 0),
+                SpBack(0),
+                aux.clone(),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
+        (
+            "a savepoint, an undo scope finished, a write scope merged: the rollback to the \
+             savepoint takes all three",
+            vec![
+                SpSet(0),
+                Put(0, x, 1),
+                UndoOpen(0),
+                Put(0, y, 1),
+                UndoFinish(0),
+                ScopeOpen(0, 0),
+                Put(0, y, 2),
+                ScopeMerge(0, 0),
+                SpBack(0),
+                Put(0, y, 1),
+                Commit(0),
+            ],
+            vec![(0, Published)],
+        ),
         (
             "an older entry of a node comes back from behind a newer one after a foreign commit \
              wrote its key",

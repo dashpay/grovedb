@@ -18,7 +18,7 @@ use crate::{
     writer::{Committed, Entered, Session, Staged, Txn, WriterError},
 };
 
-fn pages() -> Pages {
+pub(super) fn pages() -> Pages {
     let mut pages = Pages::default();
     pages.cell(1, b"h", b"tree", None);
     pages.cell(2, b"g", b"item", None);
@@ -29,7 +29,7 @@ fn node(subtree: Subtree, key: &'static [u8]) -> HostNode<'static> {
     HostNode { subtree, key }
 }
 
-fn host(key: &'static [u8], position: u8) -> Option<HostPut<'static>> {
+pub(super) fn host(key: &'static [u8], position: u8) -> Option<HostPut<'static>> {
     Some(HostPut {
         subtree: X,
         key,
@@ -37,7 +37,11 @@ fn host(key: &'static [u8], position: u8) -> Option<HostPut<'static>> {
     })
 }
 
-fn merk<'a>(subtree: Subtree, nodes: &'a [NodePut<'a>], removed: &'a [&'a [u8]]) -> MerkWrite<'a> {
+pub(super) fn merk<'a>(
+    subtree: Subtree,
+    nodes: &'a [NodePut<'a>],
+    removed: &'a [&'a [u8]],
+) -> MerkWrite<'a> {
     MerkWrite {
         subtree,
         nodes,
@@ -50,7 +54,7 @@ fn merk<'a>(subtree: Subtree, nodes: &'a [NodePut<'a>], removed: &'a [&'a [u8]])
 
 /// Applies the subtree writes, the change sets and the records as one
 /// batch whose handles saw the transaction as it is.
-fn apply(
+pub(super) fn apply(
     txn: &Txn<'_>,
     pages: &Pages,
     subtrees: &[SubtreeWrite<'_>],
@@ -74,7 +78,7 @@ fn refusal(refused: Result<impl std::fmt::Debug, WriterError>) -> BatchError {
 }
 
 /// Whether the transaction has a subtree entered under `subtree`.
-fn entered(txn: &Txn<'_>, pages: &Pages, subtree: Subtree) -> bool {
+pub(super) fn entered(txn: &Txn<'_>, pages: &Pages, subtree: Subtree) -> bool {
     match txn.entry(&Asked(pages), subtree).unwrap() {
         Entered::Pages => pages.entered(subtree).is_some(),
         Entered::Nothing => false,
@@ -259,7 +263,7 @@ fn a_drop_under_a_node_is_held_to_the_node_and_dated_at_its_read() {
     // Read again, it is the drop; and so is one that names no read.
     apply(&txn, &pages, &dated, &[], &[]).expect("the subtree leaves");
     assert!(!entered(&txn, &pages, Z));
-    txn.rollback();
+    txn.rollback().expect("no scope is open");
     let undated = [drop_under(Z, node(X, b"h"), None)];
     let batch = Batch {
         subtrees: &undated,
@@ -348,7 +352,7 @@ fn the_host_of_a_subtree_entered_if_absent_is_asked_for_at_the_commit() {
     assert_eq!(other.commit(), Ok(Committed::Published(3)));
     assert_eq!(refusal(txn.commit()), BatchError::HostAbsent { subtree: Y });
     // And under one that stays.
-    txn.rollback();
+    txn.rollback().expect("no scope is open");
     apply(&txn, &pages, &enter(b"h"), &[], &[]).expect("the subtree is entered");
     assert_eq!(txn.commit(), Ok(Committed::Published(4)));
 }
@@ -471,7 +475,7 @@ fn a_subtree_that_is_stated_anew_has_its_new_tree_type_and_keeps_what_it_holds()
     .expect("a drop");
     assert_eq!(other.commit(), Ok(Committed::Published(2)));
     assert_eq!(refusal(txn.commit()), BatchError::NotEntered { subtree: Z });
-    txn.rollback();
+    txn.rollback().expect("no scope is open");
 
     // A subtree that the transaction states anew and then drops is
     // dropped; one that it enters afterwards is as it is entered.

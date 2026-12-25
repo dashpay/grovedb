@@ -718,7 +718,7 @@ impl<'s> Case<'s> {
                 self.ended(t);
             }
             Step::Rollback(t) => {
-                self.txns[t].rollback();
+                self.txns[t].rollback().expect("no scope is open");
                 self.ended(t);
             }
             Step::SpSet => {
@@ -1157,7 +1157,7 @@ impl Case<'_> {
         match drawn {
             0..=13 => return self.random_commit(t, tally),
             14..=16 => {
-                self.txns[t].rollback();
+                self.txns[t].rollback().expect("no scope is open");
                 self.ended(t);
             }
             17..=23 => {
@@ -1294,7 +1294,7 @@ impl Case<'_> {
             // The transaction is as it was: it is rolled back.
             Err(_) => {
                 tally.entered_since += 1;
-                self.txns[t].rollback();
+                self.txns[t].rollback().expect("no scope is open");
                 self.ended(t);
             }
         }

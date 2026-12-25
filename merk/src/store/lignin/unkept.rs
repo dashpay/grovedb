@@ -11,6 +11,10 @@
 //! otherwise in the snapshot, whose answer the transaction's entry of
 //! that node then stands before.
 //!
+//! A write scope of such a transaction is read and written through a
+//! view of its own ([`LigninUnkept::scope`]), over the same pages: what
+//! it claims and how it ends is the writer's (`lignindb::writer::Scope`).
+//!
 //! **Nothing that is written through it is kept** (`lignindb::writer`).
 
 use std::sync::{
@@ -18,7 +22,7 @@ use std::sync::{
     Arc,
 };
 
-use grovedb_storage::Error as StorageError;
+use grovedb_storage::{error::WriteScopeError, Error as StorageError};
 use lignin_tree::{
     hash::Stale,
     layer::{cell_of, of_cell, Brought, Hosts, Identity, Key, Link, Record, Side, Small, Value},
@@ -27,7 +31,8 @@ use lignin_tree::{
 use lignindb::{
     txn::{Batch, Subtree, SubtreeWrite, TxnError, Unit},
     writer::{
-        Base, Entered, Flat, Kept, Pages as WriterPages, PagesEntry, Read, Staged, Txn, WriterError,
+        Base, Entered, Flat, Kept, Pages as WriterPages, PagesEntry, Read, Scope, Staged, Txn,
+        WriterError,
     },
 };
 
@@ -55,6 +60,14 @@ fn fault(error: WriterError) -> Error {
         // A batch that is refused as the engine's transaction refuses
         // it is told as that refusal is, a conflict among them.
         WriterError::Batch(error) => engine_fault(TxnError::Batch(error)),
+        // A claim of another open scope is what stood in the way, and
+        // is named so through every seam, as an open scope is.
+        WriterError::ScopeOverlap(_) => {
+            Error::StorageError(StorageError::WriteScope(WriteScopeError::Overlap))
+        }
+        WriterError::ScopesOpen => {
+            Error::StorageError(StorageError::WriteScope(WriteScopeError::ScopesOpen))
+        }
         error => refused(&error.to_string()),
     }
 }
@@ -184,10 +197,28 @@ impl Base for Pages<'_, '_> {
 /// whose pages lie under its layer, as the store reads and writes
 /// through it.
 pub struct LigninUnkept<'s> {
-    base: LigninSnapshot<'s>,
-    txn: Txn<'s>,
+    base: Arc<LigninSnapshot<'s>>,
+    txn: Through<'s>,
     /// The version the last read through this view was made at.
     version: AtomicU64,
+}
+
+/// What a view of the writer reads and writes through: a transaction,
+/// or a write scope of one.
+enum Through<'s> {
+    Txn(Txn<'s>),
+    Scope(Scope<'s>),
+}
+
+impl<'s> std::ops::Deref for Through<'s> {
+    type Target = Txn<'s>;
+
+    fn deref(&self) -> &Txn<'s> {
+        match self {
+            Self::Txn(txn) => txn,
+            Self::Scope(scope) => scope.txn(),
+        }
+    }
 }
 
 impl std::fmt::Debug for LigninUnkept<'_> {
@@ -198,17 +229,40 @@ impl std::fmt::Debug for LigninUnkept<'_> {
 
 impl<'s> LigninUnkept<'s> {
     /// The store's view of `txn`, over the snapshot `base`.
-    pub const fn new(base: LigninSnapshot<'s>, txn: Txn<'s>) -> Self {
+    pub fn new(base: LigninSnapshot<'s>, txn: Txn<'s>) -> Self {
         Self {
-            base,
-            txn,
+            base: Arc::new(base),
+            txn: Through::Txn(txn),
             version: AtomicU64::new(0),
         }
     }
 
-    /// The transaction.
-    pub const fn txn(&self) -> &Txn<'s> {
+    /// The transaction, or for the view of a write scope the handle
+    /// that reads and writes through the scope.
+    pub fn txn(&self) -> &Txn<'s> {
         &self.txn
+    }
+
+    /// The view of a write scope of the transaction, opened for it:
+    /// over the same pages. It is refused through the view of a scope.
+    pub fn scope(&self) -> Result<Self, Error> {
+        let scope = self.txn.scope()?;
+        Ok(Self {
+            base: Arc::clone(&self.base),
+            txn: Through::Scope(scope),
+            version: AtomicU64::new(0),
+        })
+    }
+
+    /// Ends the write scope that this is the view of with its merge,
+    /// or with `merge` false with its rollback. The view of a
+    /// transaction ends as one that is dropped.
+    pub fn end_scope(self, merge: bool) {
+        match (self.txn, merge) {
+            (Through::Scope(scope), true) => scope.merge(),
+            (Through::Scope(scope), false) => scope.rollback(),
+            (Through::Txn(_), _) => {}
+        }
     }
 
     /// What a read shows of the node of `record`, whose value is read
@@ -416,7 +470,7 @@ impl Access for LigninUnkept<'_> {
     fn subtree(&self, subtree: &Prefix) -> Result<Option<LigninEntry>, Error> {
         let entered = (self.txn).entry(&Under(&self.base), Subtree::new(*subtree))?;
         Ok(match entered {
-            Entered::Pages => return self.base.subtree(subtree),
+            Entered::Pages => return Access::subtree(&*self.base, subtree),
             Entered::Nothing => None,
             Entered::This {
                 tree_type,
@@ -443,7 +497,7 @@ impl Access for LigninUnkept<'_> {
         let unit = Unit::new(column(keyspace), Subtree::new(*subtree));
         match self.txn.flat(&Under(&self.base), unit, key)? {
             Flat::Held(held) => Ok(held.map(|value| value.to_vec())),
-            Flat::Pages(prefix) => Access::record(&self.base, keyspace, prefix.as_bytes(), key),
+            Flat::Pages(prefix) => Access::record(&*self.base, keyspace, prefix.as_bytes(), key),
         }
     }
 

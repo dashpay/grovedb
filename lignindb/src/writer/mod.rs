@@ -30,4 +30,4 @@ pub use error::WriterError;
 pub use read::{Flat, Pages, Read};
 pub use session::{Counts, Session, View};
 pub use stands::{Entered, Name, PagesEntry};
-pub use txn::{Applied, Committed, Kept, Staged, Txn};
+pub use txn::{Applied, Committed, Kept, Scope, Staged, Txn};

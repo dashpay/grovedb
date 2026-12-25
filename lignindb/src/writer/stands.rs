@@ -256,6 +256,9 @@ impl Stood {
 /// first-write version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Took {
+    /// Which of its transaction's it is: how many that transaction took
+    /// out before it.
+    pub(super) serial: u64,
     /// The version that the operation read.
     pub(super) first: u64,
     /// Whether a commit outside the transaction wrote under it after

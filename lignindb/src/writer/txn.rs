@@ -23,6 +23,7 @@ use super::{
     stands::{Entered, Name, Own, OwnUnder, Standing, Stood, Took},
 };
 use crate::savepoint::SavepointError;
+use crate::scope::table::{Lineage, Refused, ScopeId, Scopes, Who};
 use crate::txn::{
     Batch, BatchError, Column, Differs, HostName, HostPut, Hosted, LinkPut, MerkWrite, NodePut,
     RecordWrite, RootPut, Subtree, SubtreeWrite, Unit, ValuePut,
@@ -153,12 +154,12 @@ enum Undo {
     Stands(Subtree, Option<OwnUnder>),
     /// A name that it had not left before.
     Gone(Name),
-    /// The newest of what it took out as a whole.
-    Took,
+    /// One of what it took out as a whole, by its number.
+    Took(u64),
     /// What it held as the root of a Merk before.
     Root(Generation, Option<Option<Key>>),
-    /// The newest of what it found a subtree not entered under.
-    Look,
+    /// A subtree that it found not entered under a node.
+    Look(Subtree, Subtree, Key),
     /// It kept under the second Merk what it kept under the first.
     Renoted(Generation, Generation),
     /// What it had stated anew of a subtree before.
@@ -260,6 +261,18 @@ pub(super) struct State {
     /// A count that every applied write and every rewind raises, and
     /// nothing lowers.
     count: u64,
+    /// How many entries `took` has had.
+    taken: u64,
+    /// The write scopes of the transaction: which are open, and what
+    /// each claims (`transactions.md` section 9).
+    scopes: Scopes,
+    /// What the writes of each open write scope changed, the newest
+    /// last: an undo list of its own, which stands in `undo` for each
+    /// call that is made through the scope.
+    scoped: Vec<(ScopeId, Vec<Undo>)>,
+    /// The write scope that the call which holds the state is made
+    /// through.
+    within: Option<ScopeId>,
 }
 
 impl State {
@@ -782,6 +795,7 @@ impl State {
         clear: bool,
     ) -> Result<(), WriterError> {
         let mut took = Took {
+            serial: 0,
             first: version,
             met: false,
             prefixes: Vec::new(),
@@ -863,10 +877,7 @@ impl State {
                 self.forget(under, true);
             }
         }
-        self.took.push(took);
-        if self.marked() {
-            self.undo.push(Undo::Took);
-        }
+        self.take_whole(took);
         Ok(())
     }
 
@@ -907,7 +918,26 @@ impl State {
     fn look(&mut self, subtree: Subtree, host: Subtree, key: &[u8]) {
         self.looks.push((subtree, host, Key::new(key)));
         if self.marked() {
-            self.undo.push(Undo::Look);
+            self.undo.push(Undo::Look(subtree, host, Key::new(key)));
+        }
+    }
+
+    /// Adds `took` to what the transaction took out as a whole.
+    fn take_whole(&mut self, mut took: Took) {
+        took.serial = self.taken;
+        self.taken += 1;
+        if self.marked() {
+            self.undo.push(Undo::Took(took.serial));
+        }
+        self.took.push(took);
+    }
+
+    /// Puts the undo list of the open write scope `id` where the list
+    /// in `undo` is, and that one in its place.
+    fn swap_undo(&mut self, id: ScopeId) {
+        let Self { scoped, undo, .. } = self;
+        if let Some((_, list)) = scoped.iter_mut().find(|(of, _)| *of == id) {
+            std::mem::swap(undo, list);
         }
     }
 
@@ -927,9 +957,14 @@ impl State {
         }
     }
 
-    /// Whether a mark is open: a write then says what it changed.
+    /// Whether a mark is open: a write then says what it changed. A
+    /// write through a write scope always does, into the scope's own
+    /// list.
     fn marked(&self) -> bool {
-        self.applying || !self.savepoints.is_empty() || !self.undo_scopes.is_empty()
+        self.applying
+            || self.within.is_some()
+            || !self.savepoints.is_empty()
+            || !self.undo_scopes.is_empty()
     }
 
     fn put(&mut self, identity: Identity, entry: Entry) {
@@ -1080,8 +1115,13 @@ impl State {
                         None => self.subtrees.roots.remove(&merk),
                     };
                 }
-                Some(Undo::Look) => {
-                    self.looks.pop();
+                // The writes of two write scopes come in any order:
+                // each takes back its own.
+                Some(Undo::Look(subtree, host, key)) => {
+                    let found = (subtree, host, key);
+                    if let Some(at) = self.looks.iter().rposition(|look| *look == found) {
+                        self.looks.remove(at);
+                    }
                 }
                 Some(Undo::Anew(subtree, before)) => {
                     match before {
@@ -1100,8 +1140,12 @@ impl State {
                 }
                 // What was taken out goes with its mark, as an entry
                 // does (CF4).
-                Some(Undo::Took) => {
-                    if self.took.pop().is_some_and(|took| took.met) {
+                Some(Undo::Took(serial)) => {
+                    let at = self.took.iter().rposition(|took| took.serial == serial);
+                    if at
+                        .map(|at| self.took.remove(at))
+                        .is_some_and(|took| took.met)
+                    {
                         self.met -= 1;
                     }
                 }
@@ -1214,11 +1258,180 @@ struct Shape<'a, 'b> {
 /// A transaction of a [`Session`]: it reads its own writes and otherwise
 /// the newest view at each operation, and its commit publishes its writes
 /// as one group.
+///
+/// A [`Scope`] of it is written through such a handle too
+/// ([`Scope::txn`]): it reads and writes what the transaction holds,
+/// under the claims of its scope.
 pub struct Txn<'s> {
     session: &'s Session,
     /// What the transaction holds. The session knows it too, to compare
     /// each commit with it (`Session::meet_others`).
     state: Arc<Mutex<State>>,
+    /// Who reads and writes through this handle: the transaction
+    /// itself, or one of its write scopes.
+    who: Who,
+}
+
+/// The state of a transaction, held for one call. Through a write scope
+/// the scope's own undo list stands in the place of the transaction's
+/// for the call: every write then says what it changed, and says it to
+/// the scope.
+struct Locked<'a> {
+    state: MutexGuard<'a, State>,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.state.within.take() {
+            self.state.swap_undo(id);
+        }
+    }
+}
+
+/// Which subtree hangs below which, for the claims of write scopes
+/// (`transactions.md` SC3): by every place a subtree hangs for the
+/// transaction, or hung before a write of a scope that is open took it
+/// out. That is where the batch that asks enters it, where the
+/// transaction entered it, where a commit entered it, and where the
+/// pages have it, whether or not the subtree still stands there: a
+/// claim of another scope is on the subtree as it was before, so what
+/// is below a subtree that an open scope took out is refused, and not
+/// read as nothing.
+struct Hung<'a, F> {
+    state: &'a State,
+    /// The subtrees that the batch which asks enters, each with the
+    /// subtree of its host.
+    entering: &'a [(Subtree, Subtree)],
+    /// What the pages hold of a subtree.
+    pages: F,
+}
+
+impl<E, F> Lineage for Hung<'_, F>
+where
+    F: FnMut(Subtree) -> Result<Option<Arc<Standing>>, E>,
+{
+    type Error = E;
+
+    fn below(&mut self, subtree: &Subtree, above: &Subtree) -> Result<bool, E> {
+        let host = |merk: &Standing| merk.host.as_ref().map(|host| host.subtree);
+        let mut seen = BTreeSet::from([*subtree]);
+        let mut reached = vec![*subtree];
+        while let Some(at) = reached.pop() {
+            let stated = self.entering.iter().filter(|(entered, _)| *entered == at);
+            let mut hosts: Vec<Subtree> = stated.map(|(_, host)| *host).collect();
+            let own = self.state.subtrees.stands.get(&at);
+            hosts.extend(own.and_then(|held| held.merk.as_deref()).and_then(host));
+            // What a write of an open scope replaced is in that scope's
+            // list, and in the list of the call that asks.
+            let lists = self.state.scoped.iter().map(|(_, list)| list);
+            for undone in lists.chain([&self.state.undo]).flatten() {
+                if let Undo::Stands(
+                    of,
+                    Some(OwnUnder {
+                        merk: Some(merk), ..
+                    }),
+                ) = undone
+                    && *of == at
+                {
+                    hosts.extend(host(merk));
+                }
+            }
+            if let Some(Some(committed)) = self.state.view.subtrees.stands.get(at.as_bytes()) {
+                hosts.extend(host(committed));
+            }
+            hosts.extend((self.pages)(at)?.as_deref().and_then(host));
+            for host in hosts {
+                if host == *above {
+                    return Ok(true);
+                }
+                if seen.insert(host) {
+                    reached.push(host);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// What a claim that was not granted is to the caller.
+fn overlap<E: From<WriterError>>(refused: Refused<E>) -> E {
+    match refused {
+        Refused::Overlap(unit) => WriterError::ScopeOverlap(unit).into(),
+        Refused::Lineage(error) => error,
+    }
+}
+
+/// A write scope of a transaction (`transactions.md` section 9): what
+/// one thread writes the transaction through, beside the scopes of
+/// other threads.
+///
+/// - **It claims the units it touches**, a column of a subtree each: a
+///   unit that it read is read by any number of scopes and written by
+///   none, and a unit that it wrote is its own until it ends (SC3). A
+///   call that a claim of another open scope stands against is refused
+///   at once ([`WriterError::ScopeOverlap`]) and has no effect. A
+///   batch claims as the engine's scope has it (`crate::scope`): what
+///   it writes, the Merks that a node it puts names as hosted, and
+///   everything below a subtree that it drops, clears or moves.
+/// - **It reads its own writes, then the transaction's, then what is
+///   committed** (SC4). The writes of all scopes are in the one part
+///   of the layer that the transaction has: the claims keep a scope
+///   from every unit that another open scope wrote.
+/// - **It ends by its merge or its rollback** (SC6). What each of its
+///   writes changed is in an undo list of its own. A merge puts that
+///   list onto the transaction's where a savepoint or an undo scope of
+///   the transaction is open, so that a rewind of that mark takes the
+///   scope's writes with what came before them; with no mark open the
+///   list is let go. A rollback takes the list back, the newest first,
+///   and what the other scopes wrote stays: their units are others. A
+///   scope that is dropped is rolled back.
+/// - **The transaction's savepoints, its undo scopes, its commit and
+///   its rollback need every scope closed** (SC8).
+pub struct Scope<'s> {
+    txn: Txn<'s>,
+}
+
+impl std::fmt::Debug for Scope<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scope").finish_non_exhaustive()
+    }
+}
+
+impl<'s> Scope<'s> {
+    /// The handle that reads and writes through the scope.
+    pub const fn txn(&self) -> &Txn<'s> {
+        &self.txn
+    }
+
+    /// Ends the scope: its writes are the transaction's from here on.
+    pub fn merge(self) {
+        self.txn.end_scope(true);
+    }
+
+    /// Ends the scope and takes back what was written through it.
+    pub fn rollback(self) {
+        self.txn.end_scope(false);
+    }
+}
+
+impl Drop for Scope<'_> {
+    fn drop(&mut self) {
+        self.txn.end_scope(false);
+    }
 }
 
 impl std::fmt::Debug for Txn<'_> {
@@ -1323,7 +1536,11 @@ impl<'s> Txn<'s> {
     pub(super) fn new(session: &'s Session) -> Self {
         let state = Arc::new(Mutex::new(State::fresh(session.view(), 0)));
         session.register(&state);
-        Self { session, state }
+        Self {
+            session,
+            state,
+            who: Who::OUTSIDE,
+        }
     }
 
     /// The session.
@@ -1331,8 +1548,200 @@ impl<'s> Txn<'s> {
         self.session
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Locked<'_> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = self.who.id() {
+            state.swap_undo(id);
+            state.within = Some(id);
+        }
+        Locked { state }
+    }
+
+    /// Holds the transaction for a call on its savepoints or its undo
+    /// scopes, which none takes while a write scope is open, nor
+    /// through one (`transactions.md` SC8).
+    fn unscoped(&self) -> Result<Locked<'_>, SavepointError> {
+        let state = self.lock();
+        match self.who.id().is_some() || state.scopes.any_open() {
+            true => Err(SavepointError::ScopesOpen),
+            false => Ok(state),
+        }
+    }
+
+    /// Opens a write scope of the transaction ([`Scope`]). Any number
+    /// may be open. None is opened on a transaction that is poisoned,
+    /// nor through a scope.
+    pub fn scope(&self) -> Result<Scope<'s>, WriterError> {
+        if self.who.id().is_some() {
+            return Err(WriterError::ScopesOpen);
+        }
+        let mut state = self.lock();
+        if state.poisoned {
+            return Err(WriterError::Poisoned);
+        }
+        let id = state.scopes.open();
+        state.scoped.push((id, Vec::new()));
+        let txn = Self {
+            session: self.session,
+            state: Arc::clone(&self.state),
+            who: Who::scope(id),
+        };
+        Ok(Scope { txn })
+    }
+
+    /// Whether a write scope of the transaction is open.
+    pub fn scopes_open(&self) -> bool {
+        self.lock().scopes.any_open()
+    }
+
+    /// Ends the write scope that this handle is of, where it is open:
+    /// with its merge, or with its rollback.
+    fn end_scope(&self, merge: bool) {
+        let Some(id) = self.who.id() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = state.scoped.iter().position(|(of, _)| *of == id) else {
+            return;
+        };
+        let (_, mut list) = state.scoped.remove(at);
+        state.scopes.close(id);
+        match merge {
+            // What a merged scope wrote is the transaction's: a mark of
+            // the transaction that was set before takes it back with
+            // what was written before the scope (WT8).
+            true => {
+                if state.marked() && !planted(Fault::MergeForgetsItsWrites) {
+                    state.undo.append(&mut list);
+                }
+            }
+            false => {
+                std::mem::swap(&mut state.undo, &mut list);
+                state.rewind(0);
+                std::mem::swap(&mut state.undo, &mut list);
+            }
+        }
+    }
+
+    /// Takes the read claim of this handle on `unit`
+    /// (`transactions.md` SC3): kept for a write scope until it ends,
+    /// and checked alone for the transaction itself, which reads as a
+    /// scope that ends with the call. `pages` says what the pages hold
+    /// of a subtree.
+    fn claim_read<E: From<WriterError>>(
+        &self,
+        state: &mut State,
+        unit: Unit,
+        pages: impl FnMut(Subtree) -> Result<Option<Arc<Standing>>, E>,
+    ) -> Result<(), E> {
+        if !state.scopes.any_open() {
+            return Ok(());
+        }
+        let mut scopes = std::mem::take(&mut state.scopes);
+        let mut hung = Hung {
+            state,
+            entering: &[],
+            pages,
+        };
+        let claimed = scopes.read(self.who, unit, &mut hung);
+        state.scopes = scopes;
+        claimed.map_err(overlap)
+    }
+
+    /// Takes the claims of `batch` for this handle (SC3), all of them
+    /// or none: as the engine's scope takes them
+    /// (`crate::scope`, "Claims"). The transaction itself writes as a
+    /// scope that is opened for the batch and merged with it: that
+    /// scope is given back, to be closed after the application.
+    fn claim_batch(
+        &self,
+        state: &mut State,
+        batch: &Batch<'_>,
+        base: &dyn Base,
+    ) -> Result<Option<ScopeId>, WriterError> {
+        if !state.scopes.any_open() {
+            return Ok(None);
+        }
+        let mut units: Vec<Unit> = (batch.merks.iter())
+            .map(|merk| Unit::data(merk.subtree))
+            .collect();
+        units.extend(batch.records.iter().map(RecordWrite::unit));
+        let mut whole = batch.leaving();
+        let mut entering = Vec::new();
+        let every = |subtree| Column::ALL.map(|column| Unit::new(column, subtree));
+        for write in batch.subtrees {
+            let subtree = write.subtree();
+            match write {
+                SubtreeWrite::Enter { host, .. } | SubtreeWrite::EnterIfAbsent { host, .. } => {
+                    units.push(Unit::data(subtree));
+                    entering.extend(host.map(|host| (subtree, host.subtree)));
+                }
+                SubtreeWrite::Clear { .. } | SubtreeWrite::Convert { .. } => {
+                    units.push(Unit::data(subtree));
+                }
+                SubtreeWrite::Drop { .. }
+                | SubtreeWrite::DropUnder { .. }
+                | SubtreeWrite::DropIfEntered { .. } => units.extend(every(subtree)),
+                SubtreeWrite::Move { .. }
+                | SubtreeWrite::RemoveIfEntered { .. }
+                | SubtreeWrite::NotUnder { .. } => {}
+            }
+        }
+        // A move claims every prefix it names, on either side, whole
+        // and in every column, with what is below each (MV8).
+        for named in batch
+            .moves()
+            .flat_map(|moving| moving.named().collect::<Vec<_>>())
+        {
+            units.extend(every(named));
+            whole.push(named);
+        }
+        units.sort_unstable();
+        units.dedup();
+        // What is written is no read beside: the Merks that a node
+        // names as hosted, the Merk of a node that a drop is dated by,
+        // and a subtree that is said not to be under a node.
+        let nodes = batch.merks.iter().flat_map(|merk| merk.nodes);
+        let hosted = nodes.filter_map(|node| match node.hosted {
+            Hosted::Set(hosted) => Some(hosted),
+            Hosted::Keep => None,
+        });
+        let mut reads: Vec<Unit> = (hosted.flatten())
+            .map(|hosted| Unit::data(*hosted))
+            .collect();
+        reads.extend(batch.subtrees.iter().filter_map(|write| match write {
+            SubtreeWrite::DropUnder {
+                host,
+                read: Some(_),
+                ..
+            } => Some(Unit::data(host.subtree)),
+            _ => None,
+        }));
+        reads.extend(batch.not_under().map(|(subtree, _)| Unit::data(subtree)));
+        reads.retain(|unit| units.binary_search(unit).is_err());
+        reads.sort_unstable();
+        reads.dedup();
+        let mut scopes = std::mem::take(&mut state.scopes);
+        let (id, alone) = match self.who.id() {
+            Some(id) => (id, None),
+            None => {
+                let id = scopes.open();
+                (id, Some(id))
+            }
+        };
+        let session = self.session;
+        let mut hung = Hung {
+            state,
+            entering: &entering,
+            pages: |at| session.of_pages(at, || base.entry(at).map_err(WriterError::Base)),
+        };
+        let claimed = scopes.write(id, &units, &reads, &whole, &mut hung);
+        if let (Err(_), Some(id)) = (&claimed, alone) {
+            scopes.close(id);
+        }
+        state.scopes = scopes;
+        claimed.map_err(overlap)?;
+        Ok(alone)
     }
 
     /// Begins an operation: it reads the newest view (`transactions.md`
@@ -1436,6 +1845,8 @@ impl<'s> Txn<'s> {
     ) -> Result<Option<Option<Identity>>, WriterError> {
         let mut state = self.lock();
         self.begin(&mut state);
+        let asked = |at| Ok(self.session.cached(at).flatten());
+        self.claim_read::<WriterError>(&mut state, Unit::data(subtree), asked)?;
         let Some(under) = state.under(self.session, subtree)? else {
             return Ok(Some(None));
         };
@@ -1532,6 +1943,11 @@ impl<'s> Txn<'s> {
     ) -> Result<Reading, P::Error> {
         let mut state = self.lock();
         self.begin(&mut state);
+        let session = self.session;
+        let unit = Unit::data(subtree);
+        self.claim_read(&mut state, unit, |at| {
+            session.of_pages(at, || pages.entry(at))
+        })?;
         let version = state.view.version;
         if !state.quiet() {
             for asked in [Some(subtree), host].into_iter().flatten() {
@@ -1626,6 +2042,10 @@ impl<'s> Txn<'s> {
     pub fn flat<P: Pages>(&self, pages: &P, unit: Unit, key: &[u8]) -> Result<Flat, P::Error> {
         let mut state = self.lock();
         self.begin(&mut state);
+        let session = self.session;
+        self.claim_read(&mut state, unit, |at| {
+            session.of_pages(at, || pages.entry(at))
+        })?;
         if let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key))) {
             return Ok(Flat::Held(own.clone()));
         }
@@ -1687,8 +2107,24 @@ impl<'s> Txn<'s> {
         if state.poisoned {
             return Err(WriterError::Poisoned);
         }
+        let alone = self.claim_batch(&mut state, batch, base)?;
+        let applied = self.apply_claimed(&mut state, batch, staged, base);
+        if let Some(id) = alone {
+            state.scopes.close(id);
+        }
+        applied
+    }
+
+    /// Applies `batch`, whose claims are taken ([`Self::apply`]).
+    fn apply_claimed(
+        &self,
+        state: &mut State,
+        batch: &Batch<'_>,
+        staged: &Staged<'_>,
+        base: &dyn Base,
+    ) -> Result<Applied, WriterError> {
         if batch.subtrees.is_empty() {
-            return self.apply_rest(&mut state, batch, staged, base, (&[], &[]));
+            return self.apply_rest(state, batch, staged, base, (&[], &[]));
         }
         // The subtrees of a batch come before its change sets and its
         // records, which are read as the subtrees stand afterwards. Each
@@ -1696,11 +2132,11 @@ impl<'s> Txn<'s> {
         // after them leaves nothing (`transactions.md` WT10).
         let mark = state.undo.len();
         state.applying = true;
-        let entered = self.apply_subtrees(&mut state, batch, staged, base);
+        let entered = self.apply_subtrees(state, batch, staged, base);
         state.applying = false;
         let applied = entered.and_then(|(entered, brought)| {
             let named = (entered.as_slice(), brought.as_slice());
-            self.apply_rest(&mut state, batch, staged, base, named)
+            self.apply_rest(state, batch, staged, base, named)
         });
         if applied.is_err() {
             state.unwind(mark, false);
@@ -2068,6 +2504,7 @@ impl<'s> Txn<'s> {
             (self.session).of_pages(subtree, || base.entry(subtree).map_err(WriterError::Base))
         };
         let mut entry = Took {
+            serial: 0,
             first: version,
             met: false,
             prefixes: from.iter().chain(&to).copied().collect(),
@@ -2253,10 +2690,7 @@ impl<'s> Txn<'s> {
         for (unit, key, value) in carried {
             state.put_flat(unit, &key, value);
         }
-        state.took.push(entry);
-        if state.marked() {
-            state.undo.push(Undo::Took);
-        }
+        state.take_whole(entry);
         Ok(to)
     }
 
@@ -2298,6 +2732,11 @@ impl<'s> Txn<'s> {
     pub fn entry<P: Pages>(&self, pages: &P, subtree: Subtree) -> Result<Entered, P::Error> {
         let mut state = self.lock();
         self.begin(&mut state);
+        let session = self.session;
+        let unit = Unit::data(subtree);
+        self.claim_read(&mut state, unit, |at| {
+            session.of_pages(at, || pages.entry(at))
+        })?;
         let rooted = state.subtrees.roots.is_empty() && state.view.subtrees.roots.is_empty();
         if state.quiet() && rooted {
             return Ok(Entered::Pages);
@@ -2556,7 +2995,8 @@ impl<'s> Txn<'s> {
                         state.put_flat(unit, &key, None);
                         state.date(&[(unit, Key::new(&key), Held::Flat, false)], version);
                     }
-                    state.took.push(Took {
+                    state.take_whole(Took {
+                        serial: 0,
                         first: version,
                         met: false,
                         prefixes: Vec::new(),
@@ -2566,9 +3006,6 @@ impl<'s> Txn<'s> {
                         moved: false,
                         range: Some((unit, start.into(), end.map(Into::into))),
                     });
-                    if state.marked() {
-                        state.undo.push(Undo::Took);
-                    }
                     continue;
                 }
             };
@@ -3402,6 +3839,9 @@ impl<'s> Txn<'s> {
     pub fn commit(&self) -> Result<Committed, WriterError> {
         let _one_at_a_time = (self.session.commit.lock()).unwrap_or_else(PoisonError::into_inner);
         let mut state = self.lock();
+        if self.who.id().is_some() || state.scopes.any_open() {
+            return Err(WriterError::ScopesOpen);
+        }
         if state.poisoned {
             return Err(WriterError::Poisoned);
         }
@@ -3638,11 +4078,16 @@ impl<'s> Txn<'s> {
     }
 
     /// Takes every write of the transaction back, with its savepoints,
-    /// its undo scopes and its poison (`transactions.md` WT9).
-    pub fn rollback(&self) {
+    /// its undo scopes and its poison (`transactions.md` WT9). It is
+    /// refused while a write scope is open, and through one (SC8).
+    pub fn rollback(&self) -> Result<(), WriterError> {
         let mut state = self.lock();
+        if self.who.id().is_some() || state.scopes.any_open() {
+            return Err(WriterError::ScopesOpen);
+        }
         let count = state.count + 1;
         *state = State::fresh(self.session.view(), count);
+        Ok(())
     }
 
     /// The count that every applied write and every rewind of the
@@ -3657,7 +4102,7 @@ impl<'s> Txn<'s> {
     /// Sets a savepoint (`transactions.md` WT8). Inside an undo scope it
     /// sets none and poisons the transaction (WT8a).
     pub fn set_savepoint(&self) -> Result<(), SavepointError> {
-        let mut state = self.lock();
+        let mut state = self.unscoped()?;
         if state.poisoned {
             return Err(SavepointError::Poisoned);
         }
@@ -3672,7 +4117,7 @@ impl<'s> Txn<'s> {
 
     /// Rolls back to the newest savepoint, which ends.
     pub fn rollback_to_savepoint(&self) -> Result<(), SavepointError> {
-        let mut state = self.lock();
+        let mut state = self.unscoped()?;
         if state.poisoned {
             return Err(SavepointError::Poisoned);
         }
@@ -3686,7 +4131,7 @@ impl<'s> Txn<'s> {
 
     /// Ends the newest savepoint and undoes nothing.
     pub fn pop_savepoint(&self) -> Result<(), SavepointError> {
-        let mut state = self.lock();
+        let mut state = self.unscoped()?;
         if state.poisoned {
             return Err(SavepointError::Poisoned);
         }
@@ -3702,7 +4147,7 @@ impl<'s> Txn<'s> {
 
     /// Opens an undo scope (WT8a).
     pub fn begin_undo_scope(&self) -> Result<(), SavepointError> {
-        let mut state = self.lock();
+        let mut state = self.unscoped()?;
         if state.poisoned {
             return Err(SavepointError::Poisoned);
         }
@@ -3713,7 +4158,7 @@ impl<'s> Txn<'s> {
 
     /// Ends the newest undo scope and undoes nothing.
     pub fn finish_undo_scope(&self) -> Result<(), SavepointError> {
-        let mut state = self.lock();
+        let mut state = self.unscoped()?;
         if state.poisoned {
             return Err(SavepointError::Poisoned);
         }
@@ -3726,7 +4171,7 @@ impl<'s> Txn<'s> {
 
     /// Ends the newest undo scope and takes back what was written in it.
     pub fn rollback_undo_scope(&self) -> Result<(), SavepointError> {
-        let mut state = self.lock();
+        let mut state = self.unscoped()?;
         if state.poisoned {
             return Err(SavepointError::Poisoned);
         }

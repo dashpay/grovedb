@@ -785,13 +785,15 @@ impl WriteView for grovedb_merk::store::lignin::LigninUnkept<'_> {
             Err(error) if error.is_conflict() => {
                 Err(Error::Commit(grovedb_storage::error::CommitError::Conflict))
             }
+            Err(lignindb::writer::WriterError::ScopesOpen) => {
+                Err(Error::WriteScope(WriteScopeError::ScopesOpen))
+            }
             Err(error) => Err(failed(&error.to_string())),
         }
     }
 
     fn rollback(&self, _db: &Db) -> Result<(), Error> {
-        self.txn().rollback();
-        Ok(())
+        (self.txn().rollback()).map_err(|error| merk_error(error.into()))
     }
 
     fn set_savepoint(&self) -> Result<(), Error> {
@@ -823,12 +825,39 @@ impl WriteView for grovedb_merk::store::lignin::LigninUnkept<'_> {
     }
 
     fn scope(&self) -> Result<Box<dyn ScopeView + '_>, Error> {
-        Err(not_supported(
-            "a write scope of the writer that keeps nothing",
-        ))
+        let view = Self::scope(self).map_err(merk_error)?;
+        // Read with the scope open: no undo scope is opened or closed
+        // beside it.
+        let undo_scopes = self.txn().undo_scope_depth();
+        Ok(Box::new(UnkeptScope { view, undo_scopes }))
     }
 
     fn lend(&self, _to: &mut dyn FnMut(&WriteTxn<'_>)) {}
+}
+
+/// The view of a write scope of the writer that keeps nothing, with how
+/// many undo scopes of its transaction were open when the scope was.
+struct UnkeptScope<'s> {
+    view: grovedb_merk::store::lignin::LigninUnkept<'s>,
+    undo_scopes: usize,
+}
+
+impl ScopeView for UnkeptScope<'_> {
+    fn view(&self) -> LigninView<'_> {
+        (&self.view).into()
+    }
+
+    fn merge(self: Box<Self>) {
+        self.view.end_scope(true);
+    }
+
+    fn rollback(self: Box<Self>) {
+        self.view.end_scope(false);
+    }
+
+    fn undo_scope_depth(&self) -> usize {
+        self.undo_scopes
+    }
 }
 
 enum Kind<'db> {

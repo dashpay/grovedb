@@ -3,6 +3,7 @@
 mod gens;
 mod looks;
 mod model;
+mod scopes;
 
 use std::{
     collections::BTreeMap,
@@ -604,7 +605,7 @@ fn undo_scopes_are_a_second_stack_and_a_savepoint_inside_one_poisons() {
     assert_eq!(txn.rollback_to_savepoint(), Err(SavepointError::Poisoned));
     assert_eq!(txn.commit(), Err(WriterError::Poisoned));
     let before = txn.stamp().0;
-    txn.rollback();
+    txn.rollback().expect("no scope is open");
     assert!(!txn.is_poisoned() && txn.undo_scope_depth() == 0);
     assert!(
         txn.stamp().0 > before,
