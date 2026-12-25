@@ -2,11 +2,16 @@
 //! engine on the reference workload: the same blocks are applied to two
 //! copies of one loaded database, one written by today's transaction and
 //! one through the writer, and every operation's answer and cost and the
-//! root hash after every block are compared.
+//! root hash after every block are compared. A second run makes each
+//! operation in a write scope of its transaction, which merges, and
+//! some first in one that is rolled back.
 
 use std::path::Path;
 
-use grovedb::{engine::lignin::LigninEngine, GroveDb};
+use grovedb::{
+    engine::{lignin::LigninEngine, Engine},
+    GroveDb,
+};
 use grovedb_version::version::GroveVersion;
 use lignin_testkit::workload::{apply, drive::Documents, Op, Stream};
 use lignindb::Options;
@@ -49,6 +54,18 @@ fn setting(name: &str, default: u64) -> u64 {
 
 #[test]
 fn blocks_of_the_reference_workload_hash_and_cost_as_on_todays_transaction() {
+    blocks_hash_and_cost_as_on_todays_transaction(false);
+}
+
+#[test]
+fn operations_in_write_scopes_hash_and_cost_as_on_todays_transaction() {
+    blocks_hash_and_cost_as_on_todays_transaction(true);
+}
+
+/// Applies the blocks to both copies and compares. With `scoped` each
+/// operation is made in a write scope that merges, and every third
+/// first in one that is rolled back.
+fn blocks_hash_and_cost_as_on_todays_transaction(scoped: bool) {
     let version = GroveVersion::latest();
     let loaded_blocks = setting("KEEPS_NOTHING_LOADED_BLOCKS", 10);
     let blocks = setting("KEEPS_NOTHING_BLOCKS", 10);
@@ -82,15 +99,44 @@ fn blocks_of_the_reference_workload_hash_and_cost_as_on_todays_transaction() {
         let ops = next_block(&mut stream);
         let (here, there) = (kept.start_transaction(), unkept.start_transaction());
         for (at, op) in ops.iter().enumerate() {
-            let wanted = apply(&kept, op, Some(&here), version);
-            let got = apply(&unkept, op, Some(&there), version);
-            let place = format!("block {block}, operation {at}: {op:?}");
-            assert_eq!(
-                format!("{:?}", got.value),
-                format!("{:?}", wanted.value),
-                "the answer of {place}"
-            );
-            assert_eq!(got.cost, wanted.cost, "the cost of {place}");
+            let merges: &[Option<bool>] = match (scoped, at % 3) {
+                (false, _) => &[None],
+                (true, 0) => &[Some(false), Some(true)],
+                (true, _) => &[Some(true)],
+            };
+            for merge in merges {
+                let place = format!("block {block}, operation {at}, in a scope {merge:?}: {op:?}");
+                let (wanted, got) = match merge {
+                    None => {
+                        let wanted = apply(&kept, op, Some(&here), version);
+                        (wanted, apply(&unkept, op, Some(&there), version))
+                    }
+                    Some(merge) => {
+                        let in_kept = kept.engine().open_write_scope(&here);
+                        let in_kept = in_kept.expect("a write scope");
+                        let in_unkept = unkept.engine().open_write_scope(&there);
+                        let in_unkept = in_unkept.expect("a write scope");
+                        let through = LigninEngine::scope_transaction(&in_kept);
+                        let wanted = apply(&kept, op, Some(through), version);
+                        let through = LigninEngine::scope_transaction(&in_unkept);
+                        let got = apply(&unkept, op, Some(through), version);
+                        for (db, scope) in [(&kept, in_kept), (&unkept, in_unkept)] {
+                            let ended = match merge {
+                                true => db.engine().merge_write_scope(scope),
+                                false => db.engine().rollback_write_scope(scope),
+                            };
+                            ended.expect("the scope ends");
+                        }
+                        (wanted, got)
+                    }
+                };
+                assert_eq!(
+                    format!("{:?}", got.value),
+                    format!("{:?}", wanted.value),
+                    "the answer of {place}"
+                );
+                assert_eq!(got.cost, wanted.cost, "the cost of {place}");
+            }
         }
         let wanted = kept
             .root_hash(Some(&here), version)

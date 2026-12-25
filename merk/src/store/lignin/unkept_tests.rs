@@ -18,8 +18,8 @@ use super::{
     },
     flat::{FlatAccess, FlatWalk},
     tests::{apply, version, Lignin, Outcome, NO_VALUE_DEFINED_COST},
-    LigninBatch, LigninEntry, LigninHost, LigninNodeStore, LigninSettled, LigninSnapshot,
-    LigninSubtree, LigninUnkept, LigninView,
+    LigninBatch, LigninEntry, LigninHost, LigninMove, LigninNodeStore, LigninSettled,
+    LigninSnapshot, LigninSubtree, LigninUnkept, LigninView,
 };
 use crate::{
     cost_model::Keyspace, store::NodeStore, CryptoHash, Error, Merk, Op, TreeFeatureType, TreeType,
@@ -1176,6 +1176,254 @@ fn a_subtree_of_the_pages_that_is_dropped_and_made_again_is_read_as_the_new_one(
         }
         if how != Again::OneBatch {
             assert_eq!(got.between, Some(false), "{how:?}");
+        }
+    }
+}
+
+/// What [`moved_onto`] cost and left.
+#[derive(Debug, PartialEq)]
+struct MovedOnto {
+    /// What each batch cost: Merk's cost and the batch's.
+    costs: Vec<OperationCost>,
+    /// The nodes that a transaction which was opened before the drop
+    /// reaches under the prefix of the dropped subtree, from the root
+    /// that one had, and under the prefix of the moved one, from its
+    /// root: when it is opened, and while the move is applied and not
+    /// committed.
+    beside: [[Vec<(Vec<u8>, Vec<u8>)>; 2]; 2],
+    /// What the transaction that moves the subtree reads once it has:
+    /// the nodes under the prefix the subtree was brought to, whether a
+    /// key has a node there that only the dropped Merk had, and whether
+    /// the root's key has a node under the prefix the subtree was taken
+    /// from.
+    made: (Vec<(Vec<u8>, Vec<u8>)>, bool, bool),
+    /// The same for the transaction that was opened before the drop,
+    /// once everything is committed, and for one that begins then.
+    later: [(Vec<(Vec<u8>, Vec<u8>)>, bool, bool); 2],
+    /// How the commits ended.
+    ended: Vec<Ended>,
+}
+
+/// Over the pages of [`hosted_in_the_pages`], whose roots are `above`
+/// and `below`. A transaction enters a second subtree under the element
+/// with the key 60, with two nodes, one of them under the key that the
+/// root of the first subtree has, and commits. A second is opened and
+/// reads both. A third drops the first subtree and moves the second to
+/// its prefix, under a new element with the key 51, as `how` says.
+fn moved_onto<'a>(
+    begin: &dyn Fn() -> Side<'a>,
+    how: Again,
+    above: Option<Vec<u8>>,
+    below: Option<Vec<u8>>,
+) -> MovedOnto {
+    let child = hosted();
+    let from: Prefix = [223; 32];
+    let under = |prefix: Prefix, key: u64| LigninSubtree {
+        prefix,
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(key),
+            hosted: vec![prefix],
+        }),
+    };
+    let (source, brought) = (under(from, 60), under(child.prefix, 51));
+    let (mut above, old_root) = (above, below);
+    let root_key = old_root.clone().expect("the Merk in the pages has a root");
+    let root_number = u64::from_be_bytes(root_key.clone().try_into().expect("eight bytes"));
+    // A key that the dropped Merk has, and the moved one has not.
+    let other = be((root_number + 1) % 9);
+    let has = |view: LigninView<'_>, subtree: &LigninSubtree, key: &[u8]| {
+        let reader = LigninNodeStore::deferred(view, subtree.clone(), None);
+        reader
+            .has_node(key)
+            .unwrap()
+            .expect("the key is looked for")
+    };
+    let mut costs = Vec::new();
+    let mut ended = Vec::new();
+
+    // The second subtree: its element, the enter and two nodes. The
+    // element is one of a tree: the handle that removes its node for the
+    // move notes where it read it, and the move is dated at that read.
+    let tree = grovedb_element::Element::empty_tree();
+    let tree = tree.serialize(version()).expect("an element");
+    let first = begin();
+    let view = first.view();
+    let staged = LigninBatch::new();
+    staged.enter(&source, b"tree").expect("the enter is staged");
+    let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+    let element = (be(60), Op::Put(tree, TreeFeatureType::BasicMerkNode));
+    let mut cost = apply(&mut upper, &[element]);
+    above = upper.root_key();
+    drop(upper);
+    let mut lower = open_in(view, &source, Some(&staged), None);
+    cost += apply(&mut lower, &[put(root_number, 1), put(20, 1)]);
+    let moved_root = lower.root_key();
+    drop(lower);
+    let applied = staged.apply(view);
+    cost += applied.cost;
+    applied.value.expect("the batch is applied");
+    costs.push(cost);
+    ended.push(first.commit());
+    drop(first);
+
+    let beside = begin();
+    let both = |view: LigninView<'_>| {
+        [
+            reached(view, &child, &old_root),
+            reached(view, &source, &moved_root),
+        ]
+    };
+    let at_first = both(beside.view());
+
+    // The element without the first subtree, and the drop of that
+    // subtree.
+    let gone = LigninSubtree {
+        prefix: child.prefix,
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(50),
+            hosted: Vec::new(),
+        }),
+    };
+    let dropped = |view: LigninView<'_>, above: &mut Option<Vec<u8>>| {
+        let staged = LigninBatch::new();
+        staged.drop_subtree(&gone);
+        let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+        let mut cost = apply(&mut upper, &[put(50, 4)]);
+        *above = upper.root_key();
+        drop(upper);
+        let applied = staged.apply(view);
+        cost += applied.cost;
+        applied.value.expect("the drop is applied");
+        cost
+    };
+    // The move: the element with the key 60 goes, one with the key 51
+    // hosts the subtree under the prefix of the first, after the drop of
+    // that one where `with_the_drop` says so.
+    let moved = |view: LigninView<'_>, above: &mut Option<Vec<u8>>, with_the_drop: bool| {
+        let staged = LigninBatch::new();
+        let mut ops = vec![put(51, 5), (be(60), Op::Delete)];
+        if with_the_drop {
+            staged.drop_subtree(&gone);
+            ops.insert(0, put(50, 4));
+        }
+        let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+        let mut cost = apply(&mut upper, &ops);
+        *above = upper.root_key();
+        drop(upper);
+        // The move is said once the element that hosts the subtree
+        // afterwards is written.
+        staged.move_subtree(&from, &child.prefix);
+        let settled = staged.settle(view);
+        cost += settled.cost;
+        let mut settled = settled.value.expect("the batch is settled");
+        settled.move_as(&LigninMove {
+            from,
+            to: child.prefix,
+            above: ROOT.prefix,
+            old_key: be(60),
+            new_key: be(51),
+            position: 0,
+            below: Vec::new(),
+        });
+        settled.host(brought.host.as_ref().expect("the new element"));
+        let applied = LigninSettled::apply(vec![settled], view, &[]);
+        cost += applied.cost;
+        applied.value.expect("the subtree is moved");
+        cost
+    };
+
+    let mut mover = begin();
+    match how {
+        Again::OneBatch => costs.push(moved(mover.view(), &mut above, true)),
+        Again::TwoBatches => {
+            costs.push(dropped(mover.view(), &mut above));
+            costs.push(moved(mover.view(), &mut above, false));
+        }
+        Again::TwoCommits => {
+            costs.push(dropped(mover.view(), &mut above));
+            ended.push(mover.commit());
+            drop(mover);
+            mover = begin();
+            costs.push(moved(mover.view(), &mut above, false));
+        }
+    }
+    let read = |view: LigninView<'_>| {
+        (
+            reached(view, &brought, &moved_root),
+            has(view, &brought, &other),
+            has(view, &source, &root_key),
+        )
+    };
+    let made = read(mover.view());
+    let meanwhile = both(beside.view());
+    ended.push(mover.commit());
+    drop(mover);
+    let later = begin();
+    MovedOnto {
+        costs,
+        beside: [at_first, meanwhile],
+        made,
+        later: [read(beside.view()), read(later.view())],
+        ended,
+    }
+}
+
+/// A subtree whose Merk is in the pages is dropped, and another subtree
+/// is moved to its prefix. The Merk that is read under the prefix from
+/// then on is the moved one, with the nodes it had under the prefix it
+/// came from, where nothing is entered any more: although the pages
+/// still hold the dropped Merk under the prefix, name its root there,
+/// and the moved Merk has a node under that root's key too. A
+/// transaction that was opened before reads both subtrees as they were
+/// for as long as nothing of it is committed.
+///
+/// The writer that keeps nothing reads, charges and ends as the engine's
+/// transactions do, whether the drop and the move are one batch, two
+/// batches of one transaction, or two commits.
+#[test]
+fn a_subtree_that_is_moved_onto_the_prefix_of_a_dropped_one_is_read_there() {
+    for how in [Again::OneBatch, Again::TwoBatches, Again::TwoCommits] {
+        let engine = Lignin::new();
+        let (above, below) = hosted_in_the_pages(&engine);
+        let begin = || Side::Engine(&engine, engine.path().begin());
+        let wanted = moved_onto(&begin, how, above, below);
+
+        let lignin = Lignin::new();
+        let (above, below) = hosted_in_the_pages(&lignin);
+        let path = lignin.path();
+        let session = path.keep_nothing().expect("a session over the pages");
+        let begin = || {
+            let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+            Side::Writer(LigninUnkept::new(base, session.begin()))
+        };
+        let got = moved_onto(&begin, how, above, below);
+        assert_eq!(got, wanted, "{how:?}");
+
+        assert!(
+            got.ended.iter().all(|ended| *ended == Ended::Published),
+            "{how:?}"
+        );
+        // The Merk of nine nodes and the one of two, as they were
+        // written.
+        let [dropped, moved] = &got.beside[0];
+        assert_eq!((dropped.len(), moved.len()), (9, 2), "{how:?}");
+        // The moved Merk under the prefix of the dropped one, and
+        // nothing where it came from.
+        for (nodes, other, left) in std::iter::once(&got.made).chain(&got.later) {
+            assert_eq!(nodes, moved, "{how:?}");
+            assert!(!other, "{how:?}: a key of the dropped Merk is read");
+            assert!(!left, "{how:?}: a node is read where the subtree came from");
+        }
+        match how {
+            // Nothing is committed while the move is applied.
+            Again::OneBatch | Again::TwoBatches => assert_eq!(got.beside[1], got.beside[0]),
+            // The drop is committed, and the move is not.
+            Again::TwoCommits => {
+                assert!(got.beside[1][0].is_empty(), "{how:?}");
+                assert_eq!(got.beside[1][1], *moved, "{how:?}");
+            }
         }
     }
 }

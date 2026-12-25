@@ -558,6 +558,8 @@ impl<'s> Case<'s> {
         let (key, value, hash) = ([host_key(q)], [q as u8], [200 + q as u8; 32]);
         let hosted = [subtree(q)];
         let (_, at) = self.read(&self.txns[t], H, key[0])?;
+        // The read of the node that hosts the subtree before.
+        let (_, read) = self.read(&self.txns[t], H, host_key(p))?;
         let nodes = [NodePut {
             key: &key,
             feature: &[0],
@@ -586,7 +588,7 @@ impl<'s> Case<'s> {
                 key: &key,
                 position: 0,
             },
-            read: None,
+            read,
             below: &[],
         }];
         let batch = Batch {

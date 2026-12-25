@@ -173,6 +173,11 @@ pub(super) struct Subtrees {
     /// stated another than the Merk was entered with: `None` for a Merk
     /// that was left with no node.
     pub(super) roots: Ordered<Option<Key>>,
+    /// The Merks, by their generations, that may hold a record which
+    /// their tree does not reach: a commit applied a batch to one by
+    /// key, or a batch that was not tight. A node that a handle made
+    /// in such a Merk is looked for by its key.
+    pub(super) unreached: Ordered<()>,
 }
 
 impl Subtrees {

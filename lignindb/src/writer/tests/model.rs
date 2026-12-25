@@ -936,6 +936,10 @@ struct Tally {
     /// The marks, commits and rollbacks that an open write scope
     /// refused.
     scopes_open: u32,
+    /// The nodes that their handles made and that were taken as new
+    /// with nothing looked up, while the other Merk may hold a record
+    /// that its tree does not reach.
+    made_beside_unreached: u32,
 }
 
 impl Tally {
@@ -968,6 +972,7 @@ impl Tally {
             (&mut self.merged_under_a_mark, other.merged_under_a_mark),
             (&mut self.beside_a_scope, other.beside_a_scope),
             (&mut self.scopes_open, other.scopes_open),
+            (&mut self.made_beside_unreached, other.made_beside_unreached),
         ];
         for (mine, theirs) in pairs {
             *mine += theirs;
@@ -1867,6 +1872,8 @@ fn run(
         }
         let by_host = &session.counts().roots_by_host;
         case.tally.roots_by_host = by_host.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        let beside = &session.counts().made_beside_unreached;
+        case.tally.made_beside_unreached = beside.load(std::sync::atomic::Ordering::Relaxed) as u32;
         Ok((case.tally, case.log))
     }));
     plant(None);
@@ -2148,7 +2155,7 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
                 }
                 continue;
             }
-            9 => {
+            9 | 18 => {
                 steps.extend([
                     Step::Rollback(other),
                     Step::Del(other, M::Y, 1),
@@ -2300,6 +2307,10 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
             tally.beside_a_scope,
         ),
         ("a call that an open write scope refuses", tally.scopes_open),
+        (
+            "a made node taken as new beside a Merk with an unreached record",
+            tally.made_beside_unreached,
+        ),
     ];
     for (what, count) in made {
         assert!(

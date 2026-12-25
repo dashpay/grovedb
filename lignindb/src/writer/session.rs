@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, PoisonError, Weak,
     },
 };
@@ -128,6 +128,10 @@ pub struct Counts {
     /// Batches applied by key in everything: the stamp their handles saw
     /// was not the transaction's any more, or none was told.
     pub by_key_applications: AtomicU64,
+    /// Nodes that their handles made and that took their identities
+    /// with nothing looked up, while another Merk than theirs may hold
+    /// a record that its tree does not reach.
+    pub made_beside_unreached: AtomicU64,
 }
 
 impl Counts {
@@ -157,10 +161,6 @@ pub struct Session {
     pub(super) source: Source,
     /// The first page number that no cell under the layer has.
     pages: u32,
-    /// Whether an application of the session was made by key, or of a
-    /// batch that is not tight: a Merk may hold a record that its tree
-    /// does not reach.
-    pub(super) loose: AtomicBool,
     known: Mutex<HashMap<Subtree, Known>>,
     published: Mutex<Published>,
     /// The version of the newest view.
@@ -194,7 +194,6 @@ impl Session {
         Ok(Self {
             source: Source::above(pages).ok_or(WriterError::BaseTooLarge)?,
             pages: pages.max(1),
-            loose: AtomicBool::new(false),
             known: Mutex::default(),
             published: Mutex::new(Published {
                 view: Arc::default(),

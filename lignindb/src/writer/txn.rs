@@ -164,6 +164,9 @@ enum Undo {
     Renoted(Generation, Generation),
     /// What it had stated anew of a subtree before.
     Anew(Subtree, Option<(Small, Option<u8>)>),
+    /// A Merk that it had not taken to hold a record which its tree
+    /// does not reach before.
+    Unreached(Generation),
 }
 
 /// How a transaction reads and writes the nodes under a prefix
@@ -263,6 +266,11 @@ pub(super) struct State {
     count: u64,
     /// How many entries `took` has had.
     taken: u64,
+    /// The Merks, by the generations the transaction writes them
+    /// under, that may hold a record which their tree does not reach:
+    /// the transaction applied a batch to each by key, or one that was
+    /// not tight.
+    unreached: BTreeSet<Generation>,
     /// The write scopes of the transaction: which are open, and what
     /// each claims (`transactions.md` section 9).
     scopes: Scopes,
@@ -735,6 +743,9 @@ impl State {
     /// under the Merk `from`: its changed nodes in the order of their
     /// keys, and the root it stated.
     fn renote(&mut self, from: Generation, to: Generation) {
+        if self.unreached.contains(&from) {
+            self.reach_no_more(to);
+        }
         self.own.renote(from, to);
         if let Some(root) = self.subtrees.roots.remove(&from) {
             self.subtrees.roots.insert(to, root);
@@ -919,6 +930,29 @@ impl State {
         self.looks.push((subtree, host, Key::new(key)));
         if self.marked() {
             self.undo.push(Undo::Look(subtree, host, Key::new(key)));
+        }
+    }
+
+    /// Whether the Merk that the transaction reads and writes as
+    /// `under` may hold a record which its tree does not reach: by an
+    /// application of the transaction itself, or of a commit. While
+    /// no Merk may, nothing is looked up.
+    fn may_hold_unreached(&self, under: &Under) -> bool {
+        let merks = [Some(under.own), under.committed];
+        let theirs = &self.view.subtrees.unreached;
+        if self.unreached.is_empty() && theirs.is_empty() {
+            return false;
+        }
+        merks.into_iter().flatten().any(|merk| {
+            self.unreached.contains(&merk) || theirs.get(&merk.get().to_be_bytes()).is_some()
+        })
+    }
+
+    /// Takes the Merk `merk` to hold a record that its tree may not
+    /// reach.
+    fn reach_no_more(&mut self, merk: Generation) {
+        if self.unreached.insert(merk) && self.marked() {
+            self.undo.push(Undo::Unreached(merk));
         }
     }
 
@@ -1129,6 +1163,11 @@ impl State {
                         None => self.subtrees.anew.remove(&subtree),
                     };
                 }
+                // The records that the tree did not reach went with
+                // the writes before this.
+                Some(Undo::Unreached(merk)) => {
+                    self.unreached.remove(&merk);
+                }
                 // Every write under the second Merk since was taken
                 // back before this: what is under it is what was under
                 // the first.
@@ -1173,6 +1212,10 @@ struct Planned<'a> {
     roots: Vec<(Generation, Option<Key>)>,
     /// The places that no longer hold.
     unplaced: Vec<(Subtree, Key)>,
+    /// The Merks that the batch writes by key, or as one that is not
+    /// tight: each may hold a record that its tree does not reach from
+    /// here on.
+    unreached: Vec<Generation>,
     /// The nodes whose record states the Merks their element hosts:
     /// where each is among the puts, the Merks by position where the
     /// batch names them, and what the node's record said of them
@@ -1186,10 +1229,10 @@ struct Told<'a, 'b> {
     as_read: bool,
     kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
     made: &'a dyn Fn(Subtree, &[u8]) -> bool,
-    /// Whether a node that its handle made is one that no key has: the
-    /// batch is tight and applied as its handles read, and so was every
-    /// application of the session before it.
-    made_is_new: bool,
+    /// Whether the batch is tight and applied as its handles read: a
+    /// node that its handle made is then one that no key has, in a
+    /// Merk whose tree reaches every record.
+    tight: bool,
     /// The stamp the batch tells for all its handles.
     stamp: Option<(u64, u64)>,
     /// The count of the transaction when it last ended: a stamp from
@@ -1469,6 +1512,8 @@ struct Moving<'a> {
     to: Subtree,
     /// The element that hosts it afterwards.
     host: HostPut<'a>,
+    /// Whether the move names a read of the node that hosts it before.
+    read: bool,
     /// The prefixes of the subtrees below it, before and afterwards.
     below: &'a [(Subtree, Subtree)],
 }
@@ -1480,12 +1525,13 @@ fn moving<'a>(write: &SubtreeWrite<'a>) -> Option<Moving<'a>> {
             from,
             to,
             host,
+            read,
             below,
-            ..
         } => Some(Moving {
             from,
             to,
             host,
+            read: read.is_some(),
             below,
         }),
         _ => None,
@@ -2206,6 +2252,17 @@ impl<'s> Txn<'s> {
             }
             state.look(subtree, host.subtree, host.key);
         }
+        // A move is dated at the read of the node that hosts its
+        // subtree before the batch.
+        for moving in &moves {
+            asked(moving.from)?;
+            let stood = state.stood(self.session, moving.from)?;
+            let Some(host) = stood.merk().and_then(|merk| merk.host.clone()) else {
+                continue;
+            };
+            asked(host.subtree)?;
+            self.date_move(state, base, staged, moving.read, &host)?;
+        }
         for write in batch.subtrees {
             match *write {
                 SubtreeWrite::Drop { subtree } | SubtreeWrite::Clear { subtree } => {
@@ -2244,7 +2301,14 @@ impl<'s> Txn<'s> {
                             let since = self.session.written_since(unit, host.key, read, version);
                             since == Some(false)
                         });
-                        if !untouched {
+                        // No date is needed where the transaction gave
+                        // the node its value itself: a commit that wrote
+                        // its key since meets that write.
+                        let own = matches!(
+                            state.newest(unit, host.key),
+                            Some(Held::Node { stated: true, .. } | Held::Removed | Held::Flat)
+                        );
+                        if !untouched && !own {
                             return Err(WriterError::Batch(BatchError::ValueTaken { subtree }));
                         }
                     }
@@ -2361,6 +2425,59 @@ impl<'s> Txn<'s> {
             entered.push(subtree);
         }
         Ok((entered, brought))
+    }
+
+    /// Dates a move at the read of the node `host` that hosts its
+    /// subtree before the batch, as a kept value is dated at its read
+    /// (`transactions.md` MV2, CF2a). `read` says whether the move
+    /// names one: it is the read that the handles of the batch were
+    /// opened at.
+    ///
+    /// The batch is refused where a commit outside the transaction
+    /// wrote that node's key since the read, or may have
+    /// (`ValueTaken`), and where the node is one that the transaction
+    /// did not write and the move names no read (`NoRead`). A node
+    /// that the transaction wrote itself with its value stated needs
+    /// no date: a commit that wrote its key since meets that write.
+    fn date_move(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        staged: &Staged<'_>,
+        read: bool,
+        host: &HostName,
+    ) -> Result<(), WriterError> {
+        let subtree = host.subtree;
+        let unit = Unit::data(subtree);
+        let version = state.view.version;
+        // A read that was made of the transaction as it is now has
+        // nothing written since.
+        if read && staged.stamp == Some((state.count, version)) {
+            return Ok(());
+        }
+        let untouched = read.then(|| {
+            let dated = staged.stamp.filter(|(count, _)| *count >= state.since);
+            dated.is_some_and(|(_, at)| {
+                self.session.written_since(unit, &host.key, at, version) == Some(false)
+            })
+        });
+        let refused = match (state.newest(unit, &host.key), untouched) {
+            (_, Some(true)) => None,
+            (None, None) => {
+                let there = match state.under(self.session, subtree)? {
+                    Some(under) => {
+                        (self.by_key(state, base, &under, subtree, &host.key)?).is_some()
+                    }
+                    None => false,
+                };
+                there.then_some(BatchError::NoRead { subtree })
+            }
+            (None | Some(Held::Node { stated: false, .. }), Some(false)) => {
+                Some(BatchError::ValueTaken { subtree })
+            }
+            _ => None,
+        };
+        refused.map_or(Ok(()), |refused| Err(WriterError::Batch(refused)))
     }
 
     /// Holds the moves of `batch` against what the batch states
@@ -2856,12 +2973,9 @@ impl<'s> Txn<'s> {
         let since = state.since;
         // An application by key, or of a batch that is not tight, can
         // leave a record that the tree of its Merk does not reach: from
-        // then on a key that a handle does not find may have a node.
+        // then on a key that a handle does not find in that Merk may
+        // have a node.
         let tight = as_read && staged.tight;
-        let loose = match tight {
-            true => self.session.loose.load(Ordering::Relaxed),
-            false => self.session.loose.swap(true, Ordering::Relaxed),
-        };
         let entered = |subtree: Subtree| entered.contains(&subtree);
         let brought = |subtree: Subtree| brought.contains(&subtree);
         let root_of = |subtree: Subtree| {
@@ -2875,8 +2989,7 @@ impl<'s> Txn<'s> {
             as_read,
             kept: staged.kept,
             made: staged.made,
-            made_is_new: (tight && (!loose || planted(Fault::MadeWhateverCameBefore)))
-                || planted(Fault::MadeWhateverTheStamp),
+            tight,
             stamp: staged.stamp,
             since,
             now: state.view.version,
@@ -2968,6 +3081,9 @@ impl<'s> Txn<'s> {
         }
         for (merk, root) in planned.roots {
             state.set_root(merk, root);
+        }
+        for merk in planned.unreached {
+            state.reach_no_more(merk);
         }
         state.date(&planned.dated, version);
         for (unit, key) in &planned.taken {
@@ -3205,6 +3321,16 @@ impl<'s> Txn<'s> {
         let under = self.written_under(state, base, subtree, told)?;
         let generation = under.own;
         let counts = self.session.counts();
+        // A node that its handle made is one that no key has where the
+        // batch is tight and applied as its handles read, in a Merk
+        // whose tree reaches every record: no application before left
+        // one there that it does not.
+        let reached = !state.may_hold_unreached(&under) || planted(Fault::MadeWhateverCameBefore);
+        let made_is_new = (told.tight && reached) || planted(Fault::MadeWhateverTheStamp);
+        let beside = !state.unreached.is_empty() || !state.view.subtrees.unreached.is_empty();
+        if !told.tight {
+            planned.unreached.push(generation);
+        }
         // The root that the change set states is kept where it is
         // another than the Merk has: a commit of a Merk states its
         // root whether it changed or not.
@@ -3240,10 +3366,13 @@ impl<'s> Txn<'s> {
             // node as the handle read its Merk. While the transaction
             // is as the handle read it the key has none now, and the
             // node takes its identity with nothing looked up.
-            let made = node.at.is_none() && told.made_is_new && (told.made)(subtree, node.key);
+            let made = node.at.is_none() && made_is_new && (told.made)(subtree, node.key);
             let found = match hinted {
                 Some(found) => found,
                 None if made => {
+                    if beside {
+                        Counts::add(&counts.made_beside_unreached);
+                    }
                     let identity = self.session.source.take();
                     (identity.ok_or(WriterError::NoIdentityLeft)?, Old::None)
                 }
@@ -3934,6 +4063,7 @@ impl<'s> Txn<'s> {
             keys,
             subtrees,
             took,
+            unreached,
             ..
         } = std::mem::take(&mut *state);
         // The records of a Merk that the transaction entered where a
@@ -3947,6 +4077,11 @@ impl<'s> Txn<'s> {
                 roots.insert(*to, root);
             }
         }
+        let now = |merk: Generation| {
+            let merged = merged.iter().find(|(_, from, _)| *from == merk);
+            merged.map_or(merk, |(.., to)| *to)
+        };
+        let unreached: Vec<Generation> = unreached.into_iter().map(now).collect();
         // The record keys the transaction wrote are the key set of its
         // commit (CF1), as they are, with what it took out as a whole
         // (CF5).
@@ -3989,6 +4124,9 @@ impl<'s> Txn<'s> {
             }
             for (merk, root) in roots {
                 (view.subtrees.roots).insert(&merk.get().to_be_bytes(), root);
+            }
+            for merk in unreached {
+                (view.subtrees.unreached).insert(&merk.get().to_be_bytes(), ());
             }
         });
         // The view the transaction read is let go of once the new one is

@@ -12,8 +12,8 @@ use super::{cell, put, Asked, Pages, X, Y, Z};
 use crate::txn::Unit;
 use crate::{
     txn::{
-        Batch, BatchError, Column, Differs, HostName, HostNode, HostPut, MerkWrite, NodePut,
-        RecordWrite, RootPut, Subtree, SubtreeWrite, ValuePut,
+        Batch, BatchError, Column, Differs, HostName, HostNode, HostPut, Hosted, MerkWrite,
+        NodePut, RecordWrite, RootPut, Subtree, SubtreeWrite, ValuePut,
     },
     writer::{Committed, Entered, Session, Staged, Txn, WriterError},
 };
@@ -600,4 +600,109 @@ fn the_removal_of_a_range_and_a_write_in_it_meet() {
     assert_eq!(two.commit(), Ok(Committed::Published(5)));
     assert_eq!(three.commit(), Ok(Committed::Published(6)));
     assert_eq!(one.commit(), Err(WriterError::Conflict));
+}
+
+/// A move is dated at the read of the node that hosted its subtree, as
+/// a kept value is dated at its read: a commit beside the transaction
+/// that wrote that node since the read refuses the batch as a conflict,
+/// and so does a read that the transaction cannot date. A move that
+/// names no read of a node which the transaction did not write is
+/// refused, and one of a node that it wrote with a value of its own is
+/// taken.
+#[test]
+fn a_move_is_dated_at_the_read_of_the_node_that_hosted_the_subtree() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let hosted = [Y];
+    // The subtree under `Z`, which the node `h` of `X` hosts, goes to
+    // `Y` under a new node `k` of `X`.
+    let moved = |txn: &Txn<'_>, read: Option<NodeHandle>, stamp: (u64, u64)| {
+        let host = NodePut {
+            hosted: Hosted::Set(&hosted),
+            ..put(b"k", &[3; 32], ValuePut::Value(b"tree"), None)
+        };
+        let moves = [SubtreeWrite::Move {
+            from: Z,
+            to: Y,
+            host: HostPut {
+                subtree: X,
+                key: b"k",
+                position: 0,
+            },
+            read,
+            below: &[],
+        }];
+        let nodes = [host];
+        let merks = [merk(X, &nodes, &[])];
+        let batch = Batch {
+            records: &[],
+            merks: &merks,
+            subtrees: &moves,
+        };
+        txn.apply(&batch, &Staged::at(stamp), &pages).map(drop)
+    };
+    let read = Some(cell(1));
+    let value_taken = BatchError::ValueTaken { subtree: X };
+
+    // A commit beside writes the node that hosts the subtree, after the
+    // mover's read and before its batch.
+    let txn = session.begin();
+    let stale = txn.stamp();
+    let other = session.begin();
+    let host = [put(
+        b"h",
+        &[4; 32],
+        ValuePut::Value(b"written"),
+        Some(cell(1)),
+    )];
+    apply(&other, &pages, &[], &[merk(X, &host, &[])], &[]).expect("a put");
+    assert_eq!(other.commit(), Ok(Committed::Published(1)));
+    assert_eq!(refusal(moved(&txn, read, stale)), value_taken);
+    assert!(entered(&txn, &pages, Z) && !entered(&txn, &pages, Y));
+    // From a new read the move is taken.
+    moved(&txn, read, txn.stamp()).expect("the subtree is moved");
+    assert!(!entered(&txn, &pages, Z) && entered(&txn, &pages, Y));
+    assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+
+    // No read is named: of a node that the transaction did not write,
+    // and of one that it wrote with a value of its own.
+    let back = |txn: &Txn<'_>, read: Option<NodeHandle>, stamp: (u64, u64)| {
+        let host = NodePut {
+            hosted: Hosted::Set(&[Z]),
+            ..put(b"h", &[5; 32], ValuePut::Value(b"tree"), None)
+        };
+        let moves = [SubtreeWrite::Move {
+            from: Y,
+            to: Z,
+            host: HostPut {
+                subtree: X,
+                key: b"h",
+                position: 0,
+            },
+            read,
+            below: &[],
+        }];
+        let nodes = [host];
+        let merks = [merk(X, &nodes, &[])];
+        let batch = Batch {
+            records: &[],
+            merks: &merks,
+            subtrees: &moves,
+        };
+        txn.apply(&batch, &Staged::at(stamp), &pages).map(drop)
+    };
+    let no_read = BatchError::NoRead { subtree: X };
+    assert_eq!(refusal(back(&txn, None, txn.stamp())), no_read);
+    let own = [put(b"k", &[6; 32], ValuePut::Value(b"own"), None)];
+    apply(&txn, &pages, &[], &[merk(X, &own, &[])], &[]).expect("the host is written");
+    back(&txn, None, txn.stamp()).expect("the subtree is moved");
+    assert!(entered(&txn, &pages, Z) && !entered(&txn, &pages, Y));
+    assert_eq!(txn.commit(), Ok(Committed::Published(3)));
+
+    // A read from before a rollback is one that cannot be dated.
+    let old = txn.stamp();
+    txn.rollback().expect("no scope is open");
+    assert_eq!(refusal(moved(&txn, read, old)), value_taken);
+    moved(&txn, read, txn.stamp()).expect("the subtree is moved");
+    assert_eq!(txn.commit(), Ok(Committed::Published(4)));
 }
