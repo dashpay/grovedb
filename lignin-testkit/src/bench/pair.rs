@@ -54,8 +54,10 @@
 
 use std::{
     io::{BufRead, BufReader, Write as _},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    time::Instant,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use grovedb_version::version::GroveVersion;
@@ -691,15 +693,27 @@ fn swapped(group: usize) -> bool {
     first == (group % 4 < 2)
 }
 
+/// How long the driver waits for an answer where it is not told: longer than
+/// a worker waits for the background work of its engine, twice, so that the
+/// worker is the one to say what did not end.
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(7_200);
+/// The most time a worker has to end by itself after a sitting has failed.
+const END_WITHIN: Duration = Duration::from_secs(60);
+
 /// A process that serves turns.
 struct Server {
+    engine: String,
     child: Child,
     turns: Option<ChildStdin>,
-    answers: BufReader<ChildStdout>,
+    /// The lines of its standard output, which a thread reads, so that a
+    /// wait for one can end without it.
+    answers: Option<Receiver<std::io::Result<String>>>,
+    /// How long an answer may take.
+    within: Duration,
 }
 
 impl Server {
-    fn start(command: &[String]) -> Result<Server, BenchError> {
+    fn start(engine: &str, command: &[String], within: Duration) -> Result<Server, BenchError> {
         let (program, args) = (command.split_first())
             .ok_or_else(|| BenchError::Check("a worker needs a command".to_string()))?;
         let mut child = Command::new(program)
@@ -710,19 +724,38 @@ impl Server {
             .map_err(|error| BenchError::io(format!("starting {program}"), error))?;
         let (turns, answers) = (child.stdin.take(), child.stdout.take());
         let answers = answers.ok_or_else(|| BenchError::Check("no answers".to_string()))?;
+        let (line, lines) = sync_channel(1);
+        // It ends with the worker, or with the first line nobody wants.
+        thread::spawn(move || {
+            let mut read = BufReader::new(answers).lines();
+            while read.next().is_some_and(|read| line.send(read).is_ok()) {}
+        });
         Ok(Server {
+            engine: engine.to_string(),
             child,
             turns,
-            answers: BufReader::new(answers),
+            answers: Some(lines),
+            within,
         })
     }
 
-    fn line(&mut self) -> Result<String, BenchError> {
-        let mut line = String::new();
-        match self.answers.read_line(&mut line) {
-            Ok(0) => Err(BenchError::Check("a worker ended early".to_string())),
-            Ok(_) => Ok(line.trim_end().to_string()),
-            Err(error) => Err(BenchError::io("reading a worker's answer", error)),
+    /// The next line of the worker, which was asked for `what`.
+    fn line(&mut self, what: &str) -> Result<String, BenchError> {
+        let early = || {
+            BenchError::Check(format!(
+                "the worker of {} ended before it answered {what:?}",
+                self.engine
+            ))
+        };
+        let answers = self.answers.as_ref().ok_or_else(early)?;
+        match answers.recv_timeout(self.within) {
+            Ok(Ok(line)) => Ok(line.trim_end().to_string()),
+            Ok(Err(error)) => Err(BenchError::io("reading a worker's answer", error)),
+            Err(RecvTimeoutError::Disconnected) => Err(early()),
+            Err(RecvTimeoutError::Timeout) => Err(BenchError::Check(format!(
+                "the worker of {} did not answer {what:?} within {:?}",
+                self.engine, self.within
+            ))),
         }
     }
 
@@ -734,26 +767,45 @@ impl Server {
         let turns = (self.turns.as_mut())
             .ok_or_else(|| BenchError::Check("the worker was told to end".to_string()))?;
         writeln!(turns, "{command}").map_err(|error| BenchError::io("asking for a turn", error))?;
-        let line = self.line()?;
-        serde_json::from_str(&line)
-            .map_err(|error| BenchError::Check(format!("a worker's answer {line:?}: {error}")))
+        let line = self.line(command)?;
+        serde_json::from_str(&line).map_err(|error| {
+            BenchError::Check(format!(
+                "the answer of the worker of {} to {command:?}, {line:?}: {error}",
+                self.engine
+            ))
+        })
     }
 
     fn end(mut self) -> Result<(), BenchError> {
         self.turns = None;
-        let status = (self.child.wait()).map_err(|error| BenchError::io("a worker", error))?;
-        match status.success() {
-            true => Ok(()),
-            false => Err(BenchError::Check(format!("a worker ended with {status}"))),
+        let ended = machine::ended_within(&mut self.child, self.within)
+            .map_err(|error| BenchError::io("a worker", error))?;
+        match ended {
+            Some(status) if status.success() => Ok(()),
+            Some(status) => Err(BenchError::Check(format!("a worker ended with {status}"))),
+            None => Err(BenchError::Check(format!(
+                "the worker of {} did not end within {:?} of its last turn",
+                self.engine, self.within
+            ))),
         }
     }
 }
 
 impl Drop for Server {
-    /// A sitting that fails leaves no worker behind: its commands end.
+    /// A sitting that fails leaves no worker behind: its commands end, and
+    /// nobody reads what it still writes. One that does not end by that is
+    /// killed, and its copy of the database stays.
     fn drop(&mut self) {
-        self.turns = None;
-        let _ = self.child.wait();
+        (self.turns, self.answers) = (None, None);
+        let limit = END_WITHIN.min(self.within);
+        if !matches!(machine::ended_within(&mut self.child, limit), Ok(Some(_))) {
+            eprintln!(
+                "lignin-bench: the worker of {} did not end within {limit:?} and is killed",
+                self.engine
+            );
+            let _ = self.child.kill();
+            let _ = machine::ended_within(&mut self.child, limit);
+        }
     }
 }
 
@@ -785,20 +837,29 @@ fn answers_of_both([first, second]: &mut [Server; 2], phase: &str) -> Result<Ans
 /// Runs a sitting over two workers, started with `commands`, and hands
 /// every turn to `seen` as it ends. Before each group of reads both engines
 /// do what `between` says: what a read costs RocksDB depends on how many
-/// files lie in level 0, and the groups are to see each number of them.
+/// files lie in level 0, and the groups are to see each number of them. A
+/// worker that takes longer than `within` for one answer, or to end, fails
+/// the sitting.
 pub fn drive(
     engines: [String; 2],
     commands: [Vec<String>; 2],
     plan: Vec<Plan>,
     drop_rule: DropRule,
     between: Between,
+    within: Duration,
     mut seen: impl FnMut(&Turn) -> Result<(), BenchError>,
 ) -> Result<Sitting, BenchError> {
-    let mut servers = [Server::start(&commands[0])?, Server::start(&commands[1])?];
+    let mut servers = [
+        Server::start(&engines[0], &commands[0], within)?,
+        Server::start(&engines[1], &commands[1], within)?,
+    ];
     for server in &mut servers {
-        let line = server.line()?;
+        let line = server.line("ready")?;
         if line != "ready" {
-            return Err(BenchError::Check(format!("a worker began with {line:?}")));
+            return Err(BenchError::Check(format!(
+                "the worker of {} began with {line:?}",
+                server.engine
+            )));
         }
     }
     let state = root_of_both(&mut servers, "the start")?;
@@ -2279,20 +2340,31 @@ mod tests {
                 plan,
                 DropRule::default(),
                 Between::default(),
+                ANSWER_WITHIN,
                 |_| Ok(()),
             )
             .unwrap_err()
             .to_string()
         };
         let idle = r#"echo ready; read a; echo '"00"'; cat > /dev/null"#;
-        assert_eq!(run("exit 0", idle), "a worker ended early");
-        assert_eq!(run("echo what", idle), "a worker began with \"what\"");
-        assert!(run(idle, "echo ready; read a; echo no").contains("a worker's answer \"no\""));
+        assert_eq!(
+            run("exit 0", idle),
+            "the worker of rocksdb ended before it answered \"ready\""
+        );
+        assert_eq!(
+            run("echo what", idle),
+            "the worker of rocksdb began with \"what\""
+        );
+        let no = run(idle, "echo ready; read a; echo no");
+        assert!(
+            no.starts_with("the answer of the worker of lignindb to \"root\", \"no\": "),
+            "{no}"
+        );
         let other = serde_json::to_string(&Turn::default()).unwrap();
         let other =
             format!("echo ready; read a; echo '\"00\"'; read a; echo '{other}'; cat > /dev/null");
         assert_eq!(run(&other, idle), "the worker of rocksdb is of ");
-        assert!(Server::start(&[]).is_err());
+        assert!(Server::start("rocksdb", &[], ANSWER_WITHIN).is_err());
         // Two engines that answer one read differently are not compared.
         let answers = |results: u64| {
             let one = serde_json::to_string(&Answers {
@@ -2310,6 +2382,7 @@ mod tests {
             vec![parse("owner_query", 1, 1)],
             DropRule::default(),
             Between::default(),
+            ANSWER_WITHIN,
             |_| Ok(()),
         );
         let refused = refused.unwrap_err().to_string();
@@ -2349,11 +2422,57 @@ mod tests {
                 vec![parse("create", 20, 1)],
                 DropRule::default(),
                 Between::default(),
+                ANSWER_WITHIN,
                 |_| Ok(()),
             );
             let refused = refused.unwrap_err().to_string();
             assert!(refused.contains(said), "{refused}");
         }
+    }
+
+    /// A worker that writes on after a line that is no answer, one that never
+    /// answers and one that does not end: none holds up the driver, which
+    /// says what it waited for.
+    #[test]
+    fn the_driver_waits_for_no_worker_without_end() {
+        let shell = |script: &str| ["sh", "-c", script].map(str::to_string).to_vec();
+        let run = |within: Duration, first: &str, second: &str| {
+            let began = Instant::now();
+            let said = drive(
+                ["rocksdb".to_string(), "lignindb".to_string()],
+                [shell(first), shell(second)],
+                Vec::new(),
+                DropRule::default(),
+                Between::default(),
+                within,
+                |_| Ok(()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(began.elapsed() < END_WITHIN / 2, "{said}");
+            said
+        };
+        let idle = r#"echo ready; read a; echo '"00"'; cat > /dev/null"#;
+        let noisy = "echo ready; read a; while echo no answer; do :; done";
+        let said = run(ANSWER_WITHIN, noisy, idle);
+        assert!(
+            said.starts_with("the answer of the worker of rocksdb to \"root\", \"no answer\": "),
+            "{said}"
+        );
+        let short = Duration::from_millis(500);
+        assert_eq!(
+            run(short, "exec sleep 600", idle),
+            "the worker of rocksdb did not answer \"ready\" within 500ms"
+        );
+        assert_eq!(
+            run(short, idle, "echo ready; exec sleep 600"),
+            "the worker of lignindb did not answer \"root\" within 500ms"
+        );
+        let stays = r#"echo ready; read a; echo '"00"'; exec sleep 600"#;
+        assert_eq!(
+            run(short, idle, stays),
+            "the worker of lignindb did not end within 500ms of its last turn"
+        );
     }
 
     fn parse(phase: &str, units: u64, groups: usize) -> Plan {

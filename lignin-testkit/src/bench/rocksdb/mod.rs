@@ -341,7 +341,9 @@ impl Engine for RocksDbEngine {
         while idle_polls < IDLE_POLLS {
             if std::time::Instant::now() > deadline {
                 return Err(BenchError::Check(format!(
-                    "RocksDB's background work did not go idle in {BACKGROUND_TIMEOUT:?}"
+                    "RocksDB's background work did not go idle in {BACKGROUND_TIMEOUT:?}; what \
+                     its info log told last: {:?}",
+                    self.events
                 )));
             }
             std::thread::sleep(IDLE_POLL_INTERVAL);

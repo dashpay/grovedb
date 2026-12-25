@@ -56,6 +56,8 @@
 //! files in RocksDB's level 0, with `--rewarm N`, the warm-up reads after
 //! them (default 2,000), and `--unflushed`, which leaves the flushes to the
 //! engines, for a sitting that sees whole cycles of them,
+//! `--answer-within SECONDS`, after which a worker that has not answered fails
+//! the sitting (default 7,200),
 //! `--wrap "COMMAND ARGS"`, which each engine's process is started under
 //! (a memory limit, a list of CPUs), and `--binary ENGINE=PATH`, another
 //! build for one engine. See [`pair`]. `pair-table` takes `--pool`, which
@@ -65,7 +67,7 @@
 //! `compare` takes `--tolerance FRACTION` (default 0.10). The options of
 //! `latency` are those of [`latency`].
 
-use std::{fmt::Write as _, path::PathBuf};
+use std::{fmt::Write as _, path::PathBuf, time::Duration};
 
 use grovedb_version::version::GroveVersion;
 
@@ -257,6 +259,16 @@ fn pair_tables(args: &[String]) -> Result<String, BenchError> {
     Ok(out)
 }
 
+/// The standard output for the answers of a worker alone: what anything else
+/// in the process prints from now on goes to standard error. GroveDB prints
+/// its proofs in a build with the feature `proof_debug`, and the driver would
+/// take such a line for an answer.
+fn answers_alone() -> std::io::Result<std::io::LineWriter<std::fs::File>> {
+    let answers = std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned()?;
+    rustix::stdio::dup2_stdout(std::io::stderr())?;
+    Ok(std::io::LineWriter::new(answers.into()))
+}
+
 /// Serves one engine's turns over the standard streams.
 fn turns(options: &RunOptions) -> Result<(), BenchError> {
     let [engine] = options.engines[..] else {
@@ -265,11 +277,13 @@ fn turns(options: &RunOptions) -> Result<(), BenchError> {
         ));
     };
     let (settings, version) = (options.settings.clone(), options.grove_version);
+    let answers = answers_alone()
+        .map_err(|error| BenchError::io("taking the standard output for the answers", error))?;
     std::thread::Builder::new()
         .name("lignin-turns".to_string())
         .stack_size(super::STACK_BYTES)
         .spawn(move || {
-            let (commands, answers) = (std::io::stdin().lock(), std::io::stdout().lock());
+            let commands = std::io::stdin().lock();
             match engine {
                 EngineChoice::RocksDb => {
                     pair::worker::<super::RocksDbEngine>(&settings, version, commands, answers)
@@ -292,6 +306,8 @@ struct PairRequest {
     drop_rule: DropRule,
     /// What is done before each group of reads.
     between: Between,
+    /// How long one answer of a worker may take.
+    within: Duration,
     /// How many words of a command it is wrapped in.
     wrapped: usize,
     /// The command of each engine's process.
@@ -337,6 +353,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         reads: 2_000,
         unflushed: false,
     };
+    let mut within = pair::ANSWER_WITHIN;
     let (mut binaries, mut wrap, mut out) = ([own.clone(), own], Vec::new(), None);
     let (mut shared, mut of_lignindb) = (Vec::new(), Vec::new());
     let mut args = args.iter().cloned();
@@ -363,6 +380,10 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
             },
             "--between" => between.steps = parse_number(&flag, &value)?,
             "--rewarm" => between.reads = parse_number(&flag, &value)?,
+            "--answer-within" => match parse_number(&flag, &value)? {
+                0 => return refused("--answer-within takes a number of seconds".to_string()),
+                seconds => within = Duration::from_secs(seconds),
+            },
             "--drop-load" => drop_rule.load_per_cpu = Some(parse_number(&flag, &value)?),
             "--drop-steal" => drop_rule.steal = Some(parse_number(&flag, &value)?),
             "--wrap" => wrap = value.split_whitespace().map(str::to_string).collect(),
@@ -447,6 +468,7 @@ fn parse_pair(args: &[String]) -> Result<(PairRequest, PathBuf), BenchError> {
         plan,
         drop_rule,
         between,
+        within,
         wrapped: wrap.len(),
         commands: [command(0), command(1)],
     };
@@ -497,6 +519,7 @@ fn paired(request: &PairRequest, out: &std::path::Path) -> Result<String, BenchE
         request.plan.clone(),
         request.drop_rule,
         request.between,
+        request.within,
         |turn| {
             let line = serde_json::to_string(turn).map_err(json)?;
             std::io::Write::write_all(&mut raw, format!("{line}\n").as_bytes())
@@ -979,6 +1002,7 @@ mod tests {
             (40, 7)
         );
         assert!(with_creates.between.unflushed);
+        assert_eq!(request.within, pair::ANSWER_WITHIN);
         // The digest of a sitting is of its options, and not of its places.
         let of = |line: &str| asked(&parse_pair(&args(line)).unwrap().0);
         let one = of("--out s --plan point_get:5:3 --scratch /a --copies /b --wrap nice");
@@ -986,6 +1010,9 @@ mod tests {
             one,
             of("--out t --plan point_get:5:3 --copies /c --scratch /d")
         );
+        let (short, _) =
+            parse_pair(&args("--out s --plan point_get:5:3 --answer-within 9")).unwrap();
+        assert_eq!(short.within, Duration::from_secs(9));
         assert_ne!(one, of("--out s --plan point_get:5:3 --read-seed 2"));
         assert_ne!(one, of("--out s --plan point_get:5:3 --set cache_mb=9"));
         // 80 beside the reads, and 40 of the phase.
@@ -1001,6 +1028,10 @@ mod tests {
             ("--plan create:20:1", "`pair` needs --out FILE"),
             ("--out s", "`pair` needs --plan PHASE:UNITS:GROUPS"),
             ("--out s --plan", "--plan needs a value"),
+            (
+                "--out s --answer-within 0",
+                "--answer-within takes a number of seconds",
+            ),
             (
                 "--out s --plan fly:1:1",
                 "--plan takes PHASE:UNITS:GROUPS, not \"fly:1:1\"",
