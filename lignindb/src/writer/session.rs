@@ -8,10 +8,10 @@ use std::{
     },
 };
 
-use lignin_tree::layer::{Generation, Key, Layers, Source};
+use lignin_tree::layer::{Generation, Key, Layers, Ordered, Source};
 
 use super::{error::WriterError, txn::Txn};
-use crate::txn::{Subtree, Unit};
+use crate::txn::{Column, Subtree, Unit};
 
 /// The flat records that a commit wrote, each put or removed.
 pub(super) type FlatPart = BTreeMap<(Unit, Box<[u8]>), Option<Arc<[u8]>>>;
@@ -19,18 +19,39 @@ pub(super) type FlatPart = BTreeMap<(Unit, Box<[u8]>), Option<Arc<[u8]>>>;
 /// The record keys that a commit wrote, by unit.
 pub(super) type Keys = HashMap<Unit, HashSet<Key>>;
 
-/// How many groups a view is read through before the newest of them are
-/// made one. Nothing takes a group out of this layer, so the fold stands
-/// in for the hand-over that would.
-const GROUPS: usize = 8;
+/// The key that the flat record under `key` of `unit` has among the flat
+/// records of a view: the column, the subtree, and the record's key. The
+/// records of one unit lie together, in the order of their keys.
+pub(super) fn flat_key(unit: Unit, key: &[u8]) -> Vec<u8> {
+    let column = match unit.column {
+        Column::Data => 0,
+        Column::Aux => 1,
+        Column::Roots => 2,
+        Column::Meta => 3,
+    };
+    let subtree = unit.subtree.as_bytes();
+    let mut whole = Vec::with_capacity(1 + subtree.len() + key.len());
+    whole.push(column);
+    whole.extend_from_slice(subtree);
+    whole.extend_from_slice(key);
+    whole
+}
 
 /// One committed version of a session: what every operation that reads it
 /// is answered from, with the pages under the layer.
+///
+/// A view shares with the view before it everything that the commit
+/// between them did not write, so a commit costs by what it wrote,
+/// however long the session has run. Nothing takes an entry out of this
+/// layer: it holds every node and flat record that the session's commits
+/// wrote, each once.
 #[derive(Debug, Clone, Default)]
 pub struct View {
     pub(super) version: u64,
     pub(super) nodes: Layers,
-    pub(super) flat: Vec<Arc<FlatPart>>,
+    /// The flat records the commits wrote, each put or removed, by
+    /// [`flat_key`].
+    pub(super) flat: Ordered<Option<Arc<[u8]>>>,
 }
 
 impl View {
@@ -47,8 +68,7 @@ impl View {
     /// What the view holds of the flat record under `key` in `unit`:
     /// `Some(None)` where a commit removed it.
     pub fn flat(&self, unit: Unit, key: &[u8]) -> Option<Option<&Arc<[u8]>>> {
-        let key = (unit, Box::<[u8]>::from(key));
-        (self.flat.iter()).find_map(|part| part.get(&key).map(Option::as_ref))
+        self.flat.get(&flat_key(unit, key)).map(Option::as_ref)
     }
 }
 
@@ -171,17 +191,7 @@ impl Session {
 
     /// Publishes `view` as the newest, whose commit wrote `keys`. The
     /// caller holds the commit lock.
-    pub(super) fn publish(&self, mut view: View, keys: Keys) {
-        if view.nodes.groups().len() > GROUPS {
-            view.nodes = view.nodes.folded(GROUPS);
-        }
-        if view.flat.len() > GROUPS {
-            let mut one = FlatPart::new();
-            for part in view.flat.iter().rev() {
-                one.extend(part.iter().map(|(key, value)| (key.clone(), value.clone())));
-            }
-            view.flat = vec![Arc::new(one)];
-        }
+    pub(super) fn publish(&self, view: View, keys: Keys) {
         let mut published = self.published();
         published.commits.push_back((view.version, Arc::new(keys)));
         if published.commits.len() > KEPT_COMMITS {

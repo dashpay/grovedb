@@ -16,7 +16,7 @@ use lignin_tree::{
 use super::{
     base::Base,
     error::WriterError,
-    session::{Counts, FlatPart, Keys, Session, View},
+    session::{flat_key, Counts, FlatPart, Keys, Session, View},
 };
 use crate::savepoint::SavepointError;
 use crate::txn::{
@@ -871,14 +871,13 @@ impl<'s> Txn<'s> {
             .map(|(unit, keys)| (unit, keys.into_keys().collect()))
             .collect();
         let version = state.view.version + 1;
-        let mut flat = Vec::with_capacity(state.view.flat.len() + 1);
-        if !state.flat.is_empty() {
-            flat.push(Arc::new(state.flat));
+        let mut flat = state.view.flat.clone();
+        for ((unit, key), value) in &state.flat {
+            flat.insert(&flat_key(*unit, key), value.clone());
         }
-        flat.extend(state.view.flat.iter().cloned());
         let view = View {
             version,
-            nodes: state.view.nodes.with(Arc::new(state.own)),
+            nodes: state.view.nodes.with(&state.own),
             flat,
         };
         self.session.publish(view, keys);

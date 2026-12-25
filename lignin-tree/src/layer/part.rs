@@ -4,7 +4,9 @@ use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 
 use super::{
     ids::{page_of, Generation, IdMap, Identity},
+    ordered::Ordered,
     record::{Entry, Key},
+    shared::Shared,
 };
 
 /// One bit for each page: whether a part holds a record of a node of the
@@ -30,16 +32,6 @@ impl Bits {
             self.words.resize(word + 1, 0);
         }
         self.words[word] |= 1 << (page & 63);
-    }
-
-    /// Sets every bit that `other` has set.
-    pub fn take_in(&mut self, other: &Self) {
-        if other.words.len() > self.words.len() {
-            self.words.resize(other.words.len(), 0);
-        }
-        for (word, more) in self.words.iter_mut().zip(&other.words) {
-            *word |= more;
-        }
     }
 }
 
@@ -204,24 +196,143 @@ impl Part {
     pub fn notes(&self) -> impl Iterator<Item = (Generation, &[u8], Option<Identity>)> + '_ {
         (self.keys.iter()).map(|((merk, key), identity)| (*merk, key.as_slice(), *identity))
     }
+}
 
-    /// Lays `newer` over this part: each entry and note of it stands for
-    /// what this part held of the same node or key.
-    pub fn lay_over(&mut self, newer: &Self) {
-        for (identity, entry) in newer.entries() {
-            self.put(identity, entry.clone());
+/// The entries of the commits of a group, as one version has them: the
+/// records and the hashes, each by identity, the bit of each page, and
+/// for each Merk its changed nodes in the order of their keys.
+///
+/// Nothing changes a group. A later version of it is a group of its own
+/// that shares with this one everything the commits between them did not
+/// write ([`Self::with`]), so a commit costs by what it wrote and not by
+/// what the group holds.
+///
+/// A node that got a record after it was among the hashes is in both
+/// maps, and its record is the one that is read: the hashes are asked
+/// only where no record answers.
+#[derive(Debug, Clone, Default)]
+pub struct Group {
+    records: Shared<Entry>,
+    hashes: Shared<Entry>,
+    bits: Arc<Bits>,
+    /// The changed nodes of each Merk, by its generation.
+    keys: Shared<Ordered<Option<Identity>>>,
+}
+
+/// The identity a generation is looked for under.
+fn of_merk(merk: Generation) -> Option<Identity> {
+    Identity::new(merk.get())
+}
+
+impl Group {
+    /// Whether the group holds nothing.
+    pub const fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.hashes.is_empty() && self.keys.is_empty()
+    }
+
+    /// What the group holds of the node `identity`: its record, its
+    /// record as one that differs in hashes alone, or that it is gone.
+    #[inline]
+    pub fn get(&self, identity: Identity) -> Option<&Entry> {
+        if self.bits.get(page_of(identity))
+            && let Some(entry) = self.records.get(identity)
+        {
+            return Some(entry);
         }
-        self.bits.take_in(&newer.bits);
-        for (merk, key, identity) in newer.notes() {
-            self.note(merk, key, identity);
+        self.hashes.get(identity)
+    }
+
+    /// What the group holds of the node `identity` for a reader that asks
+    /// for no hash: its record, or that it is gone.
+    #[inline]
+    pub fn record(&self, identity: Identity) -> Option<&Entry> {
+        match self.bits.get(page_of(identity)) {
+            true => self.records.get(identity),
+            false => None,
         }
+    }
+
+    /// What is noted of `key` in the Merk `merk`: `Some(None)` where the
+    /// key has no node.
+    pub fn noted(&self, merk: Generation, key: &[u8]) -> Option<Option<Identity>> {
+        self.keys.get(of_merk(merk)?)?.get(key).copied()
+    }
+
+    /// The changed nodes of the Merk `merk` from `from` on, in the order
+    /// of their keys, or with `back` from `from` back.
+    pub fn changed<'a>(
+        &'a self,
+        merk: Generation,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> impl Iterator<Item = (&'a [u8], Option<Identity>)> + 'a {
+        let keys = of_merk(merk).and_then(|merk| self.keys.get(merk));
+        let walk = keys.map(|keys| keys.range(from, back));
+        walk.into_iter()
+            .flatten()
+            .map(|(key, identity)| (key, *identity))
+    }
+
+    /// This group with `part` laid over it: each entry and note of the
+    /// part stands for what the group held of the same node or key. What
+    /// the part does not write is shared with this group.
+    pub fn with(&self, part: &Part) -> Self {
+        let mut group = self.clone();
+        let mut bits: Option<Bits> = None;
+        for (identity, entry) in part.entries() {
+            // An entry among the hashes of a node that has a record is
+            // put as its record: the node's record differs from its
+            // page's in more than hashes still.
+            let has_record =
+                || self.bits.get(page_of(identity)) && group.records.get(identity).is_some();
+            if entry.is_hashes() && !has_record() {
+                group.hashes.insert(identity, entry.clone());
+                continue;
+            }
+            let entry = match entry {
+                Entry::Hashes(record) => Entry::Record(Arc::clone(record)),
+                entry => entry.clone(),
+            };
+            group.records.insert(identity, entry);
+            let page = page_of(identity);
+            if !self.bits.get(page) {
+                bits.get_or_insert_with(|| Bits::clone(&self.bits))
+                    .set(page);
+            }
+        }
+        if let Some(bits) = bits {
+            group.bits = Arc::new(bits);
+        }
+        let mut merk: Option<(Generation, Ordered<Option<Identity>>)> = None;
+        let keep = |keys: &mut Shared<_>, merk: Option<(Generation, Ordered<_>)>| {
+            if let Some((merk, noted)) = merk
+                && let Some(merk) = of_merk(merk)
+            {
+                keys.insert(merk, noted);
+            }
+        };
+        // The notes come Merk by Merk.
+        for (generation, key, identity) in part.notes() {
+            if merk.as_ref().is_none_or(|(held, _)| *held != generation) {
+                keep(&mut group.keys, merk.take());
+                let noted = of_merk(generation).and_then(|merk| group.keys.get(merk));
+                merk = Some((generation, noted.cloned().unwrap_or_default()));
+            }
+            if let Some((_, noted)) = &mut merk {
+                noted.insert(key, identity);
+            }
+        }
+        keep(&mut group.keys, merk);
+        group
     }
 }
 
-/// The entries of one commit or of several, which nothing changes.
-pub type Group = Arc<Part>;
-
 /// The groups that one version is read through, the newest first.
+///
+/// A commit lays its part over the newest group. A group ends where
+/// whoever makes pages of it says so, and the groups before it are then
+/// given up one by one: until then a version is read through all that are
+/// outstanding.
 #[derive(Debug, Clone, Default)]
 pub struct Layers {
     groups: Vec<Group>,
@@ -233,28 +344,24 @@ impl Layers {
         &self.groups
     }
 
-    /// These layers with `newest` before them.
-    pub fn with(&self, newest: Group) -> Self {
-        let mut groups = Vec::with_capacity(self.groups.len() + 1);
-        groups.push(newest);
-        groups.extend(self.groups.iter().cloned());
+    /// These layers with `part` laid over their newest group: what the
+    /// version after this one is read through. It costs by what the part
+    /// holds.
+    pub fn with(&self, part: &Part) -> Self {
+        let mut groups = self.groups.clone();
+        match groups.first_mut() {
+            Some(newest) => *newest = newest.with(part),
+            None => groups.push(Group::default().with(part)),
+        }
         Self { groups }
     }
 
-    /// These layers with the `newest` first groups made one, where there
-    /// are more than one of them.
-    pub fn folded(&self, newest: usize) -> Self {
-        let newest = newest.min(self.groups.len());
-        if newest < 2 {
-            return self.clone();
-        }
-        let mut one = Part::clone(&self.groups[newest - 1]);
-        for group in self.groups[..newest - 1].iter().rev() {
-            one.lay_over(group);
-        }
-        let mut groups = Vec::with_capacity(self.groups.len() + 1 - newest);
-        groups.push(Arc::new(one));
-        groups.extend(self.groups[newest..].iter().cloned());
+    /// These layers with their newest group ended: the next commit begins
+    /// a group.
+    pub fn ended(&self) -> Self {
+        let mut groups = Vec::with_capacity(self.groups.len() + 1);
+        groups.push(Group::default());
+        groups.extend(self.groups.iter().cloned());
         Self { groups }
     }
 
@@ -343,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_group_answers_and_folded_groups_answer_the_same() {
+    fn a_part_laid_over_a_group_answers_before_it_and_leaves_the_group_as_it_was() {
         let node = identity((1 << 16) | 1);
         let other = identity((1 << 16) | 2);
         let merk = Generation::new(1).unwrap();
@@ -351,24 +458,49 @@ mod tests {
         old.put(node, Entry::Record(record(b"a", 1)));
         old.put(other, Entry::Hashes(record(b"b", 1)));
         old.note(merk, b"a", Some(node));
+        old.note(merk, b"c", Some(other));
         let mut new = Part::default();
         new.put(node, Entry::Hashes(record(b"a", 2)));
         new.note(merk, b"a", None);
-        let layers = Layers::default().with(Arc::new(old)).with(Arc::new(new));
-        let folded = layers.folded(2);
-        assert_eq!(folded.groups().len(), 1);
-        for layers in [&layers, &folded] {
-            assert_eq!(
-                layers.get(node).unwrap().record().unwrap().value_hash,
-                [2; 32]
-            );
-            assert!(layers.get(other).is_some());
-            assert_eq!(layers.noted(merk, b"a"), Some(None));
-        }
+        let first = Layers::default().with(&old);
+        let second = first.with(&new);
+        assert_eq!(second.groups().len(), 1, "a commit begins no group");
+        assert_eq!(
+            second.get(node).unwrap().record().unwrap().value_hash,
+            [2; 32]
+        );
+        assert!(second.get(other).is_some());
+        assert_eq!(second.noted(merk, b"a"), Some(None));
+        assert_eq!(second.noted(merk, b"c"), Some(Some(other)));
         // The node had a record, so what was laid over it is its record:
         // a reader that asks for no hash still finds it.
-        assert!(!folded.get(node).unwrap().is_hashes());
-        assert!(folded.record(node).is_some());
-        assert!(folded.record(other).is_none());
+        assert!(!second.get(node).unwrap().is_hashes());
+        assert!(second.record(node).is_some());
+        assert!(second.record(other).is_none());
+        // The version before reads what it read.
+        assert_eq!(
+            first.get(node).unwrap().record().unwrap().value_hash,
+            [1; 32]
+        );
+        assert_eq!(first.noted(merk, b"a"), Some(Some(node)));
+        let changed = |layers: &Layers| -> Vec<(Vec<u8>, Option<Identity>)> {
+            let changed = layers.groups()[0].changed(merk, Bound::Unbounded, false);
+            changed
+                .map(|(key, identity)| (key.to_vec(), identity))
+                .collect()
+        };
+        assert_eq!(
+            changed(&second),
+            [(b"a".to_vec(), None), (b"c".to_vec(), Some(other))]
+        );
+        assert_eq!(changed(&first).len(), 2);
+        // A group that is ended is read after the one that is begun.
+        let third = second.ended().with(&old);
+        assert_eq!(third.groups().len(), 2);
+        assert_eq!(
+            third.get(node).unwrap().record().unwrap().value_hash,
+            [1; 32]
+        );
+        assert_eq!(third.noted(merk, b"a"), Some(Some(node)));
     }
 }
