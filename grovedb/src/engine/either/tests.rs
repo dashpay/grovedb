@@ -87,6 +87,69 @@ fn a_read_of_an_element_asks_the_engine_that_is_held() {
     }
 }
 
+/// A function that follows the references of rows asks the engine that
+/// is held for the view it keeps for the reads of the loop. RocksDB keeps
+/// none. LigninDB keeps one for a snapshot where its reader is on, and
+/// none for a write transaction or with the reader off. The rows and
+/// their cost are those with nothing kept, and with a view kept the
+/// reader answers the query and the read of each row.
+#[test]
+fn a_loop_that_follows_references_asks_the_engine_that_is_held_for_its_kept_view() {
+    let v = GroveVersion::latest();
+    for kind in KINDS {
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = open(dir.path(), kind);
+        let refs: &[&[u8]] = &[b"refs"];
+        for tree in [b"tree", b"refs"] {
+            (db.insert(ROOT, tree, Element::empty_tree(), None, None, v)
+                .unwrap())
+            .expect("a tree");
+        }
+        (db.insert(TREE, b"key", item(7), None, None, v).unwrap()).expect("an item");
+        let to = vec![b"tree".to_vec(), b"key".to_vec()];
+        let to = Element::new_reference(ReferencePathType::AbsolutePathReference(to));
+        for row in [b"a", b"b"] {
+            (db.insert(refs, row, to.clone(), None, None, v).unwrap()).expect("a reference");
+        }
+        let mut rows = Query::new();
+        rows.insert_all();
+        let rows = PathQuery::new_unsized(vec![b"refs".to_vec()], rows);
+        let followed = || {
+            let got = db.query_item_value(&rows, true, true, true, None, v);
+            (got.value.expect("the rows"), got.cost)
+        };
+        let engine = db.engine();
+        if let Some(lignin) = engine.lignin() {
+            lignin.read_with_the_reader(false);
+        }
+        {
+            let snapshot = engine.start_snapshot_read_transaction();
+            assert!(engine.kept_view(&snapshot).is_none(), "{kind:?}");
+            let writer = engine.start_transaction();
+            assert!(engine.kept_view(&writer).is_none(), "{kind:?}");
+        }
+        let with_nothing_kept = followed();
+        assert_eq!(with_nothing_kept.0, (vec![vec![7; 40]; 2], 0), "{kind:?}");
+        if let Some(lignin) = engine.lignin() {
+            lignin.read_with_the_reader(true);
+            {
+                let snapshot = engine.start_snapshot_read_transaction();
+                assert!(engine.kept_view(&snapshot).is_some());
+                let writer = engine.start_transaction();
+                assert!(engine.kept_view(&writer).is_none());
+            }
+            let before = lignin.reader_counts();
+            assert_eq!(followed(), with_nothing_kept);
+            let after = lignin.reader_counts();
+            lignin.read_with_the_reader(false);
+            // The query, and the read of each of the two rows.
+            assert_eq!(after.served - before.served, 3, "{after:?}");
+            assert_eq!(after.queries - before.queries, 1, "{after:?}");
+            assert_eq!(after.passed_on(), before.passed_on(), "{after:?}");
+        }
+    }
+}
+
 fn choice(kind: EngineKind) -> EngineChoice {
     match kind {
         EngineKind::RocksDb => EngineChoice::RocksDb,
