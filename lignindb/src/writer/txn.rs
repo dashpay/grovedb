@@ -1203,9 +1203,9 @@ impl<'s> Txn<'s> {
         // else holds that view, the commit changes it where it is.
         drop(before);
         let view = self.session.publish(Arc::clone(&keys), |view| {
-            view.nodes.lay(&own);
-            for ((unit, key), value) in &flat {
-                view.flat.insert(&flat_key(*unit, key), value.clone());
+            view.nodes.lay(own);
+            for ((unit, key), value) in flat {
+                view.flat.insert(&flat_key(unit, &key), value);
             }
         });
         let version = view.version;

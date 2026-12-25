@@ -274,48 +274,58 @@ impl Group {
     }
 
     /// Lays `part` over this group: each entry and note of the part
-    /// stands for what the group held of the same node or key. Where a
-    /// clone of this group is held, what the part writes is copied on
-    /// the way to it and the clone keeps what it had; where none is, the
-    /// group is changed where it is.
-    pub fn lay(&mut self, part: &Part) {
-        for (identity, entry) in part.entries() {
+    /// stands for what the group held of the same node or key, and is
+    /// moved into the group. Where a clone of this group is held, what
+    /// the part writes is copied on the way to it and the clone keeps
+    /// what it had; where none is, the group is changed where it is.
+    pub fn lay(&mut self, part: Part) {
+        let Part {
+            records,
+            hashes,
+            keys,
+            ..
+        } = part;
+        for (identity, entry) in records {
             let page = page_of(identity);
-            // An entry among the hashes of a node that has a record is
-            // put as its record: the node's record differs from its
-            // page's in more than hashes still.
-            let has_record = self.bits.get(page) && self.records.get(identity).is_some();
-            if entry.is_hashes() && !has_record {
-                self.hashes.insert(identity, entry.clone());
-                continue;
-            }
-            let entry = match entry {
-                Entry::Hashes(record) => Entry::Record(Arc::clone(record)),
-                entry => entry.clone(),
-            };
             self.records.insert(identity, entry);
             if !self.bits.get(page) {
                 Arc::make_mut(&mut self.bits).set(page);
             }
         }
+        for (identity, entry) in hashes {
+            // An entry among the hashes of a node that has a record is
+            // put as its record: the node's record differs from its
+            // page's in more than hashes still.
+            let has_record =
+                self.bits.get(page_of(identity)) && self.records.get(identity).is_some();
+            match (has_record, entry) {
+                (true, Entry::Hashes(record)) => {
+                    self.records.insert(identity, Entry::Record(record));
+                }
+                (_, entry) => {
+                    self.hashes.insert(identity, entry);
+                }
+            }
+        }
         // The notes come Merk by Merk.
-        let mut notes = part.notes().peekable();
-        while let Some((generation, ..)) = notes.peek().copied() {
-            let mut of_this = || notes.next_if(|(other, ..)| *other == generation);
+        let mut notes = keys.into_iter().peekable();
+        while let Some(((generation, _), _)) = notes.peek() {
+            let generation = *generation;
+            let mut of_this = || notes.next_if(|((other, _), _)| *other == generation);
             let Some(merk) = of_merk(generation) else {
                 while of_this().is_some() {}
                 continue;
             };
             let noted = self.keys.slot(merk, Ordered::default);
-            while let Some((_, key, identity)) = of_this() {
-                noted.insert(key, identity);
+            while let Some(((_, key), identity)) = of_this() {
+                noted.insert(&key, identity);
             }
         }
     }
 
     /// This group with `part` laid over it ([`Self::lay`]), and this
     /// group as it was.
-    pub fn with(&self, part: &Part) -> Self {
+    pub fn with(&self, part: Part) -> Self {
         let mut group = self.clone();
         group.lay(part);
         group
@@ -342,7 +352,7 @@ impl Layers {
     /// Lays `part` over the newest group ([`Group::lay`]): these layers
     /// are then what the version after is read through. It costs by what
     /// the part holds.
-    pub fn lay(&mut self, part: &Part) {
+    pub fn lay(&mut self, part: Part) {
         if self.groups.is_empty() {
             self.groups.push(Group::default());
         }
@@ -351,7 +361,7 @@ impl Layers {
 
     /// These layers with `part` laid over their newest group, and these
     /// layers as they were.
-    pub fn with(&self, part: &Part) -> Self {
+    pub fn with(&self, part: Part) -> Self {
         let mut layers = self.clone();
         layers.lay(part);
         layers
@@ -463,8 +473,8 @@ mod tests {
         let mut new = Part::default();
         new.put(node, Entry::Hashes(record(b"a", 2)));
         new.note(merk, b"a", None);
-        let first = Layers::default().with(&old);
-        let second = first.with(&new);
+        let first = Layers::default().with(old.clone());
+        let second = first.with(new);
         assert_eq!(second.groups().len(), 1, "a commit begins no group");
         assert_eq!(
             second.get(node).unwrap().record().unwrap().value_hash,
@@ -496,7 +506,7 @@ mod tests {
         );
         assert_eq!(changed(&first).len(), 2);
         // A group that is ended is read after the one that is begun.
-        let third = second.ended().with(&old);
+        let third = second.ended().with(old);
         assert_eq!(third.groups().len(), 2);
         assert_eq!(
             third.get(node).unwrap().record().unwrap().value_hash,
