@@ -648,3 +648,71 @@ fn a_removal_that_finds_nothing_is_a_write_of_its_key_with_its_own_date() {
         assert_ne!(ended, Err(WriterError::Conflict), "flat: {flat}");
     }
 }
+
+#[test]
+fn a_kept_value_is_dated_at_its_read_as_far_back_as_64_commits() {
+    use super::Kept;
+    // A handle reads a node, commits outside write other keys, and the
+    // handle's batch keeps the node's value: how the commit ends.
+    let ended = |commits: u64, writes_the_node: bool| {
+        let session = Session::over(2).unwrap();
+        let mut pages = Pages::default();
+        pages.cell(1, b"a", b"one", None);
+        let txn = session.begin();
+        let stamp = txn.stamp();
+        for at in 0..commits {
+            let other = session.begin();
+            let key = at.to_be_bytes();
+            let record = [RecordWrite::put(Column::Meta, X, &key, b"v")];
+            let batch = Batch {
+                records: &record,
+                ..Batch::default()
+            };
+            (other.apply(&batch, &Staged::at(other.stamp()), &pages)).unwrap();
+            if writes_the_node && at == 0 {
+                let node = [put(
+                    b"a",
+                    &[8; 32],
+                    ValuePut::Value(b"other"),
+                    Some(cell(1)),
+                )];
+                apply(&other, &pages, &node, &[]).unwrap();
+            }
+            assert_eq!(other.commit(), Ok(Committed::Published(at + 1)));
+        }
+        let kept = |_: Subtree, _: &[u8]| {
+            Some(Kept {
+                bytes: b"one",
+                read: None,
+            })
+        };
+        let staged = Staged {
+            stamp: Some(stamp),
+            kept: &kept,
+        };
+        let node = [put(b"a", &[5; 32], ValuePut::Keep, Some(cell(1)))];
+        let merk = MerkWrite {
+            subtree: X,
+            nodes: &node,
+            removed: &[],
+            root: RootPut::Keep,
+            anchored: false,
+            whole: false,
+        };
+        let batch = Batch {
+            merks: &[merk],
+            ..Batch::default()
+        };
+        txn.apply(&batch, &staged, &pages).unwrap();
+        txn.commit()
+    };
+    // No commit since the read wrote the node: the keep stands.
+    assert_eq!(ended(1, false), Ok(Committed::Published(2)));
+    assert_eq!(ended(64, false), Ok(Committed::Published(65)));
+    // One did: the commit is refused (`transactions.md` CF2a).
+    assert_eq!(ended(1, true), Err(WriterError::Conflict));
+    assert_eq!(ended(64, true), Err(WriterError::Conflict));
+    // The key sets of 64 commits are kept. A read from further back
+    // cannot be dated, and is taken to be met (CF3).
+    assert_eq!(ended(65, false), Err(WriterError::Conflict));
+}
