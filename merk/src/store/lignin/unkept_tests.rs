@@ -556,18 +556,34 @@ fn a_handle_writes_a_node_that_two_commits_have_removed_and_made_again() {
     }
 }
 
+/// The key that the node with `key` links on its right, as a handle
+/// that is opened now reads the node through `view`: `None` where the
+/// key has no node.
+fn right_of(view: LigninView<'_>, key: u64) -> Option<Option<Vec<u8>>> {
+    let reader = LigninNodeStore::deferred(view, ROOT, None);
+    let node = reader
+        .get_node(&be(key), NO_VALUE_DEFINED_COST, version())
+        .unwrap()
+        .expect("the node is read");
+    node.map(|node| node.link(false).map(|link| link.key().to_vec()))
+}
+
 /// How a batch that removes a node and links it ended
 /// ([`removed_and_linked`]).
 #[derive(Debug, PartialEq)]
 struct Linked {
-    /// What the two operations and the refused batch cost.
+    /// What the two operations and their batch cost.
     cost: OperationCost,
     /// Whether the batch was refused.
     refused: bool,
-    /// The values of the keys 2, 4 and 6 after it.
+    /// The values of the keys 2, 4 and 6 as the transaction reads them
+    /// after it.
     values: [Option<Vec<u8>>; 3],
-    /// What the put of the root afterwards cost, with its batch.
-    after: OperationCost,
+    /// The key that the root links on its right then.
+    right: Option<Option<Vec<u8>>>,
+    /// What the put of the root afterwards cost, with its batch, and
+    /// whether that batch was refused.
+    after: (OperationCost, bool),
     /// How the commit ended.
     ended: Ended,
     /// The Merk's nodes as a transaction that is begun afterwards reads
@@ -584,10 +600,20 @@ struct Linked {
 /// removal of 6. Then the root is put through a handle that reads now,
 /// and the transaction is committed. The refusal of the batch is given
 /// back as text.
-fn removed_and_linked<'a>(begin: &dyn Fn() -> Side<'a>) -> (Linked, String) {
+///
+/// With `met` the transaction has written the node 2 before, and a
+/// commit of another transaction has written it since: the records of
+/// the transaction may no longer fit together (WT7b).
+fn removed_and_linked<'a>(begin: &dyn Fn() -> Side<'a>, met: bool) -> (Linked, String) {
     let root = Some(be(4));
     let mine = begin();
     let view = mine.view();
+    if met {
+        write(view, &mut root.clone(), &[put(2, 5)]);
+        let other = begin();
+        write(other.view(), &mut root.clone(), &[put(2, 7)]);
+        assert_eq!(other.commit(), Ended::Published);
+    }
     let staged = LigninBatch::new();
     let mut cost = OperationCost::default();
     for batch in [vec![(be(6), Op::Delete)], vec![put(2, 1)]] {
@@ -601,24 +627,37 @@ fn removed_and_linked<'a>(begin: &dyn Fn() -> Side<'a>) -> (Linked, String) {
     cost += applied.cost;
     let refusal = applied.value.err().map(|refused| format!("{refused:?}"));
     let values = [2, 4, 6].map(|key| value(view, key));
+    let right = right_of(view, 4);
     let staged = LigninBatch::new();
     let mut merk = open(view, Some(&staged), root.clone());
     let mut after = apply(&mut merk, &[put(4, 2)]);
     drop(merk);
     let applied = staged.apply(view);
     after += applied.cost;
-    applied.value.expect("the put of the root is applied");
+    let after = (after, applied.value.is_err());
     let ended = mine.commit();
     let later = begin();
     let linked = Linked {
         cost,
         refused: refusal.is_some(),
         values,
+        right,
         after,
         ended,
         nodes: read(later.view(), &root),
     };
     (linked, refusal.unwrap_or_default())
+}
+
+/// A Merk of the keys 2, 4 and 6, committed through the engine.
+fn three_nodes(lignin: &Lignin) {
+    let transaction = lignin.path().begin();
+    let mut root = None;
+    let nodes = [put(2, 0), put(4, 0), put(6, 0)];
+    write((&transaction).into(), &mut root, &nodes);
+    assert_eq!(root, Some(be(4)));
+    let committed = lignin.commit(&transaction);
+    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
 }
 
 /// A batch whose operations together remove a node and put its parent
@@ -630,33 +669,24 @@ fn removed_and_linked<'a>(begin: &dyn Fn() -> Side<'a>) -> (Linked, String) {
 /// written and committed afterwards as if the batch had not been.
 #[test]
 fn a_batch_that_removes_a_node_and_links_it_is_refused_and_takes_nothing() {
-    let three = |lignin: &Lignin| {
-        let transaction = lignin.path().begin();
-        let mut root = None;
-        let nodes = [put(2, 0), put(4, 0), put(6, 0)];
-        write((&transaction).into(), &mut root, &nodes);
-        assert_eq!(root, Some(be(4)));
-        let committed = lignin.commit(&transaction);
-        assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
-    };
     let engine = Lignin::new();
-    three(&engine);
+    three_nodes(&engine);
     let (wanted, by_the_engine) =
-        removed_and_linked(&|| Side::Engine(&engine, engine.path().begin()));
+        removed_and_linked(&|| Side::Engine(&engine, engine.path().begin()), false);
     assert!(
         by_the_engine.contains("which the write removes"),
         "{by_the_engine}"
     );
 
     let lignin = Lignin::new();
-    three(&lignin);
+    three_nodes(&lignin);
     let path = lignin.path();
     let session = path.keep_nothing().expect("a session over the pages");
     let begin = || {
         let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
         Side::Writer(LigninUnkept::new(base, session.begin()))
     };
-    let (got, by_the_writer) = removed_and_linked(&begin);
+    let (got, by_the_writer) = removed_and_linked(&begin, false);
     assert!(
         by_the_writer.contains("a link names a child the Merk"),
         "{by_the_writer}"
@@ -671,6 +701,35 @@ fn a_batch_that_removes_a_node_and_links_it_is_refused_and_takes_nothing() {
             Some(value_of(6, 0))
         ]
     );
+    assert_eq!(got.right, Some(Some(be(6))));
+    assert!(!got.after.1);
     assert_eq!(got.ended, Ended::Published);
+    assert_eq!(got.nodes.len(), 3);
+}
+
+/// The same batch in a transaction that a commit has met: what the
+/// writer that keeps nothing does with it is what the engine's
+/// transaction does, at the same cost, and the commit is refused as a
+/// conflict on both.
+#[test]
+fn a_batch_that_removes_a_node_and_links_it_in_a_transaction_that_a_commit_met() {
+    let engine = Lignin::new();
+    three_nodes(&engine);
+    let (wanted, by_the_engine) =
+        removed_and_linked(&|| Side::Engine(&engine, engine.path().begin()), true);
+
+    let lignin = Lignin::new();
+    three_nodes(&lignin);
+    let path = lignin.path();
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        Side::Writer(LigninUnkept::new(base, session.begin()))
+    };
+    let (got, by_the_writer) = removed_and_linked(&begin, true);
+    println!("the engine: {wanted:?}\n  {by_the_engine}");
+    println!("the writer: {got:?}\n  {by_the_writer}");
+    assert_eq!(got, wanted);
+    assert_eq!(got.ended, Ended::Conflict);
     assert_eq!(got.nodes.len(), 3);
 }
