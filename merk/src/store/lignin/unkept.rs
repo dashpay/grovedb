@@ -13,23 +13,23 @@
 //!
 //! **Nothing that is written through it is kept** (`lignindb::writer`).
 
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Arc};
 
 use grovedb_storage::Error as StorageError;
 use lignin_tree::{
     hash::Stale,
-    layer::{cell_of, of_cell, Entry, Identity, Key, Link, Record, Side, Small, Value},
+    layer::{cell_of, of_cell, Brought, Entry, Identity, Key, Link, Record, Side, Small, Value},
     node::NodeHandle,
 };
 use lignindb::{
     txn::{Subtree, Unit},
-    writer::{Base, Txn, WriterError},
+    writer::{Base, Staged, Txn, WriterError},
 };
 
 use super::{
     access::{
-        column, Access, BatchPart, Child, LigninEntryRefused, Location, Prefix, StoredLink,
-        StoredNode, StoredParts, SubtreeChange, Walk, Write, Written,
+        column, Access, BatchPart, Child, HeldBeside, LigninEntryRefused, Location, Prefix,
+        StoredLink, StoredNode, StoredParts, SubtreeChange, Walk, Write, Written,
     },
     feature::{decode_aggregate, decode_feature, encode_aggregate, encode_feature},
     flat::{FlatAccess, FlatWalk},
@@ -89,6 +89,7 @@ fn record_of(key: &[u8], node: &StoredParts) -> Result<Record, String> {
         value: Value::Cell,
         value_len: node.value_len,
         cell: node.location.map(Location::handle),
+        brought: Brought::default(),
     })
 }
 
@@ -183,15 +184,23 @@ impl<'s> LigninUnkept<'s> {
         let value = match (with_value, &record.value) {
             (false, _) => None,
             (true, Value::Bytes(bytes)) => Some(bytes.to_vec()),
-            (true, Value::Cell) => {
-                let cell = record
-                    .cell
-                    .ok_or_else(|| refused("a kept value has no cell"))?;
-                let hint = Some(Location::at(cell));
-                let node = self.base.node(subtree, &record.key, hint, true)?;
-                let value = node.and_then(|node| node.value);
-                Some(value.ok_or_else(|| refused("a cell under the layer has no value"))?)
-            }
+            (true, Value::Cell) => match record.brought.get() {
+                Some(brought) => Some(brought.to_vec()),
+                // The cell's value is read once for the record, and for
+                // every record that is made from it to keep the value.
+                None => {
+                    let cell = record
+                        .cell
+                        .ok_or_else(|| refused("a kept value has no cell"))?;
+                    let hint = Some(Location::at(cell));
+                    let node = self.base.node(subtree, &record.key, hint, true)?;
+                    let value = node.and_then(|node| node.value);
+                    let value =
+                        value.ok_or_else(|| refused("a cell under the layer has no value"))?;
+                    record.brought.keep(Arc::from(value.as_slice()));
+                    Some(value)
+                }
+            },
         };
         let location = match record.cell {
             Some(cell) => cell,
@@ -210,6 +219,31 @@ impl<'s> LigninUnkept<'s> {
             unlinked: false,
             record: None,
         }))
+    }
+
+    /// Keeps for the transaction what the page has of the node `identity`,
+    /// as the read `node` of it under `key` found it, with its value
+    /// where the read brought that. The application of a write asks it
+    /// in the place of the page; no read is answered from it.
+    fn saw(&self, identity: Identity, key: &[u8], node: &StoredParts) {
+        let value = || node.value.as_deref().map(Arc::<[u8]>::from);
+        match self.txn.seen(identity) {
+            Some(seen) => {
+                if seen.brought.get().is_none()
+                    && let Some(value) = value()
+                {
+                    seen.brought.keep(value);
+                }
+            }
+            None => {
+                if let Ok(record) = record_of(key, node) {
+                    if let Some(value) = value() {
+                        record.brought.keep(value);
+                    }
+                    self.txn.saw(identity, Arc::new(record));
+                }
+            }
+        }
     }
 
     /// The node under `key` by the handle `at`, if the handle still names
@@ -239,6 +273,9 @@ impl<'s> LigninUnkept<'s> {
                 let node = self
                     .base
                     .node(subtree, key, Some(Location::at(at)), with_value)?;
+                if let Some(node) = &node {
+                    self.saw(identity, key, node);
+                }
                 Ok(Some(node))
             }
         }
@@ -337,6 +374,10 @@ impl Access for LigninUnkept<'_> {
             .place(Subtree::new(*subtree), key, location.handle());
     }
 
+    fn stamp(&self) -> Option<(u64, u64)> {
+        Some(self.txn.stamp())
+    }
+
     fn child(&self, _subtree: &Prefix, _parent: Location, _left: bool) -> Result<Child, Error> {
         Err(refused(
             "a child is not read apart from its parent over the layer",
@@ -387,8 +428,14 @@ impl Access for LigninUnkept<'_> {
         let pages = Pages(&self.base);
         let mut written = Vec::with_capacity(parts.len());
         for part in parts {
+            let held = part.held();
+            let kept = |subtree: Subtree, key: &[u8]| held?.value(subtree.as_bytes(), key);
+            let staged = Staged {
+                stamp: held.and_then(HeldBeside::stamp),
+                kept: &kept,
+            };
             written.push(part.with_batch(&mut |batch| {
-                let applied = self.txn.apply(batch, &pages).map_err(fault)?;
+                let applied = self.txn.apply(batch, &staged, &pages).map_err(fault)?;
                 let mut handles = applied.nodes.into_iter().map(|at| Some(Location::at(at)));
                 let locations = (batch.merks.iter())
                     .map(|merk| handles.by_ref().take(merk.nodes.len()).collect())

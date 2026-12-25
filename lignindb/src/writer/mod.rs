@@ -24,4 +24,4 @@ mod txn;
 pub use base::Base;
 pub use error::WriterError;
 pub use session::{Counts, Session, View};
-pub use txn::{Applied, Committed, Txn};
+pub use txn::{Applied, Committed, Staged, Txn};

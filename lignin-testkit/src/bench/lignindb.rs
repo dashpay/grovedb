@@ -619,26 +619,78 @@ fn keeps_nothing() -> bool {
     std::env::var_os("LIGNIN_BENCH_KEEPS_NOTHING").is_some_and(|value| value == "1")
 }
 
+/// The names of the writer's counts, in the order [`counted`] gives them.
+const COUNTED: [&str; 12] = [
+    "hits",
+    "misses",
+    "by_key",
+    "page_reads_at_writes",
+    "hashes",
+    "records",
+    "made",
+    "removed",
+    "stated",
+    "same",
+    "applications",
+    "by_key_applications",
+];
+
+/// What the writer that keeps nothing has counted so far.
+fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 12]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counts = db.engine().unkept_counts()?;
+    Some([
+        counts.hits.load(Relaxed),
+        counts.misses.load(Relaxed),
+        counts.by_key.load(Relaxed),
+        counts.base_reads_at_writes.load(Relaxed),
+        counts.hashes.load(Relaxed),
+        counts.records.load(Relaxed),
+        counts.made.load(Relaxed),
+        counts.removed.load(Relaxed),
+        counts.stated.load(Relaxed),
+        counts.same.load(Relaxed),
+        counts.applications.load(Relaxed),
+        counts.by_key_applications.load(Relaxed),
+    ])
+}
+
+/// The writer's counts as each block found them when it began and left
+/// them when it was committed, in the order of the blocks: kept in memory
+/// and printed when the engine is dropped, so that a block prints
+/// nothing.
+static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 12])>> = std::sync::Mutex::new(Vec::new());
+
+fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
+    if let Some(counts) = counted(db) {
+        let mut blocks = BLOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        blocks.push((committed, counts));
+    }
+}
+
 impl Drop for LigninDbEngine {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if let Some(counts) = self.db.engine().unkept_counts() {
-            eprintln!(
-                "KEEPS NOTHING: {} hits, {} misses, {} by key, {} page reads at writes; nodes \
-                 written: {} hashes, {} records, {} made, {} removed; values: {} stated, {} the \
-                 same",
-                counts.hits.load(Relaxed),
-                counts.misses.load(Relaxed),
-                counts.by_key.load(Relaxed),
-                counts.base_reads_at_writes.load(Relaxed),
-                counts.hashes.load(Relaxed),
-                counts.records.load(Relaxed),
-                counts.made.load(Relaxed),
-                counts.removed.load(Relaxed),
-                counts.stated.load(Relaxed),
-                counts.same.load(Relaxed),
-            );
+        let Some(counts) = counted(&self.db) else {
+            return;
+        };
+        eprintln!("KEEPS NOTHING columns: {}", COUNTED.join(" "));
+        let blocks = BLOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = |counts: &[u64; 12]| {
+            let row: Vec<String> = counts.iter().map(u64::to_string).collect();
+            row.join(" ")
+        };
+        for (committed, counts) in blocks.iter() {
+            let what = match committed {
+                true => "commit",
+                false => "begin",
+            };
+            eprintln!("KEEPS NOTHING {what}: {}", row(counts));
         }
+        eprintln!("KEEPS NOTHING end: {}", row(&counts));
     }
 }
 
@@ -716,6 +768,7 @@ impl Engine for LigninDbEngine {
     }
 
     fn begin_block(&self) -> LigninDbBlock<'_> {
+        count_block(&self.db, false);
         LigninDbBlock {
             db: &self.db,
             transaction: self.db.start_transaction(),
@@ -895,7 +948,9 @@ impl Block for LigninDbBlock<'_> {
                     .to_string(),
             ));
         }
-        Ok(self.db.commit_transaction(self.transaction).value?)
+        let committed = self.db.commit_transaction(self.transaction).value;
+        count_block(self.db, true);
+        Ok(committed?)
     }
 }
 

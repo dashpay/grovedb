@@ -345,6 +345,10 @@ struct Held<'db> {
     /// Where the handle says that it wrote at once, if it was told a
     /// place ([`LigninNodeStore::telling_that_it_wrote`]).
     wrote: Option<&'db AtomicBool>,
+    /// The stamp of the transaction when the handle was opened, of a
+    /// transaction that holds a waiting batch to one (`Access::stamp`).
+    /// Everything the handle knows it read under this stamp or later.
+    stamp: Option<(u64, u64)>,
 }
 
 /// A root-key record that does not name the root of its Merk: the record
@@ -541,6 +545,7 @@ impl<'db> LigninNodeStore<'db> {
                 told: RefCell::new([None, None]),
                 root_left_behind: RefCell::new(None),
                 wrote: None,
+                stamp: access.stamp(),
             }),
         }
     }
@@ -1005,7 +1010,9 @@ impl<'db> LigninNodeStore<'db> {
                 let writes_nodes = change_set.writes_nodes();
                 let began_empty = own && writes_nodes && self.began_empty(&change_set);
                 let path = self.held.path.as_deref().filter(|_| own);
-                let staged = staged.and_then(|()| batch.stage(change_set, began_empty, path));
+                let stamp = self.held.stamp;
+                let staged =
+                    staged.and_then(|()| batch.stage(change_set, began_empty, path, stamp));
                 // The first change set of nodes of the handle's subtree
                 // that is staged decides what the handle's writer began
                 // with.
@@ -1236,6 +1243,7 @@ impl<'db> NodeStore<'db> for LigninNodeStore<'db> {
         LigninChangeSet::new(self.held.subtree.clone(), immediate)
             .of_handle(self.held.loose.clone())
             .keeping_root_keys_in(self.held.root_keys)
+            .holding_values(self.held.stamp.is_some())
     }
 
     fn commit(&self, change_set: LigninChangeSet) -> CostResult<(), Error> {

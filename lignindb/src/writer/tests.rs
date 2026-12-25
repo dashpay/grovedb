@@ -8,11 +8,11 @@ use std::{
 use lignin_format::{CellAddress, PageId, SlotId};
 use lignin_tree::{
     hash::Stale,
-    layer::{of_cell, Entry, Key, Link, Record, Side, Small, Value},
+    layer::{of_cell, Brought, Entry, Key, Link, Record, Side, Small, Value},
     node::{Lease, NodeHandle},
 };
 
-use super::{Base, Committed, Session, Txn, WriterError};
+use super::{Base, Committed, Session, Staged, Txn, WriterError};
 use crate::txn::{
     Batch, Column, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut, Subtree, Unit,
     ValuePut,
@@ -63,6 +63,7 @@ impl Pages {
             value: Value::Cell,
             value_len: value.len() as u32,
             cell: Some(at),
+            brought: Brought::default(),
         };
         self.nodes
             .insert((X, key.to_vec()), (record, value.to_vec()));
@@ -152,7 +153,9 @@ fn apply(
         merks: &[merk],
         ..Batch::default()
     };
-    txn.apply(&batch, pages).map(|applied| applied.nodes)
+    let staged = Staged::at(txn.stamp());
+    txn.apply(&batch, &staged, pages)
+        .map(|applied| applied.nodes)
 }
 
 fn record_of(txn: &Txn<'_>, at: NodeHandle) -> Option<Entry> {
@@ -324,8 +327,12 @@ fn a_commit_that_wrote_a_key_after_the_transaction_first_did_is_a_conflict() {
         records: &record,
         ..Batch::default()
     };
-    first.apply(&batch, &pages).unwrap();
-    second.apply(&batch, &pages).unwrap();
+    first
+        .apply(&batch, &Staged::at(first.stamp()), &pages)
+        .unwrap();
+    second
+        .apply(&batch, &Staged::at(second.stamp()), &pages)
+        .unwrap();
     assert_eq!(first.flat(unit, b"k"), Some(Some(b"v"[..].into())));
     assert_eq!(third.flat(unit, b"k"), None);
     assert_eq!(first.commit(), Ok(Committed::Published(4)));
@@ -348,6 +355,7 @@ fn a_rewind_puts_back_nodes_notes_dates_and_flat_records_and_raises_the_stamp() 
                 records: &record,
                 ..Batch::default()
             },
+            &Staged::at(txn.stamp()),
             &pages,
         )
         .unwrap();

@@ -23,9 +23,9 @@ use lignindb::{
 
 use super::{
     access::{
-        column, fault, kept_key, link_of, own_key, Access, BatchPart, LigninEntryRefused,
-        LinkWrite, Location, MerkChange, NodeKey, NodeWrite, Prefix, RecordChange, RootWrite,
-        SubtreeChange, ValueWrite, Write, Written,
+        column, fault, kept_key, link_of, own_key, Access, BatchPart, HeldBeside,
+        LigninEntryRefused, LinkWrite, Location, MerkChange, NodeKey, NodeWrite, Prefix,
+        RecordChange, RootWrite, SubtreeChange, ValueWrite, Write, Written,
     },
     feature::{encode_aggregate, encode_feature},
     hash::{held_link, stale_hashes, HeldLink},
@@ -63,7 +63,7 @@ fn link_write(link: &Link) -> Result<(LinkWrite, HeldLink), Error> {
     Ok((write, held))
 }
 
-fn prepare(node: &TreeNode, change: NodeChange) -> Result<(NodeWrite, usize), Error> {
+fn prepare(node: &TreeNode, change: NodeChange, holds: bool) -> Result<(NodeWrite, usize), Error> {
     use ed::Encode;
 
     let stale = stale_hashes(node);
@@ -110,6 +110,16 @@ fn prepare(node: &TreeNode, change: NodeChange) -> Result<(NodeWrite, usize), Er
             hint: None,
             read: None,
             hosted: None,
+            // A node that Merk holds without its value has none to keep
+            // here.
+            held: match change {
+                NodeChange::StructureChanged | NodeChange::HashOnly
+                    if holds && !node.value_absent() =>
+                {
+                    Some(node.value_as_slice().into())
+                }
+                _ => None,
+            },
         },
         record_len,
     ))
@@ -162,6 +172,9 @@ pub struct LigninChangeSet {
     /// The subtree that the handle of the change set keeps its root-key
     /// record under, where it keeps it outside its own.
     root_keys: Option<Prefix>,
+    /// Whether the change set holds the value of each node that keeps
+    /// its value ([`Self::holding_values`]).
+    holds: bool,
 }
 
 impl fmt::Debug for LigninChangeSet {
@@ -198,6 +211,7 @@ impl LigninChangeSet {
             loose: None,
             tree_reads: Vec::new(),
             root_keys: None,
+            holds: false,
         }
     }
 
@@ -205,6 +219,15 @@ impl LigninChangeSet {
     /// `home`, if its handle keeps it outside its own.
     pub(super) fn keeping_root_keys_in(mut self, home: Option<Prefix>) -> Self {
         self.root_keys = home;
+        self
+    }
+
+    /// The change set, which with `holds` keeps the value of each node
+    /// that Merk writes with its value kept, as Merk holds it: for a
+    /// transaction that holds a waiting batch to a stamp
+    /// ([`Access::stamp`]).
+    pub(super) const fn holding_values(mut self, holds: bool) -> Self {
+        self.holds = holds;
         self
     }
 
@@ -241,7 +264,7 @@ impl LigninChangeSet {
         change: NodeChange,
     ) -> Result<Self, Error> {
         let mut change_set = Self::new(subtree, false);
-        let (node, record_len) = prepare(node, change)?;
+        let (node, record_len) = prepare(node, change, false)?;
         change_set.nodes.push((
             node,
             PutSizes {
@@ -463,6 +486,7 @@ impl NodeChangeSet for LigninChangeSet {
                 true => NodeChange::ValueWritten,
                 false => change,
             },
+            self.holds,
         ))
     }
 
@@ -788,6 +812,8 @@ struct Marks {
     /// name their root, each as the latest such read found it
     /// ([`LigninBatch::note_root_left_behind`]).
     roots_left_behind: BTreeMap<Prefix, RootLeftBehind>,
+    /// What the handles that staged into the batch held beside it.
+    held: HeldBeside,
 }
 
 impl Marks {
@@ -842,6 +868,7 @@ impl Marks {
         for (home, keys) in other.kept {
             self.kept.entry(home).or_default().extend(keys);
         }
+        self.held.take_in(other.held);
     }
 }
 
@@ -1060,14 +1087,16 @@ impl LigninBatch {
     }
 
     /// Stages `change_set`. `began_empty` says that it is of a writer
-    /// that began with no node ([`LigninSettled::began_empty`]), and
-    /// `path` is the path that the handle which hands it over was opened
-    /// by, if it was told one.
+    /// that began with no node ([`LigninSettled::began_empty`]), `path`
+    /// is the path that the handle which hands it over was opened by, if
+    /// it was told one, and `stamp` the stamp that handle was opened
+    /// under ([`Access::stamp`]).
     pub(super) fn stage(
         &self,
         change_set: LigninChangeSet,
         began_empty: bool,
         path: Option<&[Vec<u8>]>,
+        stamp: Option<(u64, u64)>,
     ) -> Result<(), Error> {
         // A batch keeps one outcome for each key and not the change set, so
         // nothing would tell the transaction that the Merk is whole.
@@ -1100,6 +1129,7 @@ impl LigninBatch {
         let kept_outside = |record: &RecordOp| record.change.home.is_some();
         let into_the_subtree = writes_nodes || !records.iter().all(kept_outside);
         let mut marks = self.marks();
+        marks.held.stage(stamp);
         if writes_nodes {
             self.host(&named);
             *marks.merks.entry(named.prefix).or_default() |= began_empty;
@@ -1112,8 +1142,11 @@ impl LigninBatch {
         if let (true, Some(path)) = (into_the_subtree, path) {
             (marks.paths.entry(named.prefix)).or_insert_with(|| path.to_vec());
         }
-        for (node, sizes) in nodes {
+        for (mut node, sizes) in nodes {
             let (record_len, children) = (sizes.record_len, sizes.children);
+            if let Some(held) = node.held.take() {
+                marks.held.keep(named.prefix, node.key.clone(), held);
+            }
             let key = node.key.as_slice();
             let charge = Charge::put(Keyspace::Data, key, record_len, children, sizes.cost);
             self.staged.put_node(subtree, &node_put(&node), charge);
@@ -1253,6 +1286,8 @@ pub struct LigninSettled {
     merks: BTreeMap<Prefix, bool>,
     /// The paths the handles of written subtrees were opened by.
     paths: BTreeMap<Prefix, Vec<Vec<u8>>>,
+    /// What the handles that staged into the batch held beside it.
+    held: HeldBeside,
     /// The subtrees that whoever applies the batch dropped with it
     /// ([`Self::drop_subtree`], [`Self::drop_under`],
     /// [`Self::drop_if_entered`]).
@@ -1477,6 +1512,10 @@ struct StatedMove {
 /// what was said of an element since ([`LigninSettled::host`]) in the
 /// place of what its handles said.
 impl BatchPart for LigninSettled {
+    fn held(&self) -> Option<&HeldBeside> {
+        Some(&self.held)
+    }
+
     fn with_batch(
         &self,
         run: &mut dyn FnMut(&Batch<'_>) -> Result<Written, Error>,
@@ -1679,6 +1718,7 @@ impl LigninSettled {
             moved: Vec::new(),
             merks,
             paths,
+            held: marks.held,
             drops: Once::default(),
             left_out: BTreeSet::new(),
             kept,

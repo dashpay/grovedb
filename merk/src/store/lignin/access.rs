@@ -9,7 +9,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use grovedb_storage::{
@@ -216,6 +216,10 @@ pub(super) struct NodeWrite {
     /// The Merks the node's element hosts, by position, when the write
     /// names them. Without it the node keeps the ones it has.
     pub(super) hosted: Option<Vec<Prefix>>,
+    /// The value's bytes as Merk held them, of a node that keeps its
+    /// value, where the change set was asked to hold them
+    /// ([`Access::stamp`]).
+    pub(super) held: Option<Box<[u8]>>,
 }
 
 /// What a write does to the key of a Merk's root node.
@@ -438,6 +442,16 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
     /// the writer of a write scope, take nothing.
     fn place(&self, _subtree: &Prefix, _key: &[u8], _location: Location) {}
 
+    /// The stamp of the transaction, for a transaction that holds a batch
+    /// which waits to it: a batch whose handles were opened under another
+    /// stamp than the one the transaction has when the batch is applied
+    /// is applied by key in everything, and a node of it that keeps its
+    /// value takes the bytes its handle held. `None` for a transaction
+    /// that takes a batch as it finds it, which is told nothing of this.
+    fn stamp(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// The child a link of the node at `parent` leads to.
     fn child(&self, subtree: &Prefix, parent: Location, left: bool) -> Result<Child, Error>;
 
@@ -584,6 +598,95 @@ pub(super) trait BatchPart {
     /// ([`held_by_a_part`]).
     fn holds(&self) -> bool {
         false
+    }
+
+    /// What the handles that staged the batch held beside it
+    /// ([`Access::stamp`]), where the batch keeps that.
+    fn held(&self) -> Option<&HeldBeside> {
+        None
+    }
+}
+
+/// What the handles that staged a batch held beside it: the stamp they
+/// were opened under, and the value of each node that a put of theirs
+/// keeps, as the handle held it.
+#[derive(Debug, Default)]
+pub(super) struct HeldBeside {
+    stamp: Stamped,
+    /// The values in the order they were staged.
+    values: Vec<(Prefix, NodeKey, Box<[u8]>)>,
+    /// The places of `values` by subtree and key, and for one key in the
+    /// order of the staging: made where a value is first asked for.
+    order: OnceLock<Vec<u32>>,
+}
+
+/// The stamps the handles of a batch were opened under.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Stamped {
+    /// No handle told one.
+    #[default]
+    Untold,
+    /// Every handle that told one told this.
+    One((u64, u64)),
+    /// Two handles told different ones.
+    Two,
+}
+
+impl HeldBeside {
+    /// The stamp every handle of the batch was opened under, where they
+    /// told one and the same.
+    pub(super) const fn stamp(&self) -> Option<(u64, u64)> {
+        match self.stamp {
+            Stamped::One(stamp) => Some(stamp),
+            Stamped::Untold | Stamped::Two => None,
+        }
+    }
+
+    /// Takes in that a handle opened under `stamp` staged into the batch.
+    pub(super) fn stage(&mut self, stamp: Option<(u64, u64)>) {
+        self.stamp = match (self.stamp, stamp) {
+            (held, None) => held,
+            (Stamped::Untold, Some(stamp)) => Stamped::One(stamp),
+            (Stamped::One(held), Some(stamp)) if held == stamp => Stamped::One(held),
+            (Stamped::One(_) | Stamped::Two, Some(_)) => Stamped::Two,
+        };
+    }
+
+    /// Keeps `value` as what the handle held of the node under `key` of
+    /// `subtree`.
+    pub(super) fn keep(&mut self, subtree: Prefix, key: NodeKey, value: Box<[u8]>) {
+        self.values.push((subtree, key, value));
+        self.order = OnceLock::new();
+    }
+
+    /// Takes in what a later operation held.
+    pub(super) fn take_in(&mut self, other: Self) {
+        self.stamp = match (self.stamp, other.stamp) {
+            (held, Stamped::Untold) => held,
+            (Stamped::Untold, other) => other,
+            (Stamped::One(held), Stamped::One(other)) if held == other => Stamped::One(held),
+            _ => Stamped::Two,
+        };
+        self.values.extend(other.values);
+        self.order = OnceLock::new();
+    }
+
+    /// The value the handle of the latest staged put that keeps the
+    /// value of the node under `key` of `subtree` held.
+    pub(super) fn value(&self, subtree: &Prefix, key: &[u8]) -> Option<&[u8]> {
+        let named = |at: u32| {
+            let (subtree, key, _) = &self.values[at as usize];
+            (subtree, key.as_slice())
+        };
+        let order = self.order.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.values.len() as u32).collect();
+            order.sort_by(|one, other| named(*one).cmp(&named(*other)).then(one.cmp(other)));
+            order
+        });
+        let past = order.partition_point(|at| named(*at) <= (subtree, key));
+        let latest = *order.get(past.checked_sub(1)?)?;
+        let (_, _, value) = &self.values[latest as usize];
+        (named(latest) == (subtree, key)).then_some(&**value)
     }
 }
 
@@ -1634,6 +1737,7 @@ fn as_it_is(reads: &impl Reads, subtree: Subtree, key: &[u8]) -> Result<Option<N
         hint: stored.location,
         read: stored.location,
         hosted: None,
+        held: None,
     }))
 }
 

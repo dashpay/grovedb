@@ -77,6 +77,11 @@ pub struct Counts {
     pub stated: AtomicU64,
     /// Values stated that the transaction held byte for byte.
     pub same: AtomicU64,
+    /// Batches applied.
+    pub applications: AtomicU64,
+    /// Batches applied by key in everything: the stamp their handles saw
+    /// was not the transaction's any more, or none was told.
+    pub by_key_applications: AtomicU64,
 }
 
 impl Counts {

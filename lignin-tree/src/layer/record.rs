@@ -1,6 +1,6 @@
 //! The record of a node as the layer holds it.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::ids::Identity;
 use crate::{inline::InlineBytes, node::NodeHandle};
@@ -52,6 +52,34 @@ pub enum Value {
     Bytes(Arc<[u8]>),
 }
 
+/// The bytes of the value that a node's cell has, once a reader brought
+/// them from the page: a note beside a record, and no part of what the
+/// record states. It is equal to every other, so two records are compared
+/// by what they state, and a record that is made from another to keep its
+/// value takes the note with it.
+#[derive(Debug, Clone, Default)]
+pub struct Brought(OnceLock<Arc<[u8]>>);
+
+impl Brought {
+    /// The bytes, where a reader brought them.
+    pub fn get(&self) -> Option<&Arc<[u8]>> {
+        self.0.get()
+    }
+
+    /// Keeps `bytes` where none are kept yet.
+    pub fn keep(&self, bytes: Arc<[u8]>) {
+        let _ = self.0.set(bytes);
+    }
+}
+
+impl PartialEq for Brought {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Brought {}
+
 /// The whole record of a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -73,6 +101,9 @@ pub struct Record {
     pub value_len: u32,
     /// The node's cell in the pages under the layer, if it has one.
     pub cell: Option<NodeHandle>,
+    /// The bytes of the cell's value, where the value is the cell's and a
+    /// reader brought them.
+    pub brought: Brought,
 }
 
 impl Record {

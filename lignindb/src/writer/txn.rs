@@ -1,13 +1,14 @@
 //! A transaction of the writer.
 
 use std::{
-    collections::HashMap,
+    collections::{btree_map, BTreeMap, HashMap},
     sync::{atomic::Ordering, Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use lignin_tree::{
     layer::{
-        cell_of, of_cell, Entry, Generation, Identity, Key, Link, Part, Record, Side, Small, Value,
+        cell_of, of_cell, Brought, Entry, Generation, IdMap, Identity, Key, Link, Part, Record,
+        Side, Small, Value,
     },
     node::NodeHandle,
 };
@@ -28,6 +29,55 @@ pub struct Applied {
     /// For each written node, in the order of the batch, the handle that
     /// names it from here on: its cell's, or one of a node with no cell.
     pub nodes: Vec<NodeHandle>,
+}
+
+/// What the handles that staged a batch held beside it, for the
+/// transaction that the batch waited for.
+///
+/// A handle makes its change set from what it read. The stamp says
+/// whether the transaction is still as the handle read it
+/// ([`Txn::stamp`]): where it is, each written node is the one its handle
+/// named, and nothing is looked for. Where it is not, or no stamp is
+/// told, the batch is applied by key in everything: each node and each
+/// child a link names is found again by its key, and a node that keeps
+/// its value takes the bytes its handle held.
+#[derive(Clone, Copy)]
+pub struct Staged<'a> {
+    /// The stamp that every handle which staged into the batch saw when
+    /// it was opened, or `None` where two of them saw different ones or
+    /// none was told.
+    pub stamp: Option<(u64, u64)>,
+    /// The value of the node under a key of a Merk as its handle held it
+    /// when it staged a put that keeps the value.
+    pub kept: &'a dyn Fn(Subtree, &[u8]) -> Option<&'a [u8]>,
+}
+
+impl std::fmt::Debug for Staged<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Staged")
+            .field("stamp", &self.stamp)
+            .finish_non_exhaustive()
+    }
+}
+
+fn no_value(_: Subtree, _: &[u8]) -> Option<&'static [u8]> {
+    None
+}
+
+impl Staged<'static> {
+    /// A batch of which nothing is told: it is applied by key.
+    pub const UNTOLD: Self = Self {
+        stamp: None,
+        kept: &no_value,
+    };
+
+    /// A batch whose handles all saw `stamp` and held no value.
+    pub const fn at(stamp: (u64, u64)) -> Self {
+        Self {
+            stamp: Some(stamp),
+            kept: &no_value,
+        }
+    }
 }
 
 /// How a commit ended.
@@ -65,8 +115,15 @@ struct State {
     view: Arc<View>,
     own: Part,
     flat: FlatPart,
-    /// The record keys the transaction wrote, with their dates.
-    keys: HashMap<Unit, HashMap<Key, Dated>>,
+    /// The record keys the transaction wrote, with their dates: by unit,
+    /// and in a unit in the order of the keys.
+    keys: BTreeMap<Unit, BTreeMap<Key, Dated>>,
+    /// The records that reads of this transaction found in the pages, by
+    /// the identity of each node. The pages do not change while the
+    /// session lives, so each stands for the page's until the transaction
+    /// ends, and the application of a write asks it where it would read
+    /// the page.
+    seen: IdMap<Arc<Record>>,
     /// How many of them a commit outside the transaction met.
     met: usize,
     /// Where a node was last found by its key.
@@ -107,22 +164,29 @@ impl State {
         }
     }
 
-    /// Notes that the transaction wrote `key` of `unit` in an operation
-    /// that read the version `version`.
-    fn date(&mut self, unit: Unit, key: &[u8], version: u64) {
-        let keys = self.keys.entry(unit).or_default();
-        if keys.contains_key(key) {
-            return;
-        }
-        keys.insert(
-            Key::new(key),
-            Dated {
-                first: version,
-                met: false,
-            },
-        );
-        if self.marked() {
-            self.undo.push(Undo::Date(unit, Key::new(key)));
+    /// Notes that the transaction wrote each of `keys` in an operation
+    /// that read the version `version`. The keys of one unit come
+    /// together, so a unit is looked for once.
+    fn date(&mut self, keys: &[(Unit, Key)], version: u64) {
+        let marked = self.marked();
+        let mut at = 0;
+        while at < keys.len() {
+            let unit = keys[at].0;
+            let same = |(other, _): &&(Unit, Key)| *other == unit;
+            let run = keys[at..].iter().take_while(same).count();
+            let dated = self.keys.entry(unit).or_default();
+            for (_, key) in &keys[at..at + run] {
+                if let btree_map::Entry::Vacant(vacant) = dated.entry(key.clone()) {
+                    vacant.insert(Dated {
+                        first: version,
+                        met: false,
+                    });
+                    if marked {
+                        self.undo.push(Undo::Date(unit, key.clone()));
+                    }
+                }
+            }
+            at += run;
         }
     }
 
@@ -147,7 +211,7 @@ impl State {
                     if dated.is_some_and(|dated| dated.met) {
                         self.met -= 1;
                     }
-                    if self.keys.get(&unit).is_some_and(HashMap::is_empty) {
+                    if self.keys.get(&unit).is_some_and(BTreeMap::is_empty) {
                         self.keys.remove(&unit);
                     }
                 }
@@ -177,6 +241,25 @@ struct Planned {
     dated: Vec<(Unit, Key)>,
     /// The places that no longer hold.
     unplaced: Vec<(Subtree, Key)>,
+}
+
+/// What an application was told of its batch.
+struct Told<'a> {
+    /// Whether the transaction is as the handles of the batch read it.
+    as_read: bool,
+    kept: &'a dyn Fn(Subtree, &[u8]) -> Option<&'a [u8]>,
+}
+
+/// The change set a written node is of, as far as the application has
+/// read it.
+#[derive(Clone, Copy)]
+struct Shape<'a, 'b> {
+    merk: &'a MerkWrite<'b>,
+    generation: Generation,
+    /// The identity of each written node and what it replaces.
+    nodes: &'a [(Identity, Old)],
+    /// Whether the nodes come in the order of their keys.
+    in_order: bool,
 }
 
 /// A transaction of a [`Session`]: it reads its own writes and otherwise
@@ -250,7 +333,7 @@ impl<'s> Txn<'s> {
         if held_from > since + 1 {
             // The keys of a commit since are no longer held: every write
             // is taken to be met.
-            for dated in state.keys.values_mut().flat_map(HashMap::values_mut) {
+            for dated in state.keys.values_mut().flat_map(BTreeMap::values_mut) {
                 if !dated.met && dated.first < published.view.version {
                     dated.met = true;
                     state.met += 1;
@@ -305,6 +388,18 @@ impl<'s> Txn<'s> {
         Ok(own.or_else(|| state.view.nodes.noted(generation, key)))
     }
 
+    /// Keeps `record` as what the pages have of the node `identity`, which
+    /// a read of this transaction found there.
+    pub fn saw(&self, identity: Identity, record: Arc<Record>) {
+        self.lock().seen.insert(identity, record);
+    }
+
+    /// What a read of this transaction found in the pages of the node
+    /// `identity`, if one did.
+    pub fn seen(&self, identity: Identity) -> Option<Arc<Record>> {
+        self.lock().seen.get(&identity).cloned()
+    }
+
     /// Where the node under `key` of `subtree` was last found by its key
     /// in this view, if it was.
     pub fn placed(&self, subtree: Subtree, key: &[u8]) -> Option<NodeHandle> {
@@ -330,11 +425,31 @@ impl<'s> Txn<'s> {
         state.view.flat(unit, key).map(|value| value.cloned())
     }
 
-    /// Applies `batch` as one operation: all of it or nothing. `base` is
-    /// the pages under the layer.
-    pub fn apply(&self, batch: &Batch<'_>, base: &dyn Base) -> Result<Applied, WriterError> {
+    /// Applies `batch` as one operation: all of it or nothing. `staged`
+    /// is what the handles that staged it held, and `base` the pages
+    /// under the layer.
+    ///
+    /// Where the stamp of `staged` is the transaction's now, each written
+    /// node is the one its handle named, and the transaction reads no
+    /// page for it that one of its reads found already. Otherwise the
+    /// batch is applied by key in everything.
+    pub fn apply(
+        &self,
+        batch: &Batch<'_>,
+        staged: &Staged<'_>,
+        base: &dyn Base,
+    ) -> Result<Applied, WriterError> {
         let mut state = self.lock();
         self.begin(&mut state);
+        let as_read = staged.stamp == Some((state.count, state.view.version));
+        Counts::add(&self.session.counts().applications);
+        if !as_read {
+            Counts::add(&self.session.counts().by_key_applications);
+        }
+        let told = Told {
+            as_read,
+            kept: staged.kept,
+        };
         for subtree in batch.subtrees {
             match subtree {
                 SubtreeWrite::Enter { .. } | SubtreeWrite::EnterIfAbsent { .. } => {}
@@ -355,7 +470,7 @@ impl<'s> Txn<'s> {
         let mut applied = Applied::default();
         let mut planned = Planned::default();
         for merk in batch.merks {
-            self.plan_merk(&state, merk, base, &mut planned, &mut applied)?;
+            self.plan_merk(&state, merk, base, &told, &mut planned, &mut applied)?;
         }
         // Everything was read: from here nothing fails.
         for (generation, identity, key, cell) in planned.removed {
@@ -372,9 +487,7 @@ impl<'s> Txn<'s> {
         for place in planned.unplaced {
             state.places.remove(&place);
         }
-        for (unit, key) in planned.dated {
-            state.date(unit, &key, version);
-        }
+        state.date(&planned.dated, version);
         for record in batch.records {
             let (unit, key, value) = match *record {
                 RecordWrite::Put { unit, key, value } => {
@@ -384,7 +497,7 @@ impl<'s> Txn<'s> {
                 RecordWrite::DeleteRange { .. } => unreachable!("refused above"),
             };
             state.put_flat(unit, key, value);
-            state.date(unit, key, version);
+            state.date(&[(unit, Key::new(key))], version);
         }
         state.count += 1;
         Ok(applied)
@@ -439,6 +552,9 @@ impl<'s> Txn<'s> {
         if let Some(page) = page {
             return Ok(Some(Old::Page(Arc::new(page))));
         }
+        if let Some(seen) = state.seen.get(&identity) {
+            return Ok((*seen.key == *key).then(|| Old::Page(Arc::clone(seen))));
+        }
         match at.filter(|at| !at.has_no_cell()) {
             Some(at) => {
                 Counts::add(&self.session.counts().base_reads_at_writes);
@@ -456,6 +572,7 @@ impl<'s> Txn<'s> {
         state: &State,
         merk: &MerkWrite<'_>,
         base: &dyn Base,
+        told: &Told<'_>,
         planned: &mut Planned,
         applied: &mut Applied,
     ) -> Result<(), WriterError> {
@@ -463,11 +580,17 @@ impl<'s> Txn<'s> {
         let unit = Unit::data(subtree);
         let generation = self.session.generation(subtree)?;
         let counts = self.session.counts();
+        // A change set has its nodes in the order of their keys, each
+        // once. One that has not is searched node by node.
+        let in_order = merk.nodes.windows(2).all(|pair| pair[0].key < pair[1].key);
         // The identity of each written node, as its key has it now, and
         // what the node replaces.
         let mut nodes: Vec<(Identity, Old)> = Vec::with_capacity(merk.nodes.len());
         for node in merk.nodes {
-            let hinted = match node.at.and_then(|at| of_cell(at.address())) {
+            // The handle's place of the node names it only while the
+            // transaction is as the handle read it.
+            let named = node.at.filter(|_| told.as_read);
+            let hinted = match named.and_then(|at| of_cell(at.address())) {
                 Some(identity) => {
                     let old = self.old(state, base, subtree, node.key, identity, node.at, None)?;
                     old.map(|old| (identity, old))
@@ -490,7 +613,23 @@ impl<'s> Txn<'s> {
             nodes.push(found);
         }
         for key in merk.removed {
-            if let Some((identity, page)) = self.by_key(state, base, generation, subtree, key)? {
+            // A node that goes is named by its key alone. Where the
+            // transaction is as its handle read it, the place the handle
+            // told of the node names it.
+            let placed = (state.places.get(&(subtree, Key::new(key)))).filter(|_| told.as_read);
+            let placed = match placed.and_then(|at| of_cell(at.address())) {
+                Some(identity) => {
+                    let old =
+                        self.old(state, base, subtree, key, identity, placed.copied(), None)?;
+                    old.map(|_| (identity, None))
+                }
+                None => None,
+            };
+            let found = match placed {
+                Some(found) => Some(found),
+                None => self.by_key(state, base, generation, subtree, key)?,
+            };
+            if let Some((identity, page)) = found {
                 let cell = match page {
                     Some(page) => page.cell,
                     None => {
@@ -511,7 +650,13 @@ impl<'s> Txn<'s> {
         }
         for (at, node) in merk.nodes.iter().enumerate() {
             let (identity, old) = &nodes[at];
-            let record = self.record(state, base, merk, generation, &nodes, node, old)?;
+            let shape = Shape {
+                merk,
+                generation,
+                nodes: &nodes,
+                in_order,
+            };
+            let record = self.record(state, base, told, &shape, node, old)?;
             let made = matches!(old, Old::None);
             let noted = made || !matches!(record.value, Value::Cell);
             let cell = record.cell;
@@ -540,17 +685,21 @@ impl<'s> Txn<'s> {
     }
 
     /// The record that `node` is from here on.
-    #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
         state: &State,
         base: &dyn Base,
-        merk: &MerkWrite<'_>,
-        generation: Generation,
-        nodes: &[(Identity, Old)],
+        told: &Told<'_>,
+        shape: &Shape<'_, '_>,
         node: &NodePut<'_>,
         old: &Old,
     ) -> Result<Record, WriterError> {
+        let Shape {
+            merk,
+            generation,
+            nodes,
+            in_order,
+        } = *shape;
         let subtree = merk.subtree;
         let counts = self.session.counts();
         let link = |put: Option<LinkPut<'_>>| -> Result<Option<Link>, WriterError> {
@@ -564,7 +713,11 @@ impl<'s> Txn<'s> {
             };
             let key = Key::new(put.key);
             // A child that the same change set writes.
-            if let Some(at) = merk.nodes.iter().position(|node| node.key == put.key) {
+            let written = match in_order {
+                true => (merk.nodes.binary_search_by(|node| node.key.cmp(put.key))).ok(),
+                false => merk.nodes.iter().position(|node| node.key == put.key),
+            };
+            if let Some(at) = written {
                 let (child, old) = &nodes[at];
                 let hint = old.record().and_then(|record| record.cell);
                 return Ok(Some(Link {
@@ -574,14 +727,22 @@ impl<'s> Txn<'s> {
                     side,
                 }));
             }
-            // A child that the node had before.
-            let had = old.record().and_then(|old| {
-                let links = [old.left.as_ref(), old.right.as_ref()];
-                links
-                    .into_iter()
-                    .flatten()
-                    .find(|link| *link.key == *put.key)
-            });
+            // A child that the node had before, or that another node of
+            // the change set had: a rotation hands a child that is not
+            // written from one written node to another. What a record
+            // linked names the child only while the transaction is as
+            // the handle read it.
+            let linked = |old: &Old| {
+                let links = old
+                    .record()
+                    .map(|old| [old.left.as_ref(), old.right.as_ref()]);
+                let mut links = links.into_iter().flatten().flatten();
+                links.find(|link| *link.key == *put.key).cloned()
+            };
+            let had = match told.as_read {
+                true => linked(old).or_else(|| nodes.iter().find_map(|(_, old)| linked(old))),
+                false => None,
+            };
             if let Some(had) = had {
                 return Ok(Some(Link {
                     child: had.child,
@@ -610,36 +771,57 @@ impl<'s> Txn<'s> {
                 None => Err(WriterError::NoChild { subtree }),
             }
         };
-        let (value, value_len, cell) = match (node.value, old.record()) {
-            (ValuePut::Keep, None) => return Err(WriterError::NoValue { subtree }),
-            (ValuePut::Keep, Some(old)) => (old.value.clone(), old.value_len, old.cell),
-            (ValuePut::Value(bytes), Some(old)) if old.value_len as usize == bytes.len() => {
-                let same = match (&old.value, old.cell) {
-                    (Value::Bytes(held), _) => **held == *bytes,
-                    (Value::Cell, Some(cell)) => {
-                        Counts::add(&counts.base_reads_at_writes);
-                        let held = base
-                            .value(subtree, node.key, cell)
-                            .map_err(WriterError::Base)?;
-                        held == bytes
-                    }
-                    (Value::Cell, None) => false,
-                };
-                match same {
-                    true => {
-                        Counts::add(&counts.same);
-                        (old.value.clone(), old.value_len, old.cell)
-                    }
-                    false => {
-                        Counts::add(&counts.stated);
-                        (Value::Bytes(bytes.into()), bytes.len() as u32, old.cell)
-                    }
+        // Whether the node holds `bytes` as its value now.
+        let holds = |old: &Record, bytes: &[u8]| -> Result<bool, WriterError> {
+            if old.value_len as usize != bytes.len() {
+                return Ok(false);
+            }
+            match (&old.value, old.brought.get(), old.cell) {
+                (Value::Bytes(held), ..) | (Value::Cell, Some(held), _) => Ok(**held == *bytes),
+                (Value::Cell, None, Some(cell)) => {
+                    Counts::add(&counts.base_reads_at_writes);
+                    let held = base.value(subtree, node.key, cell);
+                    let held = held.map_err(WriterError::Base)?;
+                    old.brought.keep(Arc::from(held.as_slice()));
+                    Ok(held == bytes)
                 }
+                (Value::Cell, None, None) => Ok(false),
+            }
+        };
+        let keeps = |old: &Record| {
+            let brought = match old.value {
+                Value::Cell => old.brought.clone(),
+                Value::Bytes(_) => Brought::default(),
+            };
+            (old.value.clone(), old.value_len, old.cell, brought)
+        };
+        let states = |bytes: &[u8], old: Option<&Arc<Record>>| {
+            let cell = old.and_then(|old| old.cell);
+            let value = Value::Bytes(bytes.into());
+            (value, bytes.len() as u32, cell, Brought::default())
+        };
+        let (value, value_len, cell, brought) = match (node.value, old.record()) {
+            (ValuePut::Keep, old) => {
+                // Where the batch is applied by key, the value is the one
+                // its handle held, whatever the key has now.
+                let held = match told.as_read {
+                    true => None,
+                    false => (told.kept)(subtree, node.key),
+                };
+                match (held, old) {
+                    (None, None) => return Err(WriterError::NoValue { subtree }),
+                    (None, Some(old)) => keeps(old),
+                    (Some(bytes), Some(old)) if holds(old, bytes)? => keeps(old),
+                    (Some(bytes), old) => states(bytes, old),
+                }
+            }
+            (ValuePut::Value(bytes), Some(old)) if holds(old, bytes)? => {
+                Counts::add(&counts.same);
+                keeps(old)
             }
             (ValuePut::Value(bytes), old) => {
                 Counts::add(&counts.stated);
-                let cell = old.and_then(|old| old.cell);
-                (Value::Bytes(bytes.into()), bytes.len() as u32, cell)
+                states(bytes, old)
             }
         };
         Ok(Record {
@@ -652,6 +834,7 @@ impl<'s> Txn<'s> {
             value,
             value_len,
             cell,
+            brought,
         })
     }
 
