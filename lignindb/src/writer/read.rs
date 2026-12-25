@@ -1,0 +1,253 @@
+//! How a transaction of the writer reads a node.
+//!
+//! A write transaction reads its own newest write of a record key, and
+//! where it wrote none the committed record under the key
+//! (`transactions.md` RD3, RD5). The writer holds nodes by identity. A
+//! read that comes with a place of the node asks the layer for the
+//! identity that the place names, and where the layer holds no entry of
+//! it, the pages. That is the same answer for as long as no commit
+//! outside the transaction wrote a key after the transaction first did:
+//! the node it holds under a key is then the committed node of that
+//! key, or one it made. A transaction that such a commit has met is
+//! asked for its own write of the key before anything else.
+
+use std::sync::Arc;
+
+use lignin_format::CellAddress;
+use lignin_tree::{
+    layer::{cell_of, of_cell, Entry, Identity, Record, Value},
+    node::NodeHandle,
+};
+
+use super::{error::WriterError, session::Counts, txn::Txn};
+use crate::txn::Subtree;
+
+/// The pages under a layer, as a read goes to them: at the one version
+/// they have while the session lives.
+pub trait Pages {
+    /// A node as the pages show it.
+    type Node;
+    /// What a read of the pages fails with.
+    type Error: From<WriterError>;
+
+    /// The node under `key` in the Merk of `subtree`: through `hint`
+    /// where that is the handle of the node's cell, and by a search for
+    /// the key otherwise. With its value where `with_value` asks for it.
+    fn node(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+        hint: Option<NodeHandle>,
+        with_value: bool,
+    ) -> Result<Option<Self::Node>, Self::Error>;
+
+    /// The cell of the root of the Merk of `subtree`, where that root is
+    /// the node under `key`.
+    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, Self::Error>;
+
+    /// The handle of the cell of `node`.
+    fn handle(&self, node: &Self::Node) -> Option<NodeHandle>;
+
+    /// What `node`, which was read under `key`, is as a record: each
+    /// link with the child's identity, key and place, its own cell, its
+    /// value named as the cell's, and the value's bytes brought along
+    /// where the read took them. `None` for a node that is no cell.
+    fn record(&self, key: &[u8], node: &Self::Node) -> Option<Record>;
+}
+
+/// What a read of a node found.
+#[derive(Debug)]
+pub enum Read<N> {
+    /// No node is under the key.
+    None,
+    /// The node as the pages show it: the layer holds no entry of it.
+    Page(N),
+    /// An entry of the layer: the node's identity and its record.
+    Entry(Identity, Arc<Record>),
+}
+
+impl Txn<'_> {
+    /// Reads the node under `key` in the Merk of `subtree`, through
+    /// `hint` where the caller has a place of the node, and gives the
+    /// version the read is made at with it (`transactions.md` RD4).
+    pub fn read<P: Pages>(
+        &self,
+        pages: &P,
+        subtree: Subtree,
+        key: &[u8],
+        hint: Option<NodeHandle>,
+        with_value: bool,
+    ) -> Result<(u64, Read<P::Node>), P::Error> {
+        // A transaction that a commit has met reads by record key, its
+        // own newest write of the key first.
+        let (version, wrote) = self.wrote(subtree, key);
+        let found = |read| Ok((version, read));
+        match wrote {
+            Some(None) => return found(Read::None),
+            Some(Some(identity)) => {
+                let Some(Entry::Record(record) | Entry::Hashes(record)) = self.node(identity)
+                else {
+                    return Err(WriterError::Base("a written node has no record".to_owned()).into());
+                };
+                return found(Read::Entry(identity, record));
+            }
+            None => {}
+        }
+        if let Some(hint) = hint
+            && let Some(read) = self.by_handle(pages, subtree, key, hint, with_value)?
+        {
+            return found(read);
+        }
+        if let Some(placed) = self.placed(subtree, key)
+            && let Some(read) = self.by_handle(pages, subtree, key, placed, with_value)?
+        {
+            return found(read);
+        }
+        let counts = self.session().counts();
+        // The root of the Merk as the pages have it is named by the
+        // Merk's entry there: what the transaction holds of that node
+        // answers with no search.
+        let root = match hint {
+            None => pages.root_at(subtree, key)?,
+            Some(_) => None,
+        };
+        if let Some(identity) = root.and_then(of_cell)
+            && let Some(Entry::Record(record) | Entry::Hashes(record)) = self.node(identity)
+            && *record.key == *key
+        {
+            Counts::add(&counts.hits);
+            Counts::add(&counts.roots);
+            return found(Read::Entry(identity, record));
+        }
+        Counts::add(&counts.by_key);
+        Counts::add(match (hint, root) {
+            (Some(_), _) => &counts.by_key_lost,
+            (None, Some(_)) => &counts.by_key_root,
+            (None, None) => &counts.by_key_unplaced,
+        });
+        match self.noted(subtree, key)? {
+            Some(None) => return found(Read::None),
+            Some(Some(identity)) => {
+                let Some(Entry::Record(record) | Entry::Hashes(record)) = self.node(identity)
+                else {
+                    return Err(WriterError::Base("a noted node has no record".to_owned()).into());
+                };
+                let at = (record.cell).or_else(|| cell_of(identity).map(NodeHandle::of_no_cell));
+                if let Some(at) = at {
+                    self.place(subtree, key, at);
+                }
+                return found(Read::Entry(identity, record));
+            }
+            None => {}
+        }
+        // The pages have the node under the key, or nobody has: what the
+        // transaction holds of that node stands before the page.
+        let Some(node) = pages.node(subtree, key, None, with_value)? else {
+            return found(Read::None);
+        };
+        let Some(at) = pages.handle(&node) else {
+            return found(Read::Page(node));
+        };
+        self.place(subtree, key, at);
+        let Some(identity) = of_cell(at.address()) else {
+            return found(Read::None);
+        };
+        match self.node(identity) {
+            // The page was read for the search: it is not read again.
+            None => {
+                self.saw_in(pages, identity, key, &node);
+                found(Read::Page(node))
+            }
+            Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
+                Counts::add(&counts.hits);
+                found(Read::Entry(identity, record))
+            }
+            Some(_) => found(Read::None),
+        }
+    }
+
+    /// The node under `key` by the handle `at`, if the handle still names
+    /// the node of that key: `None` where the node has to be found by its
+    /// key.
+    fn by_handle<P: Pages>(
+        &self,
+        pages: &P,
+        subtree: Subtree,
+        key: &[u8],
+        at: NodeHandle,
+        with_value: bool,
+    ) -> Result<Option<Read<P::Node>>, P::Error> {
+        let Some(identity) = of_cell(at.address()) else {
+            return Ok(None);
+        };
+        let counts = self.session().counts();
+        match self.node(identity) {
+            Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
+                Counts::add(&counts.hits);
+                Ok(Some(Read::Entry(identity, record)))
+            }
+            Some(_) => Ok(None),
+            None if at.has_no_cell() => Ok(None),
+            None => {
+                Counts::add(&counts.misses);
+                let node = pages.node(subtree, key, Some(at), with_value)?;
+                Ok(Some(match node {
+                    Some(node) => {
+                        self.saw_in(pages, identity, key, &node);
+                        Read::Page(node)
+                    }
+                    None => Read::None,
+                }))
+            }
+        }
+    }
+
+    /// Keeps what the pages have of the node `identity`, as the read
+    /// `node` of it under `key` found it, with its value where the read
+    /// brought that. The application of a write asks it in the place of
+    /// the page; no read is answered from it.
+    fn saw_in<P: Pages>(&self, pages: &P, identity: Identity, key: &[u8], node: &P::Node) {
+        match self.seen(identity) {
+            Some(seen) if seen.brought.get().is_some() => {}
+            Some(seen) => {
+                let record = pages.record(key, node);
+                if let Some(value) = record.as_ref().and_then(|record| record.brought.get()) {
+                    seen.brought.keep(Arc::clone(value));
+                }
+            }
+            None => {
+                if let Some(record) = pages.record(key, node) {
+                    self.saw(identity, Arc::new(record));
+                }
+            }
+        }
+    }
+
+    /// The bytes of the value of `record`, a record of the layer in the
+    /// Merk of `subtree`: the bytes it states, or the value of its cell,
+    /// which is read from its page once and stays with the record, and
+    /// with every record that is made from it to keep the value.
+    pub fn value_of<P: Pages>(
+        &self,
+        pages: &P,
+        subtree: Subtree,
+        record: &Record,
+    ) -> Result<Arc<[u8]>, P::Error> {
+        if let Value::Bytes(bytes) = &record.value {
+            return Ok(Arc::clone(bytes));
+        }
+        if let Some(brought) = record.brought.get() {
+            return Ok(Arc::clone(brought));
+        }
+        let no_value = |what: &str| P::Error::from(WriterError::Base(what.to_owned()));
+        let cell = record
+            .cell
+            .ok_or_else(|| no_value("a kept value has no cell"))?;
+        let node = pages.node(subtree, &record.key, Some(cell), true)?;
+        let read = node.and_then(|node| pages.record(&record.key, &node));
+        let value = read.and_then(|read| read.brought.get().cloned());
+        let value = value.ok_or_else(|| no_value("a cell under the layer has no value"))?;
+        record.brought.keep(Arc::clone(&value));
+        Ok(value)
+    }
+}

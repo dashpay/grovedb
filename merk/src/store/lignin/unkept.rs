@@ -21,12 +21,12 @@ use std::sync::{
 use grovedb_storage::Error as StorageError;
 use lignin_tree::{
     hash::Stale,
-    layer::{cell_of, of_cell, Brought, Entry, Identity, Key, Link, Record, Side, Small, Value},
+    layer::{cell_of, of_cell, Brought, Identity, Key, Link, Record, Side, Small, Value},
     node::NodeHandle,
 };
 use lignindb::{
     txn::{Subtree, TxnError, Unit},
-    writer::{Base, Kept, Staged, Txn, WriterError},
+    writer::{Base, Kept, Pages as WriterPages, Read, Staged, Txn, WriterError},
 };
 
 use super::{
@@ -196,26 +196,13 @@ impl<'s> LigninUnkept<'s> {
                 location: location.map(Location::at),
             }))
         };
-        let value = match (with_value, &record.value) {
-            (false, _) => None,
-            (true, Value::Bytes(bytes)) => Some(bytes.to_vec()),
-            (true, Value::Cell) => match record.brought.get() {
-                Some(brought) => Some(brought.to_vec()),
-                // The cell's value is read once for the record, and for
-                // every record that is made from it to keep the value.
-                None => {
-                    let cell = record
-                        .cell
-                        .ok_or_else(|| refused("a kept value has no cell"))?;
-                    let hint = Some(Location::at(cell));
-                    let node = self.base.node(subtree, &record.key, hint, true)?;
-                    let value = node.and_then(|node| node.value);
-                    let value =
-                        value.ok_or_else(|| refused("a cell under the layer has no value"))?;
-                    record.brought.keep(Arc::from(value.as_slice()));
-                    Some(value)
-                }
-            },
+        let value = match with_value {
+            true => {
+                let of = Subtree::new(*subtree);
+                let value = self.txn.value_of(&Under(&self.base), of, record)?;
+                Some(value.to_vec())
+            }
+            false => None,
         };
         let location = match record.cell {
             Some(cell) => cell,
@@ -236,66 +223,8 @@ impl<'s> LigninUnkept<'s> {
         }))
     }
 
-    /// Keeps for the transaction what the page has of the node `identity`,
-    /// as the read `node` of it under `key` found it, with its value
-    /// where the read brought that. The application of a write asks it
-    /// in the place of the page; no read is answered from it.
-    fn saw(&self, identity: Identity, key: &[u8], node: &StoredParts) {
-        let value = || node.value.as_deref().map(Arc::<[u8]>::from);
-        match self.txn.seen(identity) {
-            Some(seen) => {
-                if seen.brought.get().is_none()
-                    && let Some(value) = value()
-                {
-                    seen.brought.keep(value);
-                }
-            }
-            None => {
-                if let Ok(record) = record_of(key, node) {
-                    if let Some(value) = value() {
-                        record.brought.keep(value);
-                    }
-                    self.txn.saw(identity, Arc::new(record));
-                }
-            }
-        }
-    }
-
-    /// The node under `key` by the handle `at`, if the handle still names
-    /// the node of that key: `None` where the node has to be found by its
-    /// key.
-    fn by_handle(
-        &self,
-        subtree: &Prefix,
-        key: &[u8],
-        at: NodeHandle,
-        with_value: bool,
-    ) -> Result<Option<Option<StoredNode>>, Error> {
-        let Some(identity) = of_cell(at.address()) else {
-            return Ok(None);
-        };
-        let counts = self.txn.session().counts();
-        match self.txn.node(identity) {
-            Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
-                counts.hits.fetch_add(1, Ordering::Relaxed);
-                self.stored(subtree, identity, &record, with_value)
-                    .map(|node| Some(Some(node)))
-            }
-            Some(_) => Ok(None),
-            None if at.has_no_cell() => Ok(None),
-            None => {
-                counts.misses.fetch_add(1, Ordering::Relaxed);
-                let node = self
-                    .base
-                    .node(subtree, key, Some(Location::at(at)), with_value)?;
-                if let Some(node) = &node {
-                    self.saw(identity, key, node);
-                }
-                Ok(Some(node))
-            }
-        }
-    }
-
+    /// The node under `key` in `subtree`, as the transaction reads it
+    /// (`lignindb::writer::Txn::read`).
     fn read(
         &self,
         subtree: &Prefix,
@@ -304,98 +233,62 @@ impl<'s> LigninUnkept<'s> {
         with_value: bool,
     ) -> Result<Option<StoredNode>, Error> {
         let of = Subtree::new(*subtree);
-        // A transaction that a commit has met reads by record key, its
-        // own newest write of the key first.
-        let (version, wrote) = self.txn.wrote(of, key);
+        let hint = hint.map(Location::handle);
+        let pages = Under(&self.base);
+        let (version, read) = self.txn.read(&pages, of, key, hint, with_value)?;
         self.version.store(version, Ordering::Relaxed);
-        match wrote {
-            Some(None) => return Ok(None),
-            Some(Some(identity)) => {
-                let Some(Entry::Record(record) | Entry::Hashes(record)) = self.txn.node(identity)
-                else {
-                    return Err(refused("a written node has no record"));
-                };
-                return self
-                    .stored(subtree, identity, &record, with_value)
-                    .map(Some);
-            }
-            None => {}
-        }
-        if let Some(hint) = hint
-            && let Some(found) = self.by_handle(subtree, key, hint.handle(), with_value)?
-        {
-            return Ok(found);
-        }
-        if let Some(placed) = self.txn.placed(of, key)
-            && let Some(found) = self.by_handle(subtree, key, placed, with_value)?
-        {
-            return Ok(found);
-        }
-        let counts = self.txn.session().counts();
-        // The root of the Merk as the pages have it is named by the
-        // Merk's entry there: what the transaction holds of that node
-        // answers with no search.
-        let root = match hint {
-            None => self.base.root_at(subtree, key)?,
-            Some(_) => None,
-        };
-        if let Some(identity) = root.and_then(of_cell)
-            && let Some(Entry::Record(record) | Entry::Hashes(record)) = self.txn.node(identity)
-            && *record.key == *key
-        {
-            counts.hits.fetch_add(1, Ordering::Relaxed);
-            counts.roots.fetch_add(1, Ordering::Relaxed);
-            return self
+        match read {
+            Read::None => Ok(None),
+            Read::Page(node) => Ok(Some(node)),
+            Read::Entry(identity, record) => self
                 .stored(subtree, identity, &record, with_value)
-                .map(Some);
+                .map(Some),
         }
-        counts.by_key.fetch_add(1, Ordering::Relaxed);
-        let cause = match (hint, root) {
-            (Some(_), _) => &counts.by_key_lost,
-            (None, Some(_)) => &counts.by_key_root,
-            (None, None) => &counts.by_key_unplaced,
-        };
-        cause.fetch_add(1, Ordering::Relaxed);
-        match self.txn.noted(of, key).map_err(fault)? {
-            Some(None) => return Ok(None),
-            Some(Some(identity)) => {
-                let Some(Entry::Record(record) | Entry::Hashes(record)) = self.txn.node(identity)
-                else {
-                    return Err(refused("a noted node has no record"));
-                };
-                let node = self.stored(subtree, identity, &record, with_value)?;
-                if let Some(location) = node.location {
-                    self.txn.place(of, key, location.handle());
-                }
-                return Ok(Some(node));
-            }
-            None => {}
+    }
+}
+
+/// The pages of a snapshot as a read of the writer goes to them.
+struct Under<'a, 's>(&'a LigninSnapshot<'s>);
+
+impl WriterPages for Under<'_, '_> {
+    type Node = StoredNode;
+    type Error = Error;
+
+    fn node(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+        hint: Option<NodeHandle>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        let hint = hint.map(Location::at);
+        self.0.node(subtree.as_bytes(), key, hint, with_value)
+    }
+
+    fn root_at(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<Option<lignin_format::CellAddress>, Error> {
+        self.0.root_at(subtree.as_bytes(), key)
+    }
+
+    fn handle(&self, node: &StoredNode) -> Option<NodeHandle> {
+        node.location.map(Location::handle)
+    }
+
+    fn record(&self, key: &[u8], node: &StoredNode) -> Option<Record> {
+        let record = record_of(key, node).ok()?;
+        if let Some(value) = node.value.as_deref() {
+            record.brought.keep(Arc::from(value));
         }
-        // The pages have the node under the key, or nobody has: what the
-        // transaction holds of that node stands before the page.
-        let Some(node) = self.base.node(subtree, key, None, with_value)? else {
-            return Ok(None);
-        };
-        let Some(at) = node.location.map(Location::handle) else {
-            return Ok(Some(node));
-        };
-        self.txn.place(of, key, at);
-        let Some(identity) = of_cell(at.address()) else {
-            return Ok(None);
-        };
-        match self.txn.node(identity) {
-            // The page was read for the search: it is not read again.
-            None => {
-                self.saw(identity, key, &node);
-                Ok(Some(node))
-            }
-            Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
-                counts.hits.fetch_add(1, Ordering::Relaxed);
-                self.stored(subtree, identity, &record, with_value)
-                    .map(Some)
-            }
-            Some(_) => Ok(None),
-        }
+        Some(record)
+    }
+}
+
+impl From<WriterError> for Error {
+    fn from(error: WriterError) -> Self {
+        fault(error)
     }
 }
 
