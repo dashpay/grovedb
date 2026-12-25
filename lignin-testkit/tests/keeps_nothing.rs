@@ -162,3 +162,108 @@ fn blocks_hash_and_cost_as_on_todays_transaction(scoped: bool) {
         .expect("the writer's counts");
     println!("the writer counted {counts:?}");
 }
+
+/// A tree is inserted with nothing in it, later operations put items
+/// into it, an item is put over the tree, with which its subtree
+/// leaves, and the tree is made again: in one transaction, and with a
+/// commit after each operation. The writer that keeps nothing answers,
+/// charges and hashes as today's transaction does. The tree is not
+/// deleted: the delete of a tree asks for a cursor over the nodes of
+/// its Merk, which this writer does not take.
+#[test]
+fn a_tree_that_a_later_operation_writes_into_is_dropped_as_on_todays_transaction() {
+    use grovedb::{operations::insert::InsertOptions, BackwardsReferences, Element};
+    use lignin_testkit::workload::{apply::INSERT_OPTIONS, Write};
+
+    let version = GroveVersion::latest();
+    let insert = |path: Vec<Vec<u8>>, key: &[u8], element| {
+        Op::Write(Write::Insert {
+            path,
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let ops = [
+        insert(Vec::new(), b"kept", Element::new_item(b"beside".to_vec())),
+        insert(Vec::new(), b"tree", Element::empty_tree()),
+        insert(
+            vec![b"tree".to_vec()],
+            b"k",
+            Element::new_item(b"v".to_vec()),
+        ),
+        insert(
+            vec![b"tree".to_vec()],
+            b"l",
+            Element::new_item(b"w".to_vec()),
+        ),
+        // Put over the tree below, with the options that allow it.
+        insert(Vec::new(), b"tree", Element::new_item(b"over".to_vec())),
+        Op::Write(Write::Delete {
+            path: Vec::new(),
+            key: b"tree".to_vec(),
+        }),
+        insert(Vec::new(), b"tree", Element::empty_tree()),
+        insert(
+            vec![b"tree".to_vec()],
+            b"k",
+            Element::new_item(b"x".to_vec()),
+        ),
+    ];
+    // The operation that is made with the options of its own.
+    const OVER: usize = 4;
+    for commit_each in [false, true] {
+        let scratch = tempfile::tempdir().expect("a directory");
+        let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
+        drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
+        copy_dir(&kept, &unkept);
+        let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+        let kept: Grove = GroveDb::from_engine(kept);
+        let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
+        let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+        let (mut here, mut there) = (kept.start_transaction(), unkept.start_transaction());
+        for (at, op) in ops.iter().enumerate() {
+            let place = format!("commit each {commit_each}, operation {at}: {op:?}");
+            let over = |db: &Grove, through| {
+                let options = InsertOptions {
+                    validate_insertion_does_not_override_tree: false,
+                    backwards_references: BackwardsReferences::DontCheck,
+                    ..INSERT_OPTIONS
+                };
+                let none: &[Vec<u8>] = &[];
+                let item = Element::new_item(b"over".to_vec());
+                db.insert(none, b"tree", item, Some(options), Some(through), version)
+                    .map_ok(|()| lignin_testkit::workload::Outcome::Written)
+            };
+            let (wanted, got) = match at {
+                OVER => (over(&kept, &here), over(&unkept, &there)),
+                _ => (
+                    apply(&kept, op, Some(&here), version),
+                    apply(&unkept, op, Some(&there), version),
+                ),
+            };
+            assert_eq!(
+                format!("{:?}", got.value),
+                format!("{:?}", wanted.value),
+                "the answer of {place}"
+            );
+            assert!(wanted.value.is_ok(), "{place}: {:?}", wanted.value);
+            assert_eq!(got.cost, wanted.cost, "the cost of {place}");
+            let hash = |db: &Grove, through| db.root_hash(Some(through), version).value;
+            let (wanted, got) = (hash(&kept, &here), hash(&unkept, &there));
+            assert_eq!(got.expect("a hash"), wanted.expect("a hash"), "{place}");
+            if commit_each {
+                (kept.commit_transaction(here).value).expect("the commit of today's transaction");
+                (unkept.commit_transaction(there).value).expect("the commit of the writer");
+                (here, there) = (kept.start_transaction(), unkept.start_transaction());
+            }
+        }
+        (kept.commit_transaction(here).value).expect("the commit of today's transaction");
+        (unkept.commit_transaction(there).value).expect("the commit of the writer");
+        let wanted = kept.root_hash(None, version).value.expect("a root hash");
+        let got = unkept.root_hash(None, version).value.expect("a root hash");
+        assert_eq!(
+            got, wanted,
+            "the root hash at the end, commit each {commit_each}"
+        );
+    }
+}

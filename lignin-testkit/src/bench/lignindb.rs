@@ -687,13 +687,13 @@ fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
 enum Beside {
     Nothing,
     /// `once`: before the first block, one commit enters a small tree
-    /// under the root and a second drops it.
+    /// under the root and a second drops it ([`write_beside`]).
     DropOnce,
     /// `each`: in each transition, before its batch, a small tree is
     /// entered under the root and dropped.
     DropEach,
     /// `item`: in each transition, before its batch, an item is put
-    /// under the root twice and deleted: as many operations as `each`
+    /// under the root three times and deleted: as many calls as `each`
     /// makes, and no subtree.
     ItemEach,
 }
@@ -715,48 +715,62 @@ const BESIDE_KEY: &[u8] = b"\xfe beside the workload";
 /// workload.
 static BESIDE_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The operations that enter a small tree under the root and drop it,
-/// or with `tree` false put an item there twice and delete it.
-fn beside_ops(tree: bool) -> [Op; 3] {
-    use crate::workload::Write;
-    let insert = |path: Vec<Vec<u8>>, key: &[u8], element| {
-        Op::Write(Write::Insert {
-            path,
-            key: key.to_vec(),
-            element,
-        })
-    };
-    let item = |bytes: &[u8]| grovedb::Element::new_item(bytes.to_vec());
-    let delete = Op::Write(Write::Delete {
-        path: Vec::new(),
-        key: BESIDE_KEY.to_vec(),
-    });
-    match tree {
-        true => [
-            insert(Vec::new(), BESIDE_KEY, grovedb::Element::empty_tree()),
-            insert(vec![BESIDE_KEY.to_vec()], b"k", item(b"v")),
-            delete,
-        ],
-        false => [
-            insert(Vec::new(), BESIDE_KEY, item(b"v")),
-            insert(Vec::new(), BESIDE_KEY, item(b"w")),
-            delete,
-        ],
-    }
-}
+/// How many calls [`write_beside`] makes.
+const BESIDE_CALLS: usize = 4;
 
-/// Makes [`beside_ops`] through `transaction`. What the operations cost
-/// is not counted for the workload.
+/// Makes, through `transaction`, those of the calls beside the workload
+/// that `calls` names. With `tree` they enter a small tree under the root
+/// and drop it: the tree is put with nothing in it, an item is put into
+/// it, an item is put over the tree, with which its subtree leaves, and
+/// that item is deleted. Without, an item is put under the root three
+/// times and deleted: as many calls, and no subtree. A tree is not
+/// deleted here: the delete of a tree asks for a cursor over the nodes of
+/// its Merk, which the writer that keeps nothing does not take. What the
+/// calls cost is not counted for the workload.
 fn write_beside(
     db: &GroveDb<LigninEngine>,
     transaction: &Transaction<'_, LigninEngine>,
     tree: bool,
+    calls: std::ops::Range<usize>,
     grove_version: &GroveVersion,
 ) -> Result<(), BenchError> {
-    for op in &beside_ops(tree) {
-        apply(db, op, Some(transaction), grove_version).value?;
+    use grovedb::{operations::insert::InsertOptions, BackwardsReferences, Element};
+
+    use crate::workload::apply::{DELETE_OPTIONS, INSERT_OPTIONS};
+    let over = InsertOptions {
+        validate_insertion_does_not_override_tree: false,
+        backwards_references: BackwardsReferences::DontCheck,
+        ..INSERT_OPTIONS
+    };
+    let item = |bytes: &[u8]| Element::new_item(bytes.to_vec());
+    let (root, under): (Vec<Vec<u8>>, _) = (Vec::new(), vec![BESIDE_KEY.to_vec()]);
+    let put = |path: &[Vec<u8>], key: &[u8], element, options| {
+        db.insert(
+            path,
+            key,
+            element,
+            Some(options),
+            Some(transaction),
+            grove_version,
+        )
+    };
+    for call in calls {
+        let made = match (call, tree) {
+            (0, true) => put(&root, BESIDE_KEY, Element::empty_tree(), INSERT_OPTIONS),
+            (0, false) => put(&root, BESIDE_KEY, item(b"u"), INSERT_OPTIONS),
+            (1, true) => put(&under, b"k", item(b"v"), INSERT_OPTIONS),
+            (1, false) => put(&root, BESIDE_KEY, item(b"v"), INSERT_OPTIONS),
+            (2, _) => put(&root, BESIDE_KEY, item(b"w"), over.clone()),
+            _ => db.delete(
+                root.as_slice(),
+                BESIDE_KEY,
+                Some(DELETE_OPTIONS),
+                Some(transaction),
+                grove_version,
+            ),
+        };
+        made.value?;
     }
-    BESIDE_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -874,12 +888,10 @@ impl Engine for LigninDbEngine {
         if keeps_nothing() && beside() == Beside::DropOnce {
             ONCE.call_once(|| {
                 let version = GroveVersion::latest();
-                for ops in beside_ops(true).chunks(2) {
+                for calls in [0..2, 2..BESIDE_CALLS] {
                     let transaction = self.db.start_transaction();
-                    for op in ops {
-                        let applied = apply(&self.db, op, Some(&transaction), version).value;
-                        applied.expect("an operation beside the workload");
-                    }
+                    let made = write_beside(&self.db, &transaction, true, calls, version);
+                    made.expect("the calls beside the workload");
                     let committed = self.db.commit_transaction(transaction).value;
                     committed.expect("a commit beside the workload");
                 }
@@ -1047,10 +1059,14 @@ impl Block for LigninDbBlock<'_> {
             _ => &self.transaction,
         };
         if matches!(op, Op::Batch(_)) && keeps_nothing() {
-            match beside() {
-                Beside::DropEach => write_beside(self.db, transaction, true, grove_version)?,
-                Beside::ItemEach => write_beside(self.db, transaction, false, grove_version)?,
-                Beside::Nothing | Beside::DropOnce => {}
+            let tree = match beside() {
+                Beside::DropEach => Some(true),
+                Beside::ItemEach => Some(false),
+                Beside::Nothing | Beside::DropOnce => None,
+            };
+            if let Some(tree) = tree {
+                write_beside(self.db, transaction, tree, 0..BESIDE_CALLS, grove_version)?;
+                BESIDE_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let CostContext { value, cost } = apply(self.db, op, Some(transaction), grove_version);
