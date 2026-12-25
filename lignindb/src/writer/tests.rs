@@ -724,6 +724,78 @@ fn a_removal_that_finds_nothing_is_a_write_of_its_key_with_its_own_date() {
     }
 }
 
+/// A batch whose handles told no stamp in common is applied by key. A
+/// value that it keeps is dated by the stamp of the handle that held it;
+/// where that handle told none, the keep names no read and the batch is
+/// refused where it is applied, not at the commit.
+#[test]
+fn a_keep_is_dated_by_its_handle_s_stamp_and_refused_by_name_with_none() {
+    use super::Kept;
+    let ended = |own: bool, written_since: bool| {
+        let session = Session::over(2).unwrap();
+        let mut pages = Pages::default();
+        pages.cell(1, b"a", b"one", None);
+        let txn = session.begin();
+        let stamp = txn.stamp();
+        if written_since {
+            let other = session.begin();
+            let node = [put(
+                b"a",
+                &[8; 32],
+                ValuePut::Value(b"other"),
+                Some(cell(1)),
+            )];
+            apply(&other, &pages, &node, &[]).unwrap();
+            assert_eq!(other.commit(), Ok(Committed::Published(1)));
+        }
+        let kept = |_: Subtree, _: &[u8]| {
+            Some(Kept {
+                bytes: b"one",
+                read: None,
+                stamp: own.then_some(stamp),
+            })
+        };
+        // The batch tells no stamp for all its handles.
+        let staged = Staged {
+            stamp: None,
+            kept: &kept,
+        };
+        let node = [put(b"a", &[5; 32], ValuePut::Keep, Some(cell(1)))];
+        let merk = MerkWrite {
+            subtree: X,
+            nodes: &node,
+            removed: &[],
+            root: RootPut::Keep,
+            anchored: false,
+            whole: false,
+        };
+        let batch = Batch {
+            merks: &[merk],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &staged, &pages).map(|_| ());
+        (applied, txn.is_empty(), txn.commit())
+    };
+    // The handle told its stamp: the keep is taken, and the commit ends
+    // by what was written since the handle's read.
+    assert_eq!(
+        ended(true, false),
+        (Ok(()), false, Ok(Committed::Published(1)))
+    );
+    assert_eq!(
+        ended(true, true),
+        (Ok(()), false, Err(WriterError::Conflict))
+    );
+    // It told none: the batch is refused by name and nothing is taken,
+    // whatever was written since.
+    let no_read = Err(WriterError::Batch(BatchError::NoRead { subtree: X }));
+    for written_since in [false, true] {
+        let (applied, empty, committed) = ended(false, written_since);
+        assert_eq!((applied, empty), (no_read.clone(), true));
+        assert_eq!(committed, Ok(Committed::Empty));
+    }
+}
+
 #[test]
 fn a_kept_value_is_dated_at_its_read_as_far_back_as_64_commits() {
     use super::Kept;
@@ -759,6 +831,7 @@ fn a_kept_value_is_dated_at_its_read_as_far_back_as_64_commits() {
             Some(Kept {
                 bytes: b"one",
                 read: None,
+                stamp: None,
             })
         };
         let staged = Staged {

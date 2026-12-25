@@ -23,7 +23,7 @@ use lignindb::{
 
 use super::{
     access::{
-        column, fault, kept_key, link_of, own_key, Access, BatchPart, HeldBeside,
+        column, fault, kept_key, link_of, own_key, Access, BatchPart, HeldBeside, KeptValue,
         LigninEntryRefused, LinkWrite, Location, MerkChange, NodeKey, NodeWrite, Prefix,
         RecordChange, RootWrite, SubtreeChange, ValueWrite, Write, Written,
     },
@@ -797,6 +797,8 @@ struct Laid {
     /// The operation of the engine's batch that the change set was staged
     /// in ([`StagedBatch::operation`]).
     at: u64,
+    /// The stamp its handle was opened under.
+    stamp: Option<(u64, u64)>,
     nodes: Vec<(NodeWrite, PutSizes)>,
     /// What the put of each node is charged, worked out where it was
     /// staged, in the order of the nodes.
@@ -868,7 +870,13 @@ impl Laid {
             }
             for ((mut node, _), charge) in self.nodes.into_iter().zip(self.charges) {
                 if let Some(value) = node.held.take() {
-                    held.keep(self.prefix, node.key.clone(), value, node.read_at);
+                    held.keep(
+                        self.prefix,
+                        node.key.clone(),
+                        value,
+                        node.read_at,
+                        self.stamp,
+                    );
                 }
                 earlier.put_node(subtree, &node_put(&node), charge);
             }
@@ -1341,6 +1349,7 @@ impl LigninBatch {
                 prefix: named.prefix,
                 host: named.host.clone(),
                 at: self.staged.operation(),
+                stamp,
                 nodes,
                 charges,
                 removed,
@@ -1350,9 +1359,8 @@ impl LigninBatch {
             for (mut node, sizes) in nodes {
                 let (record_len, children) = (sizes.record_len, sizes.children);
                 if let Some(held) = node.held.take() {
-                    marks
-                        .held
-                        .keep(named.prefix, node.key.clone(), held, node.read_at);
+                    let key = node.key.clone();
+                    (marks.held).keep(named.prefix, key, held, node.read_at, stamp);
                 }
                 let key = node.key.as_slice();
                 let charge = Charge::put(Keyspace::Data, key, record_len, children, sizes.cost);
@@ -1737,11 +1745,11 @@ impl BatchPart for LigninSettled {
         Some(&self.held)
     }
 
-    fn kept(&self, subtree: &Prefix, key: &[u8]) -> Option<(&[u8], Option<u64>)> {
+    fn kept(&self, subtree: &Prefix, key: &[u8]) -> Option<KeptValue<'_>> {
         match laid_of(&self.laid, subtree) {
             Some(laid) => {
                 let node = laid.node(key)?;
-                Some((node.held.as_deref()?, node.read_at))
+                Some((node.held.as_deref()?, node.read_at, laid.stamp))
             }
             None => self.held.value(subtree, key),
         }

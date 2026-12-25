@@ -628,12 +628,18 @@ pub(super) trait BatchPart {
     }
 
     /// The value that the handle of the batch's put of the node under
-    /// `key` of `subtree` held, of a put that keeps its value, with the
-    /// version the handle read it at where that is not its stamp's.
-    fn kept(&self, subtree: &Prefix, key: &[u8]) -> Option<(&[u8], Option<u64>)> {
+    /// `key` of `subtree` held, of a put that keeps its value
+    /// ([`KeptValue`]).
+    fn kept(&self, subtree: &Prefix, key: &[u8]) -> Option<KeptValue<'_>> {
         self.held()?.value(subtree, key)
     }
 }
+
+/// The value of a node as the handle held it that staged a put which
+/// keeps it: the bytes, the version the handle read them at where that is
+/// not its stamp's, and the stamp the handle was opened under
+/// ([`Access::stamp`]).
+pub(super) type KeptValue<'a> = (&'a [u8], Option<u64>, Option<(u64, u64)>);
 
 /// What the handles that staged a batch held beside it: the stamp they
 /// were opened under, and the value of each node that a put of theirs
@@ -642,8 +648,9 @@ pub(super) trait BatchPart {
 pub(super) struct HeldBeside {
     stamp: Stamped,
     /// The values in the order they were staged, each with the version
-    /// its handle read it at where that is not the stamp's.
-    values: Vec<(Prefix, NodeKey, Box<[u8]>, Option<u64>)>,
+    /// its handle read it at where that is not its stamp's, and with the
+    /// stamp its handle was opened under.
+    values: Vec<(Prefix, NodeKey, Box<[u8]>, Option<u64>, Option<(u64, u64)>)>,
     /// The places of `values` by subtree and key, and for one key in the
     /// order of the staging: made where a value is first asked for.
     order: OnceLock<Vec<u32>>,
@@ -683,15 +690,16 @@ impl HeldBeside {
 
     /// Keeps `value` as what the handle held of the node under `key` of
     /// `subtree`, which it read at the version `read` where that is not
-    /// its stamp's.
+    /// its stamp's: the handle was opened under `stamp`.
     pub(super) fn keep(
         &mut self,
         subtree: Prefix,
         key: NodeKey,
         value: Box<[u8]>,
         read: Option<u64>,
+        stamp: Option<(u64, u64)>,
     ) {
-        self.values.push((subtree, key, value, read));
+        self.values.push((subtree, key, value, read, stamp));
         self.order = OnceLock::new();
     }
 
@@ -709,8 +717,9 @@ impl HeldBeside {
 
     /// The value the handle of the latest staged put that keeps the
     /// value of the node under `key` of `subtree` held, with the version
-    /// it read the value at where that is not its stamp's.
-    pub(super) fn value(&self, subtree: &Prefix, key: &[u8]) -> Option<(&[u8], Option<u64>)> {
+    /// it read the value at where that is not its stamp's, and its
+    /// stamp.
+    pub(super) fn value(&self, subtree: &Prefix, key: &[u8]) -> Option<KeptValue<'_>> {
         let named = |at: u32| {
             let (subtree, key, ..) = &self.values[at as usize];
             (subtree, key.as_slice())
@@ -722,8 +731,8 @@ impl HeldBeside {
         });
         let past = order.partition_point(|at| named(*at) <= (subtree, key));
         let latest = *order.get(past.checked_sub(1)?)?;
-        let (_, _, value, read) = &self.values[latest as usize];
-        (named(latest) == (subtree, key)).then_some((&**value, *read))
+        let (_, _, value, read, stamp) = &self.values[latest as usize];
+        (named(latest) == (subtree, key)).then_some((&**value, *read, *stamp))
     }
 }
 

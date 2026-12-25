@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use grovedb_costs::OperationCost;
 use lignin_tree::node::Lease;
-use lignindb::writer::{Committed, WriterError};
+use lignindb::writer::{Committed, Counts};
 
 use super::{
     access::{
@@ -299,73 +299,89 @@ fn rounds(view: LigninView<'_>, mut root: Option<Vec<u8>>) -> Vec<Left> {
         .collect()
 }
 
+/// What a session counted: the batches it applied, those of them by
+/// key, and the reads by key.
+fn counted(counts: &Counts) -> (u64, u64, u64) {
+    let of = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
+    (
+        of(&counts.applications),
+        of(&counts.by_key_applications),
+        of(&counts.by_key),
+    )
+}
+
+/// Six batches over a Merk of 150 nodes, through the writer that keeps
+/// nothing with what its access tells a handle: each is applied as its
+/// handle read, to the Merk and at the cost that the engine's transaction
+/// has, and the commit is taken.
 #[test]
-fn an_access_that_tells_a_handle_nothing_gives_the_same_merk_by_key() {
+fn six_batches_through_the_writer_leave_what_the_engine_s_transaction_leaves() {
     let lignin = Lignin::new();
     let path = lignin.path();
     let root = grown(&lignin);
-    // What the engine's transaction makes of the batches.
     let wanted = {
         let transaction = path.begin();
         rounds((&transaction).into(), root.clone())
     };
-    let lease = Lease::take();
-    // Each pass has a session of its own over the same pages: the first
-    // commits its batches, and nothing of a session is kept.
-    let through = |plain: bool| {
-        let session = path.keep_nothing().expect("a session over the pages");
-        let counts = session.counts();
-        let counted = || {
-            let of = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
-            (
-                of(&counts.applications),
-                of(&counts.by_key_applications),
-                of(&counts.by_key),
-            )
-        };
-        let before = counted();
-        let base = LigninSnapshot::new(path.snapshot().under(lease));
-        let unkept = LigninUnkept::new(base, session.begin());
-        let told_nothing = Plain(&unkept);
-        let got = match plain {
-            true => rounds(LigninView(&told_nothing), root.clone()),
-            false => rounds((&unkept).into(), root.clone()),
-        };
-        assert_eq!(got.len(), wanted.len());
-        for (round, (got, wanted)) in got.iter().zip(&wanted).enumerate() {
-            assert_eq!(
-                got.0, wanted.0,
-                "the root after batch {round}, plain: {plain}"
-            );
-            assert_eq!(
-                got.1, wanted.1,
-                "the root hash after batch {round}, plain: {plain}"
-            );
-            assert_eq!(got.2, wanted.2, "the cost of batch {round}, plain: {plain}");
-            assert_eq!(
-                got.3, wanted.3,
-                "the nodes after batch {round}, plain: {plain}"
-            );
-        }
-        let after = counted();
-        let made = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
-        (made, unkept.txn().commit())
-    };
-    // With what the writer's access tells: each batch is applied as its
-    // handle read, and the commit is taken.
-    let ((batches, by_key, reads_by_key), ended) = through(false);
+    let session = path.keep_nothing().expect("a session over the pages");
+    let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+    let unkept = LigninUnkept::new(base, session.begin());
+    let got = rounds((&unkept).into(), root.clone());
+    assert_eq!(got.len(), wanted.len());
+    for (round, (got, wanted)) in got.iter().zip(&wanted).enumerate() {
+        assert_eq!(got.0, wanted.0, "the root after batch {round}");
+        assert_eq!(got.1, wanted.1, "the root hash after batch {round}");
+        assert_eq!(got.2, wanted.2, "the cost of batch {round}");
+        assert_eq!(got.3, wanted.3, "the nodes after batch {round}");
+    }
+    let (batches, by_key, _) = counted(session.counts());
     assert_eq!((batches, by_key), (6, 0));
+    let ended = unkept.txn().commit();
     assert!(matches!(ended, Ok(Committed::Published(_))), "{ended:?}");
-    // With nothing told: every batch is applied by key and the children
-    // are found by key, to the same Merk at the same costs. A node that
-    // keeps its value then names a read that cannot be dated, so the
-    // commit is refused as a conflict (`transactions.md` CF2a): slower,
-    // and nothing wrong is written.
-    let ((batches, by_key, more_reads_by_key), ended) = through(true);
-    assert_eq!((batches, by_key), (6, 6));
-    assert!(
-        more_reads_by_key > reads_by_key,
-        "{more_reads_by_key} reads by key with nothing told, {reads_by_key} with it"
-    );
-    assert_eq!(ended, Err(WriterError::Conflict));
+}
+
+/// An access that overrides none of the methods that have a default
+/// tells a handle no stamp and no places of children. A batch that states
+/// every value is applied by key, to the Merk and at the cost that the
+/// engine's transaction has, and is committed. A batch that keeps a
+/// value is refused by name where it is applied: the read of the value
+/// it keeps cannot be dated. Nothing of it is taken.
+#[test]
+fn an_access_that_tells_a_handle_nothing_writes_by_key_and_keeps_no_value() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let first: Vec<_> = (0..150).map(|key| put(key * 2, 0)).collect();
+    let wanted = {
+        let transaction = path.begin();
+        write((&transaction).into(), &mut None, &first)
+    };
+    let session = path.keep_nothing().expect("a session over the pages");
+    let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+    let unkept = LigninUnkept::new(base, session.begin());
+    let told_nothing = Plain(&unkept);
+    let view = LigninView(&told_nothing);
+    let mut root = None;
+    let got = write(view, &mut root, &first);
+    assert_eq!(got.0, wanted.0, "the root");
+    assert_eq!(got.1, wanted.1, "the root hash");
+    assert_eq!(got.2, wanted.2, "the cost");
+    assert_eq!(got.3, wanted.3, "the nodes");
+    let (batches, by_key, reads_by_key) = counted(session.counts());
+    assert_eq!((batches, by_key), (1, 1));
+    assert!(reads_by_key > 0, "the children are found by key");
+    let ended = unkept.txn().commit();
+    assert!(matches!(ended, Ok(Committed::Published(_))), "{ended:?}");
+    // A value is replaced: the nodes above it keep theirs.
+    let staged = LigninBatch::new();
+    let mut merk = open(view, Some(&staged), root.clone());
+    apply(&mut merk, &[put(2, 1)]);
+    drop(merk);
+    let refused = staged
+        .apply(view)
+        .value
+        .expect_err("the batch keeps a value");
+    let refused = format!("{refused:?}");
+    assert!(refused.contains("names no handle of the read"), "{refused}");
+    assert_eq!(read(view, &root), got.3, "nothing of the batch is taken");
+    assert_eq!(unkept.txn().commit(), Ok(Committed::Empty));
 }

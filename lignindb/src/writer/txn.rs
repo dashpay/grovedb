@@ -48,7 +48,11 @@ pub struct Applied {
 pub struct Staged<'a> {
     /// The stamp that every handle which staged into the batch saw when
     /// it was opened, or `None` where two of them saw different ones or
-    /// none was told.
+    /// none was told. A batch with none is applied by key, and a value
+    /// that it keeps is dated by the stamp of the handle that held it
+    /// ([`Kept::stamp`]); a keep of a committed value whose handle told
+    /// no stamp is refused, as one that names no read
+    /// (`BatchError::NoRead`).
     pub stamp: Option<(u64, u64)>,
     /// What the handle of a staged put that keeps the value of the node
     /// under a key of a Merk held of that value.
@@ -62,8 +66,11 @@ pub struct Kept<'a> {
     /// The value's bytes.
     pub bytes: &'a [u8],
     /// The version the handle read the value at, where that is not the
-    /// version of the stamp its batch tells.
+    /// version of its stamp.
     pub read: Option<u64>,
+    /// The stamp the handle was opened under, where the batch tells none
+    /// for all its handles: two of them saw different ones.
+    pub stamp: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for Staged<'_> {
@@ -367,11 +374,11 @@ struct Told<'a> {
     /// Whether the transaction is as the handles of the batch read it.
     as_read: bool,
     kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
-    /// The version the handles of the batch read at, where the batch
-    /// tells a stamp of this life of the transaction: the date of a kept
-    /// value whose own read says no other (`transactions.md` CF2a).
-    /// `None` for reads that cannot be dated.
-    read: Option<u64>,
+    /// The stamp the batch tells for all its handles.
+    stamp: Option<(u64, u64)>,
+    /// The count of the transaction when it last ended: a stamp from
+    /// before it is of an earlier life, and dates no read.
+    since: u64,
     /// The version the application reads.
     now: u64,
 }
@@ -630,9 +637,8 @@ impl<'s> Txn<'s> {
         let told = Told {
             as_read,
             kept: staged.kept,
-            read: (staged.stamp)
-                .filter(|(count, _)| *count >= since)
-                .map(|(_, version)| version),
+            stamp: staged.stamp,
+            since,
             now: state.view.version,
         };
         for subtree in batch.subtrees {
@@ -1108,9 +1114,15 @@ impl<'s> Txn<'s> {
                     true => None,
                     false => (told.kept)(subtree, node.key),
                 };
-                // The date of the value's read (CF2a): its own where
-                // the handle said one, else that of the batch's stamp.
-                let read = told.read.and(held.and_then(|held| held.read).or(told.read));
+                // The stamp that the value's handle was opened under:
+                // its own where the batch tells none for all, else the
+                // batch's. The read is dated by it (CF2a): at the
+                // version the handle said, else at the stamp's. A stamp
+                // of an earlier life of the transaction dates nothing.
+                let stamp = held.and_then(|held| held.stamp).or(told.stamp);
+                let read = stamp
+                    .filter(|(count, _)| *count >= told.since)
+                    .map(|(_, version)| held.and_then(|held| held.read).unwrap_or(version));
                 let written_since =
                     |read: u64| (self.session).written_since(unit, node.key, read, told.now);
                 let Some(old) = old else {
@@ -1126,8 +1138,12 @@ impl<'s> Txn<'s> {
                     return Err(Stop::NoValue { by_others });
                 };
                 // A keep of a value of the committed state names the
-                // read it is of.
-                if !was_stated && node.at.is_none() {
+                // read it is of: the handle of the node, which was
+                // opened under a stamp. One that names none is refused
+                // here and not at the commit, where its caller would
+                // take the refusal for a conflict and try again for
+                // ever.
+                if !was_stated && (node.at.is_none() || stamp.is_none()) {
                     return Err(WriterError::Batch(BatchError::NoRead { subtree }).into());
                 }
                 if !was_stated && !planted(Fault::KeptValueUndated) {

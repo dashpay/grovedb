@@ -1084,6 +1084,7 @@ impl<'s> Case<'s> {
             Some(Kept {
                 bytes: &put.rec.value,
                 read: (put.read != waiting.stamp.1).then_some(put.read),
+                stamp: None,
             })
         };
         let staged = Staged {
