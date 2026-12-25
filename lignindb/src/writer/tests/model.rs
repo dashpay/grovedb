@@ -1661,7 +1661,15 @@ impl Rng {
 ///   and commits;
 /// - a waiting batch of two operations, of which the first removes a
 ///   node and the second puts the node above it, with the link to the
-///   removed node as its handle read it.
+///   removed node as its handle read it;
+/// - a waiting batch that keeps a value which its transaction wrote,
+///   while a commit of another transaction removes that node;
+/// - a waiting put of a key with no node, while the transaction makes
+///   a node under that key by another batch;
+/// - a waiting put of the first node of a Merk, while the transaction
+///   removes that node, and a put of it again after the application;
+/// - a waiting batch that keeps a value which its transaction put
+///   behind a savepoint, and the rollback to that savepoint.
 ///
 /// The transactions, the Merk and the keys of such a sequence are
 /// drawn, and so is what the transactions hold when it begins.
@@ -1684,7 +1692,8 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
         let other = (t + 1 + rng.below(TXNS as u64 - 1) as usize) % TXNS;
         let third = (0..TXNS).find(|by| ![t, other].contains(by));
         let third = third.unwrap_or(other);
-        match rng.below(250) {
+        let draw = rng.below(250);
+        match draw {
             0 => {
                 let (low, high) = match rng.below(3) {
                     0 => (2, 3),
@@ -1778,6 +1787,58 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
                     Step::Stage(t, m, high, false),
                     Step::StageMore(t, m, low, true),
                     Step::ApplyNewest(t),
+                ]);
+                continue;
+            }
+            5 | 8 => {
+                // The host of `Y` stays.
+                let (low, high) = match (m, rng.below(3)) {
+                    (M::Y, 0) => (2, 3),
+                    (_, 1) => (1, 2),
+                    _ => (1, 3),
+                };
+                if draw == 5 {
+                    steps.extend([
+                        Step::Rollback(other),
+                        Step::Put(other, m, low),
+                        Step::Commit(other),
+                        Step::Put(t, m, high),
+                        Step::Stage(t, m, high, true),
+                        Step::Del(other, m, low),
+                        Step::Commit(other),
+                        Step::ApplyNewest(t),
+                    ]);
+                } else {
+                    steps.extend([
+                        Step::SpSet(t),
+                        Step::Put(t, m, low),
+                        Step::Stage(t, m, high, true),
+                        Step::SpBack(t),
+                        Step::ApplyNewest(t),
+                    ]);
+                }
+                continue;
+            }
+            6 => {
+                steps.extend([
+                    Step::Rollback(other),
+                    Step::Del(other, m, goes),
+                    Step::Commit(other),
+                    Step::Stage(t, m, goes, true),
+                    Step::Put(t, m, goes),
+                    Step::ApplyNewest(t),
+                ]);
+                continue;
+            }
+            7 => {
+                steps.extend([
+                    Step::Rollback(other),
+                    Step::Put(other, m, 1),
+                    Step::Commit(other),
+                    Step::Stage(t, m, 1, true),
+                    Step::Del(t, m, 1),
+                    Step::ApplyNewest(t),
+                    Step::Put(t, m, 1),
                 ]);
                 continue;
             }
@@ -1911,11 +1972,40 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
 fn each_rule_that_is_taken_out_fails_against_the_map() {
     let cases = setting("LIGNIN_WRITER_MODEL_FAULT_CASES", 600);
     let mut missed: Vec<Fault> = Vec::new();
-    for fault in Fault::ALL {
-        let found = (0..cases).find(|seed| run(&steps_of(*seed, STEPS), Some(fault)).is_err());
-        match found {
-            Some(seed) => println!("{fault:?}: the case {seed} fails"),
-            None => missed.push(fault),
+    // A plant that few cases find is one change of the steps away from
+    // being found by none. Asked for, every case is run with every
+    // plant, and each plant has to be found by some ten of the 600, or
+    // by the fixed case below.
+    if setting("LIGNIN_WRITER_MODEL_FAULT_COUNTS", 0) > 0 {
+        let floor = (cases / 60).max(1) as usize;
+        let counts: Vec<(Fault, usize)> = std::thread::scope(|scope| {
+            let counting: Vec<_> = Fault::ALL
+                .into_iter()
+                .map(|fault| {
+                    scope.spawn(move || {
+                        let fails = |seed: &u64| run(&steps_of(*seed, STEPS), Some(fault)).is_err();
+                        (fault, (0..cases).filter(fails).count())
+                    })
+                })
+                .collect();
+            let counted = counting.into_iter().map(|counting| counting.join());
+            counted
+                .map(|counted| counted.expect("a count ends"))
+                .collect()
+        });
+        for (fault, found) in counts {
+            println!("{fault:?}: {found} of {cases} cases fail");
+            if found < floor {
+                missed.push(fault);
+            }
+        }
+    } else {
+        for fault in Fault::ALL {
+            let found = (0..cases).find(|seed| run(&steps_of(*seed, STEPS), Some(fault)).is_err());
+            match found {
+                Some(seed) => println!("{fault:?}: the case {seed} fails"),
+                None => missed.push(fault),
+            }
         }
     }
     // A rewind changes what a kept value is: a put behind a savepoint,
@@ -1940,7 +2030,7 @@ fn each_rule_that_is_taken_out_fails_against_the_map() {
     }
     assert!(
         missed.is_empty(),
-        "no case of {cases} fails with {missed:?}"
+        "too few cases of {cases}, and no fixed case, fail with {missed:?}"
     );
     // With nothing planted the first case passes again: a plant ends
     // with its run.
