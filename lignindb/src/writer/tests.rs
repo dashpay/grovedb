@@ -824,14 +824,15 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     };
     apply(&[3; 32], AFTER, None, &[enter]);
     // The Merk of the pages is stated with the generation the session
-    // has for it, and with no root: the pages have that. The Merk that
-    // the batch entered has a generation of its own, which the enter
-    // gave it.
+    // has for it, and with the root that the writes before left it
+    // with, which stated one and took it again: it has no node. The
+    // Merk that the batch entered has a generation of its own, which
+    // the enter gave it.
     let of_pages = HostedMerk {
         subtree: *Z.as_bytes(),
         generation: session.generation(Z).unwrap(),
         tree_type: None,
-        root: HostedRoot::Pages,
+        root: HostedRoot::Empty,
         unreached: false,
     };
     let (true, Hosts::These(stated)) = hosts() else {

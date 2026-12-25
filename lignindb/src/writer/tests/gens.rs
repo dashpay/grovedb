@@ -1050,7 +1050,8 @@ fn sequences() -> Vec<(&'static str, Vec<Step>)> {
 fn the_sequences_of_generations_read_as_the_map_by_prefix_and_key_does() {
     for (title, steps) in sequences() {
         let under = Under::new();
-        let session = Session::over(2).unwrap();
+        // A put under a prefix leaves the node of H that hosts it.
+        let session = Session::over(2).unwrap().with_hosts_left_behind();
         let mut case = Case::new(&under, &session);
         case.check(title);
         for (at, step) in steps.iter().enumerate() {
@@ -1384,6 +1385,7 @@ fn history(seed: u64, steps: usize, fault: Option<Fault>, tally: &mut Tally) -> 
     let ran = (|| {
         let under = Under::new();
         let session = Session::over(2).map_err(|error| error.to_string())?;
+        let session = session.with_hosts_left_behind();
         let mut case = Case::new(&under, &session);
         let mut rng = Rng(seed);
         // One history in eight begins with a subtree that a transaction

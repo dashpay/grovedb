@@ -789,3 +789,65 @@ fn an_enter_that_its_transaction_drops_or_clears_is_judged_again_at_the_commit()
     }
     assert_eq!(refusals, 10);
 }
+
+/// The subtree `Z`, which the node `h` of `X` hosts, with a node under
+/// `q` as its root: stated by a change set of `Z` alone.
+#[cfg(debug_assertions)]
+fn rooted_alone(txn: &Txn<'_>, pages: &Pages) {
+    let nodes = [put(b"q", &[7; 32], ValuePut::Value(b"v"), None)];
+    let below = MerkWrite {
+        root: RootPut::Set(Some(b"q")),
+        ..merk(Z, &nodes, &[])
+    };
+    apply(txn, pages, &[], &[below], &[]).expect("the Merk is written alone");
+}
+
+/// In a debug build, a commit that moved the root of a Merk under an
+/// element and wrote no record of the element's node afterwards is
+/// caught: the record of the host does not name the root.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "does not name the root of the Merk")]
+fn a_commit_that_leaves_a_host_behind_the_root_of_its_merk_is_caught_in_a_debug_build() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    rooted_alone(&txn, &pages);
+    let _ = txn.commit();
+}
+
+/// A write of the host that comes after the root moved states the root,
+/// whether or not its batch has a change set of the Merk: the commit
+/// then holds. And a session of a caller that leaves hosts behind
+/// commits either way.
+#[cfg(debug_assertions)]
+#[test]
+fn a_host_that_is_written_after_the_root_of_its_merk_moved_names_that_root() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    rooted_alone(&txn, &pages);
+    assert_eq!(txn.hosted_root(X, b"h", Z).unwrap(), None);
+    let host = NodePut {
+        hosted: Hosted::Set(&[Z]),
+        ..put(
+            b"h",
+            &[8; 32],
+            ValuePut::Value(b"tree again"),
+            Some(cell(1)),
+        )
+    };
+    let nodes = [host];
+    apply(&txn, &pages, &[], &[merk(X, &nodes, &[])], &[]).expect("the host is written");
+    let named = txn.hosted_root(X, b"h", Z).unwrap();
+    assert!(
+        matches!(&named, Some(lignin_tree::layer::HostedRoot::Node(root)) if *root.key == *b"q"),
+        "{named:?}"
+    );
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+
+    let session = Session::over(3).unwrap().with_hosts_left_behind();
+    let txn = session.begin();
+    rooted_alone(&txn, &pages);
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+}

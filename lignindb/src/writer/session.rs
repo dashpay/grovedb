@@ -162,6 +162,9 @@ pub struct Session {
     /// The first page number that no cell under the layer has.
     pages: u32,
     known: Mutex<HashMap<Subtree, Known>>,
+    /// Whether a commit holds the record of each host to the root of
+    /// the Merk it hosts, in a debug build (`Txn::commit`).
+    pub(super) hosts_held: bool,
     published: Mutex<Published>,
     /// The version of the newest view.
     pub(super) latest: AtomicU64,
@@ -195,6 +198,7 @@ impl Session {
             source: Source::above(pages).ok_or(WriterError::BaseTooLarge)?,
             pages: pages.max(1),
             known: Mutex::default(),
+            hosts_held: true,
             published: Mutex::new(Published {
                 view: Arc::default(),
                 commits: VecDeque::new(),
@@ -204,6 +208,15 @@ impl Session {
             open: Mutex::default(),
             counts: Counts::default(),
         })
+    }
+
+    /// The session, for a caller of a test that writes the Merk under an
+    /// element and leaves the element's node as it was: no commit holds
+    /// the record of a host to the root of its Merk.
+    #[cfg(test)]
+    pub(crate) fn with_hosts_left_behind(mut self) -> Self {
+        self.hosts_held = false;
+        self
     }
 
     /// A transaction of the session.

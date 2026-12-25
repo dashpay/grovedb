@@ -1863,7 +1863,9 @@ fn run(
     let ran = catch_unwind(AssertUnwindSafe(|| {
         plant(fault);
         let world = World::new();
+        // The map's writes of `Y` leave its host as it was.
         let session = Session::over(2).map_err(|error| error.to_string())?;
+        let session = session.with_hosts_left_behind();
         let mut case = Case::new(&world, &session);
         case.check_all()?;
         for (at, step) in steps.iter().enumerate() {
