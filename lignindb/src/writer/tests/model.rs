@@ -2175,6 +2175,24 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
                 }
                 continue;
             }
+            // A node is written, written again behind a mark, the mark
+            // is rewound, and the transaction commits: its group states
+            // what the first write changed.
+            19 | 20 => {
+                let (mark, back) = match draw {
+                    19 => (Step::SpSet(t), Step::SpBack(t)),
+                    _ => (Step::UndoOpen(t), Step::UndoBack(t)),
+                };
+                steps.extend([
+                    Step::Rollback(t),
+                    Step::Put(t, m, goes),
+                    mark,
+                    Step::Put(t, m, goes),
+                    back,
+                    Step::Commit(t),
+                ]);
+                continue;
+            }
             9 | 18 => {
                 steps.extend([
                     Step::Rollback(other),
