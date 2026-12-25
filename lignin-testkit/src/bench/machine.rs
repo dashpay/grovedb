@@ -9,9 +9,9 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -976,7 +976,10 @@ impl Perf {
             self.abandon();
             return None;
         }
-        let _ = self.child.wait();
+        if !matches!(ended_within(&mut self.child, PERF_ACK_TIMEOUT), Ok(Some(_))) {
+            self.abandon();
+            return None;
+        }
         let text = std::fs::read_to_string(&self.output).ok();
         let _ = std::fs::remove_dir_all(&self.dir);
         let text = text?;
@@ -996,8 +999,23 @@ impl Perf {
 
     fn abandon(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = ended_within(&mut self.child, PERF_ACK_TIMEOUT);
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// How `child` ended, or none where it still runs after `limit`.
+pub(super) fn ended_within(
+    child: &mut Child,
+    limit: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
+    let began = Instant::now();
+    loop {
+        let ended = child.try_wait()?;
+        if ended.is_some() || began.elapsed() >= limit {
+            return Ok(ended);
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1010,8 +1028,6 @@ fn parse_perf_csv(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     #[test]

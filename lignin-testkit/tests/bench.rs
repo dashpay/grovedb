@@ -1143,7 +1143,7 @@ fn a_sitting_takes_both_engines_in_turns() {
     .unwrap();
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
         .args(args(format!(
-            "pair {sizes} --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
+            "pair {sizes} --answer-within 600 --plan create:40:2 --plan point_get:4:1 --plan delete:20:1 \
              --every-ms 30 --scratch {} --out {}",
             scratch.display(),
             out.display()
@@ -1266,7 +1266,7 @@ fn an_aged_state_is_read_at_every_count_of_files(index: &str, phase: &str) {
     assert!(said.contains("files by level ["), "{said}");
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
         .args(args(format!(
-            "pair {state} --warmup-reads 3 --between 40 --rewarm 3 --plan {phase}:2:5 \
+            "pair {state} --answer-within 600 --warmup-reads 3 --between 40 --rewarm 3 --plan {phase}:2:5 \
              --plan step:40:1 --out {}",
             out.display()
         )))
@@ -1352,7 +1352,7 @@ fn sitting_of_queries(
         .collect();
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
         .args(args(format!(
-            "pair {sizes} --read-seed 9 {plan} --plan create:20:1 --out {}",
+            "pair {sizes} --answer-within 600 --read-seed 9 {plan} --plan create:20:1 --out {}",
             out.display()
         )))
         .output()
