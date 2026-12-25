@@ -185,6 +185,11 @@ pub(super) struct Under {
     /// The prefix under which the pages have the nodes of that Merk,
     /// where they have them.
     pub(super) pages: Option<Subtree>,
+    /// Whether the Merk is the first that its prefix has had
+    /// (`Standing::first`), and the only one that stands there for the
+    /// transaction: a place that was kept for a key under the prefix
+    /// names a node of it.
+    pub(super) first: bool,
 }
 
 /// What a read of a node begins with.
@@ -202,8 +207,13 @@ pub(super) struct Reading {
     /// stands there, where they have them.
     pub(super) pages: Option<Subtree>,
     /// Whether a place that a caller kept names a node of the Merk that
-    /// stands: no Merk was left, as this transaction has them.
+    /// stands: no Merk was left, as this transaction has them, or the
+    /// Merk is the first that its prefix has had.
     pub(super) places: bool,
+    /// Whether the pages are to be asked what they hold of the subtree
+    /// that the host is in, before the record of the host is read: the
+    /// transaction or its view holds something of the subtrees.
+    pub(super) asks_host: bool,
     /// Whether a commit has met the transaction and a move of it
     /// decides what is under the prefix: the read is refused.
     pub(super) moved: bool,
@@ -280,6 +290,13 @@ pub(super) struct State {
     known: RefCell<BTreeMap<Subtree, (Generation, Option<bool>)>>,
     /// The same of the prefix that was asked last.
     last: Cell<Option<(Subtree, Generation, Option<bool>)>>,
+    /// How the transaction reads and writes under each prefix that it
+    /// resolved since what it holds of the subtrees, or its view, last
+    /// changed ([`Self::under`]): the answer holds until one of them
+    /// changes again.
+    resolved: RefCell<BTreeMap<Subtree, Option<Under>>>,
+    /// The same of the prefix that was resolved last.
+    resolved_last: Cell<Option<(Subtree, Option<Under>)>>,
     /// The Merks, by the generations the transaction writes them
     /// under, that may hold a record which their tree does not reach:
     /// the transaction applied a batch to each by key, or one that was
@@ -655,21 +672,63 @@ impl State {
                 own: generation,
                 committed: Some(generation),
                 pages: Some(subtree),
+                first: true,
             }));
+        }
+        if let Some(under) = self.resolved(subtree) {
+            return Ok(under);
         }
         let stood = self.stood(session, subtree)?;
         // A Merk of its own that the transaction moved here is a
         // committed Merk under the generation and the pages' prefix
         // that it brought along; one that it made has neither.
         let committed = stood.committed.as_ref();
-        Ok(stood.merk().map(|merk| Under {
+        let first = match (&stood.own, committed) {
+            (Some(own), None) => own.first,
+            (None, Some(committed)) => committed.first,
+            (Some(_), Some(_)) | (None, None) => false,
+        };
+        let under = stood.merk().map(|merk| Under {
             own: merk.generation,
             committed: Some(committed.map_or(merk.generation, |committed| committed.generation)),
             pages: match committed {
                 Some(committed) => committed.pages,
                 None => merk.pages,
             },
-        }))
+            first,
+        });
+        self.resolved.borrow_mut().insert(subtree, under);
+        self.resolved_last.set(Some((subtree, under)));
+        Ok(under)
+    }
+
+    /// How the transaction reads and writes under `subtree`, where it
+    /// resolved that since its subtrees and its view last changed.
+    fn resolved(&self, subtree: Subtree) -> Option<Option<Under>> {
+        if let Some((last, under)) = self.resolved_last.get()
+            && last == subtree
+        {
+            return Some(under);
+        }
+        let under = *self.resolved.borrow().get(&subtree)?;
+        self.resolved_last.set(Some((subtree, under)));
+        Some(under)
+    }
+
+    /// Lets go of what was resolved: what the transaction holds of the
+    /// subtrees, or its view, changes.
+    fn forget_resolved(&mut self) {
+        self.resolved.get_mut().clear();
+        self.resolved_last.set(None);
+    }
+
+    /// Whether no subtree was ever entered under `subtree`: the pages
+    /// hold none, no commit of the view left anything there, and the
+    /// transaction holds nothing of the prefix. The pages were asked.
+    fn never_entered(&self, session: &Session, subtree: Subtree) -> bool {
+        session.cached(subtree).is_some_and(|pages| pages.is_none())
+            && self.view.subtrees.stands.get(subtree.as_bytes()).is_none()
+            && !self.subtrees.stands.contains_key(&subtree)
     }
 
     /// Whether the transaction holds a move.
@@ -795,6 +854,7 @@ impl State {
     /// States the subtree under `subtree` anew, as `anew` says, or with
     /// `None` takes back what the transaction stated anew of it.
     fn state_anew(&mut self, subtree: Subtree, anew: Option<(Small, Option<u8>)>) {
+        self.forget_resolved();
         let before = match anew {
             Some(anew) => self.subtrees.anew.insert(subtree, anew),
             None => self.subtrees.anew.remove(&subtree),
@@ -808,6 +868,7 @@ impl State {
     /// under the Merk `from`: its changed nodes in the order of their
     /// keys, and the root it stated.
     fn renote(&mut self, from: Generation, to: Generation) {
+        self.forget_resolved();
         if self.unreached.contains(&from) {
             self.reach_no_more(to);
         }
@@ -835,6 +896,7 @@ impl State {
         takes: bool,
         first: Option<First>,
     ) {
+        self.forget_resolved();
         let first = first.map(Arc::new);
         let before = self.subtrees.stands.get(&subtree).cloned();
         let held = OwnUnder {
@@ -854,6 +916,7 @@ impl State {
     /// Leaves the name `name`: the Merk of that name, and what is
     /// entered below it, stands no more for the transaction.
     fn leave(&mut self, name: Name) {
+        self.forget_resolved();
         if self.subtrees.gone.insert(name) && self.marked() {
             self.undo.push(Undo::Gone(name));
         }
@@ -913,6 +976,7 @@ impl State {
                     pages: None,
                     root: None,
                     cleared: merk.cleared || committed,
+                    first: false,
                     ..Standing::clone(merk)
                 }))
             }
@@ -1176,6 +1240,9 @@ impl State {
     /// as it was. `of_a_mark` says that a mark is rewound, and not a
     /// batch that was refused after its subtrees were applied.
     fn unwind(&mut self, to: usize, of_a_mark: bool) {
+        if self.undo.len() > to {
+            self.forget_resolved();
+        }
         let planted = |fault| of_a_mark && planted(fault);
         while self.undo.len() > to {
             match self.undo.pop() {
@@ -1912,6 +1979,7 @@ impl<'s> Txn<'s> {
         }
         state.through = state.through.max(newest);
         state.view = Arc::clone(&published.view);
+        state.forget_resolved();
         state.places.clear();
     }
 
@@ -2077,7 +2145,6 @@ impl<'s> Txn<'s> {
         &self,
         pages: &P,
         subtree: Subtree,
-        host: Option<Subtree>,
         key: &[u8],
     ) -> Result<Reading, P::Error> {
         let mut state = self.lock();
@@ -2088,21 +2155,34 @@ impl<'s> Txn<'s> {
             session.of_pages(at, || pages.entry(at))
         })?;
         let version = state.view.version;
-        if !state.quiet() {
-            for asked in [Some(subtree), host].into_iter().flatten() {
-                (self.session).of_pages(asked, || pages.entry(asked))?;
-            }
-        }
         // While nothing was entered, taken out or left, the Merk under
-        // the prefix is the one the pages have there.
-        let (entered, prefix) = match state.quiet() {
-            true => (true, Some(subtree)),
-            false => match state.under(self.session, subtree)? {
-                Some(under) => (true, under.pages),
-                None => (false, None),
-            },
+        // the prefix is the one the pages have there. Otherwise the
+        // prefix is resolved, once while the transaction's subtrees and
+        // its view stay: the pages are asked what they hold of the
+        // subtree where it is resolved first.
+        let quiet = state.quiet();
+        let (entered, prefix, first) = match quiet {
+            true => (true, Some(subtree), true),
+            false => {
+                let under = match state.resolved(subtree) {
+                    Some(under) => under,
+                    None => {
+                        session.of_pages(subtree, || pages.entry(subtree))?;
+                        state.under(session, subtree)?
+                    }
+                };
+                match under {
+                    Some(under) => (true, under.pages, under.first),
+                    None => (false, None, false),
+                }
+            }
         };
-        let places = state.subtrees.gone.is_empty() && state.view.subtrees.gone.is_empty();
+        // A place names a node of the Merk that stood where the place
+        // was given. That is the Merk that stands now where no name was
+        // left, and where the Merk is the first its prefix has had:
+        // whatever was dropped, cleared or moved under other prefixes.
+        let unleft = state.subtrees.gone.is_empty() && state.view.subtrees.gone.is_empty();
+        let places = unleft || first;
         let wrote = match state.met == 0 || planted(Fault::MetReadsByIdentity) {
             true => None,
             false => match state.newest(Unit::data(subtree), key) {
@@ -2118,6 +2198,7 @@ impl<'s> Txn<'s> {
             entered,
             pages: prefix,
             places,
+            asks_host: !quiet,
             moved,
         })
     }
@@ -2529,6 +2610,7 @@ impl<'s> Txn<'s> {
                 if_absent,
                 cleared: false,
                 host_in_pages,
+                first: state.never_entered(self.session, subtree),
             };
             // An enter of a prefix that has a committed subtree, which
             // the transaction took out with a Merk above it, is no
@@ -2861,6 +2943,7 @@ impl<'s> Txn<'s> {
                     above: below.above.iter().map(renamed).collect(),
                     host,
                     cleared: false,
+                    first: false,
                     ..Standing::clone(&below)
                 };
                 going.push((old, new, Arc::new(below)));
@@ -2871,6 +2954,7 @@ impl<'s> Txn<'s> {
                 if_absent: false,
                 cleared: false,
                 host_in_pages: None,
+                first: false,
                 ..Standing::clone(&merk)
             };
             going.push((moving.from, moving.to, Arc::new(moved)));
@@ -3042,12 +3126,16 @@ impl<'s> Txn<'s> {
                     own: generation,
                     committed: Some(generation),
                     pages: Some(subtree),
+                    first: true,
                 })
             }
-            false => {
-                self.session.of_pages(subtree, asked)?;
-                state.under(self.session, subtree)?
-            }
+            false => match state.resolved(subtree) {
+                Some(under) => under,
+                None => {
+                    self.session.of_pages(subtree, asked)?;
+                    state.under(self.session, subtree)?
+                }
+            },
         };
         under.ok_or_else(|| {
             let staged = told.stamp.filter(|(count, _)| *count >= told.since);

@@ -131,6 +131,15 @@ pub(super) struct Standing {
     /// host is in. `None` where that was not asked: the transaction's
     /// newest write under the host's key was a node then.
     pub(super) host_in_pages: Option<bool>,
+    /// Whether it is the first Merk that its prefix has had: the one
+    /// that the pages have there, or one that was entered under a
+    /// prefix which had none before, in the pages or in the session.
+    /// A place that a caller keeps for a key under the prefix then
+    /// names a node of this Merk, whatever was left under other
+    /// prefixes: no other Merk was ever read under this one. A Merk
+    /// that was made again, one that a clear left and one that a move
+    /// brought are read by key.
+    pub(super) first: bool,
 }
 
 impl Standing {
@@ -150,6 +159,7 @@ impl Standing {
             if_absent: false,
             cleared: false,
             host_in_pages: None,
+            first: true,
         }
     }
 

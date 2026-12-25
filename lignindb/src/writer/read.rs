@@ -123,15 +123,15 @@ impl Txn<'_> {
     ) -> Result<(u64, Read<P::Node>), P::Error> {
         // A transaction that a commit has met reads by record key, its
         // own newest write of the key first.
-        let asked = host.map(|(host, _)| host);
         let Reading {
             version,
             wrote,
             entered,
             pages: prefix,
             places,
+            asks_host,
             moved,
-        } = self.reading(pages, subtree, asked, key)?;
+        } = self.reading(pages, subtree, key)?;
         // A transaction that a commit has met does not answer for what
         // a move of it decides (`transactions.md` MV7).
         if moved {
@@ -157,10 +157,11 @@ impl Txn<'_> {
             None => {}
         }
         // A place names a node of the Merk that stood where the place
-        // was given. Once a Merk was dropped, cleared or moved away, a
-        // place from before can name a node of that Merk under the
-        // asked key (PN8): no place is followed then, and the node is
-        // found by its key.
+        // was given. Under a prefix whose Merk was dropped, cleared or
+        // moved away, a place from before can name a node of that Merk
+        // under the asked key (PN8): no place is followed for a Merk
+        // that is not the first its prefix has had, once a name was
+        // left, and the node is found by its key.
         let hint = hint.filter(|_| places);
         if let Some(hint) = hint
             && let Some(read) = self.by_handle(pages, prefix, key, hint, with_value)?
@@ -200,6 +201,12 @@ impl Txn<'_> {
         // may be older than the Merk, where a write of the Merk did not
         // write its host: the node it names is taken only while it is a
         // node under the asked key.
+        if hint.is_none()
+            && let Some((host, _)) = host
+            && asks_host
+        {
+            self.session().of_pages(host, || pages.entry(host))?;
+        }
         if hint.is_none()
             && let Some((host, host_key)) = host
             && let Some(HostedRoot::Node(root)) = self.hosted_root(host, host_key, subtree)?
