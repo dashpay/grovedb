@@ -252,6 +252,29 @@ impl<'s> LigninSnapshot<'s> {
         })
     }
 
+    /// What the pages hold of the subtree that is entered under
+    /// `subtree` at the snapshot's version, as the writer that keeps
+    /// nothing asks it: the id of its Merk and the ids of the Merks it
+    /// is below, by which that writer tells what a drop took out.
+    pub(super) fn entered(
+        &self,
+        subtree: &Prefix,
+    ) -> Result<Option<lignindb::writer::PagesEntry>, Error> {
+        self.reading(subtree, |opened| {
+            let entry = opened.entry();
+            Ok(Some(lignindb::writer::PagesEntry {
+                id: entry.id().get(),
+                above: entry.lineage().map(|id| id.get()).collect(),
+                tree_type: entry.tree_type().to_vec(),
+                host: entry.host().map(|host| lignindb::txn::HostName {
+                    subtree: lignindb::txn::Subtree::new(*host.parent),
+                    key: host.key.into(),
+                    position: host.position,
+                }),
+            }))
+        })
+    }
+
     /// Reads in `subtree`, in an operation of its own. A subtree that is
     /// not entered at the snapshot's version has nothing to read.
     fn reading<T>(

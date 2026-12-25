@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use lignin_tree::layer::{Identity, Key};
 
-use crate::txn::Unit;
+use super::stands::{Name, Took};
+use crate::txn::{Subtree, Unit};
 
 /// What a transaction holds of a record key it wrote.
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +54,29 @@ pub(super) enum Held {
 /// the order of the keys. The key set of a commit (CF1) is this map as
 /// its transaction left it.
 pub(super) type Keys = BTreeMap<Unit, BTreeMap<Key, Dated>>;
+
+/// What a commit wrote: its key set (CF1), with what it took out as a
+/// whole (CF5).
+#[derive(Debug, Default)]
+pub(super) struct Wrote {
+    /// The record keys.
+    pub(super) keys: Keys,
+    /// What it took out as a whole: every key under each.
+    pub(super) took: Vec<Took>,
+    /// For each subtree it wrote a key under, the names of the Merks
+    /// that the subtree was below as the commit had them, with the name
+    /// of its own: what a transaction that took one of them out is met
+    /// by.
+    pub(super) under: Vec<(Subtree, Box<[Name]>)>,
+}
+
+impl Took {
+    /// Whether what was taken out covers the keys under `subtree`,
+    /// which is below the Merks `names`, its own among them.
+    pub(super) fn covers(&self, subtree: &Subtree, names: &[Name]) -> bool {
+        self.prefixes.contains(subtree) || names.iter().any(|name| self.names.contains(name))
+    }
+}
 
 /// Compares the key set `theirs` of the commit `version` with `mine`: a
 /// key of both that was first written before that version is met (CF2).

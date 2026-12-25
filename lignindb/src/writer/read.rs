@@ -23,7 +23,8 @@ use super::{
     error::WriterError,
     fault::{planted, Fault},
     session::Counts,
-    txn::Txn,
+    stands::PagesEntry,
+    txn::{Reading, Txn, Under},
 };
 use crate::txn::Subtree;
 
@@ -50,6 +51,11 @@ pub trait Pages {
     /// the node under `key`.
     fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, Self::Error>;
 
+    /// What the pages hold of the subtree that is entered under
+    /// `subtree`, or `None` where none is entered there
+    /// ([`Base::entry`](super::Base::entry)).
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, Self::Error>;
+
     /// The handle of the cell of `node`.
     fn handle(&self, node: &Self::Node) -> Option<NodeHandle>;
 
@@ -58,6 +64,18 @@ pub trait Pages {
     /// value named as the cell's, and the value's bytes brought along
     /// where the read took them. `None` for a node that is no cell.
     fn record(&self, key: &[u8], node: &Self::Node) -> Option<Record>;
+}
+
+/// What a transaction reads of a flat record outside the pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Flat {
+    /// The record as the layer holds it: `None` where it is removed,
+    /// and where nothing that could hold it is entered under its
+    /// prefix.
+    Held(Option<Arc<[u8]>>),
+    /// The layer holds nothing of it: it is what the pages have under
+    /// its key in the same column of this prefix.
+    Pages(Subtree),
 }
 
 /// What a read of a node found.
@@ -83,6 +101,17 @@ impl Txn<'_> {
     /// the record of the host is asked, and where that states the node
     /// under `key` as the root, the node is read by its identity and no
     /// key is looked for.
+    ///
+    /// That order is of the pages as they are today, whose entry of a
+    /// Merk costs nothing to ask. Where the place of the host is the way
+    /// into a Merk and the pages keep no entry by prefix, the host's
+    /// record comes first.
+    ///
+    /// The pages answer, their entry and their nodes, only where the Merk
+    /// that stands under the prefix for this transaction is theirs
+    /// (`super::stands`): a Merk that was dropped, cleared or moved away
+    /// is read no more, whatever the pages hold under its prefix, and a
+    /// Merk that was made again there starts with no node.
     pub fn read<P: Pages>(
         &self,
         pages: &P,
@@ -94,8 +123,20 @@ impl Txn<'_> {
     ) -> Result<(u64, Read<P::Node>), P::Error> {
         // A transaction that a commit has met reads by record key, its
         // own newest write of the key first.
-        let (version, wrote) = self.wrote(subtree, key);
+        let asked = host.map(|(host, _)| host);
+        let Reading {
+            version,
+            wrote,
+            under,
+            places,
+        } = self.reading(pages, subtree, asked, key)?;
         let found = |read| Ok((version, read));
+        // Nothing is entered under the prefix for this transaction: no
+        // record is read there, whatever the pages hold and whatever it
+        // wrote there itself (`transactions.md` CV9).
+        let Some(under) = under else {
+            return found(Read::None);
+        };
         match wrote {
             Some(None) => return found(Read::None),
             Some(Some(identity)) => {
@@ -107,23 +148,31 @@ impl Txn<'_> {
             }
             None => {}
         }
+        // A place names a node of the Merk that stood where the place
+        // was given. Once a Merk was dropped, cleared or moved away, a
+        // place from before can name a node of that Merk under the
+        // asked key (PN8): no place is followed then, and the node is
+        // found by its key.
+        let hint = hint.filter(|_| places);
         if let Some(hint) = hint
-            && let Some(read) = self.by_handle(pages, subtree, key, hint, with_value)?
+            && let Some(read) = self.by_handle(pages, &under, key, hint, with_value)?
         {
             return found(read);
         }
-        if let Some(placed) = self.placed(subtree, key)
-            && let Some(read) = self.by_handle(pages, subtree, key, placed, with_value)?
+        if places
+            && let Some(placed) = self.placed(subtree, key)
+            && let Some(read) = self.by_handle(pages, &under, key, placed, with_value)?
         {
             return found(read);
         }
         let counts = self.session().counts();
         // The root of the Merk as the pages have it is named by the
         // Merk's entry there: what the transaction holds of that node
-        // answers with no search.
-        let root = match hint {
-            None => pages.root_at(subtree, key)?,
-            Some(_) => None,
+        // answers with no search. It is asked only of a Merk that the
+        // pages have and that stands.
+        let root = match (hint, under.pages) {
+            (None, Some(prefix)) => pages.root_at(prefix, key)?,
+            (Some(_), _) | (None, None) => None,
         };
         let root = match root {
             Some(root) => self.session().of_base(root)?,
@@ -159,7 +208,7 @@ impl Txn<'_> {
                 Some(_) => {}
                 None => {
                     if let Some(at) = root.hint
-                        && let Some(read) = self.by_handle(pages, subtree, key, at, with_value)?
+                        && let Some(read) = self.by_handle(pages, &under, key, at, with_value)?
                     {
                         Counts::add(&counts.roots_by_host);
                         return found(read);
@@ -173,7 +222,7 @@ impl Txn<'_> {
             (None, Some(_)) => &counts.by_key_root,
             (None, None) => &counts.by_key_unplaced,
         });
-        match self.noted(subtree, key)? {
+        match self.noted_under(&under, key) {
             Some(None) => return found(Read::None),
             Some(Some(identity)) => {
                 let Some(Entry::Record(record) | Entry::Hashes(record)) = self.node(identity)
@@ -190,7 +239,10 @@ impl Txn<'_> {
         }
         // The pages have the node under the key, or nobody has: what the
         // transaction holds of that node stands before the page.
-        let Some(node) = pages.node(subtree, key, None, with_value)? else {
+        let Some(prefix) = under.pages else {
+            return found(Read::None);
+        };
+        let Some(node) = pages.node(prefix, key, None, with_value)? else {
             return found(Read::None);
         };
         let Some(at) = pages.handle(&node) else {
@@ -220,7 +272,7 @@ impl Txn<'_> {
     fn by_handle<P: Pages>(
         &self,
         pages: &P,
-        subtree: Subtree,
+        under: &Under,
         key: &[u8],
         at: NodeHandle,
         with_value: bool,
@@ -237,8 +289,12 @@ impl Txn<'_> {
             Some(_) => Ok(None),
             None if at.has_no_cell() => Ok(None),
             None => {
+                // A cell is read only of a Merk that the pages have.
+                let Some(prefix) = under.pages else {
+                    return Ok(None);
+                };
                 Counts::add(&counts.misses);
-                let node = pages.node(subtree, key, Some(at), with_value)?;
+                let node = pages.node(prefix, key, Some(at), with_value)?;
                 Ok(Some(match node {
                     Some(node) => {
                         self.saw_in(pages, identity, key, &node);

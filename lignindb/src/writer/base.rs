@@ -2,6 +2,7 @@
 
 use lignin_tree::{layer::Record, node::NodeHandle};
 
+use super::stands::PagesEntry;
 use crate::txn::{Subtree, Unit};
 
 /// The pages under a layer, at the one version they have while the
@@ -25,4 +26,9 @@ pub trait Base: Sync {
 
     /// The flat record under `key` in `unit`.
     fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String>;
+
+    /// What the pages hold of the subtree that is entered under
+    /// `subtree`, or `None` where none is entered there: an entry that a
+    /// drop of the pages' own left behind is none.
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String>;
 }

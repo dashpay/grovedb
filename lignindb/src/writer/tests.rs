@@ -21,16 +21,18 @@ use lignin_tree::{
 
 use super::{
     fault::{plant, Fault},
-    Base, Committed, Session, Staged, Txn, WriterError,
+    Base, Committed, Flat, PagesEntry, Session, Staged, Txn, WriterError,
 };
 use crate::txn::{
-    Batch, BatchError, Column, HostPut, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut,
-    Subtree, SubtreeWrite, Unit, ValuePut,
+    Batch, BatchError, Column, HostName, HostPut, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite,
+    RootPut, Subtree, SubtreeWrite, Unit, ValuePut,
 };
 
 const X: Subtree = Subtree::new([7; 32]);
-/// A subtree that the node `h` of `X` hosts.
+/// A subtree that the node `h` of `X` hosts, once it is entered.
 const Y: Subtree = Subtree::new([8; 32]);
+/// A subtree that the node `h` of `X` hosts in the pages.
+const Z: Subtree = Subtree::new([9; 32]);
 
 /// Pages that are a map: each node at a cell of page 1, with its value.
 #[derive(Default)]
@@ -113,6 +115,79 @@ impl Base for Pages {
     fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
         self.read();
         Ok(self.flat.get(&(unit, key.to_vec())).cloned())
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
+        Ok(self.entered(subtree))
+    }
+}
+
+impl Pages {
+    /// What the pages hold of a subtree: `X` is entered, with nothing
+    /// above it, and `Z` under the node `h` of `X`. Nothing else is.
+    fn entered(&self, subtree: Subtree) -> Option<PagesEntry> {
+        let below = (subtree == Z).then(|| PagesEntry {
+            id: 9,
+            above: vec![7],
+            tree_type: vec![0],
+            host: Some(HostName {
+                subtree: X,
+                key: b"h"[..].into(),
+                position: 0,
+            }),
+        });
+        below.or_else(|| {
+            (subtree == X).then(|| PagesEntry {
+                id: 7,
+                above: Vec::new(),
+                tree_type: vec![0],
+                host: None,
+            })
+        })
+    }
+
+    /// The flat record under `key` of `unit` as `txn` reads it outside
+    /// these pages: `None` where it is what the pages have.
+    fn flat_in(&self, txn: &Txn<'_>, unit: Unit, key: &[u8]) -> Option<Option<Arc<[u8]>>> {
+        match txn.flat(&Asked(self), unit, key).unwrap() {
+            Flat::Held(held) => Some(held),
+            Flat::Pages(_) => None,
+        }
+    }
+}
+
+/// The pages as a read asks them what they hold of a subtree: no test
+/// here reads a node through them.
+struct Asked<'a>(&'a Pages);
+
+impl super::Pages for Asked<'_> {
+    type Node = Record;
+    type Error = WriterError;
+
+    fn node(
+        &self,
+        _subtree: Subtree,
+        _key: &[u8],
+        _hint: Option<NodeHandle>,
+        _with_value: bool,
+    ) -> Result<Option<Record>, WriterError> {
+        Err(WriterError::Base("no node is read here".to_owned()))
+    }
+
+    fn root_at(&self, _subtree: Subtree, _key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
+        Ok(None)
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
+        Ok(self.0.entered(subtree))
+    }
+
+    fn handle(&self, node: &Record) -> Option<NodeHandle> {
+        node.cell
+    }
+
+    fn record(&self, _key: &[u8], node: &Record) -> Option<Record> {
+        Some(node.clone())
     }
 }
 
@@ -349,10 +424,16 @@ fn a_commit_that_wrote_a_key_after_the_transaction_first_did_is_a_conflict() {
     second
         .apply(&batch, &Staged::at(second.stamp()), &pages)
         .unwrap();
-    assert_eq!(first.flat(unit, b"k"), Some(Some(b"v"[..].into())));
-    assert_eq!(third.flat(unit, b"k"), None);
+    assert_eq!(
+        pages.flat_in(&first, unit, b"k"),
+        Some(Some(b"v"[..].into()))
+    );
+    assert_eq!(pages.flat_in(&third, unit, b"k"), None);
     assert_eq!(first.commit(), Ok(Committed::Published(4)));
-    assert_eq!(third.flat(unit, b"k"), Some(Some(b"v"[..].into())));
+    assert_eq!(
+        pages.flat_in(&third, unit, b"k"),
+        Some(Some(b"v"[..].into()))
+    );
     assert_eq!(second.commit(), Err(WriterError::Conflict));
 }
 
@@ -421,7 +502,10 @@ fn a_rewind_puts_back_nodes_notes_dates_and_flat_records_and_raises_the_stamp() 
     assert_eq!(record_of(&txn, made[0]), None);
     assert_eq!(txn.noted(X, b"a").unwrap(), None);
     assert_eq!(txn.noted(X, b"b").unwrap(), None);
-    assert_eq!(txn.flat(unit, b"k"), Some(Some(b"before"[..].into())));
+    assert_eq!(
+        pages.flat_in(&txn, unit, b"k"),
+        Some(Some(b"before"[..].into()))
+    );
     assert_eq!(
         txn.rollback_to_savepoint(),
         Err(SavepointError::NoSavepoint)
@@ -623,11 +707,13 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     let mut pages = Pages::default();
     pages.cell(1, b"h", b"tree", None);
     let txn = session.begin();
-    let hosted = [Y];
-    let host = |hash: &'static [u8; 32], names: bool| {
+    // What the host hosts in the pages, and once `Y` is entered.
+    const BEFORE: Option<&[Subtree]> = Some(&[Z]);
+    const AFTER: Option<&[Subtree]> = Some(&[Z, Y]);
+    let host = |hash: &'static [u8; 32], names: Option<&'static [Subtree]>| {
         let mut host = put(b"h", hash, ValuePut::Keep, Some(cell(1)));
-        if names {
-            host.hosted = Hosted::Set(&hosted);
+        if let Some(hosted) = names {
+            host.hosted = Hosted::Set(hosted);
         }
         host
     };
@@ -666,9 +752,9 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     };
 
     // The host names the Merk, and the batch changes nothing of it.
-    apply(&[2; 32], true, None, &[]);
+    apply(&[2; 32], BEFORE, None, &[]);
     assert_eq!(hosts(), (false, Hosts::Cell));
-    assert_eq!(txn.hosted_root(X, b"h", Y).unwrap(), None);
+    assert_eq!(txn.hosted_root(X, b"h", Z).unwrap(), None);
 
     // A change set of the Merk states its root, as every commit of a
     // Merk does, and the hashes of the host alone change: the host
@@ -685,13 +771,24 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         stale: Stale::NONE,
         at: None,
     }];
+    let below = merk(Z, ALREADY, &[], RootPut::Set(Some(b"q")));
+    apply(&[7; 32], BEFORE, Some(below), &[]);
+    assert_eq!(hosts(), (false, Hosts::Cell));
+    assert_eq!(txn.hosted_root(X, b"h", Z).unwrap(), None);
+    let below = merk(Z, &[], &[b"q"], RootPut::Set(None));
+    apply(&[8; 32], BEFORE, Some(below), &[]);
+    assert_eq!(hosts(), (false, Hosts::Cell));
+
+    // A change set of a subtree that is not entered is refused.
     let below = merk(Y, ALREADY, &[], RootPut::Set(Some(b"q")));
-    apply(&[7; 32], true, Some(below), &[]);
-    assert_eq!(hosts(), (false, Hosts::Cell));
-    assert_eq!(txn.hosted_root(X, b"h", Y).unwrap(), None);
-    let below = merk(Y, &[], &[b"q"], RootPut::Set(None));
-    apply(&[8; 32], true, Some(below), &[]);
-    assert_eq!(hosts(), (false, Hosts::Cell));
+    let batch = Batch {
+        merks: &[below],
+        ..Batch::default()
+    };
+    assert_eq!(
+        txn.apply(&batch, &Staged::at(txn.stamp()), &pages),
+        Err(WriterError::Batch(BatchError::NotEntered { subtree: Y }))
+    );
 
     // The batch enters the subtree: it has a tree type and no node.
     let enter = SubtreeWrite::Enter {
@@ -700,18 +797,34 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         host: Some(HostPut {
             subtree: X,
             key: b"h",
-            position: 0,
+            position: 1,
         }),
     };
-    apply(&[3; 32], true, None, &[enter]);
+    apply(&[3; 32], AFTER, None, &[enter]);
+    // The Merk of the pages is stated with the generation the session
+    // has for it, and with no root: the pages have that. The Merk that
+    // the batch entered has a generation of its own, which the enter
+    // gave it.
+    let of_pages = HostedMerk {
+        subtree: *Z.as_bytes(),
+        generation: session.generation(Z).unwrap(),
+        tree_type: None,
+        root: HostedRoot::Pages,
+        unreached: false,
+    };
+    let (true, Hosts::These(stated)) = hosts() else {
+        panic!("the host states what it hosts");
+    };
     let entered = HostedMerk {
         subtree: *Y.as_bytes(),
-        generation: session.generation(Y).unwrap(),
+        generation: stated[1].generation,
         tree_type: Some(Small::new(&[5])),
         root: HostedRoot::Empty,
         unreached: false,
     };
-    assert_eq!(hosts(), (true, Hosts::these(vec![entered.clone()])));
+    assert_ne!(entered.generation, session.generation(Y).unwrap());
+    let these = |of_y: &HostedMerk| Hosts::these(vec![of_pages.clone(), of_y.clone()]);
+    assert_eq!(hosts(), (true, these(&entered)));
     assert_eq!(
         txn.hosted_root(X, b"h", Y).unwrap(),
         Some(HostedRoot::Empty)
@@ -731,7 +844,7 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         at: None,
     }];
     let below = merk(Y, FIRST, &[], RootPut::Set(Some(b"r")));
-    let applied = apply(&[4; 32], true, Some(below), &[]);
+    let applied = apply(&[4; 32], AFTER, Some(below), &[]);
     let root = Root {
         identity: of_cell(applied.nodes[1].address()).unwrap(),
         hint: None,
@@ -741,11 +854,11 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         root: HostedRoot::Node(root.clone()),
         ..entered.clone()
     };
-    assert_eq!(hosts(), (true, Hosts::these(vec![rooted.clone()])));
+    assert_eq!(hosts(), (true, these(&rooted)));
 
     // A put of the host that names nothing carries what was stated.
-    apply(&[5; 32], false, None, &[]);
-    assert_eq!(hosts(), (true, Hosts::these(vec![rooted.clone()])));
+    apply(&[5; 32], None, None, &[]);
+    assert_eq!(hosts(), (true, these(&rooted)));
     assert_eq!(
         txn.hosted_root(X, b"h", Y).unwrap(),
         Some(HostedRoot::Node(root))
@@ -766,7 +879,7 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         at: None,
     }];
     let below = merk(Y, SECOND, &[], RootPut::Set(Some(b"s")));
-    let applied = apply(&[5; 32], false, Some(below), &[]);
+    let applied = apply(&[5; 32], None, Some(below), &[]);
     let moved = HostedMerk {
         root: HostedRoot::Node(Root {
             identity: of_cell(applied.nodes[1].address()).unwrap(),
@@ -775,12 +888,12 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         }),
         ..rooted
     };
-    assert_eq!(hosts(), (true, Hosts::these(vec![moved])));
+    assert_eq!(hosts(), (true, these(&moved)));
 
     // The Merk loses its node: it has no root.
     let below = merk(Y, &[], &[b"r"], RootPut::Set(None));
-    apply(&[6; 32], true, Some(below), &[]);
-    assert_eq!(hosts(), (true, Hosts::these(vec![entered])));
+    apply(&[6; 32], AFTER, Some(below), &[]);
+    assert_eq!(hosts(), (true, these(&entered)));
 
     // What the record states is committed with it, and a transaction
     // that begins afterwards finds it by the host's key.
@@ -847,7 +960,11 @@ fn a_view_that_is_held_reads_what_it_read_whatever_is_committed_after_it() {
         let entry = view.nodes().get(node).expect("the view holds the node");
         entry.record().unwrap().value_hash[0]
     };
-    let flat_of = |view: &super::View| view.flat(unit, b"k").flatten().map(|value| value.to_vec());
+    let merk = session.generation(X).unwrap();
+    let flat_of = |view: &super::View| {
+        let held = view.flat(unit.column, merk, b"k").flatten();
+        held.map(|value| value.to_vec())
+    };
     let node = commit(1, b"one", None);
     // The view after the second commit reads the second.
     assert_eq!(commit(2, b"two", None), node, "a key keeps its node");
@@ -901,7 +1018,9 @@ fn a_commit_that_fails_in_its_lay_leaves_the_published_view_as_it_was() {
     assert!(Arc::ptr_eq(&before, &after));
     assert_eq!(after.version(), 1);
     assert!(after.nodes().get(lost).is_none());
-    let flat = after.flat(unit, b"k").flatten().map(|value| value.to_vec());
+    let merk = session.generation(X).unwrap();
+    let flat = after.flat(unit.column, merk, b"k").flatten();
+    let flat = flat.map(|value| value.to_vec());
     assert_eq!(flat, Some(b"one".to_vec()));
     // Another transaction reads nothing of it, and commits the version
     // after the one that stands.

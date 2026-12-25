@@ -157,6 +157,21 @@ impl Part {
         self.keys.get(&(merk, Key::new(key))).copied()
     }
 
+    /// Notes under the Merk `to` everything that is noted under the Merk
+    /// `from`, and nothing under `from` any more: the changed nodes of
+    /// one Merk become changed nodes of the other.
+    pub fn renote(&mut self, from: Generation, to: Generation) {
+        let first = (from, Key::new(&[]));
+        let of_merk = (self.keys.range(first..)).take_while(|((merk, _), _)| *merk == from);
+        let moved: Vec<(Key, Option<Identity>)> = of_merk
+            .map(|((_, key), identity)| (key.clone(), *identity))
+            .collect();
+        for (key, identity) in moved {
+            self.keys.remove(&(from, key.clone()));
+            self.keys.insert((to, key), identity);
+        }
+    }
+
     /// The changed nodes of the Merk `merk` from `from` on, in the order
     /// of their keys, or with `back` from `from` back.
     pub fn changed<'a>(

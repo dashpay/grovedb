@@ -54,6 +54,10 @@ pub(super) enum Fault {
     /// root whatever the layer holds of that node: where the node is
     /// gone, the key is read as one with no node.
     RootByHostUnchecked,
+    /// What the pages hold under a prefix answers whatever stands
+    /// there: a Merk that was dropped, cleared or moved away is read
+    /// still, under one that was made again too.
+    EntryWhateverItsGeneration,
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
@@ -119,4 +123,8 @@ impl Fault {
         Self::RemovedChildLinked,
         Self::RootByHostUnchecked,
     ];
+
+    /// Every fault that takes out a rule of what stands under a prefix:
+    /// the random histories of subtrees have to fail with each.
+    pub(super) const OF_SUBTREES: [Self; 1] = [Self::EntryWhateverItsGeneration];
 }

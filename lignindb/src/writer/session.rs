@@ -16,7 +16,8 @@ use lignin_tree::{
 
 use super::{
     error::WriterError,
-    set::{holds, Keys},
+    set::{holds, Wrote},
+    stands::{PagesEntry, Standing, Subtrees},
     txn::{State, Txn},
 };
 use crate::txn::{Column, Subtree, Unit};
@@ -24,20 +25,22 @@ use crate::txn::{Column, Subtree, Unit};
 /// The flat records that a commit wrote, each put or removed.
 pub(super) type FlatPart = BTreeMap<(Unit, Box<[u8]>), Option<Arc<[u8]>>>;
 
-/// The key that the flat record under `key` of `unit` has among the flat
-/// records of a view: the column, the subtree, and the record's key. The
-/// records of one unit lie together, in the order of their keys.
-pub(super) fn flat_key(unit: Unit, key: &[u8]) -> Vec<u8> {
-    let column = match unit.column {
+/// The key that the flat record under `key` has among the flat records
+/// of a view, in `column` of the Merk whose flat records are kept under
+/// `merk`: the column, that generation, and the record's key. The
+/// records of one column of a Merk lie together, in the order of their
+/// keys, and a Merk that is made again under a prefix has none of the
+/// Merk before it.
+pub(super) fn flat_key(column: Column, merk: Generation, key: &[u8]) -> Vec<u8> {
+    let column = match column {
         Column::Data => 0,
         Column::Aux => 1,
         Column::Roots => 2,
         Column::Meta => 3,
     };
-    let subtree = unit.subtree.as_bytes();
-    let mut whole = Vec::with_capacity(1 + subtree.len() + key.len());
+    let mut whole = Vec::with_capacity(9 + key.len());
     whole.push(column);
-    whole.extend_from_slice(subtree);
+    whole.extend_from_slice(&merk.get().to_be_bytes());
     whole.extend_from_slice(key);
     whole
 }
@@ -57,6 +60,8 @@ pub struct View {
     /// The flat records the commits wrote, each put or removed, by
     /// [`flat_key`].
     pub(super) flat: Ordered<Option<Arc<[u8]>>>,
+    /// What the commits entered, took out and left under the prefixes.
+    pub(super) subtrees: Subtrees,
 }
 
 impl View {
@@ -70,10 +75,12 @@ impl View {
         &self.nodes
     }
 
-    /// What the view holds of the flat record under `key` in `unit`:
+    /// What the view holds of the flat record under `key` in `column`
+    /// of the Merk whose flat records are kept under `merk`:
     /// `Some(None)` where a commit removed it.
-    pub fn flat(&self, unit: Unit, key: &[u8]) -> Option<Option<&Arc<[u8]>>> {
-        self.flat.get(&flat_key(unit, key)).map(Option::as_ref)
+    pub fn flat(&self, column: Column, merk: Generation, key: &[u8]) -> Option<Option<&Arc<[u8]>>> {
+        let held = self.flat.get(&flat_key(column, merk, key));
+        held.map(Option::as_ref)
     }
 }
 
@@ -131,8 +138,17 @@ impl Counts {
 
 pub(super) struct Published {
     pub(super) view: Arc<View>,
-    /// The record keys of the newest commits, each with its version.
-    pub(super) commits: VecDeque<(u64, Arc<Keys>)>,
+    /// What the newest commits wrote, each with its version.
+    pub(super) commits: VecDeque<(u64, Arc<Wrote>)>,
+}
+
+/// What a session knows of a prefix.
+struct Known {
+    /// The generation it gives to the Merk that the pages have there.
+    generation: Generation,
+    /// What the pages hold of the subtree, once that was asked: it does
+    /// not change while the session lives.
+    pages: Option<Option<Arc<Standing>>>,
 }
 
 /// What the transactions of one writer share: the identities given out,
@@ -145,7 +161,7 @@ pub struct Session {
     /// batch that is not tight: a Merk may hold a record that its tree
     /// does not reach.
     pub(super) loose: AtomicBool,
-    generations: Mutex<HashMap<Subtree, Generation>>,
+    known: Mutex<HashMap<Subtree, Known>>,
     published: Mutex<Published>,
     /// The version of the newest view.
     pub(super) latest: AtomicU64,
@@ -179,7 +195,7 @@ impl Session {
             source: Source::above(pages).ok_or(WriterError::BaseTooLarge)?,
             pages: pages.max(1),
             loose: AtomicBool::new(false),
-            generations: Mutex::default(),
+            known: Mutex::default(),
             published: Mutex::new(Published {
                 view: Arc::default(),
                 commits: VecDeque::new(),
@@ -236,17 +252,49 @@ impl Session {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The generation of the Merk of `subtree`: the same for every
-    /// transaction and view of the session.
-    pub fn generation(&self, subtree: Subtree) -> Result<Generation, WriterError> {
-        let mut generations = (self.generations.lock()).unwrap_or_else(PoisonError::into_inner);
-        if let Some(generation) = generations.get(&subtree) {
-            return Ok(*generation);
-        }
+    /// A generation that no Merk has had.
+    pub(super) fn new_generation(&self) -> Result<Generation, WriterError> {
         let identity = self.source.take().ok_or(WriterError::NoIdentityLeft)?;
-        let generation = Generation::new(identity.get()).ok_or(WriterError::NoIdentityLeft)?;
-        generations.insert(subtree, generation);
+        Generation::new(identity.get()).ok_or(WriterError::NoIdentityLeft)
+    }
+
+    /// The generation of the Merk that the pages have under `subtree`:
+    /// the same for every transaction and view of the session.
+    pub fn generation(&self, subtree: Subtree) -> Result<Generation, WriterError> {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = known.get(&subtree) {
+            return Ok(known.generation);
+        }
+        let generation = self.new_generation()?;
+        let pages = None;
+        known.insert(subtree, Known { generation, pages });
         Ok(generation)
+    }
+
+    /// What the pages hold of the subtree under `subtree`, where that
+    /// was asked already: `Some(None)` where they hold none.
+    pub(super) fn cached(&self, subtree: Subtree) -> Option<Option<Arc<Standing>>> {
+        let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        known.get(&subtree)?.pages.clone()
+    }
+
+    /// What the pages hold of the subtree under `subtree`, as the Merk
+    /// it is for every transaction of the session. The pages are asked
+    /// once, through `read`.
+    pub(super) fn of_pages<E: From<WriterError>>(
+        &self,
+        subtree: Subtree,
+        read: impl FnOnce() -> Result<Option<PagesEntry>, E>,
+    ) -> Result<Option<Arc<Standing>>, E> {
+        if let Some(pages) = self.cached(subtree) {
+            return Ok(pages);
+        }
+        let entry = read()?;
+        let generation = self.generation(subtree)?;
+        let entry = entry.map(|entry| Arc::new(Standing::of_pages(subtree, generation, entry)));
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = known.get_mut(&subtree);
+        Ok(known.and_then(|known| known.pages.get_or_insert(entry).clone()))
     }
 
     /// Takes in that a transaction is open, by what it holds.
@@ -256,14 +304,14 @@ impl Session {
         open.push(Arc::downgrade(state));
     }
 
-    /// Compares the key set `keys` of the commit `version`, which is
-    /// published, with what every open transaction but `mine` wrote
+    /// Compares what the commit `version` wrote, which is published,
+    /// with what every open transaction but `mine` wrote
     /// (`transactions.md` CF3): each remembers the keys it met. The
     /// caller holds the commit lock, and of the locks of transactions
     /// its own alone; the lock of the published view is not held, so a
     /// transaction that begins an operation meanwhile, which takes its
     /// own lock and then that one, waits for nothing this waits for.
-    pub(super) fn meet_others(&self, mine: &Arc<Mutex<State>>, version: u64, keys: &Keys) {
+    pub(super) fn meet_others(&self, mine: &Arc<Mutex<State>>, version: u64, wrote: &Wrote) {
         let others: Vec<Arc<Mutex<State>>> = {
             let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
             open.retain(|state| state.strong_count() > 0);
@@ -271,7 +319,7 @@ impl Session {
         };
         for other in others.iter().filter(|other| !Arc::ptr_eq(other, mine)) {
             let mut state = other.lock().unwrap_or_else(PoisonError::into_inner);
-            state.meet(version, keys);
+            state.meet(self, version, wrote);
         }
     }
 
@@ -295,7 +343,34 @@ impl Session {
         }
         let since = (published.commits.iter())
             .filter(|(version, _)| *version > after && *version <= through);
-        Some(since.into_iter().any(|(_, keys)| holds(keys, unit, key)))
+        // A commit that took the subtree out whole wrote every key
+        // under it.
+        let wrote = |wrote: &Wrote| {
+            holds(&wrote.keys, unit, key)
+                || wrote
+                    .took
+                    .iter()
+                    .any(|took| took.covers(&unit.subtree, &[]))
+        };
+        Some(since.into_iter().any(|(_, theirs)| wrote(theirs)))
+    }
+
+    /// Whether a commit after the version `after` and up to the version
+    /// `through` took out the subtree under `subtree` as a whole, or a
+    /// Merk among `names`. `false` where what such a commit wrote is no
+    /// longer kept.
+    pub(super) fn took_since(
+        &self,
+        subtree: Subtree,
+        names: &[super::stands::Name],
+        after: u64,
+        through: u64,
+    ) -> bool {
+        let published = self.published();
+        let since = (published.commits.iter())
+            .filter(|(version, _)| *version > after && *version <= through);
+        let mut took = since.flat_map(|(_, theirs)| theirs.took.iter());
+        took.any(|took| took.covers(&subtree, names))
     }
 
     /// Publishes the version after the newest, whose commit wrote `keys`:
@@ -311,7 +386,7 @@ impl Session {
     /// alone, and what the swap takes out is let go of after the lock is
     /// released: the view before, and the key set of the commit that is
     /// kept no longer.
-    pub(super) fn publish(&self, keys: Arc<Keys>, write: impl FnOnce(&mut View)) -> Arc<View> {
+    pub(super) fn publish(&self, wrote: Arc<Wrote>, write: impl FnOnce(&mut View)) -> Arc<View> {
         let before = self.view();
         let mut view = View::clone(&before);
         view.version += 1;
@@ -319,7 +394,7 @@ impl Session {
         let view = Arc::new(view);
         let taken_out = {
             let mut published = self.published();
-            published.commits.push_back((view.version, keys));
+            published.commits.push_back((view.version, wrote));
             let oldest = match published.commits.len() > KEPT_COMMITS {
                 true => published.commits.pop_front(),
                 false => None,

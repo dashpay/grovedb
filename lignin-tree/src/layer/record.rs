@@ -76,7 +76,8 @@ pub struct Root {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostedRoot {
     /// No entry states it: the root is the one that the pages under the
-    /// layer have for the Merk.
+    /// layer have for the Merk, and for a Merk that they do not have it
+    /// is found by its key.
     Pages,
     /// The Merk has no node.
     Empty,

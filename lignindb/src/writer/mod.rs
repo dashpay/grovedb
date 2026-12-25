@@ -20,12 +20,14 @@ mod fault;
 mod read;
 mod session;
 mod set;
+mod stands;
 #[cfg(test)]
 mod tests;
 mod txn;
 
 pub use base::Base;
 pub use error::WriterError;
-pub use read::{Pages, Read};
+pub use read::{Flat, Pages, Read};
 pub use session::{Counts, Session, View};
+pub use stands::{Name, PagesEntry};
 pub use txn::{Applied, Committed, Kept, Staged, Txn};

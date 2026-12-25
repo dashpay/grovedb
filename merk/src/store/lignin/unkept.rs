@@ -26,7 +26,7 @@ use lignin_tree::{
 };
 use lignindb::{
     txn::{Subtree, TxnError, Unit},
-    writer::{Base, Kept, Pages as WriterPages, Read, Staged, Txn, WriterError},
+    writer::{Base, Flat, Kept, Pages as WriterPages, PagesEntry, Read, Staged, Txn, WriterError},
 };
 
 use super::{
@@ -134,6 +134,11 @@ impl Base for Pages<'_, '_> {
         };
         let record = Access::record(self.0, keyspace, unit.subtree.as_bytes(), key);
         record.map_err(|error| error.to_string())
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
+        let entry = self.0.entered(subtree.as_bytes());
+        entry.map_err(|error| error.to_string())
     }
 }
 
@@ -276,6 +281,10 @@ impl WriterPages for Under<'_, '_> {
         self.0.root_at(subtree.as_bytes(), key)
     }
 
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, Error> {
+        self.0.entered(subtree.as_bytes())
+    }
+
     fn handle(&self, node: &StoredNode) -> Option<NodeHandle> {
         node.location.map(Location::handle)
     }
@@ -377,9 +386,9 @@ impl Access for LigninUnkept<'_> {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, Error> {
         let unit = Unit::new(column(keyspace), Subtree::new(*subtree));
-        match self.txn.flat(unit, key) {
-            Some(held) => Ok(held.map(|value| value.to_vec())),
-            None => Access::record(&self.base, keyspace, subtree, key),
+        match self.txn.flat(&Under(&self.base), unit, key)? {
+            Flat::Held(held) => Ok(held.map(|value| value.to_vec())),
+            Flat::Pages(prefix) => Access::record(&self.base, keyspace, prefix.as_bytes(), key),
         }
     }
 

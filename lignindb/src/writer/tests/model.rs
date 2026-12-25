@@ -41,7 +41,7 @@ use crate::{
     },
     writer::{
         fault::{plant, Fault},
-        Base, Committed, Kept, Pages, Read, Session, Staged, Txn, WriterError,
+        Base, Committed, Flat, Kept, Pages, PagesEntry, Read, Session, Staged, Txn, WriterError,
     },
 };
 
@@ -242,6 +242,31 @@ impl Base for World {
     fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
         Ok(self.records.flat.get(&(unit, key.to_vec())).cloned())
     }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
+        Ok(Self::entered(subtree))
+    }
+}
+
+impl World {
+    /// What the pages hold of a subtree: both Merks are entered, `Y`
+    /// below `X` under the node that hosts it.
+    fn entered(subtree: Subtree) -> Option<PagesEntry> {
+        let m = M::BOTH.into_iter().find(|m| m.subtree() == subtree)?;
+        Some(PagesEntry {
+            id: m as u64 + 1,
+            above: match m {
+                M::X => Vec::new(),
+                M::Y => vec![M::X as u64 + 1],
+            },
+            tree_type: vec![0],
+            host: m.host().map(|(subtree, key)| crate::txn::HostName {
+                subtree,
+                key: key.into(),
+                position: 0,
+            }),
+        })
+    }
 }
 
 impl Pages for World {
@@ -267,6 +292,10 @@ impl Pages for World {
             record.brought.keep(Arc::from(value.as_slice()));
         }
         Ok(record)
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
+        Ok(Self::entered(subtree))
     }
 
     fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
@@ -374,9 +403,12 @@ fn show(
 
 /// The flat record under `key` of `unit` as `txn` reads it.
 fn flat_of(txn: &Txn<'_>, world: &World, unit: Unit, key: &[u8]) -> Option<Vec<u8>> {
-    match txn.flat(unit, key) {
-        Some(held) => held.map(|value| value.to_vec()),
-        None => world.records.flat.get(&(unit, key.to_vec())).cloned(),
+    match txn.flat(world, unit, key).expect("a flat record is read") {
+        Flat::Held(held) => held.map(|value| value.to_vec()),
+        Flat::Pages(prefix) => {
+            let unit = Unit::new(unit.column, prefix);
+            world.records.flat.get(&(unit, key.to_vec())).cloned()
+        }
     }
 }
 
