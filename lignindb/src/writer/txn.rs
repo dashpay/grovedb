@@ -233,15 +233,15 @@ impl State {
     /// that read the version `version`, each with the write that is its
     /// newest of the key from here on. The keys of one unit come
     /// together, so a unit is looked for once.
-    fn date(&mut self, keys: &[(Unit, Key, Held)], version: u64) {
+    fn date(&mut self, keys: &[(Unit, Key, Held, bool)], version: u64) {
         let marked = self.marked();
         let mut at = 0;
         while at < keys.len() {
             let unit = keys[at].0;
-            let same = |(other, ..): &&(Unit, Key, Held)| *other == unit;
+            let same = |(other, ..): &&(Unit, Key, Held, bool)| *other == unit;
             let run = keys[at..].iter().take_while(same).count();
             let dated = self.keys.entry(unit).or_default();
-            for (_, key, newest) in &keys[at..at + run] {
+            for (_, key, newest, as_before) in &keys[at..at + run] {
                 match dated.entry(key.clone()) {
                     btree_map::Entry::Vacant(vacant) => {
                         vacant.insert(Dated {
@@ -257,6 +257,14 @@ impl State {
                     // A key that was written before keeps its first
                     // date (`transactions.md` WT5).
                     btree_map::Entry::Occupied(mut held) => {
+                        let mut newest = *newest;
+                        // A value that is kept is the transaction's own
+                        // where the write before stated it.
+                        if let (true, Held::Node { stated, .. }) = (*as_before, &mut newest) {
+                            let before = held.get().newest;
+                            *stated = matches!(before, Held::Node { stated: true, .. });
+                        }
+                        let newest = &newest;
                         let before = std::mem::replace(&mut held.get_mut().newest, *newest);
                         if marked && before != *newest {
                             self.undo.push(Undo::Held(unit, key.clone(), before));
@@ -344,8 +352,10 @@ struct Planned {
     removed: Vec<(Generation, Identity, Key, Option<NodeHandle>)>,
     /// The nodes that are put: each with whether it is noted.
     put: Vec<(Generation, Identity, Entry, bool)>,
-    /// The record keys that are written, each with the write.
-    dated: Vec<(Unit, Key, Held)>,
+    /// The record keys that are written, each with the write, and with
+    /// whether the write keeps a value as the key's newest write had
+    /// it: stated by the transaction, or not.
+    dated: Vec<(Unit, Key, Held, bool)>,
     /// The record keys whose kept value is taken to be met.
     taken: Vec<(Unit, Key)>,
     /// The places that no longer hold.
@@ -369,8 +379,9 @@ struct Told<'a> {
 /// A written node as the application lays it.
 struct Laid {
     record: Record,
-    /// Whether the node's value is one the transaction stated itself.
-    stated: bool,
+    /// Whether the node's value is one the transaction stated itself:
+    /// `None` for a value that is kept as the key's newest write had it.
+    stated: Option<bool>,
     /// Whether the node keeps a value of the committed state that a
     /// commit wrote since its read, or whose read cannot be dated: the
     /// write is taken to be met (CF2a).
@@ -680,7 +691,7 @@ impl<'s> Txn<'s> {
                 && !Self::has_flat(&state, base, unit, key)?;
             state.put_flat(unit, key, value);
             if !undated {
-                state.date(&[(unit, Key::new(key), Held::Flat)], version);
+                state.date(&[(unit, Key::new(key), Held::Flat, false)], version);
             }
         }
         if !planted(Fault::ApplicationKeepsStamp) {
@@ -864,7 +875,9 @@ impl<'s> Txn<'s> {
             // A removal of a key that has no node is a write of the key
             // all the same (ST5).
             if has_node || !planted(Fault::RemovalOfNothingUndated) {
-                planned.dated.push((unit, Key::new(key), Held::Removed));
+                planned
+                    .dated
+                    .push((unit, Key::new(key), Held::Removed, false));
             }
         }
         let mut no_value: Option<bool> = None;
@@ -914,8 +927,9 @@ impl<'s> Txn<'s> {
                 Key::new(node.key),
                 Held::Node {
                     identity: *identity,
-                    stated,
+                    stated: stated.unwrap_or(false),
                 },
+                stated.is_none(),
             ));
             let handle = match cell {
                 Some(cell) => cell,
@@ -1061,25 +1075,37 @@ impl<'s> Txn<'s> {
             (value, bytes.len() as u32, cell, Brought::default())
         };
         let unit = Unit::data(subtree);
-        let own = state.newest(unit, node.key);
         // The value the key has is one the transaction stated where its
         // newest write of the key says so.
-        let was_stated = matches!(own, Some(Held::Node { stated: true, .. }));
+        let own = || state.newest(unit, node.key);
+        let stated_by = |own: Option<Held>| matches!(own, Some(Held::Node { stated: true, .. }));
         let mut taken = false;
         let ((value, value_len, cell, brought), stated) = match (node.value, old.record()) {
+            // The batch is applied as its handle read: the node keeps
+            // the value it has, which the handle read at this version.
+            (ValuePut::Keep, old) if told.as_read => {
+                let Some(old) = old else {
+                    return Err(Stop::NoValue { by_others: false });
+                };
+                // A keep of a value of the committed state names the
+                // read it is of.
+                if node.at.is_none() && !stated_by(own()) {
+                    return Err(WriterError::Batch(BatchError::NoRead { subtree }).into());
+                }
+                (keeps(old), None)
+            }
             (ValuePut::Keep, old) => {
-                // Where the batch is applied by key, the value is the one
-                // its handle held, whatever the key has now.
-                let held = match told.as_read || planted(Fault::KeepTakesWhatIsThere) {
+                let own = own();
+                let was_stated = stated_by(own);
+                // The batch is applied by key: the value is the one its
+                // handle held, whatever the key has now.
+                let held = match planted(Fault::KeepTakesWhatIsThere) {
                     true => None,
                     false => (told.kept)(subtree, node.key),
                 };
                 // The date of the value's read (CF2a): its own where
                 // the handle said one, else that of the batch's stamp.
-                let read = match told.as_read {
-                    true => Some(told.now),
-                    false => told.read.and(held.and_then(|held| held.read).or(told.read)),
-                };
+                let read = told.read.and(held.and_then(|held| held.read).or(told.read));
                 let written_since =
                     |read: u64| (self.session).written_since(unit, node.key, read, told.now);
                 let Some(old) = old else {
@@ -1109,15 +1135,15 @@ impl<'s> Txn<'s> {
                     Some(held) if !holds(old, held.bytes)? => states(held.bytes, Some(old)),
                     Some(_) | None => keeps(old),
                 };
-                (value, was_stated)
+                (value, Some(was_stated))
             }
             (ValuePut::Value(bytes), Some(old)) if holds(old, bytes)? => {
                 Counts::add(&counts.same);
-                (keeps(old), true)
+                (keeps(old), Some(true))
             }
             (ValuePut::Value(bytes), old) => {
                 Counts::add(&counts.stated);
-                (states(bytes, old), true)
+                (states(bytes, old), Some(true))
             }
         };
         let record = Record {
