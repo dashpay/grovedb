@@ -309,6 +309,34 @@ pub use self::{
     node::{InlineBytes, StagedFeature, StagedKey, StagedLink, StagedNode},
     resolved::{Outcome, Resolved, Written},
 };
+
+/// The calls of an operation that their caller held back, made on the
+/// batch as that operation ([`StagedBatch::as_operation`]).
+pub struct Earlier<'a, C> {
+    staged: &'a mut Staged<C>,
+}
+
+impl<C> Earlier<'_, C> {
+    /// As [`StagedBatch::put_node`].
+    pub fn put_node(&mut self, subtree: Subtree, node: &NodePut<'_>, tag: C) {
+        self.staged.put_node(subtree, node, tag);
+    }
+
+    /// As [`StagedBatch::delete_node`].
+    pub fn delete_node(&mut self, subtree: Subtree, key: &[u8], tag: C) {
+        self.staged.delete(Unit::data(subtree), key, true, tag);
+    }
+
+    /// As [`StagedBatch::set_root`].
+    pub fn set_root(&mut self, subtree: Subtree, root: Option<&[u8]>) {
+        self.staged.set_root(subtree, root);
+    }
+
+    /// As [`StagedBatch::host`].
+    pub fn host(&mut self, subtree: Subtree, key: &[u8], hosted: &[Subtree]) {
+        self.staged.host(subtree, key, hosted);
+    }
+}
 use crate::txn::{Applied, BatchError, NodePut, Scope, Subtree, TxnError, Unit};
 
 /// The writes of one or more operations across subtrees, staged until
@@ -373,6 +401,35 @@ impl<C> StagedBatch<C> {
     /// what is staged so far is the outcome of earlier operations.
     pub fn next_operation(&self) {
         self.staged().next_operation();
+    }
+
+    /// The operation the batch is in, counted from its first: what
+    /// [`Self::next_operation`] raises.
+    pub fn operation(&self) -> u64 {
+        self.staged().operation()
+    }
+
+    /// Makes calls on the batch as the operation `operation`: the one the
+    /// batch is in, or an earlier one. It is for a caller that held the
+    /// calls of that operation back and makes them now, in the order it
+    /// was given them. They come to what they would have come to at their
+    /// time where the batch was told nothing since that they could meet:
+    /// no put or delete of a node of their Merks, no statement of the
+    /// elements they name or of a subtree, and no merge. The batch is in
+    /// its own operation again afterwards, and nothing else is staged
+    /// into it meanwhile.
+    pub fn as_operation<R>(
+        &self,
+        operation: u64,
+        calls: impl FnOnce(&mut Earlier<'_, C>) -> R,
+    ) -> R {
+        let mut staged = self.staged();
+        let own = staged.set_operation(operation);
+        let made = calls(&mut Earlier {
+            staged: &mut staged,
+        });
+        staged.set_operation(own);
+        made
     }
 
     /// Moves everything staged into a new batch and leaves this one empty,
