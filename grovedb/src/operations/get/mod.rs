@@ -325,22 +325,40 @@ impl<E: Engine> GroveDb<E> {
         &'db self,
         path: SubtreePath<B>,
         max_hop: Option<u8>,
-        mut visited: HashSet<Vec<Vec<u8>>>,
+        visited: HashSet<Vec<Vec<u8>>>,
         allow_cache: bool,
         transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<Element, Error> {
-        let mut cost = OperationCost::default();
         let tx = TxRef::for_read(&self.db, transaction);
         let transaction = Some(tx.as_ref());
+
+        // TODO, still have to do because of references handling
+        Self::follow_chain(path.to_vec(), max_hop, visited, |path, key| {
+            self.get_raw_caching_optional(path.into(), key, allow_cache, transaction, grove_version)
+        })
+    }
+
+    /// The walk of [`Self::follow_reference_with_max_hop_visiting`] from
+    /// the qualified path `current_path`, over `fetch`: the read of the
+    /// element under a key of the subtree at a path, as
+    /// [`Self::get_raw_caching_optional`] answers it. The rules of a
+    /// chain are here and nowhere else: the budget of hops with the cap
+    /// of each bidirectional edge, the paths visited, the errors of a
+    /// broken chain, and the end of the chain in its logical form.
+    pub(crate) fn follow_chain(
+        mut current_path: Vec<Vec<u8>>,
+        max_hop: Option<u8>,
+        mut visited: HashSet<Vec<Vec<u8>>>,
+        mut fetch: impl FnMut(&[Vec<u8>], &[u8]) -> CostResult<Element, Error>,
+    ) -> CostResult<Element, Error> {
+        let mut cost = OperationCost::default();
 
         let mut hops_left = max_hop
             .map(|m| m as usize)
             .unwrap_or(MAX_REFERENCE_HOPS)
             .min(MAX_REFERENCE_HOPS);
         let mut current_element;
-        // TODO, still have to do because of references handling
-        let mut current_path = path.to_vec();
 
         while hops_left > 0 {
             if visited.contains(&current_path) {
@@ -349,14 +367,7 @@ impl<E: Engine> GroveDb<E> {
             if let Some((key, path_slice)) = current_path.split_last() {
                 current_element = cost_return_on_error!(
                     &mut cost,
-                    self.get_raw_caching_optional(
-                        path_slice.into(),
-                        key,
-                        allow_cache,
-                        transaction,
-                        grove_version
-                    )
-                    .map_err(|e| match e {
+                    fetch(path_slice, key).map_err(|e| match e {
                         Error::PathParentLayerNotFound(p) => {
                             Error::CorruptedReferencePathParentLayerNotFound(p)
                         }
@@ -372,7 +383,6 @@ impl<E: Engine> GroveDb<E> {
             } else {
                 return Err(Error::CorruptedPath("empty path".to_string())).wrap_with_cost(cost);
             }
-            visited.insert(current_path.clone());
             // Look through `NonCounted` so a chain that hops via a wrapped
             // reference is followed instead of being returned as a value.
             // `ReferenceWithSumItem` is also followed — the carried sum is
@@ -402,19 +412,25 @@ impl<E: Engine> GroveDb<E> {
                     if let Some(edge_budget) = edge_budget {
                         hops_left = hops_left.min(edge_budget as usize + 1);
                     }
-                    current_path = cost_return_on_error_into!(
+                    let next_path = cost_return_on_error_into!(
                         &mut cost,
                         path_from_reference_qualified_path_type(reference_path, &current_path)
                             .wrap_with_cost(OperationCost::default())
-                    )
+                    );
+                    // The path that was just read is visited once the
+                    // chain goes on from it: the end of a chain is checked
+                    // against no later path.
+                    visited.insert(std::mem::replace(&mut current_path, next_path));
                 }
                 None => {
                     // The referrer list is internal bookkeeping; reads return
                     // the logical (stripped) form, matching what proofs carry
                     // and what forward references commit to. For every other
                     // element this is the stored element unchanged.
-                    return Ok(current_element.stripped_of_backward_references())
-                        .wrap_with_cost(cost);
+                    if let Some(referrers) = current_element.backward_references_mut() {
+                        referrers.clear();
+                    }
+                    return Ok(current_element).wrap_with_cost(cost);
                 }
             }
             hops_left -= 1;
