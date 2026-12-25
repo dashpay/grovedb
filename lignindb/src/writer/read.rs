@@ -24,7 +24,7 @@ use super::{
     fault::{planted, Fault},
     session::Counts,
     stands::PagesEntry,
-    txn::{Reading, Txn, Under},
+    txn::{Reading, Txn},
 };
 use crate::txn::Subtree;
 
@@ -127,7 +127,8 @@ impl Txn<'_> {
         let Reading {
             version,
             wrote,
-            under,
+            entered,
+            pages: prefix,
             places,
             moved,
         } = self.reading(pages, subtree, asked, key)?;
@@ -141,9 +142,9 @@ impl Txn<'_> {
         // Nothing is entered under the prefix for this transaction: no
         // record is read there, whatever the pages hold and whatever it
         // wrote there itself (`transactions.md` CV9).
-        let Some(under) = under else {
+        if !entered {
             return found(Read::None);
-        };
+        }
         match wrote {
             Some(None) => return found(Read::None),
             Some(Some(identity)) => {
@@ -162,13 +163,13 @@ impl Txn<'_> {
         // found by its key.
         let hint = hint.filter(|_| places);
         if let Some(hint) = hint
-            && let Some(read) = self.by_handle(pages, &under, key, hint, with_value)?
+            && let Some(read) = self.by_handle(pages, prefix, key, hint, with_value)?
         {
             return found(read);
         }
         if places
             && let Some(placed) = self.placed(subtree, key)
-            && let Some(read) = self.by_handle(pages, &under, key, placed, with_value)?
+            && let Some(read) = self.by_handle(pages, prefix, key, placed, with_value)?
         {
             return found(read);
         }
@@ -177,7 +178,7 @@ impl Txn<'_> {
         // Merk's entry there: what the transaction holds of that node
         // answers with no search. It is asked only of a Merk that the
         // pages have and that stands.
-        let root = match (hint, under.pages) {
+        let root = match (hint, prefix) {
             (None, Some(prefix)) => pages.root_at(prefix, key)?,
             (Some(_), _) | (None, None) => None,
         };
@@ -216,7 +217,7 @@ impl Txn<'_> {
                 Some(_) => {}
                 None => {
                     if let Some(at) = root.hint
-                        && let Some(read) = self.by_handle(pages, &under, key, at, with_value)?
+                        && let Some(read) = self.by_handle(pages, prefix, key, at, with_value)?
                     {
                         Counts::add(&counts.roots_by_host);
                         return found(read);
@@ -230,7 +231,7 @@ impl Txn<'_> {
             (None, Some(_)) => &counts.by_key_root,
             (None, None) => &counts.by_key_unplaced,
         });
-        match self.noted_under(&under, key) {
+        match self.noted_under(subtree, key)? {
             Some(None) => return found(Read::None),
             Some(Some(identity)) => {
                 let Some(Entry::Record(record) | Entry::Hashes(record)) =
@@ -248,7 +249,7 @@ impl Txn<'_> {
         }
         // The pages have the node under the key, or nobody has: what the
         // transaction holds of that node stands before the page.
-        let Some(prefix) = under.pages else {
+        let Some(prefix) = prefix else {
             return found(Read::None);
         };
         let Some(node) = pages.node(prefix, key, None, with_value)? else {
@@ -281,7 +282,7 @@ impl Txn<'_> {
     fn by_handle<P: Pages>(
         &self,
         pages: &P,
-        under: &Under,
+        prefix: Option<Subtree>,
         key: &[u8],
         at: NodeHandle,
         with_value: bool,
@@ -299,7 +300,7 @@ impl Txn<'_> {
             None if at.has_no_cell() => Ok(None),
             None => {
                 // A cell is read only of a Merk that the pages have.
-                let Some(prefix) = under.pages else {
+                let Some(prefix) = prefix else {
                     return Ok(None);
                 };
                 Counts::add(&counts.misses);

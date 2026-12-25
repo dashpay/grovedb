@@ -1,6 +1,7 @@
 //! A transaction of the writer.
 
 use std::{
+    cell::{Cell, RefCell},
     collections::{btree_map, BTreeMap, BTreeSet, HashMap},
     sync::{atomic::Ordering, Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -20,7 +21,7 @@ use super::{
     read::{Flat, Pages},
     session::{flat_key, Counts, FlatPart, Session, View},
     set::{self, Dated, Held, Keys, Wrote, WroteUnder},
-    stands::{Entered, Name, Own, OwnUnder, Standing, Stood, Took},
+    stands::{Entered, Name, Own, OwnUnder, PagesEntry, Standing, Stood, Took},
 };
 use crate::savepoint::SavepointError;
 use crate::scope::table::{Lineage, Refused, ScopeId, Scopes, Who};
@@ -158,8 +159,9 @@ enum Undo {
     Took(u64),
     /// What it held as the root of a Merk before.
     Root(Generation, Option<Option<Key>>),
-    /// A subtree that it found not entered under a node.
-    Look(Subtree, Subtree, Key),
+    /// A subtree that it found not entered under a node. It is kept
+    /// outside the entry, which stays as small as the others make it.
+    Look(Box<(Subtree, Subtree, Key)>),
     /// It kept under the second Merk what it kept under the first.
     Renoted(Generation, Generation),
     /// What it had stated anew of a subtree before.
@@ -193,9 +195,12 @@ pub(super) struct Reading {
     /// the key: the identity of its node, or `Some(None)` where it
     /// removed the key.
     pub(super) wrote: Option<Option<Identity>>,
-    /// How the transaction reads under the prefix, or `None` where
-    /// nothing is entered there.
-    pub(super) under: Option<Under>,
+    /// Whether a subtree is entered under the prefix for the
+    /// transaction.
+    pub(super) entered: bool,
+    /// The prefix under which the pages have the nodes of the Merk that
+    /// stands there, where they have them.
+    pub(super) pages: Option<Subtree>,
     /// Whether a place that a caller kept names a node of the Merk that
     /// stands: no Merk was left, as this transaction has them.
     pub(super) places: bool,
@@ -266,6 +271,15 @@ pub(super) struct State {
     count: u64,
     /// How many entries `took` has had.
     taken: u64,
+    /// What the session says of the Merk that the pages have under a
+    /// prefix, as far as this transaction asked: its generation, and
+    /// whether the pages hold a subtree there, once that was asked.
+    /// Both are the session's for good, so a read and a write under a
+    /// prefix that was asked before take no lock of the session and
+    /// hash nothing.
+    known: RefCell<BTreeMap<Subtree, (Generation, Option<bool>)>>,
+    /// The same of the prefix that was asked last.
+    last: Cell<Option<(Subtree, Generation, Option<bool>)>>,
     /// The Merks, by the generations the transaction writes them
     /// under, that may hold a record which their tree does not reach:
     /// the transaction applied a batch to each by key, or one that was
@@ -430,6 +444,57 @@ impl State {
         }
     }
 
+    /// The generation that the session gives the Merk of the pages
+    /// under `subtree`.
+    fn generation(&self, session: &Session, subtree: Subtree) -> Result<Generation, WriterError> {
+        if let Some((last, generation, _)) = self.last.get()
+            && last == subtree
+        {
+            return Ok(generation);
+        }
+        let mut known = self.known.borrow_mut();
+        let held = match known.get(&subtree) {
+            Some(held) => *held,
+            None => {
+                let held = (session.generation(subtree)?, None);
+                known.insert(subtree, held);
+                held
+            }
+        };
+        self.last.set(Some((subtree, held.0, held.1)));
+        Ok(held.0)
+    }
+
+    /// The generation that the session gives the Merk of the pages
+    /// under `subtree`, and whether the pages hold a subtree there:
+    /// asked through `read` once in a session.
+    fn in_pages(
+        &self,
+        session: &Session,
+        subtree: Subtree,
+        read: impl FnOnce() -> Result<Option<PagesEntry>, WriterError>,
+    ) -> Result<(Generation, bool), WriterError> {
+        if let Some((last, generation, Some(entered))) = self.last.get()
+            && last == subtree
+        {
+            return Ok((generation, entered));
+        }
+        let mut known = self.known.borrow_mut();
+        if let Some((generation, Some(entered))) = known.get(&subtree).copied() {
+            self.last.set(Some((subtree, generation, Some(entered))));
+            return Ok((generation, entered));
+        }
+        let pages = session.of_pages(subtree, read)?;
+        let generation = match &pages {
+            Some(pages) => pages.generation,
+            None => session.generation(subtree)?,
+        };
+        let entered = pages.is_some();
+        known.insert(subtree, (generation, Some(entered)));
+        self.last.set(Some((subtree, generation, Some(entered))));
+        Ok((generation, entered))
+    }
+
     /// Whether the transaction and its view hold nothing of the
     /// subtrees: every prefix then has the Merk that the pages have
     /// there, and nothing is asked.
@@ -585,7 +650,7 @@ impl State {
     /// the transaction and its view hold nothing of the subtrees.
     fn under(&self, session: &Session, subtree: Subtree) -> Result<Option<Under>, WriterError> {
         if self.quiet() {
-            let generation = session.generation(subtree)?;
+            let generation = self.generation(session, subtree)?;
             return Ok(Some(Under {
                 own: generation,
                 committed: Some(generation),
@@ -929,7 +994,8 @@ impl State {
     fn look(&mut self, subtree: Subtree, host: Subtree, key: &[u8]) {
         self.looks.push((subtree, host, Key::new(key)));
         if self.marked() {
-            self.undo.push(Undo::Look(subtree, host, Key::new(key)));
+            let found = (subtree, host, Key::new(key));
+            self.undo.push(Undo::Look(Box::new(found)));
         }
     }
 
@@ -1151,9 +1217,8 @@ impl State {
                 }
                 // The writes of two write scopes come in any order:
                 // each takes back its own.
-                Some(Undo::Look(subtree, host, key)) => {
-                    let found = (subtree, host, key);
-                    if let Some(at) = self.looks.iter().rposition(|look| *look == found) {
+                Some(Undo::Look(found)) => {
+                    if let Some(at) = self.looks.iter().rposition(|look| *look == *found) {
                         self.looks.remove(at);
                     }
                 }
@@ -1944,12 +2009,22 @@ impl<'s> Txn<'s> {
         })
     }
 
-    /// What the transaction reads of `key` outside the pages, under the
-    /// prefix that it reads and writes as `under` says ([`Self::noted`]).
-    pub(super) fn noted_under(&self, under: &Under, key: &[u8]) -> Option<Option<Identity>> {
+    /// What the transaction reads of `key` outside the pages, in the
+    /// Merk that stands under `subtree` for it ([`Self::noted`]). A
+    /// read asks for the generations of that Merk here, and nowhere
+    /// before: a node that a handle or a place names is read by its
+    /// identity.
+    pub(super) fn noted_under(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<Option<Option<Identity>>, WriterError> {
         let mut state = self.lock();
         self.begin(&mut state);
-        Self::noted_in(&state, under, key)
+        Ok(match state.under(self.session, subtree)? {
+            Some(under) => Self::noted_in(&state, &under, key),
+            None => Some(None),
+        })
     }
 
     /// Keeps `record` as what the pages have of the node `identity`, which
@@ -2000,7 +2075,15 @@ impl<'s> Txn<'s> {
                 (self.session).of_pages(asked, || pages.entry(asked))?;
             }
         }
-        let under = state.under(self.session, subtree)?;
+        // While nothing was entered, taken out or left, the Merk under
+        // the prefix is the one the pages have there.
+        let (entered, prefix) = match state.quiet() {
+            true => (true, Some(subtree)),
+            false => match state.under(self.session, subtree)? {
+                Some(under) => (true, under.pages),
+                None => (false, None),
+            },
+        };
         let places = state.subtrees.gone.is_empty() && state.view.subtrees.gone.is_empty();
         let wrote = match state.met == 0 || planted(Fault::MetReadsByIdentity) {
             true => None,
@@ -2014,7 +2097,8 @@ impl<'s> Txn<'s> {
         Ok(Reading {
             version,
             wrote,
-            under,
+            entered,
+            pages: prefix,
             places,
             moved,
         })
@@ -2915,14 +2999,19 @@ impl<'s> Txn<'s> {
         told: &Told<'_, '_>,
     ) -> Result<Under, WriterError> {
         let asked = || base.entry(subtree).map_err(WriterError::Base);
-        let pages = self.session.of_pages(subtree, asked)?;
         let under = match state.quiet() {
-            true => pages.map(|pages| Under {
-                own: pages.generation,
-                committed: Some(pages.generation),
-                pages: Some(subtree),
-            }),
-            false => state.under(self.session, subtree)?,
+            true => {
+                let (generation, entered) = state.in_pages(self.session, subtree, asked)?;
+                entered.then_some(Under {
+                    own: generation,
+                    committed: Some(generation),
+                    pages: Some(subtree),
+                })
+            }
+            false => {
+                self.session.of_pages(subtree, asked)?;
+                state.under(self.session, subtree)?
+            }
         };
         under.ok_or_else(|| {
             let staged = told.stamp.filter(|(count, _)| *count >= told.since);
@@ -3253,7 +3342,8 @@ impl<'s> Txn<'s> {
     }
 
     /// Whether the newest write of `key` under `subtree` by the
-    /// transaction is the node `identity`.
+    /// transaction is the node `identity`. It is asked of a transaction
+    /// that a commit has met: any other holds a node under one key.
     fn wrote_as(state: &State, subtree: Subtree, key: &[u8], identity: Identity) -> bool {
         let newest = state.newest(Unit::data(subtree), key);
         matches!(newest, Some(Held::Node { identity: own, .. }) if own == identity)
@@ -3355,7 +3445,7 @@ impl<'s> Txn<'s> {
             let hinted = match named.transpose()?.flatten() {
                 Some(identity) => {
                     let pages = under.pages;
-                    let own = Self::wrote_as(state, subtree, node.key, identity);
+                    let own = state.met > 0 && Self::wrote_as(state, subtree, node.key, identity);
                     let old =
                         self.old(state, base, pages, node.key, identity, node.at, None, own)?;
                     old.map(|old| (identity, old))
@@ -3379,7 +3469,8 @@ impl<'s> Txn<'s> {
                 None => match self.by_key(state, base, &under, subtree, node.key)? {
                     Some((identity, page)) => {
                         let pages = under.pages;
-                        let own = Self::wrote_as(state, subtree, node.key, identity);
+                        let own =
+                            state.met > 0 && Self::wrote_as(state, subtree, node.key, identity);
                         let old =
                             self.old(state, base, pages, node.key, identity, None, page, own)?;
                         (identity, old.unwrap_or(Old::None))
@@ -3415,7 +3506,7 @@ impl<'s> Txn<'s> {
             let named = placed.map(|at| self.session.identity_at(at));
             let placed = match named.transpose()?.flatten() {
                 Some(identity) => {
-                    let own = Self::wrote_as(state, subtree, key, identity);
+                    let own = state.met > 0 && Self::wrote_as(state, subtree, key, identity);
                     let old =
                         self.old(state, base, under.pages, key, identity, placed, None, own)?;
                     old.map(|_| (identity, None))
@@ -4331,5 +4422,20 @@ impl<'s> Txn<'s> {
     /// back.
     pub fn is_poisoned(&self) -> bool {
         self.lock().poisoned
+    }
+}
+
+#[cfg(test)]
+mod sizes {
+    use super::Undo;
+
+    /// Every write of a transaction with a mark open pushes an entry of
+    /// its undo list: an entry that grows moves the list into another
+    /// size class of the allocator, which a transition pays for.
+    #[test]
+    fn an_entry_of_an_undo_list_is_no_larger_than_its_largest_common_variant() {
+        let size = std::mem::size_of::<Undo>();
+        println!("an entry of an undo list: {size} bytes");
+        assert!(size <= 96, "{size} bytes");
     }
 }
