@@ -121,6 +121,7 @@ fn prepare(node: &TreeNode, change: NodeChange, holds: bool) -> Result<(NodeWrit
                 _ => None,
             },
             read_at: None,
+            made: false,
         },
         record_len,
     ))
@@ -515,6 +516,7 @@ impl NodeChangeSet for LigninChangeSet {
             None => (None, None),
         };
         let cost = MODEL.complete_new_key_cost(cost, stored_key_len(key));
+        node.made = cost.as_ref().is_some_and(|cost| cost.new_node);
         let sizes = match &mut self.immediate {
             Some(charge) => {
                 charge
@@ -1484,6 +1486,10 @@ pub struct LigninSettled {
     /// Why the resolved batch refused the change sets that were kept
     /// beside it, where they were put into it ([`Self::unlay`]).
     refused: Option<lignindb::txn::BatchError>,
+    /// Whether the nodes of the batch went through the engine's batch,
+    /// which keeps one outcome a key of what may be several change sets
+    /// of a Merk.
+    unlaid: bool,
     written: BTreeMap<Prefix, LigninSubtree>,
     moves: Vec<(Prefix, Prefix)>,
     absent: Vec<(Prefix, Prefix)>,
@@ -1755,6 +1761,15 @@ impl BatchPart for LigninSettled {
         }
     }
 
+    fn made(&self, subtree: &Prefix, key: &[u8]) -> bool {
+        let node = laid_of(&self.laid, subtree).and_then(|laid| laid.node(key));
+        node.is_some_and(|node| node.made)
+    }
+
+    fn tight(&self) -> bool {
+        !self.unlaid
+    }
+
     fn with_batch(
         &self,
         run: &mut dyn FnMut(&Batch<'_>) -> Result<Written, Error>,
@@ -1989,6 +2004,7 @@ impl LigninSettled {
             resolved,
             laid,
             refused: None,
+            unlaid: marks.unlaid,
             written,
             moves: marks.moves,
             absent: marks.absent,
@@ -2210,6 +2226,7 @@ impl LigninSettled {
         if self.laid.is_empty() {
             return;
         }
+        self.unlaid = true;
         let laid = std::mem::take(&mut self.laid);
         let held = &mut self.held;
         let staged = self.resolved.stage_more(|batch| {

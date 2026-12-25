@@ -57,6 +57,19 @@ pub struct Staged<'a> {
     /// What the handle of a staged put that keeps the value of the node
     /// under a key of a Merk held of that value.
     pub kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
+    /// Whether the handle that staged the put of the node under a key of
+    /// a Merk made the node: its Merk had no node under the key as the
+    /// handle read it. Such a put takes a new identity and nothing is
+    /// looked up for it, where the transaction is as the handle read it,
+    /// the batch is tight, and every application of the session before
+    /// it was made as its handles read and tight: only then is a key
+    /// that a handle does not find in its Merk a key with no node.
+    pub made: &'a dyn Fn(Subtree, &[u8]) -> bool,
+    /// Whether the nodes of each Merk of the batch are one change set of
+    /// one handle, as that handle's Merk made it. A batch that is not,
+    /// or that is applied by key, can leave a record under a key that
+    /// the tree of its Merk does not reach.
+    pub tight: bool,
 }
 
 /// The value of a node as the handle held it that staged a put which
@@ -85,18 +98,27 @@ fn no_value(_: Subtree, _: &[u8]) -> Option<Kept<'static>> {
     None
 }
 
+const fn not_made(_: Subtree, _: &[u8]) -> bool {
+    false
+}
+
 impl Staged<'static> {
     /// A batch of which nothing is told: it is applied by key.
     pub const UNTOLD: Self = Self {
         stamp: None,
         kept: &no_value,
+        made: &not_made,
+        tight: false,
     };
 
-    /// A batch whose handles all saw `stamp` and held no value.
+    /// A batch whose handles all saw `stamp` and held no value: each of
+    /// its Merks one change set of one handle.
     pub const fn at(stamp: (u64, u64)) -> Self {
         Self {
             stamp: Some(stamp),
             kept: &no_value,
+            made: &not_made,
+            tight: true,
         }
     }
 }
@@ -374,6 +396,11 @@ struct Told<'a> {
     /// Whether the transaction is as the handles of the batch read it.
     as_read: bool,
     kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
+    made: &'a dyn Fn(Subtree, &[u8]) -> bool,
+    /// Whether a node that its handle made is one that no key has: the
+    /// batch is tight and applied as its handles read, and so was every
+    /// application of the session before it.
+    made_is_new: bool,
     /// The stamp the batch tells for all its handles.
     stamp: Option<(u64, u64)>,
     /// The count of the transaction when it last ended: a stamp from
@@ -634,9 +661,20 @@ impl<'s> Txn<'s> {
             Counts::add(&self.session.counts().by_key_applications);
         }
         let since = state.since;
+        // An application by key, or of a batch that is not tight, can
+        // leave a record that the tree of its Merk does not reach: from
+        // then on a key that a handle does not find may have a node.
+        let tight = as_read && staged.tight;
+        let loose = match tight {
+            true => self.session.loose.load(Ordering::Relaxed),
+            false => self.session.loose.swap(true, Ordering::Relaxed),
+        };
         let told = Told {
             as_read,
             kept: staged.kept,
+            made: staged.made,
+            made_is_new: (tight && (!loose || planted(Fault::MadeWhateverCameBefore)))
+                || planted(Fault::MadeWhateverTheStamp),
             stamp: staged.stamp,
             since,
             now: state.view.version,
@@ -832,8 +870,17 @@ impl<'s> Txn<'s> {
                 }
                 None => None,
             };
+            // A node that its handle made is under a key that had no
+            // node as the handle read its Merk. While the transaction
+            // is as the handle read it the key has none now, and the
+            // node takes its identity with nothing looked up.
+            let made = node.at.is_none() && told.made_is_new && (told.made)(subtree, node.key);
             let found = match hinted {
                 Some(found) => found,
+                None if made => {
+                    let identity = self.session.source.take();
+                    (identity.ok_or(WriterError::NoIdentityLeft)?, Old::None)
+                }
                 None => match self.by_key(state, base, generation, subtree, node.key)? {
                     Some((identity, page)) => {
                         let old = self.old(state, base, subtree, node.key, identity, None, page)?;

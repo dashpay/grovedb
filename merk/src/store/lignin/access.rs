@@ -223,6 +223,10 @@ pub(super) struct NodeWrite {
     /// The version the handle first read the node at, where that is not
     /// the version of its stamp ([`Access::version`]).
     pub(super) read_at: Option<u64>,
+    /// Whether Merk says that the node is new to the Merk as its writer
+    /// has it (`KeyValueStorageCost::new_node`): it did not read the node
+    /// from the store and did not write it before.
+    pub(super) made: bool,
 }
 
 /// What a write does to the key of a Merk's root node.
@@ -632,6 +636,20 @@ pub(super) trait BatchPart {
     /// ([`KeptValue`]).
     fn kept(&self, subtree: &Prefix, key: &[u8]) -> Option<KeptValue<'_>> {
         self.held()?.value(subtree, key)
+    }
+
+    /// Whether the handle of the batch's put of the node under `key` of
+    /// `subtree` made the node ([`NodeWrite::made`]), where the batch
+    /// keeps that.
+    fn made(&self, _subtree: &Prefix, _key: &[u8]) -> bool {
+        false
+    }
+
+    /// Whether the nodes of each Merk of the batch are one change set of
+    /// one handle, as that handle's Merk made it: `false` where the
+    /// batch does not know.
+    fn tight(&self) -> bool {
+        false
     }
 }
 
@@ -1785,6 +1803,7 @@ fn as_it_is(reads: &impl Reads, subtree: Subtree, key: &[u8]) -> Result<Option<N
         hosted: None,
         held: None,
         read_at: None,
+        made: false,
     }))
 }
 

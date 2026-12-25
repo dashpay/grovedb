@@ -39,6 +39,14 @@ pub(super) enum Fault {
     NoChildLaid,
     /// A commit is not compared with what open transactions wrote.
     CommitsNotCompared,
+    /// A put of a node that its handle made takes a new identity with
+    /// no lookup under a changed stamp too, and in a batch that is not
+    /// tight.
+    MadeWhateverTheStamp,
+    /// A put of a node that its handle made takes a new identity with
+    /// no lookup also after an application that was made by key or was
+    /// not tight.
+    MadeWhateverCameBefore,
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
@@ -84,7 +92,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 14] = [
+    pub(super) const ALL: [Self; 16] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -99,5 +107,7 @@ impl Fault {
         Self::KeptValueUndated,
         Self::NoChildLaid,
         Self::CommitsNotCompared,
+        Self::MadeWhateverTheStamp,
+        Self::MadeWhateverCameBefore,
     ];
 }

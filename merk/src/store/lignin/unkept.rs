@@ -401,9 +401,12 @@ impl Access for LigninUnkept<'_> {
                 let (bytes, read, stamp) = part.kept(subtree.as_bytes(), key)?;
                 Some(Kept { bytes, read, stamp })
             };
+            let made = |subtree: Subtree, key: &[u8]| part.made(subtree.as_bytes(), key);
             let staged = Staged {
                 stamp: held.and_then(HeldBeside::stamp),
                 kept: &kept,
+                made: &made,
+                tight: part.tight(),
             };
             written.push(part.with_batch(&mut |batch| {
                 let applied = self.txn.apply(batch, &staged, &pages).map_err(fault)?;

@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, PoisonError, Weak,
     },
 };
@@ -137,6 +137,10 @@ pub struct Session {
     pub(super) source: Source,
     /// The first page number that no cell under the layer has.
     pages: u32,
+    /// Whether an application of the session was made by key, or of a
+    /// batch that is not tight: a Merk may hold a record that its tree
+    /// does not reach.
+    pub(super) loose: AtomicBool,
     generations: Mutex<HashMap<Subtree, Generation>>,
     published: Mutex<Published>,
     /// The version of the newest view.
@@ -170,6 +174,7 @@ impl Session {
         Ok(Self {
             source: Source::above(pages).ok_or(WriterError::BaseTooLarge)?,
             pages: pages.max(1),
+            loose: AtomicBool::new(false),
             generations: Mutex::default(),
             published: Mutex::new(Published {
                 view: Arc::default(),

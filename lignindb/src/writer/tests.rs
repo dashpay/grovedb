@@ -527,6 +527,53 @@ fn a_cell_of_a_page_that_the_session_was_not_made_over_is_refused() {
     assert!(apply(&txn, &pages, &[stated()], &[]).is_ok());
 }
 
+/// A put of a node that its handle made takes its identity with no read
+/// of the pages where the transaction is as the handle read it, and is
+/// looked for by its key where it is not.
+#[test]
+fn a_node_that_its_handle_made_is_looked_for_only_under_a_changed_stamp() {
+    let session = Session::over(2).unwrap();
+    let pages = Pages::default();
+    let txn = session.begin();
+    let reads = || *pages.reads.lock().unwrap();
+    let made = |stamp: (u64, u64), key: &'static [u8]| {
+        let nodes = [put(key, &[3; 32], ValuePut::Value(b"new"), None)];
+        let merk = MerkWrite {
+            subtree: X,
+            nodes: &nodes,
+            removed: &[],
+            root: RootPut::Keep,
+            anchored: false,
+            whole: false,
+        };
+        let batch = Batch {
+            merks: &[merk],
+            ..Batch::default()
+        };
+        let staged = Staged {
+            made: &|_, _| true,
+            ..Staged::at(stamp)
+        };
+        let applied = txn.apply(&batch, &staged, &pages).unwrap();
+        assert!(applied.nodes[0].has_no_cell());
+        of_cell(applied.nodes[0].address())
+    };
+    let before = txn.stamp();
+    let first = made(before, b"a");
+    assert_eq!(reads(), 0, "nothing is looked up for a node that is made");
+    assert_eq!(txn.noted(X, b"a").unwrap(), Some(first));
+    // The stamp of before the first application is no longer the
+    // transaction's: the node is looked for by its key.
+    let second = made(before, b"b");
+    assert!(
+        reads() > 0,
+        "a made node under a changed stamp is looked for"
+    );
+    assert_ne!(first, second);
+    // And where the key has a node by then, the put is of that node.
+    assert_eq!(made(before, b"a"), first);
+}
+
 #[test]
 fn an_application_that_is_refused_adds_nothing() {
     let session = Session::over(2).unwrap();
@@ -759,6 +806,8 @@ fn a_keep_is_dated_by_its_handle_s_stamp_and_refused_by_name_with_none() {
         let staged = Staged {
             stamp: None,
             kept: &kept,
+            made: &|_, _| false,
+            tight: true,
         };
         let node = [put(b"a", &[5; 32], ValuePut::Keep, Some(cell(1)))];
         let merk = MerkWrite {
@@ -837,6 +886,8 @@ fn a_kept_value_is_dated_at_its_read_as_far_back_as_64_commits() {
         let staged = Staged {
             stamp: Some(stamp),
             kept: &kept,
+            made: &|_, _| false,
+            tight: true,
         };
         let node = [put(b"a", &[5; 32], ValuePut::Keep, Some(cell(1)))];
         let merk = MerkWrite {

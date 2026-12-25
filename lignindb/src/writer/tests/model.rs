@@ -1087,9 +1087,19 @@ impl<'s> Case<'s> {
                 stamp: None,
             })
         };
+        // A put through no handle states a value under a key that had
+        // no node as the handle read its Merk.
+        let made = |subtree: Subtree, key: &[u8]| {
+            let mut changes = waiting.changes.iter();
+            let change = changes.find(|change| change.m.subtree() == subtree);
+            let put = change.and_then(|change| change.puts.iter().find(|put| put.key == *key));
+            put.is_some_and(|put| put.at.is_none() && !put.keep)
+        };
         let staged = Staged {
             stamp: Some(waiting.stamp),
             kept: &kept,
+            made: &made,
+            tight: waiting.operations == 1,
         };
         let changed = self.txns[t].stamp() != waiting.stamp;
         let got = match self.txns[t].apply(&batch, &staged, self.world) {
