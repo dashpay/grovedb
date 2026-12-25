@@ -16,6 +16,7 @@ use lignin_tree::{
 use super::{
     base::Base,
     error::WriterError,
+    fault::{planted, Fault},
     session::{flat_key, Counts, FlatPart, Session, View},
     set::{self, Dated, Held, Keys},
 };
@@ -186,7 +187,9 @@ impl State {
     /// is not the next, is left to that operation.
     pub(super) fn meet(&mut self, version: u64, theirs: &Keys) {
         if version == self.through + 1 {
-            self.met += set::meet(&mut self.keys, version, theirs);
+            if !planted(Fault::CommitsNotCompared) {
+                self.met += set::meet(&mut self.keys, version, theirs);
+            }
             self.through = version;
         }
     }
@@ -284,6 +287,10 @@ impl State {
     fn rewind(&mut self, to: usize) {
         while self.undo.len() > to {
             match self.undo.pop() {
+                Some(Undo::Node(..)) if planted(Fault::RewindKeepsNodes) => {}
+                Some(Undo::Note(..)) if planted(Fault::RewindKeepsNotes) => {}
+                Some(Undo::Date(..) | Undo::Held(..)) if planted(Fault::RewindKeepsDates) => {}
+                Some(Undo::Flat(..)) if planted(Fault::RewindKeepsFlat) => {}
                 Some(Undo::Node(identity, before)) => self.own.put_back(identity, before),
                 Some(Undo::Note(merk, key, before)) => self.own.note_back(merk, &key, before),
                 Some(Undo::Date(unit, key)) => {
@@ -322,7 +329,9 @@ impl State {
                 None => break,
             }
         }
-        self.count += 1;
+        if !planted(Fault::RewindKeepsStamp) {
+            self.count += 1;
+        }
         self.places.clear();
     }
 }
@@ -475,7 +484,9 @@ impl<'s> Txn<'s> {
         }
         let through = state.through;
         for (version, theirs) in (published.commits.iter()).filter(|(at, _)| *at > through) {
-            state.met += set::meet(&mut state.keys, *version, theirs);
+            if !planted(Fault::CommitsNotCompared) {
+                state.met += set::meet(&mut state.keys, *version, theirs);
+            }
         }
         state.through = state.through.max(newest);
         state.view = Arc::clone(&published.view);
@@ -546,7 +557,7 @@ impl<'s> Txn<'s> {
         let mut state = self.lock();
         self.begin(&mut state);
         let version = state.view.version;
-        if state.met == 0 {
+        if state.met == 0 || planted(Fault::MetReadsByIdentity) {
             return (version, None);
         }
         let wrote = match state.newest(Unit::data(subtree), key) {
@@ -598,7 +609,8 @@ impl<'s> Txn<'s> {
     ) -> Result<Applied, WriterError> {
         let mut state = self.lock();
         self.begin(&mut state);
-        let as_read = staged.stamp == Some((state.count, state.view.version));
+        let as_read =
+            staged.stamp == Some((state.count, state.view.version)) || planted(Fault::StampIgnored);
         Counts::add(&self.session.counts().applications);
         if !as_read {
             Counts::add(&self.session.counts().by_key_applications);
@@ -661,11 +673,37 @@ impl<'s> Txn<'s> {
                 RecordWrite::Delete { unit, key } => (unit, key, None),
                 RecordWrite::DeleteRange { .. } => unreachable!("refused above"),
             };
+            // The removal of a record that is not there is a write of
+            // its key all the same (ST5).
+            let undated = value.is_none()
+                && planted(Fault::RemovalOfNothingUndated)
+                && !Self::has_flat(&state, base, unit, key)?;
             state.put_flat(unit, key, value);
-            state.date(&[(unit, Key::new(key), Held::Flat)], version);
+            if !undated {
+                state.date(&[(unit, Key::new(key), Held::Flat)], version);
+            }
         }
-        state.count += 1;
+        if !planted(Fault::ApplicationKeepsStamp) {
+            state.count += 1;
+        }
         Ok(applied)
+    }
+
+    /// Whether the transaction reads a flat record under `key` of `unit`.
+    fn has_flat(
+        state: &State,
+        base: &dyn Base,
+        unit: Unit,
+        key: &[u8],
+    ) -> Result<bool, WriterError> {
+        if let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key))) {
+            return Ok(own.is_some());
+        }
+        if let Some(committed) = state.view.flat(unit, key) {
+            return Ok(committed.is_some());
+        }
+        let under = base.record(unit, key).map_err(WriterError::Base)?;
+        Ok(under.is_some())
     }
 
     /// The node under `key` as the transaction holds it by its key
@@ -680,7 +718,11 @@ impl<'s> Txn<'s> {
         subtree: Subtree,
         key: &[u8],
     ) -> Result<Option<(Identity, Option<Record>)>, WriterError> {
-        match state.newest(Unit::data(subtree), key) {
+        let own = match planted(Fault::OwnWriteNotAskedByKey) {
+            true => None,
+            false => state.newest(Unit::data(subtree), key),
+        };
+        match own {
             Some(Held::Node { identity, .. }) => return Ok(Some((identity, None))),
             Some(Held::Removed) => return Ok(None),
             Some(Held::Flat) | None => {}
@@ -801,6 +843,7 @@ impl<'s> Txn<'s> {
                 Some(found) => Some(found),
                 None => self.by_key(state, base, generation, subtree, key)?,
             };
+            let has_node = found.is_some();
             if let Some((identity, page)) = found {
                 let cell = match page {
                     Some(page) => page.cell,
@@ -820,7 +863,9 @@ impl<'s> Txn<'s> {
             }
             // A removal of a key that has no node is a write of the key
             // all the same (ST5).
-            planned.dated.push((unit, Key::new(key), Held::Removed));
+            if has_node || !planted(Fault::RemovalOfNothingUndated) {
+                planned.dated.push((unit, Key::new(key), Held::Removed));
+            }
         }
         let mut no_value: Option<bool> = None;
         for (at, node) in merk.nodes.iter().enumerate() {
@@ -977,7 +1022,7 @@ impl<'s> Txn<'s> {
                 // has met lays the record as it was staged, the link by
                 // its key (`transactions.md` WT7b): whoever follows it
                 // finds no node. Any other is refused.
-                None if state.met > 0 => Ok(Some(Link {
+                None if state.met > 0 || planted(Fault::NoChildLaid) => Ok(Some(Link {
                     child: None,
                     hint: None,
                     key,
@@ -1025,7 +1070,7 @@ impl<'s> Txn<'s> {
             (ValuePut::Keep, old) => {
                 // Where the batch is applied by key, the value is the one
                 // its handle held, whatever the key has now.
-                let held = match told.as_read {
+                let held = match told.as_read || planted(Fault::KeepTakesWhatIsThere) {
                     true => None,
                     false => (told.kept)(subtree, node.key),
                 };
@@ -1054,7 +1099,7 @@ impl<'s> Txn<'s> {
                 if !was_stated && node.at.is_none() {
                     return Err(WriterError::Batch(BatchError::NoRead { subtree }).into());
                 }
-                if !was_stated {
+                if !was_stated && !planted(Fault::KeptValueUndated) {
                     taken = match read {
                         Some(read) => written_since(read) != Some(false),
                         None => true,

@@ -1,0 +1,88 @@
+//! Faults that a test plants in the writer: each takes one rule out, and
+//! the test of the writer against a map by record key has to fail with
+//! it. Outside a test build nothing is planted and every question here
+//! is answered with a constant.
+
+/// One rule of the writer, taken out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) enum Fault {
+    /// A batch is applied as its handles read, whatever its stamp says:
+    /// a written node is the one its handle named.
+    StampIgnored,
+    /// Under a changed stamp a node that keeps its value takes what its
+    /// key has, and not the bytes its handle held.
+    KeepTakesWhatIsThere,
+    /// A transaction that a commit has met still reads by identity.
+    MetReadsByIdentity,
+    /// A write of a key does not look for the transaction's own newest
+    /// write of the key first.
+    OwnWriteNotAskedByKey,
+    /// A rewind leaves the stamp as it was.
+    RewindKeepsStamp,
+    /// An application leaves the stamp as it was.
+    ApplicationKeepsStamp,
+    /// A rewind leaves the nodes of the writes it takes back.
+    RewindKeepsNodes,
+    /// A rewind leaves the notes of keys.
+    RewindKeepsNotes,
+    /// A rewind leaves the dates and the newest writes of record keys.
+    RewindKeepsDates,
+    /// A rewind leaves the flat records.
+    RewindKeepsFlat,
+    /// A removal of a key that has no node is not a write of the key.
+    RemovalOfNothingUndated,
+    /// A kept value of the committed state is not dated at its read.
+    KeptValueUndated,
+    /// A link to a key that has no node is laid by its key in a
+    /// transaction that no commit has met.
+    NoChildLaid,
+    /// A commit is not compared with what open transactions wrote.
+    CommitsNotCompared,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLANTED: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `fault` is planted in this thread.
+#[cfg(test)]
+pub(super) fn planted(fault: Fault) -> bool {
+    PLANTED.with(|planted| planted.get() == Some(fault))
+}
+
+/// Whether `fault` is planted: never, outside a test build.
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) const fn planted(_fault: Fault) -> bool {
+    false
+}
+
+/// Plants `fault` in this thread, or with `None` takes out what is
+/// planted.
+#[cfg(test)]
+pub(super) fn plant(fault: Option<Fault>) {
+    PLANTED.with(|planted| planted.set(fault));
+}
+
+#[cfg(test)]
+impl Fault {
+    /// Every fault.
+    pub(super) const ALL: [Self; 14] = [
+        Self::StampIgnored,
+        Self::KeepTakesWhatIsThere,
+        Self::MetReadsByIdentity,
+        Self::OwnWriteNotAskedByKey,
+        Self::RewindKeepsStamp,
+        Self::ApplicationKeepsStamp,
+        Self::RewindKeepsNodes,
+        Self::RewindKeepsNotes,
+        Self::RewindKeepsDates,
+        Self::RewindKeepsFlat,
+        Self::RemovalOfNothingUndated,
+        Self::KeptValueUndated,
+        Self::NoChildLaid,
+        Self::CommitsNotCompared,
+    ];
+}

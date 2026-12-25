@@ -16,6 +16,7 @@
 
 mod base;
 mod error;
+mod fault;
 mod read;
 mod session;
 mod set;

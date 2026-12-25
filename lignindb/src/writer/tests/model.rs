@@ -1,0 +1,1804 @@
+//! The writer held to a map by record key.
+//!
+//! A write transaction reads its own newest write of a record key and
+//! otherwise the committed record under the key, and its commit fails
+//! where a commit outside it wrote a key after it first did
+//! (`transactions.md` RD3, RD5, CF2, CF2a). That is stated here over
+//! maps: the committed records of each version, and for each open
+//! transaction the list of its writes with their marks. The writer keeps
+//! nodes by identity, and every answer it gives is held against the map.
+//!
+//! The world is small. `X` is a Merk with the keys 1 and 2 at the start,
+//! and its node 2 hosts the Merk `Y`, which has the key 1. A Merk is a
+//! chain in the order of its keys: its least key is its root, which a
+//! flat record names, and each node links the next. A write of a node
+//! writes every node from the root down to it, the nodes above with new
+//! hashes and their values kept, and a write in `Y` writes `X` down to
+//! the host too. Three transactions put and remove nodes and flat
+//! records, each through a handle that reads the Merks first, as a
+//! Merk's does. A batch can wait between its staging and its
+//! application, while the other transactions, and its own, go on.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::Arc,
+};
+
+use lignin_format::CellAddress;
+use lignin_tree::{
+    hash::Stale,
+    layer::{cell_of, of_cell, Brought, Identity, Key, Link, Record, Side, Small, Value},
+    node::NodeHandle,
+};
+
+use super::cell;
+use crate::{
+    savepoint::SavepointError,
+    txn::{
+        Batch, BatchError, Column, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut,
+        Subtree, Unit, ValuePut,
+    },
+    writer::{
+        fault::{plant, Fault},
+        Base, Committed, Kept, Pages, Read, Session, Staged, Txn, WriterError,
+    },
+};
+
+type Hash = [u8; 32];
+
+/// The two Merks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum M {
+    X,
+    Y,
+}
+
+/// The key of `X` whose node hosts `Y`.
+const HOST: u8 = 2;
+const KEYS: [u8; 3] = [1, 2, 3];
+const ROOT: &[u8] = b"r";
+
+impl M {
+    const BOTH: [Self; 2] = [Self::X, Self::Y];
+
+    fn subtree(self) -> Subtree {
+        Subtree::new(match self {
+            Self::X => [0xA1; 32],
+            Self::Y => [0xB2; 32],
+        })
+    }
+
+    fn of(subtree: Subtree) -> Self {
+        match subtree == Self::X.subtree() {
+            true => Self::X,
+            false => Self::Y,
+        }
+    }
+
+    /// The flat record that names the Merk's root.
+    fn root(self) -> (Unit, Vec<u8>) {
+        (Unit::new(Column::Roots, self.subtree()), ROOT.to_vec())
+    }
+}
+
+/// The flat records beside the roots: two keys in a column of each Merk.
+fn flats() -> Vec<(Unit, Vec<u8>)> {
+    let units = M::BOTH.map(|m| Unit::new(Column::Meta, m.subtree()));
+    let keys = [b"0".to_vec(), b"1".to_vec()];
+    (units.iter())
+        .flat_map(|unit| keys.iter().map(|key| (*unit, key.clone())))
+        .collect()
+}
+
+fn mix(parts: &[&[u8]]) -> Hash {
+    let mut state = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        for byte in *part {
+            state = (state ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        state = (state ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut out = [0; 32];
+    for chunk in out.chunks_mut(8) {
+        state = state.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23) ^ 0x5bd1_e995;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    out
+}
+
+/// The record of a node, as the map holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rec {
+    value: Vec<u8>,
+    value_hash: Hash,
+    kv_hash: Hash,
+    /// The next node: its key and its hash.
+    right: Option<(u8, Hash)>,
+}
+
+impl Rec {
+    /// A record of `value` under `key`, whose value hash takes in the
+    /// root of the Merk it hosts, where it hosts one.
+    fn new(key: u8, value: Vec<u8>, hosted: Option<Hash>, right: Option<(u8, Hash)>) -> Self {
+        let value_hash = mix(&[b"v", &value, hosted.as_ref().map_or(&[][..], |hash| hash)]);
+        Self {
+            kv_hash: mix(&[b"k", &[key], &value_hash]),
+            value,
+            value_hash,
+            right,
+        }
+    }
+
+    /// The hash that a link to this node states.
+    fn hash(&self) -> Hash {
+        let right = self.right.map_or([0; 32], |(_, hash)| hash);
+        mix(&[b"n", &self.kv_hash, &right])
+    }
+}
+
+/// The records of one version.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Records {
+    nodes: BTreeMap<(M, u8), Rec>,
+    flat: BTreeMap<(Unit, Vec<u8>), Vec<u8>>,
+}
+
+/// The pages under the layer: the records of the first version, each
+/// node in a cell.
+struct World {
+    records: Records,
+    cells: BTreeMap<(M, u8), NodeHandle>,
+}
+
+impl World {
+    fn new() -> Self {
+        let y1 = Rec::new(1, b"y1".to_vec(), None, None);
+        let x2 = Rec::new(2, b"x2".to_vec(), Some(y1.hash()), None);
+        let x1 = Rec::new(1, b"x1".to_vec(), None, Some((2, x2.hash())));
+        let mut records = Records::default();
+        records.nodes.insert((M::X, 1), x1);
+        records.nodes.insert((M::X, 2), x2);
+        records.nodes.insert((M::Y, 1), y1);
+        for m in M::BOTH {
+            records.flat.insert(m.root(), vec![1]);
+        }
+        let cells = [
+            ((M::X, 1), cell(1)),
+            ((M::X, 2), cell(2)),
+            ((M::Y, 1), cell(3)),
+        ];
+        Self {
+            records,
+            cells: cells.into_iter().collect(),
+        }
+    }
+
+    /// The node of a cell as a record of the layer reads.
+    fn record(&self, m: M, key: u8) -> Option<Record> {
+        let rec = self.records.nodes.get(&(m, key))?;
+        let right = rec.right.map(|(child, hash)| {
+            let hint = self.cells.get(&(m, child)).copied();
+            Link {
+                child: hint.and_then(|hint| of_cell(hint.address())),
+                hint,
+                key: Key::new(&[child]),
+                side: Side {
+                    hash,
+                    heights: (0, 0),
+                    aggregate: Small::new(&[0]),
+                },
+            }
+        });
+        Some(Record {
+            key: Key::new(&[key]),
+            feature: Small::new(&[0]),
+            value_hash: rec.value_hash,
+            kv_hash: rec.kv_hash,
+            left: None,
+            right,
+            value: Value::Cell,
+            value_len: rec.value.len() as u32,
+            cell: self.cells.get(&(m, key)).copied(),
+            brought: Brought::default(),
+        })
+    }
+
+    fn named(key: &[u8]) -> Option<u8> {
+        match key {
+            [key] => Some(*key),
+            _ => None,
+        }
+    }
+}
+
+impl Base for World {
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
+        Ok(Self::named(key).and_then(|key| self.record(M::of(subtree), key)))
+    }
+
+    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
+        let found = self.find(subtree, key)?;
+        Ok(found.filter(|record| record.cell == Some(at)))
+    }
+
+    fn value(&self, subtree: Subtree, key: &[u8], _at: NodeHandle) -> Result<Vec<u8>, String> {
+        let key = Self::named(key).ok_or("no such key")?;
+        let rec = self.records.nodes.get(&(M::of(subtree), key));
+        rec.map(|rec| rec.value.clone())
+            .ok_or_else(|| "no cell".to_owned())
+    }
+
+    fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.records.flat.get(&(unit, key.to_vec())).cloned())
+    }
+}
+
+impl Pages for World {
+    type Node = Record;
+    type Error = WriterError;
+
+    fn node(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+        _hint: Option<NodeHandle>,
+        with_value: bool,
+    ) -> Result<Option<Record>, WriterError> {
+        // A hint is followed only to the cell of the key, and the cell
+        // of a key is the one the search finds.
+        let Some(key) = Self::named(key) else {
+            return Ok(None);
+        };
+        let m = M::of(subtree);
+        let record = self.record(m, key);
+        if let (true, Some(record)) = (with_value, &record) {
+            let value = &self.records.nodes[&(m, key)].value;
+            record.brought.keep(Arc::from(value.as_slice()));
+        }
+        Ok(record)
+    }
+
+    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
+        let m = M::of(subtree);
+        let root = self.records.flat.get(&m.root());
+        let cell = Self::named(key)
+            .filter(|key| root.is_some_and(|root| *root == [*key]))
+            .and_then(|key| self.cells.get(&(m, key)));
+        Ok(cell.map(NodeHandle::address))
+    }
+
+    fn handle(&self, node: &Record) -> Option<NodeHandle> {
+        node.cell
+    }
+
+    fn record(&self, _key: &[u8], node: &Record) -> Option<Record> {
+        Some(node.clone())
+    }
+}
+
+/// A node as a read through a transaction shows it.
+#[derive(Debug, Clone)]
+struct Shown {
+    key: u8,
+    rec: Rec,
+    /// The handle that names the node.
+    at: NodeHandle,
+    /// The place the read states of the next node.
+    next: Option<NodeHandle>,
+    /// The node's identity, and the identity its link names.
+    identity: Option<Identity>,
+    child: Option<Identity>,
+    /// The version the read was made at.
+    version: u64,
+}
+
+fn no_cell(identity: Identity) -> Option<NodeHandle> {
+    cell_of(identity).map(NodeHandle::of_no_cell)
+}
+
+/// Reads the node under `key` of `m` through `txn`, by `hint` where one
+/// is given.
+fn show(
+    txn: &Txn<'_>,
+    world: &World,
+    m: M,
+    key: u8,
+    hint: Option<NodeHandle>,
+) -> Result<Option<Shown>, String> {
+    let read = txn.read(world, m.subtree(), &[key], hint, true);
+    let (version, read) = read.map_err(|error| format!("a read of {m:?}{key} failed: {error}"))?;
+    let (record, at, identity) = match read {
+        Read::None => return Ok(None),
+        Read::Page(record) => {
+            let at = record.cell.ok_or("a page's node has no cell")?;
+            (Arc::new(record), at, of_cell(at.address()))
+        }
+        Read::Entry(identity, record) => {
+            let at = record.cell.or_else(|| no_cell(identity));
+            (record, at.ok_or("an entry has no handle")?, Some(identity))
+        }
+    };
+    if *record.key != [key] {
+        return Err(format!(
+            "the read of {m:?}{key} shows the key {:?}",
+            &*record.key
+        ));
+    }
+    if record.left.is_some() {
+        return Err(format!("{m:?}{key} is shown with a left link"));
+    }
+    let value = txn.value_of(world, m.subtree(), &record);
+    let value = value.map_err(|error| format!("the value of {m:?}{key}: {error}"))?;
+    if value.len() != record.value_len as usize {
+        return Err(format!(
+            "{m:?}{key} states another length than its value has"
+        ));
+    }
+    let right = match &record.right {
+        Some(link) => match &*link.key {
+            [child] => Some((*child, link.side.hash)),
+            other => return Err(format!("{m:?}{key} links the key {other:?}")),
+        },
+        None => None,
+    };
+    let next = record
+        .right
+        .as_ref()
+        .and_then(|link| link.hint.or_else(|| link.child.and_then(no_cell)));
+    Ok(Some(Shown {
+        key,
+        rec: Rec {
+            value: value.to_vec(),
+            value_hash: record.value_hash,
+            kv_hash: record.kv_hash,
+            right,
+        },
+        at,
+        next,
+        identity,
+        child: record.right.as_ref().and_then(|link| link.child),
+        version,
+    }))
+}
+
+/// The flat record under `key` of `unit` as `txn` reads it.
+fn flat_of(txn: &Txn<'_>, world: &World, unit: Unit, key: &[u8]) -> Option<Vec<u8>> {
+    match txn.flat(unit, key) {
+        Some(held) => held.map(|value| value.to_vec()),
+        None => world.records.flat.get(&(unit, key.to_vec())).cloned(),
+    }
+}
+
+/// A Merk as a handle of a transaction walks it: the root that the flat
+/// record names, and the nodes from there along the links, as far as
+/// they lead to a node with a greater key.
+struct Walked {
+    root: Option<u8>,
+    chain: Vec<Shown>,
+}
+
+fn walk(txn: &Txn<'_>, world: &World, m: M) -> Result<Walked, String> {
+    let (unit, name) = m.root();
+    let root = flat_of(txn, world, unit, &name).and_then(|root| World::named(&root));
+    let mut chain: Vec<Shown> = Vec::new();
+    let mut next = root.map(|root| (root, None));
+    while let Some((key, hint)) = next.take() {
+        if chain.last().is_some_and(|last| last.key >= key) {
+            break;
+        }
+        let Some(shown) = show(txn, world, m, key, hint)? else {
+            break;
+        };
+        next = shown.rec.right.map(|(child, _)| (child, shown.next));
+        chain.push(shown);
+    }
+    Ok(Walked { root, chain })
+}
+
+/// A written node of a staged batch.
+#[derive(Debug, Clone)]
+struct Put {
+    key: [u8; 1],
+    /// The record as it is staged: with the bytes the handle held where
+    /// the value is kept.
+    rec: Rec,
+    child: Option<[u8; 1]>,
+    keep: bool,
+    at: Option<NodeHandle>,
+    /// The version the handle read the node at.
+    read: u64,
+}
+
+/// The change set of one Merk in a staged batch.
+#[derive(Debug, Clone)]
+struct Change {
+    m: M,
+    puts: Vec<Put>,
+    removed: Vec<[u8; 1]>,
+}
+
+/// A batch between its staging and its application.
+#[derive(Debug, Clone)]
+struct Waiting {
+    /// The stamp its handles were opened under.
+    stamp: (u64, u64),
+    /// Which life of its transaction it was staged in.
+    life: u64,
+    changes: Vec<Change>,
+    flat: Vec<(Unit, Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// What a handle makes of a Merk it walked for a put of `new` under
+/// `key`, or for the removal of `key`: the written nodes, the key that
+/// goes, the root the Merk has afterwards if that is another, and the
+/// hash of that root.
+struct Made {
+    change: Change,
+    root: Option<Option<u8>>,
+    root_hash: Hash,
+}
+
+fn make(
+    m: M,
+    walked: &Walked,
+    key: u8,
+    new: Option<Vec<u8>>,
+    hosted: Option<Hash>,
+) -> Option<Made> {
+    let chain = &walked.chain;
+    let below = chain.iter().take_while(|shown| shown.key < key).count();
+    let held = chain.get(below).filter(|shown| shown.key == key);
+    let first = chain.first().map(|first| (first.key, first.rec.hash()));
+    // What the node before `key` links from here on.
+    let (mut puts, mut removed) = (Vec::new(), Vec::new());
+    let mut next;
+    match (new, held) {
+        (None, None) => return None,
+        (None, Some(held)) => {
+            next = held.rec.right;
+            removed.push([key]);
+        }
+        (Some(value), held) => {
+            let right = match (held, below.checked_sub(1)) {
+                (Some(held), _) => held.rec.right,
+                (None, Some(before)) => chain[before].rec.right,
+                (None, None) => first,
+            };
+            let rec = Rec::new(key, value, hosted, right);
+            next = Some((key, rec.hash()));
+            puts.push(Put {
+                key: [key],
+                child: rec.right.map(|(child, _)| [child]),
+                rec,
+                keep: false,
+                at: held.map(|held| held.at),
+                read: held.map_or(0, |held| held.version),
+            });
+        }
+    }
+    for shown in chain[..below].iter().rev() {
+        let rec = Rec {
+            right: next,
+            ..shown.rec.clone()
+        };
+        next = Some((shown.key, rec.hash()));
+        puts.push(Put {
+            key: [shown.key],
+            child: rec.right.map(|(child, _)| [child]),
+            rec,
+            keep: true,
+            at: Some(shown.at),
+            read: shown.version,
+        });
+    }
+    puts.reverse();
+    let root = next.map(|(root, _)| root);
+    Some(Made {
+        change: Change { m, puts, removed },
+        root: (root != walked.root).then_some(root),
+        root_hash: next.map_or([0; 32], |(_, hash)| hash),
+    })
+}
+
+/// What a handle of `txn` stages for a put of `new` under `key` of `m`,
+/// or for the removal of `key`: `None` where a removal finds no node.
+fn stage(
+    txn: &Txn<'_>,
+    world: &World,
+    life: u64,
+    m: M,
+    key: u8,
+    new: Option<Vec<u8>>,
+) -> Result<Option<Waiting>, String> {
+    // The stamp is the handle's from before its first read.
+    let stamp = txn.stamp();
+    let (x, y) = (walk(txn, world, M::X)?, walk(txn, world, M::Y)?);
+    let mut waiting = Waiting {
+        stamp,
+        life,
+        changes: Vec::new(),
+        flat: Vec::new(),
+    };
+    let made = |m: M, made: Made, waiting: &mut Waiting| {
+        if let Some(root) = made.root {
+            let (unit, name) = m.root();
+            waiting.flat.push((unit, name, root.map(|root| vec![root])));
+        }
+        waiting.changes.push(made.change);
+    };
+    let y_root = y.chain.first().map_or([0; 32], |first| first.rec.hash());
+    match m {
+        M::X => {
+            let hosted = (key == HOST).then_some(y_root);
+            let Some(change) = make(M::X, &x, key, new, hosted) else {
+                return Ok(None);
+            };
+            made(M::X, change, &mut waiting);
+        }
+        M::Y => {
+            let Some(change) = make(M::Y, &y, key, new, None) else {
+                return Ok(None);
+            };
+            // The host takes the new root of the Merk into its value
+            // hash, where the handle finds the host.
+            let host = x.chain.iter().find(|shown| shown.key == HOST);
+            let above = host.and_then(|host| {
+                let rec = Rec::new(HOST, host.rec.value.clone(), Some(change.root_hash), None);
+                let touched = Walked {
+                    root: x.root,
+                    chain: x.chain.clone(),
+                };
+                let mut made = make(M::X, &touched, HOST, Some(host.rec.value.clone()), None)?;
+                // The host keeps its value: the put of it is one that
+                // states no value, with the hashes that follow.
+                let put = made.change.puts.last_mut()?;
+                put.keep = true;
+                put.rec.value_hash = rec.value_hash;
+                put.rec.kv_hash = rec.kv_hash;
+                let host = put.rec.clone();
+                Some((made, host))
+            });
+            made(M::Y, change, &mut waiting);
+            if let Some((mut above, host)) = above {
+                // The links above the host state its new hash.
+                let mut next = (HOST, host.hash());
+                let count = above.change.puts.len();
+                for put in above.change.puts[..count - 1].iter_mut().rev() {
+                    put.rec.right = Some(next);
+                    next = (put.key[0], put.rec.hash());
+                }
+                made(M::X, above, &mut waiting);
+            }
+        }
+    }
+    Ok(Some(waiting))
+}
+
+/// A record key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum At {
+    Node(M, u8),
+    Flat(Unit, Vec<u8>),
+}
+
+/// A write of a record key.
+#[derive(Debug, Clone)]
+enum What {
+    /// A node, and whether its value is one the transaction stated.
+    Node(Rec, bool),
+    Gone,
+    Flat(Vec<u8>),
+    NoFlat,
+}
+
+/// An entry of a write set (`transactions.md` WT2).
+#[derive(Debug, Clone)]
+struct Wrote {
+    at: At,
+    what: What,
+    /// The version its operation read (WT5).
+    first: u64,
+    /// Whether a commit outside wrote the key after that (CF2), or the
+    /// entry keeps a value that is taken to be met (CF2a).
+    met: bool,
+}
+
+/// A transaction as the map has it.
+#[derive(Default)]
+struct Mine {
+    writes: Vec<Wrote>,
+    savepoints: Vec<usize>,
+    undo_scopes: Vec<usize>,
+    poisoned: bool,
+    /// How often it ended.
+    life: u64,
+    waiting: Option<Waiting>,
+}
+
+impl Mine {
+    fn newest(&self, at: &At) -> Option<&Wrote> {
+        self.writes.iter().rev().find(|wrote| wrote.at == *at)
+    }
+
+    fn met(&self) -> bool {
+        self.writes.iter().any(|wrote| wrote.met)
+    }
+
+    fn end(&mut self) {
+        let (life, waiting) = (self.life + 1, self.waiting.take());
+        *self = Self {
+            life,
+            waiting,
+            ..Self::default()
+        };
+    }
+}
+
+/// How the application of a batch ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Applied {
+    Taken,
+    NoChild,
+    NoValue,
+    ValueTaken,
+    Poisoned,
+}
+
+/// How a commit ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Empty,
+    Published,
+    Conflict,
+    Poisoned,
+    UndoScopeOpen,
+}
+
+/// One step of a case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// A put of a node, staged and applied at once.
+    Put(usize, M, u8),
+    /// The removal of a node, staged and applied at once.
+    Del(usize, M, u8),
+    /// A flat record put, or with `false` removed.
+    Flat(usize, usize, bool),
+    /// A put of a node, or with `false` its removal, staged to wait.
+    Stage(usize, M, u8, bool),
+    /// A flat record put or removed, staged to wait.
+    StageFlat(usize, usize, bool),
+    Apply(usize),
+    DropStaged(usize),
+    Commit(usize),
+    Rollback(usize),
+    SpSet(usize),
+    SpBack(usize),
+    SpPop(usize),
+    UndoOpen(usize),
+    UndoFinish(usize),
+    UndoBack(usize),
+}
+
+/// What a case came to, counted.
+#[derive(Debug, Clone, Copy, Default)]
+struct Tally {
+    applied: u32,
+    changed_stamp: u32,
+    unlinked: u32,
+    no_child: u32,
+    value_taken: u32,
+    no_value: u32,
+    conflict: u32,
+    kept_value_met: u32,
+    laid_to_no_node: u32,
+    removal_of_nothing: u32,
+    brought_back: u32,
+    savepoint_before_scope: u32,
+    poisoned: u32,
+    rewinds: u32,
+    published: u32,
+}
+
+impl Tally {
+    fn add(&mut self, other: &Self) {
+        let pairs = [
+            (&mut self.applied, other.applied),
+            (&mut self.changed_stamp, other.changed_stamp),
+            (&mut self.unlinked, other.unlinked),
+            (&mut self.no_child, other.no_child),
+            (&mut self.value_taken, other.value_taken),
+            (&mut self.no_value, other.no_value),
+            (&mut self.conflict, other.conflict),
+            (&mut self.kept_value_met, other.kept_value_met),
+            (&mut self.laid_to_no_node, other.laid_to_no_node),
+            (&mut self.removal_of_nothing, other.removal_of_nothing),
+            (&mut self.brought_back, other.brought_back),
+            (
+                &mut self.savepoint_before_scope,
+                other.savepoint_before_scope,
+            ),
+            (&mut self.poisoned, other.poisoned),
+            (&mut self.rewinds, other.rewinds),
+            (&mut self.published, other.published),
+        ];
+        for (mine, theirs) in pairs {
+            *mine += theirs;
+        }
+    }
+}
+
+/// A case as it runs: the writer, and the map beside it.
+struct Case<'s> {
+    world: &'s World,
+    session: &'s Session,
+    txns: Vec<Txn<'s>>,
+    mine: Vec<Mine>,
+    /// The committed records of each version, the first at 0, and the
+    /// record keys that the commit of each version wrote.
+    committed: Vec<(Records, BTreeSet<At>)>,
+    /// Every handle that a read gave for a key.
+    hints: BTreeMap<(M, u8), Vec<NodeHandle>>,
+    tally: Tally,
+    /// How each application of a waiting batch and each commit ended.
+    log: Vec<(Step, Result<Applied, Ended>)>,
+    values: u8,
+}
+
+const TXNS: usize = 3;
+
+impl<'s> Case<'s> {
+    fn new(world: &'s World, session: &'s Session) -> Self {
+        Self {
+            world,
+            session,
+            txns: (0..TXNS).map(|_| session.begin()).collect(),
+            mine: (0..TXNS).map(|_| Mine::default()).collect(),
+            committed: vec![(world.records.clone(), BTreeSet::new())],
+            hints: BTreeMap::new(),
+            tally: Tally::default(),
+            log: Vec::new(),
+            values: 0,
+        }
+    }
+
+    fn version(&self) -> u64 {
+        self.committed.len() as u64 - 1
+    }
+
+    fn latest(&self) -> &Records {
+        &self.committed[self.committed.len() - 1].0
+    }
+
+    /// The node under a key as the transaction `t` reads it by the map:
+    /// its own newest write of the key, else the committed record
+    /// (RD3).
+    fn node(&self, t: usize, m: M, key: u8) -> Option<Rec> {
+        match self.mine[t]
+            .newest(&At::Node(m, key))
+            .map(|wrote| &wrote.what)
+        {
+            Some(What::Node(rec, _)) => Some(rec.clone()),
+            Some(_) => None,
+            None => self.latest().nodes.get(&(m, key)).cloned(),
+        }
+    }
+
+    fn flat(&self, t: usize, unit: Unit, key: &[u8]) -> Option<Vec<u8>> {
+        let at = At::Flat(unit, key.to_vec());
+        match self.mine[t].newest(&at).map(|wrote| &wrote.what) {
+            Some(What::Flat(value)) => Some(value.clone()),
+            Some(_) => None,
+            None => self.latest().flat.get(&(unit, key.to_vec())).cloned(),
+        }
+    }
+
+    /// Whether a commit after the version `after` wrote `at`.
+    fn written_since(&self, at: &At, after: u64) -> bool {
+        let since = self.committed.iter().skip(after as usize + 1);
+        since.into_iter().any(|(_, keys)| keys.contains(at))
+    }
+
+    /// How the map takes the batch `waiting` of the transaction `t`, and
+    /// with that the entries it adds to the write set: the records as
+    /// they were staged, laid by record key over what the transaction
+    /// reads now.
+    fn expect(&mut self, t: usize, waiting: &Waiting) -> Applied {
+        if self.mine[t].poisoned {
+            return Applied::Poisoned;
+        }
+        let now = self.version();
+        let datable = waiting.life == self.mine[t].life;
+        let met = self.mine[t].met();
+        let mut wrote = Vec::new();
+        let (mut laid_to_no_node, mut brought_back, mut of_nothing) = (0, 0, 0);
+        for change in &waiting.changes {
+            let m = change.m;
+            let mut no_value: Option<bool> = None;
+            for put in &change.puts {
+                let (key, at) = (put.key[0], At::Node(m, put.key[0]));
+                let own = self.mine[t].newest(&at);
+                let stated = matches!(own.map(|own| &own.what), Some(What::Node(_, true)));
+                let there = self.node(t, m, key);
+                let mut taken = false;
+                if put.keep {
+                    if there.is_none() {
+                        // Nothing is there to keep. Commits outside are
+                        // the cause where the read can be dated, one of
+                        // them wrote the key since, and the transaction
+                        // neither wrote the key nor was met.
+                        let by_others =
+                            own.is_none() && !met && datable && self.written_since(&at, put.read);
+                        no_value = Some(no_value.unwrap_or(true) && by_others);
+                        continue;
+                    }
+                    // A kept value of the committed state is dated at
+                    // its read (CF2a).
+                    taken = !stated && (!datable || self.written_since(&at, put.read));
+                } else if there.is_none() && put.at.is_some() {
+                    brought_back += 1;
+                }
+                if let Some([child]) = put.child {
+                    let written = change.puts.iter().any(|put| put.key == [child]);
+                    if !written && self.node(t, m, child).is_none() {
+                        if !met {
+                            return Applied::NoChild;
+                        }
+                        laid_to_no_node += 1;
+                    }
+                }
+                wrote.push(Wrote {
+                    at,
+                    what: What::Node(put.rec.clone(), !put.keep || stated),
+                    first: now,
+                    met: taken,
+                });
+            }
+            match no_value {
+                None => {}
+                Some(true) => return Applied::ValueTaken,
+                Some(false) => return Applied::NoValue,
+            }
+            for [key] in &change.removed {
+                of_nothing += u32::from(self.node(t, m, *key).is_none());
+                wrote.push(Wrote {
+                    at: At::Node(m, *key),
+                    what: What::Gone,
+                    first: now,
+                    met: false,
+                });
+            }
+        }
+        for (unit, key, value) in &waiting.flat {
+            wrote.push(Wrote {
+                at: At::Flat(*unit, key.clone()),
+                what: value.clone().map_or(What::NoFlat, What::Flat),
+                first: now,
+                met: false,
+            });
+        }
+        self.tally.kept_value_met += wrote.iter().filter(|wrote| wrote.met).count() as u32;
+        self.tally.laid_to_no_node += laid_to_no_node;
+        self.tally.removal_of_nothing += of_nothing;
+        self.tally.brought_back += brought_back;
+        self.mine[t].writes.extend(wrote);
+        Applied::Taken
+    }
+
+    /// Applies `waiting` to the transaction `t`, in the writer and in
+    /// the map, and holds the two outcomes against each other.
+    fn apply(&mut self, t: usize, waiting: &Waiting) -> Result<Applied, String> {
+        let nodes: Vec<Vec<NodePut<'_>>> = (waiting.changes.iter())
+            .map(|change| {
+                let puts = change.puts.iter().map(|put| NodePut {
+                    key: &put.key,
+                    feature: &[0],
+                    value_hash: &put.rec.value_hash,
+                    kv_hash: &put.rec.kv_hash,
+                    left: None,
+                    right: put.child.as_ref().map(|child| LinkPut {
+                        key: child,
+                        hash: put.rec.right.as_ref().map_or(&[0; 32], |(_, hash)| hash),
+                        heights: (0, 0),
+                        aggregate: &[0],
+                    }),
+                    hosted: Hosted::Keep,
+                    value: match put.keep {
+                        true => ValuePut::Keep,
+                        false => ValuePut::Value(&put.rec.value),
+                    },
+                    stale: Stale::NONE,
+                    at: put.at,
+                });
+                puts.collect()
+            })
+            .collect();
+        let removed: Vec<Vec<&[u8]>> = (waiting.changes.iter())
+            .map(|change| change.removed.iter().map(|key| &key[..]).collect())
+            .collect();
+        let merks: Vec<MerkWrite<'_>> = (waiting.changes.iter().zip(&nodes).zip(&removed))
+            .map(|((change, nodes), removed)| MerkWrite {
+                subtree: change.m.subtree(),
+                nodes,
+                removed,
+                root: RootPut::Keep,
+                anchored: false,
+                whole: false,
+            })
+            .collect();
+        let records: Vec<RecordWrite<'_>> = (waiting.flat.iter())
+            .map(|(unit, key, value)| match value {
+                Some(value) => RecordWrite::put(unit.column, unit.subtree, key, value),
+                None => RecordWrite::delete(unit.column, unit.subtree, key),
+            })
+            .collect();
+        let batch = Batch {
+            merks: &merks,
+            records: &records,
+            ..Batch::default()
+        };
+        let kept = |subtree: Subtree, key: &[u8]| {
+            let change = waiting
+                .changes
+                .iter()
+                .find(|change| change.m.subtree() == subtree)?;
+            let put = change.puts.iter().find(|put| put.keep && put.key == *key)?;
+            Some(Kept {
+                bytes: &put.rec.value,
+                read: (put.read != waiting.stamp.1).then_some(put.read),
+            })
+        };
+        let staged = Staged {
+            stamp: Some(waiting.stamp),
+            kept: &kept,
+        };
+        let changed = self.txns[t].stamp() != waiting.stamp;
+        let got = match self.txns[t].apply(&batch, &staged, self.world) {
+            Ok(_) => Applied::Taken,
+            Err(WriterError::Batch(BatchError::NoChild { .. })) => Applied::NoChild,
+            Err(WriterError::Batch(BatchError::NoValue { .. })) => Applied::NoValue,
+            Err(WriterError::Batch(BatchError::ValueTaken { .. })) => Applied::ValueTaken,
+            Err(WriterError::Poisoned) => Applied::Poisoned,
+            Err(error) => return Err(format!("an application failed: {error}")),
+        };
+        let wanted = self.expect(t, waiting);
+        if got != wanted {
+            return Err(format!(
+                "an application ended as {got:?} where the map has {wanted:?}"
+            ));
+        }
+        match got {
+            Applied::Taken => {
+                self.tally.applied += 1;
+                self.tally.changed_stamp += u32::from(changed);
+                if changed && self.mine[t].met() {
+                    self.tally.unlinked += u32::from(self.has_unlinked(t));
+                }
+            }
+            Applied::NoChild => self.tally.no_child += 1,
+            Applied::NoValue => self.tally.no_value += 1,
+            Applied::ValueTaken => self.tally.value_taken += 1,
+            Applied::Poisoned => {}
+        }
+        Ok(got)
+    }
+
+    /// Whether the transaction `t` reads a node under a key that the
+    /// walk from the root of its Merk does not come to.
+    fn has_unlinked(&self, t: usize) -> bool {
+        M::BOTH.into_iter().any(|m| {
+            let (unit, name) = m.root();
+            let mut reached = BTreeSet::new();
+            let mut next = self
+                .flat(t, unit, &name)
+                .and_then(|root| World::named(&root));
+            while let Some(key) = next.take() {
+                let Some(rec) = self.node(t, m, key).filter(|_| reached.insert(key)) else {
+                    break;
+                };
+                next = rec.right.map(|(child, _)| child);
+            }
+            KEYS.iter()
+                .any(|key| self.node(t, m, *key).is_some() && !reached.contains(key))
+        })
+    }
+
+    fn value(&mut self) -> Vec<u8> {
+        self.values = self.values.wrapping_add(1);
+        vec![b'v', self.values]
+    }
+
+    /// A staged batch of the transaction `t` for a node, or `None`
+    /// where a removal finds none.
+    fn stage(&mut self, t: usize, m: M, key: u8, put: bool) -> Result<Option<Waiting>, String> {
+        let new = put.then(|| self.value());
+        stage(&self.txns[t], self.world, self.mine[t].life, m, key, new)
+    }
+
+    fn stage_flat(&mut self, t: usize, which: usize, put: bool) -> Waiting {
+        let all = flats();
+        let (unit, key) = all[which % all.len()].clone();
+        Waiting {
+            stamp: self.txns[t].stamp(),
+            life: self.mine[t].life,
+            changes: Vec::new(),
+            flat: vec![(unit, key, put.then(|| self.value()))],
+        }
+    }
+
+    fn marks(
+        &self,
+        t: usize,
+        got: Result<(), SavepointError>,
+        wanted: Result<(), SavepointError>,
+    ) -> Result<(), String> {
+        match got == wanted {
+            true => Ok(()),
+            false => Err(format!(
+                "a mark of {t} ended as {got:?} where the map has {wanted:?}"
+            )),
+        }
+    }
+
+    fn rewind(&mut self, t: usize, to: usize) {
+        self.mine[t].writes.truncate(to);
+        self.tally.rewinds += 1;
+    }
+
+    /// Makes one step in the writer and in the map.
+    fn step(&mut self, step: &Step) -> Result<(), String> {
+        match *step {
+            Step::Put(t, m, key) | Step::Stage(t, m, key, true) => {
+                let waiting = self.stage(t, m, key, true)?;
+                self.staged(step, t, waiting)
+            }
+            Step::Del(t, m, key) | Step::Stage(t, m, key, false) => {
+                let waiting = self.stage(t, m, key, false)?;
+                self.staged(step, t, waiting)
+            }
+            Step::Flat(t, which, put) | Step::StageFlat(t, which, put) => {
+                let waiting = self.stage_flat(t, which, put);
+                self.staged(step, t, Some(waiting))
+            }
+            Step::Apply(t) => match self.mine[t].waiting.take() {
+                Some(waiting) => {
+                    let applied = self.apply(t, &waiting)?;
+                    self.log.push((step.clone(), Ok(applied)));
+                    Ok(())
+                }
+                None => Ok(()),
+            },
+            Step::DropStaged(t) => {
+                self.mine[t].waiting = None;
+                Ok(())
+            }
+            Step::Commit(t) => self.commit(step, t),
+            Step::Rollback(t) => {
+                self.txns[t].rollback();
+                self.mine[t].end();
+                Ok(())
+            }
+            Step::SpSet(t) => {
+                let mine = &mut self.mine[t];
+                let wanted = match (mine.poisoned, mine.undo_scopes.is_empty()) {
+                    (true, _) => Err(SavepointError::Poisoned),
+                    (false, false) => {
+                        mine.poisoned = true;
+                        self.tally.poisoned += 1;
+                        Err(SavepointError::Poisoned)
+                    }
+                    (false, true) => {
+                        mine.savepoints.push(mine.writes.len());
+                        Ok(())
+                    }
+                };
+                self.marks(t, self.txns[t].set_savepoint(), wanted)
+            }
+            Step::SpBack(t) | Step::SpPop(t) => {
+                let back = matches!(step, Step::SpBack(_));
+                let mine = &mut self.mine[t];
+                let wanted = match (mine.poisoned, mine.undo_scopes.is_empty()) {
+                    (true, _) => Err(SavepointError::Poisoned),
+                    (false, false) => Err(SavepointError::UndoScopeOpen),
+                    (false, true) => mine.savepoints.pop().ok_or(SavepointError::NoSavepoint),
+                };
+                if let (Ok(to), true) = (wanted, back) {
+                    self.rewind(t, to);
+                }
+                let got = match back {
+                    true => self.txns[t].rollback_to_savepoint(),
+                    false => self.txns[t].pop_savepoint(),
+                };
+                self.marks(t, got, wanted.map(|_| ()))
+            }
+            Step::UndoOpen(t) => {
+                let mine = &mut self.mine[t];
+                let wanted = match mine.poisoned {
+                    true => Err(SavepointError::Poisoned),
+                    false => {
+                        mine.undo_scopes.push(mine.writes.len());
+                        self.tally.savepoint_before_scope += u32::from(!mine.savepoints.is_empty());
+                        Ok(())
+                    }
+                };
+                self.marks(t, self.txns[t].begin_undo_scope(), wanted)
+            }
+            Step::UndoFinish(t) | Step::UndoBack(t) => {
+                let back = matches!(step, Step::UndoBack(_));
+                let mine = &mut self.mine[t];
+                let wanted = match mine.poisoned {
+                    true => Err(SavepointError::Poisoned),
+                    false => mine.undo_scopes.pop().ok_or(SavepointError::NoUndoScope),
+                };
+                if let (Ok(to), true) = (wanted, back) {
+                    self.rewind(t, to);
+                }
+                let got = match back {
+                    true => self.txns[t].rollback_undo_scope(),
+                    false => self.txns[t].finish_undo_scope(),
+                };
+                self.marks(t, got, wanted.map(|_| ()))
+            }
+        }
+    }
+
+    /// Takes a staged batch: one that waits is kept, any other is
+    /// applied at once.
+    fn staged(&mut self, step: &Step, t: usize, waiting: Option<Waiting>) -> Result<(), String> {
+        let Some(waiting) = waiting else {
+            return Ok(());
+        };
+        match step {
+            Step::Stage(..) | Step::StageFlat(..) => {
+                self.mine[t].waiting = Some(waiting);
+                Ok(())
+            }
+            _ => self.apply(t, &waiting).map(|_| ()),
+        }
+    }
+
+    fn commit(&mut self, step: &Step, t: usize) -> Result<(), String> {
+        let mine = &self.mine[t];
+        let wanted = match () {
+            () if mine.poisoned => Ended::Poisoned,
+            () if !mine.undo_scopes.is_empty() => Ended::UndoScopeOpen,
+            () if mine.met() => Ended::Conflict,
+            () if mine.writes.is_empty() => Ended::Empty,
+            () => Ended::Published,
+        };
+        let got = match self.txns[t].commit() {
+            Ok(Committed::Empty) => Ended::Empty,
+            Ok(Committed::Published(version)) => {
+                if version != self.version() + 1 {
+                    return Err(format!("a commit made the version {version}"));
+                }
+                Ended::Published
+            }
+            Err(WriterError::Conflict) => Ended::Conflict,
+            Err(WriterError::Poisoned) => Ended::Poisoned,
+            Err(WriterError::UndoScopeOpen) => Ended::UndoScopeOpen,
+            Err(error) => return Err(format!("a commit failed: {error}")),
+        };
+        if got != wanted {
+            return Err(format!(
+                "the commit of {t} ended as {got:?} where the map has {wanted:?}"
+            ));
+        }
+        self.log.push((step.clone(), Err(got)));
+        match got {
+            Ended::Poisoned | Ended::UndoScopeOpen => {}
+            Ended::Conflict | Ended::Empty => {
+                self.tally.conflict += u32::from(got == Ended::Conflict);
+                self.mine[t].end();
+            }
+            Ended::Published => {
+                let mut records = self.latest().clone();
+                let mut keys = BTreeSet::new();
+                for wrote in &self.mine[t].writes {
+                    keys.insert(wrote.at.clone());
+                    match (&wrote.at, &wrote.what) {
+                        (At::Node(m, key), What::Node(rec, _)) => {
+                            records.nodes.insert((*m, *key), rec.clone());
+                        }
+                        (At::Node(m, key), _) => {
+                            records.nodes.remove(&(*m, *key));
+                        }
+                        (At::Flat(unit, key), What::Flat(value)) => {
+                            records.flat.insert((*unit, key.clone()), value.clone());
+                        }
+                        (At::Flat(unit, key), _) => {
+                            records.flat.remove(&(*unit, key.clone()));
+                        }
+                    }
+                }
+                self.mine[t].end();
+                // The commit meets every entry of another transaction
+                // that wrote one of its keys before it (CF2).
+                let version = self.version() + 1;
+                for other in self.mine.iter_mut() {
+                    for wrote in other.writes.iter_mut() {
+                        wrote.met |= keys.contains(&wrote.at) && wrote.first < version;
+                    }
+                }
+                self.committed.push((records, keys));
+                self.tally.published += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Holds what `txn` reads of every record key against `nodes` and
+    /// `flat`, which give what the map has: by the key alone, and by
+    /// every handle that a read ever gave for the key. A key has one
+    /// node, by whatever handle it is read. With `sound`, the view is
+    /// one that no commit has met, and each link in it names the node
+    /// that its key has.
+    fn check(
+        &mut self,
+        who: &str,
+        sound: bool,
+        txn: &Txn<'_>,
+        node: &dyn Fn(&Self, M, u8) -> Option<Rec>,
+        flat: &dyn Fn(&Self, Unit, &[u8]) -> Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let mut nodes = BTreeMap::new();
+        for m in M::BOTH {
+            for key in KEYS {
+                let wanted = node(self, m, key);
+                let hints = self.hints.get(&(m, key)).cloned().unwrap_or_default();
+                for hint in std::iter::once(None).chain(hints.into_iter().map(Some)) {
+                    let shown = show(txn, self.world, m, key, hint)?;
+                    let got = shown.as_ref().map(|shown| &shown.rec);
+                    if got != wanted.as_ref() {
+                        return Err(format!(
+                            "{who} reads {m:?}{key} by {hint:?} as {got:?} where the map has \
+                             {wanted:?}"
+                        ));
+                    }
+                    if let Some(shown) = shown {
+                        let known = self.hints.entry((m, key)).or_default();
+                        if !known.contains(&shown.at) && known.len() < 6 {
+                            known.push(shown.at);
+                        }
+                        let named = (shown.identity, shown.rec.right.map(|_| shown.child));
+                        let first = *nodes.entry((m, key)).or_insert(named);
+                        if first != named {
+                            return Err(format!(
+                                "{who} reads {m:?}{key} by {hint:?} as the node {named:?}, and \
+                                 by its key as {first:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for ((m, key), (_, link)) in nodes.iter().filter(|_| sound) {
+            let child = wanted_child(node(self, *m, *key));
+            let under = child.and_then(|child| nodes.get(&(*m, child)));
+            let (Some(named), Some((child, _))) = (link, under) else {
+                continue;
+            };
+            if named != child {
+                return Err(format!(
+                    "{who}: the link of {m:?}{key} names the node {named:?}, and its key has \
+                     {child:?}"
+                ));
+            }
+        }
+        let roots = M::BOTH.into_iter().map(M::root);
+        for (unit, key) in roots.chain(flats()) {
+            let (got, wanted) = (flat_of(txn, self.world, unit, &key), flat(self, unit, &key));
+            if got != wanted {
+                return Err(format!(
+                    "{who} reads the flat record {key:?} of {unit} as {got:?} where the map has \
+                     {wanted:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Holds every transaction, and the committed state as a new
+    /// transaction reads it, against the map.
+    fn check_all(&mut self) -> Result<(), String> {
+        let session = self.session;
+        for t in 0..TXNS {
+            let txn = std::mem::replace(&mut self.txns[t], session.begin());
+            let checked = self.check(
+                &format!("the transaction {t}"),
+                !self.mine[t].met(),
+                &txn,
+                &|case, m, key| case.node(t, m, key),
+                &|case, unit, key| case.flat(t, unit, key),
+            );
+            self.txns[t] = txn;
+            checked?;
+        }
+        let new = session.begin();
+        self.check(
+            "a new transaction",
+            true,
+            &new,
+            &|case, m, key| case.latest().nodes.get(&(m, key)).cloned(),
+            &|case, unit, key| case.latest().flat.get(&(unit, key.to_vec())).cloned(),
+        )
+    }
+}
+
+/// The key that the link of a record names.
+fn wanted_child(rec: Option<Rec>) -> Option<u8> {
+    rec.and_then(|rec| rec.right).map(|(child, _)| child)
+}
+
+/// Runs `steps` with `fault` planted, and holds the writer against the
+/// map after each: what it came to, or the first difference.
+fn run(
+    steps: &[Step],
+    fault: Option<Fault>,
+) -> Result<(Tally, Vec<(Step, Result<Applied, Ended>)>), String> {
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        plant(fault);
+        let world = World::new();
+        let session = Session::over(2).map_err(|error| error.to_string())?;
+        let mut case = Case::new(&world, &session);
+        case.check_all()?;
+        for (at, step) in steps.iter().enumerate() {
+            let made = case.step(step).and_then(|()| case.check_all());
+            made.map_err(|error| format!("step {} of {}, {step:?}: {error}", at + 1, steps.len()))?;
+        }
+        Ok((case.tally, case.log))
+    }));
+    plant(None);
+    ran.unwrap_or_else(|_| Err("the writer panicked".to_owned()))
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, count: u64) -> u64 {
+        (self.next() >> 11) % count
+    }
+}
+
+/// The steps of the case `seed`.
+fn steps_of(seed: u64, len: usize) -> Vec<Step> {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    for _ in 0..4 {
+        rng.next();
+    }
+    let mut steps = Vec::with_capacity(len);
+    while steps.len() < len {
+        let t = rng.below(TXNS as u64) as usize;
+        let m = M::BOTH[rng.below(2) as usize];
+        let key = KEYS[rng.below(3) as usize];
+        // The host of `Y` stays.
+        let goes = match (m, key) {
+            (M::X, HOST) => 3,
+            (_, key) => key,
+        };
+        let which = rng.below(4) as usize;
+        steps.push(match rng.below(100) {
+            0..22 => Step::Put(t, m, key),
+            22..32 => Step::Del(t, m, goes),
+            32..37 => Step::Flat(t, which, rng.below(3) > 0),
+            37..47 => Step::Stage(t, m, key, true),
+            47..52 => Step::Stage(t, m, goes, false),
+            52..55 => Step::StageFlat(t, which, rng.below(2) > 0),
+            55..67 => Step::Apply(t),
+            67..69 => Step::DropStaged(t),
+            69..81 => Step::Commit(t),
+            81..84 => Step::Rollback(t),
+            84..89 => Step::SpSet(t),
+            89..92 => Step::SpBack(t),
+            92..94 => Step::SpPop(t),
+            94..97 => Step::UndoOpen(t),
+            97..98 => Step::UndoFinish(t),
+            _ => Step::UndoBack(t),
+        });
+    }
+    steps
+}
+
+/// The fewest of `steps` that still fail, found by leaving out one step
+/// at a time, with what they fail with.
+fn shrink(mut steps: Vec<Step>, fault: Option<Fault>) -> (Vec<Step>, String) {
+    let mut error = run(&steps, fault).err().unwrap_or_default();
+    loop {
+        let before = steps.len();
+        let mut at = 0;
+        while at < steps.len() {
+            let mut fewer = steps.clone();
+            fewer.remove(at);
+            match run(&fewer, fault) {
+                Err(still) => (steps, error) = (fewer, still),
+                Ok(_) => at += 1,
+            }
+        }
+        if steps.len() == before {
+            return (steps, error);
+        }
+    }
+}
+
+fn setting(name: &str, default: u64) -> u64 {
+    let asked = std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok());
+    asked.unwrap_or(default)
+}
+
+const STEPS: usize = 48;
+
+#[test]
+fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
+    let cases = setting("LIGNIN_WRITER_MODEL_CASES", 600);
+    let mut tally = Tally::default();
+    for seed in 0..cases {
+        let steps = steps_of(seed, STEPS);
+        match run(&steps, None) {
+            Ok((made, _)) => tally.add(&made),
+            Err(_) => {
+                let (steps, error) = shrink(steps, None);
+                panic!(
+                    "case {seed}, in {} steps:\n{steps:#?}\n{error}",
+                    steps.len()
+                );
+            }
+        }
+    }
+    println!("{cases} cases: {tally:?}");
+    // The cases are worth what they make: each of these at least once.
+    let made = [
+        ("an application under a changed stamp", tally.changed_stamp),
+        ("a record that no link leads to", tally.unlinked),
+        ("a refusal with NoChild", tally.no_child),
+        ("a refusal with ValueTaken", tally.value_taken),
+        ("a refusal with NoValue", tally.no_value),
+        ("a conflict", tally.conflict),
+        (
+            "a kept value that a commit wrote since its read",
+            tally.kept_value_met,
+        ),
+        ("a link laid to a key with no node", tally.laid_to_no_node),
+        ("a removal of a key with no node", tally.removal_of_nothing),
+        ("a node brought back", tally.brought_back),
+        (
+            "an undo scope beside a savepoint",
+            tally.savepoint_before_scope,
+        ),
+        ("a poisoned transaction", tally.poisoned),
+        ("a rewind", tally.rewinds),
+        ("a commit", tally.published),
+    ];
+    for (what, count) in made {
+        assert!(count > 0, "no case made {what}: {tally:?}");
+    }
+}
+
+#[test]
+fn each_rule_that_is_taken_out_fails_against_the_map() {
+    let cases = setting("LIGNIN_WRITER_MODEL_FAULT_CASES", 600);
+    let mut missed: Vec<Fault> = Vec::new();
+    for fault in Fault::ALL {
+        let found = (0..cases).find(|seed| run(&steps_of(*seed, STEPS), Some(fault)).is_err());
+        match found {
+            Some(seed) => println!("{fault:?}: the case {seed} fails"),
+            None => missed.push(fault),
+        }
+    }
+    // A rewind changes what a kept value is: a put behind a savepoint,
+    // a batch that keeps that value, the rollback, the application.
+    let rewound = {
+        use Step::{Apply, Put, SpBack, SpSet, Stage};
+        let (t, y) = (0, M::Y);
+        [
+            SpSet(t),
+            Put(t, y, 1),
+            Stage(t, y, 2, true),
+            SpBack(t),
+            Apply(t),
+        ]
+    };
+    assert!(run(&rewound, None).is_ok());
+    for fault in std::mem::take(&mut missed) {
+        match run(&rewound, Some(fault)) {
+            Err(_) => println!("{fault:?}: the case of a rewind under a kept value fails"),
+            Ok(_) => missed.push(fault),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "no case of {cases} fails with {missed:?}"
+    );
+    // With nothing planted the first case passes again: a plant ends
+    // with its run.
+    assert!(run(&steps_of(0, STEPS), None).is_ok());
+}
+
+/// The staging sequences of the protocol's model, by its own titles:
+/// the steps, how the application of the waiting batch ends, and how
+/// the last commit of the transaction 0 ends. The model's `Seal` and
+/// `HandOver` have no counterpart: nothing is written back here.
+fn sequences() -> Vec<(&'static str, Vec<Step>, Option<Applied>, Ended)> {
+    use Step::{Apply, Commit, Del, DropStaged, Put, SpBack, SpSet, Stage};
+    use M::{X, Y};
+    let (taken, published) = (Some(Applied::Taken), Ended::Published);
+    vec![
+        (
+            "a put staged; another removes the key and makes it again and commits; the \
+             application",
+            vec![
+                Stage(0, X, 1, true),
+                Del(1, X, 1),
+                Put(1, X, 1),
+                Commit(1),
+                Apply(0),
+                Commit(0),
+            ],
+            taken,
+            published,
+        ),
+        (
+            "a new node staged; another batch of the transaction makes the key; the application \
+             takes that node, and the link of the node before follows",
+            vec![Stage(0, Y, 2, true), Put(0, Y, 2), Apply(0), Commit(0)],
+            taken,
+            published,
+        ),
+        (
+            "the same (the links inside the change set)",
+            vec![Stage(0, Y, 2, true), Put(0, Y, 2), Apply(0), Commit(0)],
+            taken,
+            published,
+        ),
+        (
+            "a put staged; another batch of the transaction removes the key; the application \
+             makes it again and the host's link follows",
+            vec![Stage(0, Y, 1, true), Del(0, Y, 1), Apply(0), Commit(0)],
+            taken,
+            published,
+        ),
+        (
+            "a put staged; another batch removes the key and a third makes it again; the \
+             application",
+            vec![
+                Stage(0, Y, 1, true),
+                Del(0, Y, 1),
+                Put(0, Y, 1),
+                Apply(0),
+                Commit(0),
+            ],
+            taken,
+            published,
+        ),
+        (
+            "a put staged over a key that the transaction removed behind a savepoint; the \
+             rollback; the application (a rewind and the stamp)",
+            vec![
+                SpSet(0),
+                Del(0, Y, 1),
+                Stage(0, Y, 1, true),
+                SpBack(0),
+                Apply(0),
+                Commit(0),
+            ],
+            taken,
+            published,
+        ),
+        (
+            "a put staged; a foreign commit replaces the value of a node above; the \
+             application; the commit is refused by the date of the read (CF2a)",
+            vec![
+                Stage(0, Y, 1, true),
+                Put(1, X, 1),
+                Commit(1),
+                Apply(0),
+                Commit(0),
+            ],
+            taken,
+            Ended::Conflict,
+        ),
+        (
+            "a put staged whose record links to a node that the transaction then removes and \
+             makes again; the application",
+            vec![
+                Put(1, Y, 2),
+                Commit(1),
+                Stage(0, Y, 1, true),
+                Del(0, Y, 2),
+                Put(0, Y, 2),
+                Apply(0),
+                Commit(0),
+            ],
+            taken,
+            published,
+        ),
+        (
+            "a put staged whose record links to a node of the transaction that a rollback takes \
+             away; the application; the commit",
+            vec![
+                Put(1, Y, 2),
+                SpSet(0),
+                Put(0, Y, 2),
+                Commit(1),
+                Stage(0, Y, 1, true),
+                SpBack(0),
+                Apply(0),
+                Commit(0),
+            ],
+            taken,
+            published,
+        ),
+        (
+            "a put staged whose record links to a node that a foreign commit removes: in a \
+             transaction that no commit has met the application is refused (NoChild), the batch \
+             is gone and the transaction is as it was",
+            vec![
+                Put(1, Y, 2),
+                Commit(1),
+                Stage(0, Y, 1, true),
+                Del(2, Y, 2),
+                Commit(2),
+                Apply(0),
+                Put(0, Y, 1),
+                Commit(0),
+            ],
+            Some(Applied::NoChild),
+            published,
+        ),
+        (
+            "the same where the transaction removes the node itself: refused as well",
+            vec![
+                Put(1, Y, 2),
+                Commit(1),
+                Stage(0, Y, 1, true),
+                Del(0, Y, 2),
+                Apply(0),
+                Put(0, Y, 1),
+                Commit(0),
+            ],
+            Some(Applied::NoChild),
+            published,
+        ),
+        (
+            "the same in a transaction that the foreign commit has met: the record is laid as \
+             it is and the walk ends at the key with no node (WT7b); its commit fails (CF2)",
+            vec![
+                Put(1, Y, 2),
+                Commit(1),
+                Put(0, X, 1),
+                Stage(0, Y, 1, true),
+                Del(2, Y, 2),
+                Commit(2),
+                Apply(0),
+                Put(0, Y, 1),
+                Commit(0),
+            ],
+            taken,
+            Ended::Conflict,
+        ),
+        (
+            "a new node staged with the root's record; another batch of the transaction makes \
+             the key; the application takes that node and writes the root's record again",
+            vec![
+                Del(1, X, 1),
+                Commit(1),
+                Stage(0, X, 1, true),
+                Put(0, X, 1),
+                Apply(0),
+                Commit(0),
+            ],
+            taken,
+            published,
+        ),
+        (
+            "a put staged below a root that has no node above it; another batch of the \
+             transaction makes that node; the application does not write it, and its hash stays",
+            vec![
+                Del(1, X, 1),
+                Commit(1),
+                Stage(0, Y, 1, true),
+                Put(0, X, 1),
+                Apply(0),
+                Commit(0),
+            ],
+            taken,
+            published,
+        ),
+        (
+            "a put staged whose batch keeps the value of the node before it; a foreign commit \
+             removes that node; the application is refused (CF2a, ValueTaken), and the \
+             transaction goes on",
+            vec![
+                Stage(0, Y, 2, true),
+                Del(1, Y, 1),
+                Commit(1),
+                Apply(0),
+                Put(0, Y, 2),
+                Commit(0),
+            ],
+            Some(Applied::ValueTaken),
+            published,
+        ),
+        (
+            "the same where the transaction removes the node itself (NoValue)",
+            vec![
+                Stage(0, Y, 2, true),
+                Del(0, Y, 1),
+                Apply(0),
+                Put(0, Y, 2),
+                Commit(0),
+            ],
+            Some(Applied::NoValue),
+            published,
+        ),
+        (
+            "a removal staged; another batch of the transaction removes the key; the \
+             application is a write of the key that changes no node",
+            vec![Stage(0, Y, 1, false), Del(0, Y, 1), Apply(0), Commit(0)],
+            taken,
+            published,
+        ),
+        (
+            "a removal staged; a foreign commit removes the key; the application dates the key, \
+             and a later foreign put of it makes the commit fail (CF2)",
+            vec![
+                Stage(0, X, 1, false),
+                Del(1, X, 1),
+                Commit(1),
+                Apply(0),
+                Put(2, X, 1),
+                Commit(2),
+                Commit(0),
+            ],
+            taken,
+            Ended::Conflict,
+        ),
+        (
+            "a batch staged and dropped; the transaction goes on",
+            vec![Stage(0, Y, 2, true), DropStaged(0), Put(0, Y, 1), Commit(0)],
+            None,
+            published,
+        ),
+        (
+            "a delete staged; another batch states the value of the node; the application \
+             removes it",
+            vec![Stage(0, Y, 1, false), Put(0, Y, 1), Apply(0), Commit(0)],
+            taken,
+            published,
+        ),
+    ]
+}
+
+#[test]
+fn the_staging_sequences_of_the_protocol_s_model_end_as_the_model_has_them() {
+    let mut tally = Tally::default();
+    for (title, steps, applied, ended) in sequences() {
+        let (made, log) = match run(&steps, None) {
+            Ok(ran) => ran,
+            Err(error) => panic!("{title}:\n{steps:#?}\n{error}"),
+        };
+        tally.add(&made);
+        let application = log.iter().find(|(step, _)| *step == Step::Apply(0));
+        let got = application.and_then(|(_, how)| how.ok());
+        assert_eq!(got, applied, "the application of: {title}");
+        let commit = log.iter().rev().find(|(step, _)| *step == Step::Commit(0));
+        let got = commit.and_then(|(_, how)| how.err());
+        assert_eq!(got, Some(ended), "the last commit of: {title}");
+        // None of them applies its batch under the stamp it was staged
+        // under.
+        if applied == Some(Applied::Taken) {
+            assert_eq!(made.changed_stamp, 1, "{title}");
+        }
+    }
+    assert!(tally.removal_of_nothing >= 2, "{tally:?}");
+    assert!(tally.laid_to_no_node >= 1, "{tally:?}");
+    assert!(tally.kept_value_met >= 1, "{tally:?}");
+}

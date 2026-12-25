@@ -1,5 +1,7 @@
 //! The writer held to small Merks whose pages are a map.
 
+mod model;
+
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
@@ -567,4 +569,82 @@ fn a_view_that_is_held_reads_what_it_read_whatever_is_committed_after_it() {
     let generation = session.generation(X).unwrap();
     assert_eq!(held.nodes().noted(generation, b"b"), None);
     assert!(newest.nodes().noted(generation, b"b").is_some());
+}
+
+/// A transaction removes a record that is not there, a commit outside it
+/// writes the record's key after that, and the transaction commits: how
+/// that commit ends. With `flat` the record is a flat one, and else the
+/// one node of a Merk, which another commit took away between the
+/// staging of the removal and its application.
+fn a_removal_of_nothing_and_a_foreign_put(flat: bool) -> Result<Committed, WriterError> {
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    if !flat {
+        pages.cell(1, b"a", b"one", None);
+    }
+    let pages = pages;
+    let record = |txn: &Txn<'_>, value: Option<&[u8]>| {
+        let write = match value {
+            Some(value) => RecordWrite::put(Column::Meta, X, b"k", value),
+            None => RecordWrite::delete(Column::Meta, X, b"k"),
+        };
+        let batch = Batch {
+            records: &[write],
+            ..Batch::default()
+        };
+        txn.apply(&batch, &Staged::at(txn.stamp()), &pages).unwrap();
+    };
+    let txn = session.begin();
+    match flat {
+        true => {
+            record(&txn, None);
+            let other = session.begin();
+            record(&other, Some(b"v"));
+            assert_eq!(other.commit(), Ok(Committed::Published(1)));
+        }
+        false => {
+            // The removal is staged while the node is there.
+            let staged = Staged::at(txn.stamp());
+            let taker = session.begin();
+            apply(&taker, &pages, &[], &[b"a"]).unwrap();
+            assert_eq!(taker.commit(), Ok(Committed::Published(1)));
+            let merk = MerkWrite {
+                subtree: X,
+                nodes: &[],
+                removed: &[b"a"],
+                root: RootPut::Keep,
+                anchored: false,
+                whole: false,
+            };
+            let batch = Batch {
+                merks: &[merk],
+                ..Batch::default()
+            };
+            txn.apply(&batch, &staged, &pages).unwrap();
+            assert_eq!(txn.noted(X, b"a").unwrap(), Some(None), "the node is gone");
+            let maker = session.begin();
+            let made = [put(b"a", &[9; 32], ValuePut::Value(b"again"), None)];
+            apply(&maker, &pages, &made, &[]).unwrap();
+            assert_eq!(maker.commit(), Ok(Committed::Published(2)));
+        }
+    }
+    txn.commit()
+}
+
+#[test]
+fn a_removal_that_finds_nothing_is_a_write_of_its_key_with_its_own_date() {
+    use super::fault::{plant, Fault};
+    for flat in [true, false] {
+        // The removal changes no record, and nothing else of its batch
+        // is written: its date alone meets the commit that wrote the key
+        // after it (`transactions.md` ST5, CF2).
+        let ended = a_removal_of_nothing_and_a_foreign_put(flat);
+        assert_eq!(ended, Err(WriterError::Conflict), "flat: {flat}");
+        // With the removal left undated the commit passes: it is this
+        // test that holds the date.
+        plant(Some(Fault::RemovalOfNothingUndated));
+        let ended = a_removal_of_nothing_and_a_foreign_put(flat);
+        plant(None);
+        assert_ne!(ended, Err(WriterError::Conflict), "flat: {flat}");
+    }
 }
