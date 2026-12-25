@@ -1427,3 +1427,150 @@ fn a_subtree_that_is_moved_onto_the_prefix_of_a_dropped_one_is_read_there() {
         }
     }
 }
+
+/// What [`second_of_two`] cost and left.
+#[derive(Debug, PartialEq)]
+struct SecondOfTwo {
+    /// What each of the three batches cost: Merk's cost and the batch's.
+    costs: [OperationCost; 3],
+    /// The key of the root of the second Merk, as the store names it
+    /// for the subtree: after the first batch, when the second
+    /// transaction begins, as its handle left it, as the store names it
+    /// then, and for a transaction that begins after both commits.
+    roots: [Option<Vec<u8>>; 5],
+    /// The nodes of the second Merk from the root that the store names:
+    /// as the second transaction reads them after its batch, and as a
+    /// transaction reads them that begins after both commits; and the
+    /// nodes of the first Merk then.
+    nodes: [Vec<(Vec<u8>, Vec<u8>)>; 3],
+    /// How the two commits ended.
+    ended: [Ended; 2],
+}
+
+/// An element of the Merk of `ROOT` that hosts two Merks. One
+/// transaction enters both with the put of the element, writes three
+/// nodes into each and commits. A second writes nine more nodes into
+/// the second Merk alone, which gets another root, and reads it while
+/// the node of the element is not written. It writes the element in a
+/// batch of its own before it commits: the engine keeps every committed
+/// element pointing at the roots that the Merks it hosts have.
+fn second_of_two<'a>(begin: &dyn Fn() -> Side<'a>) -> SecondOfTwo {
+    let (one, two): (Prefix, Prefix) = ([221; 32], [222; 32]);
+    let under = |prefix: Prefix| LigninSubtree {
+        prefix,
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(50),
+            hosted: vec![one, two],
+        }),
+    };
+    let (first_of, second_of) = (under(one), under(two));
+    let named = |view: LigninView<'_>, prefix: &Prefix| {
+        let entry = view.entry(prefix).expect("the entry is read");
+        entry.and_then(|entry| entry.root_key)
+    };
+
+    let first = begin();
+    let view = first.view();
+    let staged = LigninBatch::new();
+    for subtree in [&first_of, &second_of] {
+        staged.enter(subtree, b"tree").expect("the enter is staged");
+    }
+    let mut upper = open_in(view, &ROOT, Some(&staged), None);
+    let mut entered = apply(&mut upper, &[put(50, 0)]);
+    drop(upper);
+    let nodes: Vec<_> = (0..3).map(|key| put(key, 1)).collect();
+    for subtree in [&first_of, &second_of] {
+        let mut lower = open_in(view, subtree, Some(&staged), None);
+        entered += apply(&mut lower, &nodes);
+    }
+    let applied = staged.apply(view);
+    entered += applied.cost;
+    applied.value.expect("the batch is applied");
+    let at_first = named(view, &two);
+    let ended_first = first.commit();
+    drop(first);
+
+    let second = begin();
+    let view = second.view();
+    let found = named(view, &two);
+    let staged = LigninBatch::new();
+    let mut lower = open_in(view, &second_of, Some(&staged), found.clone());
+    let more: Vec<_> = (100..109).map(|key| put(key, 2)).collect();
+    let mut alone = apply(&mut lower, &more);
+    let left = lower.root_key();
+    drop(lower);
+    let applied = staged.apply(view);
+    alone += applied.cost;
+    applied.value.expect("the second Merk is written alone");
+    let then = named(view, &two);
+    let within = read_in(view, &second_of, &then);
+    // The element, with what it hosts said by whoever applies the batch.
+    let staged = LigninBatch::new();
+    let above = named(view, &ROOT.prefix);
+    let mut upper = open_in(view, &ROOT, Some(&staged), above);
+    let mut element = apply(&mut upper, &[put(50, 3)]);
+    drop(upper);
+    let settled = staged.settle(view);
+    element += settled.cost;
+    let mut settled = settled.value.expect("the batch is settled");
+    settled.host(second_of.host.as_ref().expect("the element"));
+    let applied = LigninSettled::apply(vec![settled], view, &[]);
+    element += applied.cost;
+    applied.value.expect("the element is written");
+    let ended_second = second.commit();
+    drop(second);
+
+    let later = begin();
+    let view = later.view();
+    let at_last = named(view, &two);
+    SecondOfTwo {
+        costs: [entered, alone, element],
+        nodes: [
+            within,
+            read_in(view, &second_of, &at_last),
+            read_in(view, &first_of, &named(view, &one)),
+        ],
+        roots: [at_first, found, left, then, at_last],
+        ended: [ended_first, ended_second],
+    }
+}
+
+/// An element hosts two Merks, and the second is written alone and gets
+/// another root. Until the node of the element is written again, what a
+/// record of that node states of the second Merk is its root as it was.
+/// The store names the new root for the subtree all the same, in the
+/// transaction that wrote it, and every node of the Merk is read from
+/// it: the writer that keeps nothing keeps the root of a Merk by the
+/// Merk, from each change set that states another, and reads the node
+/// under it by its key.
+///
+/// No such state is committed: the engine's check of a committed
+/// version holds each element to the roots of the Merks it hosts, so a
+/// transaction writes the element before it commits, and with it the
+/// record of its node.
+///
+/// The writer reads, charges and ends as the engine's transactions do.
+#[test]
+fn the_second_merk_of_an_element_that_is_written_alone_is_opened_at_its_new_root() {
+    let engine = Lignin::new();
+    let wanted = second_of_two(&|| Side::Engine(&engine, engine.path().begin()));
+
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        Side::Writer(LigninUnkept::new(base, session.begin()))
+    };
+    let got = second_of_two(&begin);
+    assert_eq!(got, wanted);
+    assert_eq!(got.ended, [Ended::Published; 2]);
+    let [at_first, found, left, then, at_last] = &got.roots;
+    assert!(at_first.is_some() && found == at_first);
+    assert_ne!(left, at_first, "the root is another node");
+    assert!(then == left && at_last == left);
+    assert_eq!(got.nodes[0].len(), 12);
+    assert_eq!(got.nodes[1], got.nodes[0]);
+    assert_eq!(got.nodes[2].len(), 3);
+}

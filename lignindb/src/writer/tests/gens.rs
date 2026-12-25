@@ -998,6 +998,39 @@ fn sequences() -> Vec<(&'static str, Vec<Step>)> {
                 Commit(1),
             ],
         ),
+        // Not of the model: what a commit beside enters below a prefix
+        // that the transaction dropped, under the subtree that the
+        // commit made there again, is taken by the transaction's drop.
+        (
+            "a transaction dropped a subtree that a commit beside makes again with a \
+             subtree below it: it reads nothing under either prefix, and its commit is \
+             refused",
+            vec![
+                Drop(0, 1),
+                Remake(1, 1),
+                Put(1, 1, 0),
+                EnterUnder(1, 2, 1),
+                Put(1, 2, 0),
+                Commit(1),
+                Conflict(0),
+            ],
+        ),
+        (
+            "the same where a subtree was committed below the dropped one before, and the \
+             commit beside enters one there again",
+            vec![
+                EnterUnder(2, 2, 1),
+                Put(2, 2, 0),
+                Commit(2),
+                Drop(0, 1),
+                Remake(1, 1),
+                Put(1, 1, 0),
+                EnterUnder(1, 2, 1),
+                Put(1, 2, 1),
+                Commit(1),
+                Conflict(0),
+            ],
+        ),
         (
             "30: the transaction that asked first rolls back while another holds what it was \
              given",
