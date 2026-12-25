@@ -427,6 +427,79 @@ struct Waiting {
     life: u64,
     changes: Vec<Change>,
     flat: Vec<(Unit, Vec<u8>, Option<Vec<u8>>)>,
+    /// How many operations staged into it.
+    operations: u32,
+}
+
+/// The most batches of one transaction that wait at once: one that is
+/// staged beside as many drops the oldest.
+const WAITING: usize = 3;
+
+impl Waiting {
+    /// Takes `later` in as a further operation of this batch, whose
+    /// handles read what the handles of this one read: the batch then
+    /// holds one outcome for each key, by the rule of the batch above
+    /// the writer (`transactions.md` GM0). The later operation's write
+    /// of a key stands, and a put of it that keeps its value keeps the
+    /// one that the batch states for the key.
+    ///
+    /// `false`, with nothing taken in, where the two were staged under
+    /// different stamps, or the later operation keeps the value of a
+    /// node that this one removes: such a batch has no value for it.
+    fn take_in(&mut self, later: &Self) -> bool {
+        if self.stamp != later.stamp || self.life != later.life {
+            return false;
+        }
+        let mut merged = self.clone();
+        for change in &later.changes {
+            let held = merged.changes.iter().position(|held| held.m == change.m);
+            let Some(held) = held.map(|at| &mut merged.changes[at]) else {
+                merged.changes.push(change.clone());
+                continue;
+            };
+            for gone in &change.removed {
+                held.puts.retain(|put| put.key != *gone);
+                if !held.removed.contains(gone) {
+                    held.removed.push(*gone);
+                }
+            }
+            for put in &change.puts {
+                let mut put = put.clone();
+                if let Some(at) = held.removed.iter().position(|gone| *gone == put.key) {
+                    if put.keep {
+                        return false;
+                    }
+                    held.removed.remove(at);
+                }
+                match held.puts.iter().position(|earlier| earlier.key == put.key) {
+                    Some(at) => {
+                        let earlier = &held.puts[at];
+                        if put.keep && !earlier.keep {
+                            put.keep = false;
+                            put.rec.value = earlier.rec.value.clone();
+                        }
+                        held.puts[at] = put;
+                    }
+                    None => held.puts.push(put),
+                }
+            }
+            held.puts.sort_by_key(|put| put.key);
+            held.removed.sort_unstable();
+        }
+        for (unit, key, value) in &later.flat {
+            let held = merged
+                .flat
+                .iter()
+                .position(|(held, name, _)| held == unit && name == key);
+            match held {
+                Some(at) => merged.flat[at].2 = value.clone(),
+                None => merged.flat.push((*unit, key.clone(), value.clone())),
+            }
+        }
+        merged.operations += later.operations;
+        *self = merged;
+        true
+    }
 }
 
 /// What a handle makes of a Merk it walked for a put of `new` under
@@ -519,6 +592,7 @@ fn stage(
         life,
         changes: Vec::new(),
         flat: Vec::new(),
+        operations: 1,
     };
     let made = |m: M, made: Made, waiting: &mut Waiting| {
         if let Some(root) = made.root {
@@ -613,7 +687,8 @@ struct Mine {
     poisoned: bool,
     /// How often it ended.
     life: u64,
-    waiting: Option<Waiting>,
+    /// The batches that wait, in the order they were staged.
+    waiting: Vec<Waiting>,
 }
 
 impl Mine {
@@ -626,7 +701,7 @@ impl Mine {
     }
 
     fn end(&mut self) {
-        let (life, waiting) = (self.life + 1, self.waiting.take());
+        let (life, waiting) = (self.life + 1, std::mem::take(&mut self.waiting));
         *self = Self {
             life,
             waiting,
@@ -668,7 +743,16 @@ enum Step {
     Stage(usize, M, u8, bool),
     /// A flat record put or removed, staged to wait.
     StageFlat(usize, usize, bool),
+    /// A put of a node, or with `false` its removal, staged as a
+    /// further operation of the newest batch that waits, where that one
+    /// is of the same stamp, and as a batch of its own otherwise.
+    StageMore(usize, M, u8, bool),
+    /// The oldest batch that waits is applied.
     Apply(usize),
+    /// The newest batch that waits is applied, before those that were
+    /// staged before it.
+    ApplyNewest(usize),
+    /// The oldest batch that waits is given up.
     DropStaged(usize),
     Commit(usize),
     Rollback(usize),
@@ -698,6 +782,11 @@ struct Tally {
     poisoned: u32,
     rewinds: u32,
     published: u32,
+    /// The batches that were applied while another batch of their
+    /// transaction waited.
+    beside_waiting: u32,
+    /// The batches of more than one operation that were applied.
+    of_operations: u32,
 }
 
 impl Tally {
@@ -721,6 +810,8 @@ impl Tally {
             (&mut self.poisoned, other.poisoned),
             (&mut self.rewinds, other.rewinds),
             (&mut self.published, other.published),
+            (&mut self.beside_waiting, other.beside_waiting),
+            (&mut self.of_operations, other.of_operations),
         ];
         for (mine, theirs) in pairs {
             *mine += theirs;
@@ -1023,6 +1114,7 @@ impl<'s> Case<'s> {
             life: self.mine[t].life,
             changes: Vec::new(),
             flat: vec![(unit, key, put.then(|| self.value()))],
+            operations: 1,
         }
     }
 
@@ -1048,11 +1140,15 @@ impl<'s> Case<'s> {
     /// Makes one step in the writer and in the map.
     fn step(&mut self, step: &Step) -> Result<(), String> {
         match *step {
-            Step::Put(t, m, key) | Step::Stage(t, m, key, true) => {
+            Step::Put(t, m, key)
+            | Step::Stage(t, m, key, true)
+            | Step::StageMore(t, m, key, true) => {
                 let waiting = self.stage(t, m, key, true)?;
                 self.staged(step, t, waiting)
             }
-            Step::Del(t, m, key) | Step::Stage(t, m, key, false) => {
+            Step::Del(t, m, key)
+            | Step::Stage(t, m, key, false)
+            | Step::StageMore(t, m, key, false) => {
                 let waiting = self.stage(t, m, key, false)?;
                 self.staged(step, t, waiting)
             }
@@ -1060,16 +1156,29 @@ impl<'s> Case<'s> {
                 let waiting = self.stage_flat(t, which, put);
                 self.staged(step, t, Some(waiting))
             }
-            Step::Apply(t) => match self.mine[t].waiting.take() {
-                Some(waiting) => {
-                    let applied = self.apply(t, &waiting)?;
-                    self.log.push((step.clone(), Ok(applied)));
-                    Ok(())
+            Step::Apply(t) | Step::ApplyNewest(t) => {
+                let waits = &mut self.mine[t].waiting;
+                let waiting = match step {
+                    Step::ApplyNewest(_) => waits.pop(),
+                    _ => (!waits.is_empty()).then(|| waits.remove(0)),
+                };
+                let Some(waiting) = waiting else {
+                    return Ok(());
+                };
+                let beside = !self.mine[t].waiting.is_empty();
+                let applied = self.apply(t, &waiting)?;
+                if applied == Applied::Taken {
+                    self.tally.beside_waiting += u32::from(beside);
+                    self.tally.of_operations += u32::from(waiting.operations > 1);
                 }
-                None => Ok(()),
-            },
+                self.log.push((step.clone(), Ok(applied)));
+                Ok(())
+            }
             Step::DropStaged(t) => {
-                self.mine[t].waiting = None;
+                let waits = &mut self.mine[t].waiting;
+                if !waits.is_empty() {
+                    waits.remove(0);
+                }
                 Ok(())
             }
             Step::Commit(t) => self.commit(step, t),
@@ -1148,9 +1257,21 @@ impl<'s> Case<'s> {
         let Some(waiting) = waiting else {
             return Ok(());
         };
+        let waits = &mut self.mine[t].waiting;
+        let further = match step {
+            Step::StageMore(..) => waits
+                .last_mut()
+                .is_some_and(|newest| newest.take_in(&waiting)),
+            _ => false,
+        };
         match step {
-            Step::Stage(..) | Step::StageFlat(..) => {
-                self.mine[t].waiting = Some(waiting);
+            Step::Stage(..) | Step::StageFlat(..) | Step::StageMore(..) => {
+                if !further {
+                    if waits.len() == WAITING {
+                        waits.remove(0);
+                    }
+                    waits.push(waiting);
+                }
                 Ok(())
             }
             _ => self.apply(t, &waiting).map(|_| ()),
@@ -1388,10 +1509,13 @@ fn steps_of(seed: u64, len: usize) -> Vec<Step> {
             0..22 => Step::Put(t, m, key),
             22..32 => Step::Del(t, m, goes),
             32..37 => Step::Flat(t, which, rng.below(3) > 0),
-            37..47 => Step::Stage(t, m, key, true),
-            47..52 => Step::Stage(t, m, goes, false),
+            37..43 => Step::Stage(t, m, key, true),
+            43..47 => Step::StageMore(t, m, key, true),
+            47..50 => Step::Stage(t, m, goes, false),
+            50..52 => Step::StageMore(t, m, goes, false),
             52..55 => Step::StageFlat(t, which, rng.below(2) > 0),
-            55..67 => Step::Apply(t),
+            55..63 => Step::Apply(t),
+            63..67 => Step::ApplyNewest(t),
             67..69 => Step::DropStaged(t),
             69..81 => Step::Commit(t),
             81..84 => Step::Rollback(t),
@@ -1476,6 +1600,11 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
         ("a poisoned transaction", tally.poisoned),
         ("a rewind", tally.rewinds),
         ("a commit", tally.published),
+        (
+            "a batch applied while another of its transaction waits",
+            tally.beside_waiting,
+        ),
+        ("a batch of more than one operation", tally.of_operations),
     ];
     for (what, count) in made {
         assert!(count > 0, "no case made {what}: {tally:?}");
