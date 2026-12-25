@@ -1033,6 +1033,24 @@ impl<'s> Txn<'s> {
                 aggregate: Small::new(put.aggregate),
             };
             let key = Key::new(put.key);
+            // A child that the node had under the same key before is the
+            // same node, whether the change set writes it or not, while
+            // the transaction is as the handle read it: a key is put or
+            // removed by a change set, never both.
+            if told.as_read
+                && let Some(old) = old.record()
+                && let Some(had) = [old.left.as_ref(), old.right.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find(|link| *link.key == *put.key && link.child.is_some())
+            {
+                return Ok(Some(Link {
+                    child: had.child,
+                    hint: had.hint,
+                    key,
+                    side,
+                }));
+            }
             // A child that the same change set writes.
             let written = match in_order {
                 true => (merk.nodes.binary_search_by(|node| node.key.cmp(put.key))).ok(),
