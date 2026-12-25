@@ -689,6 +689,13 @@ pub struct Perf {
     dir: PathBuf,
 }
 
+impl Drop for Perf {
+    /// Leaves no `perf` behind, whatever became of the measurement.
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
 /// What `perf` answers, line by line, read by a thread of its own. The
 /// thread ends with this and not when `perf` does, since it has the pipe
 /// open for writing too.
@@ -916,10 +923,21 @@ impl Perf {
         perf.finish().is_some() && switched
     }
 
-    /// Whether a command was not answered: `perf` ended, or an answer that
-    /// comes late would be taken for that of the next.
-    pub fn is_silent(&self) -> bool {
+    /// Whether nothing is to be had of this `perf` any more: it ended though
+    /// nobody stopped it, or it did not answer a command, so that an answer
+    /// that comes late would be taken for that of the next.
+    pub fn is_lost(&mut self) -> bool {
+        self.silent = self.silent || !matches!(self.child.try_wait(), Ok(None));
         self.silent
+    }
+
+    /// Ends `perf` as something else on the machine would.
+    #[cfg(test)]
+    pub(super) fn end(&mut self) {
+        let mut end = Command::new("kill");
+        end.arg(self.child.id().to_string());
+        assert!(end.status().unwrap().success());
+        self.child.wait().unwrap();
     }
 
     fn command(&mut self, command: &str) -> bool {
@@ -1488,22 +1506,38 @@ mod tests {
         assert!(counts.instructions < 5_000_000, "{}", counts.instructions);
     }
 
-    /// A `perf` that something ended is waited for once and no more.
+    /// A `perf` that something ended is seen without a command, also after
+    /// its last answer, and is waited for no more.
     #[test]
-    fn a_counter_whose_perf_was_ended_is_silent() {
+    fn a_counter_whose_perf_was_ended_is_lost() {
         let (Some(tid), Ok(dir)) = (thread_id(), tempfile::tempdir()) else {
             return;
         };
         let Some(mut perf) = Perf::attach(tid, &dir.path().join("perf-ended")) else {
             return;
         };
-        assert!(perf.enable() && perf.disable() && !perf.is_silent());
-        perf.child.kill().unwrap();
-        perf.child.wait().unwrap();
-        assert!(!perf.enable() && perf.is_silent());
+        assert!(perf.enable() && perf.disable() && !perf.is_lost());
+        perf.end();
+        assert!(perf.is_lost());
         let asked = Instant::now();
-        assert!((0..100).all(|_| !perf.disable()));
+        assert!((0..100).all(|_| !perf.enable()));
         assert!(asked.elapsed() < PERF_ACK_TIMEOUT / 2);
+    }
+
+    /// A measurement that ends in an error leaves no `perf` running.
+    #[test]
+    fn a_counter_that_is_dropped_ends_its_perf() {
+        let (Some(tid), Ok(dir)) = (thread_id(), tempfile::tempdir()) else {
+            return;
+        };
+        let files = dir.path().join("perf-dropped");
+        let Some(perf) = Perf::attach(tid, &files) else {
+            return;
+        };
+        let process = PathBuf::from(format!("/proc/{}", perf.child.id()));
+        assert!(process.exists() && files.exists());
+        drop(perf);
+        assert!(!process.exists() && !files.exists());
     }
 
     /// A counter leaves no thread behind: a sitting makes some hundreds.

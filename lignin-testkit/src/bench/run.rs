@@ -309,8 +309,8 @@ impl Meter {
 
     /// Refuses to go on where `perf` began to count and answers no more: what
     /// is measured then has no count, and each command would wait for one.
-    pub(super) fn check(&self) -> Result<(), BenchError> {
-        match self.perf.as_ref().is_some_and(Perf::is_silent) {
+    pub(super) fn check(&mut self) -> Result<(), BenchError> {
+        match self.perf.as_mut().is_some_and(Perf::is_lost) {
             true => Err(BenchError::Check(
                 "`perf` stopped answering, or was ended, while it counted".to_string(),
             )),
@@ -337,13 +337,15 @@ impl Meter {
         }
     }
 
-    /// What was counted over every measured section.
-    pub(super) fn finish(self) -> Metered {
+    /// What was counted over every measured section. Refused as
+    /// [`Self::check`] does where `perf` is not there any more to be stopped.
+    pub(super) fn finish(mut self) -> Result<Metered, BenchError> {
+        self.check()?;
         let counts = self.perf.and_then(Perf::finish);
-        Metered {
+        Ok(Metered {
             perf: counts.filter(|_| !self.perf_failed),
             cpu_ns: self.cpu_ns,
-        }
+        })
     }
 }
 
@@ -622,7 +624,7 @@ fn write_phase<E: Engine>(
             grove_version,
         )?;
     }
-    open.finish(engine, apply_meter.finish(), commit_meter.finish())
+    open.finish(engine, apply_meter.finish()?, commit_meter.finish()?)
 }
 
 /// A write phase that has begun: the counts it began at, and what its
@@ -1538,7 +1540,7 @@ fn checkpoints<E: Engine>(engine: &E, settings: &Settings, phase: &str) -> Resul
         phase,
         Unit::Millis,
         samples,
-        meter.finish(),
+        meter.finish()?,
         u64::from(settings.checkpoints),
         "Instant around a checkpoint into a new directory on the same file system",
     ))
@@ -1688,7 +1690,7 @@ fn warm_rows<E: Engine>(
         phase,
         Unit::Micros,
         get_us,
-        get_meter.finish(),
+        get_meter.finish()?,
         u64::from(settings.point_reads),
         "Instant around GroveDb::get of a random loaded document",
     ));
@@ -1739,7 +1741,7 @@ fn warm_rows<E: Engine>(
             phase,
             Unit::Micros,
             times,
-            meter.finish(),
+            meter.finish()?,
             u64::from(count),
             match kind {
                 ReadKind::PointProof => {
@@ -2172,7 +2174,7 @@ fn measure<E: Engine>(
         "flushed",
         Unit::Millis,
         reopen_ms,
-        reopen_meter.finish(),
+        reopen_meter.finish()?,
         u64::from(settings.reopens),
         "Instant around opening the database again after closing it; the OS page cache is warm",
     ));
@@ -2233,7 +2235,7 @@ fn measure<E: Engine>(
             "cold",
             Unit::Micros,
             times,
-            meter.finish(),
+            meter.finish()?,
             u64::from(settings.cold_reads),
             "the first read after reopening; see the report's cold_method",
         );
@@ -2246,7 +2248,7 @@ fn measure<E: Engine>(
         "cold",
         Unit::Millis,
         cold_open_ms,
-        cold_open_meter.finish(),
+        cold_open_meter.finish()?,
         u64::from(settings.cold_reads) * 3,
         "Instant around opening the database with its files dropped from the page cache",
     ));
@@ -2323,6 +2325,29 @@ mod tests {
 
     use super::*;
     use crate::workload::PartialBatch;
+
+    /// A `perf` that was ended after the last section it counted gives no
+    /// count: the run ends there instead of leaving the row out.
+    #[test]
+    fn a_meter_whose_perf_was_ended_after_its_last_section_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            perf: true,
+            ..Settings::reference(dir.path().to_path_buf())
+        };
+        let mut meters = ["ended", "whole"].map(|label| Meter::new(&settings, label));
+        for meter in &mut meters {
+            let mark = meter.start();
+            meter.stop(mark);
+            assert!(meter.check().is_ok());
+        }
+        let [mut ended, whole] = meters;
+        assert!(whole.finish().is_ok());
+        if let Some(perf) = &mut ended.perf {
+            perf.end();
+            assert!(matches!(ended.finish(), Err(BenchError::Check(_))));
+        }
+    }
 
     /// The acceptance test of STORE-11: every engine count of a write
     /// phase's rows comes from LigninDB's `StoreStats`, each from the

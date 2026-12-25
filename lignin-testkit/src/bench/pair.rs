@@ -503,7 +503,7 @@ pub fn worker<E: Engine + Sync>(
                 }
                 turn.units = open.totals.transitions;
             }
-            let (units, commits) = (unit_meter.finish(), commit_meter.finish());
+            let (units, commits) = (unit_meter.finish()?, commit_meter.finish()?);
             let drained = Instant::now();
             let done = open.finish(&mut engine, units, commits)?;
             turn.drain_seconds = drained.elapsed().as_secs_f64();

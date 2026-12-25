@@ -150,7 +150,7 @@ pub(super) fn cold<E: Engine>(
     }
     made.units = requests.len() as u64;
     made.read_bytes = Some(cold.read_bytes.iter().sum());
-    cold.open_instructions = opening.finish().perf.map(|perf| perf.instructions);
+    cold.open_instructions = opening.finish()?.perf.map(|perf| perf.instructions);
     Ok((engine, made, cold, seen, pages))
 }
 
