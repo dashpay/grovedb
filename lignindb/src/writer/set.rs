@@ -92,13 +92,40 @@ impl Took {
     }
 
     /// Whether this and `other` took something that both name: one
-    /// prefix, or a subtree of the one below a Merk of the other.
+    /// prefix, a subtree of the one below a Merk of the other, or a
+    /// range of flat records of the one that the other took a part of.
     pub(super) fn meets(&self, other: &Self) -> bool {
         let named =
             |subtree: &Subtree| other.prefixes.contains(subtree) || other.cleared.contains(subtree);
+        // A range against what takes its subtree whole, or its column,
+        // and against a range of the same unit that it shares a key
+        // with.
+        let ranged = |range: &Self, took: &Self| {
+            let Some((unit, start, end)) = &range.range else {
+                return false;
+            };
+            let data = unit.column == crate::txn::Column::Data;
+            let shares = took.range.as_ref().is_some_and(|(other, from, to)| {
+                let before = |key: &[u8], end: &Option<Box<[u8]>>| {
+                    end.as_deref().is_none_or(|end| key < end)
+                };
+                other == unit && before(start, to) && before(from, end)
+            });
+            shares || took.covers(&unit.subtree, data, &[])
+        };
         self.prefixes.iter().chain(&self.cleared).any(named)
             || self.above.iter().any(|name| other.names.contains(name))
             || other.above.iter().any(|name| self.names.contains(name))
+            || ranged(self, other)
+            || ranged(other, self)
+    }
+
+    /// Whether what was taken out is a range of flat records that holds
+    /// `key` of `unit`.
+    pub(super) fn holds(&self, unit: Unit, key: &[u8]) -> bool {
+        self.range.as_ref().is_some_and(|(of, start, end)| {
+            *of == unit && key >= &**start && end.as_deref().is_none_or(|end| key < end)
+        })
     }
 }
 

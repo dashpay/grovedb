@@ -27,6 +27,16 @@ pub trait Base: Sync {
     /// The flat record under `key` in `unit`.
     fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String>;
 
+    /// The keys of the flat records of `unit` at or after `start` and
+    /// before `end`, or to the end of the unit with no `end`, in their
+    /// order: what the removal of a range of records removes.
+    fn flat_keys(
+        &self,
+        unit: Unit,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, String>;
+
     /// What the pages hold of the subtree that is entered under
     /// `subtree`, or `None` where none is entered there: an entry that a
     /// drop of the pages' own left behind is none.

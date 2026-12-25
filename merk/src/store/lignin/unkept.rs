@@ -139,6 +139,32 @@ impl Base for Pages<'_, '_> {
         record.map_err(|error| error.to_string())
     }
 
+    fn flat_keys(
+        &self,
+        unit: Unit,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let keyspace = match unit.column {
+            lignindb::txn::Column::Data => Keyspace::Data,
+            lignindb::txn::Column::Aux => Keyspace::Aux,
+            lignindb::txn::Column::Roots => Keyspace::Roots,
+            lignindb::txn::Column::Meta => Keyspace::Meta,
+        };
+        let walk = FlatAccess::records(self.0, keyspace, unit.subtree.as_bytes());
+        let mut walk = walk.map_err(|error| error.to_string())?;
+        let (mut keys, mut key) = (Vec::new(), Vec::new());
+        let mut to = super::access::Seek::From(start);
+        while walk.go(to, &mut key).map_err(|error| error.to_string())? {
+            if end.is_some_and(|end| key.as_slice() >= end) {
+                break;
+            }
+            keys.push(key.clone());
+            to = super::access::Seek::Next;
+        }
+        Ok(keys)
+    }
+
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
         let entry = self.0.entered(subtree.as_bytes());
         entry.map_err(|error| error.to_string())

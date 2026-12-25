@@ -9,6 +9,7 @@
 use lignin_tree::node::NodeHandle;
 
 use super::{cell, put, Asked, Pages, X, Y, Z};
+use crate::txn::Unit;
 use crate::{
     txn::{
         Batch, BatchError, Column, Differs, HostName, HostNode, HostPut, MerkWrite, NodePut,
@@ -408,4 +409,191 @@ fn an_enter_if_absent_of_a_subtree_that_is_entered_otherwise_is_refused() {
     let refused = apply(&txn, &pages, &new, &[], &[]);
     assert_eq!(refusal(refused), BatchError::Entered { subtree: Z });
     assert!(txn.is_empty());
+}
+
+/// The tree type and the host's position of the subtree that the
+/// transaction has entered under `subtree`.
+fn stated(txn: &Txn<'_>, pages: &Pages, subtree: Subtree) -> Option<(Vec<u8>, Option<u8>)> {
+    match txn.entry(&Asked(pages), subtree).unwrap() {
+        Entered::Pages => {
+            let entry = pages.entered(subtree)?;
+            Some((entry.tree_type, entry.host.map(|host| host.position)))
+        }
+        Entered::Nothing => None,
+        Entered::This {
+            tree_type, host, ..
+        } => Some((tree_type, host.map(|host| host.position))),
+    }
+}
+
+/// A subtree that is stated anew stays entered, with its Merk, its host
+/// and what is below it, and has the tree type and the position that
+/// the statement gives it: for the transaction from the statement on,
+/// and for everybody from its commit on. One that is not entered is
+/// refused, at the batch and at the commit.
+#[test]
+fn a_subtree_that_is_stated_anew_has_its_new_tree_type_and_keeps_what_it_holds() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let anew = |subtree, tree_type, position| SubtreeWrite::Convert {
+        subtree,
+        tree_type,
+        position,
+    };
+    let refused = apply(&txn, &pages, &[anew(Y, &[7], None)], &[], &[]);
+    assert_eq!(refusal(refused), BatchError::NotEntered { subtree: Y });
+    assert_eq!(stated(&txn, &pages, Z), Some((vec![0], Some(0))));
+    apply(&txn, &pages, &[anew(Z, &[7], None)], &[], &[]).expect("stated anew");
+    assert_eq!(stated(&txn, &pages, Z), Some((vec![7], Some(0))));
+    apply(&txn, &pages, &[anew(Z, &[8], Some(3))], &[], &[]).expect("stated anew");
+    assert_eq!(stated(&txn, &pages, Z), Some((vec![8], Some(3))));
+    // A transaction beside it reads what is committed.
+    let other = session.begin();
+    assert_eq!(stated(&other, &pages, Z), Some((vec![0], Some(0))));
+    // What it writes into the subtree it writes into the same Merk.
+    let node = [put(b"k", &[1; 32], ValuePut::Value(b"v"), None)];
+    apply(&txn, &pages, &[], &[merk(Z, &node, &[])], &[]).expect("a put");
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    assert_eq!(stated(&other, &pages, Z), Some((vec![8], Some(3))));
+    assert!(matches!(other.noted(Z, b"k"), Ok(Some(Some(_)))));
+
+    // A commit beside it drops the subtree: the statement has nothing to
+    // say it of, and its commit is refused.
+    apply(&txn, &pages, &[anew(Z, &[9], None)], &[], &[]).expect("stated anew");
+    apply(
+        &other,
+        &pages,
+        &[SubtreeWrite::Drop { subtree: Z }],
+        &[],
+        &[],
+    )
+    .expect("a drop");
+    assert_eq!(other.commit(), Ok(Committed::Published(2)));
+    assert_eq!(refusal(txn.commit()), BatchError::NotEntered { subtree: Z });
+    txn.rollback();
+
+    // A subtree that the transaction states anew and then drops is
+    // dropped; one that it enters afterwards is as it is entered.
+    let enter = [SubtreeWrite::Enter {
+        subtree: Z,
+        tree_type: &[1],
+        host: host(b"h", 0),
+    }];
+    apply(&txn, &pages, &enter, &[], &[]).expect("entered again");
+    apply(&txn, &pages, &[anew(Z, &[5], None)], &[], &[]).expect("stated anew");
+    apply(&txn, &pages, &[SubtreeWrite::Drop { subtree: Z }], &[], &[]).expect("a drop");
+    assert_eq!(stated(&txn, &pages, Z), None);
+    apply(&txn, &pages, &enter, &[], &[]).expect("entered again");
+    assert_eq!(stated(&txn, &pages, Z), Some((vec![1], Some(0))));
+    assert_eq!(txn.commit(), Ok(Committed::Published(3)));
+    assert_eq!(stated(&other, &pages, Z), Some((vec![1], Some(0))));
+}
+
+/// The flat record under `key` of `unit` as `txn` reads it.
+fn flat(txn: &Txn<'_>, pages: &Pages, unit: Unit, key: &[u8]) -> Option<Vec<u8>> {
+    match pages.flat_in(txn, unit, key) {
+        Some(held) => held.map(|value| value.to_vec()),
+        None => pages.flat.get(&(unit, key.to_vec())).cloned(),
+    }
+}
+
+/// The removal of a range of flat records removes what the pages have
+/// in the range, what a commit wrote there, and what the transaction
+/// wrote there itself, a put of the same batch that stands before it
+/// among them. A put that stands after it stays. Nothing outside the
+/// range, and nothing of another column, is touched.
+#[test]
+fn the_removal_of_a_range_removes_what_is_committed_and_what_was_written_in_it() {
+    let session = Session::over(3).unwrap();
+    let mut pages = pages();
+    let unit = Unit::new(Column::Aux, X);
+    let meta = Unit::new(Column::Meta, X);
+    for key in [&b"a"[..], b"b", b"c", b"d"] {
+        pages
+            .flat
+            .insert((unit, key.to_vec()), b"of the pages".to_vec());
+    }
+    pages
+        .flat
+        .insert((meta, b"c".to_vec()), b"another column".to_vec());
+    let put = |key, value| RecordWrite::put(Column::Aux, X, key, value);
+    let range = |start, end| RecordWrite::DeleteRange { unit, start, end };
+
+    // A commit writes a record in the range.
+    let first = session.begin();
+    apply(&first, &pages, &[], &[], &[put(b"bb", b"committed")]).expect("a put");
+    assert_eq!(first.commit(), Ok(Committed::Published(1)));
+
+    let txn = session.begin();
+    apply(&txn, &pages, &[], &[], &[put(b"c1", b"own")]).expect("a put");
+    let batch = [
+        put(b"b9", b"before the range"),
+        range(b"b", Some(b"d")),
+        put(b"c", b"after the range"),
+    ];
+    apply(&txn, &pages, &[], &[], &batch).expect("the range is removed");
+    let read = |txn: &Txn<'_>| {
+        let keys = [&b"a"[..], b"b", b"b9", b"bb", b"c", b"c1", b"d"];
+        keys.map(|key| flat(txn, &pages, unit, key).is_some())
+    };
+    assert_eq!(read(&txn), [true, false, false, false, true, false, true]);
+    assert_eq!(
+        flat(&txn, &pages, unit, b"c"),
+        Some(b"after the range".to_vec())
+    );
+    assert!(flat(&txn, &pages, meta, b"c").is_some());
+    // Nothing of it is committed yet.
+    let other = session.begin();
+    assert_eq!(read(&other), [true, true, false, true, true, false, true]);
+    assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+    assert_eq!(read(&other), [true, false, false, false, true, false, true]);
+
+    // To the end of the unit.
+    apply(&txn, &pages, &[], &[], &[range(b"c", None)]).expect("the range is removed");
+    assert_eq!(read(&txn), [true, false, false, false, false, false, false]);
+    assert!(flat(&txn, &pages, meta, b"c").is_some());
+}
+
+/// The removal of a range is one entry of the write set: a commit that
+/// writes a key in the range afterwards meets it, and a commit that
+/// removed a range meets every entry that a transaction made before
+/// under a key in it. Outside the range neither meets the other.
+#[test]
+fn the_removal_of_a_range_and_a_write_in_it_meet() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let unit = Unit::new(Column::Aux, X);
+    let put = |key, value| RecordWrite::put(Column::Aux, X, key, value);
+    let range = |start, end| RecordWrite::DeleteRange { unit, start, end };
+    let write = |txn: &Txn<'_>, record| apply(txn, &pages, &[], &[], &[record]).expect("applied");
+
+    // The range first, then a commit that puts a key in it, and one that
+    // puts a key outside it.
+    let (ranged, inside, outside) = (session.begin(), session.begin(), session.begin());
+    write(&ranged, range(b"b", Some(b"d")));
+    write(&outside, put(b"d", b"v"));
+    assert_eq!(outside.commit(), Ok(Committed::Published(1)));
+    write(&inside, put(b"c", b"v"));
+    assert_eq!(inside.commit(), Ok(Committed::Published(2)));
+    assert_eq!(ranged.commit(), Err(WriterError::Conflict));
+
+    // A put first, then a commit that removes a range with its key, and
+    // one that removes a range beside it.
+    let (wrote, beside, over) = (session.begin(), session.begin(), session.begin());
+    write(&wrote, put(b"c", b"w"));
+    write(&beside, range(b"d", None));
+    assert_eq!(beside.commit(), Ok(Committed::Published(3)));
+    write(&over, range(b"a", Some(b"cc")));
+    assert_eq!(over.commit(), Ok(Committed::Published(4)));
+    assert_eq!(wrote.commit(), Err(WriterError::Conflict));
+
+    // Two ranges that share a key meet, and two that share none do not.
+    let (one, two, three) = (session.begin(), session.begin(), session.begin());
+    write(&one, range(b"a", Some(b"c")));
+    write(&two, range(b"b", Some(b"d")));
+    write(&three, range(b"x", None));
+    assert_eq!(two.commit(), Ok(Committed::Published(5)));
+    assert_eq!(three.commit(), Ok(Committed::Published(6)));
+    assert_eq!(one.commit(), Err(WriterError::Conflict));
 }

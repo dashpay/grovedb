@@ -161,6 +161,8 @@ enum Undo {
     Look,
     /// It kept under the second Merk what it kept under the first.
     Renoted(Generation, Generation),
+    /// What it had stated anew of a subtree before.
+    Anew(Subtree, Option<(Small, Option<u8>)>),
 }
 
 /// How a transaction reads and writes the nodes under a prefix
@@ -317,11 +319,44 @@ impl State {
                 }
             }
         }
+        // A range of flat records that they removed meets every entry
+        // that the transaction made before under a key in it.
+        for (unit, start, end) in theirs.took.iter().filter_map(|took| took.range.as_ref()) {
+            let Some(dated) = self.keys.get_mut(unit) else {
+                continue;
+            };
+            let from = Key::new(start);
+            let in_range = dated
+                .range_mut(from..)
+                .take_while(|(key, _)| end.as_deref().is_none_or(|end| key.as_slice() < end));
+            for (_, dated) in in_range {
+                if !dated.met && dated.first < version {
+                    dated.met = true;
+                    met += 1;
+                }
+            }
+        }
         // What the transaction took out is a write of every key under
         // it: a commit that wrote one of them, or took out a subtree
         // among them, meets it.
         for mine in &mut self.took {
             if mine.met || mine.first >= version {
+                continue;
+            }
+            // A range of flat records that it removed, against a key in
+            // it that they wrote.
+            let in_range = mine.range.as_ref().is_some_and(|(unit, start, end)| {
+                theirs.keys.get(unit).is_some_and(|keys| {
+                    let mut from = keys.range(Key::new(start)..);
+                    let first = from.next();
+                    first.is_some_and(|(key, _)| {
+                        end.as_deref().is_none_or(|end| key.as_slice() < end)
+                    })
+                })
+            });
+            if in_range {
+                mine.met = true;
+                met += 1;
                 continue;
             }
             let wrote = theirs.under.iter().any(|under| {
@@ -486,6 +521,25 @@ impl State {
         // whatever is committed under the prefix.
         let taken = held.is_some_and(|held| held.taken);
         let committed = committed.filter(|entry| !taken && self.stands(entry, true));
+        // What the transaction stated anew of the subtree is said of
+        // whatever stands under the prefix.
+        let (own, committed) = match self.subtrees.anew.get(&subtree) {
+            Some((tree_type, position)) => {
+                let anew = |merk: Arc<Standing>| {
+                    let host = merk.host.clone().map(|host| HostName {
+                        position: position.unwrap_or(host.position),
+                        ..host
+                    });
+                    Arc::new(Standing {
+                        tree_type: tree_type.clone(),
+                        host,
+                        ..Standing::clone(&merk)
+                    })
+                };
+                (own.map(anew), committed.map(anew))
+            }
+            None => (own, committed),
+        };
         if planted(Fault::EntryWhateverItsGeneration)
             && let Some(pages) = of_pages()?
         {
@@ -652,6 +706,18 @@ impl State {
         }
     }
 
+    /// States the subtree under `subtree` anew, as `anew` says, or with
+    /// `None` takes back what the transaction stated anew of it.
+    fn state_anew(&mut self, subtree: Subtree, anew: Option<(Small, Option<u8>)>) {
+        let before = match anew {
+            Some(anew) => self.subtrees.anew.insert(subtree, anew),
+            None => self.subtrees.anew.remove(&subtree),
+        };
+        if self.marked() {
+            self.undo.push(Undo::Anew(subtree, before));
+        }
+    }
+
     /// Keeps under the Merk `to` everything that the transaction keeps
     /// under the Merk `from`: its changed nodes in the order of their
     /// keys, and the root it stated.
@@ -723,6 +789,7 @@ impl State {
             names: Vec::new(),
             above: Vec::new(),
             moved: false,
+            range: None,
         };
         match clear {
             true => took.cleared.push(subtree),
@@ -777,6 +844,11 @@ impl State {
             }
         }
         self.stand(subtree, cleared, true, false);
+        // What it stated anew of the subtree is in what a clear left,
+        // and went with a drop.
+        if self.subtrees.anew.contains_key(&subtree) {
+            self.state_anew(subtree, None);
+        }
         // What it wrote under one that stands no more went with it, and
         // so did the nodes it wrote into a Merk that it cleared. What
         // it wrote under a prefix where nothing stood for it before is
@@ -1010,6 +1082,12 @@ impl State {
                 }
                 Some(Undo::Look) => {
                     self.looks.pop();
+                }
+                Some(Undo::Anew(subtree, before)) => {
+                    match before {
+                        Some(before) => self.subtrees.anew.insert(subtree, before),
+                        None => self.subtrees.anew.remove(&subtree),
+                    };
                 }
                 // Every write under the second Merk since was taken
                 // back before this: what is under it is what was under
@@ -1595,8 +1673,9 @@ impl<'s> Txn<'s> {
     ///
     /// The parts of a batch are applied in this order, wherever they
     /// stand in it: what it says a subtree is not under, the drops and
-    /// the clears, the enters of both kinds in the order they are
-    /// given, the change sets, and the records.
+    /// the clears, the moves, the subtrees it states anew, the enters of
+    /// both kinds in the order they are given, the change sets, and the
+    /// records in the order they are given.
     pub fn apply(
         &self,
         batch: &Batch<'_>,
@@ -1605,17 +1684,6 @@ impl<'s> Txn<'s> {
     ) -> Result<Applied, WriterError> {
         let mut state = self.lock();
         self.begin(&mut state);
-        for subtree in batch.subtrees {
-            match subtree {
-                SubtreeWrite::Convert { .. } => {
-                    return Err(WriterError::NotYet("a subtree that is stated anew"))
-                }
-                _ => {}
-            }
-        }
-        if (batch.records.iter()).any(|record| matches!(record, RecordWrite::DeleteRange { .. })) {
-            return Err(WriterError::NotYet("the removal of a range of records"));
-        }
         if state.poisoned {
             return Err(WriterError::Poisoned);
         }
@@ -1765,6 +1833,23 @@ impl<'s> Txn<'s> {
         // and the clears leave: every Merk is taken from its prefix
         // before one is entered under its new prefix (MV4).
         let brought = self.make_moves(state, &moves, moving, base, version)?;
+        // The subtrees that are stated anew: each stays entered and
+        // keeps its Merk, its host and what is below it.
+        for write in batch.subtrees {
+            let SubtreeWrite::Convert {
+                subtree,
+                tree_type,
+                position,
+            } = *write
+            else {
+                continue;
+            };
+            asked(subtree)?;
+            if state.stood(self.session, subtree)?.is_nothing() {
+                return Err(WriterError::Batch(BatchError::NotEntered { subtree }));
+            }
+            state.state_anew(subtree, Some((Small::new(tree_type), position)));
+        }
         let mut entered = Vec::new();
         for write in batch.subtrees {
             let (subtree, tree_type, host, if_absent) = match *write {
@@ -1877,6 +1962,9 @@ impl<'s> Txn<'s> {
         // a prefix that a subtree goes to and none is taken from.
         for write in batch.subtrees {
             let subtree = write.subtree();
+            if matches!(write, SubtreeWrite::Convert { .. }) && named(&subtree) {
+                return refuse(BatchError::ConvertMoved { subtree });
+            }
             let refused = match write {
                 SubtreeWrite::Move { .. } => false,
                 SubtreeWrite::Drop { .. }
@@ -1987,6 +2075,7 @@ impl<'s> Txn<'s> {
             names: Vec::new(),
             above: Vec::new(),
             moved: true,
+            range: None,
         };
         // Each Merk that goes: the prefix it is taken from, the prefix
         // it is brought to, and the Merk as it stands there.
@@ -2148,6 +2237,9 @@ impl<'s> Txn<'s> {
         }
         for (old, ..) in &going {
             state.stand(*old, None, true, false);
+            if state.subtrees.anew.contains_key(old) {
+                state.state_anew(*old, None);
+            }
         }
         // A prefix that a subtree is brought to is taken by the move:
         // what a commit enters there afterwards is not read through the
@@ -2411,6 +2503,15 @@ impl<'s> Txn<'s> {
             }
             self.written_under(state, base, subtree, &told)?;
         }
+        // The keys that each removal of a range removes of what is
+        // committed: those of the view, and those of the pages.
+        let mut ranged = Vec::new();
+        for record in batch.records {
+            if let RecordWrite::DeleteRange { unit, start, end } = *record {
+                ranged.push(self.committed_in(state, base, unit, start, end)?);
+            }
+        }
+        let mut ranged = ranged.into_iter();
         // Everything was read: from here nothing fails.
         for (generation, identity, key, cell) in planned.removed {
             state.put(identity, Entry::Removed(Arc::new((key.clone(), cell))));
@@ -2439,7 +2540,37 @@ impl<'s> Txn<'s> {
                     (unit, key, Some(Arc::<[u8]>::from(value)))
                 }
                 RecordWrite::Delete { unit, key } => (unit, key, None),
-                RecordWrite::DeleteRange { .. } => unreachable!("refused above"),
+                // The records are applied in their order: the range
+                // takes what the transaction holds in it now, an earlier
+                // put of the batch among it, and what is committed in
+                // it. It is one entry of the write set, and each record
+                // it removes is a write of its key.
+                RecordWrite::DeleteRange { unit, start, end } => {
+                    let mut keys: BTreeSet<Vec<u8>> = ranged.next().unwrap_or_default();
+                    let first = (unit, Box::<[u8]>::from(start));
+                    let own = (state.flat.range(first..)).take_while(|((of, key), _)| {
+                        *of == unit && end.is_none_or(|end| &**key < end)
+                    });
+                    keys.extend(own.map(|((_, key), _)| key.to_vec()));
+                    for key in keys {
+                        state.put_flat(unit, &key, None);
+                        state.date(&[(unit, Key::new(&key), Held::Flat, false)], version);
+                    }
+                    state.took.push(Took {
+                        first: version,
+                        met: false,
+                        prefixes: Vec::new(),
+                        cleared: Vec::new(),
+                        names: Vec::new(),
+                        above: Vec::new(),
+                        moved: false,
+                        range: Some((unit, start.into(), end.map(Into::into))),
+                    });
+                    if state.marked() {
+                        state.undo.push(Undo::Took);
+                    }
+                    continue;
+                }
             };
             // The removal of a record that is not there is a write of
             // its key all the same (ST5).
@@ -2455,6 +2586,56 @@ impl<'s> Txn<'s> {
             state.count += 1;
         }
         Ok(applied)
+    }
+
+    /// The keys of the flat records of `unit` from `start` to before
+    /// `end` that are committed, as the transaction reads them: those
+    /// that the commits of its view wrote, and those of the pages.
+    fn committed_in(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        unit: Unit,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<BTreeSet<Vec<u8>>, WriterError> {
+        let (merk, prefix) = match state.quiet() {
+            true => (self.session.generation(unit.subtree)?, Some(unit.subtree)),
+            false => {
+                let stood = state.stood(self.session, unit.subtree)?;
+                match stood.committed.as_ref().or(stood.own.as_ref()) {
+                    Some(merk) => flat_of(merk, unit.column),
+                    None => return Ok(BTreeSet::new()),
+                }
+            }
+        };
+        let mut keys = BTreeSet::new();
+        // The records of one column of a Merk lie together in the view,
+        // in the order of their keys.
+        let before = flat_key(unit.column, merk, &[]).len();
+        let first = flat_key(unit.column, merk, start);
+        let held = state
+            .view
+            .flat
+            .range(std::ops::Bound::Included(&first), false);
+        for (at, value) in held {
+            let of_merk = at.len() >= before && at[..before] == first[..before];
+            let key = at.get(before..).unwrap_or_default();
+            if !of_merk || end.is_some_and(|end| key >= end) {
+                break;
+            }
+            if value.is_some() {
+                keys.insert(key.to_vec());
+            }
+        }
+        if let Some(prefix) = prefix {
+            let unit = Unit::new(unit.column, prefix);
+            let of_pages = base
+                .flat_keys(unit, start, end)
+                .map_err(WriterError::Base)?;
+            keys.extend(of_pages);
+        }
+        Ok(keys)
     }
 
     /// Whether the transaction reads a flat record under `key` of `unit`.
@@ -3254,6 +3435,18 @@ impl<'s> Txn<'s> {
         let merged = self.settle(&state)?;
         // The flat records of a subtree are committed under the
         // generation that the Merk which stands there keeps them by.
+        // A subtree that the transaction stated anew is entered so from
+        // here on: where nothing stands under its prefix any more, the
+        // commit is refused.
+        let mut anew = Vec::with_capacity(state.subtrees.anew.len());
+        for subtree in state.subtrees.anew.keys() {
+            let stood = state.stood(self.session, *subtree)?;
+            let Some(merk) = stood.committed.or(stood.own) else {
+                let subtree = *subtree;
+                return Err(WriterError::Batch(BatchError::NotEntered { subtree }));
+            };
+            anew.push((*subtree, merk));
+        }
         let mut flat_under: BTreeMap<Unit, Option<Generation>> = BTreeMap::new();
         for (unit, _) in state.flat.keys() {
             if flat_under.contains_key(unit) {
@@ -3343,6 +3536,13 @@ impl<'s> Txn<'s> {
                     false => merk,
                 });
                 view.subtrees.stands.insert(subtree.as_bytes(), merk);
+            }
+            for (subtree, merk) in anew {
+                let merk = Standing {
+                    cleared: false,
+                    ..Standing::clone(&merk)
+                };
+                (view.subtrees.stands).insert(subtree.as_bytes(), Some(Arc::new(merk)));
             }
             for name in subtrees.gone {
                 view.subtrees.gone.insert(&name.bytes(), ());

@@ -148,6 +148,15 @@ impl Base for Under {
         Ok(None)
     }
 
+    fn flat_keys(
+        &self,
+        _unit: crate::txn::Unit,
+        _start: &[u8],
+        _end: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        Ok(Vec::new())
+    }
+
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
         Ok(Self::entered(subtree))
     }

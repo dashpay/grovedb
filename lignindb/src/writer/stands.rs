@@ -31,7 +31,7 @@ use std::{
 
 use lignin_tree::layer::{Generation, Key, Ordered, Small};
 
-use crate::txn::{HostName, Subtree};
+use crate::txn::{HostName, Subtree, Unit};
 
 /// The name of a Merk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -210,11 +210,16 @@ pub(super) struct Own {
     /// The key of the root of a Merk, by its generation, where the
     /// transaction stated another than it read.
     pub(super) roots: BTreeMap<Generation, Option<Key>>,
+    /// The subtrees that the transaction stated anew, each with the
+    /// tree type it has from then on and its position among the
+    /// subtrees of its host, where the statement gives one: said of
+    /// what stands under the prefix, whoever entered it.
+    pub(super) anew: BTreeMap<Subtree, (Small, Option<u8>)>,
 }
 
 impl Own {
     pub(super) fn is_empty(&self) -> bool {
-        self.stands.is_empty() && self.gone.is_empty()
+        self.stands.is_empty() && self.gone.is_empty() && self.anew.is_empty()
     }
 }
 
@@ -268,4 +273,7 @@ pub(super) struct Took {
     /// Whether it is the moves of a batch: its prefixes are those the
     /// moves name, on either side (`transactions.md` MV6).
     pub(super) moved: bool,
+    /// The range of the flat records of a unit that it removed: from
+    /// the first key to before the second, or to the end of the unit.
+    pub(super) range: Option<(Unit, Box<[u8]>, Option<Box<[u8]>>)>,
 }

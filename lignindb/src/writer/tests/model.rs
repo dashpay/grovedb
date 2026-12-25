@@ -243,6 +243,18 @@ impl Base for World {
         Ok(self.records.flat.get(&(unit, key.to_vec())).cloned())
     }
 
+    fn flat_keys(
+        &self,
+        unit: Unit,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let first = (unit, start.to_vec());
+        let held = (self.records.flat.range(first..))
+            .take_while(|((of, key), _)| *of == unit && end.is_none_or(|end| key.as_slice() < end));
+        Ok(held.map(|((_, key), _)| key.clone()).collect())
+    }
+
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
         Ok(Self::entered(subtree))
     }

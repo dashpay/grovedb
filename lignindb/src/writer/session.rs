@@ -348,7 +348,8 @@ impl Session {
         let data = unit.column == Column::Data;
         let wrote = |wrote: &Wrote| {
             holds(&wrote.keys, unit, key)
-                || (wrote.took.iter()).any(|took| took.covers(&unit.subtree, data, &[]))
+                || (wrote.took.iter())
+                    .any(|took| took.covers(&unit.subtree, data, &[]) || took.holds(unit, key))
         };
         Some(since.into_iter().any(|(_, theirs)| wrote(theirs)))
     }
