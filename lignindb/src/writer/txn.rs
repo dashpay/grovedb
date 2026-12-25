@@ -21,7 +21,7 @@ use super::{
     read::{Flat, Pages},
     session::{flat_key, Counts, FlatPart, Session, View},
     set::{self, Dated, Held, Keys, Wrote, WroteUnder},
-    stands::{Entered, Name, Own, OwnUnder, PagesEntry, Standing, Stood, Took},
+    stands::{Entered, First, Name, Own, OwnUnder, PagesEntry, Standing, Stood, Took},
 };
 use crate::savepoint::SavepointError;
 use crate::scope::table::{Lineage, Refused, ScopeId, Scopes, Who};
@@ -825,15 +825,24 @@ impl State {
     /// that the transaction took out what was under the prefix: it
     /// dropped the subtree, or cleared its Merk. What it took out under
     /// a prefix stays taken for it, whatever it enters there afterwards.
-    /// `as_new` says that this is an enter of a subtree that is new.
-    fn stand(&mut self, subtree: Subtree, merk: Option<Arc<Standing>>, takes: bool, as_new: bool) {
+    /// `first` is the enter that this is, where it is one of a subtree
+    /// under a prefix that has none committed: it is kept where it is
+    /// the first thing the transaction states of the prefix.
+    fn stand(
+        &mut self,
+        subtree: Subtree,
+        merk: Option<Arc<Standing>>,
+        takes: bool,
+        first: Option<First>,
+    ) {
+        let first = first.map(Arc::new);
         let before = self.subtrees.stands.get(&subtree).cloned();
         let held = OwnUnder {
             merk,
             taken: takes || before.as_ref().is_some_and(|before| before.taken),
-            made_first: match &before {
-                Some(before) => before.made_first,
-                None => as_new,
+            first: match &before {
+                Some(before) => before.first.clone(),
+                None => first,
             },
         };
         self.subtrees.stands.insert(subtree, held);
@@ -933,7 +942,7 @@ impl State {
                 took.above.extend(committed.above.iter().copied());
             }
         }
-        self.stand(subtree, cleared, true, false);
+        self.stand(subtree, cleared, true, None);
         // What it stated anew of the subtree is in what a clear left,
         // and went with a drop.
         if self.subtrees.anew.contains_key(&subtree) {
@@ -2501,11 +2510,18 @@ impl<'s> Txn<'s> {
                 cleared: false,
                 host_in_pages,
             };
-            // An enter as new of a prefix that has a committed subtree
-            // which the transaction took out with a Merk above it is no
+            // An enter of a prefix that has a committed subtree, which
+            // the transaction took out with a Merk above it, is no
             // enter that a commit beside it could have met.
-            let as_new = !if_absent && !state.committed_stands(self.session, subtree);
-            state.stand(subtree, Some(Arc::new(merk)), false, as_new);
+            let first = match (state.committed_stands(self.session, subtree), if_absent) {
+                (true, _) => None,
+                (false, false) => Some(First::New),
+                (false, true) => Some(First::IfAbsent {
+                    tree_type: merk.tree_type.clone(),
+                    host: merk.host.clone(),
+                }),
+            };
+            state.stand(subtree, Some(Arc::new(merk)), false, first);
             entered.push(subtree);
         }
         Ok((entered, brought))
@@ -2874,7 +2890,7 @@ impl<'s> Txn<'s> {
             state.leave(name);
         }
         for (old, ..) in &going {
-            state.stand(*old, None, true, false);
+            state.stand(*old, None, true, None);
             if state.subtrees.anew.contains_key(old) {
                 state.state_anew(*old, None);
             }
@@ -2885,8 +2901,8 @@ impl<'s> Txn<'s> {
         // move is the transaction's enter of one that is new there,
         // which its commit is held to (`transactions.md` MV3, MV6).
         for (_, new, merk) in going {
-            let as_new = !state.committed_stands(self.session, new);
-            state.stand(new, Some(merk), true, as_new);
+            let first = (!state.committed_stands(self.session, new)).then_some(First::New);
+            state.stand(new, Some(merk), true, first);
         }
         for (unit, key, value) in carried {
             state.put_flat(unit, &key, value);
@@ -4238,10 +4254,14 @@ impl<'s> Txn<'s> {
     ///
     /// - Where a commit entered a subtree since the transaction entered
     ///   it as new, the commit is refused, as the enter is where the
-    ///   subtree is entered when its batch is applied: whatever the
-    ///   transaction did under the prefix afterwards. An enter if
+    ///   subtree is entered when its batch is applied. An enter if
     ///   absent leaves the committed Merk as it is, where that has the
-    ///   tree type and the host it stated.
+    ///   tree type and the host it stated, and is refused where it has
+    ///   another. Both whatever the transaction did under the prefix
+    ///   afterwards: a subtree that it entered and then dropped, or
+    ///   whose Merk it cleared, is held to its enter all the same. The
+    ///   enter is the first of its writes under the prefix, and each is
+    ///   judged against the committed state as it is at the commit.
     /// - A Merk that an enter if absent made is held to its host: the
     ///   commit is refused where the Merk of the host has no node under
     ///   the host's key.
@@ -4251,8 +4271,16 @@ impl<'s> Txn<'s> {
         let mut merged = Vec::new();
         for (subtree, held) in &state.subtrees.stands {
             let subtree = *subtree;
-            if held.made_first && state.committed_stands(self.session, subtree) {
-                return Err(WriterError::Batch(BatchError::Entered { subtree }));
+            match held.first.as_deref() {
+                Some(First::New) if state.committed_stands(self.session, subtree) => {
+                    return Err(WriterError::Batch(BatchError::Entered { subtree }));
+                }
+                Some(First::IfAbsent { tree_type, host }) => {
+                    if let Some(committed) = state.committed_under(self.session, subtree) {
+                        same(subtree, &committed, tree_type, host.clone())?;
+                    }
+                }
+                Some(First::New) | None => {}
             }
             let Some(own) = held.merk.as_ref().filter(|own| state.stands(own, false)) else {
                 continue;

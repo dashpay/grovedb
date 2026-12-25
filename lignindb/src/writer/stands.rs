@@ -198,12 +198,30 @@ pub(super) struct OwnUnder {
     /// drop is its own Merk, and its commit leaves under the prefix what
     /// it has there itself.
     pub(super) taken: bool,
-    /// Whether the first thing it stated of the prefix was an enter of
-    /// a subtree that is new. Its commit is refused while a subtree is
-    /// committed under the prefix, which a commit beside it entered
-    /// since: whatever it did under the prefix afterwards, its writes
-    /// begin with an enter that the committed state does not take.
-    pub(super) made_first: bool,
+    /// The first thing it stated of the prefix, where that was an
+    /// enter of a subtree under a prefix that had none committed. Its
+    /// commit holds that enter against a subtree that a commit beside
+    /// it entered there since, whatever it did under the prefix
+    /// afterwards: its writes begin with that enter, and the enter is
+    /// judged as it would be where it is applied to the committed
+    /// state as it is now.
+    pub(super) first: Option<Arc<First>>,
+}
+
+/// An enter of a subtree under a prefix that had none committed, as the
+/// first thing a transaction states of the prefix ([`OwnUnder::first`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum First {
+    /// An enter of a subtree that is new: refused while a subtree is
+    /// committed under the prefix.
+    New,
+    /// An enter if the subtree is absent: refused while a subtree is
+    /// committed under the prefix with another tree type or another
+    /// host than these.
+    IfAbsent {
+        tree_type: Small,
+        host: Option<HostName>,
+    },
 }
 
 /// What a transaction holds of the subtrees: what it entered, took out

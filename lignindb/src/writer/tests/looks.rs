@@ -706,3 +706,86 @@ fn a_move_is_dated_at_the_read_of_the_node_that_hosted_the_subtree() {
     moved(&txn, read, txn.stamp()).expect("the subtree is moved");
     assert_eq!(txn.commit(), Ok(Committed::Published(4)));
 }
+
+/// An enter is judged again at the commit of its transaction, by the
+/// first thing the transaction stated of the prefix and whatever it did
+/// there afterwards: a subtree that it entered and then dropped, or
+/// whose Merk it then cleared, is held against the subtree that a
+/// commit beside it entered under the prefix. The writer ends each
+/// case as the engine's transaction ends it, which lays its writes out
+/// again over that commit.
+#[test]
+fn an_enter_that_its_transaction_drops_or_clears_is_judged_again_at_the_commit() {
+    use crate::txn::tests::enters::entered_then_taken;
+    // The subtree `Y`, which nothing has entered, with no host; and
+    // beside it: as stated, as another tree, under the node `h` of `X`.
+    let ended = |if_absent: bool, clear: bool, beside: u8| {
+        let session = Session::over(3).unwrap();
+        let pages = pages();
+        let (mine, other) = (session.begin(), session.begin());
+        let first = match if_absent {
+            true => SubtreeWrite::EnterIfAbsent {
+                subtree: Y,
+                tree_type: &[0],
+                host: None,
+            },
+            false => SubtreeWrite::Enter {
+                subtree: Y,
+                tree_type: &[0],
+                host: None,
+            },
+        };
+        apply(&mine, &pages, &[first], &[], &[]).expect("entered");
+        let taken = match clear {
+            true => SubtreeWrite::Clear { subtree: Y },
+            false => SubtreeWrite::Drop { subtree: Y },
+        };
+        apply(&mine, &pages, &[taken], &[], &[]).expect("taken out");
+        let (tree_type, under): (&[u8], _) = match beside {
+            0 => (&[0], None),
+            1 => (&[1], None),
+            _ => (&[0], host(b"h", 1)),
+        };
+        let beside = [SubtreeWrite::EnterIfAbsent {
+            subtree: Y,
+            tree_type,
+            host: under,
+        }];
+        apply(&other, &pages, &beside, &[], &[]).expect("entered beside");
+        assert_eq!(other.commit(), Ok(Committed::Published(1)));
+        let refused = match mine.commit() {
+            Ok(Committed::Published(2)) => None,
+            Err(WriterError::Batch(refused)) => Some(refused),
+            other => panic!("the commit ends as {other:?}"),
+        };
+        // A commit that is refused leaves the transaction as it was.
+        if refused.is_some() {
+            assert_eq!(entered(&mine, &pages, Y), clear);
+        }
+        refused
+    };
+    // What a refusal is, without the names of the two stores' subtrees
+    // and of what each was entered with.
+    let kind = |refused: &Option<BatchError>| match refused {
+        None => "published",
+        Some(BatchError::Entered { .. }) => "entered",
+        Some(BatchError::EnteredOtherwise { differs, .. }) => match **differs {
+            Differs::TreeType { .. } => "another tree type",
+            Differs::Host { .. } => "another host",
+        },
+        Some(other) => panic!("a refusal of an enter: {other:?}"),
+    };
+    let mut refusals = 0;
+    for if_absent in [true, false] {
+        for clear in [false, true] {
+            for beside in 0..3 {
+                let got = ended(if_absent, clear, beside);
+                let wanted = entered_then_taken(if_absent, clear, beside);
+                let case = format!("if absent {if_absent}, cleared {clear}, beside {beside}");
+                assert_eq!(kind(&got), kind(&wanted), "{case}");
+                refusals += usize::from(got.is_some());
+            }
+        }
+    }
+    assert_eq!(refusals, 10);
+}
