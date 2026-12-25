@@ -1698,6 +1698,15 @@ impl Db {
         self.shared.reads().snapshot()
     }
 
+    /// A session of the writer that keeps nothing ([`crate::writer`])
+    /// over the pages of this database: the identities of the nodes it
+    /// makes lie above every page the database has had.
+    pub fn keep_nothing(&self) -> Result<crate::writer::Session, crate::writer::WriterError> {
+        let high = self.shared.store.table.high_water();
+        let pages = high.map_or(1, |page| page.get().saturating_add(1));
+        crate::writer::Session::over(pages)
+    }
+
     /// One operation that pins no version (RD4): it takes its guard and
     /// reads the latest version. `lease` is the caller's, kept from one
     /// operation to the next ([`LatestLease`]).

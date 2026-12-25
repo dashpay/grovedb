@@ -1,0 +1,516 @@
+//! The writer held to small Merks whose pages are a map.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+};
+
+use lignin_format::{CellAddress, PageId, SlotId};
+use lignin_tree::{
+    hash::Stale,
+    layer::{of_cell, Entry, Key, Link, Record, Side, Small, Value},
+    node::{Lease, NodeHandle},
+};
+
+use super::{Base, Committed, Session, Txn, WriterError};
+use crate::txn::{
+    Batch, Column, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite, RootPut, Subtree, Unit,
+    ValuePut,
+};
+
+const X: Subtree = Subtree::new([7; 32]);
+
+/// Pages that are a map: each node at a cell of page 1, with its value.
+#[derive(Default)]
+struct Pages {
+    nodes: BTreeMap<(Subtree, Vec<u8>), (Record, Vec<u8>)>,
+    flat: BTreeMap<(Unit, Vec<u8>), Vec<u8>>,
+    reads: Mutex<usize>,
+}
+
+fn cell(slot: u16) -> NodeHandle {
+    static LEASE: OnceLock<Lease> = OnceLock::new();
+    let address = CellAddress::new(PageId::new(1).unwrap(), SlotId::new(slot).unwrap());
+    NodeHandle::of(address, 0, *LEASE.get_or_init(Lease::take))
+}
+
+fn side(hash: u8) -> Side {
+    Side {
+        hash: [hash; 32],
+        heights: (0, 0),
+        aggregate: Small::new(&[0]),
+    }
+}
+
+impl Pages {
+    /// A node of `X` in the cell `slot`, with a left child in the cell
+    /// `left`, where it has one.
+    fn cell(&mut self, slot: u16, key: &[u8], value: &[u8], left: Option<(u16, &[u8])>) {
+        let at = cell(slot);
+        let left = left.map(|(slot, key)| Link {
+            child: of_cell(cell(slot).address()).unwrap(),
+            hint: Some(cell(slot)),
+            key: Key::new(key),
+            side: side(1),
+        });
+        let record = Record {
+            key: Key::new(key),
+            feature: Small::new(&[0]),
+            value_hash: [1; 32],
+            kv_hash: [1; 32],
+            left,
+            right: None,
+            value: Value::Cell,
+            value_len: value.len() as u32,
+            cell: Some(at),
+        };
+        self.nodes
+            .insert((X, key.to_vec()), (record, value.to_vec()));
+    }
+
+    fn read(&self) {
+        *self.reads.lock().unwrap() += 1;
+    }
+}
+
+impl Base for Pages {
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
+        self.read();
+        let found = self.nodes.get(&(subtree, key.to_vec()));
+        Ok(found.map(|(record, _)| record.clone()))
+    }
+
+    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
+        self.read();
+        let found = self.nodes.get(&(subtree, key.to_vec()));
+        Ok(found
+            .map(|(record, _)| record.clone())
+            .filter(|record| record.cell == Some(at)))
+    }
+
+    fn value(&self, subtree: Subtree, key: &[u8], _at: NodeHandle) -> Result<Vec<u8>, String> {
+        self.read();
+        let found = self.nodes.get(&(subtree, key.to_vec()));
+        found
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| "no cell".to_owned())
+    }
+
+    fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        self.read();
+        Ok(self.flat.get(&(unit, key.to_vec())).cloned())
+    }
+}
+
+const FEATURE: &[u8] = &[0];
+const AGGREGATE: &[u8] = &[0];
+
+fn put<'a>(
+    key: &'a [u8],
+    hash: &'a [u8; 32],
+    value: ValuePut<'a>,
+    at: Option<NodeHandle>,
+) -> NodePut<'a> {
+    NodePut {
+        key,
+        feature: FEATURE,
+        value_hash: hash,
+        kv_hash: hash,
+        left: None,
+        right: None,
+        hosted: Hosted::Keep,
+        value,
+        stale: Stale::NONE,
+        at,
+    }
+}
+
+fn link<'a>(key: &'a [u8], hash: &'a [u8; 32]) -> Option<LinkPut<'a>> {
+    Some(LinkPut {
+        key,
+        hash,
+        heights: (0, 0),
+        aggregate: AGGREGATE,
+    })
+}
+
+fn apply(
+    txn: &Txn<'_>,
+    pages: &Pages,
+    nodes: &[NodePut<'_>],
+    removed: &[&[u8]],
+) -> Result<Vec<NodeHandle>, WriterError> {
+    let merk = MerkWrite {
+        subtree: X,
+        nodes,
+        removed,
+        root: RootPut::Keep,
+        anchored: false,
+        whole: false,
+    };
+    let batch = Batch {
+        merks: &[merk],
+        ..Batch::default()
+    };
+    txn.apply(&batch, pages).map(|applied| applied.nodes)
+}
+
+fn record_of(txn: &Txn<'_>, at: NodeHandle) -> Option<Entry> {
+    txn.node(of_cell(at.address()).unwrap())
+}
+
+#[test]
+fn a_node_that_is_made_is_read_by_its_handle_and_by_its_key_and_committed() {
+    let session = Session::over(2).unwrap();
+    let pages = Pages::default();
+    let txn = session.begin();
+    let made = apply(
+        &txn,
+        &pages,
+        &[put(b"a", &[3; 32], ValuePut::Value(b"one"), None)],
+        &[],
+    )
+    .unwrap();
+    assert!(made[0].has_no_cell());
+    let Some(Entry::Record(record)) = record_of(&txn, made[0]) else {
+        panic!("a made node has a record");
+    };
+    assert_eq!(
+        (&*record.key, &record.value),
+        (&b"a"[..], &Value::Bytes(b"one"[..].into()))
+    );
+    assert_eq!(
+        txn.noted(X, b"a").unwrap(),
+        Some(of_cell(made[0].address()))
+    );
+    // Nobody else reads it before the commit.
+    let other = session.begin();
+    assert_eq!(other.noted(X, b"a").unwrap(), None);
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    assert_eq!(
+        other.noted(X, b"a").unwrap(),
+        Some(of_cell(made[0].address()))
+    );
+    assert!(record_of(&other, made[0]).is_some());
+    assert!(txn.is_empty());
+    assert_eq!(txn.commit(), Ok(Committed::Empty));
+}
+
+#[test]
+fn a_write_of_a_page_s_node_is_among_the_hashes_until_more_than_a_hash_changes() {
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    pages.cell(1, b"a", b"one", None);
+    pages.cell(2, b"b", b"two", Some((1, b"a")));
+    let txn = session.begin();
+    // The hashes of both nodes, with their values kept.
+    let mut b = put(b"b", &[5; 32], ValuePut::Keep, Some(cell(2)));
+    b.left = link(b"a", &[1; 32]);
+    let written = apply(
+        &txn,
+        &pages,
+        &[put(b"a", &[5; 32], ValuePut::Keep, Some(cell(1))), b],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(written, [cell(1), cell(2)]);
+    for at in [cell(1), cell(2)] {
+        let entry = record_of(&txn, at).unwrap();
+        assert!(entry.is_hashes(), "{entry:?}");
+        assert_eq!(entry.record().unwrap().value, Value::Cell);
+    }
+    assert_eq!(
+        txn.noted(X, b"a").unwrap(),
+        None,
+        "a node whose value is its page's is not noted"
+    );
+    // The same bytes stated again are kept; other bytes are a record.
+    let same = put(b"a", &[6; 32], ValuePut::Value(b"one"), Some(cell(1)));
+    apply(&txn, &pages, &[same], &[]).unwrap();
+    assert!(record_of(&txn, cell(1)).unwrap().is_hashes());
+    let other = put(b"a", &[7; 32], ValuePut::Value(b"eins"), Some(cell(1)));
+    apply(&txn, &pages, &[other], &[]).unwrap();
+    let Some(Entry::Record(record)) = record_of(&txn, cell(1)) else {
+        panic!("a stated value is a record");
+    };
+    assert_eq!(record.value, Value::Bytes(b"eins"[..].into()));
+    assert_eq!(record.cell, Some(cell(1)));
+    assert_eq!(
+        txn.noted(X, b"a").unwrap(),
+        Some(of_cell(cell(1).address()))
+    );
+    // A node that has a record keeps having one, whatever is written.
+    apply(
+        &txn,
+        &pages,
+        &[put(b"a", &[8; 32], ValuePut::Keep, Some(cell(1)))],
+        &[],
+    )
+    .unwrap();
+    let Some(Entry::Record(record)) = record_of(&txn, cell(1)) else {
+        panic!("a node with a record is not among the hashes again");
+    };
+    assert_eq!(
+        (record.value_hash, &record.value),
+        ([8; 32], &Value::Bytes(b"eins"[..].into()))
+    );
+}
+
+#[test]
+fn a_removed_node_is_gone_by_its_key_and_a_node_made_under_the_key_is_another() {
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    pages.cell(1, b"a", b"one", None);
+    let txn = session.begin();
+    apply(&txn, &pages, &[], &[b"a"]).unwrap();
+    assert!(matches!(record_of(&txn, cell(1)), Some(Entry::Removed(_))));
+    assert_eq!(txn.noted(X, b"a").unwrap(), Some(None));
+    // A write through the handle of the node that is gone goes to the
+    // node that its key has now: a new one.
+    let made = apply(
+        &txn,
+        &pages,
+        &[put(b"a", &[4; 32], ValuePut::Value(b"neu"), Some(cell(1)))],
+        &[],
+    );
+    let made = made.unwrap();
+    assert!(made[0].has_no_cell());
+    assert_eq!(
+        txn.noted(X, b"a").unwrap(),
+        Some(of_cell(made[0].address()))
+    );
+    assert!(matches!(record_of(&txn, cell(1)), Some(Entry::Removed(_))));
+    // A keep with nothing to keep is refused.
+    apply(&txn, &pages, &[], &[b"a"]).unwrap();
+    let kept = apply(
+        &txn,
+        &pages,
+        &[put(b"a", &[4; 32], ValuePut::Keep, None)],
+        &[],
+    );
+    assert_eq!(kept, Err(WriterError::NoValue { subtree: X }));
+}
+
+#[test]
+fn a_commit_that_wrote_a_key_after_the_transaction_first_did_is_a_conflict() {
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    pages.cell(1, b"a", b"one", None);
+    pages.cell(3, b"c", b"three", None);
+    let write = |txn: &Txn<'_>, key: &'static [u8], slot| {
+        apply(
+            txn,
+            &pages,
+            &[put(key, &[9; 32], ValuePut::Keep, Some(cell(slot)))],
+            &[],
+        )
+        .unwrap();
+    };
+    let (first, second, third) = (session.begin(), session.begin(), session.begin());
+    write(&first, b"a", 1);
+    write(&second, b"a", 1);
+    write(&third, b"c", 3);
+    assert_eq!(first.commit(), Ok(Committed::Published(1)));
+    // Another key: no conflict, and the transaction reads the commit.
+    assert_eq!(third.commit(), Ok(Committed::Published(2)));
+    assert_eq!(second.commit(), Err(WriterError::Conflict));
+    // A write that is first made after the commit builds on it (CF2).
+    write(&second, b"a", 1);
+    assert_eq!(second.commit(), Ok(Committed::Published(3)));
+    // A flat record is a key as a node's is.
+    let unit = Unit::new(Column::Aux, X);
+    let record = [RecordWrite::put(Column::Aux, X, b"k", b"v")];
+    let batch = Batch {
+        records: &record,
+        ..Batch::default()
+    };
+    first.apply(&batch, &pages).unwrap();
+    second.apply(&batch, &pages).unwrap();
+    assert_eq!(first.flat(unit, b"k"), Some(Some(b"v"[..].into())));
+    assert_eq!(third.flat(unit, b"k"), None);
+    assert_eq!(first.commit(), Ok(Committed::Published(4)));
+    assert_eq!(third.flat(unit, b"k"), Some(Some(b"v"[..].into())));
+    assert_eq!(second.commit(), Err(WriterError::Conflict));
+}
+
+#[test]
+fn a_rewind_puts_back_nodes_notes_dates_and_flat_records_and_raises_the_stamp() {
+    use crate::savepoint::SavepointError;
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    pages.cell(1, b"a", b"one", None);
+    let txn = session.begin();
+    let unit = Unit::new(Column::Meta, X);
+    let flat = |value: &'static [u8]| {
+        let record = [RecordWrite::put(Column::Meta, X, b"k", value)];
+        txn.apply(
+            &Batch {
+                records: &record,
+                ..Batch::default()
+            },
+            &pages,
+        )
+        .unwrap();
+    };
+    assert_eq!(
+        txn.rollback_to_savepoint(),
+        Err(SavepointError::NoSavepoint)
+    );
+    assert_eq!(txn.rollback_undo_scope(), Err(SavepointError::NoUndoScope));
+    // Written before the savepoint: kept by every rewind.
+    apply(
+        &txn,
+        &pages,
+        &[put(b"a", &[2; 32], ValuePut::Keep, Some(cell(1)))],
+        &[],
+    )
+    .unwrap();
+    flat(b"before");
+    let (count, _) = txn.stamp();
+    txn.set_savepoint().unwrap();
+    assert_eq!(txn.stamp().0, count, "a mark is no write");
+    // After it: a value over the node, a node that is made, a removal.
+    apply(
+        &txn,
+        &pages,
+        &[put(b"a", &[3; 32], ValuePut::Value(b"eins"), Some(cell(1)))],
+        &[],
+    )
+    .unwrap();
+    let made = apply(
+        &txn,
+        &pages,
+        &[put(b"b", &[3; 32], ValuePut::Value(b"zwei"), None)],
+        &[],
+    )
+    .unwrap();
+    apply(&txn, &pages, &[], &[b"a"]).unwrap();
+    flat(b"after");
+    assert_eq!(txn.noted(X, b"a").unwrap(), Some(None));
+    assert!(txn.stamp().0 > count);
+    let before_rewind = txn.stamp().0;
+    txn.rollback_to_savepoint().unwrap();
+    assert!(txn.stamp().0 > before_rewind, "a rewind raises the stamp");
+    let entry = record_of(&txn, cell(1)).unwrap();
+    assert!(entry.is_hashes());
+    assert_eq!(entry.record().unwrap().value_hash, [2; 32]);
+    assert_eq!(record_of(&txn, made[0]), None);
+    assert_eq!(txn.noted(X, b"a").unwrap(), None);
+    assert_eq!(txn.noted(X, b"b").unwrap(), None);
+    assert_eq!(txn.flat(unit, b"k"), Some(Some(b"before"[..].into())));
+    assert_eq!(
+        txn.rollback_to_savepoint(),
+        Err(SavepointError::NoSavepoint)
+    );
+    // A key that was first written after the mark is no longer written:
+    // a commit of it beside the transaction is no conflict (WT8, CF4).
+    let other = session.begin();
+    apply(
+        &other,
+        &pages,
+        &[put(b"b", &[9; 32], ValuePut::Value(b"drei"), None)],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(other.commit(), Ok(Committed::Published(1)));
+    assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+}
+
+#[test]
+fn undo_scopes_are_a_second_stack_and_a_savepoint_inside_one_poisons() {
+    use crate::savepoint::SavepointError;
+    let session = Session::over(2).unwrap();
+    let pages = Pages::default();
+    let txn = session.begin();
+    let make = |key: &'static [u8]| {
+        apply(
+            &txn,
+            &pages,
+            &[put(key, &[3; 32], ValuePut::Value(b"v"), None)],
+            &[],
+        )
+        .unwrap()[0]
+    };
+    txn.set_savepoint().unwrap();
+    let outer = make(b"a");
+    txn.begin_undo_scope().unwrap();
+    let kept = make(b"b");
+    txn.begin_undo_scope().unwrap();
+    let undone = make(b"c");
+    assert_eq!(txn.undo_scope_depth(), 2);
+    assert_eq!(
+        txn.rollback_to_savepoint(),
+        Err(SavepointError::UndoScopeOpen)
+    );
+    assert_eq!(txn.pop_savepoint(), Err(SavepointError::UndoScopeOpen));
+    assert_eq!(txn.commit(), Err(WriterError::UndoScopeOpen));
+    txn.rollback_undo_scope().unwrap();
+    assert_eq!(record_of(&txn, undone), None);
+    txn.finish_undo_scope().unwrap();
+    assert!(record_of(&txn, kept).is_some());
+    assert_eq!(txn.finish_undo_scope(), Err(SavepointError::NoUndoScope));
+    // The savepoint is older than both scopes, and takes all three back.
+    txn.rollback_to_savepoint().unwrap();
+    assert_eq!(
+        (record_of(&txn, outer), record_of(&txn, kept)),
+        (None, None)
+    );
+    assert!(txn.is_empty());
+    // A savepoint that is asked for inside an undo scope sets none and
+    // poisons: no write, no mark and no commit until the rollback.
+    txn.begin_undo_scope().unwrap();
+    assert_eq!(txn.set_savepoint(), Err(SavepointError::Poisoned));
+    assert!(txn.is_poisoned());
+    let refused = apply(
+        &txn,
+        &pages,
+        &[put(b"a", &[3; 32], ValuePut::Value(b"v"), None)],
+        &[],
+    );
+    assert_eq!(refused, Err(WriterError::Poisoned));
+    assert_eq!(txn.finish_undo_scope(), Err(SavepointError::Poisoned));
+    assert_eq!(txn.begin_undo_scope(), Err(SavepointError::Poisoned));
+    assert_eq!(txn.rollback_undo_scope(), Err(SavepointError::Poisoned));
+    assert_eq!(txn.pop_savepoint(), Err(SavepointError::Poisoned));
+    assert_eq!(txn.rollback_to_savepoint(), Err(SavepointError::Poisoned));
+    assert_eq!(txn.commit(), Err(WriterError::Poisoned));
+    let before = txn.stamp().0;
+    txn.rollback();
+    assert!(!txn.is_poisoned() && txn.undo_scope_depth() == 0);
+    assert!(
+        txn.stamp().0 > before,
+        "the whole rollback raises the stamp"
+    );
+    make(b"a");
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+}
+
+#[test]
+fn an_application_that_is_refused_adds_nothing() {
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    pages.cell(1, b"a", b"one", None);
+    let txn = session.begin();
+    // The second node keeps the value of no node: nothing of the batch
+    // is taken, the first node and the removal neither.
+    let nodes = [
+        put(b"a", &[2; 32], ValuePut::Value(b"eins"), Some(cell(1))),
+        put(b"z", &[2; 32], ValuePut::Keep, None),
+    ];
+    assert_eq!(
+        apply(&txn, &pages, &nodes, &[b"a"]),
+        Err(WriterError::NoValue { subtree: X })
+    );
+    assert!(txn.is_empty());
+    assert_eq!(record_of(&txn, cell(1)), None);
+    assert_eq!(txn.noted(X, b"a").unwrap(), None);
+    // A link to a child that nobody holds.
+    let mut parent = put(b"a", &[2; 32], ValuePut::Keep, Some(cell(1)));
+    parent.left = link(b"nobody", &[1; 32]);
+    assert_eq!(
+        apply(&txn, &pages, &[parent], &[]),
+        Err(WriterError::NoChild { subtree: X })
+    );
+    assert!(txn.is_empty());
+    assert_eq!(txn.commit(), Ok(Committed::Empty));
+}

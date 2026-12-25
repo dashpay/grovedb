@@ -1,0 +1,188 @@
+//! A session of the writer: what its transactions share.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
+};
+
+use lignin_tree::layer::{Generation, Key, Layers, Source};
+
+use super::{error::WriterError, txn::Txn};
+use crate::txn::{Subtree, Unit};
+
+/// The flat records that a commit wrote, each put or removed.
+pub(super) type FlatPart = BTreeMap<(Unit, Box<[u8]>), Option<Arc<[u8]>>>;
+
+/// The record keys that a commit wrote, by unit.
+pub(super) type Keys = HashMap<Unit, HashSet<Key>>;
+
+/// How many groups a view is read through before the newest of them are
+/// made one. Nothing takes a group out of this layer, so the fold stands
+/// in for the hand-over that would.
+const GROUPS: usize = 8;
+
+/// One committed version of a session: what every operation that reads it
+/// is answered from, with the pages under the layer.
+#[derive(Debug, Clone, Default)]
+pub struct View {
+    pub(super) version: u64,
+    pub(super) nodes: Layers,
+    pub(super) flat: Vec<Arc<FlatPart>>,
+}
+
+impl View {
+    /// How many commits of the session the view holds.
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The groups of nodes the view is read through.
+    pub const fn nodes(&self) -> &Layers {
+        &self.nodes
+    }
+
+    /// What the view holds of the flat record under `key` in `unit`:
+    /// `Some(None)` where a commit removed it.
+    pub fn flat(&self, unit: Unit, key: &[u8]) -> Option<Option<&Arc<[u8]>>> {
+        let key = (unit, Box::<[u8]>::from(key));
+        (self.flat.iter()).find_map(|part| part.get(&key).map(Option::as_ref))
+    }
+}
+
+/// What a session counted, for whoever measures it.
+#[derive(Debug, Default)]
+pub struct Counts {
+    /// Reads of a node that an entry of the layer answered.
+    pub hits: AtomicU64,
+    /// Reads of a node that the pages under the layer answered.
+    pub misses: AtomicU64,
+    /// Reads of a node by its key that the layer or the pages answered
+    /// by a search.
+    pub by_key: AtomicU64,
+    /// Reads of the pages that the application of a write made.
+    pub base_reads_at_writes: AtomicU64,
+    /// Nodes written with their hashes alone changed.
+    pub hashes: AtomicU64,
+    /// Nodes written as records.
+    pub records: AtomicU64,
+    /// Nodes made.
+    pub made: AtomicU64,
+    /// Nodes removed.
+    pub removed: AtomicU64,
+    /// Values stated that the transaction held with other bytes or not at
+    /// all.
+    pub stated: AtomicU64,
+    /// Values stated that the transaction held byte for byte.
+    pub same: AtomicU64,
+}
+
+impl Counts {
+    pub(super) fn add(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct Published {
+    pub(super) view: Arc<View>,
+    /// The record keys of the newest commits, each with its version.
+    pub(super) commits: VecDeque<(u64, Arc<Keys>)>,
+}
+
+/// What the transactions of one writer share: the identities given out,
+/// the newest view, and the lock that one commit holds at a time.
+pub struct Session {
+    pub(super) source: Source,
+    generations: Mutex<HashMap<Subtree, Generation>>,
+    published: Mutex<Published>,
+    /// The version of the newest view.
+    pub(super) latest: AtomicU64,
+    pub(super) commit: Mutex<()>,
+    counts: Counts,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("version", &self.view().version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How many commits a session keeps the record keys of.
+const KEPT_COMMITS: usize = 1024;
+
+impl Session {
+    /// A session over pages whose numbers are below `pages`.
+    pub fn over(pages: u32) -> Result<Self, WriterError> {
+        Ok(Self {
+            source: Source::above(pages).ok_or(WriterError::BaseTooLarge)?,
+            generations: Mutex::default(),
+            published: Mutex::new(Published {
+                view: Arc::default(),
+                commits: VecDeque::new(),
+            }),
+            latest: AtomicU64::new(0),
+            commit: Mutex::default(),
+            counts: Counts::default(),
+        })
+    }
+
+    /// A transaction of the session.
+    pub fn begin(&self) -> Txn<'_> {
+        Txn::new(self)
+    }
+
+    /// The newest view.
+    pub fn view(&self) -> Arc<View> {
+        Arc::clone(&self.published().view)
+    }
+
+    /// What the session counted.
+    pub const fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
+    pub(super) fn published(&self) -> MutexGuard<'_, Published> {
+        self.published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The generation of the Merk of `subtree`: the same for every
+    /// transaction and view of the session.
+    pub fn generation(&self, subtree: Subtree) -> Result<Generation, WriterError> {
+        let mut generations = (self.generations.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(generation) = generations.get(&subtree) {
+            return Ok(*generation);
+        }
+        let identity = self.source.take().ok_or(WriterError::NoIdentityLeft)?;
+        let generation = Generation::new(identity.get()).ok_or(WriterError::NoIdentityLeft)?;
+        generations.insert(subtree, generation);
+        Ok(generation)
+    }
+
+    /// Publishes `view` as the newest, whose commit wrote `keys`. The
+    /// caller holds the commit lock.
+    pub(super) fn publish(&self, mut view: View, keys: Keys) {
+        if view.nodes.groups().len() > GROUPS {
+            view.nodes = view.nodes.folded(GROUPS);
+        }
+        if view.flat.len() > GROUPS {
+            let mut one = FlatPart::new();
+            for part in view.flat.iter().rev() {
+                one.extend(part.iter().map(|(key, value)| (key.clone(), value.clone())));
+            }
+            view.flat = vec![Arc::new(one)];
+        }
+        let mut published = self.published();
+        published.commits.push_back((view.version, Arc::new(keys)));
+        if published.commits.len() > KEPT_COMMITS {
+            published.commits.pop_front();
+        }
+        self.latest.store(view.version, Ordering::Release);
+        published.view = Arc::new(view);
+    }
+}

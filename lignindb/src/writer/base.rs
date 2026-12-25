@@ -1,0 +1,28 @@
+//! What the writer reads of the pages under its layer.
+
+use lignin_tree::{layer::Record, node::NodeHandle};
+
+use crate::txn::{Subtree, Unit};
+
+/// The pages under a layer, at the one version they have while the
+/// session lives. Each answer is of that version, whatever the layer
+/// holds.
+///
+/// A node is answered as its whole record, with its value named as the
+/// cell's and not read, each link with the child's identity, key and
+/// place, and its own cell.
+pub trait Base: Sync {
+    /// The node under `key` in the Merk of `subtree`.
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String>;
+
+    /// The node under `key` in the Merk of `subtree`, whose cell is at
+    /// `at`.
+    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String>;
+
+    /// The value of the node under `key` in the Merk of `subtree`, whose
+    /// cell is at `at`.
+    fn value(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Vec<u8>, String>;
+
+    /// The flat record under `key` in `unit`.
+    fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String>;
+}

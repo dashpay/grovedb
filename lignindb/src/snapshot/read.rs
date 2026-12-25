@@ -210,6 +210,15 @@ impl<'s> Snapshot<'s> {
         *self.lease.get_or_init(Lease::take)
     }
 
+    /// This snapshot with its reads under `lease`, where it has read
+    /// nothing yet. For a caller that keeps the latest version where it
+    /// is: a handle that another snapshot of the same version gave under
+    /// the same lease is then good in this one.
+    pub fn under(self, lease: Lease) -> Self {
+        let _ = self.lease.set(lease);
+        self
+    }
+
     /// Begins one operation of the snapshot: it holds a guard of its own
     /// (PN5) and reads at the snapshot's version, under its lease.
     pub fn operation(&self) -> Operation<'_> {
