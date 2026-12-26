@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! v2_bulk DIR [--fill PERCENT] [--budget MIB] [--no-source] [--no-check]
+//! v2_bulk DIR --only-walk
 //! ```
 //!
 //! `DIR` is a GroveDB on RocksDB. It is opened as GroveDB opens it, which
@@ -15,6 +16,11 @@
 //!
 //! `--budget` is the builder's budget in MiB; without it the builder
 //! holds the whole grove and lays it out in one piece.
+//!
+//! With `--only-walk` the grove is walked as a feed walks it and nothing
+//! is given to a builder (`lignin_testkit::maker::feed::walk_only`): the
+//! instructions of a run with `--no-check` less those of this run are
+//! the builders' with their writes to the store in memory.
 
 use std::{path::PathBuf, time::Instant};
 
@@ -22,7 +28,7 @@ use grovedb::{GroveDb, RocksDbEngine};
 use grovedb_version::version::GroveVersion;
 use lignin_format::v2::{spine, value, PageKind, PAGE_SIZE};
 use lignin_testkit::maker::{
-    feed::feed,
+    feed::{feed, walk_only},
     measure::{mean_and_most, measure, Ways},
 };
 use lignin_tree::maker::{mem::MemStore, BulkParams};
@@ -36,6 +42,7 @@ struct Options {
     budget: Option<usize>,
     source: bool,
     check: bool,
+    only_walk: bool,
 }
 
 fn options() -> Options {
@@ -45,6 +52,7 @@ fn options() -> Options {
         budget: None,
         source: true,
         check: true,
+        only_walk: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -61,6 +69,7 @@ fn options() -> Options {
             "--budget" => options.budget = Some(number("--budget") << 20),
             "--no-source" => options.source = false,
             "--no-check" => options.check = false,
+            "--only-walk" => options.only_walk = true,
             dir if !dir.starts_with("--") => options.dir = PathBuf::from(dir),
             other => panic!("no option {other}"),
         }
@@ -93,6 +102,25 @@ fn run(options: &Options) {
     let version = GroveVersion::latest();
     let db =
         GroveDb::<RocksDbEngine>::open_with_engine(&options.dir).expect("a GroveDB on RocksDB");
+    if options.only_walk {
+        let began = Instant::now();
+        let counts = walk_only(&db, version).expect("the grove is walked");
+        println!(
+            "walked: merks={} nodes={} key_bytes={} value_bytes={} outside={} rows_data={} rows_aux={} \
+             rows_roots={} row_bytes={} seconds={:.1}",
+            counts.merks,
+            counts.nodes,
+            counts.key_bytes,
+            counts.value_bytes,
+            counts.outside,
+            counts.rows[0],
+            counts.rows[1],
+            counts.rows[2],
+            counts.row_bytes,
+            began.elapsed().as_secs_f64(),
+        );
+        return;
+    }
     let params = BulkParams {
         fill: options.fill,
         budget: options.budget.unwrap_or(usize::MAX),

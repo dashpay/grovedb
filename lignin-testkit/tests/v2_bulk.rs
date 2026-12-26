@@ -15,6 +15,7 @@
 //! 3. **A budget changes no record.** The same grove fed under a budget
 //!    that it does not fit is measured in the same way.
 //! 4. **The same grove gives the same pages,** each at the same place.
+//! 5. **The walk alone counts what a feed counts,** and makes no page.
 
 // The feeder reads a grove through the `Engine` seam, which the engine
 // the golden corpus is pinned to does not have (`build.rs`).
@@ -34,7 +35,7 @@ use lignin_testkit::{
         run::{Runner, STACK_BYTES},
     },
     maker::{
-        feed::{feed, Fed},
+        feed::{feed, walk_only, Fed},
         measure::{measure, Measured},
     },
     workload::Op,
@@ -134,6 +135,9 @@ fn built(trace: &Trace) -> Came {
         assert_eq!(one.0, other.0);
         assert!(one.1[..] == other.1[..], "page {number} differs");
     }
+    // The walk alone: every count of the feed.
+    let walked = walk_only(&db, version).expect("the grove is walked");
+    assert_eq!(walked, whole.counts);
 
     let counts = &whole.counts;
     Came {

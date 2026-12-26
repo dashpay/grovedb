@@ -69,8 +69,8 @@ use lignin_format::v2::{
 };
 use lignin_store::v2::Load;
 use lignin_tree::maker::{
-    Bulk, BulkParams, BulkReport, FlatBulk, FlatCounts, HostedIn, HostingIn, LinkIn, MakeError,
-    MerkIn, NodeIn, Placed,
+    mem::MemStore, Bulk, BulkParams, BulkReport, FlatBulk, FlatCounts, HostedIn, HostingIn, LinkIn,
+    MakeError, MerkIn, NodeIn, Placed,
 };
 
 /// The prefix of the root Merk: the one of the empty path.
@@ -235,6 +235,8 @@ struct Feeder<'a, L: Load> {
     counts: FeedCounts,
     /// The time of the builder's calls.
     spent: Duration,
+    /// No node and no row is given to a builder.
+    walk_only: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -524,31 +526,33 @@ impl<L: Load> Feeder<'_, L> {
             self.counts.value_bytes += value.len() as u64;
             let feature = tree.feature_type().encode().map_err(source)?;
             let identity = self.take()?;
-            let began = Instant::now();
-            self.bulk.push(
-                self.load,
-                id,
-                &NodeIn {
-                    identity: Identity::new(identity)
-                        .ok_or_else(|| source("no identity is left"))?,
-                    key: &key,
-                    feature: &feature,
-                    value,
-                    kind: [
-                        value.first().copied().unwrap_or(0),
-                        value.get(1).copied().unwrap_or(0),
-                    ],
-                    value_hash: tree.value_hash(),
-                    value_hash_made: of_the_kinds && made,
-                    left: link_in(&left),
-                    right: link_in(&right),
-                    hosting: match hosted.is_empty() {
-                        true => HostingIn::Nothing,
-                        false => HostingIn::Merks(&hosted),
+            if !self.walk_only {
+                let began = Instant::now();
+                self.bulk.push(
+                    self.load,
+                    id,
+                    &NodeIn {
+                        identity: Identity::new(identity)
+                            .ok_or_else(|| source("no identity is left"))?,
+                        key: &key,
+                        feature: &feature,
+                        value,
+                        kind: [
+                            value.first().copied().unwrap_or(0),
+                            value.get(1).copied().unwrap_or(0),
+                        ],
+                        value_hash: tree.value_hash(),
+                        value_hash_made: of_the_kinds && made,
+                        left: link_in(&left),
+                        right: link_in(&right),
+                        hosting: match hosted.is_empty() {
+                            true => HostingIn::Nothing,
+                            false => HostingIn::Merks(&hosted),
+                        },
                     },
-                },
-            )?;
-            self.spent += began.elapsed();
+                )?;
+                self.spent += began.elapsed();
+            }
             nodes += 1;
             down = right.map(|right| right.key);
         }
@@ -593,10 +597,11 @@ impl<L: Load> Feeder<'_, L> {
         if !base {
             self.namespace(prefix, generation, tree_type, columns, has_unlinked, None)?;
         }
-        // A Merk with no node is placed nowhere. The root Merk is placed
-        // by the caller, which states its entry.
-        let merk = match (nodes, base) {
-            (0, false) => {
+        // A Merk with no node is placed nowhere, and in a walk alone the
+        // builder has no node of any Merk. The root Merk is placed by the
+        // caller, which states its entry.
+        let merk = match (nodes == 0 || self.walk_only, base) {
+            (true, false) => {
                 let began = Instant::now();
                 self.bulk.place(self.load, built)?;
                 self.spent += began.elapsed();
@@ -744,6 +749,43 @@ pub fn feed<L: Load>(
     params: BulkParams,
     flat_fill: u8,
 ) -> Result<Fed, FeedError> {
+    walk(db, grove_version, load, params, flat_fill, false)
+}
+
+/// Walks the grove `db` as [`feed`] does: reads, checks and counts what
+/// a feed reads, checks and counts, and gives no node and no row to a
+/// builder. Each Merk is begun and ended with the bulk builder as one
+/// with no node, and no page is made.
+///
+/// A feed's cost less this walk's is the cost of the feed's builders
+/// with their writes to the store.
+pub fn walk_only(
+    db: &GroveDb<RocksDbEngine>,
+    grove_version: &GroveVersion,
+) -> Result<FeedCounts, FeedError> {
+    let mut store = MemStore::new();
+    let fed = walk(
+        db,
+        grove_version,
+        &mut store,
+        BulkParams::DEFAULT,
+        100,
+        true,
+    )?;
+    if !store.is_empty() {
+        return Err(source("a walk alone made a page"));
+    }
+    Ok(fed.counts)
+}
+
+fn walk<L: Load>(
+    db: &GroveDb<RocksDbEngine>,
+    grove_version: &GroveVersion,
+    load: &mut L,
+    params: BulkParams,
+    flat_fill: u8,
+    walk_only: bool,
+) -> Result<Fed, FeedError> {
     let transaction = db.start_transaction();
     let mut feeder = Feeder {
         db,
@@ -755,6 +797,7 @@ pub fn feed<L: Load>(
         rows: BTreeMap::new(),
         counts: FeedCounts::default(),
         spent: Duration::ZERO,
+        walk_only,
     };
     let mut path = Vec::new();
     let walked = feeder.merk(
@@ -799,8 +842,10 @@ pub fn feed<L: Load>(
     counts.namespaces += 1;
     let began = Instant::now();
     let mut flat_bulk = FlatBulk::new(flat_fill);
-    for (key, value) in &rows {
-        flat_bulk.push(load, key, value)?;
+    if !walk_only {
+        for (key, value) in &rows {
+            flat_bulk.push(load, key, value)?;
+        }
     }
     let (flat_root, flat) = flat_bulk.finish(load)?;
     spent += began.elapsed();
