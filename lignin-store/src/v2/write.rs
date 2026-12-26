@@ -118,7 +118,7 @@ use super::{
     image::held,
     journal::{NotRecorded, Recorded},
     ledger::SessionId,
-    log::{group_facts, LogFile, NotAppended},
+    log::{group_facts, LogFile, NotAppended, Turning},
     pool::Frame,
     rules::Rule,
     seam::{Load, Places, WriteBack},
@@ -203,6 +203,20 @@ impl Store {
         match log.append(group, &facts) {
             Ok(()) => {}
             Err(NotAppended::Failed(error)) => return Err(Error::CommitFailed { error }),
+            // What was written and taken back a crash can still bring
+            // back, until the file is durable as it is. That comes before
+            // the failure is answered, and like every sync of the log it
+            // is made with no lock of the log held (W6).
+            // A sync that fails, this one or that of another call before
+            // it, has ended the session: whether a crash brings the group
+            // back is not known then.
+            Err(NotAppended::TakenBack(error)) => {
+                drop(log);
+                return match self.sync_log() {
+                    Ok(_) => Err(Error::CommitFailed { error }),
+                    Err(_) => Err(Error::Unsettled { error }),
+                };
+            }
             Err(NotAppended::Unsettled(error)) => return Err(Error::Unsettled { error }),
             Err(NotAppended::NeedsTurn) => {
                 return Err(Error::NotReady {
@@ -314,22 +328,47 @@ impl Store {
     /// turn.
     fn name_log_files(&self, turn: bool, cut: Option<CommitVersion>) -> Result<(), Error> {
         let not_ready = Error::NotReady { why: NOT_TURNED };
-        let (mut next, live, covered) = {
-            let mut log = self.log();
-            let next = match turn {
-                true => Some(log.next_file()?),
-                false => None,
-            };
+        let vfs = &*self.core.vfs;
+        // A turn: from here on the log takes no group, so that the file
+        // it closes ends where the manifest of the turn says. Every group
+        // is made durable, by the one path of the log's syncs, and the
+        // file the log turns to is made: with no lock held (W6).
+        let turning = match turn {
+            true => Some(self.log().begin_turn()?),
+            false => None,
+        };
+        let mut next = None;
+        if let Some(turning) = &turning {
+            let made = self.sync_log().and_then(|_| {
+                let (made, left) = turning.make(vfs, &self.core.dir);
+                if left {
+                    self.log().used(turning);
+                }
+                made
+            });
+            match made {
+                Ok(file) => next = Some(file),
+                Err(error) => {
+                    self.log().not_turned(turning);
+                    return Err(error);
+                }
+            }
+        }
+        let (live, covered) = {
+            let log = self.log();
             let live = log.live(next.as_ref());
             let covered = cut.map_or(0, |cut| log.covered(cut, next.is_some()));
-            (next, live, covered)
+            (live, covered)
         };
-        let unmade = |store: &Self, next: Option<LogFile>| {
+        let unmade = |store: &Self, next: Option<LogFile>, turning: Option<Turning>| {
+            let mut log = store.log();
             if let Some(next) = next {
-                store.log().unmade(next);
+                log.unmade(next);
+            }
+            if let Some(turning) = &turning {
+                log.not_turned(turning);
             }
         };
-        let vfs = &*self.core.vfs;
         let log_dir = self.core.dir.join(LOG_DIR);
         let named = live.and_then(|live| {
             if let Some(next) = &next {
@@ -341,7 +380,7 @@ impl Store {
         let live = match named {
             Ok(live) => live,
             Err(_) => {
-                unmade(self, next);
+                unmade(self, next, turning);
                 return Err(not_ready);
             }
         };
@@ -356,7 +395,7 @@ impl Store {
             return Ok(());
         }
         let Some(first) = FileId::new(live[covered].number()) else {
-            unmade(self, next);
+            unmade(self, next, turning);
             return Err(Error::Damaged {
                 what: "a file of the log has no id",
             });
@@ -385,7 +424,12 @@ impl Store {
             }
             manifest
         };
-        match self.replace_manifest(manifest, Follows::Log { next, covered })? {
+        let follows = Follows::Log {
+            next,
+            covered,
+            turning,
+        };
+        match self.replace_manifest(manifest, follows)? {
             None => Ok(()),
             Some(_) => Err(not_ready),
         }
@@ -418,17 +462,24 @@ impl Store {
     /// is `in_force`, and undoes it where the one before stays.
     fn replaced(&self, manifest: Manifest, follows: Follows, in_force: bool) -> Result<(), Error> {
         match follows {
-            Follows::Log { next, covered } => {
+            Follows::Log {
+                next,
+                covered,
+                turning,
+            } => {
                 let mut log = self.log();
-                match (in_force, next) {
-                    (true, next) => {
-                        if let Some(next) = next {
-                            log.turned(next);
-                        }
-                        log.dropped(covered);
+                if in_force {
+                    if let Some(next) = next {
+                        log.turned(next);
                     }
-                    (false, Some(next)) => log.unmade(next),
-                    (false, None) => {}
+                    log.dropped(covered);
+                } else {
+                    if let Some(next) = next {
+                        log.unmade(next);
+                    }
+                    if let Some(turning) = &turning {
+                        log.not_turned(turning);
+                    }
                 }
             }
             Follows::Pages => {}

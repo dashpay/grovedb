@@ -89,7 +89,7 @@ fn durable(vfs: &SimVfs, file: &mut LogFile) {
 fn append(log: &mut Log, raw: u64) -> Result<(), NotAppended> {
     let bytes = group(raw, &[]);
     let facts = group_facts(&bytes, log.last()).expect("a group");
-    log.append(&bytes, &facts)
+    log.append_settled(&bytes, &facts)
 }
 
 /// Turns `log` to another file, as a manifest's replacement does.
@@ -326,7 +326,7 @@ fn a_group_whose_append_failed_is_not_in_the_log_and_never_will_be() {
         assert!(third.len() > 1_024);
         let facts = group_facts(&third, log.last()).expect("a group");
         vfs.add_rule(FaultRule::new(fault).on(OpKind::Append).times(1));
-        match log.append(&third, &facts) {
+        match log.append_settled(&third, &facts) {
             // The whole group is in the file as it was given: the commit
             // has happened, whatever the file layer answered. The file
             // takes no group behind it: its handle may append no more.
@@ -336,7 +336,7 @@ fn a_group_whose_append_failed_is_not_in_the_log_and_never_will_be() {
                 let next = group(4, &[]);
                 let facts = group_facts(&next, log.last()).expect("a group");
                 assert!(matches!(
-                    log.append(&next, &facts),
+                    log.append_settled(&next, &facts),
                     Err(NotAppended::NeedsTurn)
                 ));
                 assert_eq!(log.last(), version(3), "{seed}");
@@ -365,7 +365,7 @@ fn a_group_whose_append_failed_is_not_in_the_log_and_never_will_be() {
         }
         // No group is taken until the log has turned to another file.
         assert!(matches!(
-            log.append(&third, &facts),
+            log.append_settled(&third, &facts),
             Err(NotAppended::NeedsTurn)
         ));
         // No crash brings the group back, whatever it keeps.
@@ -381,7 +381,7 @@ fn a_group_whose_append_failed_is_not_in_the_log_and_never_will_be() {
         // closed at their length, and the commit that failed is taken.
         turn(&vfs, &mut log);
         assert_eq!(log.durable(), version(2));
-        log.append(&third, &facts).expect("an append");
+        log.append_settled(&third, &facts).expect("an append");
         log.sync().expect("a sync");
         let files = log.live(None).expect("the files");
         for after in crash_states(&vfs) {

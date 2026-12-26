@@ -56,7 +56,7 @@ use super::{
     image::held,
     journal::{Journal, JournalFile},
     ledger::Ledger,
-    log::{Log, LogFile},
+    log::{Log, LogFile, Turning},
     make::Making,
     pool::{Frame, Pin, Pool, PoolStats, Top},
     recover::{recover, PageFiles},
@@ -384,10 +384,12 @@ pub(super) struct State {
 /// manifest is in force, and undone where the one before stays.
 pub(super) enum Follows {
     /// The log turns to `next`, where there is one, and the first
-    /// `covered` of its files are named no more.
+    /// `covered` of its files are named no more. `turning` is the turn
+    /// that the log is in until then.
     Log {
         next: Option<LogFile>,
         covered: usize,
+        turning: Option<Turning>,
     },
     /// Page files are named.
     Pages,

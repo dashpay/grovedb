@@ -2450,6 +2450,45 @@ fn a_base_that_is_left_in_doubt_is_settled_by_the_next_call_and_ends_no_session(
 }
 
 #[test]
+fn a_turn_whose_file_cannot_be_named_is_given_up_and_the_log_takes_groups_as_before() {
+    let vfs = sim(75);
+    let store = made(&vfs, turning());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let before = log_files(&vfs);
+    assert_eq!(before.len(), 1);
+    // The file that the log turns to is made, and its name cannot be made
+    // durable: the turn is given up. The file is removed, the manifest
+    // before stays, and the log takes groups in the file it had.
+    vfs.add_rule(
+        FaultRule::new(Fault::Eio)
+            .on(OpKind::SyncDir)
+            .at(dir().join(LOG_DIR))
+            .times(1),
+    );
+    assert!(not_ready(store.cut_log()).contains("turn"));
+    assert_eq!(store.ended(), None);
+    assert!(!store.log().needs_turn());
+    assert_eq!(log_files(&vfs), before);
+    let file = |number: u32| {
+        let id = lignin_format::FileId::new(number).expect("an id");
+        dir().join(LOG_DIR).join(numbered_name(id, "log"))
+    };
+    assert!(vfs.open(&file(before[0] + 1), OpenMode::Read).is_err());
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    // The next cut turns the log. The id of the file that was made and
+    // removed is used up.
+    store.cut_log().expect("a cut");
+    assert_eq!(log_files(&vfs), [before[0], before[0] + 2]);
+    (store.commit(&group(MADE_AT + 3, &[]), None)).expect("a commit");
+    store.sync_log().expect("a sync");
+    drop(store);
+    let store = open(&vfs, turning()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 3));
+}
+
+#[test]
 fn a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_appended() {
     for rename in [true, false] {
         let vfs = sim(51);
@@ -2661,4 +2700,103 @@ fn a_page_file_that_a_failed_creation_could_not_remove_is_made_again() {
         .map(|adopted| (adopted.page.get(), 9))
         .collect();
     assert_eq!(reads(&store, &pages(&more)), Ok(()));
+}
+
+// What a second thread meets while the manifest is being replaced.
+
+/// As `made_holding`, with the options and the simulated file system.
+fn made_holding_with(seed: u64, options: Options) -> (SimVfs, Store, Arc<Gate>) {
+    let sim = sim(seed);
+    let gate = Arc::new(Gate::default());
+    let store = made_through(Holding::new(&sim, &gate), &sim, options);
+    (sim, store, gate)
+}
+
+#[test]
+fn a_commit_that_comes_while_the_log_turns_takes_nothing_and_none_is_lost() {
+    let (sim, store, gate) = made_holding_with(70, turning());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let mut refused = 0;
+    let (cut, held) = at_each_sync(
+        &gate,
+        || store.cut_log(),
+        |at| {
+            // The turn is under way. No lock is held over its syncs, and
+            // the sync of the log is made by the one path of the log's
+            // syncs.
+            assert!(store.log.try_lock().is_ok());
+            assert!(store.state.try_lock().is_ok());
+            assert_eq!(store.sync_turn.try_lock().is_err(), at == 0, "{at}");
+            // The log takes no group: the file that the turn closes ends
+            // where its manifest says. A commit takes nothing, and says
+            // so; a view reads.
+            let why = not_ready(store.commit(&group(MADE_AT + 2, &[]), None));
+            assert!(why.contains("turn"), "{why}");
+            refused += 1;
+            assert!(store.view().page(page(2)).is_ok());
+        },
+    );
+    cut.expect("a cut");
+    // The log, the file it turns to with its name, the new manifest, and
+    // the name of the manifest.
+    assert_eq!((held, refused), (4, 4));
+    assert_eq!(store.versions().0, version(MADE_AT + 1));
+    // The turn is made: the commit is taken, in the file the log turned
+    // to, and an open finds every commit.
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    store.sync_log().expect("a sync");
+    drop(store);
+    let store = open(&sim, turning()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 2));
+}
+
+#[test]
+fn a_commit_whose_append_was_taken_back_is_settled_with_no_lock_of_the_log_held() {
+    let (sim, store, gate) = made_holding_with(73, in_order());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    store.sync_log().expect("a sync");
+    // The append is refused and leaves nothing: the file is made durable
+    // as it is before the failure is answered.
+    sim.add_rule(
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false),
+    );
+    let (failed, held) = at_each_sync(
+        &gate,
+        || store.commit(&group(MADE_AT + 2, &[]), None),
+        |_| {
+            assert!(store.log.try_lock().is_ok());
+            assert!(store.state.try_lock().is_ok());
+            assert!(store.sync_turn.try_lock().is_err());
+            assert_eq!(store.versions().0, version(MADE_AT + 1));
+        },
+    );
+    assert_eq!(held, 1);
+    assert!(matches!(failed, Err(Error::CommitFailed { .. })));
+    // The next commit turns the log first, and is taken.
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    assert_eq!(store.versions().0, version(MADE_AT + 2));
+    // Where the sync is refused too, whether a crash brings the group
+    // back is not known: the commit says so, and the session has ended.
+    sim.add_rule(
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false),
+    );
+    sim.add_rule(FaultRule::new(Fault::Eio).on(OpKind::SyncData).times(1));
+    assert!(matches!(
+        store.commit(&group(MADE_AT + 3, &[]), None),
+        Err(Error::Unsettled { .. })
+    ));
+    assert!(store.ended().is_some());
+    drop(store);
+    let store = open(&sim, in_order()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 2));
 }

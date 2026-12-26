@@ -14,6 +14,11 @@
 //!   durable through the handle that wrote it. A file of an earlier
 //!   session is read and never written or synced.
 //! - **L3. A file takes groups only once a durable manifest names it.**
+//!   A turn to another file begins by closing the log to groups: from
+//!   then until the turn is made or given up it takes none, so that the
+//!   file it leaves ends where the manifest of the turn says. Its groups
+//!   are made durable, and the file it turns to is made, with no lock of
+//!   the log held.
 //! - **L4. A group whose append failed is not in the log and never will
 //!   be.** Where the append left nothing, the file is made durable as it
 //!   is before the failure is answered, so that no crash brings the group
@@ -104,6 +109,12 @@ pub(crate) enum NotAppended {
     /// The group is not in the log and never will be (L4). The log takes
     /// no group until it has turned to another file.
     Failed(io::Error),
+    /// The append was taken back: the file has the length it had, and a
+    /// crash can still bring its bytes back until the file is made
+    /// durable as it is. Whoever appended has the log synced, with no
+    /// lock of the log held, before it answers that the commit has failed
+    /// (L4). The log takes no group until it has turned to another file.
+    TakenBack(io::Error),
     /// Whether the group is in the log, now or after a crash, is not
     /// known. The log takes nothing more in this session.
     Unsettled(io::Error),
@@ -195,6 +206,27 @@ impl LogFile {
     }
 }
 
+/// A turn of the log that is under way: the file it makes, and whether
+/// the log had asked for a turn before it began.
+#[derive(Debug)]
+pub(crate) struct Turning {
+    id: FileId,
+    start: LogStart,
+    asked: bool,
+}
+
+impl Turning {
+    /// Makes the file that the log turns to, which comes after the last
+    /// group. Says with it whether a file lies under its name: the one
+    /// that was made, or one that a creation left and could not remove.
+    pub(crate) fn make(&self, vfs: &dyn Vfs, dir: &Path) -> (Result<LogFile, Error>, bool) {
+        let made = LogFile::create(vfs, dir, self.id, self.start, &[], self.start.after);
+        let path = dir.join(LOG_DIR).join(numbered_name(self.id, "log"));
+        let left = made.is_ok() || vfs.open(&path, OpenMode::Read).is_ok();
+        (made, left)
+    }
+}
+
 /// A sync of the log that is under way: the file it is of, and what it
 /// makes durable once it has answered.
 #[derive(Debug)]
@@ -203,6 +235,8 @@ pub(crate) struct SyncTicket {
     id: FileId,
     len: u64,
     version: CommitVersion,
+    /// The appends that had been taken back when the sync was asked for.
+    taken_back: u64,
 }
 
 impl SyncTicket {
@@ -222,8 +256,14 @@ pub(crate) struct Log {
     closed: Vec<LogFile>,
     /// The file that takes groups.
     active: LogFile,
-    /// Whether the active file takes no group any more (L4).
+    /// Whether the active file takes no group any more (L4), or a turn
+    /// to another file is under way (L3).
     needs_turn: bool,
+    /// How many appends were taken back, and how many of them a sync has
+    /// covered: while they differ a sync has something to make durable
+    /// though no group was added.
+    taken_back: u64,
+    settled: u64,
     /// Why the log takes nothing more in this session, if it does not.
     ended: Option<&'static str>,
     /// The version of the last group in the log, and of the last that is
@@ -254,6 +294,8 @@ impl Log {
             dir: dir.to_path_buf(),
             closed: Vec::new(),
             needs_turn: false,
+            taken_back: 0,
+            settled: 0,
             ended: None,
             last: active.last,
             durable: active.last,
@@ -338,16 +380,12 @@ impl Log {
             // The file has the length it had. What was written and taken
             // back a crash can still bring back, until the file is
             // durable as it is.
+            // That sync is made by whoever appended, with no lock of the
+            // log held, like every sync of the log.
             Ok(len) if len == before => {
                 self.needs_turn = true;
-                match self.active.file.sync_data() {
-                    Ok(()) => {
-                        self.active.synced = before;
-                        self.durable = self.last;
-                        Err(NotAppended::Failed(error))
-                    }
-                    Err(sync) => unsettled(self, sync),
-                }
+                self.taken_back += 1;
+                Err(NotAppended::TakenBack(error))
             }
             // A part of the group stays. No recovery takes a group from
             // it, and no crash completes it.
@@ -394,7 +432,7 @@ impl Log {
         if let Some(why) = self.ended {
             return Err(Error::Ended { why });
         }
-        if self.active.synced >= self.active.len {
+        if self.active.synced >= self.active.len && self.settled == self.taken_back {
             self.durable = self.last;
             return Ok(None);
         }
@@ -403,6 +441,7 @@ impl Log {
             id: self.active.id,
             len: self.active.len,
             version: self.last,
+            taken_back: self.taken_back,
         }))
     }
 
@@ -426,12 +465,16 @@ impl Log {
         if let Some(file) = file {
             file.synced = file.synced.max(ticket.len);
         }
+        self.settled = self.settled.max(ticket.taken_back);
         self.durable = self.durable.max(ticket.version);
         Ok(self.durable)
     }
 
     /// Makes every group of the log durable (L5), and answers the version
-    /// of the last.
+    /// of the last, as the tests of the log do it. The store makes the two
+    /// halves itself, with no lock of the log held over the sync between
+    /// them.
+    #[cfg(test)]
     pub(crate) fn sync(&mut self) -> Result<CommitVersion, Error> {
         match self.begin_sync()? {
             None => Ok(self.durable),
@@ -442,30 +485,80 @@ impl Log {
         }
     }
 
-    /// Makes every group of the log durable, and makes the file the log
-    /// turns to next, which comes after the last group. It takes groups
-    /// once [`Self::turned`] was told that a durable manifest names it
-    /// (L3).
-    pub(crate) fn next_file(&mut self) -> Result<LogFile, Error> {
-        // The file that the turn closes is named at its whole length: its
-        // groups are made durable first, through the handle that wrote
-        // them.
-        self.sync()?;
+    /// Begins a turn of the log to another file (L3). From here on the
+    /// log takes no group, until the turn is made ([`Self::turned`]) or
+    /// given up ([`Self::not_turned`]): so the file that the turn closes
+    /// ends where the manifest of the turn says it does. No call of the
+    /// file layer is made here: whoever turns the log has it synced and
+    /// makes the file ([`Turning::make`]) with no lock of the log held.
+    pub(crate) fn begin_turn(&mut self) -> Result<Turning, Error> {
+        if let Some(why) = self.ended {
+            return Err(Error::Ended { why });
+        }
         let id = FileId::new(self.last_id.get().wrapping_add(1)).ok_or(Error::Damaged {
             what: "the ids of the files of the log are used up",
         })?;
-        let start = LogStart {
-            base: self.address,
-            after: self.last,
-        };
-        let made = LogFile::create(&*self.vfs, &self.dir, id, start, &[], self.last);
-        // A file that the creation left and could not remove keeps its
-        // name until the next open: its id is used up.
-        let path = (self.dir.join(LOG_DIR)).join(numbered_name(id, "log"));
-        if made.is_ok() || self.vfs.open(&path, OpenMode::Read).is_ok() {
-            self.last_id = id;
+        let asked = std::mem::replace(&mut self.needs_turn, true);
+        Ok(Turning {
+            id,
+            start: LogStart {
+                base: self.address,
+                after: self.last,
+            },
+            asked,
+        })
+    }
+
+    /// The turn `turning` was given up: the log takes groups again, if it
+    /// did before the turn began.
+    pub(crate) fn not_turned(&mut self, turning: &Turning) {
+        self.needs_turn = turning.asked;
+    }
+
+    /// The id of the file of `turning` is used up: the file was made, or
+    /// a creation left one under its name and could not remove it, which
+    /// keeps the name until the next open.
+    pub(crate) fn used(&mut self, turning: &Turning) {
+        if turning.id.get() > self.last_id.get() {
+            self.last_id = turning.id;
         }
+    }
+
+    /// A whole turn up to the file, as the tests of the log make it: every
+    /// group durable, and the file the log turns to. The log takes groups
+    /// meanwhile, as it did before.
+    #[cfg(test)]
+    pub(crate) fn next_file(&mut self) -> Result<LogFile, Error> {
+        self.sync()?;
+        let turning = self.begin_turn()?;
+        let (made, left) = turning.make(&*self.vfs, &self.dir);
+        if left {
+            self.used(&turning);
+        }
+        self.not_turned(&turning);
         made
+    }
+
+    /// An append as the tests of the log make it: one that was taken back
+    /// is settled by a sync before the failure is answered, as the store
+    /// does it.
+    #[cfg(test)]
+    pub(crate) fn append_settled(
+        &mut self,
+        group: &[u8],
+        facts: &GroupFacts,
+    ) -> Result<(), NotAppended> {
+        match self.append(group, facts) {
+            Err(NotAppended::TakenBack(error)) => match self.sync() {
+                Ok(_) => Err(NotAppended::Failed(error)),
+                Err(Error::Io { error, .. }) => {
+                    self.ended = Some("an append to the log failed, and what it left is not known");
+                    Err(NotAppended::Unsettled(error))
+                }
+                Err(_) => Err(NotAppended::Unsettled(error)),
+            },
+            other => other,
+        }
     }
 
     /// The files of the log as a manifest names them once the log has
