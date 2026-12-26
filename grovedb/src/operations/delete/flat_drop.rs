@@ -210,6 +210,8 @@ pub struct PendingPrefixDropsReport {
     pub first_unresolved_error: Option<String>,
 }
 
+pub(crate) const PREFIX_DROP_CHUNK_SIZE: usize = 256;
+
 impl GroveDb {
     /// Drop the subtree element at `path`/`key` in O(1), without opening
     /// or sweeping its contents, and stage its storage prefixes for
@@ -378,35 +380,14 @@ impl GroveDb {
         Ok(()).wrap_with_cost(cost)
     }
 
-    /// Drain every committed pending-prefix-drop redo record: range-delete
-    /// each record's doomed prefixes across all column families, then
-    /// remove the record. Idempotent and crash-safe — a record is removed
-    /// only after its tombstones are written, and re-tombstoning is a
-    /// no-op. Never touches the root hash; the returned counts are
-    /// telemetry, not consensus.
+    /// Reclaim committed flat drops after commit or at startup. Serialize
+    /// this drain with other writes and drains, and do not reuse a dropped
+    /// path until its record is reclaimed.
     ///
-    /// Records staged inside a still-open caller transaction are invisible
-    /// here (and roll back with it), so a drop can never be reclaimed
-    /// before it is durably committed.
-    ///
-    /// Run the drain on the single writer, serialized with other writes
-    /// and drains. It checks paths against committed state before issuing
-    /// any range deletes. Re-creating a path between its check and its
-    /// tombstone would put the new data at risk.
-    ///
-    /// Each record is handled on its own. A record whose liveness check
-    /// fails without an answer is counted in
-    /// [`PendingPrefixDropsReport::unresolved_records`] and left in place
-    /// for the next pass, and the pass goes on to the records after it.
-    /// `Err` is returned only when the drain itself fails: the records
-    /// cannot be listed, or a tombstone or a record removal cannot be
-    /// written. Records already reclaimed by that pass stay reclaimed.
-    ///
-    /// Deliberately not version-gated: it only reclaims storage that a
-    /// gated operation already orphaned, and is a no-op when no records
-    /// exist. Hosts should call it after committing a transaction that
-    /// contained drops, and once at startup to finish reclamation
-    /// interrupted by a crash.
+    /// Each chunk is checked before writing. Live and unresolved paths
+    /// stay queued and are reported. A listing or write error stops the
+    /// drain before later chunks. Completed removals stand, and retrying
+    /// is safe because tombstones precede record removal.
     pub fn flush_pending_prefix_drops(
         &self,
         grove_version: &GroveVersion,
@@ -414,28 +395,32 @@ impl GroveDb {
         let mut report = PendingPrefixDropsReport::default();
         let mut records = self.db.pending_prefix_drop_records()?;
         // Each range delete invalidates RocksDB's cached tombstone list.
-        // Finish the reads first so they don't repeatedly rebuild it.
-        records.retain_mut(|record| {
-            match self.dropped_path_is_live(&record.path, grove_version) {
-                Ok(false) => return true,
-                Ok(true) => report.skipped_live += 1,
-                Err(e) => {
-                    report.unresolved_records += 1;
-                    if report.first_unresolved_error.is_none() {
-                        report.first_unresolved_error = Some(format!(
-                            "dropped path {:?}: {e}",
-                            DebugByteVectors(std::mem::take(&mut record.path))
-                        ));
+        // Group reads to amortize rebuilds while bounding the wait to delete.
+        for chunk in records.chunks_mut(PREFIX_DROP_CHUNK_SIZE) {
+            let mut reclaim = [false; PREFIX_DROP_CHUNK_SIZE];
+            for (record, dead) in chunk.iter_mut().zip(&mut reclaim) {
+                match self.dropped_path_is_live(&record.path, grove_version) {
+                    Ok(false) => *dead = true,
+                    Ok(true) => report.skipped_live += 1,
+                    Err(e) => {
+                        report.unresolved_records += 1;
+                        if report.first_unresolved_error.is_none() {
+                            report.first_unresolved_error = Some(format!(
+                                "dropped path {:?}: {e}",
+                                DebugByteVectors(std::mem::take(&mut record.path))
+                            ));
+                        }
                     }
                 }
             }
-            false
-        });
-        for record in records {
-            self.db.delete_prefix_ranges(&record.doomed_prefixes)?;
-            self.db
-                .remove_pending_prefix_drop_record(&record.primary_prefix)?;
-            report.reclaimed_records += 1;
+            for (record, dead) in chunk.iter().zip(&reclaim) {
+                if *dead {
+                    self.db.delete_prefix_ranges(&record.doomed_prefixes)?;
+                    self.db
+                        .remove_pending_prefix_drop_record(&record.primary_prefix)?;
+                    report.reclaimed_records += 1;
+                }
+            }
         }
         Ok(report)
     }

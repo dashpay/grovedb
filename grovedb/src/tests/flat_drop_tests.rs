@@ -37,6 +37,7 @@ mod tests {
 
     use crate::{
         batch::{QualifiedGroveDbOp, SubelementsDeletionBehavior},
+        operations::delete::flat_drop::PREFIX_DROP_CHUNK_SIZE,
         tests::{make_test_grovedb, TempGroveDb, ANOTHER_TEST_LEAF, TEST_LEAF},
         Element, Error, PendingPrefixDropsReport,
     };
@@ -445,19 +446,21 @@ mod tests {
     }
 
     #[test]
-    fn flush_checks_all_paths_before_writing_and_stops_at_first_tombstone_error() {
+    fn flush_checks_one_chunk_before_writing_and_stops_at_first_tombstone_error() {
         use crate::tests::faultable_reads::with_one_failed_parent_read;
 
         let version = GroveVersion::latest();
         let db = make_test_grovedb(version);
-        for key in [b"a", b"b", b"c", b"d"] {
-            seed_flat_tree(&db, key, 1, version);
-            drop_flat_and_leave_pending(&db, &[TEST_LEAF], key, version);
+        for i in 0..=PREFIX_DROP_CHUNK_SIZE {
+            let key = i.to_be_bytes();
+            seed_flat_tree(&db, &key, 1, version);
+            drop_flat_and_leave_pending(&db, &[TEST_LEAF], &key, version);
         }
         let records = db.db.pending_prefix_drop_records().expect("records");
-        let [first, middle, later, last] = records.as_slice() else {
-            panic!("expected four records");
-        };
+        let first = &records[0];
+        let middle = &records[1];
+        let later = &records[2];
+        let last = &records[PREFIX_DROP_CHUNK_SIZE];
         let write_record = |value: Vec<u8>| {
             let tx = db.start_transaction();
             db.db
@@ -475,9 +478,10 @@ mod tests {
         broken.doomed_prefixes.push([0xff; 32]);
         write_record(broken.encode().unwrap());
 
-        let (result, checked_last) =
-            with_one_failed_parent_read(TEST_LEAF, 3, || db.flush_pending_prefix_drops(version));
-        assert!(checked_last);
+        let flush = || db.flush_pending_prefix_drops(version);
+        let (result, checked_next_chunk) =
+            with_one_failed_parent_read(TEST_LEAF, PREFIX_DROP_CHUNK_SIZE, flush);
+        assert!(!checked_next_chunk);
         assert!(matches!(
             result,
             Err(Error::StorageError(grovedb_storage::Error::StorageError(message)))
@@ -492,12 +496,14 @@ mod tests {
         assert!(record_exists(&db, last.primary_prefix));
         assert_eq!(data_namespace_key_count(&db, last.primary_prefix), 1);
 
+        let (retry, checked_chunk_end) =
+            with_one_failed_parent_read(TEST_LEAF, PREFIX_DROP_CHUNK_SIZE - 1, flush);
+        assert!(retry.is_err());
+        assert!(checked_chunk_end);
         write_record(middle.encode().unwrap());
         assert_eq!(
-            db.flush_pending_prefix_drops(version)
-                .unwrap()
-                .reclaimed_records,
-            3
+            flush().unwrap().reclaimed_records,
+            PREFIX_DROP_CHUNK_SIZE as u64
         );
         assert_eq!(
             db.flush_pending_prefix_drops(version).unwrap(),
@@ -506,69 +512,91 @@ mod tests {
     }
 
     #[test]
-    fn flush_reports_the_first_failed_check_in_prefix_order() {
+    fn flush_preserves_live_and_unresolved_paths_across_a_chunk_boundary() {
         use crate::tests::faultable_reads::with_failed_parent_read;
         use grovedb_visualize::DebugByteVectors;
 
         let version = GroveVersion::latest();
         let db = make_test_grovedb(version);
-        for key in [b"a", b"b"] {
-            seed_flat_tree(&db, key, 1, version);
-            drop_flat_and_leave_pending(&db, &[TEST_LEAF], key, version);
-        }
-        let records = db.db.pending_prefix_drop_records().unwrap();
-        let first = &records[0].path;
-        let report = with_failed_parent_read(TEST_LEAF, || {
-            db.flush_pending_prefix_drops(version).unwrap()
-        });
-        assert_eq!(report.unresolved_records, 2);
-        assert!(report.first_unresolved_error.unwrap().starts_with(&format!(
-            "dropped path {:?}: ",
-            DebugByteVectors(first.clone())
-        )));
-        assert_eq!(db.db.pending_prefix_drop_records().unwrap(), records);
-        assert_eq!(
-            db.flush_pending_prefix_drops(version)
-                .unwrap()
-                .reclaimed_records,
-            2
-        );
-    }
+        let mut live = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut nested = Vec::new();
 
-    #[test]
-    fn flush_reclaims_a_child_and_its_parent_in_either_prefix_order() {
-        let version = GroveVersion::latest();
-        let db = make_test_grovedb(version);
-        for parent_first in [true, false] {
-            let parent = (0u32..)
+        // Fill the low half of prefix space with exactly one chunk. The
+        // high half has the same four special records in a short final chunk.
+        for high in [false, true] {
+            let in_chunk = |prefix: [u8; 32]| (prefix[0] >= 128) == high;
+            let mut keys = (0u32..)
                 .map(u32::to_be_bytes)
+                .filter(|key| in_chunk(prefix_of(&[TEST_LEAF, key])));
+            let recreated = keys.next().unwrap();
+            seed_flat_tree(&db, &recreated, 0, version);
+            drop_flat_and_leave_pending(&db, &[TEST_LEAF], &recreated, version);
+            seed_flat_tree(&db, &recreated, 1, version);
+            live.push(prefix_of(&[TEST_LEAF, &recreated]));
+
+            let stuck = (0u32..)
+                .map(u32::to_be_bytes)
+                .find(|key| in_chunk(prefix_of(&[ANOTHER_TEST_LEAF, key])))
+                .unwrap();
+            seed_flat_tree_at(&db, &[ANOTHER_TEST_LEAF], &stuck, 1, version);
+            drop_flat_and_leave_pending(&db, &[ANOTHER_TEST_LEAF], &stuck, version);
+            unresolved.push(prefix_of(&[ANOTHER_TEST_LEAF, &stuck]));
+
+            let parent = keys
                 .find(|key| {
-                    (prefix_of(&[TEST_LEAF, key]) < prefix_of(&[TEST_LEAF, key, b"child"]))
-                        == parent_first
+                    let child = prefix_of(&[TEST_LEAF, key, b"child"]);
+                    in_chunk(child) && (prefix_of(&[TEST_LEAF, key]) < child) == high
                 })
                 .unwrap();
             seed_flat_tree(&db, &parent, 1, version);
             seed_flat_tree_at(&db, &[TEST_LEAF, &parent], b"child", 1, version);
             drop_flat_and_leave_pending(&db, &[TEST_LEAF, &parent], b"child", version);
             drop_flat_and_leave_pending(&db, &[TEST_LEAF], &parent, version);
-            let root = db.root_hash(None, version).unwrap().unwrap();
-            assert_eq!(
-                db.flush_pending_prefix_drops(version).unwrap(),
-                PendingPrefixDropsReport {
-                    reclaimed_records: 2,
-                    ..Default::default()
+            nested.push(prefix_of(&[TEST_LEAF, &parent]));
+            nested.push(prefix_of(&[TEST_LEAF, &parent, b"child"]));
+
+            if !high {
+                for key in keys.take(PREFIX_DROP_CHUNK_SIZE - 4) {
+                    seed_flat_tree(&db, &key, 0, version);
+                    drop_flat_and_leave_pending(&db, &[TEST_LEAF], &key, version);
                 }
-            );
-            assert_eq!(db.root_hash(None, version).unwrap().unwrap(), root);
-            assert_eq!(
-                data_namespace_key_count(&db, prefix_of(&[TEST_LEAF, &parent])),
-                0
-            );
-            assert_eq!(
-                data_namespace_key_count(&db, prefix_of(&[TEST_LEAF, &parent, b"child"])),
-                0
-            );
+            }
         }
+
+        let root = db.root_hash(None, version).unwrap().unwrap();
+        let records = db.db.pending_prefix_drop_records().unwrap();
+        let first = records
+            .iter()
+            .find(|r| r.primary_prefix == unresolved[0])
+            .unwrap();
+        let flush = || db.flush_pending_prefix_drops(version).unwrap();
+        let report = with_failed_parent_read(ANOTHER_TEST_LEAF, flush);
+        assert_eq!(report.reclaimed_records, PREFIX_DROP_CHUNK_SIZE as u64);
+        assert_eq!(report.skipped_live, 2);
+        assert_eq!(report.unresolved_records, 2);
+        assert!(report.first_unresolved_error.unwrap().starts_with(&format!(
+            "dropped path {:?}: ",
+            DebugByteVectors(first.path.clone())
+        )));
+        for prefix in nested {
+            assert!(!record_exists(&db, prefix));
+            assert_eq!(data_namespace_key_count(&db, prefix), 0);
+        }
+        for &prefix in live.iter().chain(&unresolved) {
+            assert!(record_exists(&db, prefix));
+            assert_eq!(data_namespace_key_count(&db, prefix), 1);
+        }
+        assert_eq!(
+            flush(),
+            PendingPrefixDropsReport {
+                reclaimed_records: 2,
+                skipped_live: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(db.root_hash(None, version).unwrap().unwrap(), root);
+        assert_grove_verifies(&db, version);
     }
 
     #[test]
