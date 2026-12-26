@@ -36,6 +36,7 @@ use lignindb::{
 
 use super::{
     change_set::node_put,
+    cursor::record,
     directory::keeps_flat_records,
     feature::{decode_aggregate, decode_feature, encode_aggregate, encode_feature, Tp12},
     refused, LigninEntry, LigninHost, LigninHosted,
@@ -954,6 +955,15 @@ pub(super) fn stored_node(view: &NodeView<'_>, with_value: bool) -> Result<Store
     }))
 }
 
+/// Merk's record of the node `view` shows, as an engine with one record
+/// for a key holds it under the node's key: for a node that a change set
+/// leaves with no link to it under a tree that keeps flat records, which
+/// is kept there with these bytes (`node-store.md`, "Unlinked records").
+/// `None` for a view that Merk makes no record of.
+fn merk_record(view: &NodeView<'_>) -> Option<Vec<u8>> {
+    record(stored_node(view, true).ok()?).ok()
+}
+
 /// The key of each child of `node` in its link. A cell names a child by
 /// its address, and the key was read from the child's cell with the node
 /// (`children`), with where that cell is if the reader said so; a record
@@ -1547,7 +1557,7 @@ pub(super) fn apply_batch(
         ..*batch
     };
     let applied = scope
-        .apply_by_kind(&stated, keeps_flat_records)
+        .apply_by_kind_keeping(&stated, keeps_flat_records, merk_record)
         .map_err(|error| {
             *entry = entry_refused(&error);
             fault(error)

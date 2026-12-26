@@ -5,13 +5,19 @@
 //! same calls on a Merk on both engines give the same answers and charge
 //! the same: by key, under a cursor, and when the record is written again,
 //! linked into the tree or removed.
+//!
+//! A Merk that is opened as empty over a store that holds its nodes
+//! leaves them in another way: its commit states a root of its own, and
+//! the nodes that were in the tree are linked by nothing and deleted by
+//! nothing. A node that a change set leaves without a link is kept: it is
+//! a record of its key from then on, as RocksDB has it.
 
 use grovedb_costs::storage_cost::{
     key_value_cost::KeyValueStorageCost, removal::StorageRemovedBytes, StorageCost,
 };
 
 use super::{
-    cursor::{with_both, Act},
+    cursor::{in_transactions, walked, with_both, Act},
     *,
 };
 
@@ -36,6 +42,20 @@ fn held(answer: &str) -> bool {
             assert!(answer.starts_with("get Ok(None)"), "{answer}");
             false
         }
+        _ => panic!("no answer of a read: {answer}"),
+    }
+}
+
+/// Whether the answer to [`Act::Read`] says that the store holds a
+/// record under the key. Merk's own read is not asked: it walks the tree
+/// it has in memory first, and can end there.
+fn stored(answer: &str) -> bool {
+    match (
+        answer.ends_with("held Ok(true)"),
+        answer.ends_with("held Ok(false)"),
+    ) {
+        (true, _) => true,
+        (_, true) => false,
         _ => panic!("no answer of a read: {answer}"),
     }
 }
@@ -187,6 +207,236 @@ fn a_record_that_no_node_links_is_read_and_walked_as_on_rocksdb() {
             assert!(!held(&answers[2]));
             assert_eq!(answers[3], "[]");
         });
+    }
+}
+
+/// The history of a Merk that is opened as empty over a store that holds
+/// its nodes, on both engines, with what it must show
+/// ([`a_merk_opened_as_empty_leaves_the_nodes_of_its_store_as_records`]).
+/// `under` is the subtree of the Merk where it is not the one at the root
+/// ([`in_transactions`]), and `rewrites` says that one of the records is
+/// written again with its value kept.
+fn left_by_a_merk_opened_as_empty(
+    under: Option<(Prefix, TreeType)>,
+    tree_type: TreeType,
+    seed: u64,
+    rewrites: bool,
+) {
+    let put = |n: u64| Op::Put(value(n, true), feature(tree_type, n));
+    // Seven nodes: a root, its two children and theirs.
+    let seven: Vec<(Vec<u8>, Op)> = (1..=7).map(|at| (key(30 * at), put(at + seed))).collect();
+    let old: Vec<Vec<u8>> = seven.iter().map(|(key, _)| key.clone()).collect();
+    let (fresh, other) = (after(90), after(150));
+    let anew = |key: &Vec<u8>, n: u64| vec![Act::AsEmpty(vec![(key.clone(), put(n))])];
+    // A read of each of the nine keys, then the walks.
+    let looks = || -> Vec<Act> {
+        let keys = old.iter().chain([&fresh, &other]);
+        let mut looks: Vec<Act> = keys.map(|key| Act::Read(key.clone())).collect();
+        looks.extend([
+            Act::Scan(true),
+            Act::Scan(false),
+            Act::Wander(5 + seed),
+            Act::IsEmpty,
+            Act::Linked,
+        ]);
+        looks
+    };
+    // One is written again with its value kept, where the history has
+    // that. A clear takes what the cursor shows.
+    let mut last = Vec::new();
+    if rewrites {
+        last.push(vec![Act::Rewrite(old[4].clone(), NodeChange::HashOnly)]);
+        last.push(looks());
+    }
+    last.push(vec![Act::Clear]);
+    last.push(vec![Act::IsEmpty, Act::Scan(true)]);
+    let stages = vec![
+        // The seven nodes are committed.
+        vec![vec![Act::Apply(seven.clone())]],
+        // A Merk that knows none of them puts one node. The seven are
+        // read in the transaction that left them,
+        vec![anew(&fresh, 20), looks()],
+        // and after its commit.
+        vec![looks()],
+        // Again: the one node of the tree is left, by another. Then a
+        // node under the key of one that was left, and under the key of
+        // the root.
+        vec![
+            anew(&other, 21),
+            looks(),
+            anew(&old[1], 22),
+            looks(),
+            anew(&old[1], 23),
+            looks(),
+        ],
+        vec![looks()],
+        // One of them is removed by its key, with no cost of the
+        // writer's. A Merk that is opened on its root links a node under
+        // the key of another, and deletes its root.
+        vec![
+            vec![Act::Loose(Vec::new(), vec![(old[0].clone(), None)])],
+            vec![Act::Apply(vec![(old[2].clone(), put(24))])],
+            looks(),
+            vec![Act::Apply(vec![(old[1].clone(), Op::Delete)])],
+            looks(),
+        ],
+        vec![looks()],
+        last,
+        vec![vec![Act::IsEmpty, Act::Scan(true)]],
+    ];
+    let answers = in_transactions(under, tree_type, &stages);
+    // What a list of looks answered: which of the nine keys are held,
+    // how many rows of each a walk shows, and which the tree links.
+    let seen = |looked: &Vec<String>| -> (Vec<bool>, Vec<usize>, Vec<bool>) {
+        let keys: Vec<&Vec<u8>> = old.iter().chain([&fresh, &other]).collect();
+        let reads = looked[1..10].iter().map(|read| stored(read)).collect();
+        let (scan, back, linked) = (&looked[10], &looked[11], &looked[14]);
+        for key in &keys {
+            assert_eq!(rows_of(scan, key), rows_of(back, key), "{tree_type:?}");
+        }
+        let rows = keys.iter().map(|key| rows_of(scan, key)).collect();
+        let linked = keys.iter().map(|key| links(linked, key)).collect();
+        (reads, rows, linked)
+    };
+    let are = |held: [u8; 9]| -> Vec<bool> { held.iter().map(|held| *held == 1).collect() };
+    let rows = |held: [u8; 9]| -> Vec<usize> { held.iter().map(|n| usize::from(*n)).collect() };
+
+    // The seven are held and walked, and the tree links the new node
+    // alone: in the transaction, and as it is committed.
+    let left = [1, 1, 1, 1, 1, 1, 1, 1, 0];
+    let only_fresh = are([0, 0, 0, 0, 0, 0, 0, 1, 0]);
+    let in_its_transaction = &answers[1][1];
+    assert_eq!(answers[1][0][1], "Ok(())", "{tree_type:?}");
+    assert_eq!(
+        seen(in_its_transaction),
+        (are(left), rows(left), only_fresh),
+        "{tree_type:?}"
+    );
+    assert_eq!(in_its_transaction[13], "false", "{tree_type:?}");
+    assert_eq!(&answers[2][0], in_its_transaction, "{tree_type:?}");
+
+    // The node that was the whole tree is left in its turn.
+    let all = [1; 9];
+    let only = |at: usize| -> Vec<bool> { (0..9).map(|key| key == at).collect() };
+    assert_eq!(seen(&answers[3][1]), (are(all), rows(all), only(8)));
+    // A node under the key of one that was left takes its place, and
+    // one under the key of the root is the root.
+    for looked in [&answers[3][3], &answers[3][5], &answers[4][0]] {
+        assert_eq!(
+            seen(looked),
+            (are(all), rows(all), only(1)),
+            "{tree_type:?}"
+        );
+    }
+    assert_ne!(
+        answers[3][3][2], answers[3][1][2],
+        "{tree_type:?}: its new value"
+    );
+    assert_ne!(
+        answers[3][5][2], answers[3][3][2],
+        "{tree_type:?}: its new value"
+    );
+
+    // The one that was removed is gone, and a node that a Merk links
+    // under the key of another is a node of its tree.
+    let removed = [0, 1, 1, 1, 1, 1, 1, 1, 1];
+    let two: Vec<bool> = (0..9).map(|key| key == 1 || key == 2).collect();
+    assert_eq!(seen(&answers[5][2]), (are(removed), rows(removed), two));
+    let no_root = [0, 0, 1, 1, 1, 1, 1, 1, 1];
+    for looked in [&answers[5][4], &answers[6][0]] {
+        assert_eq!(seen(looked), (are(no_root), rows(no_root), only(2)));
+    }
+
+    // The record that is written again with its value kept is the
+    // record it was, and a clear leaves nothing.
+    if rewrites {
+        assert_eq!(answers[7][0][1], "Ok(())", "{tree_type:?}");
+        assert_eq!(answers[7][1][1..15], answers[6][0][1..15], "{tree_type:?}");
+    }
+    let emptied = answers[7].last().expect("the looks after the clear");
+    for emptied in [emptied, &answers[8][0]] {
+        assert_eq!(
+            (&emptied[1][..], &emptied[2][..]),
+            ("true", "[]"),
+            "{tree_type:?}"
+        );
+    }
+}
+
+/// A Merk that is opened as empty over a store that holds its nodes puts
+/// a node, and its commit states that node as the root. The nodes that
+/// were in the tree are deleted by nothing, and nothing links them any
+/// more. RocksDB has the record of each under its key still. On LigninDB
+/// each is kept as a record of its key, with its bytes: the calls of a
+/// Merk give the same answers and charge the same on both engines, by
+/// key and under a cursor, in the transaction that left the nodes and
+/// after its commit; where a Merk puts a node under the key of one
+/// again, where one is removed by its key, where one is written again
+/// with its value kept, and at a clear. The database is sound when it is
+/// closed, with the records in it.
+#[test]
+fn a_merk_opened_as_empty_leaves_the_nodes_of_its_store_as_records() {
+    let (fresh, put) = (after(90), |tree_type, n: u64| {
+        Op::Put(value(n, true), feature(tree_type, n))
+    });
+    for (seed, tree_type) in TREE_TYPES.into_iter().enumerate() {
+        let seed = seed as u64;
+        left_by_a_merk_opened_as_empty(None, tree_type, seed, true);
+
+        // A Merk with nodes as they were committed, nodes that its
+        // transaction rewrote and nodes that it made: every one of them
+        // is left by one put, and is a record of its key with its bytes.
+        with_both(tree_type, 0x1ef7_ba5e + seed, 4, &[], |both| {
+            let records = || -> BTreeMap<Vec<u8>, Vec<u8>> {
+                let store = LigninNodeStore::deferred(both.writer, ROOT, None);
+                walked(&store).into_iter().collect()
+            };
+            let before = records();
+            assert!(before.len() > 3 && !before.contains_key(&fresh));
+            let anew = Act::AsEmpty(vec![(fresh.clone(), put(tree_type, 30))]);
+            assert_eq!(both.deferred(&[anew])[1], "Ok(())");
+            let mut after = records();
+            assert!(after.remove(&fresh).is_some(), "{tree_type:?}");
+            assert_eq!(after, before, "{tree_type:?}");
+            for immediate in [false, true] {
+                let mut calls: Vec<Act> = before.keys().cloned().map(Act::Read).collect();
+                calls.extend([
+                    Act::Linked,
+                    Act::Scan(true),
+                    Act::Scan(false),
+                    Act::Wander(3 + seed),
+                ]);
+                let answers = both.run(immediate, &calls);
+                let (reads, linked) = answers[1..].split_at(before.len());
+                assert!(reads.iter().all(|read| stored(read)), "{tree_type:?}");
+                assert!(links(&linked[0], &fresh), "{tree_type:?}");
+                for key in before.keys() {
+                    assert!(!links(&linked[0], key), "{tree_type:?}");
+                    assert_eq!(rows_of(&linked[1], key), 1, "{tree_type:?}");
+                }
+            }
+        });
+    }
+}
+
+/// The same under a tree that keeps its data as flat records, where a
+/// Merk stands beside the records of that tree: a node that is left is
+/// kept as the record Merk's store makes of it, which is the record
+/// RocksDB has under the key, and a record of such a tree is read with
+/// its bytes. So the calls of a Merk give the same answers and charge
+/// the same on both engines there too. A record that is written again
+/// with its value kept is a node that its change set puts where no root
+/// reaches it, which this history leaves out
+/// (`differences::a_node_that_no_node_links_under_a_tree_that_keeps_flat_records_is_read_as_it_is_stored`).
+#[test]
+fn a_node_that_is_left_under_a_tree_that_keeps_flat_records_is_read_as_on_rocksdb() {
+    const UNDER: Prefix = [249; 32];
+    for (seed, tree_type) in [TreeType::NormalTree, TreeType::SumTree, TreeType::CountTree]
+        .into_iter()
+        .enumerate()
+    {
+        let under = Some((UNDER, TreeType::MmrTree));
+        left_by_a_merk_opened_as_empty(under, tree_type, 40 + seed as u64, false);
     }
 }
 

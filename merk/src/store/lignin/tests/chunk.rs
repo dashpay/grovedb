@@ -522,6 +522,7 @@ fn with_engines(tree_type: TreeType, test: impl FnOnce(&Both<'_, '_, '_>, &Write
         rocks: &rocks,
         rocks_transaction: &rocks_transaction,
         writer: &writer,
+        under: None,
     };
     test(&both, &transaction);
     rocks

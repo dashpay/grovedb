@@ -366,7 +366,7 @@ struct Held<'db> {
 /// (`Merk::open_base`): with the node the record names where the tree
 /// holds one, and with no node otherwise. Such a Merk is not the tree
 /// that the store holds, and a commit of it would state a root which
-/// leaves cells of that tree with no link to them. So no node of the
+/// leaves the nodes of that tree with no link to them. So no node of the
 /// Merk is written where the record was read:
 ///
 /// - **A handle that writes at once** refuses a change set that puts or
