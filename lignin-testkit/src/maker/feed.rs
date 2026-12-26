@@ -31,6 +31,25 @@
 //! The rows are kept in memory, in the order of their keys, until the
 //! last Merk is given, and go to the builder of the flat tree then.
 //!
+//! # A secondary whose element names no root
+//!
+//! GroveDB opens the secondary of an axis whose root its element does
+//! not name by the record of a root key under the secondary's prefix. A
+//! tree that was moved away or deleted leaves such records there, and
+//! the tree that is made under the same key finds them. In no history of
+//! moves, swaps and deletes does such a record name a node that is there
+//! (`lignin-testkit/tests/v2_bulk.rs` runs them): the secondary has no
+//! node. The feeder gives it as a Merk with no node, and carries its
+//! record of a root key as a row like any other.
+//!
+//! Where the record names a node that is there, GroveDB would read a
+//! tree that no element names, and the feeder refuses the grove by name
+//! ([`FeedError::RootByRecord`]). The one history found that makes such
+//! a grove puts the element of an empty tree over a tree, by a caller
+//! that waives the check that no tree is overridden; GroveDB's own call
+//! that reconciles the secondaries answers it with a data corruption
+//! error.
+//!
 //! # What is not carried
 //!
 //! The feeder is for measurements of a store at rest. It is no migrator
@@ -96,6 +115,10 @@ pub enum FeedError {
     Make(MakeError),
     /// The source is not a grove that the walk can follow.
     Source(String),
+    /// The element of a secondary names no root, and the secondary's
+    /// record of a root key names a node that is there: a tree that no
+    /// element names. It says which Merk.
+    RootByRecord(String),
 }
 
 impl fmt::Display for FeedError {
@@ -103,6 +126,11 @@ impl fmt::Display for FeedError {
         match self {
             Self::Make(error) => write!(f, "the builder: {error}"),
             Self::Source(what) => write!(f, "the source: {what}"),
+            Self::RootByRecord(merk) => write!(
+                f,
+                "the source: {merk}: its element names no root, and its record of a root key \
+                 names a node that is there"
+            ),
         }
     }
 }
@@ -154,17 +182,16 @@ pub struct FeedCounts {
     pub row_bytes: u64,
     /// The entries among the namespaces.
     pub namespaces: u64,
-    /// The Merks whose record of a root key does not name their root:
-    /// the root is then the one node that no node links.
-    pub stale_roots: u64,
     /// The elements that host more than one subtree.
     pub hosts_of_several: u64,
     /// The Merks after the first of their host that have a node, the
     /// nodes of those, and the Merks after the first that have none.
     pub later: [u64; 3],
-    /// Of the Merks after the first that have a node, those that are
-    /// opened by their record of a root key, and the nodes of those.
-    pub later_by_record: [u64; 2],
+    /// Of the Merks after the first that have no node, those whose
+    /// element names no root and that have a record of a root key all
+    /// the same: what a tree that was moved away or deleted left under
+    /// the prefix.
+    pub later_left_records: u64,
     /// The Merks with a node at the second, the third and the fourth place
     /// of their host: a host with a Merk at its third place hosts the
     /// secondaries of several axes.
@@ -198,8 +225,11 @@ pub struct Fed {
 enum Rooted {
     /// In the element that hosts the Merk, which names this key or none.
     ByElement(Option<Vec<u8>>),
-    /// In the Merk's record of a root key.
+    /// In the Merk's record of a root key: the root Merk.
     ByRecord,
+    /// Nowhere: the secondary of an axis whose root its element does not
+    /// name has no node.
+    Unnamed,
 }
 
 /// A link of Merk's record, in the bytes Merk writes each part with.
@@ -426,18 +456,24 @@ impl<L: Load> Feeder<'_, L> {
             match rooted {
                 Rooted::ByElement(_) => "its element",
                 Rooted::ByRecord => "its record of a root key",
+                Rooted::Unnamed => "nothing",
             },
         );
-        let by_record = matches!(rooted, Rooted::ByRecord);
+        let mut has_record = false;
         let root_key = match rooted {
             Rooted::ByElement(named) => named,
-            Rooted::ByRecord => {
+            Rooted::ByRecord => context.get_root(ROOT_KEY).unwrap().map_err(source)?,
+            Rooted::Unnamed => {
+                // What a tree that was under this prefix before left of
+                // its root key names no node that is there.
                 let named = context.get_root(ROOT_KEY).unwrap().map_err(source)?;
-                let mut every = context.raw_iter();
-                let (root, stale) = root_by_record(&mut every, named, self.grove_version)
-                    .map_err(|error| source(format!("{whence}: {error}")))?;
-                self.counts.stale_roots += u64::from(stale);
-                root
+                has_record = named.is_some();
+                if let Some(key) = &named
+                    && context.get(key).unwrap().map_err(source)?.is_some()
+                {
+                    return Err(FeedError::RootByRecord(whence));
+                }
+                None
             }
         };
         let fetch = |key: &[u8]| -> Result<Waiting, FeedError> {
@@ -490,10 +526,10 @@ impl<L: Load> Feeder<'_, L> {
                     true => self.flat_tree(&below.prefix, below.tree_type)?,
                     false => {
                         // The secondary of an axis whose root the element
-                        // does not name is opened by its record of a root
-                        // key; every other Merk by what its element names.
+                        // does not name has no node; every other Merk has
+                        // the root that its element names.
                         let rooted = match (position, &below.root_key) {
-                            (1.., None) => Rooted::ByRecord,
+                            (1.., None) => Rooted::Unnamed,
                             (_, named) => Rooted::ByElement(named.clone()),
                         };
                         let tree_type = below.tree_type;
@@ -568,16 +604,15 @@ impl<L: Load> Feeder<'_, L> {
         }
         if position > 0 {
             match nodes {
-                0 => self.counts.later[2] += 1,
+                0 => {
+                    self.counts.later[2] += 1;
+                    self.counts.later_left_records += u64::from(has_record);
+                }
                 _ => {
                     self.counts.later[0] += 1;
                     self.counts.later[1] += nodes;
                     if let Some(place) = self.counts.later_places.get_mut(position - 1) {
                         *place += 1;
-                    }
-                    if by_record {
-                        self.counts.later_by_record[0] += 1;
-                        self.counts.later_by_record[1] += nodes;
                     }
                 }
             }
@@ -619,79 +654,6 @@ impl<L: Load> Feeder<'_, L> {
             columns,
         })
     }
-}
-
-/// The key of the root of a Merk that is opened by its record of a root
-/// key, which names `named`, and whether that record is behind. `every`
-/// is a cursor over the Merk's records.
-///
-/// The root is the node the record names where no node links it. Where
-/// the record names no node, or one that another node links, it is not
-/// what the Merk's last commit left: the root is then the one node that
-/// no node links, if every node hangs under it.
-fn root_by_record<I: RawIterator>(
-    every: &mut I,
-    named: Option<Vec<u8>>,
-    grove_version: &GroveVersion,
-) -> Result<(Option<Vec<u8>>, bool), FeedError> {
-    type Keys = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
-    let mut records: Vec<Keys> = Vec::new();
-    every.seek_to_first().unwrap();
-    while every.valid().unwrap() {
-        let (Some(key), Some(value)) = (every.key().unwrap(), every.value().unwrap()) else {
-            return Err(source("a cursor at a record gave no key or value"));
-        };
-        let tree = TreeNode::decode_raw(value, key.to_vec(), None::<NoCost>, grove_version)
-            .map_err(source)?;
-        let child = |left| tree.link(left).map(|link| link.key().to_vec());
-        records.push((key.to_vec(), child(true), child(false)));
-        every.next().unwrap();
-    }
-    every.status().map_err(source)?;
-    if records.is_empty() {
-        return Ok((None, false));
-    }
-    let place = |key: &[u8]| {
-        records
-            .binary_search_by(|record| record.0.as_slice().cmp(key))
-            .ok()
-    };
-    let mut linked = vec![false; records.len()];
-    for record in &records {
-        for child in [&record.1, &record.2].into_iter().flatten() {
-            if let Some(below) = place(child) {
-                linked[below] = true;
-            }
-        }
-    }
-    if let Some(root) = named
-        .as_deref()
-        .and_then(place)
-        .filter(|root| !linked[*root])
-    {
-        return Ok((Some(records[root].0.clone()), false));
-    }
-    let mut tops = (0..records.len()).filter(|at| !linked[*at]);
-    let (top, more) = (tops.next(), tops.count());
-    let no_root = || {
-        source("its record of a root key names no node that could be its root, and its records are not one tree")
-    };
-    let top = top.filter(|_| more == 0).ok_or_else(no_root)?;
-    // Every node hangs under it.
-    let (mut reached, mut stack) = (0, vec![top]);
-    while let Some(at) = stack.pop() {
-        reached += 1;
-        for child in [&records[at].1, &records[at].2].into_iter().flatten() {
-            stack.push(place(child).ok_or_else(no_root)?);
-        }
-        if reached > records.len() {
-            return Err(no_root());
-        }
-    }
-    if reached != records.len() {
-        return Err(no_root());
-    }
-    Ok((Some(records[top].0.clone()), true))
 }
 
 /// A link as the builder is given it.

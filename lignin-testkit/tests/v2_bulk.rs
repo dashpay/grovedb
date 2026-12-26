@@ -39,7 +39,12 @@ use std::{
     },
 };
 
-use grovedb::{Element, GroveDb, RocksDbEngine};
+use grovedb::{
+    batch::QualifiedGroveDbOp,
+    element::indexed::IndexAxis,
+    operations::{delete::DeleteOptions, insert::InsertOptions},
+    Element, GroveDb, RocksDbEngine,
+};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use lignin_format::{v2::PAGE_SIZE, Checksum, CommitVersion};
 use lignin_io::StdVfs;
@@ -510,5 +515,391 @@ fn a_feed_says_whether_the_builder_or_the_source_stopped_it() {
     for (of_the_source, stopped) in deep {
         assert!(of_the_source, "{stopped}");
         assert_eq!(stopped, "the source: the grove is more than 256 trees deep");
+    }
+}
+
+/// A kind of tree that keeps secondaries beside its rows: the element of
+/// an empty one, a row, and the calls that put a row and take one out.
+struct Kind {
+    name: &'static str,
+    empty: fn() -> Element,
+    row: fn(usize) -> Element,
+    insert: Insert,
+    delete: Delete,
+}
+
+/// The call that puts a row into a tree of a kind, and the one that
+/// takes a row out.
+type Insert = fn(&GroveDb<RocksDbEngine>, &[Vec<u8>], &[u8], Element, &GroveVersion) -> Called;
+type Delete = fn(&GroveDb<RocksDbEngine>, &[Vec<u8>], &[u8], &GroveVersion) -> Called;
+
+/// What GroveDB said of a call it refused, and whether it said that the
+/// data is corrupt.
+struct Refused {
+    said: String,
+    corrupt: bool,
+}
+
+/// What a call of GroveDB said.
+type Called = Result<(), Refused>;
+
+fn called<T>(said: Result<T, grovedb::Error>) -> Called {
+    said.map(|_| ()).map_err(|error| Refused {
+        corrupt: matches!(error, grovedb::Error::CorruptedData(_)),
+        said: error.to_string(),
+    })
+}
+
+fn sum_of(n: usize) -> i64 {
+    (n as i64 * 37) % 101 - 40
+}
+
+const KINDS: [Kind; 3] = [
+    Kind {
+        name: "count",
+        empty: Element::empty_provable_count_indexed_tree,
+        row: |n| Element::new_item(vec![n as u8; 4 + n]),
+        insert: |db, path, key, row, v| {
+            called(
+                db.insert_into_count_indexed_tree(path, key, row, None, v)
+                    .unwrap(),
+            )
+        },
+        delete: |db, path, key, v| {
+            called(
+                db.delete_from_count_indexed_tree(path, key, None, v)
+                    .unwrap(),
+            )
+        },
+    },
+    Kind {
+        name: "sum",
+        empty: Element::empty_provable_sum_indexed_tree,
+        row: |n| Element::new_sum_item(sum_of(n)),
+        insert: |db, path, key, row, v| {
+            called(
+                db.insert_into_provable_sum_indexed_tree(path, key, row, None, v)
+                    .unwrap(),
+            )
+        },
+        delete: |db, path, key, v| {
+            called(
+                db.delete_from_provable_sum_indexed_tree(path, key, None, v)
+                    .unwrap(),
+            )
+        },
+    },
+    Kind {
+        name: "count and sum",
+        empty: || {
+            let axes = [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg];
+            let axes = axes.into_iter().map(|axis| (axis.tag(), None)).collect();
+            Element::empty_provable_count_provable_sum_indexed_tree(axes).expect("the axes")
+        },
+        row: |n| Element::new_item_with_sum_item(vec![n as u8; 4 + n], sum_of(n)),
+        insert: |db, path, key, row, v| {
+            let inserted =
+                db.insert_into_provable_count_provable_sum_indexed_tree(path, key, row, None, v);
+            called(inserted.unwrap())
+        },
+        delete: |db, path, key, v| {
+            let deleted =
+                db.delete_from_provable_count_provable_sum_indexed_tree(path, key, None, v);
+            called(deleted.unwrap())
+        },
+    },
+];
+
+/// What GroveDB said of the calls it refused.
+static REFUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// How the tree under the key ceases to be the one that was written to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// It is moved to another key, and a tree is made under its key.
+    Moved,
+    /// It changes its key with a second tree, in one batch.
+    Swapped,
+    /// It is deleted with its rows, and a tree is made under its key.
+    Deleted,
+    /// The element of an empty tree is put over it, by a caller that
+    /// waives the check that no tree is overridden.
+    Overridden,
+}
+
+const WAYS: [Way; 4] = [Way::Moved, Way::Swapped, Way::Deleted, Way::Overridden];
+
+/// What the walks of some histories saw, after each of their calls.
+#[derive(Debug, Default, Clone, Copy)]
+struct Left {
+    /// The histories.
+    histories: u64,
+    /// The calls that GroveDB took, and those it refused.
+    taken: u64,
+    refused: u64,
+    /// The histories in which GroveDB took the call that ends the first
+    /// tree under its key, and those in which it then took a row into
+    /// the tree under that key.
+    ended: u64,
+    written_after: u64,
+    /// The walks in which a secondary whose element names no root had a
+    /// record of a root key and no node.
+    left_records: u64,
+    /// The walks that the feeder refused because such a record names a
+    /// node that is there, and the walks it refused for anything else.
+    refused_by_name: u64,
+    not_walked: u64,
+    /// The calls that reconcile the secondaries which GroveDB answered
+    /// with a data corruption error.
+    corrupt: u64,
+    /// The most secondaries with a node that a walk saw.
+    most_later: u64,
+}
+
+/// One history: a tree of the kind `first` is written to under a key and
+/// ceases to be there by `way`, and a tree of the kind `second` is
+/// written to under that key, emptied, written to again and put right.
+/// After each call the grove is walked as the feeder walks it; at the
+/// end it is fed and the pages are held to it.
+fn history(version: &GroveVersion, first: &Kind, second: &Kind, way: Way) -> Option<Left> {
+    let (_dir, db) = empty();
+    let (root, p): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), vec![b"p".to_vec()]);
+    let idx = vec![b"p".to_vec(), b"idx".to_vec()];
+    let part = vec![b"p".to_vec(), b"part".to_vec()];
+    let key = |n: usize| format!("row{n:02}").into_bytes();
+    let move_to =
+        |from: &[u8], to: &[u8]| QualifiedGroveDbOp::move_op(p.clone(), from.to_vec(), to.to_vec());
+    let made = db.insert(
+        root.as_slice(),
+        b"p",
+        Element::empty_tree(),
+        None,
+        None,
+        version,
+    );
+    made.unwrap().expect("a tree under the root");
+    // A version that has no tree of the kind has no such history.
+    let made = db.insert(p.as_slice(), b"idx", (first.empty)(), None, None, version);
+    if made.unwrap().is_err() {
+        return None;
+    }
+    let mut left = Left {
+        histories: 1,
+        ..Left::default()
+    };
+    let mut seen = |called: Called, what: &str| {
+        match (&called, what) {
+            (Ok(()), "the first tree ends") => left.ended += 1,
+            (Ok(()), "the first row of the new tree") if left.ended > 0 => left.written_after += 1,
+            _ => {}
+        }
+        match called {
+            Ok(()) => left.taken += 1,
+            Err(refused) => {
+                left.refused += 1;
+                left.corrupt += u64::from(refused.corrupt && what.contains("reconciled"));
+                let said = format!("{way:?}, {what}: {}", refused.said);
+                REFUSED.lock().unwrap().push(said);
+            }
+        }
+        match walk_only(&db, version) {
+            Ok(counts) => {
+                left.left_records += u64::from(counts.later_left_records > 0);
+                left.most_later = left.most_later.max(counts.later[0]);
+            }
+            Err(FeedError::RootByRecord(_)) => left.refused_by_name += 1,
+            Err(error) => {
+                left.not_walked += 1;
+                let said = format!(
+                    "NOT WALKED: {way:?}, {} then {}, after {what}: {error}",
+                    first.name, second.name
+                );
+                REFUSED.lock().unwrap().push(said);
+            }
+        }
+    };
+    let all = Some(DeleteOptions {
+        allow_deleting_non_empty_trees: true,
+        deleting_non_empty_trees_returns_error: false,
+        ..Default::default()
+    });
+    for n in 0..4 {
+        let inserted = (first.insert)(&db, &idx, &key(n), (first.row)(n), version);
+        seen(inserted, "a row of the first tree");
+    }
+    match way {
+        Way::Moved => {
+            let away = vec![move_to(b"idx", b"away")];
+            seen(
+                called(db.apply_batch(away, None, None, version).unwrap()),
+                "the first tree ends",
+            );
+        }
+        Way::Swapped => {
+            let made = db.insert(p.as_slice(), b"part", (second.empty)(), None, None, version);
+            seen(called(made.unwrap()), "the partner is made");
+            let swap = vec![move_to(b"idx", b"part"), move_to(b"part", b"idx")];
+            seen(
+                called(db.apply_batch(swap, None, None, version).unwrap()),
+                "the first tree ends",
+            );
+        }
+        Way::Deleted => {
+            let deleted = db.delete(p.as_slice(), b"idx", all.clone(), None, version);
+            seen(called(deleted.unwrap()), "the first tree ends");
+        }
+        Way::Overridden => {
+            let over = Some(InsertOptions {
+                validate_insertion_does_not_override: false,
+                validate_insertion_does_not_override_tree: false,
+                ..Default::default()
+            });
+            let put = db.insert(p.as_slice(), b"idx", (second.empty)(), over, None, version);
+            seen(called(put.unwrap()), "the first tree ends");
+        }
+    }
+    if matches!(way, Way::Moved | Way::Deleted) {
+        let made = db.insert(p.as_slice(), b"idx", (second.empty)(), None, None, version);
+        seen(called(made.unwrap()), "a new tree under the old key");
+    }
+    let repaired = db.reconcile_indexed_tree_secondaries(idx.as_slice(), None, version);
+    seen(
+        called(repaired.unwrap()),
+        "the secondaries of the new tree are reconciled",
+    );
+    for (n, what) in [
+        (1, "the first row of the new tree"),
+        (2, "a row of the new tree"),
+    ] {
+        let inserted = (second.insert)(&db, &idx, &key(n), (second.row)(n), version);
+        seen(inserted, what);
+    }
+    for n in [1, 2] {
+        let deleted = (second.delete)(&db, &idx, &key(n), version);
+        seen(deleted, "a row of the new tree goes");
+    }
+    let inserted = (second.insert)(&db, &idx, &key(3), (second.row)(3), version);
+    seen(inserted, "a row of the new tree that was emptied");
+    let repaired = db.reconcile_indexed_tree_secondaries(idx.as_slice(), None, version);
+    seen(
+        called(repaired.unwrap()),
+        "the secondaries are reconciled again",
+    );
+    match way {
+        Way::Swapped => {
+            let back = vec![move_to(b"idx", b"part"), move_to(b"part", b"idx")];
+            seen(
+                called(db.apply_batch(back, None, None, version).unwrap()),
+                "the move back",
+            );
+            let inserted = (second.insert)(&db, &part, &key(8), (second.row)(8), version);
+            seen(inserted, "a row of the partner, back");
+        }
+        Way::Moved => {
+            let deleted = db.delete(p.as_slice(), b"idx", all, None, version);
+            seen(called(deleted.unwrap()), "the new tree is deleted");
+            let back = vec![move_to(b"away", b"idx")];
+            seen(
+                called(db.apply_batch(back, None, None, version).unwrap()),
+                "the move back",
+            );
+        }
+        Way::Deleted | Way::Overridden => {}
+    }
+    let inserted = (first.insert)(&db, &idx, &key(7), (first.row)(7), version);
+    seen(
+        inserted,
+        "a row of the tree that is under the key at the end",
+    );
+    // What the feeder makes of the grove is the grove, where it takes
+    // the grove.
+    let mut store = MemStore::new();
+    match feed(&db, version, &mut store, BulkParams::DEFAULT, 90) {
+        Ok(fed) => {
+            measure(&store, &fed, Some((&db, version))).expect("the pages are the grove");
+        }
+        Err(FeedError::RootByRecord(_)) => {}
+        Err(error) => panic!("{way:?}, {} then {}: {error}", first.name, second.name),
+    }
+    Some(left)
+}
+
+/// A secondary whose element names no root can have a record of a root
+/// key: a tree that is moved away or deleted leaves the records of its
+/// secondaries' root keys under their prefixes, and a tree that is made
+/// under the same key has the same prefixes.
+///
+/// In the histories of moves, swaps and deletes such a record names no
+/// node that is there: the secondary has no node, and the feeder gives
+/// it so. Only where the element of an empty tree is put over a tree, by
+/// a caller that waives the check that no tree is overridden, a record
+/// names a node that is there. GroveDB's own call that reconciles the
+/// secondaries answers that grove with a data corruption error, and the
+/// feeder refuses it by name.
+#[test]
+fn only_a_tree_put_over_a_tree_leaves_a_secondary_a_root_that_no_element_names() {
+    let mut by_way = [Left::default(); 4];
+    for version in GROVE_VERSIONS.iter() {
+        for first in &KINDS {
+            for second in &KINDS {
+                for (at, way) in WAYS.into_iter().enumerate() {
+                    let Some(left) = on_a_big_stack(|| history(version, first, second, way)) else {
+                        continue;
+                    };
+                    let all = &mut by_way[at];
+                    all.histories += left.histories;
+                    all.taken += left.taken;
+                    all.refused += left.refused;
+                    all.ended += left.ended;
+                    all.written_after += left.written_after;
+                    all.left_records += left.left_records;
+                    all.refused_by_name += left.refused_by_name;
+                    all.not_walked += left.not_walked;
+                    all.corrupt += left.corrupt;
+                    all.most_later = all.most_later.max(left.most_later);
+                }
+            }
+        }
+    }
+    for (way, all) in WAYS.iter().zip(&by_way) {
+        println!("{way:?}: {all:?}");
+    }
+    let mut refused: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for said in REFUSED.lock().unwrap().drain(..) {
+        *refused.entry(said.chars().take(170).collect()).or_default() += 1;
+    }
+    for (said, times) in &refused {
+        println!("{times} times: {said}");
+    }
+    for (way, all) in WAYS.iter().zip(&by_way) {
+        // The histories ran: GroveDB took the call that ends the first
+        // tree and then a row into the tree under the old key, and
+        // secondaries had nodes. The feeder refused no walk for anything
+        // but the record of a root key that names a node.
+        assert!(
+            all.histories >= 9 && all.most_later >= 1,
+            "{way:?}: {all:?}"
+        );
+        assert!(all.ended > 0 && all.written_after > 0, "{way:?}: {all:?}");
+        assert_eq!(all.not_walked, 0, "{way:?}: {all:?}");
+        match way {
+            // A move, a swap and a delete leave records of root keys
+            // under secondaries with no node, and none that names a node.
+            // GroveDB reconciles the secondaries of every such tree.
+            Way::Moved | Way::Swapped | Way::Deleted => {
+                assert!(all.left_records > 0, "{way:?}: {all:?}");
+                assert_eq!(
+                    (all.refused_by_name, all.corrupt),
+                    (0, 0),
+                    "{way:?}: {all:?}"
+                );
+            }
+            // A tree put over a tree leaves records that name nodes: the
+            // feeder refuses the grove, and GroveDB calls it corrupt.
+            Way::Overridden => {
+                assert!(all.refused_by_name > 0, "{way:?}: {all:?}");
+                assert!(all.corrupt >= all.histories, "{way:?}: {all:?}");
+            }
+        }
     }
 }
