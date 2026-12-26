@@ -1701,6 +1701,13 @@ impl Db {
     /// A session of the writer that keeps nothing ([`crate::writer`])
     /// over the pages of this database: the identities of the nodes it
     /// makes lie above every page the database has had.
+    ///
+    /// **No API of this crate.** It is for the tests and the bench of
+    /// the writer: what a session takes is gone when it ends, and the
+    /// database must be written by nothing else while the session
+    /// lives, since the session reads the pages as they were when it
+    /// was made.
+    #[doc(hidden)]
     pub fn keep_nothing(&self) -> Result<crate::writer::Session, crate::writer::WriterError> {
         // Every page id that was ever in use counts: the page of a
         // commit that is not written back yet has no link in the table,

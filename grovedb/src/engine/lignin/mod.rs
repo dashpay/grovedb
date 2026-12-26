@@ -224,6 +224,11 @@ impl LigninEngine {
     /// the writer that keeps nothing (`lignindb::writer`): **what is
     /// written is in memory alone and is gone when the engine is
     /// dropped.** The database's pages are read and not written.
+    ///
+    /// **No API of this crate.** It is for the tests and the bench of
+    /// that writer, and nothing else opens an engine this way: no
+    /// option of `GroveDb` and no setting of the environment does.
+    #[doc(hidden)]
     pub fn open_keeping_nothing<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
         let mut engine = Self::open_with(path, options)?;
         let session = engine.db.keep_nothing();
@@ -235,14 +240,18 @@ impl LigninEngine {
     }
 
     /// What the writer that keeps nothing counted, where the engine
-    /// writes through it.
+    /// writes through it. No API of this crate
+    /// ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
     pub fn unkept_counts(&self) -> Option<&lignindb::writer::Counts> {
         self.unkept.as_ref().map(|(session, _)| session.counts())
     }
 
     /// The newest view of the writer that keeps nothing, where the engine
     /// writes through it: whoever holds it reads the version it is of,
-    /// whatever is committed after.
+    /// whatever is committed after. No API of this crate
+    /// ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
     pub fn unkept_view(&self) -> Option<std::sync::Arc<lignindb::writer::View>> {
         self.unkept.as_ref().map(|(session, _)| session.view())
     }
