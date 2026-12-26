@@ -2738,6 +2738,14 @@ impl<'s> Txn<'s> {
     /// ([`Self::step`]): by the key, the transaction's own newest write
     /// of it first, then what `at` notes under it, then the pages' node
     /// with what `at` holds of that node.
+    ///
+    /// The node is of the cursor's open. A put that keeps its value by
+    /// the handle it is shown with is staged under the stamp of that
+    /// moment ([`Self::stamp`] where [`Self::pin`] was taken), as a put
+    /// of a handle that was opened then: where a commit was taken in or
+    /// the transaction was rewound since, the stamp stands no more, and
+    /// the keep is applied by key and dated by it (`transactions.md`
+    /// CF2a).
     pub fn read_at<P: Pages>(
         &self,
         pages: &P,

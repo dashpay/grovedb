@@ -9,6 +9,9 @@
 
 use std::{ops::Bound, sync::Arc};
 
+use lignin_format::CellAddress;
+use lignin_tree::{layer::Record, node::NodeHandle};
+
 use super::{
     cell,
     looks::{apply, merk, pages},
@@ -21,7 +24,7 @@ use crate::{
     },
     writer::{
         fault::{plant, Fault},
-        Committed, Flat, Session, Staged, Txn, View, WriterError,
+        Committed, Flat, Kept, PagesEntry, Read, Session, Staged, Txn, View, WriterError,
     },
 };
 
@@ -597,4 +600,177 @@ fn a_cursor_that_is_opened_after_a_commit_met_the_move_is_refused() {
         named(&[b"g", b"h", b"k"])
     );
     assert_eq!(mover.commit(), Err(WriterError::Conflict));
+}
+
+/// The pages as a cursor reads a node of them: the node under the key
+/// as the pages have it.
+struct Shown<'a>(&'a Pages);
+
+impl crate::writer::Pages for Shown<'_> {
+    type Node = Record;
+    type Error = WriterError;
+
+    fn node(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+        _hint: Option<NodeHandle>,
+        with_value: bool,
+    ) -> Result<Option<Record>, WriterError> {
+        let found = self.0.nodes.get(&(subtree, key.to_vec()));
+        Ok(found.map(|(record, value)| {
+            let record = record.clone();
+            if with_value {
+                record.brought.keep(Arc::from(value.as_slice()));
+            }
+            record
+        }))
+    }
+
+    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
+        crate::writer::Pages::root_at(&Asked(self.0), subtree, key)
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
+        crate::writer::Pages::entry(&Asked(self.0), subtree)
+    }
+
+    fn beside(
+        &self,
+        subtree: Subtree,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        crate::writer::Pages::beside(&Asked(self.0), subtree, from, back)
+    }
+
+    fn flat_beside(
+        &self,
+        unit: Unit,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        crate::writer::Pages::flat_beside(&Asked(self.0), unit, from, back)
+    }
+
+    fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, WriterError> {
+        crate::writer::Pages::neighbour(&Asked(self.0), column, from, back)
+    }
+
+    fn handle(&self, node: &Record) -> Option<NodeHandle> {
+        node.cell
+    }
+
+    fn record(&self, _key: &[u8], node: &Record) -> Option<Record> {
+        Some(node.clone())
+    }
+}
+
+/// What happens between the open of a cursor and the put that keeps the
+/// value of a node it showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Since {
+    Nothing,
+    /// A commit beside the transaction writes the node.
+    ACommit,
+    /// The transaction is rolled back, which ends what it held, and the
+    /// cursor reads the node again: the handle is of that read.
+    ARollbackAndARead,
+    /// The transaction is rolled back, and the put is by the handle
+    /// from before.
+    ARollback,
+}
+
+/// A node that a cursor shows is its caller's to keep by the handle it
+/// is shown with, and the keep is of the moment the handle was given.
+///
+/// With nothing since, the keep is answered for and the transaction
+/// commits. After a rollback the cursor reads the node again, and the
+/// handle of that read keeps it as well. A commit beside the
+/// transaction that wrote the node since the cursor's open is not seen
+/// by the cursor, which shows the node as it was: the keep by its
+/// handle takes the bytes that were shown and is taken to be met, so
+/// the commit ends in a conflict and not with a value that nobody
+/// read. A handle from before a rollback dates nothing: its keep is
+/// taken to be met too.
+#[test]
+fn a_node_that_a_cursor_shows_is_kept_by_its_handle_as_of_the_cursor_s_open() {
+    let ended = |since: Since| {
+        let session = Session::over(3).unwrap();
+        let pages = pages();
+        let txn = session.begin();
+        let mut opened = txn.stamp();
+        let at = txn.pin();
+        let came = txn.step(&Asked(&pages), &at, X, Bound::Included(&b"g"[..]), false);
+        assert_eq!(came, Ok(Some(b"g".to_vec())), "{since:?}");
+        let shown = || match txn.read_at(&Shown(&pages), &at, X, b"g", true) {
+            Ok(Read::Page(node)) => node.cell,
+            other => panic!("{since:?}: the node of the pages, and not {other:?}"),
+        };
+        let mut handle = shown();
+        match since {
+            Since::Nothing => {}
+            Since::ACommit => {
+                let other = session.begin();
+                let node = [put(
+                    b"g",
+                    &[8; 32],
+                    ValuePut::Value(b"other"),
+                    Some(cell(2)),
+                )];
+                apply(&other, &pages, &[], &[merk(X, &node, &[])], &[]).expect("a put");
+                assert_eq!(other.commit(), Ok(Committed::Published(1)));
+                // The cursor shows the node as it was at its open.
+                assert_eq!(shown(), Some(cell(2)));
+            }
+            Since::ARollbackAndARead => {
+                txn.rollback().expect("no scope is open");
+                opened = txn.stamp();
+                handle = shown();
+            }
+            Since::ARollback => txn.rollback().expect("no scope is open"),
+        }
+        assert_eq!(handle, Some(cell(2)), "{since:?}");
+        // The put keeps the value by the handle, with the bytes that
+        // the cursor showed, under the stamp of the handle.
+        let kept = |_: Subtree, _: &[u8]| {
+            Some(Kept {
+                bytes: b"item",
+                read: None,
+                stamp: None,
+            })
+        };
+        let staged = Staged {
+            stamp: Some(opened),
+            kept: &kept,
+            made: &|_, _| false,
+            tight: true,
+        };
+        let node = [put(b"g", &[5; 32], ValuePut::Keep, handle)];
+        let batch = Batch {
+            merks: &[merk(X, &node, &[])],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &staged, &pages).map(|_| ());
+        assert_eq!(applied, Ok(()), "{since:?}");
+        // What the transaction reads under the key is what was shown.
+        let own = txn.read_at(&Shown(&pages), &txn.pin(), X, b"g", true);
+        let value = match own {
+            Ok(Read::Entry(_, record)) => {
+                txn.value_of(&Shown(&pages), X, &record).expect("the value")
+            }
+            other => panic!("{since:?}: the transaction's own node, and not {other:?}"),
+        };
+        assert_eq!(&*value, b"item", "{since:?}");
+        txn.commit()
+    };
+    assert_eq!(ended(Since::Nothing), Ok(Committed::Published(1)));
+    assert_eq!(ended(Since::ARollbackAndARead), Ok(Committed::Published(1)));
+    assert_eq!(ended(Since::ACommit), Err(WriterError::Conflict));
+    assert_eq!(ended(Since::ARollback), Err(WriterError::Conflict));
 }
