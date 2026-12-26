@@ -341,7 +341,8 @@ impl<'db, S: StorageContext<'db>, M: MemoSize> CommitmentTree<S, M> {
     /// The cost is still that of `append_raw`: each note is charged its
     /// depth-32 root walk, unlike in
     /// [`append_many_raw`](Self::append_many_raw), which charges one walk per
-    /// batch.
+    /// batch. It already includes the returned result's `hash_count` and
+    /// `storage_accounting_cost`, so a caller must not add them again.
     pub fn append_raw_deferred_anchor(
         &mut self,
         cmx: [u8; 32],

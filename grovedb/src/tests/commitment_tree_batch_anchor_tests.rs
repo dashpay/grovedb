@@ -157,10 +157,9 @@ fn assert_matches_per_note(
         // Committed after an error too, to compare what a failed batch staged.
         let write = db.db.commit_multi_context_batch(batch, Some(&tx));
         write.value.expect("commit");
-        let outcome = r.value.map(|ops| format!("{ops:?}"));
         (
             r.cost,
-            outcome.map_err(|e| e.to_string()),
+            r.value.map_err(|e| e.to_string()),
             write.cost,
             stored(db, &tx),
         )

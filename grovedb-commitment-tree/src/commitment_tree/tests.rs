@@ -1450,6 +1450,34 @@ mod storage_tests {
     }
 
     #[test]
+    fn deferred_anchor_charges_nothing_for_an_invalid_note() {
+        for grove_version in GROVE_VERSIONS {
+            let mut ct = CommitmentTree::<_, DashMemo>::open(
+                0,
+                3,
+                MockDataStorageContext::new(),
+                grove_version,
+            )
+            .value
+            .expect("open");
+            let entry = make_entries(1).remove(0);
+            let short = &entry.payload[1..];
+            for (cmx, payload) in [([0xFF; 32], &entry.payload[..]), (entry.cmx, short)] {
+                let r = ct.append_raw_deferred_anchor(
+                    cmx,
+                    entry.rho,
+                    entry.cv_net,
+                    payload,
+                    grove_version,
+                );
+                assert!(r.value.is_err());
+                assert_eq!(r.cost, OperationCost::default());
+                assert_eq!(ct.total_count(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn deferred_anchor_reports_storage_faults_like_per_note_derivation() {
         for grove_version in GROVE_VERSIONS {
             // 5 notes at epoch size 2: two chunks and one buffered note.
