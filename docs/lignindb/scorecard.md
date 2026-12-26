@@ -9,6 +9,7 @@ The machines are shared with other work, so no row divides a time of one sitting
 - **Each engine has a process of its own**, in a cgroup of its own with the same memory limit, on the same cores, over a copy of the same state, which is read into memory before the engine opens it.
 - **The engines take short turns**, one at a time: RocksDB, LigninDB, LigninDB, RocksDB, then the other way about. Four turns are a group.
 - **A turn ends when its own engine's background work is idle**, by what the engine tells of it. That wait is in no time row. The CPU of the engine's other threads is in the row of the CPU of every thread up to the moment that work ended, for both engines alike; the passes after it, which find nothing to do, are in no row. What a process used between its turns is printed.
+- **What is idle.** For LigninDB: fifty readings of its counts, 20 ms apart or more, that met no turn of write-back, with no count changed since the first of them. A reading that meets a turn is not of the fifty and does not begin them anew, since write-back takes a turn every 50 ms also where nothing is left to do; a changed count does, and nothing else is work. For RocksDB: fifty looks at its log, 20 ms apart, with no flush and no compaction running, begun or ended. **The rule for LigninDB is that of the harness from commit `ac411fc4d` on.** Every row in this document was sat before it, [with a wait that also took a turn without work for work](#idle-turns-in-the-cpu-of-every-thread). A card therefore names the commit of the harness it was sat with.
 - **A row is the median of the ratios** of turns side by side. Work that comes seldom and much at once (the CPU of every thread, the bytes logged and written) is the ratio of the sums instead. The 95% interval is from drawing whole groups again.
 - **The controls** are each engine against itself in the same rotation: the ratio of its two turns in a group, the later over the earlier in half of the groups and the other way about in the rest. Which half is drawn and no pattern: RocksDB flushes about every fifth of its turns of a write phase, and a control that was swapped in a fixed cycle could fall in step with that.
 - **The drop rule** is given before the sitting. It reads the machine's load and steal and never a result, drops a group whole, and the table says how many it dropped.
@@ -146,7 +147,7 @@ A thread that sleeps between its blocks finds its caches cold, so a schedule cos
 
 The same rows can be sat on another build of the engine without a change to the harness, the numbers or the seed:
 
-1. **Take the harness as it is** into the tree of that engine: `lignin-testkit/`, with `bench/card.sh`. Build `lignin-bench` once, for release; one binary holds both engines.
+1. **Take the harness as it is** into the tree of that engine: `lignin-testkit/`, with `bench/card.sh`, and write its commit on the card. Build `lignin-bench` once, for release; one binary holds both engines.
 2. **Load both states with that binary** where the format on disk has changed, or copy the kept ones where it has not. `run --keep --creates 0 --updates 0 --deletes 0` loads the reference state, and with `--index owner-created` the state by time. RocksDB's databases can be copied in any case, with the note `rocksdb.aged` beside them.
 3. **Age them by the same run:** `age --engine lignindb --steps 2000000`, with the options of the load. Its root hash has to be that of RocksDB's aged database, `327e16d7…` for the reference state and `d1e3ba2f…` for the state by time.
 4. **Sit:** `card.sh queries BIN STATE OUT` with `AGED`, `STATE_BY_TIME` and `READ_SEED`. The seed is the one whose digest stands [above](#the-queries); it is given out for the sitting and to nobody who works on the engine. `STEPS` names the sittings, so several can run side by side on `CORES` of their own; those judged on time run alone.
@@ -198,7 +199,7 @@ A ratio that was measured under load is not the ratio of an idle machine and nee
 
 ## The queries, scored
 
-Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 threads (x86-64), with the engine of `63b1cd72`, over the two states aged by 2,000,000 steps. LigninDB over RocksDB; the fifth column gives the least and the most of the ratios at 0, 1, 2 and 3 files in level 0, and the ratio is against their mean. The bars are those of [How a row is judged](#how-a-row-is-judged). **178 rows are missed, 29 not resolved, 5 void and 18 met.** Losses first.
+Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 threads (x86-64), with the engine of `63b1cd72`, over the two states aged by 2,000,000 steps. LigninDB over RocksDB; the fifth column gives the least and the most of the ratios at 0, 1, 2 and 3 files in level 0, and the ratio is against their mean. The bars are those of [How a row is judged](#how-a-row-is-judged). **174 rows are missed, 33 not resolved, 5 void and 18 met.** As first given it was 178, 29, 5 and 18: four rows, marked ‡, went from missed to not resolved [after the sitting](#idle-turns-in-the-cpu-of-every-thread). Losses first.
 
 **What stood beside the sittings.** The timed ones (warm, beside commits) were to be sat while no other long run of this project was on the machine. **The times were not taken alone although that was the rule:** from about 06:10 to 10:17 UTC runs of another task were there on and off and used one to two CPUs most of that time, some builds and tests of a few minutes came besides, and work of other projects went on all day. The load for a CPU was 0.4 to 6.3 in the turns, and its median over a sitting 0.6 to 2.8. In the half of a sitting's groups with more CPU pressure, at equal counts of files, RocksDB took 14% longer and LigninDB 12%, on average over the sittings. So the ratios of times hold as far as the paired turns can make them hold, and the instructions, which load does not move, stand beside them.
 
@@ -209,6 +210,17 @@ Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 
 **In memory** RocksDB's process held at most 322 to 451 MiB besides its files, and LigninDB's 280 to 349 MiB with its pool of 256 in it.
 
 **The CPU of every thread right after writes**, marked †, counts too little for RocksDB in the way the baseline's does. The other sittings have the corrected count.
+
+### Idle turns in the CPU of every thread
+
+**This was found after the sittings, and the change it leads to is in LigninDB's favour.** So every ratio, interval and floor in the tables stands as it was sat, and no row is given a verdict by a reckoning: four rows only lose the one they had.
+
+- **What the wait did**, by the harness's code. The CPU of the engine's other threads is counted up to the last work that the wait at the end of a turn saw. The wait took a turn of LigninDB's write-back that a reading met for work, also where the turn found nothing to do, and began its quiet second again. The CPU that LigninDB's threads use at rest until then went into the row. In the 24 phases of queries, warm and right after writes, none of LigninDB's 2,304 turns wrote a byte, and 824 of them waited longer than 1.10 s all the same.
+- **It can only have made LigninDB's CPU look higher, never lower.** RocksDB's wait looks at flushes and compactions alone and has nothing of the kind.
+- **What it touches.** The 35 rows of the CPU of every thread in the tables of the [queries](#the-queries-scored) and the [writes](#the-writes-scored), 24 and 11, and no row of a time, of cycles, instructions, bytes or size. Of LigninDB's CPU in a row 16.5 to 75.8% are idle turns for the queries and 2.8 to 14.8% for the writes by a high reckoning, and 5.5 to 71.4% and 2.0 to 5.0% by a middle one. In the [baseline](#the-baseline), whose wait took five readings in place of fifty, it is no more than 4.6% by the high one and changes no verdict.
+- **How that was worked out**, from the raw turns. *The high reckoning:* the time that a turn waited beyond the quiet second, times the highest rate at which LigninDB's process used CPU between two turns of that phase, and never more than its other threads used in the turn. It is the most only if those threads use CPU in the wait no faster than that, which the sittings do not prove; over a whole turn of the queries they were faster in 1 of the 2,304. *The middle one:* the time beyond the first quartile of the phase's waits, times the median of those rates. That CPU was taken off each turn, and the harness computed the rows, their intervals and their floors again.
+- **What stands.** 31 of the 35 rows have the same verdict, or none, as sat and by both reckonings. The other four are marked ‡ and count as **not resolved** until they are sat again; what they come to stands [under their table](#not-resolved-and-void). No row that is met is one of the 35.
+- **Later cards.** One that is sat with the harness from `ac411fc4d` on can read lower in these rows with the same engine. They are never compared across that commit as if the engine had gained.
 
 ### Missed
 
@@ -242,7 +254,6 @@ Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 
 | one document, query with proof: cycles | cold | 1.049 [0.917, 1.118] | 0.173 | 0.94 to 1.14 | 24 | 0.272 |
 | an owner's 100 by time, query: bytes read | cold | 1.901 [1.889, 1.934] | 0.009 | 1.34 to 3.27 | 24 | 0.5 |
 | 100 keys, query: cycles | cold | 1.791 [1.579, 1.918] | 0.130 | 1.34 to 2.76 | 24 | 0.5 |
-| a range of 100, query with proof: CPU of every thread | warm | 1.789 [1.178, 2.387] | 0.643 | 1.42 to 2.37 | 47, 1 dropped | 0.5 |
 | one document, query with proof: CPU of every thread | warm | 0.951 [0.837, 1.366] | 0.182 | 0.81 to 1.06 | 48 | 0.272 |
 | one document, query with proof: wall 99th percentile | beside commits | 0.943 [0.659, 1.632] | 0.282 | 0.59 to 1.49 | 48 | 0.272 |
 | an owner's 100 by time, query: bytes read | larger than memory | 1.641 [1.456, 1.764] | 0.021 | 1.36 to 1.85 | 48 | 0.5 |
@@ -329,11 +340,8 @@ Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 
 | an owner's 100 by time, query with proof: cycles | right after writes | 0.922 [0.874, 0.975] | 0.118 | 0.72 to 1.12 | 48 | 0.5 |
 | an owner's 100 by time, query with proof: wall median | warm | 0.905 [0.858, 0.961] | 0.080 | 0.75 to 1.24 | 48 | 0.5 |
 | an owner's 100 by time, query with proof: wall median | beside commits | 0.899 [0.877, 0.994] | 0.052 | 0.74 to 1.15 | 48 | 0.5 |
-| a range of 100, query with proof: CPU of every thread † | right after writes | 0.895 [0.803, 1.040] | 0.245 | 0.74 to 1.10 | 47, 1 dropped | 0.5 |
-| an absent key, query with proof: CPU of every thread | warm | 0.890 [0.743, 1.134] | 0.224 | 0.69 to 1.10 | 48 | 0.5 |
 | an owner's 100 by time, query with proof: cycles | warm | 0.888 [0.850, 0.937] | 0.097 | 0.74 to 1.16 | 48 | 0.5 |
 | a range of 100, query with proof: cycles | cold | 0.888 [0.818, 1.016] | 0.120 | 0.80 to 1.01 | 24 | 0.5 |
-| 100 keys, query with proof: CPU of every thread † | right after writes | 0.880 [0.808, 0.954] | 0.097 | 0.77 to 1.00 | 48 | 0.5 |
 | an owner's 100 by time, query with proof: cycles | beside commits | 0.877 [0.853, 0.909] | 0.057 | 0.70 to 1.18 | 48 | 0.5 |
 | one document, query with proof: bytes read | larger than memory | 0.835 [0.772, 0.892] | 0.081 | 0.72 to 0.95 | 48 | 0.5 |
 | an owner's 100, query: cycles | beside commits | 0.819 [0.791, 0.853] | 0.076 | 0.68 to 1.07 | 48 | 0.5 |
@@ -397,6 +405,10 @@ Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 
 
 | Row | State | Ratio [interval] | Floor | At the four counts of files | Groups | Bar |
 | --- | --- | --- | --- | --- | --- | --- |
+| a range of 100, query with proof: CPU of every thread ‡ | warm | 1.789 [1.178, 2.387] | 0.643 | 1.42 to 2.37 | 47, 1 dropped | 0.5 |
+| a range of 100, query with proof: CPU of every thread † ‡ | right after writes | 0.895 [0.803, 1.040] | 0.245 | 0.74 to 1.10 | 47, 1 dropped | 0.5 |
+| an absent key, query with proof: CPU of every thread ‡ | warm | 0.890 [0.743, 1.134] | 0.224 | 0.69 to 1.10 | 48 | 0.5 |
+| 100 keys, query with proof: CPU of every thread † ‡ | right after writes | 0.880 [0.808, 0.954] | 0.097 | 0.77 to 1.00 | 48 | 0.5 |
 | 100 keys, query with proof: CPU of every thread | warm | 0.873 [0.810, 1.106] | 0.441 | 0.71 to 1.11 | 47, 1 dropped | 0.5 |
 | an absent key, query with proof: wall 99th percentile | beside commits | 0.826 [0.566, 1.450] | 0.207 | 0.41 to 1.40 | 48 | 0.5 |
 | an owner's 100, query: wall 99th percentile | beside commits | 0.794 [0.728, 0.916] | 0.383 | 0.74 to 0.98 | 48 | 0.5 |
@@ -426,6 +438,15 @@ Sat on 24 December 2026 from 01:53 to 13:27 UTC on a shared Linux machine of 32 
 | 100 keys, query with proof: cycles | beside commits | 0.503 [0.473, 0.517] | 0.053 | 0.44 to 0.59 | 96 | 0.5 |
 | a range of 100, query with proof: cycles | warm | 0.483 [0.462, 0.509] | 0.097 | 0.38 to 0.67 | 47, 1 dropped | 0.5 |
 | an absent key, query with proof: cycles | larger than memory | 0.404 [0.369, 0.450] | 0.184 | 0.36 to 0.44 | 48 | 0.5 |
+
+‡ Missed as sat, and [not resolved](#idle-turns-in-the-cpu-of-every-thread) since LigninDB's CPU has idle turns in it, whose share is not known well enough. Each cell is the ratio with its interval, the floor and the verdict that they would give; only the first was measured:
+
+| Row | State | As sat | By the high reckoning | By the middle one |
+| --- | --- | --- | --- | --- |
+| a range of 100, query with proof | warm | 1.789 [1.178, 2.387], 0.643: missed | 0.471 [0.453, 0.499], 0.096: met | 0.521 [0.493, 0.592], 0.155: not resolved |
+| a range of 100, query with proof † | right after writes | 0.895 [0.803, 1.040], 0.245: missed | 0.538 [0.497, 0.599], 0.114: not resolved | 0.615 [0.554, 0.700], 0.126: not resolved |
+| an absent key, query with proof | warm | 0.890 [0.743, 1.134], 0.224: missed | 0.598 [0.537, 0.635], 0.048: not resolved | 0.631 [0.565, 0.684], 0.103: not resolved |
+| 100 keys, query with proof † | right after writes | 0.880 [0.808, 0.954], 0.097: missed | 0.654 [0.611, 0.709], 0.114: not resolved | 0.697 [0.637, 0.749], 0.136: missed |
 
 A control drifted by more than 0.03 in these, so they say nothing:
 
@@ -462,7 +483,7 @@ A control drifted by more than 0.03 in these, so they say nothing:
 
 ## The writes, scored
 
-Sat on 24 December 2026 from 14:50 to 22:33 UTC on the machine of the queries, with the same engine, on the rule of [When a block begins](#when-a-block-begins). The bar of every row is 1.10. **41 rows are missed, 8 not resolved, none void and 31 met; 30 have no verdict, since an engine did not hold the pace.** The times stand in no table: the load was 80 to 230 on 32 threads through the evening.
+Sat on 24 December 2026 from 14:50 to 22:33 UTC on the machine of the queries, with the same engine, on the rule of [When a block begins](#when-a-block-begins). The bar of every row is 1.10. **41 rows are missed, 8 not resolved, none void and 31 met; 30 have no verdict, since an engine did not hold the pace.** The times stand in no table: the load was 80 to 230 on 32 threads through the evening. The CPU of every thread has [idle turns of LigninDB](#idle-turns-in-the-cpu-of-every-thread) in it, 2.8 to 14.8% of its CPU by the high reckoning, and no verdict here hangs on them.
 
 - **The state by time** was not held at 250 ms: 11.0% of LigninDB's blocks began late and 3.3% of RocksDB's. The same steps back to back have their verdicts.
 - **The state larger than memory** was held in the updates alone. RocksDB began 6.5% of the creates and 10.1% of the deletes late, LigninDB 2.4% and 5.1%. Its control with 4 GiB read about as much from storage, 149 to 184 KB a transition on RocksDB and 223 to 296 on LigninDB, though neither engine came near that limit. So the reads of storage are the machine's shortage and not the limit's, as in the baseline. The instructions of all three stand, create and delete too, though the rule gives those no verdict. **Times are not shown on this machine** for this state, for the reason of the control.
