@@ -62,7 +62,9 @@
 //!   of images that lie one behind the other in a page file, no two are
 //!   of one place, and the page files they go to are there before the
 //!   first begins. The first write that is refused is the answer of the
-//!   write-back, and no write begins behind it.
+//!   write-back. No write is taken up after it; those that were under way
+//!   end, in places of the write-back that nothing names and that are
+//!   free again with it.
 //! - **W11. The log is cut up to what a durable record covers**
 //!   ([`Store::cut_log`]): the log turns to another file once the one
 //!   that takes groups holds [`Options::log_file_bytes`](super::Options),
@@ -93,7 +95,7 @@ use std::{
     cell::Cell,
     collections::BTreeSet,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
     },
 };
@@ -277,14 +279,21 @@ impl Store {
             return runs.iter().try_for_each(write);
         }
         let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
         let refused: Mutex<Option<Error>> = Mutex::new(None);
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
                     while let Some(run) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        // No run is taken up once a write was refused.
+                        // The writes that are under way then end: they are
+                        // of places of this write-back, which nothing
+                        // names.
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         if let Err(error) = write(run) {
-                            // No write begins behind one that was refused.
-                            next.store(runs.len(), Ordering::Relaxed);
+                            stop.store(true, Ordering::Release);
                             (refused.lock())
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .get_or_insert(error);
