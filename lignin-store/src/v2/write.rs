@@ -46,6 +46,17 @@
 //!   are, and the journal's file behind it stays. Once it is, the journal
 //!   goes on in a file of its own, and the files of the log whose every
 //!   commit a record covers are named no more.
+//! - **W13. A replacement of the manifest that did not end is settled,
+//!   and ends no session.** Where the rename of a new manifest or the
+//!   sync of its name was refused, it is not known which of the two a
+//!   crash would leave. Both stay whole, with everything either names:
+//!   the files of the log and of the journal of both, and the pages of
+//!   both bases. Until it is settled the store takes no commit, no
+//!   write-back, no base and no cut of the log, and ends no load: each is
+//!   answered as not ready, with nothing taken. Each of those calls
+//!   settles it first: the directory is synced again, the manifest that
+//!   is there is read, and what the replacement was for is done or
+//!   undone.
 //! - **W12. Several writes of a write-back are in flight at once,** at
 //!   most [`Options::writes_in_flight`](super::Options) of them. Each is
 //!   of images that lie one behind the other in a page file, no two are
@@ -101,7 +112,7 @@ use lignin_io::SyncItem;
 use super::{
     base::extents_of,
     error::{Error, Refusal},
-    files::{install_manifest, io, Install, JOURNAL_DIR, LOG_DIR, PAGES_DIR},
+    files::{install_manifest, io, read_manifest, Install, JOURNAL_DIR, LOG_DIR, PAGES_DIR},
     image::held,
     journal::{NotRecorded, Recorded},
     ledger::SessionId,
@@ -109,7 +120,7 @@ use super::{
     pool::Frame,
     rules::Rule,
     seam::{Load, Places, WriteBack},
-    store::{State, Store, View},
+    store::{Doubt, Follows, NewBase, State, Store, View},
     table::filler,
 };
 
@@ -118,6 +129,10 @@ const RUN: usize = 256;
 
 /// Why a turn or a cut of the log was not made.
 const NOT_TURNED: &str = "the log could not turn to another file yet";
+
+/// Why a call was not taken while a replacement of the manifest is in
+/// doubt.
+const IN_DOUBT: &str = "a replacement of the manifest is in doubt, and could not be settled yet";
 
 /// A commit that has happened.
 #[derive(Debug, Clone)]
@@ -160,6 +175,7 @@ impl Store {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
         }
+        self.settle(false)?;
         if self.log().needs_turn() {
             self.turn_log()?;
         }
@@ -239,6 +255,7 @@ impl Store {
         let Ok(_turn) = self.turn.try_lock() else {
             return Err(Error::NotReady { why: NOT_TURNED });
         };
+        self.settle(true)?;
         let covers = self.state().ledger.recorded_covers();
         let turn = {
             let log = self.log();
@@ -359,26 +376,119 @@ impl Store {
             }
             manifest
         };
-        match install_manifest(vfs, &self.core.dir, &manifest) {
-            Ok(()) => {
-                let mut log = self.log();
-                if let Some(next) = next {
-                    log.turned(next);
-                }
-                log.dropped(covered);
-                drop(log);
-                self.state().manifest = manifest;
-                Ok(())
+        match self.replace_manifest(manifest, Follows::Log { next, covered })? {
+            None => Ok(()),
+            Some(_) => Err(not_ready),
+        }
+    }
+
+    /// Replaces the manifest by `manifest`, for what `follows` says. The
+    /// caller has the turn. `Ok(None)` says that it is in force and what
+    /// follows is done; `Ok(Some(_))` that it was not made, with why, and
+    /// that the one before is in force with what follows undone. Where
+    /// neither is known the replacement is left to be settled (W13), and
+    /// the answer is that the store is not ready.
+    fn replace_manifest(
+        &self,
+        manifest: Manifest,
+        follows: Follows,
+    ) -> Result<Option<Error>, Error> {
+        match install_manifest(&*self.core.vfs, &self.core.dir, &manifest) {
+            Ok(()) => self.replaced(manifest, follows, true).map(|()| None),
+            Err(Install::NotMade(error)) => {
+                (self.replaced(manifest, follows, false)).map(|()| Some(error))
             }
-            Err(Install::NotMade(_)) => {
-                unmade(self, next);
-                Err(not_ready)
-            }
-            Err(Install::InDoubt(error)) => {
-                self.end("a replacement of the manifest is in doubt");
-                Err(error)
+            Err(Install::InDoubt(_)) => {
+                self.state().doubt = Some(Doubt { manifest, follows });
+                Err(Error::NotReady { why: IN_DOUBT })
             }
         }
+    }
+
+    /// Does what a replacement of the manifest was for, where `manifest`
+    /// is `in_force`, and undoes it where the one before stays.
+    fn replaced(&self, manifest: Manifest, follows: Follows, in_force: bool) -> Result<(), Error> {
+        match follows {
+            Follows::Log { next, covered } => {
+                let mut log = self.log();
+                match (in_force, next) {
+                    (true, next) => {
+                        if let Some(next) = next {
+                            log.turned(next);
+                        }
+                        log.dropped(covered);
+                    }
+                    (false, Some(next)) => log.unmade(next),
+                    (false, None) => {}
+                }
+            }
+            Follows::Pages => {}
+            Follows::Base(base) => {
+                let NewBase {
+                    next,
+                    covered,
+                    table,
+                    lies,
+                    before,
+                } = *base;
+                if in_force {
+                    // What only the base before named is free, the journal
+                    // goes on behind the new one, and the log is cut.
+                    self.journal().began(next);
+                    self.log().dropped(covered);
+                    let mut state = self.state();
+                    state.ledger.base_replaced(&lies, &before)?;
+                    state.lies = lies;
+                    state.base_table = Arc::new(table);
+                } else {
+                    // The base before is in force: the places of the new
+                    // one are free again.
+                    self.journal().not_begun(next);
+                    let _ = self.state().ledger.base_replaced(&before, &lies);
+                }
+            }
+        }
+        if in_force {
+            self.state().manifest = manifest;
+        }
+        Ok(())
+    }
+
+    /// Settles a replacement of the manifest that was left in doubt
+    /// (W13): the directory is synced again, and the manifest that is
+    /// there is the one in force. `have_turn` says that the caller has
+    /// the turn. With nothing in doubt it makes no call of the file
+    /// layer.
+    pub(super) fn settle(&self, have_turn: bool) -> Result<(), Error> {
+        if self.state().doubt.is_none() {
+            return Ok(());
+        }
+        let turn = (!have_turn).then(|| self.turn.try_lock());
+        if matches!(turn, Some(Err(_))) {
+            return Err(Error::NotReady { why: IN_DOUBT });
+        }
+        let Some(doubt) = self.state().doubt.take() else {
+            return Ok(());
+        };
+        let (vfs, dir) = (&*self.core.vfs, &self.core.dir);
+        let found = (vfs.sync_dir(dir))
+            .map_err(io("syncing the name of the manifest"))
+            .and_then(|()| read_manifest(vfs, dir));
+        let in_force = match found {
+            Ok(Some(found)) if found == doubt.manifest => true,
+            Ok(Some(found)) if found == self.state().manifest => false,
+            Ok(_) => {
+                self.end("the manifest is neither the one that was replaced nor its replacement");
+                return Err(Error::Damaged {
+                    what: "the manifest is neither the one that was replaced nor its replacement",
+                });
+            }
+            Err(_) => {
+                self.state().doubt = Some(doubt);
+                return Err(Error::NotReady { why: IN_DOUBT });
+            }
+        };
+        self.replaced(doubt.manifest, doubt.follows, in_force)
     }
 
     /// Has a durable manifest name every page file of `files` (W4).
@@ -388,6 +498,9 @@ impl Store {
         files: &BTreeSet<u8>,
         have_turn: bool,
     ) -> Result<(), Error> {
+        if !have_turn {
+            self.settle(false)?;
+        }
         let names = |manifest: &Manifest, file: u8| {
             (manifest.files.iter())
                 .any(|live| live.kind() == FileKind::Pages && live.number() == u32::from(file))
@@ -460,16 +573,9 @@ impl Store {
                 ..state.manifest.clone()
             }
         };
-        match install_manifest(vfs, &self.core.dir, &manifest) {
-            Ok(()) => {
-                self.state().manifest = manifest;
-                Ok(())
-            }
-            Err(Install::NotMade(_)) => Err(not_ready),
-            Err(Install::InDoubt(error)) => {
-                self.end("a replacement of the manifest is in doubt");
-                Err(error)
-            }
+        match self.replace_manifest(manifest, Follows::Pages)? {
+            None => Ok(()),
+            Some(_) => Err(not_ready),
         }
     }
 
@@ -670,6 +776,7 @@ impl Store {
                 why: "the manifest is being replaced, or a write-back is under way",
             });
         };
+        self.settle(true)?;
         let (table, lies, pages, before) = {
             let mut state = self.state();
             if state.ledger.owes_hand_over() {
@@ -801,29 +908,20 @@ impl Store {
             // names is removed before the next base is in force.
             self.journal().cut_early();
         }
-        match install_manifest(vfs, &self.core.dir, &manifest) {
-            Ok(()) => {}
-            Err(Install::NotMade(error)) => {
-                self.journal().not_begun(next);
-                return Err(not_made(self, error));
-            }
-            // Either base may be in force: the pages of both stay, and so
-            // do the journal's files of both.
-            Err(Install::InDoubt(error)) => {
-                self.end("a replacement of the manifest is in doubt");
-                return Err(error);
-            }
+        // Where it is not known whether the base is in force, either may
+        // be: the pages of both stay, and so do the journal's files of
+        // both, until it is settled (W13).
+        let follows = Follows::Base(Box::new(NewBase {
+            next,
+            covered,
+            table,
+            lies,
+            before,
+        }));
+        match self.replace_manifest(manifest, follows)? {
+            None => Ok(()),
+            Some(error) => Err(error),
         }
-        // The base is in force. What only the base before named is free,
-        // the journal goes on behind it, and the log is cut.
-        self.journal().began(next);
-        self.log().dropped(covered);
-        let mut state = self.state();
-        state.ledger.base_replaced(&lies, &before)?;
-        state.manifest = manifest;
-        state.lies = lies;
-        state.base_table = Arc::new(table);
-        Ok(())
     }
 }
 
@@ -863,6 +961,7 @@ impl<'s> WriteSession<'s> {
                 why: "the manifest is being replaced, or another write-back is under way",
             });
         };
+        store.settle(true)?;
         if store.state().ledger.owes_hand_over() {
             return Err(Error::NotReady {
                 why: "the write-back before waits for its hand-over",

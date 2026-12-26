@@ -402,8 +402,10 @@ pub(crate) enum Install {
     /// The manifest that was there before is in force, and nothing of the
     /// new one has its name.
     NotMade(Error),
-    /// The new manifest has the name, and whether a crash keeps it is not
-    /// known: either of the two may be in force after one.
+    /// The new manifest was to be given the name. Whether it has it, and
+    /// whether a crash keeps it, is not known: either of the two may be in
+    /// force after one. A rename that the file layer refused is among
+    /// these: its contract does not say that nothing was renamed.
     InDoubt(Error),
 }
 
@@ -430,9 +432,11 @@ pub(crate) fn install_manifest(
             let _ = vfs.remove_file(&path);
         }
         written?;
-        (vfs.rename(&path, &dir.join(MANIFEST))).map_err(io("giving the new manifest its name"))
+        Ok(path)
     })();
-    made.map_err(Install::NotMade)?;
+    let path = made.map_err(Install::NotMade)?;
+    (vfs.rename(&path, &dir.join(MANIFEST)))
+        .map_err(|error| Install::InDoubt(io("giving the new manifest its name")(error)))?;
     (vfs.sync_dir(dir))
         .map_err(|error| Install::InDoubt(io("syncing the name of the new manifest")(error)))
 }

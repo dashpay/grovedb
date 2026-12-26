@@ -1079,10 +1079,14 @@ fn a_base_that_was_not_installed_leaves_the_one_before_in_force() {
         let before = manifest_of(&vfs);
         vfs.add_rule(FaultRule::new(Fault::Eio).on(op).times(1));
         let refused = store.base();
-        assert!(
-            matches!(refused, Err(Error::Io { .. })),
-            "{op:?}: {refused:?}"
-        );
+        let said = match op {
+            // A rename that was refused leaves the replacement in doubt:
+            // the next call settles it, and finds the base before in
+            // force.
+            OpKind::Rename => matches!(refused, Err(Error::NotReady { .. })),
+            _ => matches!(refused, Err(Error::Io { .. })),
+        };
+        assert!(said, "{op:?}: {refused:?}");
         assert_eq!(manifest_of(&vfs), before, "{op:?}");
         let mut after = made_pages();
         after.insert(2, 1);
@@ -2356,4 +2360,206 @@ fn a_write_in_flight_that_is_refused_is_the_answer_and_the_write_back_is_made_ag
         let store = open(&vfs, in_order()).expect("the store");
         assert_eq!(reads(&store, &expected(&pages)), Ok(()), "{skip}");
     }
+}
+
+// A replacement of the manifest that is left in doubt.
+
+/// Has the next replacement of the manifest left in doubt: its rename is
+/// refused, or the sync of its name.
+fn in_doubt(vfs: &SimVfs, rename: bool) {
+    let rule = match rename {
+        true => FaultRule::new(Fault::Eio).on(OpKind::Rename),
+        false => refused_name_sync(),
+    };
+    vfs.add_rule(rule.times(1));
+}
+
+/// A sync of the store's directory that is refused.
+fn refused_name_sync() -> FaultRule {
+    FaultRule::new(Fault::Eio).on(OpKind::SyncDir).at(dir())
+}
+
+fn not_ready<T: std::fmt::Debug>(result: Result<T, Error>) -> &'static str {
+    match result {
+        Err(Error::NotReady { why }) => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_base_that_is_left_in_doubt_is_settled_by_the_next_call_and_ends_no_session() {
+    for rename in [true, false] {
+        let vfs = sim(50);
+        let store = made(&vfs, in_order());
+        store
+            .commit(&group(MADE_AT + 1, &[]), None)
+            .expect("a commit");
+        let (made, _) = write_back(&store, MADE_AT + 1, &[2], 0, &[], 1).expect("a write-back");
+        made.hand_over().expect("a hand-over");
+        let journal = journal_files(&vfs);
+
+        in_doubt(&vfs, rename);
+        assert!(not_ready(store.base()).contains("in doubt"), "{rename}");
+        assert_eq!(store.ended(), None);
+        // The files of both are there: the journal's of the base in force
+        // and the one the new base begins.
+        let listed = |vfs: &SimVfs| {
+            (vfs.read_dir(&dir().join(JOURNAL_DIR)))
+                .expect("the directory of the journal")
+                .len()
+        };
+        assert_eq!(listed(&vfs), 2);
+        let syncs = vfs.stats().syncs;
+        // While it cannot be settled nothing is taken, and nothing is
+        // appended: each call asks once more.
+        for _ in 0..2 {
+            vfs.add_rule(refused_name_sync().times(1));
+            let why = not_ready(store.commit(&group(MADE_AT + 2, &[]), None));
+            assert!(why.contains("in doubt"), "{rename}");
+        }
+        vfs.add_rule(refused_name_sync().times(1));
+        assert!(not_ready(store.cut_log()).contains("in doubt"));
+        vfs.add_rule(refused_name_sync().times(1));
+        assert!(not_ready(store.base()).contains("in doubt"));
+        vfs.add_rule(refused_name_sync().times(1));
+        assert!(not_ready(write_back(&store, MADE_AT + 1, &[3], 0, &[], 2)).contains("in doubt"));
+        assert_eq!(vfs.stats().syncs, syncs + 5, "one sync a call that asks");
+        assert_eq!(store.versions().0, version(MADE_AT + 1));
+        // Reads go on.
+        let mut pages = made_pages();
+        pages.insert(2, 1);
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+
+        // The next call settles it: the base whose rename was refused was
+        // not made, the one whose name was not synced is in force.
+        (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+        let after = journal_files(&vfs);
+        assert_eq!(listed(&vfs), 1);
+        assert_eq!(after != journal, !rename, "{rename}");
+        // The session goes on: a base, a write-back, and an open.
+        store.base().expect("a base");
+        let (made, _) = write_back(&store, MADE_AT + 2, &[3], 0, &[], 2).expect("a write-back");
+        made.hand_over().expect("a hand-over");
+        pages.insert(3, 2);
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+        drop(store);
+        let store = open(&vfs, in_order()).expect("the store");
+        assert_eq!(store.versions().0, version(MADE_AT + 2));
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+    }
+}
+
+#[test]
+fn a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_appended() {
+    for rename in [true, false] {
+        let vfs = sim(51);
+        let store = made(&vfs, turning());
+        store
+            .commit(&group(MADE_AT + 1, &[]), None)
+            .expect("a commit");
+        in_doubt(&vfs, rename);
+        assert!(not_ready(store.cut_log()).contains("in doubt"), "{rename}");
+        assert_eq!(store.ended(), None);
+        // The commit settles it first, and its group goes to the file
+        // that the manifest in force has open.
+        (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+        assert_eq!(log_files(&vfs).len(), 1 + usize::from(!rename), "{rename}");
+        store.sync_log().expect("a sync");
+        drop(store);
+        let store = open(&vfs, turning()).expect("the store");
+        assert_eq!(store.versions().0, version(MADE_AT + 2), "{rename}");
+    }
+}
+
+#[test]
+fn page_files_whose_naming_is_left_in_doubt_are_named_before_a_load_ends() {
+    for rename in [true, false] {
+        let vfs = sim(52);
+        let options = Options {
+            file_places: 16,
+            ..in_order()
+        };
+        let store = made(&vfs, options);
+        let mut load = store.load().expect("a load");
+        fill(&mut load, 12, 3);
+        in_doubt(&vfs, rename);
+        assert!(
+            not_ready(load.finish().map(|_| ())).contains("in doubt"),
+            "{rename}"
+        );
+        assert_eq!(store.ended(), None);
+        // The load is gone with what it wrote. The next one settles the
+        // replacement first, and a commit adopts its pages.
+        let (load, adopted) = loaded(&store, 12, 9);
+        (store.commit(&group(MADE_AT + 1, &adopted), Some(&load))).expect("a commit");
+        store.sync_log().expect("a sync");
+        drop(load);
+        drop(store);
+        let store = open(&vfs, options).expect("the store");
+        let more: Vec<(u32, u8)> = (adopted.iter())
+            .map(|adopted| (adopted.page.get(), 9))
+            .collect();
+        assert_eq!(reads(&store, &pages(&more)), Ok(()), "{rename}");
+    }
+}
+
+#[test]
+fn a_crash_while_a_base_is_in_doubt_or_is_settled_leaves_a_base_that_reads() {
+    let mut met = BTreeSet::new();
+    let mut states = 0;
+    for rename in [true, false] {
+        for point in 1.. {
+            let vfs = sim(53);
+            let store = made(&vfs, in_order());
+            store
+                .commit(&group(MADE_AT + 1, &[]), None)
+                .expect("a commit");
+            let (made, _) = write_back(&store, MADE_AT + 1, &[2], 0, &[], 1).expect("a write-back");
+            made.hand_over().expect("a hand-over");
+            vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+            in_doubt(&vfs, rename);
+            let mut last = MADE_AT + 1;
+            let _ = (|| -> Result<(), Error> {
+                let _ = store.base();
+                store.commit(&group(MADE_AT + 2, &[]), None)?;
+                last = MADE_AT + 2;
+                store.base()?;
+                store.commit(&group(MADE_AT + 3, &[]), None)?;
+                last = MADE_AT + 3;
+                Ok(())
+            })();
+            let ended = !vfs.is_powered_off();
+            drop(store);
+            for after in crash_states(&vfs) {
+                let found = (|| -> Result<u64, String> {
+                    let step = |error: Error| format!("{error}");
+                    let store = open(&after, in_order()).map_err(step)?;
+                    let at = store.versions().0.get();
+                    if !(MADE_AT + 1..=last).contains(&at) {
+                        return Err(format!("at {at}, not from {} to {last}", MADE_AT + 1));
+                    }
+                    let mut pages = made_pages();
+                    pages.insert(2, 1);
+                    reads(&store, &expected(&pages))?;
+                    // It goes on: a commit, a base, and an open.
+                    (store.commit(&group(at + 1, &[]), None)).map_err(step)?;
+                    store.base().map_err(step)?;
+                    drop(store);
+                    let store = open(&after, in_order()).map_err(step)?;
+                    reads(&store, &expected(&pages))?;
+                    Ok(at)
+                })()
+                .unwrap_or_else(|error| panic!("{rename}, after change {point}: {error}"));
+                met.insert((rename, found));
+                states += 1;
+            }
+            if ended {
+                assert_eq!(last, MADE_AT + 3);
+                break;
+            }
+        }
+    }
+    eprintln!("a base in doubt: {states} states settled, as (rename refused, version): {met:?}");
+    assert!(met.contains(&(true, MADE_AT + 3)) && met.contains(&(false, MADE_AT + 3)));
+    assert!(states > 100);
 }

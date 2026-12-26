@@ -521,10 +521,13 @@ fn a_replacement_that_fails_says_how_far_it_got() {
         );
         vfs.add_rule(FaultRule::new(Fault::Eio).on(op).times(1));
         let failed = install_manifest(&vfs, &dir(), &manifest(2));
-        assert!(
-            matches!(failed, Err(Install::NotMade(Error::Io { .. }))),
-            "{op}: {failed:?}"
-        );
+        // A rename that was refused is in doubt, like the sync of the
+        // name: the file layer does not say that nothing was renamed.
+        let said = match op {
+            OpKind::Rename => matches!(failed, Err(Install::InDoubt(Error::Io { .. }))),
+            _ => matches!(failed, Err(Install::NotMade(Error::Io { .. }))),
+        };
+        assert!(said, "{op}: {failed:?}");
         assert_eq!(
             read_manifest(&vfs, &dir()).expect("the manifest"),
             Some(manifest(1)),

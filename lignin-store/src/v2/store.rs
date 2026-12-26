@@ -351,6 +351,42 @@ pub(super) struct State {
     pub(super) ledger: Ledger,
     /// Why the session takes no write any more, if it does not.
     pub(super) ended: Option<&'static str>,
+    /// A replacement of the manifest that did not end (W13).
+    pub(super) doubt: Option<Doubt>,
+}
+
+/// What a replacement of the manifest is for: what is done once the new
+/// manifest is in force, and undone where the one before stays.
+pub(super) enum Follows {
+    /// The log turns to `next`, where there is one, and the first
+    /// `covered` of its files are named no more.
+    Log {
+        next: Option<LogFile>,
+        covered: usize,
+    },
+    /// Page files are named.
+    Pages,
+    /// A base.
+    Base(Box<NewBase>),
+}
+
+/// What a base that replaces another is: the journal goes on in `next`,
+/// the first `covered` files of the log are named no more, and the pages
+/// of `before` that `lies` does not share are free.
+pub(super) struct NewBase {
+    pub(super) next: JournalFile,
+    pub(super) covered: usize,
+    pub(super) table: Table,
+    pub(super) lies: Lies,
+    pub(super) before: Lies,
+}
+
+/// A replacement of the manifest whose rename or whose sync of the name
+/// was refused: `manifest` or the one before it is in force, and a crash
+/// may leave either (W13).
+pub(super) struct Doubt {
+    pub(super) manifest: Manifest,
+    pub(super) follows: Follows,
 }
 
 /// A store of pages.
@@ -592,6 +628,7 @@ impl Store {
                 view,
                 ledger,
                 ended: None,
+                doubt: None,
             }),
             log: Mutex::new(log),
             journal: Mutex::new(journal),
