@@ -353,6 +353,9 @@ where
     }
 
     /// Gets `(value, value_hash)` for a row already decoded from `self.storage`.
+    /// `node` must be the row stored under `key`: this is not checked, and with
+    /// another row's node the answer is that row's.
+    ///
     /// When `allow_cache` is true, checks the loaded portion of `self.tree`
     /// like `get_value_and_value_hash` and falls back to `node` at unloaded
     /// links instead of issuing a second storage read.
