@@ -37,40 +37,6 @@ impl SubqueryBranch {
         }
     }
 
-    fn merge_owned(mut self, other: Self) -> Self {
-        let merge_bodies =
-            |ours: Option<Box<Query>>, theirs: Option<Box<Query>>| match (ours, theirs) {
-                (Some(mut ours), Some(theirs)) => {
-                    ours.merge_with_unchecked(*theirs);
-                    Some(ours)
-                }
-                (ours, theirs) => ours.or(theirs),
-            };
-
-        match (&self.subquery_path, &other.subquery_path) {
-            (ours, theirs) if ours == theirs => {
-                self.subquery = merge_bodies(self.subquery.take(), other.subquery);
-                self
-            }
-            (None, Some(their_path)) if !their_path.is_empty() => {
-                let mut body = self.subquery.take().unwrap_or_default();
-                let top_key = their_path[0].clone();
-                let rest = (their_path.len() > 1).then(|| their_path[1..].to_vec());
-                body.insert_key(top_key.clone());
-                body.merge_conditional_boxed_subquery_unchecked(
-                    QueryItem::Key(top_key),
-                    SubqueryBranch {
-                        subquery_path: rest,
-                        subquery: other.subquery,
-                    },
-                );
-                self.subquery = Some(body);
-                self
-            }
-            _ => self.merge_unchecked(&other),
-        }
-    }
-
     /// Whether either side of a branch merge carries a read mode
     /// anywhere in its subquery. Branch merges combine subqueries by
     /// field, which cannot express "both of these are axis reads" — so
@@ -1031,7 +997,7 @@ impl Query {
                 });
             if can_merge_in_place {
                 if let Some(branch) = branches.get_mut(&query_item_merging_in) {
-                    *branch = std::mem::take(branch).merge_owned(subquery_branch_merging_in);
+                    *branch = branch.merge_unchecked(&subquery_branch_merging_in);
                 } else {
                     branches.insert(query_item_merging_in, subquery_branch_merging_in);
                 }
@@ -1265,19 +1231,31 @@ mod tests {
         }
 
         fn branch(&mut self) -> SubqueryBranch {
+            self.branch_with_depth(2)
+        }
+
+        fn branch_with_depth(&mut self, depth: u8) -> SubqueryBranch {
             let subquery = if self.next(4) == 0 {
                 None
             } else {
-                let mut query = Query::new();
+                let mut query = Query::new_with_direction(self.next(2) == 0);
+                query.add_parent_tree_on_subquery = self.next(3) == 0;
                 query.insert_key(self.key());
                 if self.next(3) == 0 {
                     query.insert_key(self.key());
+                }
+                if depth > 0 && self.next(3) == 0 {
+                    query.merge_conditional_boxed_subquery_unchecked(
+                        QueryItem::Key(self.key()),
+                        self.branch_with_depth(depth - 1),
+                    );
                 }
                 Some(Box::new(query))
             };
             let subquery_path = match self.next(4) {
                 0 => None,
                 1 => Some(vec![]),
+                2 => Some(vec![self.key()]),
                 _ => Some(vec![self.key(), self.key()]),
             };
             SubqueryBranch {

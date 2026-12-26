@@ -160,35 +160,26 @@ impl Query {
     pub fn insert_item(&mut self, mut item: QueryItem) {
         let item_is_aggregate = item.is_aggregate();
 
-        if !item_is_aggregate
-            && self
-                .items
-                .iter()
-                .all(|our_item| our_item.is_aggregate() || !our_item.collides_with(&item))
-            && self.items.windows(2).all(|pair| pair[0] <= pair[1])
-        {
-            let pos = self.items.binary_search(&item).unwrap_or_else(|e| e);
-            self.items.insert(pos, item);
-            return;
-        }
-
-        self.items.retain(|our_item| {
-            if our_item == &item {
-                // Exact structural duplicate (key, range, or aggregate):
-                // drop the existing copy, `item` replaces it below.
-                false
-            } else if item_is_aggregate || our_item.is_aggregate() {
-                // Aggregate wrappers are not mergeable with anything —
-                // keep both items so the semantic conflict surfaces as a
-                // validation error instead of a silent wrapper drop.
-                true
-            } else if our_item.collides_with(&item) {
-                item.merge_assign(our_item);
-                false
-            } else {
-                true
-            }
-        });
+        self.items = std::mem::take(&mut self.items)
+            .into_iter()
+            .filter_map(|our_item| {
+                if our_item == item {
+                    // Exact structural duplicate (key, range, or aggregate):
+                    // drop the existing copy, `item` replaces it below.
+                    None
+                } else if item_is_aggregate || our_item.is_aggregate() {
+                    // Aggregate wrappers are not mergeable with anything —
+                    // keep both items so the semantic conflict surfaces as a
+                    // validation error instead of a silent wrapper drop.
+                    Some(our_item)
+                } else if our_item.collides_with(&item) {
+                    item.merge_assign(&our_item);
+                    None
+                } else {
+                    Some(our_item)
+                }
+            })
+            .collect();
 
         // Insert item at the correct sorted position.
         // `QueryItem::cmp` compares by covered range, so an aggregate item
