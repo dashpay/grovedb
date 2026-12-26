@@ -16,6 +16,10 @@
 //!    that it does not fit is measured in the same way.
 //! 4. **The same grove gives the same pages,** each at the same place.
 //! 5. **The walk alone counts what a feed counts,** and makes no page.
+//!
+//! Three more tests hold the refusals, on small groves made here: the
+//! measurement refuses pages that are not the grove, each by its name,
+//! and a feed says whether the builder or the source stopped it.
 
 // The feeder reads a grove through the `Engine` seam, which the engine
 // the golden corpus is pinned to does not have (`build.rs`).
@@ -26,17 +30,17 @@ use std::sync::{
     Mutex,
 };
 
-use grovedb::{GroveDb, RocksDbEngine};
+use grovedb::{Element, GroveDb, RocksDbEngine};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
-use lignin_store::v2::Pages;
+use lignin_store::v2::{Error as StoreError, Image, Load, PageNumber, Pages, Place, Places};
 use lignin_testkit::{
     golden::{
         plan,
         run::{Runner, STACK_BYTES},
     },
     maker::{
-        feed::{feed, walk_only, Fed},
-        measure::{measure, Measured},
+        feed::{feed, walk_only, Fed, FeedError},
+        measure::{mean_and_most, measure, Measured, Mismatch},
     },
     workload::Op,
 };
@@ -229,4 +233,198 @@ fn the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them() {
     // secondaries are the second to fourth Merks of their host.
     assert!(all.later > 0 && all.of_several_axes > 0, "{all:?}");
     assert!(all.early > 0, "{all:?}");
+}
+
+/// Runs `run` on a stack that a walk of a deep grove has room on.
+fn on_a_big_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, run)
+            .expect("a thread")
+            .join()
+            .expect("the run ends")
+    })
+}
+
+/// A grove on RocksDB with nothing in it.
+fn empty() -> (tempfile::TempDir, GroveDb<RocksDbEngine>) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = GroveDb::<RocksDbEngine>::open_with_engine(dir.path()).expect("a grove on RocksDB");
+    (dir, db)
+}
+
+fn put(db: &GroveDb<RocksDbEngine>, path: &[Vec<u8>], key: &[u8], element: Element) {
+    let version = GroveVersion::latest();
+    let put = db.insert(path, key, element, None, None, version);
+    put.unwrap().expect("the element is put");
+}
+
+fn fed_whole(db: &GroveDb<RocksDbEngine>) -> (MemStore, Fed) {
+    let mut store = MemStore::new();
+    let fed = feed(
+        db,
+        GroveVersion::latest(),
+        &mut store,
+        BulkParams::DEFAULT,
+        90,
+    );
+    (store, fed.expect("the grove is fed"))
+}
+
+#[test]
+fn the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name() {
+    let version = GroveVersion::latest();
+    let (_dir, db) = empty();
+    let under = vec![b"tree".to_vec()];
+    put(&db, &[], b"tree", Element::empty_tree());
+    for at in 0u8..20 {
+        put(&db, &under, &[b'k', at], Element::new_item(vec![at; 40]));
+    }
+    let (store, fed) = fed_whole(&db);
+    let whole = measure(&store, &fed, Some((&db, version))).expect("the pages are the grove");
+    assert_eq!((whole.records, whole.held_to_the_source), (21, 21));
+    assert!(whole.root_hash_held);
+    // Twenty items on ways of one page or two, and the tree on its own.
+    let gets: u64 = whole.ways_of_gets.values().sum();
+    let (mean, most) = mean_and_most(&whole.ways_of_gets);
+    assert_eq!(gets, 20);
+    assert!((1..=2).contains(&most) && (1.0..=f64::from(most)).contains(&mean));
+    assert_eq!(mean_and_most(&whole.ways_of_all).1, most);
+
+    // The feed counted another number of nodes than the pages hold.
+    let mut other = fed.clone();
+    other.counts.nodes += 1;
+    let found = measure(&store, &other, None).expect_err("another count");
+    assert!(
+        matches!(found, Mismatch::Nodes { pages: 21, fed: 22 }),
+        "{found}"
+    );
+    assert_eq!(
+        found.to_string(),
+        "the pages hold 21 records and the feed gave 22 nodes"
+    );
+
+    // The root Merk's entry names another root than the feed states.
+    let mut other = fed.clone();
+    other.root.root = None;
+    let found = measure(&store, &other, None).expect_err("another root");
+    assert!(matches!(found, Mismatch::Row(_)), "{found}");
+    assert!(
+        (found.to_string()).ends_with("of the flat tree is not what it has to be"),
+        "{found}"
+    );
+
+    // A store that has none of the pages.
+    let found = measure(&MemStore::new(), &fed, None).expect_err("no page");
+    assert!(matches!(found, Mismatch::Check(_)), "{found}");
+    assert!(!found.to_string().is_empty());
+
+    // The grove changes under the tree. The first record the walk meets is
+    // the tree's, whose hash is now another.
+    put(&db, &under, &[b'k', 3], Element::new_item(vec![99; 40]));
+    let found = measure(&store, &fed, Some((&db, version))).expect_err("another value");
+    assert!(
+        matches!(&found, Mismatch::Record { key, what: "Merk's record" } if key == b"tree"),
+        "{found}"
+    );
+    assert_eq!(
+        found.to_string(),
+        "the record under the key 74726565: Merk's record is not the source's"
+    );
+    // Without the source the same pages pass: nothing is held to it.
+    let alone = measure(&store, &fed, None).expect("the pages are sound");
+    assert_eq!((alone.records, alone.held_to_the_source), (21, 0));
+    assert!(!alone.root_hash_held);
+}
+
+#[test]
+fn the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node() {
+    let version = GroveVersion::latest();
+    // One item, deleted after the feed: the source has no node under the
+    // key of the record.
+    let (_dir, db) = empty();
+    put(&db, &[], b"only", Element::new_item(vec![7; 40]));
+    let (store, fed) = fed_whole(&db);
+    measure(&store, &fed, Some((&db, version))).expect("the pages are the grove");
+    let gone = db.delete(&[] as &[Vec<u8>], b"only", None, None, version);
+    gone.unwrap().expect("the item is deleted");
+    let found = measure(&store, &fed, Some((&db, version))).expect_err("no node");
+    assert!(
+        matches!(&found, Mismatch::Record { key, what: "the node" } if key == b"only"),
+        "{found}"
+    );
+
+    // A grove with no node, which gets one after the feed: the hash of no
+    // tree is not the grove's.
+    let (_dir, db) = empty();
+    let (store, fed) = fed_whole(&db);
+    assert_eq!(fed.root.root, None);
+    let none = measure(&store, &fed, Some((&db, version))).expect("the pages are the grove");
+    assert!(none.records == 0 && none.rows >= 1);
+    assert!(none.root_hash_held);
+    assert_eq!(
+        walk_only(&db, version).expect("the grove is walked"),
+        fed.counts
+    );
+    put(&db, &[], b"only", Element::new_item(vec![7; 40]));
+    let found = measure(&store, &fed, Some((&db, version))).expect_err("another hash");
+    assert!(matches!(found, Mismatch::RootHash), "{found}");
+    assert_eq!(
+        found.to_string(),
+        "the root hash made of the root's record is not the grove's"
+    );
+}
+
+/// A page store that has no page number left.
+struct Full;
+
+impl Places for Full {
+    fn number(&mut self) -> Result<PageNumber, StoreError> {
+        Err(StoreError::NoNumber)
+    }
+
+    fn place(&mut self) -> Result<Place, StoreError> {
+        Err(StoreError::NoNumber)
+    }
+}
+
+impl Load for Full {
+    fn write(&mut self, _: PageNumber, _: Place, _: &Image) -> Result<(), StoreError> {
+        Err(StoreError::NoNumber)
+    }
+}
+
+#[test]
+fn a_feed_says_whether_the_builder_or_the_source_stopped_it() {
+    let version = GroveVersion::latest();
+    // The store refuses the first page: the builder's error, by its name.
+    let (_dir, db) = empty();
+    put(&db, &[], b"only", Element::new_item(vec![7; 40]));
+    let stopped = feed(&db, version, &mut Full, BulkParams::DEFAULT, 90).expect_err("no page");
+    assert!(matches!(stopped, FeedError::Make(_)), "{stopped}");
+    assert_eq!(
+        stopped.to_string(),
+        "the builder: the page store: no page number is left"
+    );
+
+    // A grove of trees in trees, one deeper than the walk goes: the
+    // source's, by its name, from the feed and from the walk alone.
+    let deep = on_a_big_stack(|| {
+        let (_dir, db) = empty();
+        let mut path: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..=256 {
+            put(&db, &path, b"t", Element::empty_tree());
+            path.push(b"t".to_vec());
+        }
+        let mut store = MemStore::new();
+        let fed = feed(&db, version, &mut store, BulkParams::DEFAULT, 90);
+        let walked = walk_only(&db, version);
+        [fed.expect_err("too deep"), walked.expect_err("too deep")]
+            .map(|stopped| (matches!(stopped, FeedError::Source(_)), stopped.to_string()))
+    });
+    for (of_the_source, stopped) in deep {
+        assert!(of_the_source, "{stopped}");
+        assert_eq!(stopped, "the source: the grove is more than 256 trees deep");
+    }
 }
