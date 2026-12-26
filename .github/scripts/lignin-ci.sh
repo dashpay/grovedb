@@ -11,11 +11,18 @@
 #                                    instances, in one line, and
 #                                    LIGNIN_IO_URING set to it for the tests
 #                                    of the later steps of a job
-#   lignin-ci.sh test [ARGS]         `rings`, then the tests of every LigninDB
+#   lignin-ci.sh test [--part K/2] [ARGS]
+#                                    `rings`, then the tests of every LigninDB
 #                                    crate on this machine (ARGS follow
 #                                    `cargo test`), then those of Merk's node
 #                                    store on LigninDB and of GroveDB's
-#                                    LigninDB engine
+#                                    LigninDB engine; with --part 1/2 or 2/2
+#                                    one of two parts of them, which together
+#                                    are all of them: part 2 the integration
+#                                    tests of lignin-testkit, part 1 the rest
+#   lignin-ci.sh test-parts          the check that the two parts of `test`
+#                                    list each test `test` lists once, and
+#                                    no other
 #   lignin-ci.sh features            the feature sets that must build apart:
 #                                    GroveDB with no engine and on each engine
 #                                    alone, Merk on each engine alone, the
@@ -123,6 +130,15 @@ listed() {
     lines=$("$@") || fail "$* failed"
     [ -n "$lines" ] || fail "$* lists nothing"
     echo "$lines"
+}
+
+# The targets of kind $1 (bin, test, example, bench) of the LigninDB crates,
+# or of those of them for which the jq condition $3 holds, whose `test` flag
+# is $2 (true: `cargo test` tests them), by name, one a line.
+targets_of() {
+    cargo metadata --no-deps --format-version 1 |
+        jq -r ".packages[] | select((.name | startswith(\"lignin\")) and (${3:-true})) | .targets[] | select((.kind | index(\"$1\")) and .test == $2) | .name" |
+        sort -u
 }
 
 # `-p CRATE` for each LigninDB crate but those named, into the array packages.
@@ -274,6 +290,138 @@ rings() {
     fi
 }
 
+# The targets of part $1 of `test`, as `cargo test` selects them, into the
+# array part_args. Part 2 is the integration tests of lignin-testkit, by name:
+# every integration test of a LigninDB crate whose name is that of one of
+# them. Part 1 is every other target that `cargo test` runs: the libraries'
+# unit tests, and by name the binaries, the other integration tests, the
+# examples and the benches that `cargo test` tests (`test = true`; a target
+# named to cargo is tested whatever its flag says); the doc tests run apart.
+# A target added later is in part 2 when it is an integration test of the
+# test kit and in part 1 when it is anything else. The runs of Merk's node
+# store and of GroveDB's engine are part 1's.
+part_targets() {
+    local kit kind name
+    kit=$(listed targets_of test true '.name == "lignin-testkit"')
+    part_args=()
+    if [ "$1" = 2 ]; then
+        for name in $kit; do
+            part_args+=(--test "$name")
+        done
+        return
+    fi
+    part_args=(--lib)
+    for kind in bin test example bench; do
+        for name in $(targets_of "$kind" true); do
+            [ "$kind" = test ] && grep -qxF "$name" <<<"$kit" && continue
+            part_args+=("--$kind" "$name")
+        done
+    done
+}
+
+# `cargo test` with the arguments after $1. With $1 `list`, what it would run
+# instead, one test a line after the executable it is in and a tab: the file
+# name of the executable, or `doc-tests CRATE`.
+cargo_test() {
+    local mode=$1 out
+    shift
+    if [ "$mode" = run ]; then
+        say "cargo test $* (open files: $(ulimit -n))"
+        cargo test "$@"
+        return
+    fi
+    out=$(CARGO_TERM_COLOR=never cargo test "$@" -- --list --format terse 2>&1) || {
+        printf '%s\n' "$out" >&2
+        fail "cargo test $* -- --list failed"
+    }
+    awk '
+        /^ +Running / { n = split($NF, part, "/"); executable = part[n]; sub(/\)$/, "", executable); next }
+        /^ +Doc-tests / { executable = "doc-tests " $2; next }
+        executable != "" && /: test$/ { sub(/: test$/, ""); print executable "\t" $0 }
+    ' <<<"$out"
+}
+
+# `cargo test` builds the examples it does not test (`test = false`) to see
+# that they compile: in the test profile, without cfg(test). So does part 1,
+# where no ARGS are given: ARGS are those of `cargo test`, which `cargo build`
+# does not take. A build that fails sets status.
+untested_examples() {
+    local names name examples=()
+    names=$(targets_of example false)
+    [ -n "$names" ] || return 0
+    if [ $# -gt 0 ]; then
+        say "the examples are not built: ARGS are given, and they are those of cargo test"
+        return 0
+    fi
+    for name in $names; do
+        examples+=(--example "$name")
+    done
+    say "cargo build --profile test ${packages[*]} --all-features ${examples[*]}"
+    cargo build --profile test "${packages[@]}" --all-features "${examples[@]}" || status=$?
+}
+
+# The crates' tests of part $2 of `test` (all of them where $2 is empty), run
+# with the arguments after $2, or with $1 `list` listed. A run that fails sets
+# status.
+crate_tests() {
+    local mode=$1 part=$2
+    shift 2
+    local crates=("${packages[@]}" --all-features --no-fail-fast)
+    case "$part" in
+    "") cargo_test "$mode" "${crates[@]}" "$@" || status=$? ;;
+    1)
+        part_targets 1
+        cargo_test "$mode" "${crates[@]}" "${part_args[@]}" "$@" || status=$?
+        cargo_test "$mode" "${crates[@]}" --doc "$@" || status=$?
+        if [ "$mode" = run ]; then
+            untested_examples "$@"
+        fi
+        ;;
+    2)
+        part_targets 2
+        cargo_test "$mode" "${crates[@]}" "${part_args[@]}" "$@" || status=$?
+        ;;
+    esac
+}
+
+# Merk's node store on LigninDB and GroveDB's LigninDB engine are LigninDB
+# code in grovedb-merk and in grovedb, each behind the feature lignin_storage
+# of its crate. They run whether or not the crates passed, or with $1 `list`
+# are listed. A run that fails sets status.
+beside_tests() {
+    local mode=$1 package filter found
+    while read -r package filter; do
+        beside=(-p "$package" --features lignin_storage --lib "$filter")
+        if [ "$mode" = list ]; then
+            cargo_test list "${beside[@]}"
+            continue
+        fi
+        say "cargo test ${beside[*]}"
+        if ! found=$(cargo test "${beside[@]}" -- --list); then
+            printf 'lignin-ci: the tests of %s with lignin_storage do not build\n' "$package" >&2
+            status=1
+        elif grep -q ': test$' <<<"$found"; then
+            cargo test "${beside[@]}" || status=$?
+        else
+            printf 'lignin-ci: no test of %s matches %s\n' "$package" "$filter" >&2
+            status=1
+        fi
+    done <<'BESIDE'
+grovedb-merk store::lignin
+grovedb engine::lignin
+BESIDE
+}
+
+# Part $2 of `test` (all of it where $2 is empty), run with the arguments
+# after $2 for the crates, or with $1 `list` listed: what `test` runs and what
+# `test-parts` checks.
+part_of_test() {
+    local mode=$1 part=$2
+    shift 2
+    crate_tests "$mode" "$part" "$@"
+    [ "$part" = 2 ] || beside_tests "$mode"
+}
+
 case "${1:-}" in
 crates)
     listed crates
@@ -297,32 +445,42 @@ machine)
 
 test)
     shift
+    part=
+    if [ "${1:-}" = --part ]; then
+        case "${2:-}" in
+        1/2) part=1 ;;
+        2/2) part=2 ;;
+        *) fail "usage: lignin-ci.sh test [--part 1/2|2/2] [ARGS]" ;;
+        esac
+        shift 2
+    fi
     package_args
     raise_open_files
     rings
-    say "cargo test ${packages[*]} --all-features $* (open files: $(ulimit -n))"
     status=0
-    cargo test "${packages[@]}" --all-features --no-fail-fast "$@" || status=$?
-    # Merk's node store on LigninDB and GroveDB's LigninDB engine are
-    # LigninDB code in grovedb-merk and in grovedb, each behind the feature
-    # lignin_storage of its crate. They run whether or not the crates passed.
-    while read -r package filter; do
-        beside=(-p "$package" --features lignin_storage --lib "$filter")
-        say "cargo test ${beside[*]}"
-        if ! found=$(cargo test "${beside[@]}" -- --list); then
-            printf 'lignin-ci: the tests of %s with lignin_storage do not build\n' "$package" >&2
-            status=1
-        elif grep -q ': test$' <<<"$found"; then
-            cargo test "${beside[@]}" || status=$?
-        else
-            printf 'lignin-ci: no test of %s matches %s\n' "$package" "$filter" >&2
-            status=1
-        fi
-    done <<'BESIDE'
-grovedb-merk store::lignin
-grovedb engine::lignin
-BESIDE
+    part_of_test run "$part" "$@"
     exit "$status"
+    ;;
+
+test-parts)
+    [ $# -eq 1 ] || fail "usage: lignin-ci.sh test-parts"
+    package_args
+    say "the tests of test, and of each of its two parts"
+    all=$(part_of_test list "") || fail "the tests of test cannot be listed"
+    one=$(part_of_test list 1) || fail "the tests of part 1 cannot be listed"
+    two=$(part_of_test list 2) || fail "the tests of part 2 cannot be listed"
+    [ -n "$all" ] && [ -n "$one" ] && [ -n "$two" ] || fail "a list of tests is empty"
+    twice=$(printf '%s\n' "$all" | sort | uniq -d)
+    [ -z "$twice" ] || fail "test lists a test twice by its executable and name, so the parts cannot be held to it:"$'\n'"$twice"
+    twice=$(printf '%s\n%s\n' "$one" "$two" | sort | uniq -d)
+    [ -z "$twice" ] || fail "tests in both parts, or twice in one:"$'\n'"$twice"
+    left=$(comm -23 <(printf '%s\n' "$all" | sort) <(printf '%s\n%s\n' "$one" "$two" | sort))
+    [ -z "$left" ] || fail "tests of test in neither part:"$'\n'"$left"
+    more=$(comm -13 <(printf '%s\n' "$all" | sort) <(printf '%s\n%s\n' "$one" "$two" | sort))
+    [ -z "$more" ] || fail "tests of a part that test does not list:"$'\n'"$more"
+    count() { printf '%s\n' "$1" | wc -l | tr -d ' '; }
+    executables() { printf '%s\n' "$1" | cut -f1 | sort -u | wc -l | tr -d ' '; }
+    say "test lists $(count "$all") tests in $(executables "$all") executables; part 1 $(count "$one") in $(executables "$one"), part 2 $(count "$two") in $(executables "$two"): each in one part, none left out"
     ;;
 
 features)
