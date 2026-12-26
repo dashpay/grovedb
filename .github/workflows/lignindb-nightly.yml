@@ -99,6 +99,13 @@ jobs:
         run: >
           .github/scripts/lignin-ci.sh crash --jobs 4 --quiet
           ${{ github.event_name == 'pull_request' && '--runs 4' || format('--points 5000000 --seed {0}', github.run_id) }}
+      # The page store of the new design (`lignin_store::v2`), by the same
+      # binary: the rules of it that the campaign has to find taken out one
+      # by one, then a million distinct crash states from the night's seeds.
+      - name: Crash of the page store of the new design
+        run: >
+          .github/scripts/lignin-ci.sh crash-v2 --jobs 4 --quiet
+          ${{ github.event_name == 'pull_request' && '--runs 4' || format('--points 1000000 --seed {0}', github.run_id) }}
 
   # GroveDB on the LigninDB engine crashed at every write boundary of random
   # workloads, with the three threads of each database at work (VER-04):
