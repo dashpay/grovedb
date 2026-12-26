@@ -445,6 +445,133 @@ mod tests {
     }
 
     #[test]
+    fn flush_checks_all_paths_before_writing_and_stops_at_first_tombstone_error() {
+        use crate::tests::faultable_reads::with_one_failed_parent_read;
+
+        let version = GroveVersion::latest();
+        let db = make_test_grovedb(version);
+        for key in [b"a", b"b", b"c", b"d"] {
+            seed_flat_tree(&db, key, 1, version);
+            drop_flat_and_leave_pending(&db, &[TEST_LEAF], key, version);
+        }
+        let records = db.db.pending_prefix_drop_records().expect("records");
+        let [first, middle, later, last] = records.as_slice() else {
+            panic!("expected four records");
+        };
+        let write_record = |value: Vec<u8>| {
+            let tx = db.start_transaction();
+            db.db
+                .get_immediate_storage_context_by_subtree_prefix(
+                    *pending_prefix_drops_namespace(),
+                    &tx,
+                )
+                .unwrap()
+                .put_meta(middle.primary_prefix, &value, None)
+                .unwrap()
+                .expect("write record");
+            db.commit_transaction(tx).unwrap().expect("commit");
+        };
+        let mut broken = middle.clone();
+        broken.doomed_prefixes.push([0xff; 32]);
+        write_record(broken.encode().unwrap());
+
+        let (result, checked_last) =
+            with_one_failed_parent_read(TEST_LEAF, 3, || db.flush_pending_prefix_drops(version));
+        assert!(checked_last);
+        assert!(matches!(
+            result,
+            Err(Error::StorageError(grovedb_storage::Error::StorageError(message)))
+                if message == "delete_prefix_ranges: refusing to range-delete the all-0xFF prefix"
+        ));
+        assert!(!record_exists(&db, first.primary_prefix));
+        assert_eq!(data_namespace_key_count(&db, first.primary_prefix), 0);
+        assert!(record_exists(&db, middle.primary_prefix));
+        assert_eq!(data_namespace_key_count(&db, middle.primary_prefix), 0);
+        assert!(record_exists(&db, later.primary_prefix));
+        assert_eq!(data_namespace_key_count(&db, later.primary_prefix), 1);
+        assert!(record_exists(&db, last.primary_prefix));
+        assert_eq!(data_namespace_key_count(&db, last.primary_prefix), 1);
+
+        write_record(middle.encode().unwrap());
+        assert_eq!(
+            db.flush_pending_prefix_drops(version)
+                .unwrap()
+                .reclaimed_records,
+            3
+        );
+        assert_eq!(
+            db.flush_pending_prefix_drops(version).unwrap(),
+            PendingPrefixDropsReport::default()
+        );
+    }
+
+    #[test]
+    fn flush_reports_the_first_failed_check_in_prefix_order() {
+        use crate::tests::faultable_reads::with_failed_parent_read;
+        use grovedb_visualize::DebugByteVectors;
+
+        let version = GroveVersion::latest();
+        let db = make_test_grovedb(version);
+        for key in [b"a", b"b"] {
+            seed_flat_tree(&db, key, 1, version);
+            drop_flat_and_leave_pending(&db, &[TEST_LEAF], key, version);
+        }
+        let records = db.db.pending_prefix_drop_records().unwrap();
+        let first = &records[0].path;
+        let report = with_failed_parent_read(TEST_LEAF, || {
+            db.flush_pending_prefix_drops(version).unwrap()
+        });
+        assert_eq!(report.unresolved_records, 2);
+        assert!(report.first_unresolved_error.unwrap().starts_with(&format!(
+            "dropped path {:?}: ",
+            DebugByteVectors(first.clone())
+        )));
+        assert_eq!(db.db.pending_prefix_drop_records().unwrap(), records);
+        assert_eq!(
+            db.flush_pending_prefix_drops(version)
+                .unwrap()
+                .reclaimed_records,
+            2
+        );
+    }
+
+    #[test]
+    fn flush_reclaims_a_child_and_its_parent_in_either_prefix_order() {
+        let version = GroveVersion::latest();
+        let db = make_test_grovedb(version);
+        for parent_first in [true, false] {
+            let parent = (0u32..)
+                .map(u32::to_be_bytes)
+                .find(|key| {
+                    (prefix_of(&[TEST_LEAF, key]) < prefix_of(&[TEST_LEAF, key, b"child"]))
+                        == parent_first
+                })
+                .unwrap();
+            seed_flat_tree(&db, &parent, 1, version);
+            seed_flat_tree_at(&db, &[TEST_LEAF, &parent], b"child", 1, version);
+            drop_flat_and_leave_pending(&db, &[TEST_LEAF, &parent], b"child", version);
+            drop_flat_and_leave_pending(&db, &[TEST_LEAF], &parent, version);
+            let root = db.root_hash(None, version).unwrap().unwrap();
+            assert_eq!(
+                db.flush_pending_prefix_drops(version).unwrap(),
+                PendingPrefixDropsReport {
+                    reclaimed_records: 2,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(db.root_hash(None, version).unwrap().unwrap(), root);
+            assert_eq!(
+                data_namespace_key_count(&db, prefix_of(&[TEST_LEAF, &parent])),
+                0
+            );
+            assert_eq!(
+                data_namespace_key_count(&db, prefix_of(&[TEST_LEAF, &parent, b"child"])),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn flush_skips_a_recreated_path_and_leaks_instead_of_destroying() {
         let grove_version = GroveVersion::latest();
         let db = make_test_grovedb(grove_version);

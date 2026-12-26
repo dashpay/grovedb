@@ -389,6 +389,11 @@ impl GroveDb {
     /// here (and roll back with it), so a drop can never be reclaimed
     /// before it is durably committed.
     ///
+    /// Run the drain on the single writer, serialized with other writes
+    /// and drains. It checks paths against committed state before issuing
+    /// any range deletes. Re-creating a path between its check and its
+    /// tombstone would put the new data at risk.
+    ///
     /// Each record is handled on its own. A record whose liveness check
     /// fails without an answer is counted in
     /// [`PendingPrefixDropsReport::unresolved_records`] and left in place
@@ -407,30 +412,30 @@ impl GroveDb {
         grove_version: &GroveVersion,
     ) -> Result<PendingPrefixDropsReport, Error> {
         let mut report = PendingPrefixDropsReport::default();
-        for record in self.db.pending_prefix_drop_records()? {
-            // Liveness guard: never tombstone a prefix whose path resolves
-            // to a live element (the dropped path was re-created — a caller
-            // contract violation; leak instead of destroying live data).
+        let mut records = self.db.pending_prefix_drop_records()?;
+        // Each range delete invalidates RocksDB's cached tombstone list.
+        // Finish the reads first so they don't repeatedly rebuild it.
+        records.retain_mut(|record| {
             match self.dropped_path_is_live(&record.path, grove_version) {
+                Ok(false) => return true,
                 Ok(true) => report.skipped_live += 1,
-                Ok(false) => {
-                    self.db.delete_prefix_ranges(&record.doomed_prefixes)?;
-                    self.db
-                        .remove_pending_prefix_drop_record(&record.primary_prefix)?;
-                    report.reclaimed_records += 1;
-                }
-                // The check gave no answer: nothing is tombstoned and the
-                // record stays for the next pass.
                 Err(e) => {
                     report.unresolved_records += 1;
                     if report.first_unresolved_error.is_none() {
                         report.first_unresolved_error = Some(format!(
                             "dropped path {:?}: {e}",
-                            DebugByteVectors(record.path)
+                            DebugByteVectors(std::mem::take(&mut record.path))
                         ));
                     }
                 }
             }
+            false
+        });
+        for record in records {
+            self.db.delete_prefix_ranges(&record.doomed_prefixes)?;
+            self.db
+                .remove_pending_prefix_drop_record(&record.primary_prefix)?;
+            report.reclaimed_records += 1;
         }
         Ok(report)
     }
