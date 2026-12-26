@@ -1319,6 +1319,9 @@ impl QueryItem {
 
     /// Returns `true` if this query item overlaps with `other` in any way.
     pub fn collides_with(&self, other: &Self) -> bool {
+        if let (Self::Key(ours), Self::Key(theirs)) = (self, other) {
+            return ours == theirs;
+        }
         self.intersect(other).in_both.is_some()
     }
 }
@@ -1331,13 +1334,15 @@ impl PartialEq<&[u8]> for QueryItem {
 
 impl Ord for QueryItem {
     fn cmp(&self, other: &Self) -> Ordering {
+        if let (Self::Key(ours), Self::Key(theirs)) = (self, other) {
+            return ours.cmp(theirs);
+        }
         let self_as_range_set = self.to_range_set();
         let other_as_range_set = other.to_range_set();
 
-        let compare_start = self_as_range_set.start.cmp(&other_as_range_set.start);
-
         // if start is equal then use the size of the set to compare
         // the smaller set is considered less
+        let compare_start = self_as_range_set.start.cmp(&other_as_range_set.start);
         if compare_start == Ordering::Equal {
             self_as_range_set.end.cmp(&other_as_range_set.end)
         } else {

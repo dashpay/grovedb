@@ -37,6 +37,40 @@ impl SubqueryBranch {
         }
     }
 
+    fn merge_owned(mut self, other: Self) -> Self {
+        let merge_bodies =
+            |ours: Option<Box<Query>>, theirs: Option<Box<Query>>| match (ours, theirs) {
+                (Some(mut ours), Some(theirs)) => {
+                    ours.merge_with_unchecked(*theirs);
+                    Some(ours)
+                }
+                (ours, theirs) => ours.or(theirs),
+            };
+
+        match (&self.subquery_path, &other.subquery_path) {
+            (ours, theirs) if ours == theirs => {
+                self.subquery = merge_bodies(self.subquery.take(), other.subquery);
+                self
+            }
+            (None, Some(their_path)) if !their_path.is_empty() => {
+                let mut body = self.subquery.take().unwrap_or_default();
+                let top_key = their_path[0].clone();
+                let rest = (their_path.len() > 1).then(|| their_path[1..].to_vec());
+                body.insert_key(top_key.clone());
+                body.merge_conditional_boxed_subquery_unchecked(
+                    QueryItem::Key(top_key),
+                    SubqueryBranch {
+                        subquery_path: rest,
+                        subquery: other.subquery,
+                    },
+                );
+                self.subquery = Some(body);
+                self
+            }
+            _ => self.merge_unchecked(&other),
+        }
+    }
+
     /// Whether either side of a branch merge carries a read mode
     /// anywhere in its subquery. Branch merges combine subqueries by
     /// field, which cannot express "both of these are axis reads" — so
@@ -989,6 +1023,22 @@ impl Query {
         query_item_merging_in: QueryItem,
         subquery_branch_merging_in: SubqueryBranch,
     ) -> IndexMap<QueryItem, SubqueryBranch> {
+        let mut conditional_subquery_branches = conditional_subquery_branches;
+        if let Some(branches) = conditional_subquery_branches.as_mut() {
+            let can_merge_in_place = matches!(query_item_merging_in, QueryItem::Key(_))
+                && branches.keys().all(|item| {
+                    item == &query_item_merging_in || !item.collides_with(&query_item_merging_in)
+                });
+            if can_merge_in_place {
+                if let Some(branch) = branches.get_mut(&query_item_merging_in) {
+                    *branch = std::mem::take(branch).merge_owned(subquery_branch_merging_in);
+                } else {
+                    branches.insert(query_item_merging_in, subquery_branch_merging_in);
+                }
+                return conditional_subquery_branches.unwrap_or_default();
+            }
+        }
+
         let mut merged_items: IndexMap<QueryItem, SubqueryBranch> = IndexMap::new();
         // first we need to check if there are already conditional subquery branches
         // because if there are none then we just assign the new conditional subquery
@@ -1128,6 +1178,139 @@ impl Query {
 mod tests {
     use super::*;
     use crate::Query;
+
+    fn reference_merge_conditional(
+        conditional_subquery_branches: Option<IndexMap<QueryItem, SubqueryBranch>>,
+        query_item_merging_in: QueryItem,
+        subquery_branch_merging_in: SubqueryBranch,
+    ) -> IndexMap<QueryItem, SubqueryBranch> {
+        let mut merged_items = IndexMap::new();
+        if let Some(conditional_subquery_branches) = conditional_subquery_branches {
+            let mut pending = vec![query_item_merging_in];
+            for (original_query_item, subquery_branch) in conditional_subquery_branches {
+                let mut next = vec![];
+                let mut hit = false;
+                for pending_item in pending {
+                    let intersection = original_query_item.intersect(&pending_item);
+                    if let Some(in_both) = intersection.in_both {
+                        hit = true;
+                        merged_items.insert(
+                            in_both,
+                            subquery_branch.merge_unchecked(&subquery_branch_merging_in),
+                        );
+                        if let Some(item) = intersection.ours_left {
+                            merged_items.insert(item, subquery_branch.clone());
+                        }
+                        if let Some(item) = intersection.ours_right {
+                            merged_items.insert(item, subquery_branch.clone());
+                        }
+                        if let Some(item) = intersection.theirs_left {
+                            next.push(item);
+                        }
+                        if let Some(item) = intersection.theirs_right {
+                            next.push(item);
+                        }
+                    } else {
+                        next.push(pending_item);
+                    }
+                }
+                if !hit {
+                    merged_items.insert(original_query_item, subquery_branch.clone());
+                }
+                pending = next;
+            }
+            for item in pending {
+                merged_items.insert(item, subquery_branch_merging_in.clone());
+            }
+        } else {
+            merged_items.insert(query_item_merging_in, subquery_branch_merging_in);
+        }
+        merged_items
+    }
+
+    #[derive(Clone, Copy)]
+    struct MergeTestRng(u64);
+
+    impl MergeTestRng {
+        fn next(&mut self, upper: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            self.0 % upper
+        }
+
+        fn key(&mut self) -> Vec<u8> {
+            vec![self.next(5) as u8]
+        }
+
+        fn item(&mut self) -> QueryItem {
+            let left = self.key();
+            let right = self.key();
+            let (start, end) = if left <= right {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            match self.next(10) {
+                0..=2 => QueryItem::Key(self.key()),
+                3 => QueryItem::Range(start..end),
+                4 => QueryItem::RangeInclusive(start..=end),
+                5 => QueryItem::RangeFull(..),
+                6 => QueryItem::RangeFrom(start..),
+                7 => QueryItem::RangeToInclusive(..=end),
+                8 => QueryItem::RangeAfterTo(start..end),
+                _ => QueryItem::RangeAfterToInclusive(start..=end),
+            }
+        }
+
+        fn branch(&mut self) -> SubqueryBranch {
+            let subquery = if self.next(4) == 0 {
+                None
+            } else {
+                let mut query = Query::new();
+                query.insert_key(self.key());
+                if self.next(3) == 0 {
+                    query.insert_key(self.key());
+                }
+                Some(Box::new(query))
+            };
+            let subquery_path = match self.next(4) {
+                0 => None,
+                1 => Some(vec![]),
+                _ => Some(vec![self.key(), self.key()]),
+            };
+            SubqueryBranch {
+                subquery_path,
+                subquery,
+            }
+        }
+    }
+
+    #[test]
+    fn optimized_conditional_merges_match_the_previous_algorithm() {
+        let mut rng = MergeTestRng(0xD1B5_4A32_9C7E_6F11);
+        for _ in 0..2_000 {
+            let branches = if rng.next(5) == 0 {
+                None
+            } else {
+                let mut branches = IndexMap::new();
+                for _ in 0..rng.next(6) {
+                    branches.insert(rng.item(), rng.branch());
+                }
+                Some(branches)
+            };
+            let item = rng.item();
+            let branch = rng.branch();
+            let expected =
+                reference_merge_conditional(branches.clone(), item.clone(), branch.clone());
+            let actual =
+                Query::merge_conditional_subquery_branches_with_new_at_query_item_unchecked(
+                    branches, item, branch,
+                );
+            assert_eq!(actual, expected);
+        }
+    }
 
     /// Demonstrates that merging a query with a subquery_path into one without
     /// must preserve the original (self) subquery in the conditional branch,

@@ -23,6 +23,17 @@ impl Query {
     /// a non-inclusive bound equal to the key, the bound will be changed to be
     /// inclusive.
     pub fn insert_keys(&mut self, keys: Vec<Vec<u8>>) {
+        let only_sorted_keys = self.items.iter().all(QueryItem::is_key)
+            && self
+                .items
+                .windows(2)
+                .all(|pair| pair[0].cmp(&pair[1]).is_lt());
+        if only_sorted_keys {
+            self.items.extend(keys.into_iter().map(QueryItem::Key));
+            self.items.sort();
+            self.items.dedup();
+            return;
+        }
         for key in keys {
             let key = QueryItem::Key(key);
             self.insert_item(key);
@@ -149,27 +160,35 @@ impl Query {
     pub fn insert_item(&mut self, mut item: QueryItem) {
         let item_is_aggregate = item.is_aggregate();
 
-        self.items = self
-            .items
-            .iter()
-            .filter_map(|our_item| {
-                if our_item == &item {
-                    // Exact structural duplicate (key, range, or aggregate):
-                    // drop the existing copy, `item` replaces it below.
-                    None
-                } else if item_is_aggregate || our_item.is_aggregate() {
-                    // Aggregate wrappers are not mergeable with anything —
-                    // keep both items so the semantic conflict surfaces as a
-                    // validation error instead of a silent wrapper drop.
-                    Some(our_item.clone())
-                } else if our_item.collides_with(&item) {
-                    item.merge_assign(our_item);
-                    None
-                } else {
-                    Some(our_item.clone()) // todo: manage this without a clone
-                }
-            })
-            .collect();
+        if !item_is_aggregate
+            && self
+                .items
+                .iter()
+                .all(|our_item| our_item.is_aggregate() || !our_item.collides_with(&item))
+            && self.items.windows(2).all(|pair| pair[0] <= pair[1])
+        {
+            let pos = self.items.binary_search(&item).unwrap_or_else(|e| e);
+            self.items.insert(pos, item);
+            return;
+        }
+
+        self.items.retain(|our_item| {
+            if our_item == &item {
+                // Exact structural duplicate (key, range, or aggregate):
+                // drop the existing copy, `item` replaces it below.
+                false
+            } else if item_is_aggregate || our_item.is_aggregate() {
+                // Aggregate wrappers are not mergeable with anything —
+                // keep both items so the semantic conflict surfaces as a
+                // validation error instead of a silent wrapper drop.
+                true
+            } else if our_item.collides_with(&item) {
+                item.merge_assign(our_item);
+                false
+            } else {
+                true
+            }
+        });
 
         // Insert item at the correct sorted position.
         // `QueryItem::cmp` compares by covered range, so an aggregate item
@@ -194,6 +213,103 @@ mod tests {
     use assert_matches::assert_matches;
 
     use super::*;
+
+    fn reference_insert(items: &mut Vec<QueryItem>, mut item: QueryItem) {
+        let item_is_aggregate = item.is_aggregate();
+        *items = items
+            .iter()
+            .filter_map(|our_item| {
+                if our_item == &item {
+                    None
+                } else if item_is_aggregate || our_item.is_aggregate() {
+                    Some(our_item.clone())
+                } else if our_item.intersect(&item).in_both.is_some() {
+                    item.merge_assign(our_item);
+                    None
+                } else {
+                    Some(our_item.clone())
+                }
+            })
+            .collect();
+        let pos = items.binary_search(&item).unwrap_or_else(|e| e);
+        items.insert(pos, item);
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next(&mut self, upper: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            self.0 % upper
+        }
+
+        fn key(&mut self) -> Vec<u8> {
+            let mut key = vec![self.next(5) as u8];
+            if self.next(3) == 0 {
+                key.push(self.next(3) as u8);
+            }
+            key
+        }
+
+        fn item(&mut self) -> QueryItem {
+            let left = self.key();
+            let right = self.key();
+            let (start, end) = if left <= right {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            match self.next(15) {
+                0..=2 => QueryItem::Key(self.key()),
+                3 => QueryItem::Range(start..end),
+                4 => QueryItem::RangeInclusive(start..=end),
+                5 => QueryItem::RangeFull(..),
+                6 => QueryItem::RangeFrom(start..),
+                7 => QueryItem::RangeTo(..end),
+                8 => QueryItem::RangeToInclusive(..=end),
+                9 => QueryItem::RangeAfter(start..),
+                10 => QueryItem::RangeAfterTo(start..end),
+                11 => QueryItem::RangeAfterToInclusive(start..=end),
+                12 => QueryItem::AggregateCountOnRange(Box::new(QueryItem::Range(start..end))),
+                13 => {
+                    QueryItem::AggregateSumOnRange(Box::new(QueryItem::RangeInclusive(start..=end)))
+                }
+                _ => {
+                    QueryItem::AggregateCountAndSumOnRange(Box::new(QueryItem::RangeFrom(start..)))
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optimized_inserts_match_the_previous_algorithm() {
+        let mut rng = TestRng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..2_000 {
+            let initial = (0..rng.next(8)).map(|_| rng.item()).collect::<Vec<_>>();
+            let mut query = Query::new();
+            query.items = initial.clone();
+            let mut expected = initial;
+
+            for _ in 0..20 {
+                if rng.next(4) == 0 {
+                    let keys = (0..rng.next(6)).map(|_| rng.key()).collect::<Vec<_>>();
+                    for key in keys.iter().cloned() {
+                        reference_insert(&mut expected, QueryItem::Key(key));
+                    }
+                    query.insert_keys(keys);
+                } else {
+                    let item = rng.item();
+                    reference_insert(&mut expected, item.clone());
+                    query.insert_item(item);
+                }
+                assert_eq!(query.items, expected);
+            }
+        }
+    }
 
     mod insert_item {
         use super::*;
