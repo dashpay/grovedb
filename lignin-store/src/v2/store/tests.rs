@@ -599,7 +599,7 @@ fn a_store_whose_manifest_was_taken_away_is_not_made_again() {
         Err(Error::NoStore)
     ));
     match Store::make(Arc::new(vfs.clone()), &dir(), Options::default()) {
-        Err(Error::NotAMaking { name }) => assert_eq!(name, "journal/00000001.jnl"),
+        Err(Error::NotAMaking { name }) => assert_eq!(name, "journal/00000002.jnl"),
         other => panic!("{other:?}"),
     }
     assert_eq!(fingerprint(&vfs), before, "byte for byte as it was");

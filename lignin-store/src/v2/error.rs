@@ -317,6 +317,15 @@ pub enum Refusal {
     Counter,
     /// The epochs are used up.
     Epoch,
+    /// The group of a commit adopts other pages than the load that was
+    /// given with it wrote, or adopts pages and no load was given.
+    Adopted,
+    /// A load into a store that is open was given a page of the flat
+    /// tree: its pages are written by a write-back.
+    FlatInLoad {
+        /// The page.
+        page: PageNumber,
+    },
 }
 
 impl fmt::Display for Refusal {
@@ -360,6 +369,16 @@ impl fmt::Display for Refusal {
             ),
             Self::Counter => write!(f, "the identity counter of the write-back went back"),
             Self::Epoch => write!(f, "no epoch is left"),
+            Self::Adopted => write!(
+                f,
+                "the group adopts other pages than the load that was given with it wrote"
+            ),
+            Self::FlatInLoad { page } => {
+                write!(
+                    f,
+                    "page {page} is a page of the flat tree, which no load writes"
+                )
+            }
         }
     }
 }
@@ -579,6 +598,14 @@ mod tests {
                 "the identity counter of the write-back went back",
             ),
             (Refusal::Epoch, "no epoch is left"),
+            (
+                Refusal::Adopted,
+                "the group adopts other pages than the load that was given with it wrote",
+            ),
+            (
+                Refusal::FlatInLoad { page: page(4) },
+                "page 4 is a page of the flat tree, which no load writes",
+            ),
         ];
         for (refusal, text) in refusals {
             let line = refusal.to_string();

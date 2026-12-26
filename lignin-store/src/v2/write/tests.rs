@@ -1,0 +1,634 @@
+//! Commits, loads and the sync of the log, and what an open finds of
+//! them, after a clean end, a failure and a crash.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use lignin_format::{
+    header::write_record,
+    v2::{
+        flat::FlatLeafBuilder, log::GroupWriter, long_page, Adopted, Counter, EntryValue, Identity,
+        LongPage, PageNumber, Place,
+    },
+    CommitVersion,
+};
+use lignin_io::{
+    sim::{CrashPoint, Fault, FaultRule, OpKind, SimConfig},
+    Create, OpenMode, SimVfs, Vfs,
+};
+
+use crate::v2::{
+    error::{Error, Refusal},
+    files::{numbered_name, LOG_DIR},
+    make::First,
+    rules::{Rule, Rules},
+    seam::{Load, Pages, Places},
+    store::{Options, Store},
+    write::{LoadSession, Loaded},
+};
+
+/// The version a store of these tests is made at, and its counter.
+const MADE_AT: u64 = 41;
+const COUNTER: u64 = 9_000;
+/// The pages a store of these tests is made with.
+const PAGES: u32 = 12;
+
+fn sim(seed: u64) -> SimVfs {
+    SimVfs::new(SimConfig::new(seed))
+}
+
+fn dir() -> PathBuf {
+    PathBuf::from("/db")
+}
+
+fn version(raw: u64) -> CommitVersion {
+    CommitVersion::new(raw).expect("a version")
+}
+
+fn page(number: u32) -> PageNumber {
+    PageNumber::new(number).expect("a page number")
+}
+
+fn payload(number: u32, salt: u8) -> Vec<u8> {
+    (0..200u32)
+        .map(|at| (at.wrapping_mul(number).wrapping_add(u32::from(salt))) as u8)
+        .collect()
+}
+
+/// A store of `PAGES` long pages, made in `vfs`. Its directory's name is
+/// durable.
+fn made(vfs: &SimVfs, options: Options) -> Store {
+    let mut making = Store::make(Arc::new(vfs.clone()), &dir(), options).expect("a making");
+    for _ in 0..PAGES {
+        let number = making.number().expect("a number");
+        let place = making.place().expect("a place");
+        let image = long_page(number, &payload(number.get(), 0), place).expect("a long page");
+        making.write(number, place, &image).expect("a write");
+    }
+    let store = (making.finish(First {
+        covers: version(MADE_AT),
+        counter: Counter::at(Identity::new(COUNTER).expect("an identity")),
+        flat_root: None,
+    }))
+    .expect("a store");
+    vfs.sync_dir(Path::new("/")).expect("a sync");
+    store
+}
+
+fn open(vfs: &SimVfs, options: Options) -> Result<Store, Error> {
+    Store::open(Arc::new(vfs.clone()), &dir(), options)
+}
+
+/// The group of the commit `raw`, which adopts `adopted`.
+fn group(raw: u64, adopted: &[Adopted]) -> Vec<u8> {
+    let counter = Counter::at(Identity::new(COUNTER + raw).expect("an identity"));
+    let mut bytes = Vec::new();
+    let mut writer = GroupWriter::new(version(raw), counter, &mut bytes);
+    for adopted in adopted {
+        writer.adopted(*adopted).expect("an adopted page");
+    }
+    writer.finish().expect("a group");
+    bytes
+}
+
+/// Writes `count` long pages into `load`, with `salt` in their bytes, and
+/// answers what a commit that adopts them names.
+fn fill(load: &mut LoadSession<'_>, count: u32, salt: u8) -> Vec<Adopted> {
+    (0..count)
+        .map(|_| {
+            let number = load.number().expect("a number");
+            let place = load.place().expect("a place");
+            let image = long_page(number, &payload(number.get(), salt), place).expect("a page");
+            load.write(number, place, &image).expect("a write");
+            Adopted {
+                page: number,
+                place,
+            }
+        })
+        .collect()
+}
+
+fn loaded<'s>(store: &'s Store, count: u32, salt: u8) -> (Loaded<'s>, Vec<Adopted>) {
+    let mut load = store.load().expect("a load");
+    let adopted = fill(&mut load, count, salt);
+    (load.finish().expect("a load that ended"), adopted)
+}
+
+/// Holds the pages `numbers` of `store` to the bytes they were written
+/// with.
+fn reads(store: &Store, numbers: &[(u32, u8)]) -> Result<(), String> {
+    let view = store.view();
+    let have: Vec<u32> = view.numbers().map(PageNumber::get).collect();
+    let want: Vec<u32> = numbers.iter().map(|(number, _)| *number).collect();
+    if have != want {
+        return Err(format!("the store has the pages {have:?}, not {want:?}"));
+    }
+    for &(number, salt) in numbers {
+        let pin = view.page(page(number)).map_err(|error| error.to_string())?;
+        let long = LongPage::from_opened(&pin).map_err(|error| error.to_string())?;
+        if long.bytes() != payload(number, salt) {
+            return Err(format!("page {number} holds other bytes than were written"));
+        }
+    }
+    store.verify().map_err(|error| error.to_string())
+}
+
+/// The pages a store of these tests is made with, and `more` behind them.
+fn pages(more: &[(u32, u8)]) -> Vec<(u32, u8)> {
+    (1..=PAGES)
+        .map(|number| (number, 0))
+        .chain(more.iter().copied())
+        .collect()
+}
+
+#[test]
+fn a_commit_is_in_the_log_and_an_open_finds_it() {
+    let vfs = sim(1);
+    let store = made(&vfs, Options::default());
+    assert_eq!(store.versions(), (version(MADE_AT), version(MADE_AT)));
+    for raw in MADE_AT + 1..=MADE_AT + 3 {
+        let committed = store.commit(&group(raw, &[]), None).expect("a commit");
+        assert_eq!(committed.version, version(raw));
+    }
+    // A commit makes nothing durable; the sync of the log does.
+    assert_eq!(store.versions(), (version(MADE_AT + 3), version(MADE_AT)));
+    assert_eq!(store.sync_log().expect("a sync"), version(MADE_AT + 3));
+    assert_eq!(
+        store.versions(),
+        (version(MADE_AT + 3), version(MADE_AT + 3))
+    );
+    // The group of another commit than the next is none.
+    for raw in [MADE_AT + 3, MADE_AT + 5] {
+        assert!(matches!(
+            store.commit(&group(raw, &[]), None),
+            Err(Error::Group(_))
+        ));
+    }
+    drop(store);
+
+    // The open goes on where the log ends, in files of its own, twice.
+    for _ in 0..2 {
+        let store = open(&vfs, Options::default()).expect("the store");
+        assert_eq!(
+            store.versions(),
+            (version(MADE_AT + 3), version(MADE_AT + 3))
+        );
+        assert_eq!(reads(&store, &pages(&[])), Ok(()));
+    }
+    let store = open(&vfs, Options::default()).expect("the store");
+    store
+        .commit(&group(MADE_AT + 4, &[]), None)
+        .expect("a commit");
+    drop(store);
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 4));
+}
+
+#[test]
+fn a_commit_adopts_the_pages_of_its_load_and_an_open_finds_them() {
+    let vfs = sim(2);
+    let store = made(&vfs, Options::default());
+    let before = store.view();
+    let (load, adopted) = loaded(&store, 3, 7);
+    assert_eq!(load.pages(), 3);
+    assert_eq!(
+        adopted
+            .iter()
+            .map(|adopted| adopted.page.get())
+            .collect::<Vec<_>>(),
+        [PAGES + 1, PAGES + 2, PAGES + 3]
+    );
+    // Until the commit the pages are in no state of the table.
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+    let committed = (store.commit(&group(MADE_AT + 1, &adopted), Some(&load))).expect("a commit");
+    assert_eq!(load.pages(), 0);
+    let more = [(PAGES + 1, 7), (PAGES + 2, 7), (PAGES + 3, 7)];
+    assert_eq!(reads(&store, &pages(&more)), Ok(()));
+    assert_eq!(committed.view.numbers().count(), PAGES as usize + 3);
+    // A view that was taken before reads the state it was taken of.
+    assert_eq!(before.numbers().count(), PAGES as usize);
+    // The load is spent: a second commit adopts nothing with it.
+    assert!(matches!(
+        store.commit(&group(MADE_AT + 2, &adopted), Some(&load)),
+        Err(Error::NoSession)
+    ));
+    store.sync_log().expect("a sync");
+    drop(load);
+    drop((before, committed, store));
+
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(reads(&store, &pages(&more)), Ok(()));
+    // The places of the adopted pages are given to no later load.
+    let (_, later) = loaded(&store, 2, 9);
+    let taken: BTreeSet<Place> = adopted.iter().map(|adopted| adopted.place).collect();
+    assert!(later.iter().all(|adopted| !taken.contains(&adopted.place)));
+    assert_eq!(
+        later
+            .iter()
+            .map(|adopted| adopted.page.get())
+            .collect::<Vec<_>>(),
+        [PAGES + 4, PAGES + 5]
+    );
+}
+
+#[test]
+fn a_group_adopts_what_its_load_wrote_and_nothing_else() {
+    let vfs = sim(3);
+    let store = made(&vfs, Options::default());
+    let (load, adopted) = loaded(&store, 3, 1);
+    let refused = |group: &[u8], load: Option<&Loaded<'_>>| match store.commit(group, load) {
+        Err(Error::Refused(Refusal::Adopted)) => {}
+        other => panic!("{other:?}"),
+    };
+    // Pages with no load, a load with no page of it, fewer, and one at
+    // another place.
+    refused(&group(MADE_AT + 1, &adopted), None);
+    refused(&group(MADE_AT + 1, &[]), Some(&load));
+    refused(&group(MADE_AT + 1, &adopted[..2]), Some(&load));
+    let mut moved = adopted.clone();
+    moved[1].place = Place::new(1, 4_000).expect("a place");
+    refused(&group(MADE_AT + 1, &moved), Some(&load));
+    // Nothing was written, and the load is whole: the commit is taken.
+    assert_eq!(store.versions().0, version(MADE_AT));
+    assert_eq!(load.pages(), 3);
+    (store.commit(&group(MADE_AT + 1, &adopted), Some(&load))).expect("a commit");
+    let more = [(PAGES + 1, 1), (PAGES + 2, 1), (PAGES + 3, 1)];
+    assert_eq!(reads(&store, &pages(&more)), Ok(()));
+}
+
+#[test]
+fn a_load_writes_what_it_was_given_once_and_no_page_of_the_flat_tree() {
+    let vfs = sim(4);
+    let store = made(&vfs, Options::default());
+    let mut load = store.load().expect("a load");
+    let other = store.load().expect("a load");
+    let (number, place) = (
+        load.number().expect("a number"),
+        load.place().expect("a place"),
+    );
+    let spare = load.place().expect("a place");
+    let image = long_page(number, b"a page", place).expect("a long page");
+    let refusal = |result: Result<(), Error>| match result {
+        Err(Error::Refused(refusal)) => refusal,
+        other => panic!("{other:?}"),
+    };
+    // An image that is sealed for another place, a number and a place
+    // that the load was not given.
+    assert!(matches!(
+        refusal(load.write(number, spare, &image)),
+        Refusal::Image { .. }
+    ));
+    let foreign = page(number.get() + 50);
+    let far = Place::new(1, 9_000).expect("a place");
+    assert_eq!(
+        refusal(load.write(
+            foreign,
+            place,
+            &long_page(foreign, b"x", place).expect("a page")
+        )),
+        Refusal::ForeignPage { page: foreign }
+    );
+    assert_eq!(
+        refusal(load.write(number, far, &long_page(number, b"x", far).expect("a page"))),
+        Refusal::ForeignPlace { place: far }
+    );
+    // A page of the flat tree.
+    let mut leaf = FlatLeafBuilder::new(number, b"").expect("a leaf");
+    leaf.push(b"a key", &EntryValue::Whole(b"a value"))
+        .expect("a row");
+    let leaf = leaf.finish(place).expect("an image");
+    assert_eq!(
+        refusal(load.write(number, place, &leaf)),
+        Refusal::FlatInLoad { page: number }
+    );
+    // A page and a place twice, before the images are written and after.
+    load.write(number, place, &image).expect("a write");
+    let again = long_page(number, b"a page", spare).expect("a long page");
+    assert_eq!(
+        refusal(load.write(number, spare, &again)),
+        Refusal::PageTwice { page: number }
+    );
+    let second = load.number().expect("a number");
+    assert_eq!(
+        refusal(load.write(
+            second,
+            place,
+            &long_page(second, b"x", place).expect("a page")
+        )),
+        Refusal::PlaceTwice { place }
+    );
+    let load = load.finish().expect("a load that ended");
+    assert_eq!(load.pages(), 1);
+    // A load that is dropped leaves nothing: its places are given again.
+    drop((load, other));
+    let mut next = store.load().expect("a load");
+    assert_eq!(next.place().expect("a place"), place);
+    assert_eq!(next.number().expect("a number"), number);
+}
+
+#[test]
+fn a_page_file_that_a_load_fills_is_named_before_its_pages_are_adopted() {
+    let vfs = sim(5);
+    let options = Options {
+        file_places: 16,
+        ..Options::default()
+    };
+    let store = made(&vfs, options);
+    let (load, adopted) = loaded(&store, 40, 3);
+    let files: BTreeSet<u8> = adopted.iter().map(|adopted| adopted.place.file()).collect();
+    assert!(files.len() >= 3, "{files:?}");
+    (store.commit(&group(MADE_AT + 1, &adopted), Some(&load))).expect("a commit");
+    store.sync_log().expect("a sync");
+    drop(load);
+    drop(store);
+    let store = open(&vfs, options).expect("the store");
+    let more: Vec<(u32, u8)> = (PAGES + 1..=PAGES + 40).map(|number| (number, 3)).collect();
+    assert_eq!(reads(&store, &pages(&more)), Ok(()));
+}
+
+#[test]
+fn a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn() {
+    let (mut failed, mut happened) = (0, 0);
+    for seed in 0..40 {
+        let vfs = sim(seed);
+        let store = made(&vfs, Options::default());
+        store
+            .commit(&group(MADE_AT + 1, &[]), None)
+            .expect("a commit");
+        // A group that is longer than two sectors.
+        let (load, adopted) = loaded(&store, 150, 2);
+        let bytes = group(MADE_AT + 2, &adopted);
+        assert!(bytes.len() > 1_024);
+        vfs.add_rule(FaultRule::new(Fault::Enospc).on(OpKind::Append).times(1));
+        match store.commit(&bytes, Some(&load)) {
+            // The whole group is in the file as it was given.
+            Ok(_) => {
+                happened += 1;
+                assert_eq!(store.versions().0, version(MADE_AT + 2), "{seed}");
+                continue;
+            }
+            Err(Error::CommitFailed { .. }) => failed += 1,
+            Err(other) => panic!("{seed}: {other:?}"),
+        }
+        assert_eq!(store.versions().0, version(MADE_AT + 1), "{seed}");
+        assert_eq!(store.ended(), None);
+        assert_eq!(load.pages(), 150);
+        // The turn cannot be made while the device refuses the manifest's
+        // replacement: the commit is not ready, and nothing is taken.
+        vfs.add_rule(FaultRule::new(Fault::Enospc).on(OpKind::Write).times(1));
+        assert!(
+            matches!(
+                store.commit(&bytes, Some(&load)),
+                Err(Error::NotReady { .. })
+            ),
+            "{seed}"
+        );
+        assert_eq!(load.pages(), 150);
+        // With room it is taken, by the same call.
+        store.commit(&bytes, Some(&load)).expect("a commit");
+        store.sync_log().expect("a sync");
+        drop(load);
+        drop(store);
+        let store = open(&vfs, Options::default()).expect("the store");
+        assert_eq!(store.versions().0, version(MADE_AT + 2), "{seed}");
+        assert_eq!(store.view().numbers().count(), PAGES as usize + 150);
+    }
+    eprintln!("a commit whose append failed: failed {failed} times, happened {happened}");
+    assert!(failed > 0);
+}
+
+#[test]
+fn a_sync_of_the_log_that_failed_ends_the_session_for_every_write() {
+    let vfs = sim(6);
+    let store = made(&vfs, Options::default());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::SyncData).times(1));
+    assert!(matches!(store.sync_log(), Err(Error::Io { .. })));
+    assert_eq!(store.ended(), Some("a sync of the log failed"));
+    assert!(matches!(store.sync_log(), Err(Error::Ended { .. })));
+    assert!(matches!(
+        store.commit(&group(MADE_AT + 2, &[]), None),
+        Err(Error::Ended { .. })
+    ));
+    assert!(matches!(store.load(), Err(Error::Ended { .. })));
+    // Reads go on.
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+    assert_eq!(store.versions(), (version(MADE_AT + 1), version(MADE_AT)));
+    drop(store);
+    // The open settles it: with no crash the commit is there.
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 1));
+    assert_eq!(store.ended(), None);
+}
+
+#[test]
+fn a_sync_of_a_page_file_that_failed_ends_the_session() {
+    let vfs = sim(7);
+    let store = made(&vfs, Options::default());
+    let mut load = store.load().expect("a load");
+    fill(&mut load, 3, 1);
+    vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::SyncData).times(1));
+    assert!(matches!(load.finish(), Err(Error::Io { .. })));
+    assert_eq!(store.ended(), Some("a sync of a page file failed"));
+    assert!(matches!(
+        store.commit(&group(MADE_AT + 1, &[]), None),
+        Err(Error::Ended { .. })
+    ));
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+}
+
+/// Every state a crash can leave of `vfs`, or a sample where they are too
+/// many.
+fn crash_states(vfs: &SimVfs) -> Vec<SimVfs> {
+    let image = vfs.crash_image();
+    let mut plans = vec![image.lose_all(), image.keep_all()];
+    match image.every_plan(32) {
+        Some(every) => plans.extend(every),
+        None => {
+            plans.extend(image.prefixes());
+            plans.extend(image.holes());
+            plans.extend((0..4).map(|draw| image.sample(draw)));
+        }
+    }
+    (plans.iter())
+        .map(|plan| image.recover(plan).expect("a plan of the image"))
+        .collect()
+}
+
+/// A life of a store: commits, a load that a commit adopts, syncs of the
+/// log, and a load that is dropped. Answers the version that was known to
+/// be durable when it ended or the power went, and the commits that
+/// happened.
+fn life(store: &Store) -> (u64, u64) {
+    let mut durable = MADE_AT;
+    let mut last = MADE_AT;
+    let mut step = || -> Result<(), Error> {
+        store.commit(&group(MADE_AT + 1, &[]), None)?;
+        last = MADE_AT + 1;
+        let mut load = store.load()?;
+        let adopted = fill_or(&mut load, 3, 5)?;
+        let load = load.finish()?;
+        store.commit(&group(MADE_AT + 2, &adopted), Some(&load))?;
+        last = MADE_AT + 2;
+        durable = store.sync_log()?.get();
+        let mut dropped = store.load()?;
+        fill_or(&mut dropped, 2, 6)?;
+        drop(dropped);
+        store.commit(&group(MADE_AT + 3, &[]), None)?;
+        last = MADE_AT + 3;
+        Ok(())
+    };
+    let _ = step();
+    (durable, last)
+}
+
+/// As `fill`, in a file system whose power can go.
+fn fill_or(load: &mut LoadSession<'_>, count: u32, salt: u8) -> Result<Vec<Adopted>, Error> {
+    let mut adopted = Vec::new();
+    for _ in 0..count {
+        let number = load.number()?;
+        let place = load.place()?;
+        let image = long_page(number, &payload(number.get(), salt), place).expect("a page");
+        load.write(number, place, &image)?;
+        adopted.push(Adopted {
+            page: number,
+            place,
+        });
+    }
+    Ok(adopted)
+}
+
+/// Opens what a crash left and holds it to the life before it: the store
+/// is at a version from `durable` to `last`, and has the pages of the
+/// load exactly where the commit that adopted them is there.
+fn settle(after: &SimVfs, durable: u64, last: u64) -> Result<u64, String> {
+    let store = open(after, Options::default()).map_err(|error| format!("an open: {error}"))?;
+    let at = store.versions().0.get();
+    if !(durable..=last).contains(&at) {
+        return Err(format!(
+            "the store is at {at}, not from {durable} to {last}"
+        ));
+    }
+    let more: &[(u32, u8)] = if at >= MADE_AT + 2 {
+        &[(PAGES + 1, 5), (PAGES + 2, 5), (PAGES + 3, 5)]
+    } else {
+        &[]
+    };
+    reads(&store, &pages(more))?;
+    // It goes on: the next commit is taken, and an open finds it.
+    (store.commit(&group(at + 1, &[]), None)).map_err(|error| format!("a commit: {error}"))?;
+    store
+        .sync_log()
+        .map_err(|error| format!("a sync: {error}"))?;
+    drop(store);
+    let store = open(after, Options::default()).map_err(|error| format!("an open: {error}"))?;
+    if store.versions().0.get() != at + 1 {
+        return Err(format!(
+            "after a commit the store is at {}",
+            store.versions().0
+        ));
+    }
+    reads(&store, &pages(more))?;
+    Ok(at)
+}
+
+#[test]
+fn a_crash_at_any_moment_of_commits_and_loads_leaves_a_store_at_a_commit_that_happened() {
+    let mut met = BTreeSet::new();
+    let mut states = 0;
+    for point in 1.. {
+        let vfs = sim(8);
+        let store = made(&vfs, Options::default());
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+        let (durable, last) = life(&store);
+        let ended = !vfs.is_powered_off();
+        drop(store);
+        for after in crash_states(&vfs) {
+            let at = settle(&after, durable, last)
+                .unwrap_or_else(|error| panic!("after change {point}: {error}"));
+            met.insert(at);
+            states += 1;
+        }
+        if ended {
+            break;
+        }
+    }
+    eprintln!("commits and loads: {states} states settled, at the versions {met:?}");
+    assert_eq!(
+        met.into_iter().collect::<Vec<_>>(),
+        [MADE_AT, MADE_AT + 1, MADE_AT + 2, MADE_AT + 3]
+    );
+}
+
+#[test]
+fn a_crash_at_any_moment_of_an_open_leaves_what_the_next_open_takes() {
+    let mut states = 0;
+    for point in 1.. {
+        let vfs = sim(9);
+        let store = made(&vfs, Options::default());
+        let (durable, last) = life(&store);
+        assert_eq!((durable, last), (MADE_AT + 2, MADE_AT + 3));
+        store.sync_log().expect("a sync");
+        drop(store);
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+        let opened = open(&vfs, Options::default());
+        let ended = !vfs.is_powered_off();
+        drop(opened);
+        for after in crash_states(&vfs) {
+            let at = settle(&after, last, last)
+                .unwrap_or_else(|error| panic!("after change {point} of an open: {error}"));
+            assert_eq!(at, last);
+            states += 1;
+        }
+        if ended {
+            break;
+        }
+    }
+    eprintln!("an open: {states} states settled");
+    assert!(states > 20);
+}
+
+#[test]
+fn a_log_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_cut() {
+    let vfs = sim(10);
+    let store = made(&vfs, Options::default());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    store.sync_log().expect("a sync");
+    let (_, log_id) = (store.versions(), 2);
+    drop(store);
+    // A record of the kind 9 in a frame whose checksum holds, and the
+    // group of the next commit behind it.
+    let name = numbered_name(lignin_format::FileId::new(log_id).expect("an id"), "log");
+    let path = dir().join(LOG_DIR).join(name);
+    let file = (vfs.open(&path, OpenMode::Append(Create::Never))).expect("the file of the log");
+    let mut later = Vec::new();
+    write_record(&[9, 0xAA], &mut later).expect("a frame");
+    file.append(&later).expect("an append");
+    file.append(&group(MADE_AT + 2, &[])).expect("an append");
+    drop(file);
+    let before = vfs.fingerprint();
+    match open(&vfs, Options::default()) {
+        Err(Error::LaterVersion { what }) => assert!(what.contains("log"), "{what}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(vfs.fingerprint(), before, "nothing was cut or changed");
+    // A store without the rule takes it for the end of the log, and the
+    // commit behind it is gone for good.
+    let without = Options {
+        rules: Rules::ALL.without(Rule::KnownKinds),
+        ..Options::default()
+    };
+    let store = open(&vfs, without).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 1));
+    drop(store);
+    assert_ne!(vfs.fingerprint(), before);
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 1));
+}

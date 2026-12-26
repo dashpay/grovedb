@@ -370,7 +370,7 @@ fn another_page(page: PageNumber, place: Place, found: PageNumber) -> Error {
 /// The pages of the top of the spine of one view, kept in memory for as
 /// long as the view is: found by page number, with no lock and no count
 /// to change.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Top {
     /// Open addressing by the page number, at most half full.
     slots: Box<[Option<Arc<Frame>>]>,

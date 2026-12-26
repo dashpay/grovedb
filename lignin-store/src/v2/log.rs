@@ -115,7 +115,7 @@ pub(crate) enum NotAppended {
 #[derive(Debug)]
 pub(crate) struct LogFile {
     id: FileId,
-    file: Box<dyn VfsFile>,
+    file: Arc<dyn VfsFile>,
     /// The length of the file: its header, its start record and the groups
     /// that are in it.
     len: u64,
@@ -154,7 +154,7 @@ impl LogFile {
         }
         Ok(Self {
             id,
-            file,
+            file: Arc::from(file),
             len: bytes.len() as u64,
             synced: 0,
             after: start.after,
@@ -188,6 +188,23 @@ impl LogFile {
             (FileState::Closed, self.len)
         };
         LiveFile::new(FileKind::Log, state, self.id.get(), len).map_err(Error::File)
+    }
+}
+
+/// A sync of the log that is under way: the file it is of, and what it
+/// makes durable once it has answered.
+#[derive(Debug)]
+pub(crate) struct SyncTicket {
+    file: Arc<dyn VfsFile>,
+    id: FileId,
+    len: u64,
+    version: CommitVersion,
+}
+
+impl SyncTicket {
+    /// Makes the sync, through the handle that wrote the file.
+    pub(crate) fn run(&self) -> io::Result<()> {
+        self.file.sync_data()
     }
 }
 
@@ -359,21 +376,59 @@ impl Log {
         }
     }
 
-    /// Makes every group of the log durable (L5), and answers the version
-    /// of the last.
-    pub(crate) fn sync(&mut self) -> Result<CommitVersion, Error> {
+    /// What a sync of the log is to cover, or `None` where every group is
+    /// durable. Whoever was given it makes the sync with no lock of the
+    /// log held, and says how it went with [`Self::end_sync`].
+    pub(crate) fn begin_sync(&mut self) -> Result<Option<SyncTicket>, Error> {
         if let Some(why) = self.ended {
             return Err(Error::Ended { why });
         }
-        if self.active.synced < self.active.len {
-            if let Err(error) = self.active.file.sync_data() {
-                self.ended = Some("a sync of the log failed");
-                return Err(io_error("syncing the log")(error));
-            }
-            self.active.synced = self.active.len;
+        if self.active.synced >= self.active.len {
+            self.durable = self.last;
+            return Ok(None);
         }
-        self.durable = self.last;
+        Ok(Some(SyncTicket {
+            file: Arc::clone(&self.active.file),
+            id: self.active.id,
+            len: self.active.len,
+            version: self.last,
+        }))
+    }
+
+    /// Takes the answer of the sync of `ticket` (L5), and answers the
+    /// version of the last group that is durable.
+    pub(crate) fn end_sync(
+        &mut self,
+        ticket: SyncTicket,
+        result: io::Result<()>,
+    ) -> Result<CommitVersion, Error> {
+        if let Err(error) = result {
+            self.ended = Some("a sync of the log failed");
+            return Err(io_error("syncing the log")(error));
+        }
+        let closed = self.closed.iter_mut().find(|file| file.id == ticket.id);
+        let file = if self.active.id == ticket.id {
+            Some(&mut self.active)
+        } else {
+            closed
+        };
+        if let Some(file) = file {
+            file.synced = file.synced.max(ticket.len);
+        }
+        self.durable = self.durable.max(ticket.version);
         Ok(self.durable)
+    }
+
+    /// Makes every group of the log durable (L5), and answers the version
+    /// of the last.
+    pub(crate) fn sync(&mut self) -> Result<CommitVersion, Error> {
+        match self.begin_sync()? {
+            None => Ok(self.durable),
+            Some(ticket) => {
+                let result = ticket.run();
+                self.end_sync(ticket, result)
+            }
+        }
     }
 
     /// Makes every group of the log durable, and makes the file the log
@@ -409,6 +464,14 @@ impl Log {
             files.push(next.live(true)?);
         }
         Ok(files)
+    }
+
+    /// The manifest that was to name `next` was not made: the file is
+    /// removed, and the log stays where it is.
+    pub(crate) fn unmade(&mut self, next: LogFile) {
+        let path = (self.dir.join(LOG_DIR)).join(numbered_name(next.id, "log"));
+        drop(next);
+        let _ = self.vfs.remove_file(&path);
     }
 
     /// A durable manifest names `next`: the log has turned to it.

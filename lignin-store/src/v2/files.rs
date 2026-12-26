@@ -195,7 +195,6 @@ impl Own {
     }
 
     /// Makes what was written durable, through the handle that wrote it.
-    #[cfg(test)]
     pub(crate) fn sync(&self) -> io::Result<()> {
         self.read.file.sync_data()
     }

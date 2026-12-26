@@ -215,19 +215,16 @@ impl Table {
     }
 
     /// The list of the nodes that the hand-over gave a place, to share.
-    #[cfg(test)]
     pub(crate) fn moved_list(&self) -> Arc<[Moved]> {
         Arc::clone(&self.moved)
     }
 
     /// The order of states that this one stands in.
-    #[cfg(test)]
     pub(crate) fn lineage(&self) -> Arc<Lineage> {
         Arc::clone(&self.lineage)
     }
 
     /// Where this state stands in the order of the states of its store.
-    #[cfg(test)]
     pub(crate) fn order(&self) -> u64 {
         self.order
     }

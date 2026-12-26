@@ -82,7 +82,7 @@ fn journal(vfs: &SimVfs) -> Journal {
     vfs.create_dir(&dir()).expect("a directory");
     vfs.create_dir(&dir().join(JOURNAL_DIR))
         .expect("a directory");
-    let file = JournalFile::create(vfs, &dir(), FileId::MIN).expect("a file of the journal");
+    let file = JournalFile::create(vfs, &dir(), FileId::MIN, &[]).expect("a file of the journal");
     durable(vfs, &file);
     vfs.sync_dir(&dir()).expect("a sync");
     vfs.sync_dir(Path::new("/")).expect("a sync");

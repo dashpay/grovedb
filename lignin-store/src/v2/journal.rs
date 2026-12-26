@@ -124,12 +124,19 @@ pub(crate) struct JournalFile {
 }
 
 impl JournalFile {
-    /// Makes the journal file `id` of the store at `dir`, with no record.
-    /// Neither the file nor its name is durable.
-    pub(crate) fn create(vfs: &dyn Vfs, dir: &Path, id: FileId) -> Result<Self, Error> {
-        let mut bytes = Vec::with_capacity(FileHeader::ENCODED_LEN);
+    /// Makes the journal file `id` of the store at `dir`, with `records`,
+    /// the bytes of whole records, as its first. Neither the file nor its
+    /// name is durable.
+    pub(crate) fn create(
+        vfs: &dyn Vfs,
+        dir: &Path,
+        id: FileId,
+        records: &[u8],
+    ) -> Result<Self, Error> {
+        let mut bytes = Vec::with_capacity(FileHeader::ENCODED_LEN + records.len());
         let header = FileHeader::new(FileKind::Journal, id.get()).map_err(Error::File)?;
         write_file_start(&header, &mut bytes).map_err(Error::File)?;
+        bytes.extend_from_slice(records);
         let path = dir.join(JOURNAL_DIR).join(numbered_name(id, "jnl"));
         let file = (vfs.open(&path, OpenMode::Append(Create::New)))
             .map_err(io_error("making a file of the journal"))?;
@@ -297,7 +304,7 @@ impl Journal {
         let id = FileId::new(self.last_id.get().wrapping_add(1)).ok_or(Error::Damaged {
             what: "the ids of the files of the journal are used up",
         })?;
-        let file = JournalFile::create(&*self.vfs, &self.dir, id)?;
+        let file = JournalFile::create(&*self.vfs, &self.dir, id, &[])?;
         self.last_id = id;
         Ok(file)
     }
