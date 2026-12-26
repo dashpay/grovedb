@@ -97,9 +97,9 @@ use grovedb_merk::{
     store::{
         lignin::{
             hash::MerkHashRules, keeps_flat_records, tree_type_bytes, LigninApplied, LigninBatch,
-            LigninCursor, LigninEntryRefused, LigninFlatCursor, LigninHost, LigninKeyspace,
-            LigninNodeStore, LigninSettled, LigninSnapshot, LigninSubtree, LigninView,
-            LigninWriter,
+            LigninCursor, LigninEntryRefused, LigninFlatCursor, LigninHost, LigninHosted,
+            LigninKeyspace, LigninNodeStore, LigninSettled, LigninSnapshot, LigninSubtree,
+            LigninView, LigninWriter,
         },
         NodeStore,
     },
@@ -148,9 +148,15 @@ pub struct LigninEngine {
     /// looks ([`Self::names_taken`]).
     taken: named::Taken,
     /// The session of the writer that keeps nothing, where the engine
-    /// writes through it ([`Self::open_keeping_nothing`]), and the lease
-    /// that every snapshot under its layer reads under.
-    unkept: Option<(lignindb::writer::Session, lignin_tree::node::Lease)>,
+    /// writes through it ([`Self::open_keeping_nothing`]), the lease
+    /// that every snapshot under its layer reads under, and what those
+    /// snapshots keep of the subtrees they open: the pages are the same
+    /// for all of them.
+    unkept: Option<(
+        lignindb::writer::Session,
+        lignin_tree::node::Lease,
+        std::sync::Arc<grovedb_merk::store::lignin::LigninOpened>,
+    )>,
 }
 
 impl LigninEngine {
@@ -230,12 +236,52 @@ impl LigninEngine {
     /// option of `GroveDb` and no setting of the environment does.
     #[doc(hidden)]
     pub fn open_keeping_nothing<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
+        Self::open_keeping_nothing_as(path, options, |session| session)
+    }
+
+    /// As [`Self::open_keeping_nothing`], with the namespaces of the
+    /// pages that `left_out` names kept from the writer
+    /// (`lignindb::writer::Session::leaving_out`): what a test plants,
+    /// to see that the pages' directory, which a build with debug
+    /// assertions asks beside every answer of the writer, does not
+    /// agree. **No API of this crate.**
+    #[doc(hidden)]
+    pub fn open_keeping_nothing_but<P: AsRef<Path>>(
+        path: P,
+        options: &Options,
+        left_out: impl Fn(&lignindb::writer::PagesEntry) -> bool,
+    ) -> Result<Self, Error> {
+        Self::open_keeping_nothing_as(path, options, |session| session.leaving_out(left_out))
+    }
+
+    /// As [`Self::open_keeping_nothing`], with the writer that asks the
+    /// pages' directory for every prefix
+    /// (`lignindb::writer::Session::asking_the_directory`): for a test
+    /// that holds the open of a subtree through its host to it. **No
+    /// API of this crate.**
+    #[doc(hidden)]
+    pub fn open_keeping_nothing_by_the_directory<P: AsRef<Path>>(
+        path: P,
+        options: &Options,
+    ) -> Result<Self, Error> {
+        Self::open_keeping_nothing_as(path, options, |session| session.asking_the_directory())
+    }
+
+    /// Opens the engine on the writer that keeps nothing, with the
+    /// session as `told` leaves it.
+    fn open_keeping_nothing_as<P: AsRef<Path>>(
+        path: P,
+        options: &Options,
+        told: impl FnOnce(lignindb::writer::Session) -> lignindb::writer::Session,
+    ) -> Result<Self, Error> {
         let mut engine = Self::open_with(path, options)?;
         let session = engine.db.keep_nothing();
         let session = session.map_err(|error| failed(error.to_string()))?;
+        let session = told(session);
         // The Merk at the root of a grove is the base Merk of the store.
         let session = session.with_base(lignindb::txn::Subtree::new(ROOT));
-        engine.unkept = Some((session, lignin_tree::node::Lease::take()));
+        let lease = lignin_tree::node::Lease::take();
+        engine.unkept = Some((session, lease, std::sync::Arc::default()));
         Ok(engine)
     }
 
@@ -244,7 +290,39 @@ impl LigninEngine {
     /// ([`Self::open_keeping_nothing`]).
     #[doc(hidden)]
     pub fn unkept_counts(&self) -> Option<&lignindb::writer::Counts> {
-        self.unkept.as_ref().map(|(session, _)| session.counts())
+        self.unkept.as_ref().map(|(session, ..)| session.counts())
+    }
+
+    /// How many times the snapshots under the writer that keeps nothing
+    /// looked a subtree up in the subtree directory, where the engine
+    /// writes through it, by what each opened the subtree for
+    /// (`grovedb_merk::store::lignin::LigninLooked::ALL`). No API of this crate
+    /// ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_lookups(&self) -> Option<[u64; 10]> {
+        self.unkept.as_ref().map(|(.., opened)| opened.lookups())
+    }
+
+    /// How many nodes of hosts the snapshots under the writer that keeps
+    /// nothing found through a place, and how many by a search for the
+    /// key. No API of this crate ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_hosts_found(&self) -> Option<(u64, u64)> {
+        self.unkept
+            .as_ref()
+            .map(|(.., opened)| opened.hosts_found())
+    }
+
+    /// The hosts that the snapshots under the writer that keeps nothing
+    /// looked for, through a place and by a search for the key: for
+    /// each, how many answered with the root of a Merk, with nothing,
+    /// and with a root of which the element does not say what it is. No
+    /// API of this crate ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_hosts_answered(&self) -> Option<[[u64; 3]; 2]> {
+        self.unkept
+            .as_ref()
+            .map(|(.., opened)| opened.hosts_answered())
     }
 
     /// The newest view of the writer that keeps nothing, where the engine
@@ -253,16 +331,16 @@ impl LigninEngine {
     /// ([`Self::open_keeping_nothing`]).
     #[doc(hidden)]
     pub fn unkept_view(&self) -> Option<std::sync::Arc<lignindb::writer::View>> {
-        self.unkept.as_ref().map(|(session, _)| session.view())
+        self.unkept.as_ref().map(|(session, ..)| session.view())
     }
 
     /// A transaction of the writer that keeps nothing.
     fn unkept_transaction(&self) -> Option<LigninTransaction<'_>> {
-        let (session, lease) = self.unkept.as_ref()?;
+        let (session, lease, opened) = self.unkept.as_ref()?;
         // The version is read before the transaction begins, as
         // [`Self::start_transaction`] reads it.
         let began_at = session.version();
-        let base = LigninSnapshot::new(self.db.snapshot().under(*lease));
+        let base = LigninSnapshot::sharing(self.db.snapshot().under(*lease), opened);
         let unkept = grovedb_merk::store::lignin::LigninUnkept::new(base, session.begin());
         Some(LigninTransaction {
             kind: Kind::Write(Box::new(unkept)),
@@ -278,7 +356,7 @@ impl LigninEngine {
     /// that keeps nothing, where the engine writes through it.
     fn latest(&self) -> u64 {
         match &self.unkept {
-            Some((session, _)) => session.version(),
+            Some((session, ..)) => session.version(),
             None => self.db.version().get(),
         }
     }
@@ -1520,6 +1598,52 @@ fn beside<'b, B: AsRef<[u8]> + 'b>(
     LigninSubtree { prefix, host }
 }
 
+/// Tells `view` the element that hosts the subtree `prefix`, which a
+/// caller opens with its path in hand: the one under the last segment of
+/// `path`, in the subtree of the segments before, where `prefix` is the
+/// prefix of `path` itself. A subtree that the element hosts beside that
+/// one is not told, since its place among them is the element's to say,
+/// and neither is the subtree of the empty path, which nothing hosts.
+///
+/// The Merk that the element is in hangs under an element too, and the
+/// view asks for it with the subtree: so the host of each Merk above is
+/// told as well, from the innermost outwards, and no further than the
+/// first that the view takes nothing of, which it has heard of before.
+///
+/// A view that finds a subtree by its prefix takes nothing and derives
+/// nothing. The writer that keeps nothing asks once for a prefix.
+fn tell_host<'b, B: AsRef<[u8]> + 'b>(
+    view: LigninView<'_>,
+    path: &SubtreePath<'b, B>,
+    prefix: &SubtreePrefix,
+) {
+    let (mut hung, mut of) = (path.clone(), *prefix);
+    // The prefix of the first is the caller's, and may be of a subtree
+    // beside the path's own: those above are derived here.
+    let mut given = true;
+    loop {
+        let above = std::cell::Cell::new(None);
+        let taken = view.tell_host(&of, &|| {
+            let (parent, key) = hung.derive_parent()?;
+            if given && build_prefix(hung.clone()).value != of {
+                return None;
+            }
+            let host = build_prefix(parent).value;
+            above.set(Some(host));
+            Some(LigninHosted {
+                subtree: host,
+                key: key.to_vec(),
+                position: 0,
+            })
+        });
+        let (true, Some(host), Some((parent, _))) = (taken, above.take(), hung.derive_parent())
+        else {
+            return;
+        };
+        (hung, of, given) = (parent, host, false);
+    }
+}
+
 /// The subtree with `prefix` as a handle names it: with the element that
 /// hosts it where a write through the handle has to say so, read from the
 /// subtree directory as the transaction has it. A read that the
@@ -1756,7 +1880,9 @@ impl Engine for LigninEngine {
         // A handle that writes is told its path: what a batch drops is
         // found by it ([`over`], [`gone`]).
         let segments = batch.map(|_| path.to_vec());
+        let hung = path.clone();
         named(path, batch.is_some()).map(|subtree| {
+            tell_host(transaction.view(), &hung, &subtree.prefix);
             let handle = LigninNodeStore::deferred(transaction.view(), subtree, batch);
             let handle = keeping_its_root_key(handle);
             let handle = counting_what_is_left(handle);
@@ -1777,6 +1903,22 @@ impl Engine for LigninEngine {
         let subtree = named_by_prefix(prefix, batch.map(|_| view));
         let handle = keeping_its_root_key(LigninNodeStore::deferred(view, subtree, batch));
         counting_what_is_left(handle).wrap_with_cost(OperationCost::default())
+    }
+
+    /// As [`Self::subtree_by_prefix`], with the view told the element
+    /// that hosts the subtree ([`tell_host`]).
+    fn subtree_by_prefix_under<'a, 'b, B>(
+        &'a self,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+        batch: Option<&'a LigninBatch>,
+        transaction: &'a LigninTransaction<'_>,
+    ) -> CostContext<LigninNodeStore<'a>>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        tell_host(transaction.view(), &path, &prefix);
+        self.subtree_by_prefix(prefix, batch, transaction)
     }
 
     fn subtree_beside<'a, 'b, B>(
@@ -1802,7 +1944,9 @@ impl Engine for LigninEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
+        let hung = path.clone();
         named(path, true).map(|subtree| {
+            tell_host(transaction.view(), &hung, &subtree.prefix);
             let handle = LigninNodeStore::immediate(transaction.view(), subtree)
                 .telling_that_it_wrote(&transaction.wrote_at_once);
             counting_what_is_left(keeping_its_root_key(handle))
@@ -1820,6 +1964,21 @@ impl Engine for LigninEngine {
             .telling_that_it_wrote(&transaction.wrote_at_once);
         let handle = keeping_its_root_key(handle);
         counting_what_is_left(handle).wrap_with_cost(OperationCost::default())
+    }
+
+    /// As [`Self::immediate_subtree_by_prefix`], with the view told the
+    /// element that hosts the subtree ([`tell_host`]).
+    fn immediate_subtree_by_prefix_under<'a, 'b, B>(
+        &'a self,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+        transaction: &'a LigninTransaction<'_>,
+    ) -> CostContext<LigninNodeStore<'a>>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        tell_host(transaction.view(), &path, &prefix);
+        self.immediate_subtree_by_prefix(prefix, transaction)
     }
 
     fn adopt_restored_subtrees<'b, B>(

@@ -3,6 +3,7 @@
 mod cursors;
 mod gens;
 mod group;
+mod hosts;
 mod looks;
 mod model;
 mod pending;
@@ -26,7 +27,7 @@ use lignin_tree::{
 
 use super::{
     fault::{plant, Fault},
-    Base, Committed, Flat, PagesEntry, Session, Staged, Txn, WriterError,
+    Base, Committed, Flat, PagesEntry, PagesHosted, Session, Staged, Txn, WriterError,
 };
 use crate::txn::{
     Batch, BatchError, Column, HostName, HostPut, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite,
@@ -139,6 +140,15 @@ impl Base for Pages {
         Ok(self.entered(subtree))
     }
 
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        _at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, String> {
+        Ok(hosted_as_entered(self.entered(subtree), host))
+    }
+
     fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
         // `Z` is below `X`, and nothing else is below anything.
         let below = (subtree == X).then(|| self.entered(Z)).flatten();
@@ -219,6 +229,23 @@ fn neighbour(
     }
 }
 
+/// What the record of `host` says of a subtree of which the pages hold
+/// `entry`, in pages that are a map: the cell of a host names the root
+/// of a Merk that hangs under it and has a node, and of no other.
+fn hosted_as_entered(entry: Option<PagesEntry>, host: &HostName) -> PagesHosted {
+    match entry.filter(|entry| entry.host.as_ref() == Some(host)) {
+        Some(PagesEntry {
+            root_key: Some(root_key),
+            tree_type,
+            ..
+        }) => PagesHosted::Merk {
+            root_key,
+            tree_type,
+        },
+        _ => PagesHosted::Nothing,
+    }
+}
+
 /// The pages as a read asks them what they hold of a subtree: no test
 /// here reads a node through them.
 struct Asked<'a>(&'a Pages);
@@ -243,6 +270,15 @@ impl super::Pages for Asked<'_> {
 
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
         Ok(self.0.entered(subtree))
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        _at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, WriterError> {
+        Ok(hosted_as_entered(self.0.entered(subtree), host))
     }
 
     fn beside(

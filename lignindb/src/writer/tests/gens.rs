@@ -38,7 +38,8 @@ use crate::{
     },
     writer::{
         fault::{plant, Fault},
-        Base, Committed, Kept, Pages, PagesEntry, Read, Session, Staged, Txn, WriterError,
+        Base, Committed, Kept, Namespaces, Pages, PagesEntry, PagesHosted, Read, Session, Staged,
+        Txn, WriterError,
     },
 };
 
@@ -133,6 +134,34 @@ impl Under {
 }
 
 impl Under {
+    /// The namespaces of the pages: H, which no element hosts.
+    fn namespaces() -> Namespaces {
+        let entered = (0..4).filter_map(|p| Some((subtree(p), Self::entered(subtree(p))?)));
+        Namespaces::among(entered)
+    }
+
+    /// Whether the cell of the node that `host` names has the root of a
+    /// Merk: the nodes of H under which A and B hang do.
+    fn hosts(host: &HostName) -> bool {
+        (0..3).any(|p| {
+            let entry = Self::entered(subtree(p));
+            entry.is_some_and(|entry| {
+                let under = entry.host.as_ref();
+                let here = |at: &HostName| at.subtree == host.subtree && at.key == host.key;
+                under.is_some_and(here) && entry.root_key.is_some()
+            })
+        })
+    }
+
+    /// The node of H that hosts what is entered under the prefix `p`.
+    fn hosting(p: usize) -> HostName {
+        HostName {
+            subtree: subtree(H),
+            key: [host_key(p)][..].into(),
+            position: 0,
+        }
+    }
+
     /// The node whose cell has the address that `identity` is the
     /// identity of.
     fn page(&self, identity: lignin_tree::layer::Identity) -> Option<Record> {
@@ -178,6 +207,19 @@ impl Base for Under {
         Ok(Self::entered(subtree))
     }
 
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        _at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, String> {
+        Ok(super::hosted_as_entered(Self::entered(subtree), host))
+    }
+
+    fn hosts_any(&self, host: &HostName, _at: Option<NodeHandle>) -> Result<bool, String> {
+        Ok(Self::hosts(host))
+    }
+
     fn below(&self, of: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
         let below = (0..2).filter(|_| of == subtree(H));
         let below = below.filter_map(|p| Some((subtree(p), Self::entered(subtree(p))?)));
@@ -212,6 +254,15 @@ impl Pages for Under {
 
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
         Ok(Self::entered(subtree))
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        _at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, WriterError> {
+        Ok(super::hosted_as_entered(Self::entered(subtree), host))
     }
 
     fn beside(
@@ -2222,7 +2273,21 @@ fn history(seed: u64, steps: usize, fault: Option<Fault>, tally: &mut Tally) -> 
         let under = Under::new();
         let session = Session::over(2).map_err(|error| error.to_string())?;
         let session = session.with_hosts_left_behind();
+        // Every other history is of a session that was given the
+        // namespaces of its pages and is told the nodes of H under
+        // which A, B and C hang: what the pages hold under a prefix is
+        // then found with no ask of their directory, and is the same.
+        let through_hosts = seed % 2 == 1;
+        let session = match through_hosts {
+            true => session.with_namespaces(Under::namespaces()),
+            false => session,
+        };
         let mut case = Case::new(&under, &session);
+        if through_hosts {
+            for p in 0..3 {
+                case.txns[0].tell_host(subtree(p), || Some(Under::hosting(p)));
+            }
+        }
         let mut rng = Rng(seed);
         // One history in eight begins with a subtree that a transaction
         // makes as new, and that a commit beside it enters: its commit
@@ -2253,6 +2318,166 @@ fn history(seed: u64, steps: usize, fault: Option<Fault>, tally: &mut Tally) -> 
     })();
     plant(None);
     ran
+}
+
+/// Commits the enter of a subtree under a prefix of its own, which the
+/// pages do not have: from then on the session holds something of the
+/// subtrees, so that what stands under a prefix is worked out and the
+/// pages are asked. Gives what the session counted up to there: asks of
+/// the directory, prefixes found among the namespaces, and through
+/// hosts.
+fn stirred(session: &Session, under: &Under) -> (u64, u64, u64) {
+    let txn = session.begin();
+    let enter = [SubtreeWrite::Enter {
+        subtree: Subtree::new([0xEE; 32]),
+        tree_type: &[0],
+        host: None,
+    }];
+    let batch = Batch {
+        subtrees: &enter,
+        ..Batch::default()
+    };
+    (txn.apply(&batch, &Staged::at(txn.stamp()), under)).expect("the enter");
+    txn.commit().expect("the commit of the enter");
+    asks(session)
+}
+
+/// What `session` counted: asks of the directory of its pages, prefixes
+/// found among the namespaces, and prefixes found through their hosts.
+fn asks(session: &Session) -> (u64, u64, u64) {
+    let counts = session.counts();
+    let directory = counts.directory_asks.iter();
+    (
+        directory.map(|asked| asked.load(Relaxed)).sum(),
+        counts.among_namespaces.load(Relaxed),
+        counts.through_hosts.load(Relaxed),
+    )
+}
+
+#[test]
+fn a_merk_of_the_pages_is_read_through_its_host_with_no_ask_of_their_directory() {
+    let under = Under::new();
+    let session = Session::over(2).unwrap();
+    let session = session.with_namespaces(Under::namespaces());
+    let before = stirred(&session, &under);
+    let txn = session.begin();
+    for p in 0..3 {
+        txn.tell_host(subtree(p), || Some(Under::hosting(p)));
+    }
+    // A and B are read as the pages have them, and C has no node: the
+    // node of H that would host it names no root.
+    for (p, key, value) in [(0, 0, 1), (0, 1, 2), (1, 0, 3), (1, 1, 4)] {
+        let (_, read) = (txn.read(&under, subtree(p), None, &[key], None, true)).unwrap();
+        let held = match read {
+            Read::None => None,
+            Read::Page(node) => node.brought.get().map(|held| held[0]),
+            Read::Entry(_, record) => {
+                let held = txn.value_of(&under, subtree(p), &record).unwrap();
+                Some(held[0])
+            }
+        };
+        assert_eq!(held, Some(value), "the node {key} of {p}");
+    }
+    for key in KEYS {
+        let (_, read) = (txn.read(&under, subtree(2), None, &[key], None, true)).unwrap();
+        assert!(matches!(read, Read::None), "{read:?}");
+    }
+    // A, B and C through their hosts, and H, which they hang in, among
+    // the namespaces: each once, and the directory for none.
+    let after = asks(&session);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        (0, 1, 3)
+    );
+}
+
+#[test]
+fn a_prefix_that_comes_with_no_host_asks_the_directory_of_the_pages() {
+    let under = Under::new();
+    let session = Session::over(2).unwrap();
+    let session = session.with_namespaces(Under::namespaces());
+    let before = stirred(&session, &under);
+    let asked = |who: crate::writer::Asker| {
+        let counts = session.counts();
+        counts.directory_asks[who as usize].load(Relaxed)
+    };
+    let read_before = asked(crate::writer::Asker::Read);
+    let txn = session.begin();
+    txn.tell_host(subtree(0), || Some(Under::hosting(0)));
+    for p in 0..2 {
+        let (_, read) = (txn.read(&under, subtree(p), None, &[0], None, true)).unwrap();
+        assert!(!matches!(read, Read::None), "{read:?}");
+    }
+    // B came alone, as a read: the directory once. A through its host,
+    // and H among the namespaces.
+    let after = asks(&session);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        (1, 1, 1)
+    );
+    assert_eq!(asked(crate::writer::Asker::Read) - read_before, 1);
+}
+
+#[test]
+fn a_statement_that_names_a_node_and_no_position_asks_the_cell_of_that_node() {
+    let under = Under::new();
+    let session = Session::over(2).unwrap();
+    let session = session.with_namespaces(Under::namespaces());
+    let before = stirred(&session, &under);
+    let unsaid = || session.counts().unsaid_hosts.load(Relaxed);
+    let drop_if_entered = |p: usize| {
+        let txn = session.begin();
+        let statement = [SubtreeWrite::DropIfEntered {
+            subtree: subtree(p),
+            host: crate::txn::HostNode {
+                subtree: subtree(H),
+                key: &[host_key(p)],
+            },
+        }];
+        let batch = Batch {
+            subtrees: &statement,
+            ..Batch::default()
+        };
+        (txn.apply(&batch, &Staged::at(txn.stamp()), &under)).expect("the statement");
+        txn
+    };
+    // Nothing hangs under the node of H that would host C: its cell
+    // names no root, and the directory is not asked.
+    let txn = drop_if_entered(2);
+    let after = asks(&session);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        (0, 1, 1)
+    );
+    assert_eq!(unsaid(), 0);
+    drop(txn);
+    // The cell of the node that hosts A names a root: which subtree
+    // hangs there is the directory's to say, and A is dropped.
+    let txn = drop_if_entered(0);
+    let now = asks(&session);
+    assert_eq!((now.0 - after.0, now.2 - after.2), (1, 0));
+    assert_eq!(unsaid(), 1);
+    let (_, read) = (txn.read(&under, subtree(0), None, &[0], None, true)).unwrap();
+    assert!(matches!(read, Read::None), "{read:?}");
+}
+
+#[test]
+fn a_read_in_a_session_that_holds_nothing_of_the_subtrees_asks_through_the_host_too() {
+    let under = Under::new();
+    let session = Session::over(2).unwrap();
+    let session = session.with_namespaces(Under::namespaces());
+    let txn = session.begin();
+    for p in 0..3 {
+        txn.tell_host(subtree(p), || Some(Under::hosting(p)));
+    }
+    let (_, read) = (txn.read(&under, subtree(0), None, &[0], None, true)).unwrap();
+    assert!(matches!(read, Read::Page(_)), "{read:?}");
+    // The pages hold nothing under C, and are not read there.
+    let (_, read) = (txn.read(&under, subtree(2), None, &[0], None, true)).unwrap();
+    assert!(matches!(read, Read::None), "{read:?}");
+    // A and C through their hosts, H among the namespaces, and the
+    // directory for none of them.
+    assert_eq!(asks(&session), (0, 1, 2));
 }
 
 fn setting(name: &str, default: u64) -> u64 {

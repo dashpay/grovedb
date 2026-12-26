@@ -22,11 +22,11 @@ use lignin_tree::{
 use super::{
     error::WriterError,
     fault::{planted, Fault},
-    session::Counts,
-    stands::PagesEntry,
+    session::{Asker, Counts, OfPages},
+    stands::{PagesEntry, PagesHosted},
     txn::{Reading, Txn},
 };
-use crate::txn::{Column, Subtree, Unit};
+use crate::txn::{Column, HostName, Subtree, Unit};
 
 /// The pages under a layer, as a read goes to them: at the one version
 /// they have while the session lives.
@@ -55,6 +55,22 @@ pub trait Pages {
     /// `subtree`, or `None` where none is entered there
     /// ([`Base::entry`](super::Base::entry)).
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, Self::Error>;
+
+    /// What the record of `host` says of the subtree under `subtree`
+    /// ([`Base::hosted`](super::Base::hosted)).
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, Self::Error>;
+
+    /// Whether the cell of the node under the key of `host` names the
+    /// root of a Merk at any position
+    /// ([`Base::hosts_any`](super::Base::hosts_any)).
+    fn hosts_any(&self, _host: &HostName, _at: Option<NodeHandle>) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
 
     /// The nearest key from `from` on, or with `back` from `from` back,
     /// under which the Merk of `subtree` has a node: what a cursor over
@@ -239,7 +255,8 @@ impl Txn<'_> {
             && let Some((host, _)) = host
             && asks_host
         {
-            self.session().of_pages(host, |at| pages.entry(at))?;
+            self.session()
+                .of_pages(host, &OfPages(pages, Asker::Read))?;
         }
         if hint.is_none()
             && let Some((host, host_key)) = host

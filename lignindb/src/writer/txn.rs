@@ -21,9 +21,12 @@ use super::{
     fault::{fail_where_planted, planted, Fault},
     group,
     read::{Flat, Pages, Read},
-    session::{flat_key, Counts, FlatPart, Session, View},
+    session::{flat_key, Asker, Asks, Counts, FlatPart, OfBase, OfPages, Session, ToldHost, View},
     set::{self, Dated, Held, Keys, Wrote, WroteUnder},
-    stands::{Dropped, Entered, First, Name, Own, OwnUnder, PagesEntry, Standing, Stood, Took},
+    stands::{
+        Dropped, Entered, First, Name, Own, OwnUnder, PagesEntry, PagesHosted, Standing, Stood,
+        Took,
+    },
 };
 use crate::savepoint::SavepointError;
 use crate::scope::table::{Lineage, Refused, ScopeId, Scopes, Who};
@@ -538,7 +541,7 @@ impl State {
         &self,
         session: &Session,
         subtree: Subtree,
-        read: impl Fn(Subtree) -> Result<Option<PagesEntry>, WriterError>,
+        read: &dyn Asks<WriterError>,
     ) -> Result<(Generation, bool), WriterError> {
         if let Some((last, generation, Some(entered))) = self.last.get()
             && last == subtree
@@ -2006,6 +2009,41 @@ struct Planned<'a> {
     by_key: bool,
 }
 
+/// The pages as a move asks them for the Merks above a subtree that its
+/// walk found below the Merk it moves: the walk gave the entry of that
+/// subtree, and any other prefix is asked of the pages.
+struct Walked<'a> {
+    base: &'a dyn Base,
+    subtree: Subtree,
+    entry: &'a PagesEntry,
+}
+
+impl Asks<WriterError> for Walked<'_> {
+    fn who(&self) -> Asker {
+        Asker::Move
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
+        match subtree == self.subtree {
+            true => Ok(Some(self.entry.clone())),
+            false => self.base.entry(subtree).map_err(WriterError::Base),
+        }
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, WriterError> {
+        (self.base.hosted(subtree, host, at)).map_err(WriterError::Base)
+    }
+
+    fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, WriterError> {
+        (self.base.hosts_any(host, at)).map_err(WriterError::Base)
+    }
+}
+
 /// What an application was told of its batch.
 #[derive(Clone, Copy)]
 struct Told<'a, 'b> {
@@ -2608,7 +2646,7 @@ impl<'s> Txn<'s> {
         let mut hung = Hung {
             state,
             entering: &entering,
-            pages: |at| session.of_pages(at, |at| base.entry(at).map_err(WriterError::Base)),
+            pages: |at| session.of_pages(at, &OfBase(base, Asker::Claim)),
         };
         let claimed = scopes.write(id, &units, &reads, &whole, &mut hung);
         if let (Err(_), Some(id)) = (&claimed, alone) {
@@ -2795,10 +2833,10 @@ impl<'s> Txn<'s> {
         let mut state = self.lock();
         self.begin(&mut state);
         let session = self.session;
-        session.of_pages(subtree, |at| pages.entry(at))?;
+        session.of_pages(subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, subtree)?;
         self.claim_read(&mut state, Unit::data(subtree), |of| {
-            session.of_pages(of, |at| pages.entry(at))
+            session.of_pages(of, &OfPages(pages, Asker::Cursor))
         })?;
         let at = match planted(Fault::CursorReadsTheNewestView) {
             true => Arc::clone(&state.view),
@@ -2875,10 +2913,10 @@ impl<'s> Txn<'s> {
         let mut state = self.lock();
         self.begin(&mut state);
         let session = self.session;
-        session.of_pages(subtree, |at| pages.entry(at))?;
+        session.of_pages(subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, subtree)?;
         self.claim_read(&mut state, Unit::data(subtree), |of| {
-            session.of_pages(of, |at| pages.entry(at))
+            session.of_pages(of, &OfPages(pages, Asker::Cursor))
         })?;
         let at = match planted(Fault::CursorReadsTheNewestView) {
             true => Arc::clone(&state.view),
@@ -2949,9 +2987,9 @@ impl<'s> Txn<'s> {
         self.begin(&mut state);
         let session = self.session;
         self.claim_read(&mut state, Unit::data(subtree), |of| {
-            session.of_pages(of, |at| pages.entry(at))
+            session.of_pages(of, &OfPages(pages, Asker::Read))
         })?;
-        session.of_pages(subtree, |at| pages.entry(at))?;
+        session.of_pages(subtree, &OfPages(pages, Asker::Read))?;
         // What a transaction reads that has written nothing, at the
         // view of this operation.
         let committed = State::fresh(Arc::clone(&state.view), 0);
@@ -2979,9 +3017,9 @@ impl<'s> Txn<'s> {
         self.begin(&mut state);
         let session = self.session;
         self.claim_read(&mut state, unit, |of| {
-            session.of_pages(of, |at| pages.entry(at))
+            session.of_pages(of, &OfPages(pages, Asker::Read))
         })?;
-        session.of_pages(unit.subtree, |at| pages.entry(at))?;
+        session.of_pages(unit.subtree, &OfPages(pages, Asker::Read))?;
         if planted(Fault::CommittedReadShowsItsWrites)
             && let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key)))
         {
@@ -3012,10 +3050,10 @@ impl<'s> Txn<'s> {
         let mut state = self.lock();
         self.begin(&mut state);
         let session = self.session;
-        session.of_pages(unit.subtree, |at| pages.entry(at))?;
+        session.of_pages(unit.subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, unit.subtree)?;
         self.claim_read(&mut state, unit, |of| {
-            session.of_pages(of, |at| pages.entry(at))
+            session.of_pages(of, &OfPages(pages, Asker::Cursor))
         })?;
         let at = match planted(Fault::CursorReadsTheNewestView) {
             true => Arc::clone(&state.view),
@@ -3079,10 +3117,10 @@ impl<'s> Txn<'s> {
         let mut state = self.lock();
         self.begin(&mut state);
         let session = self.session;
-        session.of_pages(unit.subtree, |at| pages.entry(at))?;
+        session.of_pages(unit.subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, unit.subtree)?;
         self.claim_read(&mut state, unit, |of| {
-            session.of_pages(of, |at| pages.entry(at))
+            session.of_pages(of, &OfPages(pages, Asker::Cursor))
         })?;
         if let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key))) {
             return Ok(Flat::Held(own.clone()));
@@ -3322,7 +3360,7 @@ impl<'s> Txn<'s> {
         if state.quiet() {
             return Ok(Some(subtree));
         }
-        (self.session).of_pages(subtree, |at| pages.entry(at))?;
+        (self.session).of_pages(subtree, &OfPages(pages, Asker::Read))?;
         let under = state.under(self.session, subtree)?;
         Ok(under.and_then(|under| under.pages))
     }
@@ -3401,7 +3439,7 @@ impl<'s> Txn<'s> {
         let session = self.session;
         let unit = Unit::data(subtree);
         self.claim_read(&mut state, unit, |at| {
-            session.of_pages(at, |at| pages.entry(at))
+            session.of_pages(at, &OfPages(pages, Asker::Read))
         })?;
         let version = state.view.version;
         // While nothing was entered, taken out or left, the Merk under
@@ -3411,12 +3449,20 @@ impl<'s> Txn<'s> {
         // subtree where it is resolved first.
         let quiet = state.quiet();
         let (entered, prefix, first) = match quiet {
+            // A session that finds a subtree of its pages through its
+            // host asks for the prefix here too, once in the session:
+            // the pages are read under it as that ask found the
+            // subtree, and not at all where they hold none there.
+            true if session.finds_through_hosts() => {
+                let held = session.of_pages(subtree, &OfPages(pages, Asker::Read))?;
+                (true, held.map(|_| subtree), true)
+            }
             true => (true, Some(subtree), true),
             false => {
                 let under = match state.resolved(subtree) {
                     Some(under) => under,
                     None => {
-                        session.of_pages(subtree, |at| pages.entry(at))?;
+                        session.of_pages(subtree, &OfPages(pages, Asker::Read))?;
                         state.under(session, subtree)?
                     }
                 };
@@ -3572,13 +3618,13 @@ impl<'s> Txn<'s> {
         self.begin(&mut state);
         let session = self.session;
         self.claim_read(&mut state, unit, |at| {
-            session.of_pages(at, |at| pages.entry(at))
+            session.of_pages(at, &OfPages(pages, Asker::Read))
         })?;
         if let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key))) {
             return Ok(Flat::Held(own.clone()));
         }
         if !state.quiet() {
-            (self.session).of_pages(unit.subtree, |at| pages.entry(at))?;
+            (self.session).of_pages(unit.subtree, &OfPages(pages, Asker::Read))?;
         }
         Ok(Self::committed_flat(&state, self.session, unit, key)?)
     }
@@ -3737,10 +3783,45 @@ impl<'s> Txn<'s> {
                 return Err(WriterError::Batch(BatchError::MovedByKey { subtree }));
             }
         }
+        // An enter names the element that hosts its subtree: what the
+        // pages hold under the prefix is asked through that element.
+        for write in batch.subtrees {
+            // A statement that names the node and no position: the
+            // cell of that node says whether anything hangs under it.
+            let (subtree, under, key, position) = match *write {
+                SubtreeWrite::Enter {
+                    subtree,
+                    host: Some(host),
+                    ..
+                }
+                | SubtreeWrite::EnterIfAbsent {
+                    subtree,
+                    host: Some(host),
+                    ..
+                } => (subtree, host.subtree, host.key, Some(host.position)),
+                SubtreeWrite::NotUnder { subtree, host }
+                | SubtreeWrite::DropIfEntered { subtree, host }
+                | SubtreeWrite::DropUnder { subtree, host, .. } => {
+                    (subtree, host.subtree, host.key, None)
+                }
+                _ => continue,
+            };
+            self.session.tell(subtree, || {
+                let at = state.places.get(&(under, Key::new(key)));
+                Some(ToldHost {
+                    host: HostName {
+                        subtree: under,
+                        key: key.into(),
+                        position: position.unwrap_or(0),
+                    },
+                    at: at.copied().filter(|at| !at.has_no_cell()),
+                    placed: position.is_some(),
+                })
+            });
+        }
         let moving = self.plan_moves(state, batch, &moves, base)?;
-        let asked = |subtree: Subtree| {
-            (self.session).of_pages(subtree, |at| base.entry(at).map_err(WriterError::Base))
-        };
+        let asked =
+            |subtree: Subtree| (self.session).of_pages(subtree, &OfBase(base, Asker::Statement));
         // Whether the subtree that stands as `stood` is entered under
         // the node `key` of `host`, at any position.
         let hangs = |stood: &Stood, host: Subtree, key: &[u8]| {
@@ -4065,9 +4146,7 @@ impl<'s> Txn<'s> {
             let subtree = record.unit().subtree;
             return refuse(BatchError::Moved { subtree });
         }
-        let asked = |subtree: Subtree| {
-            (self.session).of_pages(subtree, |at| base.entry(at).map_err(WriterError::Base))
-        };
+        let asked = |subtree: Subtree| (self.session).of_pages(subtree, &OfBase(base, Asker::Move));
         for moving in moves {
             // The host that the move states is in no Merk that a move
             // of the batch names.
@@ -4144,9 +4223,7 @@ impl<'s> Txn<'s> {
         }
         let (from, to) = named;
         let refuse = |refused: BatchError| Err(WriterError::Batch(refused));
-        let asked = |subtree: Subtree| {
-            (self.session).of_pages(subtree, |at| base.entry(at).map_err(WriterError::Base))
-        };
+        let asked = |subtree: Subtree| (self.session).of_pages(subtree, &OfBase(base, Asker::Move));
         let mut entry = Took {
             serial: 0,
             first: version,
@@ -4221,11 +4298,12 @@ impl<'s> Txn<'s> {
                     for (subtree, entry) in below {
                         // The walk gave the entry of this one: a Merk
                         // above it that was not asked is asked.
-                        let cached =
-                            (self.session).of_pages(subtree, |at| match at == subtree {
-                                true => Ok(Some(entry.clone())),
-                                false => base.entry(at).map_err(WriterError::Base),
-                            })?;
+                        let walked = Walked {
+                            base,
+                            subtree,
+                            entry: &entry,
+                        };
+                        let cached = (self.session).of_pages(subtree, &walked)?;
                         entries.extend(cached.map(|merk| (subtree, merk)));
                     }
                     entries
@@ -4387,13 +4465,13 @@ impl<'s> Txn<'s> {
         let session = self.session;
         let unit = Unit::data(subtree);
         self.claim_read(&mut state, unit, |at| {
-            session.of_pages(at, |at| pages.entry(at))
+            session.of_pages(at, &OfPages(pages, Asker::Entry))
         })?;
         let rooted = state.subtrees.roots.is_empty() && state.view.subtrees.roots.is_empty();
         if state.quiet() && rooted {
             return Ok(Entered::Pages);
         }
-        (self.session).of_pages(subtree, |at| pages.entry(at))?;
+        (self.session).of_pages(subtree, &OfPages(pages, Asker::Entry))?;
         let stood = state.stood(self.session, subtree)?;
         let (merk, committed) = match (&stood.own, &stood.committed) {
             (Some(own), _) => (own, false),
@@ -4472,10 +4550,10 @@ impl<'s> Txn<'s> {
         base: &dyn Base,
         subtree: Subtree,
     ) -> Result<Option<Under>, WriterError> {
-        let asked = |at: Subtree| base.entry(at).map_err(WriterError::Base);
+        let asked = OfBase(base, Asker::Write);
         Ok(match state.quiet() {
             true => {
-                let (generation, entered) = state.in_pages(self.session, subtree, asked)?;
+                let (generation, entered) = state.in_pages(self.session, subtree, &asked)?;
                 entered.then_some(Under {
                     own: generation,
                     committed: Some(generation),
@@ -4486,7 +4564,7 @@ impl<'s> Txn<'s> {
             false => match state.resolved(subtree) {
                 Some(under) => under,
                 None => {
-                    self.session.of_pages(subtree, asked)?;
+                    self.session.of_pages(subtree, &asked)?;
                     state.under(self.session, subtree)?
                 }
             },
@@ -4577,8 +4655,8 @@ impl<'s> Txn<'s> {
             let SubtreeWrite::RemoveIfEntered { subtree } = *write else {
                 continue;
             };
-            let asked = |at: Subtree| base.entry(at).map_err(WriterError::Base);
-            let pages = self.session.of_pages(subtree, asked)?;
+            let asked = OfBase(base, Asker::Write);
+            let pages = self.session.of_pages(subtree, &asked)?;
             let nothing = match state.quiet() {
                 true => pages.is_none(),
                 false => state.stood(self.session, subtree)?.is_nothing(),
@@ -5777,8 +5855,8 @@ impl<'s> Txn<'s> {
         let mut stated = Vec::with_capacity(hosted.len());
         for subtree in hosted {
             let rooted = self.stated_root(state, base, *subtree, planned, told)?;
-            let asked = |at: Subtree| base.entry(at).map_err(WriterError::Base);
-            self.session.of_pages(*subtree, asked)?;
+            let asked = OfBase(base, Asker::Write);
+            self.session.of_pages(*subtree, &asked)?;
             let (generation, tree_type) = match state.hosted(self.session, *subtree)? {
                 Some((generation, tree_type, _)) => (generation, tree_type),
                 // The put names a subtree that is not entered.
@@ -5830,8 +5908,8 @@ impl<'s> Txn<'s> {
         if state.subtrees.roots.is_empty() && state.view.subtrees.roots.is_empty() {
             return Ok(None);
         }
-        let asked = |at: Subtree| base.entry(at).map_err(WriterError::Base);
-        self.session.of_pages(subtree, asked)?;
+        let asked = OfBase(base, Asker::Write);
+        self.session.of_pages(subtree, &asked)?;
         let Some(under) = state.under(self.session, subtree)? else {
             return Ok(None);
         };
@@ -5930,8 +6008,8 @@ impl<'s> Txn<'s> {
             Some(None) => return Ok(Some(HostedRoot::Empty)),
             Some(Some(key)) => key,
         };
-        let asked = |at: Subtree| base.entry(at).map_err(WriterError::Base);
-        self.session.of_pages(subtree, asked)?;
+        let asked = OfBase(base, Asker::Write);
+        self.session.of_pages(subtree, &asked)?;
         let Some(under) = state.under(self.session, subtree)? else {
             return Ok(None);
         };
@@ -6442,6 +6520,34 @@ impl<'s> Txn<'s> {
         let count = state.count + 1;
         *state = State::fresh(self.session.view(), count);
         Ok(())
+    }
+
+    /// Tells the element that hosts the subtree under `subtree`, as a
+    /// caller that opens the subtree by its path knows it: its Merk,
+    /// its key there and the position of the subtree among those it
+    /// hosts. A session that was given the namespaces of its pages
+    /// reads what the pages hold of the subtree through the record of
+    /// that element, and not through their directory
+    /// ([`Session::with_namespaces`]). It says nothing of what the
+    /// transaction or a commit made of the subtree, and is taken once,
+    /// before the pages are asked. `host` is asked only where its
+    /// answer would be taken, and with `None` nothing is told.
+    ///
+    /// Says whether the host was taken: a caller that knows the path
+    /// tells the host of the Merk above next, since the first ask of a
+    /// subtree asks the Merk that its host is in.
+    pub fn tell_host(&self, subtree: Subtree, host: impl FnOnce() -> Option<HostName>) -> bool {
+        self.session.tell(subtree, || {
+            let host = host()?;
+            // Where the transaction last found the node of the host by
+            // its key: a place of a cell is one of the pages.
+            let at = self.placed(host.subtree, &host.key);
+            Some(ToldHost {
+                host,
+                at: at.filter(|at| !at.has_no_cell()),
+                placed: true,
+            })
+        })
     }
 
     /// In a test: whether what the transaction keeps of what stands

@@ -682,7 +682,7 @@ fn keeps_nothing() -> bool {
 }
 
 /// The names of the writer's counts, in the order [`counted`] gives them.
-const COUNTED: [&str; 22] = [
+const COUNTED: [&str; 46] = [
     "hits",
     "misses",
     "by_key",
@@ -705,12 +705,42 @@ const COUNTED: [&str; 22] = [
     "entered",
     "taken_out",
     "found",
+    "among_namespaces",
+    "through_hosts",
+    "directory_read",
+    "directory_entry",
+    "directory_cursor",
+    "directory_statement",
+    "directory_write",
+    "directory_claim",
+    "directory_move",
+    "lookup_node",
+    "lookup_root",
+    "lookup_subtree",
+    "lookup_record",
+    "lookup_records",
+    "lookup_cursor",
+    "lookup_entry",
+    "lookup_below",
+    "lookup_host",
+    "lookup_reader",
+    "hosts_unsaid",
+    "hosts_by_place",
+    "hosts_by_search",
+    "hosts_none",
+    "hosts_absent",
 ];
 
 /// What the writer that keeps nothing has counted so far.
-fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 22]> {
+fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 46]> {
     use std::sync::atomic::Ordering::Relaxed;
     let counts = db.engine().unkept_counts()?;
+    let directory =
+        |who: lignindb::writer::Asker| counts.directory_asks[who as usize].load(Relaxed);
+    let lookups = db.engine().unkept_lookups().unwrap_or_default();
+    let hosts = db.engine().unkept_hosts_found().unwrap_or_default();
+    let [read, entry, cursor, statement, write, claim, moved] =
+        lignindb::writer::Asker::ALL.map(directory);
     Some([
         counts.hits.load(Relaxed),
         counts.misses.load(Relaxed),
@@ -734,6 +764,30 @@ fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 22]> {
         counts.entered.load(Relaxed),
         counts.taken_out.load(Relaxed),
         counts.found.load(Relaxed),
+        counts.among_namespaces.load(Relaxed),
+        counts.through_hosts.load(Relaxed),
+        read,
+        entry,
+        cursor,
+        statement,
+        write,
+        claim,
+        moved,
+        lookups[0],
+        lookups[1],
+        lookups[2],
+        lookups[3],
+        lookups[4],
+        lookups[5],
+        lookups[6],
+        lookups[7],
+        lookups[8],
+        lookups[9],
+        counts.unsaid_hosts.load(Relaxed),
+        hosts.0,
+        hosts.1,
+        counts.hosts_none.load(Relaxed),
+        counts.hosts_absent.load(Relaxed),
     ])
 }
 
@@ -741,7 +795,7 @@ fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 22]> {
 /// them when it was committed, in the order of the blocks: kept in memory
 /// and printed when the engine is dropped, so that a block prints
 /// nothing.
-static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 22])>> = std::sync::Mutex::new(Vec::new());
+static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 46])>> = std::sync::Mutex::new(Vec::new());
 
 fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
     if let Some(counts) = counted(db) {
@@ -881,7 +935,7 @@ impl Drop for LigninDbEngine {
         let blocks = BLOCKS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let row = |counts: &[u64; 22]| {
+        let row = |counts: &[u64; 46]| {
             let row: Vec<String> = counts.iter().map(u64::to_string).collect();
             row.join(" ")
         };

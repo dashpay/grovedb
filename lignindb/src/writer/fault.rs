@@ -119,6 +119,10 @@ pub(super) enum Fault {
     /// What stands under a prefix is kept over an enter of the
     /// transaction under that prefix.
     StandingKeptOverAnEnter,
+    /// The namespaces of the pages are not asked: a subtree that no
+    /// host's record answers for is found only where a host's record
+    /// answers for it, which is nowhere.
+    NamespacesLeftOut,
     /// A commit is taken while a pending mark stands. The model sets no
     /// mark: the tests of the marks plant it.
     MarkLeftAtCommit,
@@ -212,6 +216,10 @@ impl Fault {
         Self::StandingKeptOverACommit,
         Self::StandingKeptOverAnEnter,
     ];
+
+    /// Every fault that takes out a rule of the open of a subtree
+    /// through its host.
+    pub(super) const OF_HOSTS: [Self; 1] = [Self::NamespacesLeftOut];
 
     /// The faults that keep what stands under a prefix over a change
     /// of it: with one planted, the kept answer is not held to the one

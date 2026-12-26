@@ -36,6 +36,10 @@ impl MerkId {
     pub const ENCODED_LEN: usize = 8;
     /// The first id, `1`.
     pub const FIRST: Self = Self(NonZeroU64::MIN);
+    /// The id of no Merk: the last number, which ids that are given
+    /// out in ascending order from `1` never come to. An entry that was
+    /// made of the cell of a host has it ([`Entry::through_host`]).
+    pub const UNLISTED: Self = Self(NonZeroU64::MAX);
 
     /// The id with this number, or `None` for zero, which is not an id.
     pub const fn new(raw: u64) -> Option<Self> {
@@ -428,6 +432,37 @@ impl Entry {
     /// The entry's bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.raw
+    }
+
+    /// The entry of a Merk as the cell of its host names it, for a
+    /// reader that opens the Merk through its host and looks nothing
+    /// up: the root that the cell names, with its key, the tree type,
+    /// and the host. The id of the Merk and the ids of the Merks above
+    /// it are in the directory alone: this entry has
+    /// [`MerkId::UNLISTED`] for the one, and that id once for the
+    /// others. It is no entry of a directory, and none is written from
+    /// it.
+    pub fn through_host(
+        root: Root<'_>,
+        tree_type: &[u8],
+        host: Host<'_>,
+    ) -> Result<Self, DirectoryError> {
+        let id = MerkId::UNLISTED;
+        let fields = Fields {
+            id,
+            root: Some(root),
+            tree_type,
+            host: Some(host),
+            lineage: &id.encode(),
+        };
+        fields.encode()
+    }
+
+    /// Whether the entry was made of the cell of a host
+    /// ([`Self::through_host`]): it names neither the id of its Merk
+    /// nor the Merks above.
+    pub fn is_unlisted(&self) -> bool {
+        self.id == MerkId::UNLISTED
     }
 
     /// The key of the record of its host.

@@ -499,6 +499,16 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
     /// subtree that is not entered.
     fn subtree(&self, subtree: &Prefix) -> Result<Option<LigninEntry>, Error>;
 
+    /// Tells the access the element that hosts `subtree`, from a caller
+    /// that opens the subtree by its path: an access that finds a
+    /// subtree through the record of its host reads it there. `host`
+    /// is asked only where the access would take its answer, and the
+    /// call says whether it was taken. An access that finds a subtree
+    /// by its prefix takes nothing, which is what the trait provides.
+    fn tell_host(&self, _subtree: &Prefix, _host: &dyn Fn() -> Option<LigninHosted>) -> bool {
+        false
+    }
+
     /// The record under `key` in a keyspace of `subtree` that holds no
     /// nodes.
     fn record(

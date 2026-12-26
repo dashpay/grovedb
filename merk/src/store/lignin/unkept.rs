@@ -33,10 +33,10 @@ use lignin_tree::{
     node::NodeHandle,
 };
 use lignindb::{
-    txn::{Batch, Column, StandIns, Subtree, SubtreeWrite, TxnError, Unit},
+    txn::{Batch, Column, HostName, StandIns, Subtree, SubtreeWrite, TxnError, Unit},
     writer::{
-        Base, Entered, Flat, Kept, Pages as WriterPages, PagesEntry, Read, Scope, Staged, Txn,
-        View, WriterError,
+        Base, Entered, Flat, Kept, Pages as WriterPages, PagesEntry, PagesHosted, Read, Scope,
+        Staged, Txn, View, WriterError,
     },
 };
 
@@ -229,6 +229,20 @@ impl Base for Pages<'_, '_> {
         entry.map_err(|error| error.to_string())
     }
 
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, String> {
+        let hosted = self.0.hosted(subtree.as_bytes(), host, at);
+        hosted.map_err(|error| error.to_string())
+    }
+
+    fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, String> {
+        (self.0.hosts_any(host, at)).map_err(|error| error.to_string())
+    }
+
     fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
         let below = self.0.entered_below(subtree.as_bytes());
         let below = below.map_err(|error| error.to_string())?;
@@ -378,6 +392,21 @@ impl<'s> LigninUnkept<'s> {
         with_value: bool,
     ) -> Result<Option<StoredNode>, Error> {
         let of = Subtree::new(*subtree);
+        // A handle that knows the element which hosts its subtree says
+        // so: what the pages hold under the prefix is then found
+        // through that element.
+        if let Some(host) = host
+            && let Some(position) = host.hosted.iter().position(|hosted| hosted == subtree)
+            && let Ok(position) = u8::try_from(position)
+        {
+            self.txn.tell_host(of, || {
+                Some(HostName {
+                    subtree: Subtree::new(host.subtree),
+                    key: host.key.as_slice().into(),
+                    position,
+                })
+            });
+        }
         let host = host.map(|host| (Subtree::new(host.subtree), host.key.as_slice()));
         let hint = hint.map(Location::handle);
         let pages = Under(&self.base);
@@ -421,6 +450,19 @@ impl WriterPages for Under<'_, '_> {
 
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, Error> {
         self.0.entered(subtree.as_bytes())
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, Error> {
+        self.0.hosted(subtree.as_bytes(), host, at)
+    }
+
+    fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, Error> {
+        self.0.hosts_any(host, at)
     }
 
     fn beside(
@@ -706,6 +748,16 @@ impl Access for LigninUnkept<'_> {
         Err(refused(
             "a child is not read apart from its parent over the layer",
         ))
+    }
+
+    fn tell_host(&self, subtree: &Prefix, host: &dyn Fn() -> Option<LigninHosted>) -> bool {
+        self.txn.tell_host(Subtree::new(*subtree), || {
+            host().map(|host| HostName {
+                subtree: Subtree::new(host.subtree),
+                key: host.key.into(),
+                position: host.position,
+            })
+        })
     }
 
     fn subtree(&self, subtree: &Prefix) -> Result<Option<LigninEntry>, Error> {

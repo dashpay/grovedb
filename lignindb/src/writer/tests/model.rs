@@ -270,6 +270,15 @@ impl Base for World {
         Ok(Self::entered(subtree))
     }
 
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &crate::txn::HostName,
+        _at: Option<NodeHandle>,
+    ) -> Result<crate::writer::PagesHosted, String> {
+        Ok(super::hosted_as_entered(Self::entered(subtree), host))
+    }
+
     fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
         let y = M::Y.subtree();
         let below = (subtree == M::X.subtree()).then(|| Self::entered(y));
@@ -330,6 +339,15 @@ impl Pages for World {
 
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
         Ok(Self::entered(subtree))
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &crate::txn::HostName,
+        _at: Option<NodeHandle>,
+    ) -> Result<crate::writer::PagesHosted, WriterError> {
+        Ok(super::hosted_as_entered(Self::entered(subtree), host))
     }
 
     fn beside(

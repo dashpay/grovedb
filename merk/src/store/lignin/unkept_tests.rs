@@ -5,6 +5,8 @@
 use std::sync::atomic::Ordering;
 
 use grovedb_costs::OperationCost;
+use grovedb_path::SubtreePath;
+use grovedb_storage::{rocksdb_storage::test_utils::TempStorage, Storage, StorageBatch};
 use lignin_tree::node::Lease;
 use lignindb::{
     txn::WriteTxn,
@@ -557,6 +559,22 @@ impl Side<'_> {
             },
         }
     }
+
+    fn set_savepoint(&self) {
+        match self {
+            Self::Engine(_, transaction) => transaction.set_savepoint().expect("a savepoint"),
+            Self::Writer(unkept) => unkept.txn().set_savepoint().expect("a savepoint"),
+        }
+    }
+
+    fn rollback_to_savepoint(&self) {
+        match self {
+            Self::Engine(_, transaction) => {
+                (transaction.rollback_to_savepoint()).expect("a rollback")
+            }
+            Self::Writer(unkept) => (unkept.txn().rollback_to_savepoint()).expect("a rollback"),
+        }
+    }
 }
 
 /// The value of the node with `key`, as a handle that is opened now
@@ -1060,6 +1078,349 @@ fn hosted_in_the_pages(lignin: &Lignin) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let committed = lignin.commit(&transaction);
     assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
     (above, below)
+}
+
+/// Commits through the engine: the element with the key 50 again, the
+/// keys 100 to 108 in the Merk of [`hosted`], and beside it the element
+/// with the key 60 with a Merk of one node under it, which is entered
+/// here. Gives back the root of the Merk of [`hosted`].
+fn hosted_again_and_one_beside(
+    lignin: &Lignin,
+    above: Option<Vec<u8>>,
+    below: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let (child, beside) = (hosted(), beside_the_hosted());
+    let transaction = lignin.path().begin();
+    let view: LigninView<'_> = (&transaction).into();
+    let staged = LigninBatch::new();
+    staged.enter(&beside, b"tree").expect("the enter is staged");
+    let mut upper = open_in(view, &ROOT, Some(&staged), above);
+    apply(&mut upper, &[put(50, 1), put(60, 1)]);
+    drop(upper);
+    let mut lower = open_in(view, &child, Some(&staged), below);
+    let nodes: Vec<_> = (100..109).map(|key| put(key, 1)).collect();
+    apply(&mut lower, &nodes);
+    let below = lower.root_key();
+    drop(lower);
+    let mut other = open_in(view, &beside, Some(&staged), None);
+    apply(&mut other, &[put(7, 1)]);
+    drop(other);
+    staged.apply(view).value.expect("the batch is applied");
+    let committed = lignin.commit(&transaction);
+    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    below
+}
+
+/// The subtree under the element with the key 60 of the Merk of `ROOT`.
+fn beside_the_hosted() -> LigninSubtree {
+    LigninSubtree {
+        prefix: [233; 32],
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(60),
+            hosted: vec![[233; 32]],
+        }),
+    }
+}
+
+/// The snapshots of a session share what they opened, and that is of
+/// one version. A snapshot of a later version that is handed the same
+/// memo reads its own version: the Merk that the earlier one opened as
+/// it is now, and a subtree that the earlier one found not entered and
+/// that was entered since. The earlier snapshot goes on reading its
+/// version.
+#[test]
+fn a_snapshot_of_a_later_version_reads_nothing_that_an_earlier_one_kept() {
+    use super::LigninOpened;
+
+    let lignin = Lignin::new();
+    let (above, below) = hosted_in_the_pages(&lignin);
+    let path = lignin.path();
+    let opened = std::sync::Arc::<LigninOpened>::default();
+    let (child, beside) = (hosted(), beside_the_hosted());
+    let older = LigninSnapshot::sharing(path.snapshot().under(Lease::take()), &opened);
+    let at_first = read_in((&older).into(), &child, &below);
+    assert_eq!(at_first.len(), 9);
+    let entered = |snapshot: &LigninSnapshot<'_>| {
+        let entry = Access::subtree(snapshot, &beside.prefix);
+        entry.expect("the directory is read").is_some()
+    };
+    assert!(!entered(&older), "the second subtree is not entered yet");
+
+    let later = hosted_again_and_one_beside(&lignin, above, below.clone());
+    let newer = LigninSnapshot::sharing(path.snapshot().under(Lease::take()), &opened);
+    assert_ne!(newer.snapshot().version(), older.snapshot().version());
+    assert_eq!(read_in((&newer).into(), &child, &later).len(), 18);
+    assert!(
+        entered(&newer),
+        "the later version holds the second subtree"
+    );
+    // The earlier snapshot reads what it read.
+    assert_eq!(read_in((&older).into(), &child, &below), at_first);
+    assert!(!entered(&older));
+    // A second snapshot of the later version reads that version too.
+    let again = LigninSnapshot::sharing(path.snapshot().under(Lease::take()), &opened);
+    assert_eq!(read_in((&again).into(), &child, &later).len(), 18);
+    assert!(entered(&again));
+}
+
+/// The cell of a host names the root of a Merk, and the bytes of the
+/// host's node are no element of a tree with one Merk: the store does
+/// not say what hangs there, and the writer asks the pages' directory.
+/// With the fault planted that answers "nothing hangs there" instead,
+/// a build with debug assertions, which asks the directory beside
+/// every answer through a host, stops at the first read of the Merk.
+#[test]
+fn an_answer_of_nothing_for_a_host_that_does_not_say_is_caught_by_the_directory_asked_beside() {
+    use super::view::NoneForUnsaid;
+
+    assert!(cfg!(debug_assertions));
+    let lignin = Lignin::new();
+    let (_, below) = hosted_in_the_pages(&lignin);
+    let child = hosted();
+    let path = lignin.path();
+    {
+        let session = path.keep_nothing().expect("a session over the pages");
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        let writer = LigninUnkept::new(base, session.begin());
+        assert_eq!(read_in((&writer).into(), &child, &below).len(), 9);
+        let counts = session.counts();
+        assert!(counts.unsaid_hosts.load(Ordering::Relaxed) >= 1);
+        assert_eq!(counts.hosts_none.load(Ordering::Relaxed), 0);
+    }
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let session = path.keep_nothing().expect("a session over the pages");
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        let writer = LigninUnkept::new(base, session.begin());
+        let _planted = NoneForUnsaid::planted();
+        read_in((&writer).into(), &child, &below).len()
+    }));
+    let panic = caught.expect_err("the answer was taken for what the pages hold");
+    let said = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(said.contains("by their directory"), "{said}");
+}
+
+/// The pages hold a Merk under an element, and the node of that
+/// element is removed by a batch that states no drop: the Merk stays
+/// entered under a host that is no node. No cell answers for it, so it
+/// is one of the namespaces that the session is given, and the writer
+/// reads it as the directory has it, through a handle that names the
+/// host too.
+#[test]
+fn a_subtree_whose_host_was_removed_with_no_drop_is_one_of_the_namespaces() {
+    let lignin = Lignin::new();
+    let (above, below) = hosted_in_the_pages(&lignin);
+    let child = hosted();
+    // The subtrees that the store of these tests enters under no host.
+    let before = {
+        let session = lignin.path().keep_nothing();
+        session.expect("a session over the pages").namespaces()
+    };
+    {
+        let transaction = lignin.path().begin();
+        let view: LigninView<'_> = (&transaction).into();
+        let staged = LigninBatch::new();
+        let mut upper = open_in(view, &ROOT, Some(&staged), above);
+        apply(&mut upper, &[(be(50), Op::Delete)]);
+        assert_eq!(upper.root_key(), None, "the element was the one node");
+        drop(upper);
+        staged.apply(view).value.expect("the batch is applied");
+        let committed = lignin.commit(&transaction);
+        assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    }
+    {
+        let path = lignin.path();
+        let session = path.keep_nothing().expect("a session over the pages");
+        // One more than before: the Merk whose host is gone.
+        assert_eq!(session.namespaces(), before.map(|before| before + 1));
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        let writer = LigninUnkept::new(base, session.begin());
+        let entry = Access::subtree(&writer, &child.prefix).expect("the writer answers");
+        let entry = entry.expect("the Merk is entered");
+        assert_eq!(entry.root_key, below);
+        assert_eq!(read_in((&writer).into(), &child, &below).len(), 9);
+        let counts = session.counts();
+        assert!(counts.among_namespaces.load(Ordering::Relaxed) >= 1);
+        assert_eq!(counts.through_hosts.load(Ordering::Relaxed), 0);
+    }
+    // The engine's own check does not call such a store sound: an entry
+    // names a node as the host of its Merk. Only a writer that removes
+    // a host and states no drop leaves one.
+    let report = lignin.closed_and_checked();
+    assert!(!report.is_sound());
+    let found = report.to_string();
+    assert!(found.contains("the host is no node of Merk"), "{found}");
+}
+
+/// Commits through the engine, over the pages of
+/// [`hosted_in_the_pages`]: every node of the hosted Merk is removed,
+/// which leaves it entered with no root, and a change set of that Merk
+/// then puts one node and states no root, so that no node links the
+/// record. Gives back the key of the record and the root of the Merk
+/// above.
+fn a_record_no_node_links_in_the_pages(
+    lignin: &Lignin,
+    above: Option<Vec<u8>>,
+    below: Option<Vec<u8>>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    use crate::{
+        store::{NodeChange, NodeChangeSet},
+        tree::TreeNode,
+    };
+
+    let child = hosted();
+    let above = {
+        let transaction = lignin.path().begin();
+        let view: LigninView<'_> = (&transaction).into();
+        let staged = LigninBatch::new();
+        let mut upper = open_in(view, &ROOT, Some(&staged), above);
+        apply(&mut upper, &[put(50, 1)]);
+        let above = upper.root_key();
+        drop(upper);
+        let mut lower = open_in(view, &child, Some(&staged), below);
+        let removed: Vec<_> = (0..9).map(|key| (be(key), Op::Delete)).collect();
+        apply(&mut lower, &removed);
+        assert_eq!(lower.root_key(), None, "every node is removed");
+        drop(lower);
+        staged.apply(view).value.expect("the batch is applied");
+        let committed = lignin.commit(&transaction);
+        assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+        above
+    };
+    let feature = TreeFeatureType::BasicMerkNode;
+    let node = TreeNode::new(be(4), b"a record no node links".to_vec(), None, feature).unwrap();
+    let transaction = lignin.path().begin();
+    let view: LigninView<'_> = (&transaction).into();
+    let staged = LigninBatch::new();
+    let handle = LigninNodeStore::deferred(view, child, Some(&staged));
+    let mut set = handle.change_set();
+    let prepared = set.prepare_node(&node, NodeChange::ValueWritten);
+    set.put_node(node.key(), prepared, None)
+        .expect("the node is put");
+    (handle.commit(set).value).expect("the change set is staged");
+    drop(handle);
+    staged.apply(view).value.expect("the batch is applied");
+    let committed = lignin.commit(&transaction);
+    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    (node.key().to_vec(), above)
+}
+
+/// What [`dropped_with_its_record`] read, cost and left.
+#[derive(Debug, PartialEq)]
+struct WithItsRecord {
+    /// The record as a handle reads it before the drop: Merk's record
+    /// of the node, and whether its key has a node.
+    before: (Option<Vec<u8>>, bool),
+    /// What the batch cost: Merk's cost and the batch's.
+    cost: OperationCost,
+    /// Whether the key of the record has a node once the subtree is
+    /// made again: for the transaction that made it, and for one that
+    /// begins after its commit.
+    after: [bool; 2],
+    /// The nodes of the new Merk, from its root.
+    made: Vec<(Vec<u8>, Vec<u8>)>,
+    /// How the commit ended.
+    ended: Ended,
+}
+
+/// Over the pages that [`a_record_no_node_links_in_the_pages`] left,
+/// where `record` is the key of the record and `above` the root of the
+/// Merk of the element: a transaction reads the record, and drops the
+/// subtree and makes it again in one batch, with one node.
+fn dropped_with_its_record<'a>(
+    begin: &dyn Fn() -> Side<'a>,
+    record: &[u8],
+    above: Option<Vec<u8>>,
+) -> WithItsRecord {
+    let child = hosted();
+    let read = |view: LigninView<'_>| {
+        let reader = LigninNodeStore::deferred(view, child.clone(), None);
+        let node = reader.get_node(record, NO_VALUE_DEFINED_COST, version());
+        let node = node.unwrap().expect("the key is read");
+        let has = reader.has_node(record).unwrap();
+        (
+            node.map(|node| node.encode()),
+            has.expect("the key is looked for"),
+        )
+    };
+    let maker = begin();
+    let before = read(maker.view());
+    let view = maker.view();
+    let staged = LigninBatch::new();
+    staged.drop_subtree(&child);
+    staged.enter(&child, b"tree").expect("the enter is staged");
+    let mut upper = open_in(view, &ROOT, Some(&staged), above);
+    let mut cost = apply(&mut upper, &[put(50, 5)]);
+    drop(upper);
+    let mut lower = open_in(view, &child, Some(&staged), None);
+    cost += apply(&mut lower, &[put(7, 5)]);
+    let new_root = lower.root_key();
+    drop(lower);
+    let applied = staged.apply(view);
+    cost += applied.cost;
+    applied.value.expect("the subtree is made again");
+    let made = reached(maker.view(), &child, &new_root);
+    let inside = read(maker.view()).1;
+    let ended = maker.commit();
+    drop(maker);
+    let later = begin();
+    WithItsRecord {
+        before,
+        cost,
+        after: [inside, read(later.view()).1],
+        made,
+        ended,
+    }
+}
+
+/// The pages hold a Merk under an element that has no root and, under
+/// a key of its keyspace, a record that no node links: every node of
+/// the Merk was removed, and a change set then put one node and stated
+/// no root. No cell names a root for the subtree, so it is one of the
+/// namespaces that the session is given, and the writer reads the
+/// record as the engine's transaction does. The subtree is then dropped
+/// and made again in one batch, with one node: the record is gone with
+/// it, and the writer reads, charges and ends as the engine does. The
+/// engine's check calls both stores sound when they are closed.
+#[test]
+fn a_merk_of_the_pages_with_no_root_and_a_record_that_no_node_links_is_one_of_the_namespaces() {
+    let engine = Lignin::new();
+    let (above, below) = hosted_in_the_pages(&engine);
+    let (record, above) = a_record_no_node_links_in_the_pages(&engine, above, below);
+    let begin = || Side::Engine(&engine, engine.path().begin());
+    let wanted = dropped_with_its_record(&begin, &record, above);
+
+    let lignin = Lignin::new();
+    let (above, below) = hosted_in_the_pages(&lignin);
+    // The subtrees that the store of these tests enters under no host:
+    // the hosted Merk has a root that the cell of its element names.
+    let before = {
+        let session = lignin.path().keep_nothing();
+        session.expect("a session over the pages").namespaces()
+    };
+    let (record, above) = a_record_no_node_links_in_the_pages(&lignin, above, below);
+    {
+        let path = lignin.path();
+        let session = path.keep_nothing().expect("a session over the pages");
+        // One more than before: the Merk with no root.
+        assert_eq!(session.namespaces(), before.map(|before| before + 1));
+        let begin = || {
+            let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+            Side::Writer(LigninUnkept::new(base, session.begin()))
+        };
+        let got = dropped_with_its_record(&begin, &record, above);
+        assert_eq!(got, wanted);
+        assert!(got.before.0.is_some(), "the record is read");
+        assert_eq!(got.after, [false, false], "the record is gone");
+        assert_eq!(got.made.len(), 1);
+        assert_eq!(got.ended, Ended::Published);
+        let counts = session.counts();
+        assert!(counts.among_namespaces.load(Ordering::Relaxed) >= 1);
+    }
+    for store in [engine, lignin] {
+        let report = store.closed_and_checked();
+        assert!(report.is_sound(), "{report}");
+    }
 }
 
 /// Every node of the Merk of `subtree` that a handle which is opened
@@ -1698,4 +2059,117 @@ fn the_second_merk_of_an_element_that_is_written_alone_is_opened_at_its_new_root
     assert_eq!(got.nodes[0].len(), 12);
     assert_eq!(got.nodes[1], got.nodes[0]);
     assert_eq!(got.nodes[2].len(), 3);
+}
+
+/// What a handle reads under the keys 100, 102 and 101, and what each
+/// read is charged.
+fn charged<'db, S: NodeStore<'db>>(handle: &S) -> Vec<(OperationCost, Option<Vec<u8>>)> {
+    let read = |key: u64| {
+        let read = handle.get_node(&be(key), NO_VALUE_DEFINED_COST, version());
+        let node = read.value.expect("the node is read");
+        (read.cost, node.map(|node| node.value_as_slice().to_vec()))
+    };
+    [100, 102, 101].map(read).to_vec()
+}
+
+fn open_on<'db, S: NodeStore<'db>>(store: S, root: Option<Vec<u8>>) -> Merk<S> {
+    let tree_type = TreeType::NormalTree;
+    Merk::open_layered_with_root_key(store, root, tree_type, NO_VALUE_DEFINED_COST, version())
+        .unwrap()
+        .expect("the Merk opens")
+}
+
+/// A handle that is kept across a rollback to a savepoint reads what a
+/// handle that is opened afterwards reads, and each of its reads is
+/// charged the same on the writer that keeps nothing, on the engine's
+/// transaction and on RocksDB.
+///
+/// The three do not do the same inside. The engine ends what the handle
+/// held of its nodes, and finds each by its key. The writer follows what
+/// the handle held while the node it names is the node of the key.
+/// RocksDB reads by the key and holds nothing. What is read, and what
+/// the read is charged, is the same: before the savepoint, behind a
+/// batch that replaces a node, removes one and makes one, after the
+/// rollback, and for a handle that is opened then.
+#[test]
+fn a_handle_that_is_kept_across_a_rollback_to_a_savepoint_is_charged_as_on_rocksdb() {
+    let batch = [put(100, 1), put(101, 1), (be(102), Op::Delete)];
+    let through = |writer: bool| {
+        let lignin = Lignin::new();
+        let path = lignin.path();
+        let mut root = grown(&lignin);
+        let session = path.keep_nothing().expect("a session over the pages");
+        let side = match writer {
+            true => {
+                let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+                Side::Writer(LigninUnkept::new(base, session.begin()))
+            }
+            false => Side::Engine(&lignin, path.begin()),
+        };
+        let handle = LigninNodeStore::deferred(side.view(), ROOT, None);
+        let mut reads = vec![charged(&handle)];
+        side.set_savepoint();
+        write(side.view(), &mut root, &batch);
+        reads.push(charged(&handle));
+        side.rollback_to_savepoint();
+        reads.push(charged(&handle));
+        reads.push(charged(&LigninNodeStore::deferred(side.view(), ROOT, None)));
+        reads
+    };
+    let on_rocks = {
+        let rocks = TempStorage::new();
+        let first: Vec<_> = (0..150).map(|key| put(key * 2, 0)).collect();
+        let transaction = rocks.start_transaction();
+        let staged = StorageBatch::new();
+        let context = rocks
+            .get_transactional_storage_context(SubtreePath::empty(), Some(&staged), &transaction)
+            .unwrap();
+        let mut merk = open_on(context, None);
+        apply(&mut merk, &first);
+        let root = merk.root_key();
+        drop(merk);
+        let applied = rocks.commit_multi_context_batch(staged, Some(&transaction));
+        applied.value.expect("the storage batch is applied");
+        (rocks.commit_transaction(transaction).unwrap()).expect("the transaction commits");
+
+        // A context with no batch reads the transaction, and is charged
+        // as a deferred handle is.
+        let transaction = rocks.start_transaction();
+        let reader = || {
+            rocks
+                .get_transactional_storage_context(SubtreePath::empty(), None, &transaction)
+                .unwrap()
+        };
+        let handle = reader();
+        let mut reads = vec![charged(&handle)];
+        transaction.set_savepoint();
+        let staged = StorageBatch::new();
+        let context = rocks
+            .get_transactional_storage_context(SubtreePath::empty(), Some(&staged), &transaction)
+            .unwrap();
+        let mut merk = open_on(context, root);
+        apply(&mut merk, &batch);
+        drop(merk);
+        let applied = rocks.commit_multi_context_batch(staged, Some(&transaction));
+        applied.value.expect("the storage batch is applied");
+        reads.push(charged(&handle));
+        transaction.rollback_to_savepoint().expect("a rollback");
+        reads.push(charged(&handle));
+        reads.push(charged(&reader()));
+        reads
+    };
+    let (on_engine, on_writer) = (through(false), through(true));
+    assert_eq!(on_engine, on_rocks, "the engine beside RocksDB");
+    assert_eq!(on_writer, on_rocks, "the writer beside RocksDB");
+    // The reads are of what they say.
+    let values = |reads: &[(OperationCost, Option<Vec<u8>>)]| -> Vec<Option<Vec<u8>>> {
+        reads.iter().map(|(_, value)| value.clone()).collect()
+    };
+    let before = [Some(value_of(100, 0)), Some(value_of(102, 0)), None];
+    let behind = [Some(value_of(100, 1)), None, Some(value_of(101, 1))];
+    assert_eq!(values(&on_rocks[0]), before);
+    assert_eq!(values(&on_rocks[1]), behind);
+    assert_eq!(on_rocks[2], on_rocks[0], "after the rollback");
+    assert_eq!(on_rocks[3], on_rocks[0], "a handle that is opened after it");
+    assert!(on_rocks[0].iter().all(|(cost, _)| cost.seek_count == 1));
 }

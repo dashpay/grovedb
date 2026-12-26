@@ -635,6 +635,15 @@ impl crate::writer::Pages for Shown<'_> {
         crate::writer::Pages::entry(&Asked(self.0), subtree)
     }
 
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &crate::txn::HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<crate::writer::PagesHosted, WriterError> {
+        crate::writer::Pages::hosted(&Asked(self.0), subtree, host, at)
+    }
+
     fn beside(
         &self,
         subtree: Subtree,

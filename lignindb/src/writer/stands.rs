@@ -75,6 +75,43 @@ pub struct PagesEntry {
     pub root_key: Option<Vec<u8>>,
 }
 
+impl PagesEntry {
+    /// What the entry `entry` of the directory of the pages says.
+    pub fn listed(entry: &lignin_tree::directory::Entry) -> Self {
+        Self {
+            id: entry.id().get(),
+            above: entry.lineage().map(|id| id.get()).collect(),
+            tree_type: entry.tree_type().to_vec(),
+            host: entry.host().map(|host| HostName {
+                subtree: Subtree::new(*host.parent),
+                key: host.key.into(),
+                position: host.position,
+            }),
+            root_key: entry.root().map(|root| root.key.to_vec()),
+        }
+    }
+}
+
+/// What the record of a host in the pages says of the subtree at one
+/// of its positions: the node's cell names the root of each Merk that
+/// its element hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PagesHosted {
+    /// The pages have no node under the host's key, or its cell names
+    /// no root at the position.
+    Nothing,
+    /// The Merk whose root the cell names.
+    Merk {
+        /// The key of its root node.
+        root_key: Vec<u8>,
+        /// The tree type of the subtree, as the bytes that name it.
+        tree_type: Vec<u8>,
+    },
+    /// The cell names a root, and the record does not say what kind of
+    /// tree hangs there: its element is no tree.
+    Unsaid,
+}
+
 /// What a transaction has entered under a prefix
 /// ([`Txn::entry`](super::Txn::entry)).
 #[derive(Debug, Clone, PartialEq, Eq)]

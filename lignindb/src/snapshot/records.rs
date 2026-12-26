@@ -229,6 +229,31 @@ impl<'o> Operation<'o> {
         }))
     }
 
+    /// Opens `subtree` from `entry`, which the caller made of the cell
+    /// of the element that hosts the subtree's Merk
+    /// ([`Entry::through_host`]), at the version the operation reads:
+    /// nothing is looked up. The caller answers for the entry: that the
+    /// cell is one of this version, and that the Merk whose root it
+    /// names is the one that stands under the prefix.
+    ///
+    /// What is kept of it ([`Opened::keep`]) is resumed as any other.
+    /// In a build with the feature `held_reads` a resume holds its root,
+    /// its tree type and its host to the directory's.
+    pub fn open_through_host(
+        &self,
+        subtree: Subtree,
+        entry: Entry,
+    ) -> Result<Opened<'_, 'o>, ReadError> {
+        let records = self.records.ok_or(ReadError::NoRecords)?;
+        Ok(Opened {
+            operation: self,
+            records,
+            subtree,
+            entry: Arc::new(entry),
+            unlinked: Arc::default(),
+        })
+    }
+
     /// A walk over every entry of the subtree directory of the version
     /// the operation reads, in the order of the prefixes
     /// ([`EntryWalk`]). It reads the directory's keyspace as it goes, one
@@ -378,9 +403,20 @@ impl<'o> Operation<'o> {
         {
             let directory = self.directory(&records)?;
             let stored = directory.open(&self.flat_pages(&records), kept.subtree.as_bytes())?;
+            // An entry that was made of the cell of a host names what
+            // that cell does, and neither an id nor the Merks above.
+            let said = |entry: &Entry| match kept.entry.is_unlisted() {
+                true => format!(
+                    "{:?} {:?} {:?}",
+                    entry.root(),
+                    entry.tree_type(),
+                    entry.host()
+                ),
+                false => format!("{entry:?}"),
+            };
             assert_eq!(
-                stored.as_ref(),
-                Some(&*kept.entry),
+                stored.as_ref().map(said),
+                Some(said(&kept.entry)),
                 "the entry of the subtree {:?} that was kept at version {} against the \
                  directory's at that version",
                 kept.subtree,
