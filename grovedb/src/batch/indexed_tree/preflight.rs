@@ -7,8 +7,6 @@
 //! cleanup of the old element's storage namespaces would clear the new
 //! writes at the same derived prefixes.
 
-use std::collections::HashMap;
-
 use grovedb_costs::{cost_return_on_error, CostResult, CostsExt, OperationCost};
 use grovedb_version::version::GroveVersion;
 
@@ -16,12 +14,6 @@ use crate::{
     batch::{GroveOp, KeyInfo, QualifiedGroveDbOp},
     Element, Error, GroveDb, Transaction,
 };
-
-struct PathTrieNode<'a> {
-    children: HashMap<&'a [u8], usize>,
-    is_terminal: bool,
-    has_descendant: bool,
-}
 
 /// The qualified path (`op.path + op.key`) of every indexed-tree primary
 /// this batch creates or overwrites, via any insert-style op carrying an
@@ -65,68 +57,34 @@ fn freshly_created_indexed_paths(ops: &[QualifiedGroveDbOp]) -> Vec<Vec<&[u8]>> 
     fresh_cidx_paths
 }
 
+/// Whether each path has an op strictly under it. The effective target of an
+/// op is `op.path + op.key` (keyless ops use just `op.path`), so the op that
+/// creates an indexed tree does not count for its own path.
 fn indexed_paths_with_descendants(
     fresh_cidx_paths: &[Vec<&[u8]>],
     ops: &[QualifiedGroveDbOp],
 ) -> Vec<bool> {
-    let mut nodes = vec![PathTrieNode {
-        children: HashMap::new(),
-        is_terminal: false,
-        has_descendant: false,
-    }];
-    let mut terminal_nodes = Vec::with_capacity(fresh_cidx_paths.len());
-    let mut remaining = 0usize;
-    for cidx_path in fresh_cidx_paths {
-        let mut node = 0;
-        for &segment in cidx_path {
-            node = if let Some(&next) = nodes[node].children.get(segment) {
-                next
-            } else {
-                let next = nodes.len();
-                nodes.push(PathTrieNode {
-                    children: HashMap::new(),
-                    is_terminal: false,
-                    has_descendant: false,
-                });
-                nodes[node].children.insert(segment, next);
-                next
-            };
-        }
-        if !nodes[node].is_terminal {
-            nodes[node].is_terminal = true;
-            remaining += 1;
-        }
-        terminal_nodes.push(node);
-    }
-
-    for op in ops {
-        if remaining == 0 {
-            break;
-        }
-        // Keyed ops target `op.path + op.key`, so every prefix of `op.path` is a
-        // strict ancestor; keyless ops target `op.path`, so only strict prefixes
-        // of `op.path` qualify.
-        let longest = if op.key.is_some() {
-            op.path.0.len()
-        } else {
-            op.path.0.len().saturating_sub(1)
-        };
-        let mut node = 0;
-        for key_info in &op.path.0[..longest] {
-            let Some(&next) = nodes[node].children.get(key_info.as_slice()) else {
-                break;
-            };
-            node = next;
-            if nodes[node].is_terminal && !nodes[node].has_descendant {
-                nodes[node].has_descendant = true;
-                remaining -= 1;
-            }
-        }
-    }
-
-    terminal_nodes
-        .into_iter()
-        .map(|node| nodes[node].has_descendant)
+    let mut targets: Vec<Vec<&[u8]>> = ops
+        .iter()
+        .map(|op| {
+            op.path
+                .0
+                .iter()
+                .chain(&op.key)
+                .map(KeyInfo::as_slice)
+                .collect()
+        })
+        .collect();
+    targets.sort_unstable();
+    fresh_cidx_paths
+        .iter()
+        .map(|path| {
+            // Everything under a path sorts directly after it.
+            let next = targets.partition_point(|target| target <= path);
+            targets
+                .get(next)
+                .is_some_and(|target| target.starts_with(path))
+        })
         .collect()
 }
 
