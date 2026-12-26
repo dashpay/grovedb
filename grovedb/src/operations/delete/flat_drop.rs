@@ -380,14 +380,33 @@ impl GroveDb {
         Ok(()).wrap_with_cost(cost)
     }
 
-    /// Reclaim committed flat drops after commit or at startup. Serialize
-    /// this drain with other writes and drains, and do not reuse a dropped
-    /// path until its record is reclaimed.
+    /// Drain every committed pending-prefix-drop redo record: range-delete
+    /// each record's doomed prefixes across all column families, then
+    /// remove the record. Idempotent and crash-safe — a record is removed
+    /// only after its tombstones are written, and re-tombstoning is a
+    /// no-op. Never touches the root hash; the returned counts are
+    /// telemetry, not consensus.
     ///
-    /// Each chunk is checked before writing. Live and unresolved paths
-    /// stay queued and are reported. A listing or write error stops the
-    /// drain before later chunks. Completed removals stand, and retrying
-    /// is safe because tombstones precede record removal.
+    /// Records staged inside a still-open caller transaction are invisible
+    /// here (and roll back with it), so a drop can never be reclaimed
+    /// before it is durably committed.
+    ///
+    /// Records are checked and then reclaimed in chunks, so a path must not be
+    /// re-created while the drain runs: serialize it with other writes.
+    ///
+    /// Each record is handled on its own. A record whose liveness check
+    /// fails without an answer is counted in
+    /// [`PendingPrefixDropsReport::unresolved_records`] and left in place
+    /// for the next pass, and the pass goes on to the records after it.
+    /// `Err` is returned only when the drain itself fails: the records
+    /// cannot be listed, or a tombstone or a record removal cannot be
+    /// written. Records already reclaimed by that pass stay reclaimed.
+    ///
+    /// Deliberately not version-gated: it only reclaims storage that a
+    /// gated operation already orphaned, and is a no-op when no records
+    /// exist. Hosts should call it after committing a transaction that
+    /// contained drops, and once at startup to finish reclamation
+    /// interrupted by a crash.
     pub fn flush_pending_prefix_drops(
         &self,
         grove_version: &GroveVersion,
@@ -399,9 +418,14 @@ impl GroveDb {
         for chunk in records.chunks_mut(PREFIX_DROP_CHUNK_SIZE) {
             let mut reclaim = [false; PREFIX_DROP_CHUNK_SIZE];
             for (record, dead) in chunk.iter_mut().zip(&mut reclaim) {
+                // Liveness guard: never tombstone a prefix whose path resolves
+                // to a live element (the dropped path was re-created — a caller
+                // contract violation; leak instead of destroying live data).
                 match self.dropped_path_is_live(&record.path, grove_version) {
                     Ok(false) => *dead = true,
                     Ok(true) => report.skipped_live += 1,
+                    // The check gave no answer: nothing is tombstoned and the
+                    // record stays for the next pass.
                     Err(e) => {
                         report.unresolved_records += 1;
                         if report.first_unresolved_error.is_none() {
