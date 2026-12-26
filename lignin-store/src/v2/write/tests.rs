@@ -22,7 +22,7 @@ use lignin_io::{
 
 use crate::v2::{
     error::{Error, Refusal},
-    files::{numbered_name, read_manifest, LOG_DIR},
+    files::{numbered_name, read_manifest, JOURNAL_DIR, LOG_DIR},
     make::First,
     rules::{Rule, Rules},
     seam::{Load, Pages, Places, WriteBack},
@@ -1382,5 +1382,141 @@ fn a_making_whose_pages_lie_beyond_a_border_writes_the_filler_below_them() {
         if ended {
             break;
         }
+    }
+}
+
+// What an open refuses.
+
+/// Appends `bytes` to the file `number` of the log or of the journal by
+/// hand, as no session of the store does.
+fn tail(vfs: &SimVfs, sub: &str, extension: &str, number: u32, bytes: &[u8]) {
+    let name = numbered_name(
+        lignin_format::FileId::new(number).expect("an id"),
+        extension,
+    );
+    let file = (vfs.open(&dir().join(sub).join(name), OpenMode::Append(Create::Never)))
+        .expect("a file of the store");
+    file.append(bytes).expect("an append");
+}
+
+fn log_file(vfs: &SimVfs) -> u32 {
+    (manifest_of(vfs).files.iter())
+        .rev()
+        .find(|file| file.kind() == FileKind::Log)
+        .expect("a file of the log")
+        .number()
+}
+
+#[test]
+fn a_journal_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_cut() {
+    let vfs = sim(23);
+    let store = made(&vfs, Options::default());
+    let (made, _) = write_back(&store, MADE_AT, &[2], 0, &[], 1).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    drop(store);
+    // A record of the kind 9 in a frame whose checksum holds.
+    let mut later = Vec::new();
+    write_record(&[9, 1, 0, 0, 0, 0, 0xAA], &mut later).expect("a frame");
+    tail(&vfs, JOURNAL_DIR, "jnl", journal_files(&vfs)[0], &later);
+    let before = vfs.fingerprint();
+    match open(&vfs, Options::default()) {
+        Err(Error::LaterVersion { what }) => assert_eq!(what, "a record of the journal"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(vfs.fingerprint(), before, "nothing was cut or changed");
+    // A store without the rule takes it for the end of the journal.
+    let without = Options {
+        rules: Rules::ALL.without(Rule::KnownKinds),
+        ..Options::default()
+    };
+    let store = open(&vfs, without).expect("the store");
+    let mut after = made_pages();
+    after.insert(2, 1);
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+    drop(store);
+    assert_ne!(vfs.fingerprint(), before);
+}
+
+#[test]
+fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
+    let place_of = |store: &Store, number: u32| {
+        (store.view().table().place(page(number))).expect("a page of the store")
+    };
+    // The same number at the same place: nothing new, and the store
+    // opens.
+    let vfs = sim(24);
+    let store = made(&vfs, Options::default());
+    let agrees = Adopted {
+        page: page(3),
+        place: place_of(&store, 3),
+    };
+    let taken = place_of(&store, 4);
+    drop(store);
+    tail(
+        &vfs,
+        LOG_DIR,
+        "log",
+        log_file(&vfs),
+        &group(MADE_AT + 1, &[agrees]),
+    );
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 1));
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+    drop(store);
+
+    // The same number at another place, and the same place under another
+    // number.
+    for (adopted, what) in [
+        (
+            Adopted {
+                page: page(3),
+                place: Place::new(1, 500).expect("a place"),
+            },
+            "has at another place",
+        ),
+        (
+            Adopted {
+                page: page(77),
+                place: taken,
+            },
+            "a place that another page has",
+        ),
+    ] {
+        let vfs = sim(24);
+        drop(made(&vfs, Options::default()));
+        tail(
+            &vfs,
+            LOG_DIR,
+            "log",
+            log_file(&vfs),
+            &group(MADE_AT + 1, &[adopted]),
+        );
+        let before = vfs.fingerprint();
+        match open(&vfs, Options::default()) {
+            Err(Error::Damaged { what: found }) => assert!(found.contains(what), "{found}"),
+            other => panic!("{what}: {other:?}"),
+        }
+        assert_eq!(vfs.fingerprint(), before, "{what}");
+    }
+    // Two commits that adopt one place.
+    let vfs = sim(24);
+    drop(made(&vfs, Options::default()));
+    let at = Place::new(1, 500).expect("a place");
+    for (raw, number) in [(MADE_AT + 1, 70), (MADE_AT + 2, 71)] {
+        let adopted = Adopted {
+            page: page(number),
+            place: at,
+        };
+        tail(
+            &vfs,
+            LOG_DIR,
+            "log",
+            log_file(&vfs),
+            &group(raw, &[adopted]),
+        );
+    }
+    match open(&vfs, Options::default()) {
+        Err(Error::Damaged { what }) => assert!(what.contains("two commits adopt"), "{what}"),
+        other => panic!("{other:?}"),
     }
 }
