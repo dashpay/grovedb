@@ -232,8 +232,18 @@ struct ViewInner {
     core: Arc<Core>,
     table: Arc<Table>,
     top: Top,
-    /// Whether what this view reads from a file stays out of the pool.
+    /// Whether what this view reads from a file stays out of the pool,
+    /// and what it finds in the pool is not counted as asked for.
     background: bool,
+}
+
+impl ViewInner {
+    /// The frame of `page` at `place`, if the pool has it. A view of the
+    /// background leaves the pool as it would be without it.
+    #[inline]
+    fn in_pool(&self, page: PageNumber, place: Place) -> Result<Option<Arc<Frame>>, Error> {
+        self.core.pool.find(page, place, !self.background)
+    }
 }
 
 /// One state of the store to read: a state of the table, and the pages of
@@ -282,8 +292,10 @@ impl View {
     }
 
     /// The same state for a reader of the background: what it reads from
-    /// a file is held for it alone and does not come into the pool, so
-    /// that it takes no frame from the readers of the foreground.
+    /// a file is held for it alone and does not come into the pool, and
+    /// what it finds in the pool is not counted as asked for. So it takes
+    /// no frame from the readers of the foreground, and the pool evicts
+    /// what it would evict without it.
     #[must_use]
     pub fn for_background(&self) -> Self {
         let inner = &self.inner;
@@ -303,7 +315,7 @@ impl View {
             return Ok(Arc::clone(frame));
         }
         let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
-        match inner.core.pool.get(page, place)? {
+        match inner.in_pool(page, place)? {
             Some(frame) => Ok(frame),
             None => inner.core.bring_in(page, place, inner.background),
         }
@@ -324,7 +336,7 @@ impl Pages for View {
             return Ok(Pin::kept(frame.image()));
         }
         let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
-        match inner.core.pool.get(page, place)? {
+        match inner.in_pool(page, place)? {
             Some(frame) => Ok(Pin::frame(frame)),
             None => (inner.core.bring_in(page, place, inner.background)).map(Pin::frame),
         }
