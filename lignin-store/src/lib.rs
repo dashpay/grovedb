@@ -12,5 +12,6 @@ pub mod recovery;
 pub mod segment;
 pub mod stats;
 pub mod table;
+pub mod v2;
 pub mod values;
 pub mod wal;
