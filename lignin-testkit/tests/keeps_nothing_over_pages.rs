@@ -12,12 +12,25 @@
 //! from RocksDB over the pages, the runner cannot know the difference
 //! from the operations of the case: the case names it as the list of
 //! today's engine has it ([`Listed`]), and the writer is held to
-//! today's engine instead, record for record. A difference of today's
-//! engine that no case names fails the test. Where the writer differs
+//! today's engine instead, record for record. Where the writer differs
 //! from RocksDB and today's engine does not, the case runs a third time
 //! with the writer that asks the pages' directory for every prefix: a
 //! difference that shows there again is the writer's own, and not of
 //! the open through the host ([`Wrong::owed`]).
+//!
+//! # The rule of a difference
+//!
+//! **A case names the difference it expects. A difference that no case
+//! names fails the test, and so does a named one that does not show.**
+//!
+//! A name is taken from the list of today's engine
+//! (`docs/lignindb/engine.md`), with the parts that differ and a line
+//! of the report ([`Listed`]): it stands for one difference, and it
+//! goes when that difference goes, since the test fails until it is
+//! taken out. No case passes because two engines differ somewhere, and
+//! none because they were once known to. Every differential test of
+//! the writer keeps this rule, and so does every one that is added for
+//! what is built on the writer.
 //!
 //! A test of GroveDB's library that runs on the writer starts with a
 //! store that holds nothing, so all it writes stands in the writer's
