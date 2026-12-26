@@ -267,3 +267,114 @@ fn a_tree_that_a_later_operation_writes_into_is_dropped_as_on_todays_transaction
         );
     }
 }
+
+/// A batch makes a tree and puts an item into it, and a tree with
+/// nothing in it is made beside it. Each tree is then written into by
+/// two transactions, where the second began before the first
+/// committed: once with its write after that commit, so that it finds
+/// the tree as the commit left it, and once with its write before it,
+/// so that the two wrote the tree's element both. The writer that
+/// keeps nothing answers, charges and hashes as today's transaction
+/// does, and the commit of the second ends as today's does.
+#[test]
+fn a_tree_that_two_transactions_enter_one_after_the_other_is_as_on_todays_transaction() {
+    use grovedb::Element;
+    use lignin_testkit::workload::{op::BatchOp, Write};
+
+    let version = GroveVersion::latest();
+    let item = |value: &[u8]| Element::new_item(value.to_vec());
+    let insert = |path: &[&[u8]], key: &[u8], element| {
+        Op::Write(Write::Insert {
+            path: path.iter().map(|part| part.to_vec()).collect(),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let made = Op::Batch(vec![
+        BatchOp::InsertOnly {
+            path: Vec::new(),
+            key: b"made".to_vec(),
+            element: Element::empty_tree(),
+        },
+        BatchOp::InsertOnly {
+            path: vec![b"made".to_vec()],
+            key: b"k".to_vec(),
+            element: item(b"v"),
+        },
+    ]);
+    let scratch = tempfile::tempdir().expect("a directory");
+    let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
+    drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
+    copy_dir(&kept, &unkept);
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+    let kept: Grove = GroveDb::from_engine(kept);
+    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    // One operation on both, through a transaction of each.
+    macro_rules! same {
+        ($op:expr, $here:expr, $there:expr, $place:expr $(,)?) => {{
+            let (op, place): (&Op, &str) = ($op, $place);
+            let (wanted, got) = (
+                apply(&kept, op, Some($here), version),
+                apply(&unkept, op, Some($there), version),
+            );
+            assert_eq!(
+                format!("{:?}", got.value),
+                format!("{:?}", wanted.value),
+                "the answer of {place}: {op:?}"
+            );
+            assert!(wanted.value.is_ok(), "{place}: {:?}", wanted.value);
+            assert_eq!(got.cost, wanted.cost, "the cost of {place}: {op:?}");
+            let wanted = kept.root_hash(Some($here), version).value;
+            let got = unkept.root_hash(Some($there), version).value;
+            assert_eq!(got.expect("a hash"), wanted.expect("a hash"), "{place}");
+        }};
+    }
+    let committed = |place: &str| {
+        let wanted = kept.root_hash(None, version).value.expect("a root hash");
+        let got = unkept.root_hash(None, version).value.expect("a root hash");
+        assert_eq!(got, wanted, "the committed root hash, {place}");
+    };
+    let (here, there) = (kept.start_transaction(), unkept.start_transaction());
+    same!(
+        &insert(&[], b"kept", item(b"beside")),
+        &here,
+        &there,
+        "the item",
+    );
+    same!(&made, &here, &there, "the batch");
+    let bare = insert(&[], b"bare", Element::empty_tree());
+    same!(&bare, &here, &there, "the tree with nothing in it");
+    (kept.commit_transaction(here).value).expect("the commit of today's transaction");
+    (unkept.commit_transaction(there).value).expect("the commit of the writer");
+    committed("the trees are made");
+
+    for tree in [&b"made"[..], b"bare"] {
+        for overlap in [false, true] {
+            let place = format!("the tree {tree:?}, overlap {overlap}");
+            let (key_a, key_b): (&[u8], &[u8]) = match overlap {
+                false => (b"a", b"b"),
+                true => (b"c", b"d"),
+            };
+            let first = (kept.start_transaction(), unkept.start_transaction());
+            let second = (kept.start_transaction(), unkept.start_transaction());
+            let by_first = insert(&[tree], key_a, item(b"1"));
+            let by_second = insert(&[tree], key_b, item(b"2"));
+            same!(&by_first, &first.0, &first.1, &place);
+            if overlap {
+                same!(&by_second, &second.0, &second.1, &place);
+            }
+            (kept.commit_transaction(first.0).value).expect("the commit of today's first");
+            (unkept.commit_transaction(first.1).value).expect("the commit of the writer's first");
+            committed(&place);
+            if !overlap {
+                same!(&by_second, &second.0, &second.1, &place);
+            }
+            let wanted = kept.commit_transaction(second.0).value;
+            let got = unkept.commit_transaction(second.1).value;
+            assert_eq!(got.is_ok(), wanted.is_ok(), "{place}: {got:?}, {wanted:?}");
+            assert_eq!(wanted.is_ok(), !overlap, "{place}: {wanted:?}");
+            committed(&place);
+        }
+    }
+}
