@@ -343,6 +343,11 @@ impl<'db, S: StorageContext<'db>, M: MemoSize> CommitmentTree<S, M> {
     /// [`append_many_raw`](Self::append_many_raw), which charges one walk per
     /// batch. It already includes the returned result's `hash_count` and
     /// `storage_accounting_cost`, so a caller must not add them again.
+    ///
+    /// The returned `state_root` is the root of the bulk tree alone. After the
+    /// last append, call [`save`](Self::save), take the root to bind from
+    /// [`compute_current_state_root`](Self::compute_current_state_root), and
+    /// call [`commit_mmr`](Self::commit_mmr) once, at the end of the session.
     pub fn append_raw_deferred_anchor(
         &mut self,
         cmx: [u8; 32],
