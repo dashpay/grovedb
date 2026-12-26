@@ -312,17 +312,17 @@ impl<'p, P: Pages> Walk<'p, P> {
         self.census.merks += 1;
         let store = self.pages;
         // The records from which the walk went left, each with the pages
-        // of the way to it.
-        let mut path: Vec<(NodePlace, u32)> = Vec::new();
-        let mut down = Some((merk.root, pages_to(merk.root.page(), merk.above)));
+        // of the way to it and with its depth, the root's being one.
+        let mut path: Vec<(NodePlace, u32, usize)> = Vec::new();
+        let mut down = Some((merk.root, pages_to(merk.root.page(), merk.above), 1));
         let mut last_key: Option<Vec<u8>> = None;
         let mut chain: Option<Chain> = None;
         let mut value = Vec::new();
         let mut child_keys = [Vec::new(), Vec::new()];
         loop {
             // Down the left links, as far as they go.
-            while let Some((place, pages)) = down {
-                if path.len() == DEEPEST {
+            while let Some((place, pages, depth)) = down {
+                if depth > DEEPEST {
                     return Err(CheckError::TooDeep(place));
                 }
                 let image = store.page(place.page())?;
@@ -332,11 +332,12 @@ impl<'p, P: Pages> Walk<'p, P> {
                     .record(place.slot())
                     .map_err(Self::fail(place.page()))?)
                 .ok_or(CheckError::NoRecord(place))?;
-                path.push((place, pages));
+                path.push((place, pages, depth));
                 let left = record.left_child().map_err(Self::fail(place.page()))?;
-                down = left.map(|left| (left, pages_to(left.page(), Some((place.page(), pages)))));
+                let above = Some((place.page(), pages));
+                down = left.map(|left| (left, pages_to(left.page(), above), depth + 1));
             }
-            let Some((place, pages)) = path.pop() else {
+            let Some((place, pages, depth)) = path.pop() else {
                 break;
             };
             let image = store.page(place.page())?;
@@ -397,7 +398,8 @@ impl<'p, P: Pages> Walk<'p, P> {
                 pages,
             });
             let above = Some((place.page(), pages));
-            down = (node.right).map(|link| (link.child, pages_to(link.child.page(), above)));
+            let right = node.right.map(|link| link.child);
+            down = right.map(|right| (right, pages_to(right.page(), above), depth + 1));
         }
         // The chain ends with the Merk's last value.
         if let Some(chain) = chain {

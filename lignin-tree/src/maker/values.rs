@@ -294,17 +294,18 @@ pub(super) struct Small {
 /// The shared value pages that are still filled.
 ///
 /// A small Merk's values go together into the first page with room for
-/// them among those that were begun for a Merk whose root lies in the
-/// same spine page or the one before; where there is none, a new page is
-/// begun. So the Merks whose roots are neighbours in the spine share.
+/// them among those that are still filled; where there is none, a new
+/// page is begun. A page is still filled while small Merks get their
+/// pages at the spine page it was begun at or at the next one.
 #[derive(Debug, Default)]
 pub(super) struct SharedPages {
     filling: VecDeque<(u64, PageNumber, Vec<Entry>, usize)>,
 }
 
 impl SharedPages {
-    /// Gives the values of a small Merk whose root lies in the spine page
-    /// with the ordinal `at` their page.
+    /// Gives the values of a small Merk their page, at the spine page
+    /// with the ordinal `at`. The pages that were begun before the spine
+    /// page ahead of that one are made first.
     pub fn take<L: Load>(
         &mut self,
         load: &mut L,

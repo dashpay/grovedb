@@ -524,6 +524,55 @@ fn the_top_of_the_spine_is_the_pages_from_the_root_level_by_level() {
     assert_eq!(top(&store, root, 0).unwrap(), Vec::new());
 }
 
+#[test]
+fn a_merk_with_no_node_that_is_open_at_an_early_layout_has_no_flag() {
+    let params = BulkParams {
+        fill: 90,
+        budget: 64 << 10,
+    };
+    let big = plain(31, 3_000, 16, 300, Shape::Even);
+    // Placed: the Merk with no node is begun before the large one and
+    // ended after it, so every early layout finds it open.
+    let mut store = MemStore::new();
+    let mut bulk = Bulk::new(params);
+    let empty = bulk.begin();
+    let built = give(&mut bulk, &mut store, &big).unwrap();
+    let ended = bulk.end(&mut store, empty).unwrap();
+    let placed = bulk.place(&mut store, ended).unwrap();
+    assert_eq!((placed.root, placed.own_value_pages), (None, false));
+    bulk.place(&mut store, built).unwrap();
+    assert!(bulk.finish(&mut store).unwrap().stretches > 0);
+
+    // Hosted: its host's record says nothing of value pages either.
+    let mut store = MemStore::new();
+    let mut bulk = Bulk::new(params);
+    let host = bulk.begin();
+    let empty = bulk.begin();
+    let built = give(&mut bulk, &mut store, &big).unwrap();
+    let ended = bulk.end(&mut store, empty).unwrap();
+    let hash = [7; 32];
+    let hosted = [HostedIn {
+        tree_type: 1,
+        generation: Generation::new(9).unwrap(),
+        unlinked: false,
+        merk: MerkIn::Built(ended),
+    }];
+    let node = NodeIn {
+        hosting: HostingIn::Merks(&hosted),
+        ..leaf(900_000, b"h", &hash)
+    };
+    bulk.push(&mut store, host, &node).unwrap();
+    let host = bulk.end(&mut store, host).unwrap();
+    let placed = bulk.place(&mut store, host).unwrap();
+    bulk.place(&mut store, built).unwrap();
+    assert!(bulk.finish(&mut store).unwrap().stretches > 0);
+    let (all, _) = walk(&store, placed.root.unwrap(), false);
+    assert_eq!(
+        all[&900_000].hosting,
+        Some(vec![(1, 9, None, false, false)])
+    );
+}
+
 /// Calls `with` for every node of the tree under `node`.
 fn each_node(node: &mut TestNode, with: &mut dyn FnMut(&mut TestNode)) {
     with(node);

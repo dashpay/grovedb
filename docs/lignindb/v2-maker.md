@@ -112,10 +112,11 @@ rules here are for the longer ones.
   does not fit it.
 - **M15. A Merk that ends with fewer entries, and has not been given pages
   of its own by M17, is a small Merk. Its values go together into a shared
-  page:** the first with room for them among the
-  shared pages that were begun for a Merk whose root lies in the same spine
-  page or in the one made before it, and a new one where there is none.
-  They get the page when the root's record gets its spine page.
+  page.** They get it when the record of the Merk's root, or of a node with
+  one of those values, first comes into a spine page that is made: the
+  first page with room for them among the shared pages that were begun at
+  that spine page or at the one made before it, and a new one where there
+  is none.
 - **M16. A value longer than a value page's entry is a long value** (the
   value page's section 5): whole long pages, written when the node is given,
   and a tail in the entry. A tail that does not fit the entry goes into one
@@ -150,16 +151,14 @@ rules here are for the longer ones.
 
 ## 6. Memory
 
-- **M23. The budget bounds what the builder holds of the nodes it was
-  given.** `BulkParams::budget` is in bytes; the default is 512 MiB.
-  `Bulk::held` is the builder's account of it: the held records, with the
-  memory of their keys, values and hosted Merks, and the values that wait
-  for a value page (those of a small Merk until its root has a page, and
-  those of a Merk that has not shown half a page of them).
-  `BulkReport::held_peak` is the most that account came to. The account
-  leaves out the value pages that are being filled, the builder's tables of
-  the Merks that are open or ended, and the lists a layout makes while it
-  runs.
+- **M23. `BulkParams::budget` is the memory that the builder is to hold of
+  the nodes it was given,** in bytes; the default is 512 MiB. `Bulk::held`
+  is the builder's account of that memory: the held records, with their
+  keys, their values and what they say of the Merks they host, and the
+  values whose value page is not made yet. `BulkReport::held_peak` is the
+  most the account came to. The account leaves out the builder's tables of
+  the Merks that are open or ended and the lists that a layout makes while
+  it runs.
 - **M24. Above seven eighths of the budget the builder makes early
   layouts** until it holds five eighths or nothing is left that is worth
   one (less than 32 KiB). Of what waits for a node that was not given yet,
@@ -168,7 +167,11 @@ rules here are for the longer ones.
   with what comes above; the records of the level under the top begin pages
   (M9). Only where no such subtree is left does it lay out one that has
   pages under it already. The eighth above is for what the account of M23
-  leaves out.
+  leaves out. The builder refuses no budget, and it keeps one only where
+  the budget is large against what an early layout leaves held: the nodes
+  that wait for a child that was not given yet, the tops of the subtrees
+  that were laid out early, and every waiting subtree of less than 32 KiB.
+  `held_peak` says what it came to.
 - **M25. A budget changes no record and no value. It can make ways
   longer.** The pages above a subtree that was laid out early end where the
   pages of that subtree begin, wherever that is, so a way can pass a page
@@ -300,14 +303,14 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M15 | `values::SharedPages` | `small_merks_whose_roots_are_neighbours_share_a_value_page` |
 | M16, M21 | `values::{long_plan, write_long}` | `a_value_longer_than_a_page_is_whole_pages_and_a_tail`, `a_tail_that_does_not_fit_its_entry_goes_into_a_last_page`, `index_pages_of_two_levels_list_what_one_level_cannot`, `a_value_that_is_longer_than_a_leafs_entry_lies_in_pages_of_its_own` |
 | M17 | `Bulk::relieve` | `a_large_merk_under_a_small_budget_keeps_its_chains_and_its_fill` |
-| M18 | `Bulk::end` | `the_flag_is_set_only_where_every_value_lies_in_the_merks_own_pages`, `one_short_value_in_a_large_merk_is_read_by_a_range_of_its_records` |
+| M18 | `Bulk::end` | `the_flag_is_set_only_where_every_value_lies_in_the_merks_own_pages`, `one_short_value_in_a_large_merk_is_read_by_a_range_of_its_records`, `a_merk_with_no_node_that_is_open_at_an_early_layout_has_no_flag` |
 | M19 | `FlatBulk::push` | `rows_out_of_their_order_are_refused_and_end_the_builder` |
 | M20 | `FlatBulk` | `rows_come_back_in_their_order_from_trees_of_one_to_three_levels`, `the_keys_of_a_page_share_its_prefix`, `the_longest_keys_divide_branches_of_two_separators`, `a_key_that_is_longer_than_a_branch_can_divide_is_refused`, `a_tree_with_no_row_has_no_page_and_one_with_one_row_is_a_leaf` |
 | M23, M24 | `Bulk::held`, `Bulk::relieve`, `Bulk::stretch` | `the_builder_holds_no_more_than_its_budget` (`lignin-tree/tests/maker_alloc.rs`, under a counting allocator), `above_its_budget_the_builder_lays_out_what_waits_and_holds_little` |
 | M25 | `Bulk::stretch` | `above_its_budget_the_builder_lays_out_what_waits_and_holds_little`, `a_large_merk_under_a_small_budget_keeps_its_chains_and_its_fill`, `a_grove_of_many_merks_under_a_small_budget_reads_back` |
 | M27 | `FlatBulk` | `the_builder_of_a_flat_tree_holds_a_page_of_each_level` (`lignin-tree/tests/maker_alloc.rs`) |
 | M28, M29 | `Bulk::make`, `values`, `FlatBulk` | `a_small_merk_is_one_page_that_reads_back`, `groves_of_every_shape_read_back_as_they_were_given`, `the_store_in_memory_gives_each_number_and_place_once_and_holds_an_image_to_both` |
-| M31 | `check::Walk::merk` | `a_link_that_names_no_record_or_no_page_is_refused`, `a_page_of_another_kind_than_its_link_says_is_refused`, `a_node_with_two_records_and_links_that_go_round_are_refused`, `keys_out_of_order_and_a_wrong_length_of_a_childs_key_are_refused`, `a_value_that_is_not_where_its_record_says_is_refused`, `a_node_with_two_values_and_a_value_that_nothing_names_are_found` |
+| M31 | `check::Walk::merk` | `a_link_that_names_no_record_or_no_page_is_refused`, `a_page_of_another_kind_than_its_link_says_is_refused`, `a_node_with_two_records_and_links_that_go_round_are_refused`, `links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused`, `keys_out_of_order_and_a_wrong_length_of_a_childs_key_are_refused`, `a_value_that_is_not_where_its_record_says_is_refused`, `a_node_with_two_values_and_a_value_that_nothing_names_are_found` |
 | M32 | `check::Walk::merk` | `value_pages_of_a_merks_own_are_held_to_their_chain`, `the_flag_of_a_merks_own_pages_is_held_to_every_value` |
 | M33 | `check::Walk` | `the_pages_of_a_long_value_are_held_to_what_its_entry_says` |
 | M34 | `check::Walk::flat` | `a_walk_refuses_a_tree_whose_pages_are_not_in_their_order_or_at_their_level` |

@@ -245,6 +245,48 @@ fn a_node_with_two_records_and_links_that_go_round_are_refused() {
 }
 
 #[test]
+fn links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused() {
+    // Records that are each the right child of the one before: 512 of
+    // them are a Merk as deep as one may be, and one more is not.
+    const A_PAGE: usize = 50;
+    for count in [512usize, 513] {
+        let mut store = MemStore::new();
+        let pages: Vec<PageNumber> = (0..count.div_ceil(A_PAGE))
+            .map(|_| store.number().unwrap())
+            .collect();
+        let keys: Vec<[u8; 2]> = (0..count).map(|nth| (nth as u16).to_be_bytes()).collect();
+        let place = |nth: usize| at(pages[nth / A_PAGE], nth % A_PAGE);
+        for (page, &number) in pages.iter().enumerate() {
+            let records: Vec<(usize, Node<'_>)> = (page * A_PAGE..count.min((page + 1) * A_PAGE))
+                .map(|nth| {
+                    let node = Node {
+                        right: (nth + 1 < count).then(|| to(place(nth + 1), 2)).flatten(),
+                        ..leaf(nth as u64 + 1, &keys[nth])
+                    };
+                    (nth % A_PAGE, node)
+                })
+                .collect();
+            spine(&mut store, number, &records);
+        }
+        let mut seen = 0;
+        let walked = Walk::new(&store).merk(place(0), false, &mut |_| seen += 1);
+        match count {
+            512 => {
+                walked.unwrap();
+                assert_eq!(seen, 512);
+            }
+            _ => {
+                let error = walked.unwrap_err();
+                assert!(
+                    matches!(error, CheckError::TooDeep(deepest) if deepest == place(512)),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn keys_out_of_order_and_a_wrong_length_of_a_childs_key_are_refused() {
     for (left_key, right_key, key_len, expected) in [
         (&b"z"[..], &b"x"[..], 1, "order"),

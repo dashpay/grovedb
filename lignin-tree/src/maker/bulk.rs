@@ -307,7 +307,7 @@ fn height(link: Option<&HeldLink>) -> u16 {
 ///
 /// The records whose page is not made yet, and the values that wait for
 /// a value page: of a Merk that is being given, less than half a page of
-/// them; of a small Merk, all of them, until its root has a spine page.
+/// them; of a small Merk, all of them, until their shared page is made.
 /// The rules are those of `docs/lignindb/v2-maker.md`, by their numbers.
 ///
 /// Where no layout was early, [`Self::place`] lays out the spine of its
@@ -692,7 +692,9 @@ impl Bulk {
         let own_value_pages = match &mut open.values {
             Values::Own(pages) => {
                 pages.end(load, &mut self.report.values)?;
-                open.outside == open.nodes
+                // A Merk with no node is not said to have its values in
+                // pages of its own, though an early layout gave it some.
+                open.nodes > 0 && open.outside == open.nodes
             }
             Values::Undecided(entries, bytes) => {
                 if let (Some(root), false) = (open.done, entries.is_empty()) {
