@@ -5,11 +5,17 @@
 //! from page number to place and image, a counter of page numbers with
 //! the numbers that were given up, and a counter of places. It holds an
 //! image to its place when it takes it, as a store does before it writes.
+//!
+//! It has one state of the table, the newest: a write-back that is
+//! carried out makes the next epoch in place, and the images it replaced
+//! are gone. One session is open at a time, so a write-back that is
+//! carried out ends the reservation of every number it was given and
+//! did not use.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lignin_format::v2::{Epoch, Identity, Image, NodePlace, PageKind, PageNumber, Place};
-use lignin_store::v2::{image::held, Error as StoreError, Load, Pages, Places, Refusal};
+use lignin_store::v2::{image::held, Error as StoreError, Load, Pages, Places, Refusal, WriteBack};
 
 /// The file every place of a store in memory is in.
 const FILE: u8 = 1;
@@ -30,6 +36,14 @@ pub struct MemStore {
     written: HashSet<Place>,
     /// Every write, in its order.
     writes: Vec<(PageNumber, Place)>,
+    /// How many write-backs were carried out: the epoch of the table.
+    carried: u64,
+    /// The nodes that the last write-back gave a place.
+    moved: HashMap<Identity, NodePlace>,
+    /// What the last write-back named: the pages of the top, and the
+    /// root of the flat tree.
+    top: Vec<(PageNumber, u8)>,
+    flat_root: Option<PageNumber>,
 }
 
 impl MemStore {
@@ -80,6 +94,78 @@ impl MemStore {
         self.kinds().get(&kind.code()).copied().unwrap_or(0)
     }
 
+    /// The pages of the top that the last write-back named, each with
+    /// its level.
+    pub fn top(&self) -> &[(PageNumber, u8)] {
+        &self.top
+    }
+
+    /// The root of the flat tree that the last write-back named.
+    pub fn flat_root(&self) -> Option<PageNumber> {
+        self.flat_root
+    }
+
+    /// Carries `back` out as the store does, and says which epoch that
+    /// made.
+    ///
+    /// The value is held to what can be said of it alone
+    /// ([`WriteBack::check`]) and then to the table: each place is one
+    /// this store gave and did not write, each number that has an image
+    /// is one the table has or one this store gave, a number that is
+    /// given up is one the table has, and the root of the flat tree and
+    /// the pages of the top are pages of the new table. A write-back
+    /// that is refused changes nothing.
+    ///
+    /// The table then takes the images and loses the numbers given up,
+    /// which may be given again, as may the numbers that were given and
+    /// not written.
+    pub fn carry_out(&mut self, back: &WriteBack) -> Result<Epoch, StoreError> {
+        back.check()?;
+        let mut images = HashSet::new();
+        for ((page, place), _) in back.images() {
+            if !self.table.contains_key(&page) && !self.numbers.contains(&page) {
+                return Err(Refusal::ForeignPage { page }.into());
+            }
+            if self.written.contains(&place) {
+                return Err(Refusal::PlaceTwice { place }.into());
+            }
+            if !self.places.contains(&place) {
+                return Err(Refusal::ForeignPlace { place }.into());
+            }
+            images.insert(page);
+        }
+        if let Some(&page) = (back.given_up().iter()).find(|page| !self.table.contains_key(page)) {
+            return Err(StoreError::NoPage { page });
+        }
+        // What is given up is named neither in the top nor as the flat
+        // root: the check of the value held that.
+        let named = (back.top_pages().iter().map(|&(page, _)| page)).chain(back.flat_root());
+        for page in named {
+            if !images.contains(&page) && !self.table.contains_key(&page) {
+                return Err(StoreError::NoPage { page });
+            }
+        }
+        for ((page, place), image) in back.images() {
+            self.numbers.remove(&page);
+            self.places.remove(&place);
+            self.written.insert(place);
+            self.table.insert(page, (place, Box::new(*image)));
+            self.writes.push((page, place));
+        }
+        for page in back.given_up() {
+            self.table.remove(page);
+            self.given_up.insert(page.get());
+        }
+        (self.given_up).extend(self.numbers.drain().map(PageNumber::get));
+        self.moved = (back.moved_nodes().iter())
+            .map(|moved| (moved.identity, moved.place))
+            .collect();
+        self.top = back.top_pages().to_vec();
+        self.flat_root = back.flat_root();
+        self.carried += 1;
+        Ok(self.epoch())
+    }
+
     /// Takes `page` out of the table: its number is given up, and may be
     /// given again.
     pub fn give_up(&mut self, page: PageNumber) -> Result<(), StoreError> {
@@ -95,7 +181,7 @@ impl Pages for MemStore {
     type Pin<'a> = &'a Image;
 
     fn epoch(&self) -> Epoch {
-        Epoch::FIRST
+        Epoch::new(self.carried)
     }
 
     fn page(&self, page: PageNumber) -> Result<&Image, StoreError> {
@@ -104,8 +190,8 @@ impl Pages for MemStore {
             .ok_or(StoreError::NoPage { page })
     }
 
-    fn moved(&self, _: Identity) -> Option<NodePlace> {
-        None
+    fn moved(&self, identity: Identity) -> Option<NodePlace> {
+        self.moved.get(&identity).copied()
     }
 
     fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {

@@ -10,8 +10,9 @@ use lignin_format::v2::{
     Generation, Identity, Image, NodePlace, PageKind, PageNumber, Place, Slot, SpineBuilder,
 };
 
+use lignin_format::CommitVersion;
 use lignin_store::v2::{
-    image::held, Error as StoreError, ImageFault, Load, Pages, Places, Refusal,
+    image::held, Error as StoreError, ImageFault, Load, Pages, Places, Refusal, WriteBack,
 };
 
 use crate::maker::{
@@ -788,4 +789,126 @@ fn the_store_in_memory_gives_each_number_and_place_once_and_holds_an_image_to_bo
         Err(ImageFault::Unnumbered(PageKind::Table))
     ));
     assert_eq!(StoreError::NoNumber.to_string(), "no page number is left");
+}
+
+#[test]
+fn the_store_in_memory_carries_a_write_back_out_or_changes_nothing() {
+    let mut store = MemStore::new();
+    let image = |number: PageNumber, place: Place, node: u64| -> Image {
+        let mut builder = SpineBuilder::new(number);
+        builder.push(Slot::MIN, &leaf(node, b"m")).unwrap();
+        builder.finish(place).unwrap()
+    };
+    let back = |store: &mut MemStore| {
+        let counter = lignin_format::v2::Counter::at(id(9));
+        (
+            WriteBack::new(CommitVersion::new(1).unwrap(), counter),
+            store.place().unwrap(),
+        )
+    };
+    // A load leaves two pages; the table is of the first epoch.
+    let (a, b) = two(&mut store);
+    for page in [a, b] {
+        let place = store.place().unwrap();
+        store.write(page, place, &image(page, place, 1)).unwrap();
+    }
+    let first = store.epoch();
+    let before = store.clone();
+    let same = |store: &MemStore| {
+        store.epoch() == first
+            && store.len() == 2
+            && store.get(a).map(|found| found.0) == before.get(a).map(|found| found.0)
+            && store.writes() == before.writes()
+    };
+
+    // A number the store never gave, and one it has that is given up twice.
+    let stranger = PageNumber::new(77).unwrap();
+    let (mut bad, place) = back(&mut store);
+    bad.image(stranger, place, image(stranger, place, 2));
+    let error = store.carry_out(&bad).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::ForeignPage { page }) if page == stranger),
+        "{error}"
+    );
+    let (mut bad, _) = back(&mut store);
+    bad.give_up(stranger);
+    let error = store.carry_out(&bad).unwrap_err();
+    assert!(
+        matches!(error, StoreError::NoPage { page } if page == stranger),
+        "{error}"
+    );
+    // A place the store did not give, and one that is written.
+    let nowhere = Place::new(place.file(), 4_000).unwrap();
+    let (mut bad, _) = back(&mut store);
+    bad.image(a, nowhere, image(a, nowhere, 2));
+    let error = store.carry_out(&bad).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::ForeignPlace { place }) if place == nowhere),
+        "{error}"
+    );
+    let taken = before.get(b).unwrap().0;
+    let (mut bad, _) = back(&mut store);
+    bad.image(a, taken, image(a, taken, 2));
+    let error = store.carry_out(&bad).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::PlaceTwice { place }) if place == taken),
+        "{error}"
+    );
+    // A page of the top and a flat root that the new table does not have.
+    let (mut bad, _) = back(&mut store);
+    bad.top(stranger, 1);
+    let error = store.carry_out(&bad).unwrap_err();
+    assert!(
+        matches!(error, StoreError::NoPage { page } if page == stranger),
+        "{error}"
+    );
+    let (mut bad, _) = back(&mut store);
+    bad.set_flat_root(Some(stranger));
+    let error = store.carry_out(&bad).unwrap_err();
+    assert!(
+        matches!(error, StoreError::NoPage { page } if page == stranger),
+        "{error}"
+    );
+    // What the value's own check refuses is refused here.
+    let (mut bad, place) = back(&mut store);
+    bad.image(a, place, image(a, place, 2));
+    bad.moved(id(2), at(b, 0));
+    let error = store.carry_out(&bad).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::MovedOutside { .. })),
+        "{error}"
+    );
+    // None of them changed the table.
+    assert!(same(&store));
+
+    // One that holds: `a` again at a new place, `b` given up, a new page.
+    let (mut good, place) = back(&mut store);
+    let c = store.number().unwrap();
+    let spare = store.number().unwrap();
+    let further = store.place().unwrap();
+    good.image(a, place, image(a, place, 2));
+    good.image(c, further, image(c, further, 3));
+    good.give_up(b);
+    good.moved(id(2), at(a, 0));
+    good.moved(id(3), at(c, 0));
+    good.top(a, 1);
+    good.top(c, 2);
+    good.set_flat_root(Some(c));
+    let epoch = store.carry_out(&good).unwrap();
+    assert_eq!(Some(epoch), first.next());
+    assert_eq!(store.epoch(), epoch);
+    assert_eq!(store.numbers().collect::<Vec<_>>(), vec![a, c]);
+    assert_eq!(store.get(a).map(|found| found.0), Some(place));
+    assert!(matches!(store.page(b), Err(StoreError::NoPage { .. })));
+    assert_eq!(store.moved(id(2)), Some(at(a, 0)));
+    assert_eq!(store.moved(id(3)), Some(at(c, 0)));
+    assert_eq!(store.moved(id(1)), None);
+    assert_eq!(store.top(), &[(a, 1), (c, 2)]);
+    assert_eq!(store.flat_root(), Some(c));
+    // The number given up and the number that was given and not written
+    // are given again, the lower first.
+    let again = [store.number().unwrap(), store.number().unwrap()];
+    let mut expected = [b, spare];
+    expected.sort();
+    assert_eq!(again, expected);
 }
