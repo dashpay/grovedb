@@ -63,6 +63,7 @@ pub struct RocksDbStorage {
 - Memory-mapped I/O for reads and writes
 - Parallelism based on CPU cores
 - Atomic flush across column families
+- 10-bit bloom filters on every column family, so reads of absent keys skip data blocks
 - Auto-creation of missing column families
 
 ### Prefixed Storage Design
