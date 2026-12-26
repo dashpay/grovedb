@@ -4299,8 +4299,8 @@ impl<'s> Txn<'s> {
     ///
     /// No node and no flat record is copied. A moved Merk goes to its
     /// new prefix with the generation its nodes are kept under, the
-    /// generation of its flat records, and the prefix under which the
-    /// pages have both. It takes another name there and leaves the one
+    /// generation of its flat records, the prefix under which the
+    /// pages have both, and the root it has when the move is made. It takes another name there and leaves the one
     /// it had: what is entered below it, and that the move does not
     /// name, stands no more, as below a Merk that is dropped. A subtree
     /// that the move names goes to its new prefix with the new name in
@@ -4377,12 +4377,20 @@ impl<'s> Txn<'s> {
             let mut pairs = Vec::new();
             for (old, new) in moving.below {
                 asked(*old)?;
-                let Some(below) = state.stood(self.session, *old)?.merk().cloned() else {
+                let under = state.stood(self.session, *old)?;
+                let Some(below) = under.merk().cloned() else {
                     continue;
                 };
                 if !below.above.contains(&merk.name) {
                     return refuse(BatchError::Moved { subtree: *old });
                 }
+                // The root goes with the Merk, as it is when the move
+                // is made.
+                let root = state.root_of(&below, under.own.is_none());
+                let below = Arc::new(Standing {
+                    root,
+                    ..Standing::clone(&below)
+                });
                 pairs.push((*old, *new, below));
             }
             // What it does not name: a subtree with a node, and one that
@@ -4456,6 +4464,7 @@ impl<'s> Txn<'s> {
             let moved = Standing {
                 name,
                 host: Some(stated),
+                root: state.root_of(&merk, stood.committed.is_some()),
                 if_absent: false,
                 cleared: false,
                 host_in_pages: None,

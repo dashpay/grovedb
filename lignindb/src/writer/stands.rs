@@ -151,8 +151,10 @@ pub(super) struct Standing {
     pub(super) tree_type: Small,
     pub(super) host: Option<HostName>,
     /// The key of its root where it was entered: what the pages have
-    /// for a Merk of theirs, and none for one that was made. A root
-    /// that a change set stated since is kept by the Merk's generation.
+    /// for a Merk of theirs, none for one that was made, and for one
+    /// that a move brought the root it had when the move was made. A
+    /// root that a change set stated since is kept by the Merk's
+    /// generation.
     pub(super) root: Option<Key>,
     /// Whether an enter if absent made it: it is held to its host where
     /// its transaction commits (`transactions.md` CV9a), and it stands

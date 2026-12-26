@@ -1459,6 +1459,59 @@ fn a_merk_goes_to_the_prefix_of_one_that_leaves_with_another_move_of_the_batch()
     moved_along(&session.begin());
 }
 
+/// A Merk that a transaction moves keeps its root for that transaction.
+/// A commit before stated the root; the mover asks for the entry of the
+/// subtree under the prefix it brought the Merk to, and is answered the
+/// root before its commit as after it. An entry with no root there would
+/// say of a Merk with nodes that it has none.
+#[test]
+fn a_moved_merk_has_its_root_under_its_new_prefix_before_the_commit() {
+    let session = Session::over(3).unwrap().with_hosts_left_behind();
+    let pages = pages();
+    let root_under = |txn: &Txn<'_>, subtree| match txn.entry(&Asked(&pages), subtree).unwrap() {
+        Entered::This { root_key, .. } => root_key,
+        other => panic!("{other:?}"),
+    };
+    // A commit makes a node the root of the Merk under `Z`.
+    let maker = session.begin();
+    let node = [put(b"n", &[1; 32], ValuePut::Value(b"item"), None)];
+    let made = MerkWrite {
+        root: RootPut::Set(Some(b"n")),
+        ..merk(Z, &node, &[])
+    };
+    apply(&maker, &pages, &[], &[made], &[]).expect("a node");
+    assert_eq!(maker.commit(), Ok(Committed::Published(1)));
+
+    // The subtree goes to `Y`, under a new node `k` of `X`.
+    let txn = session.begin();
+    assert_eq!(root_under(&txn, Z), Some(b"n".to_vec()));
+    let hosted = [Y];
+    let host = NodePut {
+        hosted: Hosted::Set(&hosted),
+        ..put(b"k", &[2; 32], ValuePut::Value(b"tree"), None)
+    };
+    let moves = [SubtreeWrite::Move {
+        from: Z,
+        to: Y,
+        host: HostPut {
+            subtree: X,
+            key: b"k",
+            position: 0,
+        },
+        read: Some(cell(1)),
+        below: &[],
+    }];
+    apply(&txn, &pages, &moves, &[merk(X, &[host], &[])], &[]).expect("the subtree is moved");
+    assert!(!entered(&txn, &pages, Z));
+    assert_eq!(
+        root_under(&txn, Y),
+        Some(b"n".to_vec()),
+        "before the commit"
+    );
+    assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+    assert_eq!(root_under(&session.begin(), Y), Some(b"n".to_vec()));
+}
+
 /// An enter is judged again at the commit of its transaction, by the
 /// first thing the transaction stated of the prefix and whatever it did
 /// there afterwards: a subtree that it entered and then dropped, or
