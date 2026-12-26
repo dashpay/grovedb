@@ -17,7 +17,7 @@ pub struct MerkCommitter {
 impl MerkCommitter {
     pub(in crate::merk) fn new(height: u8, levels: u8) -> Self {
         Self {
-            batch: Vec::with_capacity(10000),
+            batch: Vec::new(),
             height,
             levels,
         }
