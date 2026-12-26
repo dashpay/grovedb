@@ -7,7 +7,7 @@ use std::{path::PathBuf, sync::Arc};
 use lignin_format::{
     v2::{
         log::{GroupWriter, LogStart, FIRST_ITEM_OFFSET},
-        manifest::{FileState, LiveFile},
+        manifest::{FileState, LiveFile, Position},
         Adopted, Counter, Identity, PageNumber, Place,
     },
     CommitVersion, FileId,
@@ -99,12 +99,20 @@ fn turn(vfs: &SimVfs, log: &mut Log) {
     log.turned(next);
 }
 
+/// The position of the first group of the file `file` of a log.
+fn start_of(file: FileId) -> Position {
+    Position {
+        file,
+        offset: super::FIRST_ITEM_OFFSET,
+    }
+}
+
 fn read(vfs: &SimVfs, files: &[LiveFile], covered: u64) -> Result<LogRead, Error> {
     read_log(
         vfs,
         &dir(),
         files,
-        FileId::MIN,
+        start_of(FileId::MIN),
         version(covered),
         Rules::ALL,
     )
@@ -269,7 +277,7 @@ fn the_log_turns_to_another_file_and_drops_what_is_covered() {
             &vfs,
             &dir(),
             &files,
-            file_id(2),
+            start_of(file_id(2)),
             version(covered),
             Rules::ALL,
         )
@@ -535,7 +543,14 @@ fn a_record_of_a_kind_that_is_not_given_refuses_the_store_and_is_no_end() {
     // A reader without the rule takes it for the end, and the commit
     // behind it is lost.
     let without = Rules::ALL.without(Rule::KnownKinds);
-    let read_back = read_log(&vfs, &dir(), &files, FileId::MIN, version(0), without);
+    let read_back = read_log(
+        &vfs,
+        &dir(),
+        &files,
+        start_of(FileId::MIN),
+        version(0),
+        without,
+    );
     assert_eq!(versions(&read_back.expect("the log")), [1]);
 }
 
@@ -584,8 +599,15 @@ fn every_state_a_crash_can_leave_of_long_sessions() {
             let files = log.live(None).expect("the files");
             let from = log.first().1.get();
             for after in crash_states(&vfs) {
-                let read_back = read_log(&after, &dir(), &files, first, version(from), Rules::ALL)
-                    .expect("the log");
+                let read_back = read_log(
+                    &after,
+                    &dir(),
+                    &files,
+                    start_of(first),
+                    version(from),
+                    Rules::ALL,
+                )
+                .expect("the log");
                 let read_versions = versions(&read_back);
                 let reached = read_versions.last().copied().unwrap_or(from);
                 assert!(reached >= durable && reached <= last, "{seed}: {reached}");
@@ -674,4 +696,70 @@ fn a_file_that_a_failed_creation_could_not_remove_uses_up_its_id() {
     log.sync().expect("a sync");
     let files = log.live(None).expect("the files");
     assert_eq!(versions(&read(&vfs, &files, 0).expect("the log")), [1, 2]);
+}
+
+#[test]
+fn the_log_is_read_from_the_position_of_its_base_and_from_no_other_place() {
+    let vfs = sim(9);
+    let mut log = log_after(&vfs, 0);
+    let mut ends = vec![super::FIRST_ITEM_OFFSET];
+    for raw in 1..=3 {
+        append(&mut log, raw).expect("an append");
+        ends.push(log.active_len());
+    }
+    turn(&vfs, &mut log);
+    append(&mut log, 4).expect("an append");
+    log.sync().expect("a sync");
+    let files = log.live(None).expect("the files");
+    let read_from = |file: u32, offset: u64, files: &[LiveFile]| {
+        let from = Position {
+            file: file_id(file),
+            offset,
+        };
+        read_log(&vfs, &dir(), files, from, version(0), Rules::ALL)
+    };
+    let damaged = |read: Result<LogRead, Error>| match read {
+        Err(Error::Damaged { what }) => what,
+        other => panic!("{other:?}"),
+    };
+    // From the first group, from behind each group, and from the end of
+    // the file: the groups before the position are not taken.
+    for (taken, offset) in ends.iter().enumerate() {
+        let read = read_from(1, *offset, &files).expect("the log");
+        let want: Vec<u64> = (taken as u64 + 1..=4).collect();
+        assert_eq!(versions(&read), want, "{taken}");
+    }
+    // No group begins inside a group or behind the end, and none before
+    // the first: at nothing, in the header of the file, in its start.
+    let header = lignin_format::v2::file::FileHeader::ENCODED_LEN as u64;
+    for offset in [ends[1] + 1, ends[3] + 1, 0, header, ends[0] - 1] {
+        let what = damaged(read_from(1, offset, &files));
+        assert!(what.contains("no group begins there"), "{offset}: {what}");
+    }
+    // A file with no group ends at its first group's place, and is read
+    // from there and from nowhere else.
+    let empty = sim(10);
+    let log = log_after(&empty, 0);
+    let none = log.live(None).expect("the files");
+    for (offset, reads) in [(ends[0], true), (header, false), (ends[0] + 1, false)] {
+        let from = Position {
+            file: file_id(1),
+            offset,
+        };
+        let read = read_log(&empty, &dir(), &none, from, version(0), Rules::ALL);
+        assert_eq!(read.is_ok(), reads, "{offset}");
+    }
+    // The file of the position is the first that is read: a manifest that
+    // does not name it names no log.
+    assert!(damaged(read_from(1, ends[0], &files[1..])).contains("names no file"));
+    assert!(damaged(read_from(3, ends[0], &files)).contains("names no file"));
+    // The file after it is read from its first group, for a store whose
+    // pages cover the commits before it.
+    let second = Position {
+        file: file_id(2),
+        offset: ends[0],
+    };
+    let read = read_log(&vfs, &dir(), &files[1..], second, version(3), Rules::ALL);
+    assert_eq!(versions(&read.expect("the log")), [4]);
+    assert!(damaged(read_from(2, ends[0], &files[1..])).contains("begins above"));
 }

@@ -45,7 +45,7 @@ use lignin_format::{
     v2::{
         file::{FileHeader, FileKind},
         log::{scan, write_file_start, Entry, LogStart, FIRST_ITEM_OFFSET},
-        manifest::{FileState, LiveFile},
+        manifest::{FileState, LiveFile, Position},
         Adopted, Counter, Fault,
     },
     CommitVersion, FileId,
@@ -551,21 +551,28 @@ pub(crate) struct LogRead {
     pub(crate) address: u64,
 }
 
-/// Reads the log that `files` name, from the file `from` on: the groups
-/// of the commits above `covered` (L6).
+/// Reads the log that `files` name, from the position `from` on: the
+/// groups of the commits above `covered` (L6). The position is that of a
+/// group in the first of the files, or its end; what lies before it in
+/// that file is not taken.
 pub(crate) fn read_log(
     vfs: &dyn Vfs,
     dir: &Path,
     files: &[LiveFile],
-    from: FileId,
+    from: Position,
     covered: CommitVersion,
     rules: Rules,
 ) -> Result<LogRead, Error> {
     let mut read = LogRead::default();
     let mut after = None;
     let listed: Vec<&LiveFile> = (files.iter())
-        .filter(|file| file.kind() == FileKind::Log && file.number() >= from.get())
+        .filter(|file| file.kind() == FileKind::Log && file.number() >= from.file.get())
         .collect();
+    if listed.first().map(|file| file.number()) != Some(from.file.get()) {
+        return Err(Error::Damaged {
+            what: "the manifest names no file of the log where the log goes on",
+        });
+    }
     for (at, live) in listed.iter().enumerate() {
         let id = FileId::new(live.number()).ok_or(Error::Damaged {
             what: "the manifest names a file of the log with no id",
@@ -613,9 +620,22 @@ pub(crate) fn read_log(
         }
         read.address = start.base;
         let mut last = start.after;
+        // In the file the position lies in, the groups before it are not
+        // the log's any more: the base has them. Every file behind it is
+        // read from its first group.
+        let begin = if at == 0 {
+            from.offset
+        } else {
+            FIRST_ITEM_OFFSET
+        };
+        let mut met = false;
         for (offset, group) in &mut groups {
             last = group.version();
             read.last = Some((group.version(), group.counter()));
+            met |= offset == begin;
+            if offset < begin {
+                continue;
+            }
             if group.version() > covered || !rules.holds(Rule::AboveCovered) {
                 let end = offset as usize + group.encoded_len();
                 read.groups.extend_from_slice(&bytes[offset as usize..end]);
@@ -630,6 +650,11 @@ pub(crate) fn read_log(
                         .collect(),
                 });
             }
+        }
+        if !(met || groups.valid_len() == begin) {
+            return Err(Error::Damaged {
+                what: "the log does not go on where the manifest says: no group begins there",
+            });
         }
         read.address += groups.valid_len();
         after = Some(last);

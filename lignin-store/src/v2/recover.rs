@@ -178,7 +178,7 @@ pub(crate) fn recover(
     }
 
     let covered = table.head().covers;
-    let log = read_log(vfs, dir, &manifest.files, base.log.file, covered, rules)?;
+    let log = read_log(vfs, dir, &manifest.files, base.log, covered, rules)?;
     let mut adoptions = Vec::new();
     for facts in &log.facts {
         for adopted in &facts.adopted {
