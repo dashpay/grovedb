@@ -683,14 +683,36 @@ fn pending_values_stay_exact_when_not_retained() {
 
     let value = vec![6; MAX_SAMPLE_BYTES - 8];
     let fitting = MAX_WRITTEN_BYTES / MAX_SAMPLE_BYTES;
-    for i in 0..=fitting {
-        tx.put(i.to_be_bytes(), &value).unwrap();
+    for i in 0..fitting as u64 {
         tx.put(i.to_be_bytes(), &value).unwrap();
     }
-    assert!(written(&tx) <= fitting);
-    for i in [0, fitting] {
+    // A full record still replaces a value it holds without starting over.
+    tx.put(0u64.to_be_bytes(), &value).unwrap();
+    assert_eq!(written(&tx), fitting);
+    tx.put((fitting as u64).to_be_bytes(), &value).unwrap();
+    assert_eq!(written(&tx), 1);
+    for i in [0, fitting as u64] {
         assert_eq!(tx.get(i.to_be_bytes()).unwrap().unwrap(), value);
     }
     tx.rollback_undo_scope().unwrap();
     assert!(dump(&tx).is_empty());
+}
+
+#[test]
+fn failed_batch_capture_does_not_publish_unapplied_values() {
+    let store = TempStorage::new();
+    let tx = store.start_transaction();
+    tx.put(b"first", b"before").unwrap();
+    let before = dump(&tx);
+    tx.begin_undo_scope().unwrap();
+    tx.undo.borrow_mut().fail_on_key = Some(b"second".to_vec());
+    let mut batch = WriteBatchWithTransaction::default();
+    batch.put(b"first", b"after");
+    batch.put(b"second", b"after");
+    assert!(tx.rebuild_from_writebatch(&batch).is_err());
+    assert_eq!(tx.get(b"first").unwrap().unwrap(), b"before");
+    assert_eq!(dump(&tx), before);
+    tx.undo.borrow_mut().fail_on_key = None;
+    tx.rollback_undo_scope().unwrap();
+    assert_eq!(dump(&tx), before);
 }

@@ -71,7 +71,11 @@ impl Written {
             }
             return;
         }
-        if self.bytes + size > MAX_WRITTEN_BYTES {
+        let replaced = self
+            .values
+            .get(key)
+            .map_or(0, |old| Self::size(key, old.as_deref()));
+        if self.bytes - replaced + size > MAX_WRITTEN_BYTES {
             *self = Self::default();
         }
         self.bytes += size;
@@ -457,6 +461,8 @@ impl Tx<'_> {
         let State {
             scopes,
             written: Some(written),
+            #[cfg(test)]
+            fail_on_key,
             ..
         } = &mut *state
         else {
@@ -486,14 +492,23 @@ impl Tx<'_> {
         // Validate the entire immutable batch before touching the cache
         // or journal. A second walk avoids copying every repeated key.
         visit(batch, |id, _, _| slot_for(id).map(|_| ()))?;
-        visit(batch, |id, key, value| {
+        let captured = visit(batch, |id, key, value| {
             let slot = slot_for(id)?;
+            #[cfg(test)]
+            if fail_on_key.as_deref() == Some(key) {
+                return Err(StorageError("injected capture error".into()));
+            }
             self.capture(scope, written, slot, Some(handles[slot]), key)?;
             if slot == 0 {
                 written.set(key, value);
             }
             Ok(())
-        })
+        });
+        if captured.is_err() {
+            // The batch will not be applied, so neither are the values noted.
+            *written = Written::default();
+        }
+        captured
     }
 
     /// Pass on the outcome of a write [`Tx::record_before_write`] or
