@@ -378,3 +378,27 @@ fn a_tree_that_two_transactions_enter_one_after_the_other_is_as_on_todays_transa
         }
     }
 }
+
+/// A wipe is refused by name. The writer reads the pages as its base and
+/// writes none of them: a wipe of the pages under it would leave
+/// everything that its layer holds, and a read after it would answer
+/// what was wiped. What was written is read after the refusal.
+#[test]
+fn a_wipe_is_refused_by_name_and_what_was_written_is_read_after_it() {
+    let version = GroveVersion::latest();
+    let scratch = tempfile::tempdir().expect("a directory");
+    let unkept = LigninEngine::open_keeping_nothing(scratch.path(), &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("a new database"));
+    let nowhere: &[&[u8]] = &[];
+    let item = grovedb::Element::new_item(b"v".to_vec());
+    (unkept.insert(nowhere, b"k", item.clone(), None, None, version))
+        .unwrap()
+        .expect("an item");
+    let refused = unkept.wipe().expect_err("a wipe is not taken");
+    assert!(
+        refused.to_string().contains("does not take a wipe"),
+        "{refused}"
+    );
+    let read = unkept.get(nowhere, b"k", None, version).unwrap();
+    assert_eq!(read.expect("the item is read after the refusal"), item);
+}

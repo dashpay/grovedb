@@ -318,6 +318,13 @@ impl<'s> LigninUnkept<'s> {
         }
     }
 
+    /// What a call is refused with that the writer that keeps nothing
+    /// does not take, and that no view of a transaction is asked for:
+    /// `what` names the call.
+    pub fn does_not_take(what: &'static str) -> Error {
+        not_yet(what)
+    }
+
     /// The transaction, or for the view of a write scope the handle
     /// that reads and writes through the scope.
     pub fn txn(&self) -> &Txn<'s> {

@@ -230,7 +230,8 @@ impl LigninEngine {
     /// As [`Self::open_with`], with every write from here on made through
     /// the writer that keeps nothing (`lignindb::writer`): **what is
     /// written is in memory alone and is gone when the engine is
-    /// dropped.** The database's pages are read and not written.
+    /// dropped.** The database's pages are read and not written: a
+    /// wipe, which would write them, is refused by name.
     ///
     /// **No API of this crate.** It is for the tests and the bench of
     /// that writer, and nothing else opens an engine this way: no
@@ -1866,6 +1867,14 @@ impl Engine for LigninEngine {
     }
 
     fn wipe(&self) -> Result<(), Error> {
+        // The writer that keeps nothing reads the pages as its base and
+        // writes none of them. A wipe of the pages under it would leave
+        // everything that its layer holds, and a read after it would
+        // answer what was wiped: it is refused by name.
+        if self.unkept.is_some() {
+            let refused = grovedb_merk::store::lignin::LigninUnkept::does_not_take("a wipe");
+            return Err(merk_error(refused));
+        }
         // One commit: the wipe, and the two subtrees every grove has.
         let normal = tree_type_bytes(TreeType::NormalTree);
         (self.db.wipe_entering(&hostless(&normal))).map_err(write_error)?;
