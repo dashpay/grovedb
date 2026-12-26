@@ -4,16 +4,19 @@
 //! [`lay_out`] reads the epoch below and the group, and decides where
 //! every record lies: it holds no pin when it returns. [`Layout::write`]
 //! takes numbers and places from the store and makes the images.
-//! [`Made::name_top`] then names the pages of the top through the new
+//! [`Written::name_top`] then names the pages of the top through the new
 //! images and the pages that stay.
 //!
 //! # How the layout is restored
 //!
-//! A new record goes into the page of the record that names it. A page
-//! that then holds too much gives a subtree to the fullest page near it
-//! that takes it, and where none does, to a new page. A page that lost a
-//! record and is under half goes into a page near it. Only what hangs
-//! from a record at hand is moved: a subtree whose top is named by a
+//! A new record goes into the page of the record that names it, and one
+//! that a root of the group names into a new page. A page that then
+//! holds too much gives a subtree to the fullest page near it that takes
+//! it, and where none does, to a new page. A page that lost a record and
+//! is under half goes into a page near it. Whether a page takes a
+//! subtree is judged by what the subtree's records take in the page they
+//! lie in, and a page is looked at again while it holds too much. Only
+//! what hangs from a record at hand is moved: a subtree whose top is named by a
 //! record of the same page, or by a record that the group changed, or
 //! that the group changed itself, or that a root of the group names.
 //!
@@ -44,6 +47,7 @@ use lignin_format::v2::{
     flat,
     long::{self, PageList},
     long_index_page, long_page,
+    rows::Row as FlatRow,
     spine::{
         self, Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpinePage, Value, ValueKind,
     },
@@ -477,11 +481,18 @@ impl Layout {
         let Some(place) = named.at else {
             return Ok(None);
         };
-        self.load(pages, place.page())?;
         let fault = GroupFault::NoRecord {
             identity: named.identity,
             place,
         };
+        // A number that the epoch has no page of, and a page that is no
+        // spine page, hold no record.
+        match self.load(pages, place.page()) {
+            Ok(_) => {}
+            Err(MakeError::Store(lignin_store::v2::Error::NoPage { .. }))
+            | Err(MakeError::Format(FormatError::WrongPageKind { .. })) => return Err(fault.into()),
+            Err(error) => return Err(error),
+        }
         let index = (self.by_place.get(&place).copied()).ok_or(fault)?;
         if self.recs[index].identity != named.identity {
             return Err(fault.into());
@@ -849,20 +860,71 @@ pub fn lay_out<P: Pages, G: Group>(
     // entry that states hashes alone.
     let mut at_place: HashMap<NodePlace, Identity> = HashMap::new();
     let mut last: Option<Identity> = None;
-    let mut entries = 0usize;
     for entry in group.entries() {
         if last.is_some_and(|last| last >= entry.identity) {
             return Err(GroupFault::Order.into());
         }
         last = Some(entry.identity);
-        entries += 1;
         if let Some(place) = entry.at {
             at_place.insert(place, entry.identity);
         }
     }
+    // The roots: the root Merk's once, and each with the row that names
+    // it, under the key of a row of its kind and its generation.
+    let mut root_rows: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut bases = 0usize;
+    for (position, root) in group.roots().enumerate() {
+        let generation = root.generation;
+        bases += usize::from(root.kind == RootKind::Base);
+        match root.row {
+            Some(row) => {
+                let of_key = match (root.kind, FlatRow::of(row.key)) {
+                    (
+                        RootKind::Base | RootKind::Unhosted,
+                        Ok(FlatRow::Namespace { generation, .. }),
+                    )
+                    | (RootKind::Dropped, Ok(FlatRow::Drop { generation, .. })) => Some(generation),
+                    _ => None,
+                };
+                if of_key != Some(generation) {
+                    return Err(GroupFault::RowKey { generation }.into());
+                }
+                root_rows.push((row.key.to_vec(), position));
+            }
+            None if root.root.is_some() || root.kind == RootKind::Base => {
+                return Err(GroupFault::NoRow { generation }.into())
+            }
+            None => {}
+        }
+    }
+    if bases != 1 {
+        return Err(GroupFault::Base { named: bases }.into());
+    }
+    root_rows.sort();
+    if root_rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(GroupFault::RowOrder.into());
+    }
+    // The rows: in the order of their keys, each once, none under the
+    // key of a root's row and none that names a root. They are held to
+    // that before any of them is put.
+    let of_root =
+        |key: &[u8]| (root_rows.binary_search_by(|(held, _)| held.as_slice().cmp(key))).is_ok();
+    let mut before: Option<&[u8]> = None;
+    for row in group.rows() {
+        if before.is_some_and(|before| before >= row.key) || of_root(row.key) {
+            return Err(GroupFault::RowOrder.into());
+        }
+        before = Some(row.key);
+        if row.value.is_some_and(|value| names_root(row.key, value)) {
+            return Err(GroupFault::RootRow.into());
+        }
+    }
     let mut reached: HashSet<Identity> = HashSet::new();
     let mut waiting: Vec<Visit> = Vec::new();
-    let mut root_rows: Vec<(Vec<u8>, usize)> = Vec::new();
+    // The Merk in which the epoch below named a node, by the node's
+    // place: of what a record named that the group states anew or
+    // removes.
+    let mut was_in: HashMap<NodePlace, Generation> = HashMap::new();
     for (position, root) in group.roots().enumerate() {
         let to = root.root.map(to_of);
         let merk = layout.merk(Mrk::new(
@@ -871,10 +933,6 @@ pub fn lay_out<P: Pages, G: Group>(
             Err(position),
             root.own_value_pages,
         ))?;
-        // The rows of the roots, by their keys.
-        if let Some(row) = root.row {
-            root_rows.push((row.key.to_vec(), position));
-        }
         layout.roots.push(Rooted {
             kind: root.kind,
             to,
@@ -896,8 +954,16 @@ pub fn lay_out<P: Pages, G: Group>(
         let identity = named.identity;
         let Some(entry) = group.entry(identity) else {
             // A node the group did not change: it stays where it is.
-            if named.at.is_none() {
+            let Some(place) = named.at else {
                 return Err(GroupFault::NoEntry { identity }.into());
+            };
+            // The record at its place is its own, as far as the entries
+            // and the pages that are read say.
+            let there = (at_place.get(&place).copied()).or_else(|| {
+                (layout.by_place.get(&place)).map(|&index| layout.recs[index].identity)
+            });
+            if there.is_some_and(|there| there != identity) {
+                return Err(GroupFault::NoRecord { identity, place }.into());
             }
             if from.is_none()
                 && let Some(index) = layout.find(pages, named)?
@@ -916,6 +982,9 @@ pub fn lay_out<P: Pages, G: Group>(
             return Err(GroupFault::ReachedTwice { identity }.into());
         }
         let found = layout.find(pages, named)?;
+        if let (Change::Record(_), Some(index)) = (entry.change, found) {
+            names_in(&layout.recs[index], entry.generation, &mut was_in);
+        }
         let index = match (entry.change, found) {
             (Change::Removed, _) => return Err(GroupFault::Removed { identity }.into()),
             (Change::Hashes { .. }, None) => {
@@ -950,8 +1019,22 @@ pub fn lay_out<P: Pages, G: Group>(
         layout.recs[index].rooted = from.is_none();
         layout.recs[index].measure()?;
         layout.touch(index);
+        // The nodes that a stated record names, as it states them.
+        let stated: Vec<Named> = match entry.change {
+            Change::Record(record) => {
+                let links = (record.left.iter().chain(&record.right)).map(|link| link.child);
+                let roots = match record.hosting {
+                    HostingBy::Merks(merks) => merks,
+                    _ => &[],
+                };
+                links
+                    .chain(roots.iter().filter_map(|merk| merk.root))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         // Its children and the roots it hosts, where the group changed
-        // them; and the Merks it hosts.
+        // them or the entry states them; and the Merks it hosts.
         let rec = &layout.recs[index];
         let mut named: Vec<(To, usize)> = (rec.left.iter().chain(&rec.right))
             .map(|link| (link.to, merk))
@@ -977,13 +1060,17 @@ pub fn lay_out<P: Pages, G: Group>(
         for (to, merk) in named.into_iter().rev() {
             let below = match to {
                 To::New(identity) => Named { identity, at: None },
-                To::Page(place) => match at_place.get(&place) {
-                    Some(&identity) => Named {
-                        identity,
-                        at: Some(place),
-                    },
-                    None => continue,
-                },
+                To::Page(place) => {
+                    let said = stated.iter().find(|named| named.at == Some(place));
+                    match (said, at_place.get(&place)) {
+                        (Some(&named), _) => named,
+                        (None, Some(&identity)) => Named {
+                            identity,
+                            at: Some(place),
+                        },
+                        (None, None) => continue,
+                    }
+                }
             };
             waiting.push(Visit {
                 named: below,
@@ -994,6 +1081,7 @@ pub fn lay_out<P: Pages, G: Group>(
     }
     // What the group removed leaves its page, and every other entry was
     // reached.
+    let mut removed: Vec<(Identity, NodePlace, Generation)> = Vec::new();
     for entry in group.entries() {
         let identity = entry.identity;
         match entry.change {
@@ -1006,6 +1094,8 @@ pub fn lay_out<P: Pages, G: Group>(
                     at: entry.at,
                 };
                 if let Some(index) = layout.find(pages, named)? {
+                    names_in(&layout.recs[index], entry.generation, &mut was_in);
+                    removed.extend(entry.at.map(|place| (identity, place, entry.generation)));
                     layout.take(index);
                     layout.recs[index].gone = true;
                     // Its value leaves the page it lay in.
@@ -1029,7 +1119,22 @@ pub fn lay_out<P: Pages, G: Group>(
             _ => {}
         }
     }
-    let _ = entries;
+    // A removed node is of the Merk in which the epoch below named it.
+    for (identity, place, generation) in removed {
+        if was_in.get(&place).is_some_and(|&named| named != generation) {
+            return Err(GroupFault::Generation { identity }.into());
+        }
+    }
+    // No record that stays names one that is gone.
+    let gone = (layout.recs.iter())
+        .filter(|rec| !rec.gone)
+        .flat_map(|rec| rec.names())
+        .filter_map(|to| layout.rec_of(to))
+        .find(|&below| layout.recs[below].gone);
+    if let Some(below) = gone {
+        let identity = layout.recs[below].identity;
+        return Err(GroupFault::Removed { identity }.into());
+    }
     layout.name_above();
     layout.settle(pages)?;
     // A record is as long whichever page its value lies in, so the
@@ -1037,9 +1142,7 @@ pub fn lay_out<P: Pages, G: Group>(
     layout.lay_values(pages)?;
     // The rows, those of the roots among them, in the order of their
     // keys.
-    root_rows.sort();
     let mut root_rows = root_rows.into_iter().peekable();
-    let mut last: Option<Vec<u8>> = None;
     let mut rows = group.rows().peekable();
     loop {
         let of_root = match (rows.peek(), root_rows.peek()) {
@@ -1063,13 +1166,40 @@ pub fn lay_out<P: Pages, G: Group>(
             }
             _ => return Err(MakeError::Broken("a row that was seen is gone")),
         };
-        if last.as_ref().is_some_and(|last| *last >= key) {
-            return Err(GroupFault::RowOrder.into());
-        }
         layout.row(pages, &key, entry)?;
-        last = Some(key);
     }
     Ok(layout)
+}
+
+/// Says of each node that the record `rec` names, as it was read, the
+/// generation of the Merk that the node is in: `generation` for a
+/// child, and for the root of a Merk that the record hosts that Merk's.
+fn names_in(rec: &Rec, generation: Generation, into: &mut HashMap<NodePlace, Generation>) {
+    for link in rec.left.iter().chain(&rec.right) {
+        if let To::Page(place) = link.to {
+            into.insert(place, generation);
+        }
+    }
+    if let Host::Merks(merks) = &rec.hosting {
+        for merk in merks {
+            if let Some(To::Page(place)) = merk.root {
+                into.insert(place, merk.generation);
+            }
+        }
+    }
+}
+
+/// Whether a row with this key and this value names a root: a drop
+/// record, or an entry among the namespaces that says no element hosts
+/// its Merk.
+fn names_root(key: &[u8], value: &[u8]) -> bool {
+    match FlatRow::of(key) {
+        Ok(FlatRow::Drop { .. }) => true,
+        Ok(FlatRow::Namespace { .. }) => {
+            NamespaceEntry::read(value).is_ok_and(|entry| entry.unhosted.is_some())
+        }
+        _ => false,
+    }
 }
 
 impl Layout {
@@ -1132,8 +1262,7 @@ impl Layout {
                     Val::Inline(bytes.to_vec())
                 } else {
                     enters = Some(bytes.to_vec());
-                    let len = u32::try_from(bytes.len())
-                        .map_err(|_| MakeError::Broken("a value over 4 GiB"))?;
+                    let len = u32::try_from(bytes.len()).map_err(|_| MakeError::value_length())?;
                     Val::Outside {
                         page: Vat::Waiting,
                         len,
@@ -1207,7 +1336,7 @@ impl Layout {
     /// Makes the images: takes a number for each new page and a place for
     /// each page that is made, the lowest number first, and gives every
     /// record without a slot the lowest free one of its page.
-    pub fn write<S: Places>(mut self, places: &mut S) -> Result<Made, MakeError> {
+    pub fn write<S: Places>(mut self, places: &mut S) -> Result<Written, MakeError> {
         let mut back = WriteBack::new(self.covers, self.counter);
         // The numbers of the new pages, and what is given up.
         for page in 0..self.pages.len() {
@@ -1479,10 +1608,12 @@ impl Layout {
                 own_value_pages: self.merks[rooted.merk].own,
             });
         }
-        Ok(Made {
-            back,
-            roots,
-            report: self.report,
+        Ok(Written {
+            made: Made {
+                back,
+                roots,
+                report: self.report,
+            },
         })
     }
 
@@ -1683,6 +1814,13 @@ pub struct Made {
     report: MakeReport,
 }
 
+/// What a layout wrote, before the top of the spine is named in it: a
+/// write-back is whole only with its top.
+#[derive(Debug)]
+pub struct Written {
+    made: Made,
+}
+
 /// The pages of the epoch below with the images of a write-back over
 /// them: what the next epoch reads.
 struct Over<'a, P> {
@@ -1761,33 +1899,36 @@ impl Made {
     pub fn report(&self) -> MakeReport {
         self.report
     }
+}
 
-    /// Names the pages of the top of the spine in the write-back: the
-    /// first levels from the page of the root Merk's root, through the
-    /// images that were made and the pages of `pages`, the epoch below,
-    /// that stay.
-    pub fn name_top<P: Pages>(&mut self, pages: &P) -> Result<(), MakeError> {
-        let base = (self.roots.iter()).find_map(|made| match made.kind {
+impl Written {
+    /// Names the pages of the top of the spine in the write-back, and
+    /// gives what was made: the first levels from the page of the root
+    /// Merk's root, which every group names, through the images that
+    /// were made and the pages of `pages`, the epoch below, that stay.
+    pub fn name_top<P: Pages>(self, pages: &P) -> Result<Made, MakeError> {
+        let mut made = self.made;
+        let base = (made.roots.iter()).find_map(|made| match made.kind {
             RootKind::Base => made.root,
             _ => None,
         });
         let Some(root) = base else {
-            return Ok(());
+            return Ok(made);
         };
         let over = Over {
             below: pages,
-            back: &self.back,
-            images: (self.back.images())
+            back: &made.back,
+            images: (made.back.images())
                 .map(|((page, _), image)| (page, image))
                 .collect(),
-            given_up: self.back.given_up().iter().copied().collect(),
+            given_up: made.back.given_up().iter().copied().collect(),
         };
         let top = super::check::top(&over, root, TOP_LEVELS)
             .map_err(|_| MakeError::Broken("the top of the spine does not read"))?;
         drop(over);
         for (page, level) in top {
-            self.back.top(page, level);
+            made.back.top(page, level);
         }
-        Ok(())
+        Ok(made)
     }
 }

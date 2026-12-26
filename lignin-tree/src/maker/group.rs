@@ -10,7 +10,8 @@
 //! - **G1. An entry for each node that the group changed, by the node's
 //!   identity.** It says where the node's record lies in the epoch below,
 //!   exactly, or that it has none there, and what became of the node: a
-//!   whole record, other hashes, or that it is removed.
+//!   whole record, other hashes, or that it is removed. Only a node that
+//!   the group made has no record there.
 //! - **G2. A link and a hosted root name their node by its identity,** and
 //!   say of it what an entry says: its place in the epoch below, exactly,
 //!   or that it has none. A node that has no record in the epoch below
@@ -20,7 +21,9 @@
 //!   entries alone. An entry that only states hashes links what its
 //!   record in the epoch below links. So every record on the way to an
 //!   entry has an entry, also one that nothing changed in: an entry that
-//!   states no hash says so.
+//!   states no hash says so. The record that named a removed node in
+//!   the epoch below has an entry too: it names the node no more, or is
+//!   removed itself.
 //! - **G4. The entries come in the order of their identities,** so that
 //!   the same group gives the same pages.
 //! - **G5. An entry states the generation of its node's Merk,** which is
@@ -35,8 +38,53 @@
 //!   of the group says the key of its row and what the row holds beside
 //!   the root: the maker puts the row with the place the root's record
 //!   has after the group, and with whether every value of the Merk lies
-//!   in value pages of its own. Such a row is not among the rows of G6.
-//!   A root that states no row has none written.
+//!   in value pages of its own. Such a row is not among the rows of G6,
+//!   and no row of G6 that has a value names a root: none is a drop
+//!   record, and none an entry among the namespaces that says no element
+//!   hosts its Merk. A root that has a node states its row, and the root
+//!   Merk's states it always. A root with no node that states no row is
+//!   of a Merk that ended: nothing names the Merk after the group, the
+//!   maker writes no row for it, and where a row named it the group
+//!   removes that row among the rows of G6.
+//! - **G8. The root Merk is among the roots of every group, once,** also
+//!   where the group changed nothing of it: the top of the spine is
+//!   named from its root in every write-back.
+//!
+//! # What the maker holds a group to
+//!
+//! The maker refuses a group by the name of the rule it breaks
+//! ([`GroupFault`](super::GroupFault)) wherever what it is given, and the
+//! pages it reads to lay the group out, show the breach. It reads no
+//! page to look for one. It sees:
+//!
+//! - G4, G6 and G8 whole, and of G7 every key and every row that is
+//!   stated.
+//! - Of every entry that does not say "removed": that it is reached, and
+//!   once, in a Merk of the generation it states, at the place that what
+//!   names it says, and that the record at that place is its node's (G1,
+//!   G2, G3, G5).
+//! - Of a node that a stated record names and that has no entry: that no
+//!   entry of another node lies at the place said of it, and, where the
+//!   page of that place is read for another record, that the record
+//!   there is the node's (G2).
+//! - Of a removed node: its generation, wherever the record that named
+//!   it in the epoch below has an entry (G5); and a record that stays
+//!   and names it, where that record's page is read (G3).
+//!
+//! It does not see, and takes as it is given:
+//!
+//! - that a node stated with no record in the epoch below has none there
+//!   (G1);
+//! - what is said of a node with no entry whose page is not read (G2);
+//! - that the record which named a removed node has an entry, where that
+//!   record's page is not read (G3);
+//! - the generation of a removed node that was the root of a Merk no
+//!   record hosted (G5);
+//! - that the row of a Merk that ended is removed, and that a root
+//!   stated with no node has none (G7).
+//!
+//! What the maker makes of a group that breaks a rule where it does not
+//! see it need not be a store.
 
 use lignin_format::{
     v2::{
@@ -211,8 +259,8 @@ pub struct RootBy<'a> {
     pub own_value_pages: bool,
     /// The root, or `None` for a Merk with no node.
     pub root: Option<Named>,
-    /// The row that names the root, or `None` where the maker is to
-    /// write none.
+    /// The row that names the root, or `None` for a Merk that ended:
+    /// one with no node that nothing names after the group (G7).
     pub row: Option<RootRow<'a>>,
 }
 
@@ -230,7 +278,8 @@ pub trait Group {
     /// Every entry, in the order of the identities (G4).
     fn entries(&self) -> impl Iterator<Item = EntryBy<'_>> + '_;
 
-    /// The roots that the group names, in an order that is the group's:
+    /// The roots that the group names, the root Merk's among them (G8),
+    /// in an order that is the group's:
     /// the maker answers with the new place of each in that order, and
     /// with whether every value of its Merk lies in value pages of the
     /// Merk's own.

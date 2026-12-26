@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use lignin_format::v2::{Error as FormatError, Generation, Identity, NodePlace};
+use lignin_format::v2::{Error as FormatError, Fault, Generation, Identity, NodePlace};
 
 use lignin_store::v2::Error as StoreError;
 
@@ -77,7 +77,8 @@ pub enum GroupFault {
         identity: Identity,
     },
     /// The epoch below has no record at the place that is said of a
-    /// node, or the record of another node (G1, G2).
+    /// node, no spine page of that number, or the record of another node
+    /// there (G1, G2).
     NoRecord {
         /// The node.
         identity: Identity,
@@ -102,7 +103,8 @@ pub enum GroupFault {
         identity: Identity,
     },
     /// An entry states another generation than the Merk it is reached in
-    /// has (G5).
+    /// has, or a removed node's another than the Merk has in which the
+    /// epoch below named the node (G5).
     Generation {
         /// The node.
         identity: Identity,
@@ -121,8 +123,28 @@ pub enum GroupFault {
         generation: Generation,
     },
     /// The rows are not in the order of their keys, a row is given
-    /// twice, or a row is given that names a root of the group (G6, G7).
+    /// twice, or a row is given under the key of the row of a root of
+    /// the group (G6, G7).
     RowOrder,
+    /// A root that has a node, or the root Merk's, states no row (G7).
+    NoRow {
+        /// The generation of the root's Merk.
+        generation: Generation,
+    },
+    /// The key that a root states for its row is not the key of the row
+    /// that names a root of its kind and its generation (G7).
+    RowKey {
+        /// The generation of the root's Merk.
+        generation: Generation,
+    },
+    /// A row of the group names a root: that row is the maker's to
+    /// write (G7).
+    RootRow,
+    /// The group names the root Merk not once (G8).
+    Base {
+        /// How often it names it.
+        named: usize,
+    },
 }
 
 impl fmt::Display for GroupFault {
@@ -159,6 +181,17 @@ impl fmt::Display for GroupFault {
             Self::RowOrder => f.write_str(
                 "the rows are not in the order of their keys, each once and none of a root",
             ),
+            Self::NoRow { generation } => write!(
+                f,
+                "the root of the Merk of generation {generation} states no row"
+            ),
+            Self::RowKey { generation } => write!(
+                f,
+                "the root of the Merk of generation {generation} states a key that is not \
+                 its row's"
+            ),
+            Self::RootRow => f.write_str("a row of the group names a root"),
+            Self::Base { named } => write!(f, "the group names the root Merk {named} times"),
             Self::MerkTwice { generation } => {
                 write!(f, "the Merk of generation {generation} is named twice")
             }
@@ -205,7 +238,8 @@ pub enum MakeError {
     /// A group breaks a rule of groups.
     Group(GroupFault),
     /// The maker's own account of what it holds is not what it has to be:
-    /// a fault of its code, which no input makes.
+    /// a fault of its code, or a group that breaks a rule of groups where
+    /// the maker does not see it (`maker::group`).
     Broken(&'static str),
 }
 
@@ -235,6 +269,14 @@ impl fmt::Display for MakeError {
 }
 
 impl std::error::Error for MakeError {}
+
+impl MakeError {
+    /// A value of 4 GiB or more: a page counts the bytes of a value in
+    /// four bytes.
+    pub(super) fn value_length() -> Self {
+        Self::Format(FormatError::Page(Fault::ValueLength))
+    }
+}
 
 impl From<StoreError> for MakeError {
     fn from(error: StoreError) -> Self {

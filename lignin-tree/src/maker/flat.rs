@@ -147,8 +147,7 @@ impl FlatBulk {
         let body = match flat::is_whole(key.len(), value.len()) {
             true => Body::Whole(value.into()),
             false => {
-                let len = u32::try_from(value.len())
-                    .map_err(|_| MakeError::Broken("a value over 4 GiB"))?;
+                let len = u32::try_from(value.len()).map_err(|_| MakeError::value_length())?;
                 let level = flat::list_level(key.len(), len);
                 let most = flat::MAX_ENTRY.saturating_sub(SUFFIX_LEN);
                 let (tail, _) = long_plan(key.len(), len, most, level);

@@ -911,4 +911,17 @@ fn the_store_in_memory_carries_a_write_back_out_or_changes_nothing() {
     let mut expected = [b, spare];
     expected.sort();
     assert_eq!(again, expected);
+    // A place that was given and not written when a write-back was
+    // carried out takes no image after it: its reservation ended there.
+    let left = store.place().unwrap();
+    let (nothing, _) = back(&mut store);
+    store.carry_out(&nothing).unwrap();
+    assert_eq!(store.unwritten(), (0, 0));
+    let (mut late, _) = back(&mut store);
+    late.image(a, left, image(a, left, 4));
+    let error = store.carry_out(&late).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::ForeignPlace { place }) if place == left),
+        "{error}"
+    );
 }

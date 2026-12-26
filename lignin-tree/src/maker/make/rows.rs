@@ -3,21 +3,25 @@
 //! Each row of a group is put into the leaf that its key leads to, or
 //! taken out of it, and every page that changes is made once.
 //!
-//! - A page that holds too much becomes two, each as full as the other,
-//!   and the branch above is told what divides them. A leaf's divider is
+//! - A page that holds too much becomes two, divided where the fuller
+//!   of the two is least full, or three where two do not hold it, and
+//!   the branch above is told what divides them. A leaf's divider is
 //!   the shortest key that does.
 //! - A page that lost an entry and is under half takes in the page
 //!   behind it under the same branch, or goes into the one before it
 //!   where it is the branch's last, if the two then fill no more than
 //!   nine tenths. A leaf with no row and a branch with no separator
 //!   always do: two branches that one page does not hold share out what
-//!   they have.
+//!   they have, and the branch above them, which then has another key
+//!   between them, is held to its room like any page that took a key.
 //! - A root that is a branch with one child gives way to the child, and
-//!   a tree with no row has no page.
+//!   a root that is a leaf and loses its last row is given up: the tree
+//!   has no page until a row comes.
 //!
 //! A row that is put with the bytes it has changes no page, unless its
 //! value is longer than a leaf's entry holds: that lies in pages of its
-//! own, which are not read, and is made again.
+//! own and is made again. Of the pages it had, the index pages are read,
+//! so that every page of it is given up.
 
 use lignin_format::v2::{
     flat::{self, FlatBranch, FlatLeaf},
@@ -61,8 +65,7 @@ impl Fe {
         let (body, fresh) = match flat::is_whole(key.len(), value.len()) {
             true => (Body::Whole(value.into()), None),
             false => {
-                let len = u32::try_from(value.len())
-                    .map_err(|_| MakeError::Broken("a value over 4 GiB"))?;
+                let len = u32::try_from(value.len()).map_err(|_| MakeError::value_length())?;
                 let level = flat::list_level(key.len(), len);
                 let most = flat::MAX_ENTRY.saturating_sub(SUFFIX_LEN);
                 let (tail, shape) = long_plan(key.len(), len, most, level);
@@ -208,6 +211,17 @@ fn branches_of(first: Fref, mut seps: Vec<Sep>) -> (Vec<Held>, Vec<Vec<u8>>) {
     ups.push(up);
     ups.extend(more_ups);
     (parts, ups)
+}
+
+/// What became of two pages under one branch that were held against
+/// each other.
+enum Joint {
+    /// They are as they were.
+    Apart,
+    /// The page behind went into the one before it.
+    One,
+    /// They shared out what they hold, and another key divides them.
+    Shared,
 }
 
 impl Layout {
@@ -447,12 +461,16 @@ impl Layout {
             let before = if index < count { index } else { index - 1 };
             let left = self.fchild(pages, parent, before)?;
             let right = self.fchild(pages, parent, before + 1)?;
-            if !self.join_flat(parent, before, left, right, is_none)? {
-                return Ok(());
-            }
+            // The branch above lost what divided two pages that are one
+            // now, or holds another divider between two that shared out:
+            // it may hold too little, or too much.
+            lost = match self.join_flat(parent, before, left, right, is_none)? {
+                Joint::Apart => return Ok(()),
+                Joint::One => true,
+                Joint::Shared => false,
+            };
             path.pop();
             at = parent;
-            lost = true;
         }
     }
 
@@ -497,8 +515,8 @@ impl Layout {
     /// under the branch `parent`, where the two then fill no more than
     /// nine tenths, or a page where `must` says that one of them is no
     /// page as it is. Two branches of which one is no page share out
-    /// what they hold where a page does not take it. It says whether
-    /// `right` went into `left`.
+    /// what they hold where a page does not take it, and the branch
+    /// above then has another divider between them.
     fn join_flat(
         &mut self,
         parent: usize,
@@ -506,7 +524,7 @@ impl Layout {
         left: usize,
         right: usize,
         must: bool,
-    ) -> Result<bool, MakeError> {
+    ) -> Result<Joint, MakeError> {
         let fits = |used: usize, room: usize| used <= room * 9 / 10 || (must && used <= room);
         let divider = match &self.fps[parent].kind {
             Fk::Branch { seps, .. } => seps[before].0.clone(),
@@ -575,24 +593,26 @@ impl Layout {
             }
         };
         if !joined && up.is_none() {
-            return Ok(false);
+            return Ok(Joint::Apart);
         }
         let Fk::Branch { seps, .. } = &mut self.fps[parent].kind else {
             return Err(MakeError::Broken("a flat page under a leaf"));
         };
-        match up {
+        let joint = match up {
             Some(divides) => {
                 seps[before].0 = divides;
                 self.fps[right].dirty = true;
+                Joint::Shared
             }
             None => {
                 seps.remove(before);
                 self.fps[right].gone = true;
                 self.report.flat_joined += 1;
+                Joint::One
             }
-        }
+        };
         self.fps[left].dirty = true;
         self.fps[parent].dirty = true;
-        Ok(joined)
+        Ok(joint)
     }
 }

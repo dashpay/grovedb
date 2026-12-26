@@ -10,32 +10,38 @@
 //! - A Merk of at most [`SMALL_MERK`] nodes is read whole when a value
 //!   of it needs a place: every value it has outside its records is then
 //!   at hand.
-//! - Of a larger Merk the maker reads the nearest node on each side of
-//!   the new value's key.
+//! - Of a larger Merk the maker asks, on each side of the new value's
+//!   key, the nearest node whose own value does not wait for a page.
 //!
 //! # Where a value goes
 //!
-//! - **Into the page of the Merk's own** that holds the nearest key
-//!   below it, and where no value lies below it in such a page, the
-//!   nearest above. A page that then holds too much shares with the
-//!   pages around it or becomes one more ([`Layout::after_insert`]); a
-//!   page that lost a value is joined to those around it where they then
-//!   hold little enough, and one that lost its last leaves its Merk's
-//!   pages ([`Layout::after_delete`]).
-//! - **Into a shared page,** where the Merk has no page of its own. The
-//!   values of a Merk that is read whole stay together in one page while
-//!   they are less than half a page and the page has room. With half a
-//!   page of them the Merk gets pages of its own. Otherwise they go
-//!   together to the first shared page with room among those that the
-//!   records in the spine page of the Merk's root name, then those in
-//!   its host's page, and to a new page where there is none.
+//! - **Into a page of the Merk's own.** Of a Merk that is read whole it
+//!   is the page that holds the nearest key below the value's, and
+//!   where no value below it lies in such a page, the nearest above. Of
+//!   a larger Merk only those two nodes are asked: the page of the one
+//!   below where it is a page of the Merk's own, else that of the one
+//!   above where that is one. A page that then holds too much shares
+//!   with pages around it, or they become more
+//!   ([`Layout::after_insert`]); the pages around one that lost a value
+//!   become one fewer where they then hold little enough, and a page
+//!   that lost its last value leaves its Merk's pages
+//!   ([`Layout::after_delete`]).
+//! - **Into a shared page,** where a value comes to a Merk that is read
+//!   whole and has no page of its own. Its values stay together in one
+//!   page while they are less than half a page and the page has room.
+//!   With half a page of them the Merk gets pages of its own. Otherwise
+//!   they go together to the first shared page with room among those
+//!   that the records in the spine page of the Merk's root name, then
+//!   those in its host's page, of which no more than
+//!   [`NEAR_VALUES`] are asked, and to a new page where there is none.
 //! - A value of a larger Merk whose two neighbours lie in no page of the
 //!   Merk's own goes alone into a shared page: the one it lay in, a
 //!   neighbour's, one of the neighbourhood, a new one.
 //!
-//! A value that replaces one in a page of a Merk's own takes its place
-//! there. Whenever a value's entry goes to another page, its record is
-//! found by its key from the root of its Merk and written again.
+//! A value that replaces the value of the same node in a page of a
+//! Merk's own takes its place there. Whenever a value's entry goes to
+//! another page, its record is written again: the record at hand, or
+//! the one found by its key from the root of its Merk.
 
 use std::cmp::Ordering;
 
@@ -509,7 +515,7 @@ impl Layout {
             Some(number) => self.vtry(pages, number)?,
             None => None,
         };
-        for _ in 0..=WINDOW {
+        for step in 0..=WINDOW {
             let Some(from) = at.filter(|&from| self.vps[from].own && !self.vps[from].gone) else {
                 break;
             };
@@ -519,6 +525,9 @@ impl Layout {
             if self.leads(from, page) {
                 self.vps[page].prev = Some(from);
                 return Ok(Some(from));
+            }
+            if step == WINDOW {
+                break;
             }
             at = self.vnext(pages, from)?;
         }
@@ -598,10 +607,12 @@ impl Layout {
     }
 
     /// Shares the entries of the pages of `window`, which follow each
-    /// other, out again into `into` pages of about the same fill. A page
-    /// more is put in the middle of those there were; a page fewer is the
-    /// last. The record of each entry that goes to another page is
-    /// written again.
+    /// other, out again into `into` pages of about the same fill, or,
+    /// where the entries do not fit so, into as many as they fill in
+    /// their order. A page more is put in the middle of those there
+    /// were, further ones behind the last; a page fewer is the last.
+    /// The record of each entry that goes to another page is written
+    /// again.
     fn spread<P: Pages>(
         &mut self,
         pages: &P,
@@ -691,10 +702,11 @@ impl Layout {
 
     /// A page of a Merk's own took a value. Where it holds too much, the
     /// pages from it to the nearest page within the window that lets
-    /// them share out what they hold do so: pages that would keep
-    /// [`SPARE`] bytes each to spare and whose entries fit when they are
-    /// shared out. Where no page does, the pages of the window that hold
-    /// the least become one more.
+    /// them share out what they hold do so: pages that together keep
+    /// [`SPARE`] bytes to spare for each of them, and whose entries fit
+    /// when they are shared out. Where no page does, the pages of the
+    /// window that hold the least become one more, or as many more as
+    /// their entries need.
     fn after_insert<P: Pages>(
         &mut self,
         pages: &P,
@@ -732,9 +744,10 @@ impl Layout {
     }
 
     /// A page of a Merk's own lost a value. One that lost its last
-    /// leaves the pages of its Merk, and the page before it is written
-    /// again. Otherwise the pages of the window that hold the least
-    /// become one fewer where they then fill no more than nine tenths.
+    /// leaves the pages of its Merk, and the page before it, where there
+    /// is one, is written again. Otherwise the pages of the window that
+    /// hold the least, up to three, become one fewer where their entries
+    /// fit so and fill no more than nine tenths of those pages together.
     fn after_delete<P: Pages>(
         &mut self,
         pages: &P,
@@ -789,8 +802,7 @@ impl Layout {
         let (body, fresh) = match value::is_whole(key.len(), bytes.len()) {
             true => (Body::Whole(bytes.into_boxed_slice()), None),
             false => {
-                let len = u32::try_from(bytes.len())
-                    .map_err(|_| MakeError::Broken("a value over 4 GiB"))?;
+                let len = u32::try_from(bytes.len()).map_err(|_| MakeError::value_length())?;
                 let level = value::list_level(key.len(), len);
                 let most = value::MAX_ENTRY - ENTRY_HEAD;
                 let (tail, shape) = long_plan(key.len(), len, most, level);
@@ -858,7 +870,8 @@ impl Layout {
 
     /// The first shared page that takes `bytes` more among those that
     /// the records in the spine page of the Merk's root name, then those
-    /// in its host's page.
+    /// in its host's page: of the first [`NEAR_VALUES`] value pages that
+    /// those records name.
     fn shared_with_room<P: Pages>(
         &mut self,
         pages: &P,
@@ -1067,6 +1080,10 @@ impl Layout {
     /// Lays out the values of one Merk that the group changed.
     fn lay_merk<P: Pages>(&mut self, pages: &P, merk: usize) -> Result<(), MakeError> {
         let mut ops = std::mem::take(&mut self.merks[merk].ops);
+        // A Merk with no node has no value in a page of its own.
+        if self.merks[merk].root.is_none() {
+            self.merks[merk].own = false;
+        }
         if ops.is_empty() {
             return Ok(());
         }

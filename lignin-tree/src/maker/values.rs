@@ -149,7 +149,7 @@ pub(super) fn write_long<L: Load>(
     tail: usize,
     counts: &mut ValueCounts,
 ) -> Result<Body, MakeError> {
-    let len = u32::try_from(value.len()).map_err(|_| MakeError::Broken("a value over 4 GiB"))?;
+    let len = u32::try_from(value.len()).map_err(|_| MakeError::value_length())?;
     let (in_pages, tail) = value.split_at(value.len() - tail);
     let mut listed = Vec::with_capacity(in_pages.len().div_ceil(long::LONG_ROOM));
     for chunk in in_pages.chunks(long::LONG_ROOM) {
@@ -193,8 +193,7 @@ pub(super) fn entry<L: Load>(
     let body = match value::is_whole(key.len(), bytes.len()) {
         true => Body::Whole(bytes.into()),
         false => {
-            let len =
-                u32::try_from(bytes.len()).map_err(|_| MakeError::Broken("a value over 4 GiB"))?;
+            let len = u32::try_from(bytes.len()).map_err(|_| MakeError::value_length())?;
             let level = value::list_level(key.len(), len);
             let most = value::MAX_ENTRY - ENTRY_HEAD;
             let (tail, _) = long_plan(key.len(), len, most, level);

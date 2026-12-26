@@ -9,8 +9,9 @@
 //! It has one state of the table, the newest: a write-back that is
 //! carried out makes the next epoch in place, and the images it replaced
 //! are gone. One session is open at a time, so a write-back that is
-//! carried out ends the reservation of every number it was given and
-//! did not use.
+//! carried out ends the reservation of every number and of every place
+//! that was given and not used. Such a number may be given again; a
+//! place is given once, since the places are counted up.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -118,7 +119,8 @@ impl MemStore {
     ///
     /// The table then takes the images and loses the numbers given up,
     /// which may be given again, as may the numbers that were given and
-    /// not written.
+    /// not written. A place that was given and not written takes no
+    /// image after this.
     pub fn carry_out(&mut self, back: &WriteBack) -> Result<Epoch, StoreError> {
         back.check()?;
         let mut images = HashSet::new();
@@ -157,6 +159,7 @@ impl MemStore {
             self.given_up.insert(page.get());
         }
         (self.given_up).extend(self.numbers.drain().map(PageNumber::get));
+        self.places.clear();
         self.moved = (back.moved_nodes().iter())
             .map(|moved| (moved.identity, moved.place))
             .collect();

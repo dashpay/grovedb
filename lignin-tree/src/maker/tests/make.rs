@@ -11,16 +11,17 @@ use lignin_format::{
     v2::{
         flat, long,
         spine::{Heights, Hosting, Value, ValueKind, SHORT_FEATURE},
-        value, Column, Columns, Counter, Dropped, Generation, Hash, Identity, Image,
-        NamespaceEntry, NodePlace, PageKind, PageNumber, Place, SpinePage, Unhosted, ValuePage,
+        value, Column, Columns, Counter, Dropped, FlatBranch, FlatBranchBuilder, FlatLeafBuilder,
+        Generation, Hash, Identity, Image, NamespaceEntry, NodePlace, PageKind, PageNumber, Place,
+        Slot, SpinePage, Unhosted, ValuePage,
     },
     CommitVersion,
 };
-use lignin_store::v2::Pages;
+use lignin_store::v2::{Load, Pages, Places, TOP_LEVELS};
 
 use super::model::Rng;
 use crate::maker::{
-    check::{Seen, Walk},
+    check::{self, Seen, Walk},
     group::{
         Change, EntryBy, Group, HostingBy, LinkBy, MerkBy, Named, RecordBy, RootBy, RootKind,
         RootRow, RowBy, ValueBy,
@@ -731,7 +732,7 @@ impl OwnedGroup {
             generation: BASE,
             own: before.base_own,
             root: after.root.map(named),
-            row: (!after.rows_only).then(|| (base_row_key(), 3, false)),
+            row: Some((base_row_key(), 3, false)),
         });
         for (&node, held) in &after.nodes {
             let links = [
@@ -1025,21 +1026,45 @@ type Read = (
     bool,
 );
 
-/// Makes the group over the store, carries it out, and gives the place
-/// of the root with what was made.
-fn write_back(store: &mut MemStore, group: &OwnedGroup) -> Result<Written, MakeError> {
+/// What a write-back named beside its images and the nodes it moved:
+/// the numbers it gave up, in their order, the pages of the top, and the
+/// root of the flat tree.
+type Rest = (Vec<PageNumber>, Vec<(PageNumber, u8)>, Option<PageNumber>);
+
+/// Makes the group over the store, carries it out, and gives what was
+/// made with all that the write-back named.
+fn write_back_whole(
+    store: &mut MemStore,
+    group: &OwnedGroup,
+) -> Result<(Written, Rest), MakeError> {
     let layout = lay_out(store, store.flat_root(), group)?;
-    let mut made = layout.write(store)?;
-    made.name_top(store)?;
+    let made = layout.write(store)?.name_top(store)?;
     let back = made.back();
-    let images = (back.images())
+    let images: Images = (back.images())
         .map(|((page, place), image)| (page, place, Box::new(*image)))
         .collect();
+    // The images come by their numbers, each at a higher place than the
+    // one before it.
+    for pair in images.windows(2) {
+        assert!(pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1);
+    }
     let moved = (back.moved_nodes().iter())
         .map(|moved| (moved.identity, moved.place))
         .collect();
+    let rest = (
+        back.given_up().to_vec(),
+        back.top_pages().to_vec(),
+        back.flat_root(),
+    );
     store.carry_out(back)?;
-    Ok((made.roots().to_vec(), moved, images, made.report()))
+    let written = (made.roots().to_vec(), moved, images, made.report());
+    Ok((written, rest))
+}
+
+/// Makes the group over the store, carries it out, and gives the place
+/// of the root with what was made.
+fn write_back(store: &mut MemStore, group: &OwnedGroup) -> Result<Written, MakeError> {
+    write_back_whole(store, group).map(|(written, _)| written)
 }
 
 /// Takes into the model what a write-back said: the place of every node
@@ -1061,6 +1086,11 @@ fn take(
     assert_eq!(group.roots.len(), roots.len());
     for (named, made) in group.roots.iter().zip(roots) {
         assert_eq!(named.kind, made.kind);
+        // Each root is said where its node lies after the write-back,
+        // and no Merk without a node to have values in pages of its own.
+        let root = named.root.map(|root| model.places[&root.identity.get()]);
+        assert_eq!(made.root, root);
+        assert!(made.root.is_some() || !made.own_value_pages);
         match named.kind {
             RootKind::Base => model.base_own = made.own_value_pages,
             _ => {
@@ -1085,6 +1115,13 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
     let root = base.root;
     assert_eq!(root.is_some(), model.root.is_some());
     assert_eq!(root, model.root.map(|root| model.places[&root]));
+    // The write-back named the top of the spine whole: the pages that
+    // the first levels from the root have in the table as it is now.
+    let top = match root {
+        Some(root) => check::top(store, root, TOP_LEVELS).expect("the top reads"),
+        None => Vec::new(),
+    };
+    assert_eq!(store.top(), top);
     let mut walk = Walk::new(store);
     let mut seen: BTreeMap<(MerkAt, Vec<u8>), Read> = BTreeMap::new();
     let mut own = 0;
@@ -1109,6 +1146,11 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
                 own += (merks.iter())
                     .filter(|merk| merk.root.is_some() && merk.own_value_pages)
                     .count() as u64;
+                // A Merk with no node is not said to have its values in
+                // pages of its own.
+                assert!(merks
+                    .iter()
+                    .all(|merk| merk.root.is_some() || !merk.own_value_pages));
             }
             let hosted = match &node.hosting {
                 Hosting::Merks(merks) => (merks.iter())
@@ -1183,12 +1225,10 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
         .expect("the flat tree is one a reader may rely on");
     }
     let mut expected = model.rows.clone();
-    if !model.rows_only {
-        expected.insert(
-            base_row_key(),
-            base_row_value(base.root, base.own_value_pages),
-        );
-    }
+    expected.insert(
+        base_row_key(),
+        base_row_value(base.root, base.own_value_pages),
+    );
     // Each Merk that no record hosts has its row, with the place its
     // root has: also one that the last group did not name.
     for (&merk, loose) in &model.loose {
@@ -1240,6 +1280,9 @@ struct Held {
     /// the subtrees that were dropped whose last node went.
     hosted_later: u64,
     reclaimed: u64,
+    /// Of those subtrees, the ones that lost nodes in more than one
+    /// group while they were dropped.
+    in_pieces: u64,
 }
 
 impl Held {
@@ -1295,6 +1338,8 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
     model.rows_only = rows_only;
     let mut sum = MakeReport::default();
     let mut held = Held::default();
+    // In how many groups each subtree that was dropped lost a node.
+    let mut pieces: HashMap<u64, u64> = HashMap::new();
     for round in 0..groups {
         let before = model.clone();
         let count = if round == 0 {
@@ -1308,17 +1353,30 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
         let group = OwnedGroup::between(&before, &model, round + 1, &mut rng);
         held.count(&model, &group);
         for (merk, was) in &before.loose {
-            if !model.loose.contains_key(merk) {
+            let stays = model.loose.contains_key(merk);
+            if was.dropped {
+                let had = before.nodes_of(MerkAt::Loose(*merk)).len();
+                let has = match stays {
+                    true => model.nodes_of(MerkAt::Loose(*merk)).len(),
+                    false => 0,
+                };
+                *pieces.entry(*merk).or_default() += u64::from(has < had);
+            }
+            if !stays {
                 held.hosted_later += u64::from(!was.dropped);
                 held.reclaimed += u64::from(was.dropped);
+                held.in_pieces += u64::from(was.dropped && pieces[merk] > 1);
             }
         }
-        // The same group over the same pages gives the same bytes.
+        // The same group over the same pages, with the same numbers and
+        // places to take, gives the same write-back, byte for byte.
         let mut twin = store.clone();
-        let (twin_root, twin_moved, twin_images, _) =
-            write_back(&mut twin, &group).unwrap_or_else(|error| panic!("round {round}: {error}"));
-        let (root, moved, images, report) =
-            write_back(&mut store, &group).unwrap_or_else(|error| panic!("round {round}: {error}"));
+        let ((twin_root, twin_moved, twin_images, _), twin_rest) =
+            write_back_whole(&mut twin, &group)
+                .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        let ((root, moved, images, report), rest) = write_back_whole(&mut store, &group)
+            .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        assert_eq!(rest, twin_rest);
         // Only what hangs from a record at hand is moved, so the spine
         // pages that are made are no more than the pages that held a
         // record of an entry, the subtrees that were shared, the pages
@@ -1335,7 +1393,10 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
         assert!(report.spine_for_values <= report.values_moved);
         // And no page is made for nothing but a subtree that moved from
         // under a record of it.
-        assert_eq!(report.parents_outside, 0, "round {round}: {report:?}");
+        assert_eq!(
+            report.parents_outside, 0,
+            "seed {seed}, round {round}: {report:?}"
+        );
         assert!(
             report.made <= most,
             "round {round}: {report:?} over {}",
@@ -1391,8 +1452,16 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
 fn a_forest_that_groups_change_reads_back_after_every_write_back() {
     let mut all = MakeReport::default();
     let mut held = Held::default();
-    for seed in 0..24 {
-        let (report, of_run) = run(seed, 40, 1 + seed * 30, 60, false);
+    // Twenty-four runs, and two more in which a group would make a page
+    // for nothing but a subtree that moved, were a subtree to leave its
+    // page wherever the record that names it is in memory: one group in
+    // some thousands does. The count of such pages, which every group is
+    // held to, holds the rule of the record at hand in those two.
+    let runs = (0..24u64)
+        .map(|seed| (seed, 1 + seed * 30))
+        .chain([(1019, 571), (1031, 211)]);
+    for (seed, first) in runs {
+        let (report, of_run) = run(seed, 40, first, 60, false);
         held.under += of_run.under;
         held.hosts += of_run.hosts;
         held.hosted += of_run.hosted;
@@ -1410,6 +1479,7 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         held.loose_kept += of_run.loose_kept;
         held.hosted_later += of_run.hosted_later;
         held.reclaimed += of_run.reclaimed;
+        held.in_pieces += of_run.in_pieces;
         all.value_read += report.value_read;
         all.value_made += report.value_made;
         all.value_new += report.value_new;
@@ -1483,6 +1553,38 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
     assert!(held.unhosted > 0 && held.dropped > 0, "{held:?}");
     assert!(held.gone > 0 && held.loose_kept > 0, "{held:?}");
     assert!(held.hosted_later > 0 && held.reclaimed > 0, "{held:?}");
+    assert!(held.in_pieces > 0, "{held:?}");
+}
+
+/// A group with its entries against the order of their identities.
+struct Backwards<'a>(&'a OwnedGroup);
+
+impl Group for Backwards<'_> {
+    fn covers(&self) -> CommitVersion {
+        self.0.covers()
+    }
+
+    fn counter(&self) -> Counter {
+        self.0.counter()
+    }
+
+    fn entry(&self, identity: Identity) -> Option<EntryBy<'_>> {
+        self.0.entry(identity)
+    }
+
+    fn entries(&self) -> impl Iterator<Item = EntryBy<'_>> + '_ {
+        let mut entries: Vec<EntryBy<'_>> = self.0.entries().collect();
+        entries.reverse();
+        entries.into_iter()
+    }
+
+    fn roots(&self) -> impl Iterator<Item = RootBy<'_>> + '_ {
+        self.0.roots()
+    }
+
+    fn rows(&self) -> impl Iterator<Item = RowBy<'_>> + '_ {
+        self.0.rows()
+    }
 }
 
 #[test]
@@ -1565,31 +1667,31 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
     // An entry at another place than its node is named at.
     let mut group = good.clone();
     let root = good.roots[0].root.unwrap();
-    if let Some(entry) = group.entries.get_mut(&root.identity.get()) {
-        entry.0 = None;
-        assert_eq!(
-            refused(&group),
-            GroupFault::Place {
-                identity: root.identity
-            }
-        );
-    }
+    assert!(root.at.is_some());
+    let entry = (group.entries.get_mut(&root.identity.get())).expect("the root has an entry");
+    entry.0 = None;
+    assert_eq!(
+        refused(&group),
+        GroupFault::Place {
+            identity: root.identity
+        }
+    );
     // An entry that keeps the value of a node with no record.
     let mut group = good.clone();
     let fresh = (good.entries.iter())
         .find(|(_, (at, change))| at.is_none() && matches!(change, OwnedChange::Record { .. }))
-        .map(|(&node, _)| node);
-    if let Some(fresh) = fresh {
-        if let Some((_, OwnedChange::Record { value, .. })) = group.entries.get_mut(&fresh) {
-            *value = None;
-        }
-        assert_eq!(
-            refused(&group),
-            GroupFault::NothingKept {
-                identity: id(fresh)
-            }
-        );
+        .map(|(&node, _)| node)
+        .expect("the group made a node");
+    match group.entries.get_mut(&fresh) {
+        Some((_, OwnedChange::Record { value, .. })) => *value = None,
+        _ => unreachable!(),
     }
+    assert_eq!(
+        refused(&group),
+        GroupFault::NothingKept {
+            identity: id(fresh)
+        }
+    );
     // An entry that states another generation than its Merk has.
     let mut group = good.clone();
     group.generations.insert(made, model.given + 2);
@@ -1623,8 +1725,8 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
             generation: generation(BASE)
         }
     );
-    // Rows out of the order of their keys, a row twice, and a row that
-    // names a root of the group.
+    // Rows out of the order of their keys, a row twice, and a row under
+    // the key of the row of a root of the group.
     let row = |key: &[u8]| (key.to_vec(), Some(vec![1]));
     for rows in [
         vec![row(&[2, 9]), row(&[2, 3])],
@@ -1635,10 +1737,222 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
         group.rows = rows;
         assert_eq!(refused(&group), GroupFault::RowOrder);
     }
+    // The rows are held to their order before one of them is put: over
+    // a flat tree whose root is no page, the first row would be refused
+    // by the store.
+    let no_page = PageNumber::new(4_000_000).unwrap();
+    let mut group = good.clone();
+    group.rows = vec![row(&[2, 3])];
+    assert!(matches!(
+        lay_out(&store, Some(no_page), &group),
+        Err(MakeError::Store(_))
+    ));
+    group.rows = vec![row(&[2, 3]), row(&[2, 9]), row(&[2, 5])];
+    match lay_out(&store, Some(no_page), &group) {
+        Err(MakeError::Group(fault)) => assert_eq!(fault, GroupFault::RowOrder),
+        other => panic!("{:?}", other.map(|layout| layout.report())),
+    }
+    // The entries against the order of their identities.
+    assert!(good.entries.len() > 1);
+    match lay_out(&store, store.flat_root(), &Backwards(&good)) {
+        Err(MakeError::Group(fault)) => assert_eq!(fault, GroupFault::Order),
+        other => panic!("{:?}", other.map(|layout| layout.report())),
+    }
+    // A record that states another node at the place of a child that
+    // has an entry.
+    let (node, side, place) = (good.entries.iter())
+        .find_map(|(&node, (_, change))| {
+            let OwnedChange::Record { left, right, .. } = change else {
+                return None;
+            };
+            [left, right]
+                .into_iter()
+                .enumerate()
+                .find_map(|(side, link)| {
+                    let named = link.as_ref()?.named;
+                    let has = good.entries.contains_key(&named.identity.get());
+                    named.at.filter(|_| has).map(|place| (node, side, place))
+                })
+        })
+        .expect("the group has such a link");
+    let mut group = good.clone();
+    match group.entries.get_mut(&node) {
+        Some((_, OwnedChange::Record { left, right, .. })) => {
+            let link = if side == 0 { left } else { right };
+            link.as_mut().unwrap().named.identity = id(stray);
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(
+        refused(&group),
+        GroupFault::NoRecord {
+            identity: id(stray),
+            place
+        }
+    );
+    // A root at a place of no page, and at a place in a page that is no
+    // spine page.
+    let flat_page = store.flat_root().expect("the flat tree has a page");
+    for page in [no_page, flat_page] {
+        let place = NodePlace::new(page, Slot::MIN);
+        let mut group = good.clone();
+        group.roots[0].root = Some(Named {
+            identity: id(stray),
+            at: Some(place),
+        });
+        assert_eq!(
+            refused(&group),
+            GroupFault::NoRecord {
+                identity: id(stray),
+                place
+            }
+        );
+    }
+    // A removed node whose entry states another Merk than the one that
+    // the epoch below named it in: a Merk that the group names.
+    let other = model.given + 2;
+    let ended = OwnedRoot {
+        kind: RootKind::Dropped,
+        generation: other,
+        own: false,
+        root: None,
+        row: None,
+    };
+    let mut group = good.clone();
+    group.roots.push(ended.clone());
+    assert!(lay_out(&store, store.flat_root(), &group).is_ok());
+    group.generations.insert(outside, other);
+    assert_eq!(
+        refused(&group),
+        GroupFault::Generation {
+            identity: id(outside)
+        }
+    );
+    // The root Merk's root with no row, and a root that has a node and
+    // states no row.
+    let mut group = good.clone();
+    group.roots[0].row = None;
+    assert_eq!(
+        refused(&group),
+        GroupFault::NoRow {
+            generation: generation(BASE)
+        }
+    );
+    let mut group = good.clone();
+    group.roots.push(OwnedRoot {
+        root: Some(Named {
+            identity: id(stray),
+            at: None,
+        }),
+        ..ended.clone()
+    });
+    assert_eq!(
+        refused(&group),
+        GroupFault::NoRow {
+            generation: generation(other)
+        }
+    );
+    // A root whose row has the key of a row of another kind, of another
+    // generation, or of no row.
+    for key in [
+        loose_row_key(BASE, true),
+        loose_row_key(other, false),
+        vec![2, 9],
+    ] {
+        let mut group = good.clone();
+        group.roots[0].row = Some((key, 3, false));
+        assert_eq!(
+            refused(&group),
+            GroupFault::RowKey {
+                generation: generation(BASE)
+            }
+        );
+    }
+    // A row of the group that names a root: an entry among the
+    // namespaces of a Merk that no element hosts, and a drop record.
+    let dropped = Loose {
+        merk: MMerk {
+            generation: other,
+            tree_type: 3,
+            unlinked: false,
+            root: None,
+        },
+        dropped: true,
+        own: false,
+    };
+    for (key, value) in [
+        (loose_row_key(other, false), base_row_value(None, false)),
+        (loose_row_key(other, true), loose_row_value(&dropped, None)),
+    ] {
+        let mut group = good.clone();
+        group.rows = vec![(key, Some(value))];
+        assert_eq!(refused(&group), GroupFault::RootRow);
+    }
+    // The root Merk named by no root, and by two.
+    let mut group = good.clone();
+    group.roots.remove(0);
+    assert_eq!(refused(&group), GroupFault::Base { named: 0 });
+    let mut group = good.clone();
+    group.roots.push(OwnedRoot {
+        kind: RootKind::Base,
+        row: Some((loose_row_key(other, false), 3, false)),
+        ..ended
+    });
+    assert_eq!(refused(&group), GroupFault::Base { named: 2 });
     // The group as it was is taken.
     let (roots, moved, ..) = write_back(&mut store, &good).unwrap();
     let root = take(&mut model, &good, &roots, &moved);
     hold(&store, &model, root);
+
+    // A record that states another node at the place of a child that
+    // has no entry, in the page that is read for the record: the group
+    // holds the entry of one node, which names two that it did not
+    // change.
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        for at in [5u8, 3, 7] {
+            model.put(MerkAt::Base, &[at], vec![at; 20]);
+        }
+    });
+    let before = bench.model.clone();
+    let (top, _) = before.seek(MerkAt::Base, &[5]);
+    bench.model.put(MerkAt::Base, &[5], vec![9; 20]);
+    let mut group = OwnedGroup::between(&before, &bench.model, 2, &mut bench.rng);
+    assert_eq!(group.entries.len(), 1);
+    let place = match group.entries.get_mut(&top.expect("the node")) {
+        Some((_, OwnedChange::Record { left, .. })) => {
+            let link = left.as_mut().expect("a child to the left");
+            link.named.identity = id(999);
+            link.named.at.expect("the child has a record")
+        }
+        _ => panic!("the record of the node is stated"),
+    };
+    match lay_out(&bench.store, bench.store.flat_root(), &group) {
+        Err(MakeError::Group(fault)) => assert_eq!(
+            fault,
+            GroupFault::NoRecord {
+                identity: id(999),
+                place
+            }
+        ),
+        other => panic!("{:?}", other.map(|layout| layout.report())),
+    }
+    bench.model = before.clone();
+    // A record that stays and names a node that the group removed, in a
+    // page that is read: the group holds the entry of the removed node
+    // and none of the record that named it.
+    let (gone, _) = before.seek(MerkAt::Base, &[3]);
+    let gone = gone.expect("the node");
+    Bench::remove(&mut bench.model, &[3]);
+    let mut group = OwnedGroup::between(&before, &bench.model, 2, &mut bench.rng);
+    assert!(group.entries.len() > 1);
+    group.entries.retain(|&node, _| node == gone);
+    match lay_out(&bench.store, bench.store.flat_root(), &group) {
+        Err(MakeError::Group(fault)) => {
+            assert_eq!(fault, GroupFault::Removed { identity: id(gone) })
+        }
+        other => panic!("{:?}", other.map(|layout| layout.report())),
+    }
 }
 
 /// A store and the model of it, on which groups are carried out one
@@ -1648,6 +1962,8 @@ struct Bench {
     model: Model,
     rng: Rng,
     round: u64,
+    /// How many nodes the last group's write-back gave a place.
+    moved: usize,
 }
 
 impl Bench {
@@ -1657,6 +1973,7 @@ impl Bench {
             model: Model::default(),
             rng: Rng::new(11),
             round: 0,
+            moved: 0,
         }
     }
 
@@ -1668,6 +1985,7 @@ impl Bench {
         self.round += 1;
         let group = OwnedGroup::between(&before, &self.model, self.round, &mut self.rng);
         let (roots, moved, _, report) = write_back(&mut self.store, &group).unwrap();
+        self.moved = moved.len();
         let root = take(&mut self.model, &group, &roots, &moved);
         hold(&self.store, &self.model, root);
         report
@@ -1865,8 +2183,7 @@ fn a_value_of_a_large_merk_between_values_in_their_records_goes_to_a_shared_page
 fn rows_that_groups_change_read_back_from_the_flat_tree_after_every_write_back() {
     let mut all = MakeReport::default();
     for seed in 0..6 {
-        // Many rows at first, then groups that put and remove some; and
-        // a last group that removes every row.
+        // Many rows at first, then groups that put and remove some.
         let (report, _) = run(100 + seed, 30, 400, 120, true);
         all.flat_made += report.flat_made;
         all.flat_new += report.flat_new;
@@ -1885,7 +2202,7 @@ fn rows_that_groups_change_read_back_from_the_flat_tree_after_every_write_back()
 }
 
 #[test]
-fn a_tree_whose_every_row_goes_has_no_page_and_a_row_put_as_it_is_changes_none() {
+fn a_row_put_as_it_is_changes_no_page_and_rows_that_go_leave_the_row_of_the_root_merk() {
     let mut bench = Bench::new();
     bench.model.rows_only = true;
     let mut rng = Rng::new(3);
@@ -1927,16 +2244,192 @@ fn a_tree_whose_every_row_goes_has_no_page_and_a_row_put_as_it_is_changes_none()
     let (_, _, images, report) = write_back(&mut bench.store, &again).unwrap();
     assert_eq!((images.len(), report.flat_given_up), (0, 0));
     bench.round = 4;
-    // Every row goes: every page is given up, and the tree has no root.
+    // Every row of the model goes: the pages are given up but one leaf,
+    // which holds the row that names the root of the root Merk.
     let report = bench.group(|model| model.rows.clear());
-    assert_eq!(report.flat_made, 0);
+    assert_eq!(report.flat_made, 1);
     assert!(report.flat_given_up > 3, "{report:?}");
-    assert_eq!(bench.store.flat_root(), None);
-    assert_eq!(bench.store.numbers().count(), 0);
+    assert_eq!(bench.store.numbers().count(), 1);
+}
+
+/// Writes a leaf of the flat tree with a row of eight bytes under each
+/// of `keys`, as a load does, and gives its number. Under the key of the
+/// row of the root Merk it writes that row, of a Merk with no node.
+fn leaf_of(store: &mut MemStore, keys: &[&[u8]]) -> PageNumber {
+    let (number, place) = (store.number().unwrap(), store.place().unwrap());
+    let shared = flat::common_prefix_len(keys[0], keys[keys.len() - 1]);
+    let mut builder = FlatLeafBuilder::new(number, &keys[0][..shared]).unwrap();
+    let of_base = base_row_value(None, false);
+    for key in keys {
+        let bytes: &[u8] = match *key == base_row_key() {
+            true => &of_base,
+            false => &[7; 8],
+        };
+        builder.push(key, &value::EntryValue::Whole(bytes)).unwrap();
+    }
+    let image = builder.finish(place).unwrap();
+    store.write(number, place, &image).unwrap();
+    number
+}
+
+/// Writes a branch of the flat tree, as a load does, and gives its
+/// number.
+fn branch_of(
+    store: &mut MemStore,
+    level: u8,
+    first: PageNumber,
+    separators: &[(&[u8], PageNumber)],
+) -> PageNumber {
+    let (number, place) = (store.number().unwrap(), store.place().unwrap());
+    let (low, high) = (separators[0].0, separators[separators.len() - 1].0);
+    let shared = flat::common_prefix_len(low, high);
+    let mut builder = FlatBranchBuilder::new(number, level, &low[..shared], first).unwrap();
+    for (separator, child) in separators {
+        builder.push(separator, *child).unwrap();
+    }
+    let image = builder.finish(place).unwrap();
+    store.write(number, place, &image).unwrap();
+    number
+}
+
+/// A group that changes nothing but these rows, over a root Merk with
+/// no node.
+fn rows_alone(rows: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> OwnedGroup {
+    OwnedGroup {
+        roots: vec![OwnedRoot {
+            kind: RootKind::Base,
+            generation: BASE,
+            own: false,
+            root: None,
+            row: Some((base_row_key(), 3, false)),
+        }],
+        rows,
+        covers: 1,
+        ..OwnedGroup::default()
+    }
+}
+
+/// The keys of the rows of the flat tree, as a walk reads them; no page
+/// of the store is one that nothing names.
+fn keys_of(store: &MemStore) -> Vec<Vec<u8>> {
+    let mut walk = Walk::new(store);
+    let mut keys = Vec::new();
+    if let Some(root) = store.flat_root() {
+        walk.flat(root, &mut |key, _| keys.push(key.to_vec()))
+            .expect("the flat tree is one a reader may rely on");
+    }
+    assert_eq!(walk.lost(store.numbers()), Vec::new());
+    keys
 }
 
 #[test]
-fn the_row_of_a_root_is_written_where_the_root_has_another_place_and_not_otherwise() {
+fn a_tree_that_loses_its_last_row_gives_its_page_up() {
+    // One leaf with one row, whose key is before the key of the row of
+    // the root Merk. The row goes, and its leaf, which is the root, is
+    // given up; the row of the root Merk, which every group puts, then
+    // comes into a new leaf. The tree that the group leaves has that row.
+    let mut store = MemStore::new();
+    let only = leaf_of(&mut store, &[&[2, 0, 9]]);
+    let group = rows_alone(vec![(vec![2, 0, 9], None)]);
+    let layout = lay_out(&store, Some(only), &group).unwrap();
+    let made = layout.write(&mut store).unwrap().name_top(&store).unwrap();
+    let report = made.report();
+    assert_eq!((report.flat_given_up, report.flat_new), (1, 1));
+    assert_eq!(made.back().given_up(), &[only]);
+    store.carry_out(made.back()).unwrap();
+    assert_eq!(keys_of(&store), vec![base_row_key()]);
+}
+
+#[test]
+fn branches_that_share_out_give_the_branch_above_a_key_that_it_is_held_to() {
+    // A tree of three levels of pages. Its root has three separators:
+    // a short one and two of 1,800 bytes. Under the short one, to the
+    // left, a branch of two leaves, and to the right a branch whose two
+    // separators are as long as a key may be.
+    let longest = |first: u8| vec![first; flat::MAX_KEY];
+    let (c, d) = (longest(b'c'), longest(b'd'));
+    let under = |first: u8, last: u8| [&[first; 1_800][..], &[last]].concat();
+    let (e, f) = (vec![b'e'; 1_800], vec![b'f'; 1_800]);
+    let mut store = MemStore::new();
+    let base = base_row_key();
+    let leaves = [
+        leaf_of(&mut store, &[&base, b"a0"]),
+        leaf_of(&mut store, &[b"a1"]),
+        leaf_of(&mut store, &[b"b0"]),
+        leaf_of(&mut store, &[&c]),
+        leaf_of(&mut store, &[&d]),
+        leaf_of(&mut store, &[&under(b'e', 0)]),
+        leaf_of(&mut store, &[&under(b'e', 1)]),
+        leaf_of(&mut store, &[&under(b'f', 0)]),
+        leaf_of(&mut store, &[&under(b'f', 1)]),
+    ];
+    let left = branch_of(&mut store, 1, leaves[0], &[(b"a1", leaves[1])]);
+    let right = branch_of(
+        &mut store,
+        1,
+        leaves[2],
+        &[(&c, leaves[3]), (&d, leaves[4])],
+    );
+    let third = branch_of(&mut store, 1, leaves[5], &[(&under(b'e', 1), leaves[6])]);
+    let fourth = branch_of(&mut store, 1, leaves[7], &[(&under(b'f', 1), leaves[8])]);
+    let top = branch_of(
+        &mut store,
+        2,
+        left,
+        &[(b"b", right), (&e, third), (&f, fourth)],
+    );
+    // The row `a0` goes. Its leaf goes into the one behind it, the
+    // branch over the two has no separator left and shares out with the
+    // branch behind it: the two hold three separators that one branch
+    // does not take, and the long one between them goes up in the place
+    // of the short one. The root does not hold it with its other two,
+    // and is shared out: a root above it has one separator.
+    let group = rows_alone(vec![(b"a0".to_vec(), None)]);
+    let layout = lay_out(&store, Some(top), &group).unwrap();
+    let made = layout.write(&mut store).unwrap().name_top(&store).unwrap();
+    let report = made.report();
+    assert_eq!((report.flat_joined, report.flat_split), (1, 1));
+    store.carry_out(made.back()).unwrap();
+    let root = store.flat_root().expect("a root");
+    let level = FlatBranch::from_opened(store.page(root).unwrap())
+        .unwrap()
+        .level();
+    assert_eq!(level, 3);
+    let expected: Vec<Vec<u8>> = vec![
+        base,
+        b"a1".to_vec(),
+        b"b0".to_vec(),
+        c,
+        d,
+        under(b'e', 0),
+        under(b'e', 1),
+        under(b'f', 0),
+        under(b'f', 1),
+    ];
+    assert_eq!(keys_of(&store), expected);
+}
+
+#[test]
+fn a_group_that_changes_rows_alone_names_the_top_of_the_spine_as_it_is() {
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        for at in 0..200u16 {
+            model.put(MerkAt::Base, &(at * 37 % 200).to_be_bytes(), vec![1; 100]);
+        }
+    });
+    let top = bench.store.top().to_vec();
+    assert!(top.len() > 1, "{top:?}");
+    // The group names the root of the root Merk, which it did not
+    // change: no spine page is made, and the top is named as it was.
+    let report = bench.group(|model| {
+        model.rows.insert(vec![2, 0, 9], vec![1; 10]);
+    });
+    assert_eq!((report.made, report.flat_made), (0, 1));
+    assert_eq!(bench.store.top(), top);
+}
+
+#[test]
+fn the_row_of_a_root_follows_the_roots_place_and_a_row_that_stays_as_it_is_is_not_made() {
     let mut bench = Bench::new();
     let key = |at: u8| [b'k', at];
     // The first group makes the row with the root's place.
@@ -2007,28 +2500,153 @@ fn two_leaves_that_fill_more_than_nine_tenths_together_stay_two() {
             .filter(|&page| store.page(page).unwrap()[0] == PageKind::FlatLeaf as u8)
             .count()
     };
-    // Forty rows are more than a leaf holds: two leaves of twenty.
+    // Sixty rows are more than two leaves hold. The first two leaves
+    // hold rows of these alone, about twenty each; the row of the root
+    // Merk lies in the last.
     bench.group(|model| {
-        for at in 0..40u16 {
+        for at in 0..60u16 {
             model.rows.insert(key(at), vec![at as u8; 100]);
         }
     });
-    assert_eq!(leaves(&bench.store), 2);
+    assert_eq!(leaves(&bench.store), 3);
     // The first loses three rows and is under half. A leaf would hold
-    // what the two have, at more than nine tenths: they stay two.
+    // what the first two have, at more than nine tenths: they stay two.
     let report = bench.group(|model| {
         for at in 0..3u16 {
             model.rows.remove(&key(at));
         }
     });
-    assert_eq!((leaves(&bench.store), report.flat_joined), (2, 0));
+    assert_eq!((leaves(&bench.store), report.flat_joined), (3, 0));
     // Six rows fewer, and the two fill less than nine tenths: one leaf.
     let report = bench.group(|model| {
         for at in 3..9u16 {
             model.rows.remove(&key(at));
         }
     });
-    assert_eq!((leaves(&bench.store), report.flat_joined), (1, 1));
+    assert_eq!((leaves(&bench.store), report.flat_joined), (2, 1));
+}
+
+#[test]
+fn a_merk_that_loses_every_node_is_not_said_to_have_its_values_in_pages_of_its_own() {
+    let mut bench = Bench::new();
+    let key = |at: u8| [b'k', at];
+    // Two values that are more than half a page: they lie in a page of
+    // the Merk's own, and the write-back says so of the Merk.
+    bench.group(|model| {
+        for at in [1u8, 2] {
+            model.put(MerkAt::Base, &key(at), vec![at; 1_100]);
+        }
+    });
+    assert!(bench.model.base_own && bench.value_page(&key(1)).1);
+    // Both nodes go in one group: the page is given up, and the Merk,
+    // which has no node, is not said to have values in pages of its own.
+    let report = bench.group(|model| {
+        for at in [1u8, 2] {
+            Bench::remove(model, &key(at));
+        }
+    });
+    assert_eq!(report.value_given_up, 1);
+    assert!(bench.model.root.is_none() && !bench.model.base_own);
+}
+
+#[test]
+fn values_that_come_into_a_shared_page_end_what_was_said_of_pages_of_the_merks_own() {
+    let mut bench = Bench::new();
+    let key = |at: u8| [b'k', at];
+    bench.group(|model| {
+        for at in [1u8, 2] {
+            model.put(MerkAt::Base, &key(at), vec![at; 1_100]);
+        }
+    });
+    assert!(bench.model.base_own);
+    // In one group both nodes go and a node comes whose value is under
+    // half a page. The page of the Merk's own is given up, the value
+    // lies in a shared page, and the Merk, which has a node, is not said
+    // to have every value in pages of its own.
+    let report = bench.group(|model| {
+        for at in [1u8, 2] {
+            Bench::remove(model, &key(at));
+        }
+        model.put(MerkAt::Base, &key(3), vec![3; 500]);
+    });
+    assert_eq!((report.value_given_up, report.value_new), (1, 1));
+    assert!(bench.model.root.is_some());
+    assert!(!bench.value_page(&key(3)).1);
+    assert!(!bench.model.base_own);
+}
+
+#[test]
+fn a_record_that_stays_in_its_page_keeps_its_slot_and_one_that_comes_takes_the_lowest_free() {
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        for at in [5u8, 3, 7, 1, 9] {
+            model.put(MerkAt::Base, &[at], vec![at; 20]);
+        }
+    });
+    let place = |bench: &Bench, key: u8| {
+        let (node, _) = bench.model.seek(MerkAt::Base, &[key]);
+        bench.model.places[&node.expect("the node")]
+    };
+    let before: Vec<NodePlace> = [5u8, 3, 7, 1, 9]
+        .iter()
+        .map(|&key| place(&bench, key))
+        .collect();
+    // The five records lie in one page, in the slots from the lowest.
+    let mut slots: Vec<usize> = before.iter().map(|at| at.slot().index()).collect();
+    slots.sort_unstable();
+    assert_eq!(slots, vec![0, 1, 2, 3, 4]);
+    assert!(before.iter().all(|at| at.page() == before[0].page()));
+    // Another value in the record of one of them: no record has another
+    // place.
+    let report = bench.group(|model| model.put(MerkAt::Base, &[3], vec![8; 30]));
+    assert_eq!((report.made, bench.moved), (1, 0));
+    // One goes. The four that stay keep their slots, the record above it
+    // is written again where it lay.
+    let freed = place(&bench, 3);
+    let report = bench.group(|model| Bench::remove(model, &[3]));
+    assert_eq!((report.made, bench.moved), (1, 0));
+    for (at, key) in before.iter().zip([5u8, 3, 7, 1, 9]) {
+        if key != 3 {
+            assert_eq!(place(&bench, key), *at);
+        }
+    }
+    // One comes: it takes the slot that was freed, which is the lowest
+    // free one, and is the one record that is given a place.
+    bench.group(|model| model.put(MerkAt::Base, &[4], vec![4; 20]));
+    assert_eq!(bench.moved, 1);
+    assert_eq!(place(&bench, 4), freed);
+}
+
+#[test]
+fn a_value_goes_into_the_page_of_its_merks_own_that_holds_the_nearest_key_below_it() {
+    let mut bench = Bench::new();
+    let key = |at: u8| [b'k', at, 0];
+    for at in 0..12u8 {
+        bench.group(|model| model.put(MerkAt::Base, &key(at), vec![at; 900]));
+    }
+    let of: Vec<PageNumber> = (0..12u8)
+        .map(|at| {
+            let (page, own) = bench.value_page(&key(at));
+            assert!(own);
+            page
+        })
+        .collect();
+    // Two keys that follow each other and lie in two pages: a value
+    // under a key between them goes into the page of the lower, which
+    // has room for it.
+    let lower = (0..11usize)
+        .find(|&at| of[at] != of[at + 1])
+        .expect("two pages");
+    let between = [b'k', lower as u8, 1];
+    let report = bench.group(|model| model.put(MerkAt::Base, &between, vec![7; 150]));
+    assert_eq!((report.value_shared, report.value_split), (0, 0));
+    assert_eq!(bench.value_page(&between).0, of[lower]);
+    assert_ne!(of[lower], of[lower + 1]);
+    // No key is below the lowest: the page of the nearest key above
+    // takes a value under a lower key still.
+    let lowest = [b'a', 0, 0];
+    bench.group(|model| model.put(MerkAt::Base, &lowest, vec![8; 150]));
+    assert_eq!(bench.value_page(&lowest).0, bench.value_page(&key(0)).0);
 }
 
 #[test]
