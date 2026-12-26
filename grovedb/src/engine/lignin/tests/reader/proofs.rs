@@ -647,7 +647,9 @@ fn the_reader_proves_an_aggregate_over_a_range_as_merk_does() {
         let answered = (counts.proofs - before.proofs) as usize;
         let all_made: usize = made.iter().flatten().sum();
         println!(
-            "grove version {}: trees {held:?}; {asked} proofs of an aggregate asked for, made              (of the query's own tree, below a layer) of a count {:?}, of a sum {:?}, of both              {:?}; the reader answered {answered}; passed on: {:?}",
+            "grove version {}: trees {held:?}; {asked} proofs of an aggregate asked for, made \
+             (of the query's own tree, below a layer) of a count {:?}, of a sum {:?}, of both \
+             {:?}; the reader answered {answered}; passed on: {:?}",
             number + 1,
             made[0],
             made[1],

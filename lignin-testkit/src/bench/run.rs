@@ -1940,12 +1940,11 @@ fn lock_copy(scratch: &Path, engine: &str) -> Result<std::fs::File, BenchError> 
     match lock.try_lock() {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => Err(BenchError::Check(format!(
-            "another `writes` call is measuring over the copy of {engine} in {}:              one call at a time for an engine and a scratch directory",
+            "another `writes` call is measuring over the copy of {engine} in {}: \
+             one call at a time for an engine and a scratch directory",
             scratch.display()
         ))),
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(BenchError::io("locking the copy", error))
-        }
+        Err(std::fs::TryLockError::Error(error)) => Err(BenchError::io("locking the copy", error)),
     }
 }
 
