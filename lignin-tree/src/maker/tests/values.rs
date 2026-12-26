@@ -3,8 +3,9 @@
 
 use lignin_format::v2::{
     long::{self, LongIndexPage, LongPage},
-    value::{self, ValuePage},
-    Identity, PageKind, PageNumber,
+    spine::Value,
+    value::{self, EntryValue, ValuePage},
+    Identity, NodePlace, PageKind, PageNumber, SpinePage,
 };
 
 use super::{
@@ -12,6 +13,7 @@ use super::{
     model::{entry_len, hold, keys, tree, walk, Ids, Rng, Shape, TestMerk, Under},
 };
 use crate::maker::{
+    check::{CheckError, Walk},
     mem::MemStore,
     seam::Pages,
     values::{long_plan, write_long, Body, ValueCounts},
@@ -150,6 +152,113 @@ fn the_flag_is_set_only_where_every_value_lies_in_the_merks_own_pages() {
     assert!(!placed.own_value_pages);
     assert_eq!(report.values, ValueCounts::default());
     assert_eq!(store.len() as u64, report.spine_pages);
+}
+
+/// The records of a Merk whose keys lie from `lower` to `upper`, read as a
+/// reader of the store reads a range: down from the root by the keys of
+/// the records, each value from its record or from the value page that
+/// the record names.
+fn range(
+    store: &MemStore,
+    at: NodePlace,
+    (lower, upper): (&[u8], &[u8]),
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) {
+    let spine = SpinePage::from_opened(store.page(at.page()).unwrap()).unwrap();
+    let node = spine.node(at.slot()).unwrap().expect("a record");
+    if let (Some(link), true) = (&node.left, lower < node.key) {
+        range(store, link.child, (lower, upper), out);
+    }
+    if lower <= node.key && node.key <= upper {
+        let value = match node.value {
+            Value::Inline(bytes) => bytes.to_vec(),
+            Value::Outside { page, .. } => {
+                let page = ValuePage::from_opened(store.page(page).unwrap()).unwrap();
+                let (_, entry) = page.find(node.identity).unwrap().expect("its entry");
+                match entry.value {
+                    EntryValue::Whole(bytes) => bytes.to_vec(),
+                    EntryValue::Long { .. } => panic!("no value here is longer than a page"),
+                }
+            }
+        };
+        out.push((node.key.to_vec(), value));
+    }
+    if let (Some(link), true) = (&node.right, node.key < upper) {
+        range(store, link.child, (lower, upper), out);
+    }
+}
+
+#[test]
+fn one_short_value_in_a_large_merk_is_read_by_a_range_of_its_records() {
+    // Three thousand values of 300 to 500 bytes, which lie in pages of
+    // the Merk's own, and one of 40 bytes, which stays in its record.
+    let mut given = 0;
+    let merk = merk(11, 3_000, 16, |rng| {
+        given += 1;
+        match given {
+            1_717 => 40,
+            _ => 300 + rng.below(200) as usize,
+        }
+    });
+    let nodes = merk.nodes();
+    let short: Vec<usize> = (0..nodes.len())
+        .filter(|&at| nodes[at].value.len() == 40)
+        .collect();
+    assert_eq!(short.len(), 1);
+    let short = short[0];
+    assert!(short > 50 && short + 50 < nodes.len(), "at {short}");
+
+    let (store, placed, report) = build(&merk, BulkParams::DEFAULT);
+    // The Merk has pages of its own, and the flag is clear: one value is
+    // not in them.
+    assert!(!placed.own_value_pages);
+    assert!(report.values.own_pages > 250);
+    assert_eq!(report.values.shared_pages, 0);
+    let (all, _) = walk(&store, placed.root.unwrap(), false);
+    assert_eq!(hold(&all, &merk, None, false), 3_000);
+    assert_eq!(all[&nodes[short].identity].value_page, None);
+
+    // A range of a hundred and one keys with the short value in its
+    // middle, read by the records: every value, each in its place.
+    let asked = &nodes[short - 50..=short + 50];
+    let bounds = (&asked[0].key[..], &asked[100].key[..]);
+    let mut read = Vec::new();
+    range(&store, placed.root.unwrap(), bounds, &mut read);
+    assert_eq!(read.len(), 101);
+    for (read, node) in read.iter().zip(asked) {
+        assert_eq!((&read.0, &read.1), (&node.key, &node.value));
+    }
+    assert_eq!(read[50].1.len(), 40);
+
+    // The chain of the Merk's own pages has every value but that one, in
+    // the order of the keys. A range that is read from the chain alone
+    // is one value short, and that is what the clear flag says.
+    let mut chained = Vec::new();
+    for number in chain(&store) {
+        let page = ValuePage::from_opened(store.page(number).unwrap()).unwrap();
+        for entry in page.entries() {
+            chained.push(entry.unwrap().key.to_vec());
+        }
+    }
+    let outside: Vec<Vec<u8>> = (nodes.iter())
+        .filter(|node| node.value.len() != 40)
+        .map(|node| node.key.clone())
+        .collect();
+    assert_eq!(chained, outside);
+    let of_the_range = (chained.iter())
+        .filter(|key| bounds.0 <= &key[..] && &key[..] <= bounds.1)
+        .count();
+    assert_eq!(of_the_range, 100);
+
+    // A walk that is told that the flag is set refuses at that record.
+    let error = Walk::new(&store)
+        .merk(placed.root.unwrap(), true, &mut |_| {})
+        .expect_err("a value that is in no page of the Merk's own");
+    let place = all[&nodes[short].identity].place;
+    assert!(
+        matches!(error, CheckError::NotOwn(at) if at == place),
+        "{error}"
+    );
 }
 
 #[test]
