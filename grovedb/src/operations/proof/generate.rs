@@ -2111,14 +2111,16 @@ impl GroveDb {
             path_query
                 .query_items_at_path(path.as_slice(), grove_version)
                 .and_then(|query_items| {
-                    query_items.ok_or(Error::CorruptedPath(format!(
-                        "prove subqueries v1: path {} should be part of path_query {}",
-                        path.iter()
-                            .map(|a| hex_to_ascii(a))
-                            .collect::<Vec<_>>()
-                            .join("/"),
-                        path_query
-                    )))
+                    query_items.ok_or_else(|| {
+                        Error::CorruptedPath(format!(
+                            "prove subqueries v1: path {} should be part of path_query {}",
+                            path.iter()
+                                .map(|a| hex_to_ascii(a))
+                                .collect::<Vec<_>>()
+                                .join("/"),
+                            path_query
+                        ))
+                    })
                 })
         );
 
@@ -4402,9 +4404,9 @@ impl GroveDb {
             path_query
                 .query_items_at_path(subtree_path, grove_version)
                 .and_then(|q| {
-                    q.ok_or(Error::CorruptedPath(
-                        "MMR subtree path not in path_query".into(),
-                    ))
+                    q.ok_or_else(|| {
+                        Error::CorruptedPath("MMR subtree path not in path_query".into())
+                    })
                 })
         );
 
@@ -4509,9 +4511,9 @@ impl GroveDb {
             path_query
                 .query_items_at_path(subtree_path, grove_version)
                 .and_then(|q| {
-                    q.ok_or(Error::CorruptedPath(
-                        "BulkAppendTree subtree path not in path_query".into(),
-                    ))
+                    q.ok_or_else(|| {
+                        Error::CorruptedPath("BulkAppendTree subtree path not in path_query".into())
+                    })
                 })
         );
 
@@ -4699,9 +4701,9 @@ impl GroveDb {
             path_query
                 .query_items_at_path(subtree_path, grove_version)
                 .and_then(|q| {
-                    q.ok_or(Error::CorruptedPath(
-                        "DenseTree subtree path not in path_query".into(),
-                    ))
+                    q.ok_or_else(|| {
+                        Error::CorruptedPath("DenseTree subtree path not in path_query".into())
+                    })
                 })
         );
 
@@ -5482,5 +5484,114 @@ mod tests {
             ),
             other => panic!("expected InvalidInput, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn prove_v1_missing_path_errors_preserve_exact_text() {
+        use grovedb_version::version::GroveVersion;
+
+        use crate::{
+            operations::proof::{util::hex_to_ascii, ProveOptions},
+            PathQuery, Query, SizedQuery,
+        };
+
+        let grove_version = GroveVersion::latest();
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = GroveDb::open(dir.path()).unwrap();
+        let tx = db.start_transaction();
+
+        let mut q = Query::new();
+        q.insert_key(b"k".to_vec());
+        let path_query = PathQuery::new(vec![b"expected".to_vec()], SizedQuery::new(q, None, None));
+        let validated =
+            crate::query::validated::ValidatedPathQuery::for_proof(&path_query, grove_version)
+                .unwrap();
+
+        let missing: Vec<&[u8]> = vec![b"other".as_slice()];
+        let mut limit_state = crate::operations::proof::V1LimitState::new(None);
+        let err = match db
+            .prove_subqueries_v1(
+                &tx,
+                missing.clone(),
+                &validated,
+                &mut limit_state,
+                None,
+                &ProveOptions::default(),
+                0,
+                grove_version,
+            )
+            .value
+        {
+            Err(err) => err,
+            Ok(_) => panic!("missing path must error"),
+        };
+        let expected_msg = format!(
+            "prove subqueries v1: path {} should be part of path_query {}",
+            missing
+                .iter()
+                .map(|a| hex_to_ascii(a))
+                .collect::<Vec<_>>()
+                .join("/"),
+            path_query
+        );
+        match err {
+            Error::CorruptedPath(msg) => assert_eq!(msg, expected_msg),
+            other => panic!("expected CorruptedPath, got {other:?}"),
+        }
+
+        let mut limit = None;
+        let err = match db
+            .generate_mmr_layer_proof(&missing, &path_query, 0, &mut limit, &tx, grove_version)
+            .value
+        {
+            Err(err) => err,
+            Ok(_) => panic!("missing MMR path must error"),
+        };
+        assert!(matches!(
+            err,
+            Error::CorruptedPath(ref msg) if msg == "MMR subtree path not in path_query"
+        ));
+
+        let err = match db
+            .generate_bulk_append_layer_proof(
+                &missing,
+                &path_query,
+                [0u8; 32],
+                0,
+                4,
+                false,
+                &mut limit,
+                &tx,
+                grove_version,
+            )
+            .value
+        {
+            Err(err) => err,
+            Ok(_) => panic!("missing BulkAppendTree path must error"),
+        };
+        assert!(matches!(
+            err,
+            Error::CorruptedPath(ref msg) if msg == "BulkAppendTree subtree path not in path_query"
+        ));
+
+        let err = match db
+            .generate_dense_tree_layer_proof(
+                &missing,
+                &path_query,
+                0,
+                4,
+                &mut limit,
+                &tx,
+                grove_version,
+            )
+            .value
+        {
+            Err(err) => err,
+            Ok(_) => panic!("missing DenseTree path must error"),
+        };
+        assert!(matches!(
+            err,
+            Error::CorruptedPath(ref msg) if msg == "DenseTree subtree path not in path_query"
+        ));
     }
 }

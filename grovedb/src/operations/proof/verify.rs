@@ -746,15 +746,17 @@ impl GroveDb {
         };
         let internal_query_for_dir = query
             .query_items_at_path(current_path, grove_version)?
-            .ok_or(Error::CorruptedPath(format!(
-                "count-offset verify: path {} should be part of path_query {}",
-                current_path
-                    .iter()
-                    .map(hex::encode)
-                    .collect::<Vec<_>>()
-                    .join("/"),
-                query
-            )))?;
+            .ok_or_else(|| {
+                Error::CorruptedPath(format!(
+                    "count-offset verify: path {} should be part of path_query {}",
+                    current_path
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    query
+                ))
+            })?;
 
         // The validator rejects subqueries, so an honest count-offset
         // leaf proof always has empty `lower_layers`. A non-empty
@@ -1858,15 +1860,17 @@ impl GroveDb {
 
         let internal_query = query
             .query_items_at_path(current_path, grove_version)?
-            .ok_or(Error::CorruptedPath(format!(
-                "verify v1: path {} should be part of path_query {}",
-                current_path
-                    .iter()
-                    .map(hex::encode)
-                    .collect::<Vec<_>>()
-                    .join("/"),
-                query
-            )))?;
+            .ok_or_else(|| {
+                Error::CorruptedPath(format!(
+                    "verify v1: path {} should be part of path_query {}",
+                    current_path
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    query
+                ))
+            })?;
 
         // This frame's per-instance budget — fresh for this subtree,
         // bounded by every enclosing cap; `None` throughout on queries
@@ -3165,13 +3169,11 @@ impl GroveDb {
         }
 
         // Get the sub-query items for this path to enforce succinctness.
-        let sub_query =
-            query
-                .query_items_at_path(path, grove_version)?
-                .ok_or(Error::InvalidProof(
-                    query.clone(),
-                    "MMR path not found in query".to_string(),
-                ))?;
+        let sub_query = query
+            .query_items_at_path(path, grove_version)?
+            .ok_or_else(|| {
+                Error::InvalidProof(query.clone(), "MMR path not found in query".to_string())
+            })?;
 
         // Completeness + soundness over position INTERVALS, never an
         // enumerated set. `element_mmr_size` is read from the parent
@@ -3410,13 +3412,14 @@ impl GroveDb {
         T: TryFromVersioned<ProvedPathKeyOptionalValue>,
         Error: From<<T as TryFromVersioned<ProvedPathKeyOptionalValue>>::Error>,
     {
-        let sub_query =
-            query
-                .query_items_at_path(path, grove_version)?
-                .ok_or(Error::InvalidProof(
+        let sub_query = query
+            .query_items_at_path(path, grove_version)?
+            .ok_or_else(|| {
+                Error::InvalidProof(
                     query.clone(),
                     "BulkAppendTree path not found in query".to_string(),
-                ))?;
+                )
+            })?;
 
         // The positions the query selects, as intervals clipped to
         // `total_count` — never enumerated (issue #856).
@@ -3597,13 +3600,14 @@ impl GroveDb {
 
         // Get the sub-query items for this path to build a query for
         // verify_for_query, which enforces both completeness and soundness.
-        let sub_query =
-            query
-                .query_items_at_path(path, grove_version)?
-                .ok_or(Error::InvalidProof(
+        let sub_query = query
+            .query_items_at_path(path, grove_version)?
+            .ok_or_else(|| {
+                Error::InvalidProof(
                     query.clone(),
                     "DenseTree path not found in query".to_string(),
-                ))?;
+                )
+            })?;
         let level_query = Query {
             items: sub_query.items.to_vec(),
             left_to_right: sub_query.left_to_right,
@@ -5199,5 +5203,194 @@ impl GroveDb {
             branch_root_hash,
             tree: branch_tree,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SizedQuery;
+
+    #[test]
+    fn verify_v1_missing_path_errors_preserve_exact_text() {
+        let grove_version = GroveVersion::latest();
+        let prove_options = ProveOptions::default();
+        let verify_options = VerifyOptions::default();
+        let empty_lower = BTreeMap::new();
+        let missing: &[&[u8]] = &[b"other"];
+
+        let mut q = Query::new();
+        q.insert_key(b"k".to_vec());
+        let query = PathQuery::new(vec![b"expected".to_vec()], SizedQuery::new(q, None, None));
+
+        let mut limit_state = crate::operations::proof::V1LimitState::new(None);
+        let mut result: Vec<PathKeyOptionalElementTrio> = Vec::new();
+        let mut axis_outcomes = Vec::new();
+        let mut last_tree_type = None;
+
+        let err = GroveDb::verify_layer_proof_v1(
+            &[],
+            &empty_lower,
+            &prove_options,
+            &query,
+            false,
+            &mut limit_state,
+            None,
+            missing,
+            &mut result,
+            &mut axis_outcomes,
+            &mut last_tree_type,
+            &verify_options,
+            0,
+            grove_version,
+        )
+        .expect_err("missing path must error in verify_layer_proof_v1");
+
+        let expected_v1_msg = format!(
+            "verify v1: path {} should be part of path_query {}",
+            missing
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+                .join("/"),
+            query
+        );
+        match err {
+            Error::CorruptedPath(msg) => assert_eq!(msg, expected_v1_msg),
+            other => panic!("expected CorruptedPath, got {other:?}"),
+        }
+
+        let mut range_q = Query::new();
+        range_q.insert_all();
+        let count_offset_query = PathQuery::new(
+            vec![b"expected".to_vec()],
+            SizedQuery::new(range_q, Some(5), Some(1)),
+        );
+        let mut limit_state = crate::operations::proof::V1LimitState::new(Some(5));
+        let err = GroveDb::verify_layer_proof_v1(
+            &[],
+            &empty_lower,
+            &prove_options,
+            &count_offset_query,
+            false,
+            &mut limit_state,
+            None,
+            missing,
+            &mut result,
+            &mut axis_outcomes,
+            &mut last_tree_type,
+            &verify_options,
+            0,
+            grove_version,
+        )
+        .expect_err("missing path must error in run_count_offset_layer_dispatch");
+
+        let expected_co_msg = format!(
+            "count-offset verify: path {} should be part of path_query {}",
+            missing
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+                .join("/"),
+            count_offset_query
+        );
+        match err {
+            Error::CorruptedPath(msg) => assert_eq!(msg, expected_co_msg),
+            other => panic!("expected CorruptedPath, got {other:?}"),
+        }
+
+        let empty_dense = grovedb_dense_fixed_sized_merkle_tree::DenseTreeProof {
+            entries: vec![],
+            node_value_hashes: vec![],
+            node_hashes: vec![],
+        };
+        let empty_bulk = grovedb_bulk_append_tree::BulkAppendTreeProof {
+            chunk_proof: grovedb_merkle_mountain_range::MmrTreeProof::new(0, vec![], vec![]),
+            buffer_proof: empty_dense.clone(),
+        }
+        .verify_and_compute_root(4, 0)
+        .unwrap()
+        .1;
+        let mut limit_left = None;
+        let err = GroveDb::report_bulk_append_entries(
+            &empty_bulk,
+            missing,
+            &mut limit_left,
+            &mut result,
+            &query,
+            grove_version,
+        )
+        .expect_err("missing path must error in report_bulk_append_entries");
+        match err {
+            Error::InvalidProof(returned_query, msg) => {
+                assert_eq!(returned_query, query);
+                assert_eq!(msg, "BulkAppendTree path not found in query");
+            }
+            other => panic!("expected InvalidProof, got {other:?}"),
+        }
+
+        let mmr_leaf_val = b"leaf".to_vec();
+        let mmr_proof =
+            grovedb_merkle_mountain_range::MmrTreeProof::new(1, vec![(0, mmr_leaf_val)], vec![]);
+        let (mmr_root, _) = mmr_proof.verify_and_get_root().unwrap();
+        let mmr_elem = Element::MmrTree(1, None);
+        let mmr_elem_bytes = mmr_elem.serialize(grove_version).unwrap();
+        let mmr_vh = combine_hash(value_hash(&mmr_elem_bytes).value(), &mmr_root)
+            .value()
+            .to_owned();
+        let mmr_parent = ParentCommitment {
+            value_bytes: &mmr_elem_bytes,
+            value_hash: &mmr_vh,
+        };
+        let mmr_bytes = mmr_proof.encode_to_vec().unwrap();
+        let err = GroveDb::verify_mmr_lower_layer(
+            &mmr_bytes,
+            &mmr_elem,
+            mmr_parent,
+            missing,
+            &mut limit_left,
+            &mut result,
+            &query,
+            true,
+            grove_version,
+        )
+        .expect_err("missing path must error in verify_mmr_lower_layer");
+        match err {
+            Error::InvalidProof(returned_query, msg) => {
+                assert_eq!(returned_query, query);
+                assert_eq!(msg, "MMR path not found in query");
+            }
+            other => panic!("expected InvalidProof, got {other:?}"),
+        }
+
+        let dense_bytes = empty_dense.encode_to_vec().unwrap();
+        let dense_elem = Element::DenseAppendOnlyFixedSizeTree(0, 4, None);
+        let dense_elem_bytes = dense_elem.serialize(grove_version).unwrap();
+        let dense_vh = combine_hash(value_hash(&dense_elem_bytes).value(), &NULL_HASH)
+            .value()
+            .to_owned();
+        let dense_parent = ParentCommitment {
+            value_bytes: &dense_elem_bytes,
+            value_hash: &dense_vh,
+        };
+        let err = GroveDb::verify_dense_tree_lower_layer(
+            &dense_bytes,
+            &dense_elem,
+            dense_parent,
+            missing,
+            &mut limit_left,
+            &mut result,
+            &query,
+            true,
+            grove_version,
+        )
+        .expect_err("missing path must error in verify_dense_tree_lower_layer");
+        match err {
+            Error::InvalidProof(returned_query, msg) => {
+                assert_eq!(returned_query, query);
+                assert_eq!(msg, "DenseTree path not found in query");
+            }
+            other => panic!("expected InvalidProof, got {other:?}"),
+        }
     }
 }
