@@ -155,6 +155,8 @@ struct MNode {
     left: Option<u64>,
     right: Option<u64>,
     hosted: Vec<MMerk>,
+    /// Something hangs under the node though its element is no tree.
+    under: bool,
 }
 
 /// A Merk that no record hosts beside the root Merk: one that no element
@@ -398,6 +400,7 @@ impl Model {
                     left: None,
                     right: None,
                     hosted: Vec::new(),
+                    under: false,
                 };
                 self.nodes.insert(self.given, node);
                 self.hang(above, Some(self.given));
@@ -529,7 +532,12 @@ impl Model {
                 // A node begins to host one to four Merks with no node,
                 // or hosts none any more.
                 if let Some((node, _)) = self.any_key(merk, rng) {
-                    if self.nodes[&node].hosted.is_empty() {
+                    if self.nodes[&node].hosted.is_empty() && rng.one_in(4) {
+                        // Something hangs under a node whose element is no
+                        // tree, or no longer does.
+                        let held = self.nodes.get_mut(&node).unwrap();
+                        held.under = !held.under;
+                    } else if self.nodes[&node].hosted.is_empty() {
                         let hosted = (0..1 + rng.below(4))
                             .map(|_| {
                                 self.given += 1;
@@ -541,7 +549,8 @@ impl Model {
                                 }
                             })
                             .collect();
-                        self.nodes.get_mut(&node).unwrap().hosted = hosted;
+                        let held = self.nodes.get_mut(&node).unwrap();
+                        (held.hosted, held.under) = (hosted, false);
                     } else if rng.one_in(3) {
                         let held = self.nodes[&node].clone();
                         self.forget(node);
@@ -596,7 +605,8 @@ impl Model {
                 {
                     let merk = unhosted[rng.below(unhosted.len() as u64) as usize];
                     let hosted = self.loose.remove(&merk).expect("the Merk").merk;
-                    self.nodes.get_mut(&host).unwrap().hosted = vec![hosted];
+                    let held = self.nodes.get_mut(&host).unwrap();
+                    (held.hosted, held.under) = (vec![hosted], false);
                 }
             }
             22..=23 => {
@@ -652,6 +662,8 @@ enum OwnedChange {
         right: Option<OwnedLink>,
         /// The Merks it hosts, or `None` for what its record has.
         hosted: Option<Vec<MerkBy>>,
+        /// With no Merk: something hangs under it all the same.
+        under: bool,
     },
     Hashes {
         left: Option<Hash>,
@@ -757,6 +769,7 @@ impl OwnedGroup {
                 left: owned(&links[0]),
                 right: owned(&links[1]),
                 hosted,
+                under: held.under,
             };
             let change = match was {
                 None => whole(Some(held.value.clone()), Some(hosted())),
@@ -770,7 +783,7 @@ impl OwnedGroup {
                         _ => false,
                     };
                     let same_value = was.value == held.value;
-                    let same_hosted = was.hosted == held.hosted;
+                    let same_hosted = was.hosted == held.hosted && was.under == held.under;
                     let same_hash = before_value_hash == value_hash;
                     if before_links == links && same_value && same_hosted && same_hash {
                         continue;
@@ -923,6 +936,7 @@ impl OwnedGroup {
                     left,
                     right,
                     hosted,
+                    under,
                 } => Change::Record(RecordBy {
                     key,
                     left: link(left),
@@ -931,6 +945,7 @@ impl OwnedGroup {
                     value_hash: value_hash.as_ref(),
                     hosting: match hosted {
                         None => HostingBy::Kept,
+                        Some(hosted) if hosted.is_empty() && *under => HostingBy::Under,
                         Some(hosted) if hosted.is_empty() => HostingBy::Nothing,
                         Some(hosted) => HostingBy::Merks(hosted),
                     },
@@ -1007,6 +1022,7 @@ type Read = (
     [Option<Hash>; 2],
     Option<Hash>,
     Vec<(u64, u8, bool, Option<NodePlace>)>,
+    bool,
 );
 
 /// Makes the group over the store, carries it out, and gives the place
@@ -1118,6 +1134,7 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
                 ],
                 node.value_hash.copied(),
                 hosted,
+                matches!(node.hosting, Hosting::Under),
             );
             assert!(seen.insert((merk, node.key.to_vec()), entry).is_none());
         })
@@ -1128,8 +1145,9 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
     for merk in model.merks() {
         for node in model.nodes_of(merk) {
             let held = &model.nodes[&node];
-            let (identity, place, value, child_keys, hashes, value_hash, hosted) =
+            let (identity, place, value, child_keys, hashes, value_hash, hosted, under) =
                 &seen[&(merk, held.key.clone())];
+            assert_eq!(*under, held.under, "node {node}");
             assert_eq!(*identity, node);
             assert_eq!(*place, model.places[&node], "node {node}");
             assert_eq!(value, &held.value, "node {node}");
@@ -1191,6 +1209,8 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
 /// What the groups of a run held, summed over its rounds.
 #[derive(Debug, Clone, Copy, Default)]
 struct Held {
+    /// Nodes with something under them though their element is no tree.
+    under: u64,
     /// Nodes that host, and of the Merks they host those with a node and
     /// those with none.
     hosts: u64,
@@ -1227,6 +1247,7 @@ impl Held {
         let base: std::collections::BTreeSet<u64> =
             model.nodes_of(MerkAt::Base).into_iter().collect();
         for (node, held) in &model.nodes {
+            self.under += u64::from(held.under);
             self.hosts += u64::from(!held.hosted.is_empty());
             for merk in &held.hosted {
                 self.hosted += u64::from(merk.root.is_some());
@@ -1372,6 +1393,7 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
     let mut held = Held::default();
     for seed in 0..24 {
         let (report, of_run) = run(seed, 40, 1 + seed * 30, 60, false);
+        held.under += of_run.under;
         held.hosts += of_run.hosts;
         held.hosted += of_run.hosted;
         held.empty += of_run.empty;
@@ -1428,6 +1450,9 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         held.hosts > 0 && held.hosted > 0 && held.empty > 0 && held.deep > 0,
         "{held:?}"
     );
+    // And nodes with something under them though their element is no
+    // tree.
+    assert!(held.under > 0, "{held:?}");
     assert!(
         held.value_hash_alone > 0 && held.kept_hosting > 0,
         "{held:?}"
@@ -1508,6 +1533,7 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
         left: None,
         right: None,
         hosted: None,
+        under: false,
     };
     group.entries.insert(stray, (None, alone));
     group.generations.insert(stray, BASE);
@@ -1800,6 +1826,18 @@ fn the_pages_of_a_value_longer_than_a_page_are_made_and_given_up_with_it() {
     // A Merk with no node is not said to have every value in pages of
     // its own.
     assert!(bench.model.root.is_none() && !bench.model.base_own);
+    // A value whose pages its entry cannot list has them listed by index
+    // pages, which are made and given up with them.
+    let len = 4_200_000usize;
+    assert_eq!(value::list_level(4, len as u32), 1);
+    let listed = len.div_ceil(long::LONG_ROOM);
+    let most = (listed + listed.div_ceil(long::INDEX_ENTRIES)) as u64;
+    let report = bench.group(|model| model.put(MerkAt::Base, b"long", vec![5; len]));
+    assert!(report.long_made > listed as u64 - 2 && report.long_made <= most);
+    let made = report.long_made;
+    let report = bench.group(|model| Bench::remove(model, b"long"));
+    assert_eq!((report.long_made, report.long_given_up), (0, made));
+    assert_eq!(bench.store.numbers().count(), 1);
 }
 
 #[test]
@@ -1883,6 +1921,12 @@ fn a_tree_whose_every_row_goes_has_no_page_and_a_row_put_as_it_is_changes_none()
     assert_eq!(report.flat_made, 1);
     assert!(report.long_made > 0 && report.long_made == report.long_given_up);
     bench.round = 3;
+    // A row that is not there is taken out: nothing changes.
+    again.rows = vec![(vec![2, 0, 9], None)];
+    again.covers = 4;
+    let (_, _, images, report) = write_back(&mut bench.store, &again).unwrap();
+    assert_eq!((images.len(), report.flat_given_up), (0, 0));
+    bench.round = 4;
     // Every row goes: every page is given up, and the tree has no root.
     let report = bench.group(|model| model.rows.clear());
     assert_eq!(report.flat_made, 0);
@@ -1985,4 +2029,25 @@ fn two_leaves_that_fill_more_than_nine_tenths_together_stay_two() {
         }
     });
     assert_eq!((leaves(&bench.store), report.flat_joined), (1, 1));
+}
+
+#[test]
+fn a_node_with_something_under_it_though_its_element_is_no_tree_comes_through() {
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        for at in [5u8, 3, 7] {
+            model.put(MerkAt::Base, &[at], vec![at; 20]);
+        }
+    });
+    let under = |model: &mut Model, key: u8, under: bool| {
+        let (node, _) = model.seek(MerkAt::Base, &[key]);
+        model.nodes.get_mut(&node.expect("the node")).unwrap().under = under;
+    };
+    // The record says so from the group that states it, through groups
+    // that change the node otherwise or not at all, until a group states
+    // that nothing hangs under it.
+    bench.group(|model| under(model, 3, true));
+    bench.group(|model| model.put(MerkAt::Base, &[3], vec![9; 30]));
+    bench.group(|model| model.put(MerkAt::Base, &[4], vec![4; 20]));
+    bench.group(|model| under(model, 3, false));
 }

@@ -281,10 +281,14 @@ Made::back()                     -> WriteBack   what the store carries out
 
 ### 9.2 The spine
 
-- **M40. A record that stays in its page keeps its slot.** A new record
-  goes into the page of the record that names it, and the root of a Merk
-  that no record hosts into a new page. A record that comes into a page
-  takes the lowest free slot.
+- **M40. A record is written as its entry states it, and one that stays
+  in its page keeps its slot.** The Merks it hosts with their generations,
+  a Merk with no root, a Merk that holds a record no node links, and
+  something that hangs under a node whose element is no tree are in the
+  page as the entry has them. The maker makes no hash. A new record goes
+  into the page of the record that names it, and the root of a Merk that
+  no record hosts into a new page. A record that comes into a page takes
+  the lowest free slot.
 - **M41. A page that holds too much gives a subtree away.** The subtrees
   of the page that may leave (M43) are tried from the smallest: the first
   that makes the room and that a page near it takes goes to the fullest
@@ -585,7 +589,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M36 | `check::top` | `the_top_of_the_spine_is_the_pages_from_the_root_level_by_level`, `the_top_names_the_pages_of_the_roots_that_records_host`, `the_walk_of_the_top_refuses_what_is_no_spine` |
 | M37, M38 | `group::Group`, `lay_out`, `GroupFault` | `a_group_that_breaks_a_rule_is_refused_by_the_rules_name` |
 | M39 | `lay_out`, `group::RootKind` | `a_forest_that_groups_change_reads_back_after_every_write_back`: roots of each kind, Merks that are gone, a Merk that gets a host later and a subtree that loses its nodes over several groups are counted |
-| M40, M41, M42, M45 | `Layout::{state, split, join, settle, write}` (`make.rs`) | `a_forest_that_groups_change_reads_back_after_every_write_back` |
+| M40, M41, M42, M45 | `Layout::{state, split, join, settle, write}` (`make.rs`) | `a_forest_that_groups_change_reads_back_after_every_write_back`, `a_node_with_something_under_it_though_its_element_is_no_tree_comes_through` |
 | M43, M44 | `Layout::movable` | the same test: the bound of each group, and the subtrees that stayed |
 | M46, M47 | `Layout::{whole, beside, enter_small, enter_large}` (`make/outside.rs`) | `a_forest_that_groups_change_reads_back_after_every_write_back`, `a_value_of_a_large_merk_between_values_in_their_records_goes_to_a_shared_page` |
 | M48 | `Layout::{after_insert, spread}` | `a_forest_that_groups_change_reads_back_after_every_write_back` |
