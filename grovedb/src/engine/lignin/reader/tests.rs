@@ -323,6 +323,7 @@ fn a_range_passes_on_at_a_record_that_holds_no_element_in_any_pass() {
     let Kind::Snapshot(snapshot, _) = &transaction.kind else {
         panic!("a read transaction of the engine is a snapshot");
     };
+    let snapshot = snapshot.pages().expect("a snapshot of the pages");
     let read = |garbled: Option<&[u8]>, ascending: bool| {
         let operation = snapshot.snapshot().operation();
         let lower = Told {

@@ -253,6 +253,9 @@ pub(super) struct Reading {
 pub(super) struct State {
     /// The view of the transaction's last operation.
     view: Arc<View>,
+    /// Whether the transaction reads one version: its view is the one
+    /// it was made at, and it takes no write (`Txn::at_one_version`).
+    reads_one_version: bool,
     /// The version through which the commits outside the transaction
     /// were compared with what it wrote: by the commits themselves as
     /// they were published, or by an operation of the transaction that
@@ -2460,6 +2463,22 @@ impl<'s> Txn<'s> {
         }
     }
 
+    /// A transaction that reads the newest view of `session` as it is
+    /// now, and no view after it. It writes nothing, so no commit is
+    /// compared with it, and the session does not keep it among its
+    /// open transactions.
+    pub(super) fn at_one_version(session: &'s Session) -> Self {
+        let state = State {
+            reads_one_version: true,
+            ..State::fresh(session.view(), 0)
+        };
+        Self {
+            session,
+            state: Arc::new(Mutex::new(state)),
+            who: Who::OUTSIDE,
+        }
+    }
+
     /// The session.
     pub const fn session(&self) -> &'s Session {
         self.session
@@ -2665,6 +2684,9 @@ impl<'s> Txn<'s> {
     /// RD4), and the commits since the view of the operation before are
     /// compared with what the transaction wrote (CF3).
     fn begin(&self, state: &mut State) {
+        if state.reads_one_version {
+            return;
+        }
         if self.session.latest.load(Ordering::Acquire) == state.view.version {
             return;
         }
@@ -3682,6 +3704,9 @@ impl<'s> Txn<'s> {
     ) -> Result<Applied, WriterError> {
         let mut state = self.lock();
         self.begin(&mut state);
+        if state.reads_one_version {
+            return Err(WriterError::ReadOnly);
+        }
         if state.poisoned {
             return Err(WriterError::Poisoned);
         }
@@ -6085,6 +6110,11 @@ impl<'s> Txn<'s> {
         if self.who.id().is_some() || state.scopes.any_open() {
             return Err(WriterError::ScopesOpen);
         }
+        // A transaction that reads one version has nothing to commit,
+        // and stays at its version.
+        if state.reads_one_version {
+            return Ok(Committed::Empty);
+        }
         if state.poisoned {
             return Err(WriterError::Poisoned);
         }
@@ -6556,6 +6586,11 @@ impl<'s> Txn<'s> {
         let mut state = self.lock();
         if self.who.id().is_some() || state.scopes.any_open() {
             return Err(WriterError::ScopesOpen);
+        }
+        // A transaction that reads one version has nothing to take
+        // back, and stays at its version.
+        if state.reads_one_version {
+            return Ok(());
         }
         let count = state.count + 1;
         *state = State::fresh(self.session.view(), count);

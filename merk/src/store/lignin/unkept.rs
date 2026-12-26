@@ -48,7 +48,9 @@ use super::{
     },
     feature::{decode_aggregate, decode_feature, encode_aggregate, encode_feature},
     flat::{FlatAccess, FlatWalk},
-    refused, LigninEntry, LigninHost, LigninHosted, LigninSnapshot,
+    refused,
+    view::read_only,
+    LigninEntry, LigninHost, LigninHosted, LigninSnapshot,
 };
 use crate::{cost_model::Keyspace, Error};
 
@@ -259,6 +261,9 @@ impl Base for Pages<'_, '_> {
 pub struct LigninUnkept<'s> {
     base: Arc<LigninSnapshot<'s>>,
     txn: Through<'s>,
+    /// Whether the view takes no write: it is the view of a
+    /// transaction that reads one version ([`Self::at_one_version`]).
+    read_only: bool,
     /// The version the last read through this view was made at.
     version: AtomicU64,
 }
@@ -293,7 +298,19 @@ impl<'s> LigninUnkept<'s> {
         Self {
             base: Arc::new(base),
             txn: Through::Txn(txn),
+            read_only: false,
             version: AtomicU64::new(0),
+        }
+    }
+
+    /// The store's view of `txn`, a transaction that reads one version
+    /// (`lignindb::writer::Session::begin_reading`), over the snapshot
+    /// `base`: every write through it is refused as a snapshot refuses
+    /// it, with `SnapshotReadOnlyTransaction`.
+    pub fn at_one_version(base: LigninSnapshot<'s>, txn: Txn<'s>) -> Self {
+        Self {
+            read_only: true,
+            ..Self::new(base, txn)
         }
     }
 
@@ -310,6 +327,7 @@ impl<'s> LigninUnkept<'s> {
         Ok(Self {
             base: Arc::clone(&self.base),
             txn: Through::Scope(scope),
+            read_only: self.read_only,
             version: AtomicU64::new(0),
         })
     }
@@ -330,6 +348,9 @@ impl<'s> LigninUnkept<'s> {
     /// its subtrees by their prefixes alone and holds no value of a
     /// node, as the engine above writes what no handle carries.
     pub fn write(&self, batch: &Batch<'_>) -> Result<(), Error> {
+        if self.read_only {
+            return Err(read_only("a write"));
+        }
         let staged = Staged {
             stamp: None,
             kept: &|_, _| None,
@@ -828,6 +849,9 @@ impl Access for LigninUnkept<'_> {
     /// the value that the transaction has under its key now, which this
     /// operation reads, and which the put is dated by.
     fn apply(&self, write: &Write) -> Result<Written, Error> {
+        if self.read_only {
+            return Err(read_only("a write"));
+        }
         check_whole(write, |subtree| Access::subtree(self, subtree))?;
         let stamp = self.txn.stamp();
         let mut held: BTreeMap<(Subtree, Vec<u8>), Vec<u8>> = BTreeMap::new();
@@ -874,6 +898,9 @@ impl Access for LigninUnkept<'_> {
         enters: &[(usize, SubtreeChange)],
         entry: &mut Option<LigninEntryRefused>,
     ) -> Result<Vec<Written>, Error> {
+        if self.read_only {
+            return Err(read_only("the application of a batch"));
+        }
         if enters.iter().any(|(part, _)| *part >= parts.len()) {
             return Err(refused("subtrees were to be entered with no batch"));
         }
@@ -932,10 +959,16 @@ impl Access for LigninUnkept<'_> {
     }
 
     fn name_hosted(&self, _hosts: &[LigninHost]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(read_only("the naming of a Merk in its host"));
+        }
         Ok(())
     }
 
     fn set_pending(&self, subtree: &Prefix, key: &[u8], pending: bool) -> Result<(), Error> {
+        if self.read_only {
+            return Err(read_only("a pending mark"));
+        }
         (self.txn).set_pending(Subtree::new(*subtree), key, pending);
         Ok(())
     }

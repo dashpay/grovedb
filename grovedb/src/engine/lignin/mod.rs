@@ -371,6 +371,23 @@ impl LigninEngine {
         }
     }
 
+    /// A snapshot transaction on the writer that keeps nothing: a
+    /// transaction of the writer that reads the version which is the
+    /// latest now, and takes no write.
+    fn unkept_snapshot(&self) -> Option<LigninTransaction<'_>> {
+        let (session, lease, opened) = self.unkept.as_ref()?;
+        let base = LigninSnapshot::sharing(self.db.snapshot().under(*lease), opened);
+        let reading = session.begin_reading();
+        let reading = grovedb_merk::store::lignin::LigninUnkept::at_one_version(base, reading);
+        Some(LigninTransaction {
+            kind: Kind::Snapshot(Box::new(reading), AtomicUsize::new(0)),
+            db: &self.db,
+            scope_of: 0,
+            known: Mutex::new(named::Known::never(Looked::Scope)),
+            wrote_at_once: AtomicBool::new(false),
+        })
+    }
+
     /// A transaction of the writer that keeps nothing.
     fn unkept_transaction(&self) -> Option<LigninTransaction<'_>> {
         let (session, ..) = self.unkept.as_ref()?;
@@ -1061,11 +1078,45 @@ impl ScopeView for UnkeptScope<'_> {
     }
 }
 
+/// What a snapshot transaction reads through: a snapshot of the
+/// database, or, where the engine writes through the writer that keeps
+/// nothing, a transaction of that writer which reads one version and
+/// takes no write.
+trait SnapshotView: Send {
+    fn read_view(&self) -> LigninView<'_>;
+
+    /// The snapshot of the pages, where the transaction is one: the
+    /// reader's lower half over pages is made on it. `None` on the
+    /// writer that keeps nothing, whose committed state is its layer
+    /// over the pages and is read by key.
+    fn pages(&self) -> Option<&LigninSnapshot<'_>>;
+}
+
+impl SnapshotView for LigninSnapshot<'_> {
+    fn read_view(&self) -> LigninView<'_> {
+        self.into()
+    }
+
+    fn pages(&self) -> Option<&LigninSnapshot<'_>> {
+        Some(self)
+    }
+}
+
+impl SnapshotView for grovedb_merk::store::lignin::LigninUnkept<'_> {
+    fn read_view(&self) -> LigninView<'_> {
+        self.into()
+    }
+
+    fn pages(&self) -> Option<&LigninSnapshot<'_>> {
+        None
+    }
+}
+
 enum Kind<'db> {
     Write(Box<dyn WriteView + 'db>),
     /// A snapshot, with how many savepoints were set on it: it has nothing
     /// to undo, and keeps the count that a transaction's stack has.
-    Snapshot(Box<LigninSnapshot<'db>>, AtomicUsize),
+    Snapshot(Box<dyn SnapshotView + 'db>, AtomicUsize),
     Scope(Box<dyn ScopeView + 'db>),
 }
 
@@ -1149,7 +1200,7 @@ impl<'db> LigninTransaction<'db> {
     fn view(&self) -> LigninView<'_> {
         match &self.kind {
             Kind::Write(transaction) => transaction.view(),
-            Kind::Snapshot(snapshot, _) => (&**snapshot).into(),
+            Kind::Snapshot(snapshot, _) => snapshot.read_view(),
             Kind::Scope(scope) => scope.view(),
         }
     }
@@ -1811,14 +1862,14 @@ impl Engine for LigninEngine {
     }
 
     fn start_snapshot_read_transaction(&self) -> LigninTransaction<'_> {
-        if let Some(unkept) = self.unkept_transaction() {
+        if let Some(unkept) = self.unkept_snapshot() {
             return unkept;
         }
         LigninTransaction::snapshot(&self.db)
     }
 
     fn start_read_transaction(&self) -> LigninTransaction<'_> {
-        if let Some(unkept) = self.unkept_transaction() {
+        if let Some(unkept) = self.unkept_snapshot() {
             return unkept;
         }
         LigninTransaction::snapshot(&self.db)

@@ -1784,20 +1784,12 @@ fn the_workloads_of_the_suite_go_on(part: usize) {
 /// directory for every prefix: none is of the open of a subtree
 /// through its host. A workload leaves this list when the writer is
 /// repaired, and the test fails until its line is taken out.
-const OWED: [(&str, usize, &str, &str); 2] = [
-    (
-        "partial-batches",
-        5,
-        "cost, error, root hash",
-        "a batch in two segments: the host is written by a later batch of the same commit",
-    ),
-    (
-        "block-execution",
-        48,
-        "cost, error",
-        "a read through a snapshot: the engine hands a transaction of the writer",
-    ),
-];
+const OWED: [(&str, usize, &str, &str); 1] = [(
+    "partial-batches",
+    5,
+    "cost, error, root hash",
+    "a batch in two segments: the host is written by a later batch of the same commit",
+)];
 
 /// The tests of the suite: every so many-th workload each, since the
 /// tests of a file run beside each other.

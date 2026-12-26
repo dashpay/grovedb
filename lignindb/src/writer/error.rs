@@ -53,6 +53,9 @@ pub enum WriterError {
     ScopesOpen,
     /// A write that this writer does not take yet.
     NotYet(&'static str),
+    /// A write through a transaction that reads one version
+    /// (`Session::begin_reading`): it takes none.
+    ReadOnly,
     /// The commit cannot be stated as a group of the log: the
     /// transaction is empty afterwards, and nothing was published.
     Group(String),
@@ -78,6 +81,7 @@ impl fmt::Display for WriterError {
             }
             Self::ScopesOpen => fmt::Display::fmt(&crate::savepoint::SavepointError::ScopesOpen, f),
             Self::NotYet(what) => write!(f, "the writer that keeps nothing does not take {what}"),
+            Self::ReadOnly => f.write_str("the transaction reads one version and takes no write"),
             Self::Group(why) => write!(f, "the commit is no group of the log: {why}"),
         }
     }

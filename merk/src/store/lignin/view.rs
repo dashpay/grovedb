@@ -306,7 +306,7 @@ fn unread(error: ReadError) -> Error {
     refused(&error.to_string())
 }
 
-fn read_only(what: &'static str) -> Error {
+pub(super) fn read_only(what: &'static str) -> Error {
     Error::StorageError(StorageError::SnapshotReadOnlyTransaction(what))
 }
 

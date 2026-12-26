@@ -445,6 +445,13 @@ impl Session {
         Txn::new(self)
     }
 
+    /// A transaction of the session that reads one version: the newest
+    /// view where it is made, whatever is committed after, as a
+    /// snapshot does (`transactions.md` RD1). It takes no write.
+    pub fn begin_reading(&self) -> Txn<'_> {
+        Txn::at_one_version(self)
+    }
+
     /// The identity of the node whose cell the pages under the layer
     /// have at `address` ([`of_cell`]). A cell of a page that the session
     /// was not made over is refused: its identity is one that the

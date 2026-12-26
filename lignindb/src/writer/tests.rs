@@ -1485,3 +1485,56 @@ fn a_node_put_under_a_tree_that_keeps_flat_records_takes_the_flat_record_under_i
     let planted = left(true, Some(Fault::NodeLeavesFlatRecord));
     assert_eq!(planted, ([true; 3], [true; 3]));
 }
+
+/// A transaction that reads one version reads the view it was made at,
+/// whatever is committed after: a node by its key and a flat record.
+/// A transaction that was open beside it reads the newest. It takes no
+/// write, its commit publishes nothing, and neither its commit nor its
+/// rollback moves it.
+#[test]
+fn a_transaction_that_reads_one_version_reads_it_whatever_is_committed_after() {
+    let session = Session::over(2).unwrap();
+    let pages = Pages::default();
+    let meta = Unit::new(Column::Meta, X);
+    let write = |value: &'static [u8]| {
+        let txn = session.begin();
+        let node = put(b"a", &[3; 32], ValuePut::Value(value), None);
+        apply(&txn, &pages, &[node], &[]).expect("the node is put");
+        let record = [RecordWrite::put(Column::Meta, X, b"k", value)];
+        let batch = Batch {
+            records: &record,
+            ..Batch::default()
+        };
+        (txn.apply(&batch, &Staged::at(txn.stamp()), &pages)).expect("the record is put");
+        txn.commit()
+    };
+    let read = |txn: &Txn<'_>| {
+        let noted = txn.noted(X, b"a").unwrap();
+        let value = match noted.flatten().and_then(|identity| txn.node(identity)) {
+            Some(Entry::Record(record)) => Some(record.value.clone()),
+            _ => None,
+        };
+        (value, pages.flat_in(txn, meta, b"k"))
+    };
+    assert_eq!(write(b"one"), Ok(Committed::Published(1)));
+    let reading = session.begin_reading();
+    let beside = session.begin();
+    let first = read(&reading);
+    assert_eq!(first.0, Some(Value::Bytes(b"one"[..].into())));
+    assert_eq!(first.1, Some(Some(Arc::from(&b"one"[..]))));
+    assert_eq!(write(b"two"), Ok(Committed::Published(2)));
+    assert_eq!(read(&reading), first);
+    assert_eq!(reading.version(), 1);
+    assert_eq!(read(&beside).0, Some(Value::Bytes(b"two"[..].into())));
+    assert_eq!(beside.version(), 2);
+    // It takes no write, and neither its commit nor its rollback moves
+    // it to another version.
+    let node = put(b"b", &[4; 32], ValuePut::Value(b"x"), None);
+    let refused = apply(&reading, &pages, &[node], &[]);
+    assert!(matches!(refused, Err(WriterError::ReadOnly)), "{refused:?}");
+    assert_eq!(reading.commit(), Ok(Committed::Empty));
+    assert_eq!(read(&reading), first);
+    assert_eq!(reading.rollback(), Ok(()));
+    assert_eq!(read(&reading), first);
+    assert_eq!(session.begin().version(), 2);
+}
