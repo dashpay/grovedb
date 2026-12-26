@@ -763,3 +763,49 @@ fn the_log_is_read_from_the_position_of_its_base_and_from_no_other_place() {
     assert_eq!(versions(&read.expect("the log")), [4]);
     assert!(damaged(read_from(2, ends[0], &files[1..])).contains("begins above"));
 }
+
+#[test]
+fn a_log_whose_files_are_not_what_the_manifest_names_is_refused() {
+    use lignin_format::v2::file::FileKind;
+    let vfs = sim(11);
+    let mut log = log_after(&vfs, 0);
+    append(&mut log, 1).expect("an append");
+    let first_end = log.active_len();
+    append(&mut log, 2).expect("an append");
+    turn(&vfs, &mut log);
+    append(&mut log, 3).expect("an append");
+    log.sync().expect("a sync");
+    let files = log.live(None).expect("the files");
+    assert_eq!(
+        versions(&read(&vfs, &files, 0).expect("the log")),
+        [1, 2, 3]
+    );
+    let damaged = |files: &[LiveFile]| match read(&vfs, files, 0) {
+        Err(Error::Damaged { what }) => what,
+        other => panic!("{other:?}"),
+    };
+    let closed =
+        |len: u64| LiveFile::new(FileKind::Log, FileState::Closed, 1, len).expect("a file");
+    // A file that the manifest closed at a length it does not have.
+    let longer = [closed(files[0].valid_len() + 1), files[1]];
+    assert!(damaged(&longer).contains("shorter than the manifest says"));
+    // A file that the manifest closed before its last group: the file
+    // behind it begins after a commit that the log has not reached.
+    let shorter = [closed(first_end), files[1]];
+    assert!(damaged(&shorter).contains("does not go on where the file before it ends"));
+    // A file under the name of another: its header says which it is.
+    let path = |number: u32| {
+        dir()
+            .join(LOG_DIR)
+            .join(numbered_name(file_id(number), "log"))
+    };
+    let second = vfs.open(&path(2), OpenMode::Read).expect("the file");
+    let mut bytes = vec![0; second.len().expect("a length") as usize];
+    second.read_exact_at(&mut bytes, 0).expect("a read");
+    let copy = (vfs.open(&path(3), OpenMode::Write(lignin_io::Create::New))).expect("a file");
+    copy.write_at(&bytes, 0).expect("a write");
+    let third =
+        LiveFile::new(FileKind::Log, FileState::Open, 3, bytes.len() as u64).expect("a file");
+    let renamed = [files[0], third];
+    assert!(damaged(&renamed).contains("the header of another file"));
+}

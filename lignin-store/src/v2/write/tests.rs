@@ -2903,3 +2903,53 @@ fn a_doubt_whose_manifest_cannot_be_read_stays_and_one_that_does_not_read_ends_t
         Err(Error::Ended { .. })
     ));
 }
+
+#[test]
+fn a_doubt_whose_manifest_is_neither_of_the_two_ends_the_session() {
+    let vfs = sim(77);
+    let store = made(&vfs, in_order());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    in_doubt(&vfs, false);
+    assert!(not_ready(store.base()).contains("in doubt"));
+    // Another manifest lies under the name: not the one that was replaced
+    // and not its replacement. That is no doubt, it is damage.
+    let mut other = manifest_of(&vfs);
+    other.stands_on = Some(7);
+    assert!(crate::v2::files::install_manifest(&vfs, &dir(), &other).is_ok());
+    match store.commit(&group(MADE_AT + 2, &[]), None) {
+        Err(Error::Damaged { what }) => assert!(what.contains("neither"), "{what}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(store.ended().is_some_and(|why| why.contains("neither")));
+    assert!(matches!(store.load(), Err(Error::Ended { .. })));
+    assert_eq!(store.versions().0, version(MADE_AT + 1));
+}
+
+#[test]
+fn the_end_of_a_load_that_finds_the_turn_taken_names_no_page_file_and_takes_nothing() {
+    let vfs = sim(78);
+    let options = Options {
+        file_places: 16,
+        ..in_order()
+    };
+    let store = made(&vfs, options);
+    let before = manifest_of(&vfs);
+    let mut load = store.load().expect("a load");
+    fill(&mut load, 12, 3);
+    // Another call has the turn, as a write-back, a base or a cut has it:
+    // the page file that the load filled is not named, and the load does
+    // not end.
+    let turn = store.turn.lock().expect("the turn");
+    let why = not_ready(load.finish().map(|_| ()));
+    assert!(why.contains("page file"), "{why}");
+    drop(turn);
+    assert_eq!(manifest_of(&vfs), before);
+    assert_eq!(store.ended(), None);
+    // The load is gone with what it wrote. The next one ends, and a commit
+    // adopts its pages.
+    let (load, adopted) = loaded(&store, 12, 9);
+    (store.commit(&group(MADE_AT + 1, &adopted), Some(&load))).expect("a commit");
+    assert_eq!(manifest_of(&vfs).files.len(), before.files.len() + 1);
+}
