@@ -304,6 +304,8 @@ refuses the file for these as well.
 
 **The golden files** are `lignin-format/fuzz/golden/v2`: a page of each
 kind, a journal, a manifest and a log, written once from fixed contents.
+Each is a page or a file by itself. Together they are no store: a place, an
+identity or a flag in one of them is not held to what another holds.
 `lignin-format/tests/v2_golden_files.rs` holds every one of them to the
 bytes that the writers write today and to its contents as the readers read
 it, and never writes a file again that is there. That is how Z1 is held: a

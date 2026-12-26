@@ -142,7 +142,15 @@ Merk and in the bits 0 to 3 of a byte of its own for every other:
 | 0 | the Merk has a root |
 | 1 | the root lies in another page |
 | 2 | the Merk holds a record that no node links |
-| 3 | every value of the Merk that lies outside its record lies in value pages of the Merk's own |
+| 3 | every value of the Merk lies in value pages of the Merk's own |
+
+**Bit 3 speaks of every value of the Merk.** It is set only where every
+node of the Merk has its value in a value page of the Merk's own. One value
+that lies in its record clears it: where the bit is set, a reader takes a
+range of the Merk from its value pages alone. And a writer leaves it clear
+for a Merk without a root. Both are rules for the writer. The page keeps
+the bit as its builder is given it, and a reader of the page takes it as it
+stands, also for a Merk without a root.
 
 A hosting with bit 7 set is that one byte, `80`, and counts no Merk: a
 subtree was entered under an element that is no tree, and is found without
@@ -229,8 +237,8 @@ a1 (32 times)        the child's hash
 02 01 2a             aggregate, 2 bytes
 02 01 54           feature, 2 bytes
 c3 (32 times)      value hash
-49                 hosting: 1 Merk; it has a root, in this page; its values
-                   lie in value pages of its own
+49                 hosting: 1 Merk; it has a root, in this page; every
+                   value of it lies in value pages of its own
 01                   tree type
 06 00 00 00 00       generation 6
 04                   root: slot 4

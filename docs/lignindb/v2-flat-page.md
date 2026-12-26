@@ -288,7 +288,7 @@ there is to say of it.
 | 0 | no element hosts the Merk: what a host would say of it is here |
 | 1 | the Merk has a root |
 | 2 | the Merk holds a record that no node links |
-| 3 | every value of the Merk lies in value pages of the Merk's own |
+| 3 | every value of the Merk lies in value pages of the Merk's own: the flag that a host's record has for its Merk (`v2-spine-page.md`, 2.5), which says what a writer keeps |
 
 - **E1. The bits 1 and 3 are zero where bit 0 is.** Whether a Merk that an
   element hosts has a root, and where its values lie, is said by the host's
