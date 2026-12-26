@@ -179,6 +179,9 @@ enum Undo {
     /// A pending mark that it set, or with `false` took off. It is kept
     /// outside the entry, as a look is.
     Pending(Box<(bool, Subtree, Key)>),
+    /// A mark of a Merk that it left unsaid by the record of the Merk's
+    /// host, or with `false` one that a put of the host said.
+    Unsaid(Box<(bool, Subtree, HostName)>),
 }
 
 /// What the application of a batch is told of its subtrees, which are
@@ -352,6 +355,14 @@ pub(super) struct State {
     /// and its key, that a write stopped below (`transactions.md`
     /// SC9). No commit is taken while one stands (CM1).
     pending: BTreeSet<(Subtree, Key)>,
+    /// The marks that the record of no host says yet: each the subtree
+    /// of a Merk that a batch of the transaction was the first to mark
+    /// as one that may hold a record which its tree does not reach
+    /// ([`Self::unreached`]), under an element whose node that batch
+    /// did not put, with that host. A later batch that puts the node
+    /// says the mark, and no commit is taken while a Merk that still
+    /// hangs under its host has its mark unsaid.
+    unsaid: Vec<(Subtree, HostName)>,
     /// The nodes that the transaction holds an entry of, each with the
     /// generation of the Merk it was written into, in the order of
     /// their first writes: what its commit states, Merk by Merk
@@ -1672,6 +1683,32 @@ impl State {
         }
     }
 
+    /// Keeps the mark of the Merk under `subtree` as one that the
+    /// record of `host` does not say yet.
+    fn leave_unsaid(&mut self, subtree: Subtree, host: HostName) {
+        if self.unsaid.iter().any(|(known, _)| *known == subtree) {
+            return;
+        }
+        if self.marked() {
+            let left = Box::new((true, subtree, host.clone()));
+            self.undo.push(Undo::Unsaid(left));
+        }
+        self.unsaid.push((subtree, host));
+    }
+
+    /// Takes the mark of the Merk under `subtree` as said by the record
+    /// of its host.
+    fn say(&mut self, subtree: Subtree) {
+        let Some(at) = self.unsaid.iter().position(|(known, _)| *known == subtree) else {
+            return;
+        };
+        let (subtree, host) = self.unsaid.remove(at);
+        if self.marked() {
+            self.undo
+                .push(Undo::Unsaid(Box::new((false, subtree, host))));
+        }
+    }
+
     /// Adds `took` to what the transaction took out as a whole.
     fn take_whole(&mut self, mut took: Took) {
         took.serial = self.taken;
@@ -1934,6 +1971,13 @@ impl State {
                         }
                     }
                 }
+                Some(Undo::Unsaid(change)) => {
+                    let (left, subtree, host) = *change;
+                    match left {
+                        true => self.unsaid.retain(|(known, _)| *known != subtree),
+                        false => self.unsaid.push((subtree, host)),
+                    }
+                }
                 // Every write under the second Merk since was taken
                 // back before this: what is under it is what was under
                 // the first.
@@ -2001,6 +2045,13 @@ struct Planned<'a> {
     /// tight: each may hold a record that its tree does not reach from
     /// here on.
     unreached: Vec<Generation>,
+    /// The subtrees of the Merks that the batch is the first to mark
+    /// and whose host it does not put, each with that host: their mark
+    /// is unsaid from here on (`State::unsaid`).
+    unsaid: Vec<(Subtree, HostName)>,
+    /// The subtrees of the Merks whose mark a batch before left unsaid
+    /// and a put of this batch says.
+    said: Vec<Subtree>,
     /// The nodes whose record states the Merks their element hosts:
     /// where each is among the puts, the Merks by position where the
     /// batch names them, and what the node's record said of them
@@ -2417,11 +2468,27 @@ struct Look {
     over: Option<Name>,
 }
 
-/// What a batch is refused as that is the first to mark a Merk under
-/// an element as one that may hold a record which its tree does not
-/// reach, and does not put the node of the element: the mark is said by
-/// the record of that node (`Txn::plan_owed`).
-const MARK_WITH_NO_PUT_OF_THE_HOST: &str = "a batch that is not tight, or that is applied by                                             key, into a Merk under an element whose node it                                             does not put";
+/// What a put of a host does, in a batch, about a Merk that hangs under
+/// its node (`Txn::plan_host`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// The batch does not put the node, or its put cannot state the
+    /// Merk.
+    Nothing,
+    /// The put states the Merk as the batch leaves it.
+    Stated,
+    /// The put names what its node hosts itself, or carries what it
+    /// named before: whether the Merk is among them.
+    Itself(bool),
+}
+
+/// What a commit is refused as while the mark of a Merk under an
+/// element is unsaid: a batch of the transaction was the first to mark
+/// the Merk as one that may hold a record which its tree does not
+/// reach, and no batch has put the node of the element since. The mark
+/// is said by the record of that node (`Txn::plan_owed`).
+const MARK_WITH_NO_PUT_OF_THE_HOST: &str = "a commit after a batch that is not tight, or that is \
+    applied by key, into a Merk under an element whose node no batch has put since";
 
 /// Checks that `entered`, the Merk that stands under `subtree`, has the
 /// tree type and the host that an enter of the subtree if it is absent
@@ -4722,7 +4789,8 @@ impl<'s> Txn<'s> {
         if as_read && planned.by_key {
             Counts::add(&self.session.counts().by_key_applications);
         }
-        if !batch.subtrees.is_empty() || !planned.rooted.is_empty() {
+        let owes = !batch.subtrees.is_empty() || !planned.rooted.is_empty();
+        if owes || !state.unsaid.is_empty() {
             self.plan_owed(state, batch, base, &told, &mut planned)?;
         }
         // A host that the batch puts states the root of each Merk it
@@ -4802,6 +4870,12 @@ impl<'s> Txn<'s> {
         state.subtrees.page_roots.extend(planned.page_roots);
         for merk in planned.unreached {
             state.reach_no_more(merk);
+        }
+        for (subtree, host) in planned.unsaid {
+            state.leave_unsaid(subtree, host);
+        }
+        for subtree in planned.said {
+            state.say(subtree);
         }
         state.date(&planned.dated, version);
         for (unit, key) in &planned.taken {
@@ -5802,74 +5876,120 @@ impl<'s> Txn<'s> {
                 under.push((subtree, host));
             }
         }
+        // A mark that a batch before left unsaid is said by a put of
+        // its host.
+        for (subtree, host) in &state.unsaid {
+            if !under.iter().any(|(known, _)| known == subtree) {
+                under.push((*subtree, host.clone()));
+            }
+        }
         for (subtree, host) in under {
             // The mark of a Merk under an element is said by the record
-            // of the element's node, and by nothing else: a batch that
-            // is the first to mark the Merk and leaves that record
-            // unsaid is not taken, unless the session's caller leaves
-            // hosts behind.
+            // of the element's node, and by nothing else. A batch that
+            // is the first to mark the Merk and does not put that node
+            // leaves the mark unsaid: a later batch of the transaction
+            // that puts the node says it, and no commit is taken while
+            // it is unsaid (`Self::commit`). A session whose caller
+            // leaves hosts behind is held to none of this.
             let marks = planned.marked.contains(&subtree) && self.session.hosts_held;
-            let unsaid = || match marks {
-                true => Err(WriterError::NotYet(MARK_WITH_NO_PUT_OF_THE_HOST)),
-                false => Ok(()),
+            let waits = state.unsaid.iter().any(|(known, _)| *known == subtree);
+            let says = self.plan_host(state, batch, base, told, planned, (subtree, &host))?;
+            let said = match says {
+                Says::Stated => true,
+                Says::Itself(names) => names,
+                Says::Nothing => false,
             };
-            let puts = |merk: &MerkWrite<'_>| {
-                merk.subtree == host.subtree && merk.nodes.iter().any(|node| *node.key == *host.key)
-            };
-            if !batch.merks.iter().any(puts) {
-                unsaid()?;
-                continue;
-            }
-            let above = self.written_under(state, base, host.subtree, told)?.own;
-            let of_host = |(merk, _, entry, _): &(Generation, Identity, Entry, bool)| {
-                *merk == above && *entry.key() == *host.key
-            };
-            let Some(at) = planned.put.iter().position(of_host) else {
-                unsaid()?;
-                continue;
-            };
-            let position = usize::from(host.position);
-            if let Some((_, hosted, _)) = planned.owed.iter_mut().find(|(put, ..)| *put == at) {
-                match position.cmp(&hosted.len()) {
-                    std::cmp::Ordering::Less => hosted[position] = subtree,
-                    std::cmp::Ordering::Equal => hosted.push(subtree),
-                    std::cmp::Ordering::Greater => {}
+            match (said, waits) {
+                (true, true) => planned.said.push(subtree),
+                (true, false) => {}
+                // What a put says of its hosts itself is taken as said
+                // for the batch that marks.
+                (false, false) if marks && says == Says::Nothing => {
+                    planned.unsaid.push((subtree, host));
                 }
-                continue;
+                (false, _) => {}
             }
-            let said = planned.hosts.iter().position(|(put, ..)| *put == at);
-            if said.is_some_and(|said| planned.hosts[said].1.is_some()) {
-                continue;
-            }
-            let before = match said {
-                Some(said) => planned.hosts.remove(said).2,
-                None => match planned.put[at].2.record() {
-                    Some(record) => record.hosts.clone(),
-                    None => {
-                        unsaid()?;
-                        continue;
-                    }
-                },
-            };
-            let mut hosted: Vec<Subtree> = match &before {
-                Hosts::These(named) => (named.iter())
-                    .map(|merk| Subtree::new(merk.subtree))
-                    .collect(),
-                Hosts::Cell => Vec::new(),
-            };
-            match position.cmp(&hosted.len()) {
-                std::cmp::Ordering::Less => hosted[position] = subtree,
-                std::cmp::Ordering::Equal => hosted.push(subtree),
-                // What was carried is stated again as it was.
-                std::cmp::Ordering::Greater if said.is_some() => {}
-                std::cmp::Ordering::Greater => {
-                    unsaid()?;
-                    continue;
-                }
-            }
-            planned.owed.push((at, hosted, before));
         }
         Ok(())
+    }
+
+    /// Has the put of a host, where `batch` puts its node, state a
+    /// Merk among those that its element hosts, and says what came of
+    /// it: `hung` is the subtree of the Merk and its host. The Merk
+    /// takes its position among those that the record named before; a
+    /// position beyond the next free one is not stated.
+    fn plan_host<'a>(
+        &self,
+        state: &State,
+        batch: &Batch<'a>,
+        base: &dyn Base,
+        told: &Told<'_, '_>,
+        planned: &mut Planned<'a>,
+        hung: (Subtree, &HostName),
+    ) -> Result<Says, WriterError> {
+        let (subtree, host) = hung;
+        let puts = |merk: &MerkWrite<'_>| {
+            merk.subtree == host.subtree && merk.nodes.iter().any(|node| *node.key == *host.key)
+        };
+        if !batch.merks.iter().any(puts) {
+            return Ok(Says::Nothing);
+        }
+        let above = self.written_under(state, base, host.subtree, told)?.own;
+        let of_host = |(merk, _, entry, _): &(Generation, Identity, Entry, bool)| {
+            *merk == above && *entry.key() == *host.key
+        };
+        let Some(at) = planned.put.iter().position(of_host) else {
+            return Ok(Says::Nothing);
+        };
+        let position = usize::from(host.position);
+        if let Some((_, hosted, _)) = planned.owed.iter_mut().find(|(put, ..)| *put == at) {
+            return Ok(match position.cmp(&hosted.len()) {
+                std::cmp::Ordering::Less => {
+                    hosted[position] = subtree;
+                    Says::Stated
+                }
+                std::cmp::Ordering::Equal => {
+                    hosted.push(subtree);
+                    Says::Stated
+                }
+                std::cmp::Ordering::Greater => Says::Itself(false),
+            });
+        }
+        let said = planned.hosts.iter().position(|(put, ..)| *put == at);
+        if let Some(named) = said.and_then(|said| planned.hosts[said].1) {
+            return Ok(Says::Itself(named.contains(&subtree)));
+        }
+        let before = match said {
+            Some(said) => planned.hosts.remove(said).2,
+            None => match planned.put[at].2.record() {
+                Some(record) => record.hosts.clone(),
+                None => return Ok(Says::Nothing),
+            },
+        };
+        let mut hosted: Vec<Subtree> = match &before {
+            Hosts::These(named) => (named.iter())
+                .map(|merk| Subtree::new(merk.subtree))
+                .collect(),
+            Hosts::Cell => Vec::new(),
+        };
+        let stated = match position.cmp(&hosted.len()) {
+            std::cmp::Ordering::Less => {
+                hosted[position] = subtree;
+                true
+            }
+            std::cmp::Ordering::Equal => {
+                hosted.push(subtree);
+                true
+            }
+            // What was carried is stated again as it was.
+            std::cmp::Ordering::Greater if said.is_some() => false,
+            std::cmp::Ordering::Greater => return Ok(Says::Nothing),
+        };
+        planned.owed.push((at, hosted, before));
+        Ok(match stated {
+            true => Says::Stated,
+            false => Says::Itself(false),
+        })
     }
 
     /// What the record of a host states of the Merks that its element
@@ -6144,6 +6264,18 @@ impl<'s> Txn<'s> {
             let before = Arc::clone(&state.view);
             *state = State::fresh(before, count);
             return Ok(Committed::Empty);
+        }
+        // A mark that no put of its host has said: the transaction is
+        // as it was, and commits once the node of the host is put. A
+        // Merk that hangs under that node no more needs no word of it.
+        if self.session.hosts_held {
+            for (subtree, host) in &state.unsaid {
+                let hangs = state.host_of(self.session, *subtree)?;
+                let there = |now: &HostName| now.subtree == host.subtree && now.key == host.key;
+                if hangs.as_ref().is_some_and(there) {
+                    return Err(WriterError::NotYet(MARK_WITH_NO_PUT_OF_THE_HOST));
+                }
+            }
         }
         if !state.found.is_empty() {
             self.lay_found(&mut state);

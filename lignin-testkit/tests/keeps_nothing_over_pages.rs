@@ -1783,13 +1783,9 @@ fn the_workloads_of_the_suite_go_on(part: usize) {
 /// same step and the same lines, where the writer asks the pages'
 /// directory for every prefix: none is of the open of a subtree
 /// through its host. A workload leaves this list when the writer is
-/// repaired, and the test fails until its line is taken out.
-const OWED: [(&str, usize, &str, &str); 1] = [(
-    "partial-batches",
-    5,
-    "cost, error, root hash",
-    "a batch in two segments: the host is written by a later batch of the same commit",
-)];
+/// repaired, and the test fails until its line is taken out. The list
+/// is empty: every workload of the suite ends as RocksDB's does.
+const OWED: [(&str, usize, &str, &str); 0] = [];
 
 /// The tests of the suite: every so many-th workload each, since the
 /// tests of a file run beside each other.

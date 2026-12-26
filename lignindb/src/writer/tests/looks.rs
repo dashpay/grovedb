@@ -787,11 +787,15 @@ fn what_a_clear_left_of_a_found_subtree_stands_by_itself_once_the_subtree_is_dro
 /// The mark of a Merk under an element is said by the record of the
 /// element's node. A batch that is not tight and writes into such a
 /// Merk without a put of that node is the first to mark the Merk and
-/// cannot say so: it is refused by name, and nothing of it is taken.
-/// With the put of the node beside it, it is taken. A session whose
-/// caller leaves hosts behind takes it without.
+/// cannot say so: it is taken, and its mark is unsaid. No commit is
+/// taken while it is, by name, and the transaction is as it was. A
+/// later batch that puts the node says the mark, and the commit is
+/// taken. A rewind takes back the put that said the mark, and with it
+/// the saying; and it takes back the batch that left the mark unsaid,
+/// and with it the mark. A session whose caller leaves hosts behind is
+/// held to none of it.
 #[test]
-fn a_first_mark_of_a_merk_under_an_element_needs_the_put_of_its_host() {
+fn a_first_mark_of_a_merk_under_an_element_is_said_by_a_later_put_of_its_host() {
     let pages = pages();
     let loose = |txn: &Txn<'_>, merks: &[MerkWrite<'_>]| {
         let batch = Batch {
@@ -804,21 +808,47 @@ fn a_first_mark_of_a_merk_under_an_element_needs_the_put_of_its_host() {
         };
         txn.apply(&batch, &staged, &pages).map(drop)
     };
+    let unsaid = |txn: &Txn<'_>| {
+        let refused = txn.commit();
+        assert!(
+            matches!(refused, Err(WriterError::NotYet(_))),
+            "{refused:?}"
+        );
+        assert!(!txn.is_empty(), "the transaction is as it was");
+    };
     let more = [put(b"r", &[6; 32], ValuePut::Value(b"v"), None)];
     let above = [put(b"h", &[9; 32], ValuePut::Value(b"tree"), Some(cell(1)))];
 
+    // The put of the host in a later batch says the mark.
     let session = Session::over(3).unwrap();
     let txn = session.begin();
-    let refused = loose(&txn, &[merk(Z, &more, &[])]);
-    assert!(
-        matches!(refused, Err(WriterError::NotYet(_))),
-        "{refused:?}"
-    );
-    assert!(txn.is_empty(), "nothing of the batch is taken");
+    loose(&txn, &[merk(Z, &more, &[])]).expect("the batch is taken, and its mark is unsaid");
     assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(None));
+    unsaid(&txn);
+    // A rewind takes the saying back.
+    txn.set_savepoint().unwrap();
+    loose(&txn, &[merk(X, &above, &[])]).expect("the put of the host");
+    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
+    txn.rollback_to_savepoint().unwrap();
+    unsaid(&txn);
+    loose(&txn, &[merk(X, &above, &[])]).expect("the put of the host");
+    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+
+    // The put of the host beside the batch says it at once.
+    let session = Session::over(3).unwrap();
+    let txn = session.begin();
     loose(&txn, &[merk(X, &above, &[]), merk(Z, &more, &[])]).expect("with the put of the host");
     assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+
+    // A rewind takes the batch back, and its mark with it.
+    let session = Session::over(3).unwrap();
+    let txn = session.begin();
+    txn.set_savepoint().unwrap();
+    loose(&txn, &[merk(Z, &more, &[])]).expect("the batch is taken");
+    txn.rollback_to_savepoint().unwrap();
+    assert_eq!(txn.commit(), Ok(Committed::Empty));
 
     let session = Session::over(3).unwrap().with_hosts_left_behind();
     let txn = session.begin();
