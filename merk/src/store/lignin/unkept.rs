@@ -460,13 +460,31 @@ impl<'s> LigninUnkept<'s> {
         let pages = Under(&self.base);
         let (version, read) = (self.txn).read(&pages, of, host, key, hint, with_value)?;
         self.version.store(version, Ordering::Relaxed);
-        match read {
-            Read::None => Ok(None),
-            Read::Page(node) => Ok(Some(node)),
-            Read::Entry(identity, record) => self
-                .stored(subtree, identity, &record, with_value)
-                .map(Some),
+        let page = match read {
+            Read::Entry(identity, record) => {
+                let node = self.stored(subtree, identity, &record, with_value);
+                return node.map(Some);
+            }
+            Read::Page(node) if node.record.is_none() => return Ok(Some(node)),
+            Read::Page(node) => Some(node),
+            Read::None => None,
+        };
+        // No node is under the key. Under a tree that keeps flat
+        // records the key can hold a flat record, and a read by key
+        // answers with its bytes, as an engine with one record for a
+        // key does: the record as the layer has it, which is the pages'
+        // only where the layer holds nothing of the key.
+        if !self.txn.keeps_flat_under(&pages, of)? {
+            return Ok(page);
         }
+        let held = match self.txn.flat(&pages, Unit::data(of), key)? {
+            Flat::Held(held) => held.map(|value| value.to_vec()),
+            Flat::Pages(prefix) if prefix == of => return Ok(page),
+            Flat::Pages(prefix) => {
+                Access::record(&*self.base, Keyspace::Data, prefix.as_bytes(), key)?
+            }
+        };
+        Ok(held.map(StoredParts::flat))
     }
 }
 
@@ -606,6 +624,66 @@ struct UnkeptNodes<'a, 's> {
     view: Arc<View>,
     /// The key it stands on.
     at: Option<Vec<u8>>,
+    /// Whether the Merk under the subtree is of a tree type that keeps
+    /// flat records: the cursor then shows those records among the
+    /// nodes, in the order of their keys, as the layer has them. It is
+    /// asked where the cursor first moves, and again for another
+    /// subtree.
+    flat: Option<bool>,
+}
+
+impl UnkeptNodes<'_, '_> {
+    fn shows_records(&mut self) -> Result<bool, Error> {
+        if let Some(flat) = self.flat {
+            return Ok(flat);
+        }
+        let pages = Under(&self.unkept.base);
+        let flat = (self.unkept.txn).keeps_flat_under(&pages, self.subtree)?;
+        self.flat = Some(flat);
+        Ok(flat)
+    }
+
+    /// The nearest key from `from` on, or with `back` from `from` back,
+    /// under a tree that keeps flat records: that of a node or of a
+    /// flat record, whichever is nearer. The flat records are those of
+    /// the flat cursor, which shows them as the layer has them. The
+    /// cursor of the nodes comes to a flat record of the pages too,
+    /// whatever the layer did to it since: a key of that cursor that
+    /// has no node is stepped over.
+    fn step_among_records(&self, from: Bound<&[u8]>, back: bool) -> Result<Option<Vec<u8>>, Error> {
+        let (pages, txn) = (Under(&self.unkept.base), &self.unkept.txn);
+        let unit = Unit::data(self.subtree);
+        let record = txn.flat_step(&pages, &self.view, unit, from, back)?;
+        let past_the_record = |key: &[u8]| match (&record, back) {
+            (Some(record), false) => key >= record.as_slice(),
+            (Some(record), true) => key <= record.as_slice(),
+            (None, _) => false,
+        };
+        let mut over: Option<Vec<u8>> = None;
+        let node = loop {
+            let on = match &over {
+                Some(key) => Bound::Excluded(key.as_slice()),
+                None => from,
+            };
+            let Some(key) = txn.step(&pages, &self.view, self.subtree, on, back)? else {
+                break None;
+            };
+            if past_the_record(&key) {
+                break None;
+            }
+            let read = txn.read_at(&pages, &self.view, self.subtree, &key, false)?;
+            let is_node = match read {
+                Read::Entry(..) => true,
+                Read::Page(node) => node.record.is_none(),
+                Read::None => false,
+            };
+            if is_node {
+                break Some(key);
+            }
+            over = Some(key);
+        };
+        Ok(node.or(record))
+    }
 }
 
 impl Walk for UnkeptNodes<'_, '_> {
@@ -616,7 +694,10 @@ impl Walk for UnkeptNodes<'_, '_> {
             return Ok(false);
         };
         let pages = Under(&self.unkept.base);
-        let came = (self.unkept.txn).step(&pages, &self.view, self.subtree, from, back)?;
+        let came = match self.shows_records()? {
+            true => self.step_among_records(from, back)?,
+            false => (self.unkept.txn).step(&pages, &self.view, self.subtree, from, back)?,
+        };
         let Some(came) = came else {
             return Ok(false);
         };
@@ -641,19 +722,33 @@ impl Walk for UnkeptNodes<'_, '_> {
         };
         let pages = Under(&self.unkept.base);
         let read = (self.unkept.txn).read_at(&pages, &self.view, self.subtree, at, true)?;
-        match read {
-            Read::None => Ok(None),
-            Read::Page(node) => Ok(Some(node)),
+        let page = match read {
             Read::Entry(identity, record) => {
                 let prefix = self.subtree.as_bytes();
-                (self.unkept.stored(prefix, identity, &record, true)).map(Some)
+                return (self.unkept.stored(prefix, identity, &record, true)).map(Some);
             }
+            Read::Page(node) if node.record.is_none() => return Ok(Some(node)),
+            Read::Page(node) => Some(node),
+            Read::None => None,
+        };
+        if self.flat != Some(true) {
+            return Ok(page);
         }
+        // The key holds a flat record: it is shown as the layer has it.
+        let unit = Unit::data(self.subtree);
+        let held = match (self.unkept.txn).flat_at(&pages, &self.view, unit, at)? {
+            Flat::Held(held) => held.map(|value| value.to_vec()),
+            Flat::Pages(prefix) => {
+                Access::record(&*self.unkept.base, Keyspace::Data, prefix.as_bytes(), at)?
+            }
+        };
+        Ok(held.map(StoredParts::flat))
     }
 
     fn retarget(&mut self, subtree: &Prefix) -> Result<(), Error> {
         self.subtree = Subtree::new(*subtree);
         self.at = None;
+        self.flat = None;
         Ok(())
     }
 }
@@ -740,6 +835,7 @@ impl Access for LigninUnkept<'_> {
             subtree: Subtree::new(*subtree),
             view: self.txn.pin(),
             at: None,
+            flat: None,
         }))
     }
 

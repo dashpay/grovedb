@@ -10,8 +10,10 @@ use std::path::Path;
 
 use grovedb::{
     engine::{lignin::LigninEngine, Engine},
+    operations::delete::DeleteOptions,
     GroveDb,
 };
+use grovedb_merk::store::{NodeCursor, NodeStore};
 use grovedb_version::version::GroveVersion;
 use lignin_testkit::workload::{apply, drive::Documents, Op, Stream};
 use lignindb::Options;
@@ -401,4 +403,128 @@ fn a_wipe_is_refused_by_name_and_what_was_written_is_read_after_it() {
     );
     let read = unkept.get(nowhere, b"k", None, version).unwrap();
     assert_eq!(read.expect("the item is read after the refusal"), item);
+}
+
+/// What the node cursor of the subtree at `path` shows from its first
+/// record to its last: each key with its bytes.
+fn walked(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let engine = db.engine();
+    let transaction = engine.start_read_transaction();
+    let handle = engine.subtree(path.into(), None, &transaction).unwrap();
+    let mut cursor = NodeStore::cursor(&handle);
+    cursor.seek_to_first().unwrap();
+    let mut shown = Vec::new();
+    while cursor.valid().unwrap() {
+        let key = cursor.key().unwrap().expect("a key").to_vec();
+        let Some(value) = cursor.value().unwrap().map(<[u8]>::to_vec) else {
+            break;
+        };
+        shown.push((key, value));
+        cursor.next().unwrap();
+    }
+    shown
+}
+
+/// Under a tree that keeps flat records, a read by key through Merk's
+/// store and the cursor of the subtree show the flat records, as an
+/// engine with one record for a key does: a raw read asks for a key so,
+/// a walk takes the records for elements, and a chunk is served from
+/// them. The writer shows each as its layer has it, which is as today's
+/// engine shows it: a record of the pages, one that was written over
+/// the pages, and none of the pages' once the tree is deleted with its
+/// records and made again under its key.
+#[test]
+fn the_flat_records_of_a_tree_are_read_by_key_and_by_cursor_as_on_todays_engine() {
+    let version = GroveVersion::latest();
+    let nowhere: &[&[u8]] = &[];
+    let in_tree: &[&[u8]] = &[b"bulk"];
+    let append = |db: &Grove, value: u8| {
+        (db.bulk_append(nowhere, b"bulk", vec![value; 24], None, version))
+            .unwrap()
+            .expect("an append");
+    };
+    let scratch = tempfile::tempdir().expect("a directory");
+    let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
+    {
+        let engine = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
+        let db: Grove = GroveDb::from_engine(engine);
+        // Two values fill the buffer of the tree, which is then made a
+        // chunk and emptied.
+        let tree = grovedb::Element::empty_bulk_append_tree(1).expect("a chunk power");
+        (db.insert(nowhere, b"bulk", tree, None, None, version))
+            .unwrap()
+            .expect("a tree");
+        append(&db, 1);
+    }
+    copy_dir(&kept, &unkept);
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+    let kept: Grove = GroveDb::from_engine(kept);
+    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    // The keys that the cursor of today's engine has shown so far: each
+    // is read by key at every stage, also once its record is gone.
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut alike = |stage: &str| {
+        let (wanted, got) = (walked(&kept, in_tree), walked(&unkept, in_tree));
+        assert_eq!(got, wanted, "the cursor, {stage}");
+        let shown: Vec<Vec<u8>> = wanted.into_iter().map(|(key, _)| key).collect();
+        for key in &shown {
+            if !seen.contains(key) {
+                seen.push(key.clone());
+            }
+        }
+        for key in &seen {
+            let wanted = kept.has_raw(in_tree, key, None, version);
+            let got = unkept.has_raw(in_tree, key, None, version);
+            assert_eq!(
+                format!("{:?}", got.value),
+                format!("{:?}", wanted.value),
+                "{stage}: the key {key:02x?}"
+            );
+            assert_eq!(wanted.value.as_ref().ok(), Some(&shown.contains(key)));
+            assert_eq!(
+                got.cost, wanted.cost,
+                "the cost, {stage}: the key {key:02x?}"
+            );
+        }
+        shown
+    };
+    let of_pages = alike("the records of the pages");
+    assert!(!of_pages.is_empty(), "the tree has records in the pages");
+    append(&kept, 2);
+    append(&unkept, 2);
+    let over_them = alike("a chunk made over the pages");
+    assert!(
+        over_them.iter().any(|key| !of_pages.contains(key)),
+        "a record is written over the pages"
+    );
+    append(&kept, 3);
+    append(&unkept, 3);
+    alike("a value in the buffer again");
+    // The tree is deleted with its records and made again under its key:
+    // the pages hold the records of the first tree, and none is shown.
+    let with_what_it_holds = || {
+        Some(DeleteOptions {
+            allow_deleting_non_empty_trees: true,
+            deleting_non_empty_trees_returns_error: false,
+            ..Default::default()
+        })
+    };
+    for db in [&kept, &unkept] {
+        (db.delete(nowhere, b"bulk", with_what_it_holds(), None, version))
+            .unwrap()
+            .expect("the delete of the tree with its records");
+        let tree = grovedb::Element::empty_bulk_append_tree(1).expect("a chunk power");
+        (db.insert(nowhere, b"bulk", tree, None, None, version))
+            .unwrap()
+            .expect("the tree again");
+    }
+    let made_again = alike("the tree made again");
+    assert!(
+        of_pages.iter().any(|key| !made_again.contains(key)),
+        "a record of the pages is removed"
+    );
+    append(&kept, 4);
+    append(&unkept, 4);
+    alike("a value in the tree that was made again");
 }

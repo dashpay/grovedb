@@ -115,7 +115,7 @@ pub(super) struct StoredParts {
 
 impl StoredParts {
     /// What a read shows of a flat record with the bytes `record`.
-    fn flat(record: Vec<u8>) -> StoredNode {
+    pub(super) fn flat(record: Vec<u8>) -> StoredNode {
         Box::new(Self {
             feature: TreeFeatureType::BasicMerkNode,
             value_hash: CryptoHash::default(),

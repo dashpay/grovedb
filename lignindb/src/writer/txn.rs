@@ -4988,6 +4988,32 @@ impl<'s> Txn<'s> {
         Ok(keys)
     }
 
+    /// Whether the Merk that stands under `subtree` for the transaction
+    /// is of a tree type that keeps its data as flat records, by what
+    /// the session was told ([`Session::with_flat_kinds`]), for a
+    /// reader: under such a tree a key that has no node can hold a flat
+    /// record, which a read by key and a cursor of the subtree show.
+    /// `false` in a session that was told nothing, and where nothing
+    /// stands.
+    pub fn keeps_flat_under<P: Pages>(
+        &self,
+        pages: &P,
+        subtree: Subtree,
+    ) -> Result<bool, P::Error> {
+        let Some(kinds) = self.session.flat_kinds else {
+            return Ok(false);
+        };
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let of_pages = (self.session).of_pages(subtree, &OfPages(pages, Asker::Read))?;
+        if state.quiet() {
+            return Ok(of_pages.is_some_and(|merk| kinds(merk.tree_type.as_slice())));
+        }
+        let stood = state.stood(self.session, subtree)?;
+        let merk = stood.own.as_ref().or(stood.committed.as_ref());
+        Ok(merk.is_some_and(|merk| kinds(merk.tree_type.as_slice())))
+    }
+
     /// Whether the Merk that stands under `subtree` is of a tree type
     /// that keeps its data as flat records, by what the session was
     /// told ([`Session::with_flat_kinds`]): the nodes of such a Merk are
