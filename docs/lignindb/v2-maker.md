@@ -311,17 +311,17 @@ The instructions are those of user space of the whole process
 (`perf stat -e instructions:u`), each as the difference of two runs on the
 same grove: for today's loader a run that reads the grove and loads it less
 a run that only reads it, for the builder a feed less the feeder's walk
-alone (`lignin_testkit::maker::feed::walk_only`). The second turn of a run
-gave the count of its first within 0.03%. The two differences are not of
-the same work: today's loader made 5,060,021 hashes and wrote and synced
-its files, and the builder was given every hash and wrote its pages to a
-store in memory.
+alone (`lignin_testkit::maker::feed::walk_only`). The second turn of each
+run gave the count of its first within 0.03%, and each difference within
+0.09%. The two differences are not of the same work: today's loader made
+5,060,021 hashes and wrote and synced its files, and the builder was given
+every hash and wrote its pages to a store in memory.
 
 Of the 57.2 MB that the builder at 100% has above today's loader, 53.0 MB
-are value pages. A value of this workload has 441 bytes and its entry in a
-value page 481, with the identity and the key of its node, so a page with
-4,078 bytes of room holds eight and is 94.36% full; today's value log keeps
-a value in 459 bytes.
+are value pages. A document of this workload is a value of 441 bytes and
+its entry in a value page has 481, with the identity and the key of its
+node, so a page with 4,078 bytes of room holds eight and is 94.36% full;
+today's value log keeps such a value in 459 bytes.
 
 ## 10. Code and tests
 
