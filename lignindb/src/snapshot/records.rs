@@ -298,26 +298,10 @@ impl<'o> Operation<'o> {
         let apart = stand_ins
             .filter(|stand_ins| stand_ins.unit.column == column)
             .map(|stand_ins| stand_ins.unit.subtree);
-        let records = self.records.ok_or(ReadError::NoRecords)?;
-        let pages = self.flat_pages(&records);
+        self.records.ok_or(ReadError::NoRecords)?;
         let (mut from, mut found) = (subtree, 0);
         while found < limit {
-            let stored = (records.keyspaces).stored_beside(&pages, column, &from, back)?;
-            let rooted = match column {
-                Column::Data => {
-                    let until = stored.as_ref().map(Subtree::as_bytes);
-                    let directory = self.directory(&records)?;
-                    let rooted = directory.rooted_beside(&pages, from.as_bytes(), until, back)?;
-                    rooted.map(Subtree::new)
-                }
-                Column::Aux | Column::Roots | Column::Meta => None,
-            };
-            let beside = [stored, rooted].into_iter().flatten();
-            let next = match back {
-                false => beside.min(),
-                true => beside.max(),
-            };
-            let Some(next) = next else {
+            let Some(next) = self.neighbour(column, from, back)? else {
                 break;
             };
             if Some(next) != apart
@@ -334,6 +318,43 @@ impl<'o> Operation<'o> {
             found += opened.count(stand_ins.unit.column, range, limit - found)?;
         }
         Ok(found)
+    }
+
+    /// The nearest subtree after `from` in the order of the prefixes, or
+    /// with `back` before it, under which `column` may hold a record at
+    /// the version the operation reads: one that the version stores a
+    /// flat record of the column under, and for the data column one
+    /// whose Merk has a node. `None` where no subtree that way has
+    /// either. [`Self::beside`] counts the records of these, one after
+    /// the other.
+    ///
+    /// It is one seek in the column's tree, and for the data column a
+    /// walk of the entries of the subtree directory to the nearest Merk
+    /// with a node, no further than the subtree the seek found
+    /// ([`Directory::rooted_beside`]).
+    pub fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, ReadError> {
+        let records = self.records.ok_or(ReadError::NoRecords)?;
+        let pages = self.flat_pages(&records);
+        let stored = (records.keyspaces).stored_beside(&pages, column, &from, back)?;
+        let rooted = match column {
+            Column::Data => {
+                let until = stored.as_ref().map(Subtree::as_bytes);
+                let directory = self.directory(&records)?;
+                let rooted = directory.rooted_beside(&pages, from.as_bytes(), until, back)?;
+                rooted.map(Subtree::new)
+            }
+            Column::Aux | Column::Roots | Column::Meta => None,
+        };
+        let beside = [stored, rooted].into_iter().flatten();
+        Ok(match back {
+            false => beside.min(),
+            true => beside.max(),
+        })
     }
 
     /// Opens a subtree that an earlier operation kept ([`Opened::keep`]):
