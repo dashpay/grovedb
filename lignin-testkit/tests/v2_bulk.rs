@@ -19,7 +19,9 @@
 //! 6. **A store of pages on a disk takes the same pages:** the grove is
 //!    fed to the making of a store (`lignin_store::v2::Store::make`),
 //!    the store is opened again, and what the open reads is measured in
-//!    the same way; the store verifies itself.
+//!    the same way; the store verifies itself. It has the page numbers
+//!    of the store in memory, and under each the same bytes but for the
+//!    checksum, which covers the place of the image.
 //!
 //! Three more tests hold the refusals, on small groves made here: the
 //! measurement refuses pages that are not the grove, each by its name,
@@ -39,7 +41,7 @@ use std::{
 
 use grovedb::{Element, GroveDb, RocksDbEngine};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
-use lignin_format::CommitVersion;
+use lignin_format::{v2::PAGE_SIZE, Checksum, CommitVersion};
 use lignin_io::StdVfs;
 use lignin_store::v2::{
     Error as StoreError, First, Image, Load, Options, PageNumber, Pages, Place, Places, Store,
@@ -126,12 +128,15 @@ fn fed(
 /// Feeds what `db` has committed to the making of a store of pages in
 /// `dir`, opens the store that results, and measures what the open reads
 /// against `db`, with the top kept as a store keeps it. A second making
-/// in the directory is refused.
+/// in the directory is refused. The pages that the open reads are held
+/// to those of `memory`, the same feed's in a store in memory: the same
+/// numbers, and under each the same bytes before the checksum.
 fn stored(
     db: &GroveDb<RocksDbEngine>,
     version: &GroveVersion,
     dir: &Path,
-) -> (Fed, Measured, usize) {
+    memory: &MemStore,
+) -> (Fed, Measured) {
     let disk = || Arc::new(StdVfs);
     // A small pool: many stores are open at once here.
     let options = Options {
@@ -165,10 +170,20 @@ fn stored(
     assert_eq!(measured.held_to_the_source, measured.records);
     assert!(measured.root_hash_held);
     assert_eq!((measured.lost, measured.unnamed_values), (0, 0));
-    let pages = view.numbers().count();
-    assert_eq!(measured.pages.values().sum::<u64>(), pages as u64);
+    let numbers: Vec<PageNumber> = view.numbers().collect();
+    assert_eq!(measured.pages.values().sum::<u64>(), numbers.len() as u64);
+    assert_eq!(numbers, memory.numbers().collect::<Vec<_>>());
+    let sealed = PAGE_SIZE - Checksum::ENCODED_LEN;
+    for number in numbers {
+        let on_disk = view.page(number).expect("a page of the store");
+        let in_memory = memory.page(number).expect("a page of the store in memory");
+        assert!(
+            on_disk[..sealed] == in_memory[..sealed],
+            "page {number} differs"
+        );
+    }
     store.verify().expect("the store verifies");
-    (fed, measured, pages)
+    (fed, measured)
 }
 
 /// Applies the trace to a grove on RocksDB and holds every feed of it.
@@ -199,13 +214,12 @@ fn built(trace: &Trace) -> Came {
         assert_eq!(one.0, other.0);
         assert!(one.1[..] == other.1[..], "page {number} differs");
     }
-    // Into a store of pages on a disk: the same counts, the same pages
-    // by kind and the same ways, read after an open.
+    // Into a store of pages on a disk: the same pages, read after an
+    // open, and so the same counts, pages by kind and ways.
     let on_disk = tempfile::tempdir().expect("a directory");
-    let (kept, read, pages) = stored(&db, version, on_disk.path());
+    let (kept, read) = stored(&db, version, on_disk.path(), &store);
     assert_eq!(kept.counts, whole.counts);
     assert_eq!(kept.report, whole.report);
-    assert_eq!(pages, store.len());
     assert_eq!(read.pages, measured.pages);
     assert_eq!(read.ways_of_all, measured.ways_of_all);
     assert_eq!(read.top, measured.top);

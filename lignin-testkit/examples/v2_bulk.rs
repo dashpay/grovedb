@@ -18,8 +18,8 @@
 //! holds the whole grove and lays it out in one piece.
 //!
 //! With `--store STORE` the pages go to a store of pages in the directory
-//! `STORE`, which holds nothing or does not exist
-//! (`lignin_store::v2::Store::make`): the grove is fed to its making, the
+//! `STORE` (`lignin_store::v2::Store::make`), which may be missing, empty,
+//! or hold an unfinished making: the grove is fed to its making, the
 //! making is finished, and the store is opened again. What is walked and
 //! counted is then what that open reads, with the pages of the top kept
 //! as a store keeps them; the store verifies itself, and the bytes of its
