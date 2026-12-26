@@ -2,7 +2,7 @@
 //! engine: what it builds, held to the grove and counted.
 //!
 //! ```text
-//! v2_bulk DIR [--fill PERCENT] [--budget MIB] [--no-source] [--no-check]
+//! v2_bulk DIR [--fill PERCENT] [--budget MIB] [--store STORE] [--no-source] [--no-check]
 //! v2_bulk DIR --only-walk
 //! ```
 //!
@@ -17,6 +17,14 @@
 //! `--budget` is the builder's budget in MiB; without it the builder
 //! holds the whole grove and lays it out in one piece.
 //!
+//! With `--store STORE` the pages go to a store of pages in the directory
+//! `STORE`, which holds nothing or does not exist
+//! (`lignin_store::v2::Store::make`): the grove is fed to its making, the
+//! making is finished, and the store is opened again. What is walked and
+//! counted is then what that open reads, with the pages of the top kept
+//! as a store keeps them; the store verifies itself, and the bytes of its
+//! directory are counted.
+//!
 //! With `--only-walk` the grove is walked as a feed walks it and nothing
 //! is given to a builder (`lignin_testkit::maker::feed::walk_only`): the
 //! instructions of a run with `--no-check` less those of this run are
@@ -24,16 +32,26 @@
 //! writes to the store in memory with it, and of putting together what a
 //! node is given with.
 
-use std::{path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use grovedb::{GroveDb, RocksDbEngine};
 use grovedb_version::version::GroveVersion;
-use lignin_format::v2::{spine, value, PageKind, PAGE_SIZE};
+use lignin_format::{
+    v2::{spine, value, PageKind, PAGE_SIZE},
+    CommitVersion,
+};
+use lignin_io::StdVfs;
+use lignin_store::v2::{First, Load, Options as StoreOptions, Pages, Store, TOP_LEVELS};
 use lignin_testkit::maker::{
-    feed::{feed, walk_only},
+    feed::{feed, walk_only, Fed},
     measure::{mean_and_most, measure, Ways},
 };
-use lignin_tree::maker::{mem::MemStore, BulkParams};
+use lignin_tree::maker::{check::top, mem::MemStore, BulkParams};
 
 /// The walk of a grove goes one call deeper for each tree on a path.
 const STACK_BYTES: usize = 256 << 20;
@@ -42,6 +60,7 @@ struct Options {
     dir: PathBuf,
     fill: u8,
     budget: Option<usize>,
+    store: Option<PathBuf>,
     source: bool,
     check: bool,
     only_walk: bool,
@@ -52,6 +71,7 @@ fn options() -> Options {
         dir: PathBuf::new(),
         fill: 90,
         budget: None,
+        store: None,
         source: true,
         check: true,
         only_walk: false,
@@ -69,6 +89,10 @@ fn options() -> Options {
         match arg.as_str() {
             "--fill" => options.fill = number("--fill") as u8,
             "--budget" => options.budget = Some(number("--budget") << 20),
+            "--store" => {
+                let dir = args.next().expect("--store takes a directory");
+                options.store = Some(PathBuf::from(dir));
+            }
             "--no-source" => options.source = false,
             "--no-check" => options.check = false,
             "--only-walk" => options.only_walk = true,
@@ -123,13 +147,78 @@ fn run(options: &Options) {
         );
         return;
     }
+    match &options.store {
+        None => {
+            let mut store = MemStore::new();
+            let fed = fed(&db, version, &mut store, options);
+            checked(&store, &fed, options, &db, version);
+        }
+        Some(dir) => {
+            let disk = || Arc::new(StdVfs);
+            let mut making = Store::make(disk(), dir, StoreOptions::default())
+                .expect("a making in a directory that holds nothing");
+            let fed = fed(&db, version, &mut making, options);
+            let first = First {
+                covers: CommitVersion::EMPTY,
+                counter: fed.counter,
+                flat_root: fed.flat_root,
+            };
+            let began = Instant::now();
+            drop(making.finish(first).expect("the store is made"));
+            let finished_in = began.elapsed();
+            // What is walked is what an open reads.
+            let store = Store::open(disk(), dir, StoreOptions::default()).expect("the store opens");
+            let kept = match fed.root.root {
+                Some(root) => top(&store.view(), root, TOP_LEVELS).expect("the top reads"),
+                None => Vec::new(),
+            };
+            let view = store.keep_top(&kept).expect("the top is kept");
+            checked(&view, &fed, options, &db, version);
+            let began = Instant::now();
+            store.verify().expect("the store verifies");
+            let (files, bytes) = directory(dir);
+            println!(
+                "on disk: files={files} bytes={bytes} mb={:.2} top_kept={} brought_in={} \
+                 finish_seconds={:.1} verify_seconds={:.1}",
+                bytes as f64 / 1e6,
+                kept.len(),
+                store.stats().brought_in,
+                finished_in.as_secs_f64(),
+                began.elapsed().as_secs_f64(),
+            );
+        }
+    }
+}
+
+/// The files in `dir` and in the directories under it, and their bytes.
+fn directory(dir: &Path) -> (u64, u64) {
+    let entries = std::fs::read_dir(dir).expect("a directory of the store");
+    let mut sum = (0, 0);
+    for entry in entries {
+        let entry = entry.expect("an entry of the directory");
+        let file = entry.metadata().expect("what the entry is");
+        let (files, bytes) = match file.is_dir() {
+            true => directory(&entry.path()),
+            false => (1, file.len()),
+        };
+        sum = (sum.0 + files, sum.1 + bytes);
+    }
+    sum
+}
+
+/// Feeds the grove into `load` and says what was fed and built.
+fn fed<L: Load>(
+    db: &GroveDb<RocksDbEngine>,
+    version: &GroveVersion,
+    load: &mut L,
+    options: &Options,
+) -> Fed {
     let params = BulkParams {
         fill: options.fill,
         budget: options.budget.unwrap_or(usize::MAX),
     };
-    let mut store = MemStore::new();
     let began = Instant::now();
-    let fed = feed(&db, version, &mut store, params, options.fill).expect("the grove is fed");
+    let fed = feed(db, version, load, params, options.fill).expect("the grove is fed");
     let fed_in = began.elapsed();
     let (counts, report) = (&fed.counts, &fed.report);
     println!(
@@ -201,10 +290,32 @@ fn run(options: &Options) {
         report.stretches,
         report.held_peak as f64 / (1 << 20) as f64,
     );
-    let pages = store.len() as u64;
+    fed
+}
+
+/// Says what `pages` holds, and with the check walks it: holds it to
+/// what a reader relies on and to the grove, and counts the ways.
+fn checked<P: Pages>(
+    store: &P,
+    fed: &Fed,
+    options: &Options,
+    db: &GroveDb<RocksDbEngine>,
+    version: &GroveVersion,
+) {
+    let numbers: Vec<_> = store.numbers().collect();
+    let pages = numbers.len() as u64;
+    // The kind of each page is its first byte: with the check every
+    // page is read for it.
+    let mut by_kind: BTreeMap<u8, u64> = BTreeMap::new();
+    if options.check {
+        for number in numbers {
+            let image = store.page(number).expect("a page of the table");
+            *by_kind.entry(image[0]).or_default() += 1;
+        }
+    }
     let kinds: Vec<String> = (PageKind::ALL.iter())
         .filter_map(|kind| {
-            let count = store.count_of(*kind);
+            let count = by_kind.get(&kind.code()).copied().unwrap_or(0);
             (count > 0).then(|| format!("{kind}={count}"))
         })
         .collect();
@@ -219,8 +330,8 @@ fn run(options: &Options) {
         return;
     }
     let began = Instant::now();
-    let source = options.source.then_some((&db, version));
-    let measured = measure(&store, &fed, source).expect("the pages are the grove");
+    let source = options.source.then_some((db, version));
+    let measured = measure(store, fed, source).expect("the pages are the grove");
     // Without the source nothing was held to it: the two say so.
     let to_the_source = match options.source {
         true => format!(
@@ -249,7 +360,7 @@ fn run(options: &Options) {
     ways("of every record", &measured.ways_of_all);
     assert_eq!(measured.lost, 0, "a page that nothing names");
     assert_eq!(measured.unnamed_values, 0, "a value that no record names");
-    assert_eq!(measured.spine_bytes, report.spine_bytes);
+    assert_eq!(measured.spine_bytes, fed.report.spine_bytes);
 }
 
 fn main() {

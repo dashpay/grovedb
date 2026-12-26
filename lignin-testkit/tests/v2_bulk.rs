@@ -16,6 +16,10 @@
 //!    that it does not fit is measured in the same way.
 //! 4. **The same grove gives the same pages,** each at the same place.
 //! 5. **The walk alone counts what a feed counts,** and makes no page.
+//! 6. **A store of pages on a disk takes the same pages:** the grove is
+//!    fed to the making of a store (`lignin_store::v2::Store::make`),
+//!    the store is opened again, and what the open reads is measured in
+//!    the same way; the store verifies itself.
 //!
 //! Three more tests hold the refusals, on small groves made here: the
 //! measurement refuses pages that are not the grove, each by its name,
@@ -25,14 +29,22 @@
 // the golden corpus is pinned to does not have (`build.rs`).
 #![cfg(grovedb_engine_seam)]
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex,
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use grovedb::{Element, GroveDb, RocksDbEngine};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
-use lignin_store::v2::{Error as StoreError, Image, Load, PageNumber, Pages, Place, Places};
+use lignin_format::CommitVersion;
+use lignin_io::StdVfs;
+use lignin_store::v2::{
+    Error as StoreError, First, Image, Load, Options, PageNumber, Pages, Place, Places, Store,
+    TOP_LEVELS,
+};
 use lignin_testkit::{
     golden::{
         plan,
@@ -44,7 +56,7 @@ use lignin_testkit::{
     },
     workload::Op,
 };
-use lignin_tree::maker::{mem::MemStore, BulkParams};
+use lignin_tree::maker::{check::top, mem::MemStore, BulkParams};
 
 /// One trace of the corpus: its grove version, its name and its
 /// operations.
@@ -111,6 +123,54 @@ fn fed(
     (store, fed, measured)
 }
 
+/// Feeds what `db` has committed to the making of a store of pages in
+/// `dir`, opens the store that results, and measures what the open reads
+/// against `db`, with the top kept as a store keeps it. A second making
+/// in the directory is refused.
+fn stored(
+    db: &GroveDb<RocksDbEngine>,
+    version: &GroveVersion,
+    dir: &Path,
+) -> (Fed, Measured, usize) {
+    let disk = || Arc::new(StdVfs);
+    // A small pool: many stores are open at once here.
+    let options = Options {
+        pool_bytes: 4 << 20,
+        ..Options::default()
+    };
+    let mut making = Store::make(disk(), dir, options).expect("a making");
+    let params = BulkParams {
+        fill: 90,
+        budget: usize::MAX,
+    };
+    let fed = feed(db, version, &mut making, params, 90).expect("the grove is fed");
+    let first = First {
+        covers: CommitVersion::EMPTY,
+        counter: fed.counter,
+        flat_root: fed.flat_root,
+    };
+    drop(making.finish(first).expect("the store is made"));
+    assert!(matches!(
+        Store::make(disk(), dir, options),
+        Err(StoreError::Exists)
+    ));
+    let store = Store::open(disk(), dir, options).expect("the store opens");
+    let kept = match fed.root.root {
+        Some(root) => top(&store.view(), root, TOP_LEVELS).expect("the top reads"),
+        None => Vec::new(),
+    };
+    let view = store.keep_top(&kept).expect("the top is kept");
+    let measured = measure(&view, &fed, Some((db, version))).expect("the pages are the grove");
+    assert_eq!(measured.records, fed.counts.nodes);
+    assert_eq!(measured.held_to_the_source, measured.records);
+    assert!(measured.root_hash_held);
+    assert_eq!((measured.lost, measured.unnamed_values), (0, 0));
+    let pages = view.numbers().count();
+    assert_eq!(measured.pages.values().sum::<u64>(), pages as u64);
+    store.verify().expect("the store verifies");
+    (fed, measured, pages)
+}
+
 /// Applies the trace to a grove on RocksDB and holds every feed of it.
 fn built(trace: &Trace) -> Came {
     let dir = tempfile::tempdir().expect("a directory");
@@ -139,6 +199,16 @@ fn built(trace: &Trace) -> Came {
         assert_eq!(one.0, other.0);
         assert!(one.1[..] == other.1[..], "page {number} differs");
     }
+    // Into a store of pages on a disk: the same counts, the same pages
+    // by kind and the same ways, read after an open.
+    let on_disk = tempfile::tempdir().expect("a directory");
+    let (kept, read, pages) = stored(&db, version, on_disk.path());
+    assert_eq!(kept.counts, whole.counts);
+    assert_eq!(kept.report, whole.report);
+    assert_eq!(pages, store.len());
+    assert_eq!(read.pages, measured.pages);
+    assert_eq!(read.ways_of_all, measured.ways_of_all);
+    assert_eq!(read.top, measured.top);
     // The walk alone: every count of the feed.
     let walked = walk_only(&db, version).expect("the grove is walked");
     assert_eq!(walked, whole.counts);
