@@ -1645,3 +1645,368 @@ fn no_lock_that_a_commit_or_a_reader_takes_is_held_over_the_syncs_of_a_write_bac
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
     assert_eq!(store.versions().0, version(next - 1));
 }
+
+// What a fault leaves, and what the session is told of it.
+
+/// What a life under faults was told.
+#[derive(Debug, Default)]
+struct Told {
+    /// What the life reached, as it was answered.
+    reached: Reached,
+    /// A commit was answered as unsettled: it has happened, or it has not.
+    commit_unsettled: bool,
+    /// A write-back was answered as unsettled: it is in force, or it is
+    /// not.
+    write_back_unsettled: bool,
+}
+
+/// Makes the commit `raw` until it is taken: a commit that failed has not
+/// happened, and one that is not ready took nothing (W2). `false` where
+/// the session has ended or the commit stays refused.
+fn commit_until_taken(
+    store: &Store,
+    told: &mut Told,
+    raw: u64,
+    adopted: &[Adopted],
+    load: Option<&Loaded<'_>>,
+) -> bool {
+    for _ in 0..4 {
+        match store.commit(&group(raw, adopted), load) {
+            Ok(_) => {
+                told.reached.last = raw;
+                return true;
+            }
+            Err(Error::CommitFailed { .. } | Error::NotReady { .. }) => {}
+            Err(Error::Unsettled { .. }) => {
+                told.commit_unsettled = true;
+                return false;
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Makes a write-back until it is in force: one that could not be written
+/// is not made (W8), and one that waits for a file of the journal is made
+/// after a base.
+fn write_back_until_made(
+    store: &Store,
+    told: &mut Told,
+    covers: u64,
+    rewrite: &[u32],
+    new: u32,
+    give_up: &[u32],
+    salt: u8,
+) -> bool {
+    for _ in 0..4 {
+        match write_back(store, covers, rewrite, new, give_up, salt) {
+            Ok((made, _)) => {
+                told.reached.in_force += 1;
+                told.reached.durable = told.reached.durable.max(covers);
+                // The hand-over reads the pages of the top: a read that is
+                // refused leaves the epoch published.
+                let _ = made.hand_over();
+                return true;
+            }
+            Err(Error::Unsettled { .. }) => {
+                told.write_back_unsettled = true;
+                return false;
+            }
+            Err(Error::NotReady { .. }) => {
+                let _ = store.base();
+            }
+            Err(_) => {}
+        }
+        if store.ended().is_some() {
+            return false;
+        }
+    }
+    false
+}
+
+/// The life of `life_with_bases`, by a caller that goes on as the answers
+/// of the store allow.
+fn life_under_faults(store: &Store, told: &mut Told) {
+    (told.reached.durable, told.reached.last) = (MADE_AT, MADE_AT);
+    if !commit_until_taken(store, told, MADE_AT + 1, &[], None)
+        || !write_back_until_made(store, told, MADE_AT + 1, &[2, 5], 1, &[7], 1)
+    {
+        return;
+    }
+    let _ = store.base();
+    let mut finished = None;
+    for _ in 0..3 {
+        let load = store.load().and_then(|mut load| {
+            let adopted = fill_or(&mut load, 2, 5)?;
+            Ok((load.finish()?, adopted))
+        });
+        if let Ok(load) = load {
+            finished = Some(load);
+            break;
+        }
+    }
+    let Some((load, adopted)) = finished else {
+        return;
+    };
+    told.reached.adopted = adopted.iter().map(|adopted| adopted.page.get()).collect();
+    if !commit_until_taken(store, told, MADE_AT + 2, &adopted, Some(&load)) {
+        return;
+    }
+    drop(load);
+    let rewrite = [told.reached.adopted[0], PAGES + 1];
+    if !write_back_until_made(store, told, MADE_AT + 2, &rewrite, 0, &[], 2) {
+        return;
+    }
+    let _ = store.base();
+    commit_until_taken(store, told, MADE_AT + 3, &[], None);
+}
+
+#[test]
+fn a_fault_at_any_operation_of_a_life_leaves_a_store_that_agrees_with_what_it_was_told() {
+    for fault in [Fault::Eio, Fault::Enospc] {
+        let (mut lives, mut ended, mut whole) = (0, 0, 0);
+        for op in 1.. {
+            let vfs = sim(27);
+            let store = made(&vfs, Options::default());
+            let first = store.view().epoch().get();
+            let before = vfs.stats();
+            vfs.add_rule(FaultRule::new(fault).from_op(before.ops + op).times(1));
+            let mut told = Told::default();
+            life_under_faults(&store, &mut told);
+            let fell = vfs.stats().faults > before.faults;
+            ended += usize::from(store.ended().is_some());
+            whole += usize::from(told.reached.last == MADE_AT + 3);
+            drop(store);
+            vfs.clear_rules();
+            if !fell {
+                // The life had fewer operations: every one of them was
+                // met by a fault.
+                assert_eq!(told.reached.last, MADE_AT + 3);
+                break;
+            }
+            lives += 1;
+            // What an open finds agrees with what was told, with no crash
+            // and in every state a crash can leave: a commit and a
+            // write-back that were answered are there, one that was
+            // answered as failed is not, and one that was left unsettled
+            // is there or is not.
+            let mut reached = told.reached;
+            let answered = reached.last;
+            reached.last += u64::from(told.commit_unsettled);
+            let states = crash_states(&vfs);
+            for (plan, after) in states.iter().enumerate() {
+                let (records, at) = settle_life(after, &reached, first).unwrap_or_else(|error| {
+                    panic!("{fault:?} at operation {op}, plan {plan}: {error}\n{reached:?}")
+                });
+                let in_force = u64::from(reached.in_force);
+                assert!(
+                    records <= in_force + u64::from(told.write_back_unsettled),
+                    "{fault:?} at operation {op}: {records} write-backs, {in_force} were in force"
+                );
+                // With nothing lost, every commit that was answered is
+                // there.
+                if plan == 1 {
+                    assert!(at >= answered, "{fault:?} at operation {op}: at {at}");
+                }
+            }
+        }
+        eprintln!(
+            "{fault:?} at each operation: {lives} lives, {ended} of them ended the session, \
+             {whole} reached the last commit"
+        );
+        // A sync that is refused ends the session, whatever it is
+        // refused with; every other refusal leaves it going.
+        assert!(lives >= 40 && ended > 0 && whole > 0, "{fault:?}");
+    }
+}
+
+#[test]
+fn a_commit_whose_append_cannot_be_settled_ends_the_session() {
+    let mut met = 0;
+    for seed in 0..24 {
+        let vfs = sim(seed);
+        let store = made(&vfs, Options::default());
+        store
+            .commit(&group(MADE_AT + 1, &[]), None)
+            .expect("a commit");
+        // The append fails and leaves nothing, and the sync that is to
+        // make the file durable as it is fails as well.
+        vfs.add_rule(
+            FaultRule::new(Fault::Eio)
+                .on(OpKind::Append)
+                .times(1)
+                .torn_append(false),
+        );
+        vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::SyncData).times(1));
+        match store.commit(&group(MADE_AT + 2, &[]), None) {
+            Err(Error::Unsettled { .. }) => met += 1,
+            other => panic!("{seed}: {other:?}"),
+        }
+        // Whether the commit happened is not known: the store says so,
+        // and takes no write any more.
+        assert!(store.ended().is_some());
+        assert!(matches!(
+            store.commit(&group(MADE_AT + 2, &[]), None),
+            Err(Error::Ended { .. })
+        ));
+        assert!(matches!(store.write_back(), Err(Error::Ended { .. })));
+        assert!(matches!(store.base(), Err(Error::Ended { .. })));
+        assert_eq!(reads(&store, &pages(&[])), Ok(()));
+        drop(store);
+        // The open settles it, in every state a crash can leave.
+        for after in crash_states(&vfs) {
+            let store = open(&after, Options::default()).expect("the store");
+            let at = store.versions().0.get();
+            assert!((MADE_AT..=MADE_AT + 2).contains(&at), "{seed}: at {at}");
+            assert_eq!(store.ended(), None);
+        }
+    }
+    assert_eq!(met, 24);
+}
+
+#[test]
+fn what_a_sync_that_failed_left_is_written_again_by_the_next_session_and_is_durable_then() {
+    let vfs = sim(28);
+    let store = made(&vfs, Options::default());
+    for raw in MADE_AT + 1..=MADE_AT + 3 {
+        store.commit(&group(raw, &[]), None).expect("a commit");
+    }
+    vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::SyncData).times(1));
+    assert!(matches!(store.sync_log(), Err(Error::Io { .. })));
+    // The session makes nothing durable any more: a crash now can lose
+    // every commit of it.
+    assert!(matches!(store.sync_log(), Err(Error::Ended { .. })));
+    drop(store);
+    let lost: BTreeSet<u64> = (crash_states(&vfs).iter())
+        .map(|after| {
+            let store = open(after, Options::default()).expect("the store");
+            store.versions().0.get()
+        })
+        .collect();
+    assert!(lost.contains(&MADE_AT), "{lost:?}");
+    // The next session writes the groups it finds into a file of its own
+    // and makes that durable through its own handle: once it is open, no
+    // crash loses them.
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(
+        store.versions(),
+        (version(MADE_AT + 3), version(MADE_AT + 3))
+    );
+    drop(store);
+    for after in crash_states(&vfs) {
+        let store = open(&after, Options::default()).expect("the store");
+        assert_eq!(store.versions().0, version(MADE_AT + 3));
+    }
+}
+
+#[test]
+fn a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads() {
+    let mut met = BTreeSet::new();
+    for point in 1.. {
+        let vfs = sim(29);
+        let store = made(&vfs, Options::default());
+        store
+            .commit(&group(MADE_AT + 1, &[]), None)
+            .expect("a commit");
+        vfs.add_rule(
+            FaultRule::new(Fault::Enospc)
+                .on(OpKind::Append)
+                .times(1)
+                .torn_append(false),
+        );
+        assert!(matches!(
+            store.commit(&group(MADE_AT + 2, &[]), None),
+            Err(Error::CommitFailed { .. })
+        ));
+        // The next commit turns the log to another file first.
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+        let taken = store.commit(&group(MADE_AT + 2, &[]), None).is_ok();
+        let synced = taken && store.sync_log().is_ok();
+        let ended = !vfs.is_powered_off();
+        drop(store);
+        for after in crash_states(&vfs) {
+            let store = open(&after, Options::default())
+                .unwrap_or_else(|error| panic!("after change {point}: {error}"));
+            let at = store.versions().0.get();
+            // The commit before the turn was made durable by the append
+            // that failed, and the one behind it is there once it is
+            // synced.
+            let least = if synced { MADE_AT + 2 } else { MADE_AT + 1 };
+            assert!(
+                (least..=MADE_AT + 2).contains(&at),
+                "after change {point}: at {at}"
+            );
+            met.insert(at);
+            store.commit(&group(at + 1, &[]), None).expect("a commit");
+        }
+        if ended {
+            break;
+        }
+    }
+    assert_eq!(
+        met.into_iter().collect::<Vec<_>>(),
+        [MADE_AT + 1, MADE_AT + 2]
+    );
+}
+
+#[test]
+fn a_store_goes_on_through_one_crash_after_another() {
+    let mut vfs = sim(30);
+    drop(made(&vfs, Options::default()));
+    let mut draws = 0x51CE_u64;
+    let mut draw = |bound: u64| {
+        draws ^= draws << 13;
+        draws ^= draws >> 7;
+        draws ^= draws << 17;
+        draws % bound
+    };
+    let (mut least, mut most) = (MADE_AT, MADE_AT);
+    let mut crashes = 0;
+    for round in 0..40u64 {
+        let store = open(&vfs, Options::default())
+            .unwrap_or_else(|error| panic!("round {round}: an open: {error}"));
+        let at = store.versions().0.get();
+        assert!(
+            (least..=most).contains(&at),
+            "round {round}: at {at}, not {least} to {most}"
+        );
+        store
+            .verify()
+            .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        assert_eq!(
+            store.view().numbers().count(),
+            PAGES as usize,
+            "round {round}"
+        );
+        // The session: commits, a write-back of every other one, a base
+        // now and then, until the power goes.
+        (least, most) = (at, at);
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + 1 + draw(60)));
+        let _ = (|| -> Result<(), Error> {
+            for step in 0..6 {
+                store.commit(&group(most + 1, &[]), None)?;
+                most += 1;
+                if step % 2 == 1 {
+                    let pages = [1 + draw(u64::from(PAGES)) as u32];
+                    let (made, _) = write_back(&store, most, &pages, 0, &[], round as u8)?;
+                    least = most;
+                    made.hand_over()?;
+                }
+                if step == 3 {
+                    store.base()?;
+                }
+            }
+            least = store.sync_log()?.get();
+            Ok(())
+        })();
+        crashes += u64::from(vfs.is_powered_off());
+        drop(store);
+        // What the crash leaves is the file system of the next round.
+        let image = vfs.crash_image();
+        let plan = image.sample(draw(1 << 20));
+        vfs = image.recover(&plan).expect("a plan of the image");
+    }
+    eprintln!("one crash after another: {crashes} of 40 sessions ended in a crash, at {most}");
+    assert!(crashes >= 20 && most > MADE_AT + 20);
+}

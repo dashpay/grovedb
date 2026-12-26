@@ -519,3 +519,112 @@ fn a_record_of_a_kind_that_is_not_given_refuses_the_store_and_is_no_end() {
     let read_back = read_log(&vfs, &dir(), &files, FileId::MIN, version(0), without);
     assert_eq!(versions(&read_back.expect("the log")), [1]);
 }
+
+#[test]
+fn every_state_a_crash_can_leave_of_long_sessions() {
+    // Sessions of sixty steps, drawn: appends, syncs, turns to another
+    // file, and the dropping of files that are covered.
+    let mut counts = [0usize; 4];
+    for seed in 0..24u64 {
+        let vfs = sim(100 + seed);
+        let mut log = log_after(&vfs, 0);
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut draw = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let (mut last, mut first) = (0, FileId::MIN);
+        for _ in 0..60 {
+            match draw(10) {
+                0..=5 => {
+                    last += 1;
+                    append(&mut log, last).expect("an append");
+                    counts[0] += 1;
+                }
+                6 | 7 => {
+                    assert_eq!(log.sync().expect("a sync"), version(last));
+                    counts[1] += 1;
+                }
+                8 => {
+                    turn(&vfs, &mut log);
+                    counts[2] += 1;
+                }
+                _ => {
+                    // What a record covers is named no more, and removed.
+                    let covered = log.covered(version(last / 2));
+                    log.dropped(covered);
+                    first = log.first().0;
+                    counts[3] += covered;
+                }
+            }
+            // In every state a crash can leave now, the log reads as the
+            // groups up to one that is durable or later, in their order.
+            let durable = log.durable().get();
+            let files = log.live(None).expect("the files");
+            let from = log.first().1.get();
+            for after in crash_states(&vfs) {
+                let read_back = read_log(&after, &dir(), &files, first, version(from), Rules::ALL)
+                    .expect("the log");
+                let read_versions = versions(&read_back);
+                let reached = read_versions.last().copied().unwrap_or(from);
+                assert!(reached >= durable && reached <= last, "{seed}: {reached}");
+                assert_eq!(
+                    read_versions,
+                    (from + 1..=reached).collect::<Vec<_>>(),
+                    "{seed}"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "long sessions: {} appends, {} syncs, {} turns, {} files dropped",
+        counts[0], counts[1], counts[2], counts[3]
+    );
+    assert!(counts.iter().all(|count| *count >= 20), "{counts:?}");
+}
+
+#[test]
+fn a_file_that_cannot_be_made_leaves_the_log_as_it_was_and_uses_up_no_id() {
+    let vfs = sim(7);
+    let mut log = log_after(&vfs, 0);
+    append(&mut log, 1).expect("an append");
+    // The creation is refused, again and again.
+    for _ in 0..3 {
+        vfs.add_rule(FaultRule::new(Fault::Enospc).on(OpKind::Open).times(1));
+        assert!(matches!(log.next_file(), Err(Error::Io { .. })));
+        assert_eq!(log.last_id(), FileId::MIN);
+    }
+    // The start of the file is refused: the file that was made is removed.
+    vfs.add_rule(
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false),
+    );
+    assert!(matches!(log.next_file(), Err(Error::Io { .. })));
+    let second = (dir().join(LOG_DIR)).join(numbered_name(file_id(2), "log"));
+    assert!(vfs.open(&second, OpenMode::Read).is_err());
+    assert_eq!(log.last_id(), FileId::MIN);
+    // The log is as it was: it takes groups, and turns once a file can be
+    // made.
+    append(&mut log, 2).expect("an append");
+    turn(&vfs, &mut log);
+    assert_eq!(log.last_id(), file_id(2));
+    append(&mut log, 3).expect("an append");
+    log.sync().expect("a sync");
+    let files = log.live(None).expect("the files");
+    assert_eq!(
+        versions(&read(&vfs, &files, 0).expect("the log")),
+        [1, 2, 3]
+    );
+    // A file that a manifest did not come to name is removed, and its id
+    // is not given again.
+    let next = log.next_file().expect("a file of the log");
+    assert_eq!(next.id(), file_id(3));
+    log.unmade(next);
+    let third = (dir().join(LOG_DIR)).join(numbered_name(file_id(3), "log"));
+    assert!(vfs.open(&third, OpenMode::Read).is_err());
+    assert_eq!(log.next_file().expect("a file of the log").id(), file_id(4));
+}
