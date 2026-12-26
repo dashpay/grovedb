@@ -18,7 +18,9 @@
 //! - **G3. Every entry but one that says "removed" is reached from a root
 //!   that the group names,** through the links and the hosted roots of
 //!   entries alone. An entry that only states hashes links what its
-//!   record in the epoch below links.
+//!   record in the epoch below links. So every record on the way to an
+//!   entry has an entry, also one that nothing changed in: an entry that
+//!   states no hash says so.
 //! - **G4. The entries come in the order of their identities,** so that
 //!   the same group gives the same pages.
 
