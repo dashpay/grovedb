@@ -11,8 +11,8 @@ use lignin_format::{
     v2::{
         flat, long,
         spine::{Heights, Hosting, Value, ValueKind, SHORT_FEATURE},
-        value, Columns, Counter, Generation, Hash, Identity, Image, NamespaceEntry, NodePlace,
-        PageNumber, Place, SpinePage, Unhosted, ValuePage,
+        value, Column, Columns, Counter, Dropped, Generation, Hash, Identity, Image,
+        NamespaceEntry, NodePlace, PageKind, PageNumber, Place, SpinePage, Unhosted, ValuePage,
     },
     CommitVersion,
 };
@@ -20,7 +20,7 @@ use lignin_store::v2::Pages;
 
 use super::model::Rng;
 use crate::maker::{
-    check::Walk,
+    check::{Seen, Walk},
     group::{
         Change, EntryBy, Group, HostingBy, LinkBy, MerkBy, Named, RecordBy, RootBy, RootKind,
         RootRow, RowBy, ValueBy,
@@ -63,6 +63,54 @@ fn base_row_value(root: Option<NodePlace>, own_value_pages: bool) -> Vec<u8> {
     };
     let mut value = Vec::new();
     entry.write(&mut value).unwrap();
+    value
+}
+
+/// The columns that the row of a Merk names: the data column where the
+/// Merk holds a record that no node links, since such a record is a row
+/// of that column.
+fn columns_of(unlinked: bool) -> Columns {
+    match unlinked {
+        true => Columns::NONE.with(Column::Data).unwrap(),
+        false => Columns::NONE,
+    }
+}
+
+/// The key of the row that names the root of a Merk that no element
+/// hosts, or of a subtree that was dropped.
+fn loose_row_key(merk: u64, dropped: bool) -> Vec<u8> {
+    let mut key = vec![if dropped { 19 } else { 16 }];
+    key.extend_from_slice(&[merk as u8; 32]);
+    key.extend_from_slice(&merk.to_be_bytes()[3..]);
+    key
+}
+
+/// The value of that row.
+fn loose_row_value(loose: &Loose, root: Option<NodePlace>) -> Vec<u8> {
+    let merk = Unhosted {
+        root,
+        own_value_pages: loose.own,
+    };
+    let (tree_type, unlinked) = (loose.merk.tree_type, loose.merk.unlinked);
+    let columns = columns_of(unlinked);
+    let mut value = Vec::new();
+    match loose.dropped {
+        true => Dropped {
+            tree_type,
+            columns,
+            unlinked,
+            merk,
+        }
+        .write(&mut value),
+        false => NamespaceEntry {
+            tree_type,
+            columns,
+            unlinked,
+            unhosted: Some(merk),
+        }
+        .write(&mut value),
+    }
+    .unwrap();
     value
 }
 
@@ -109,12 +157,24 @@ struct MNode {
     hosted: Vec<MMerk>,
 }
 
-/// A Merk of the model: the root Merk, or the one at a position of a
-/// host.
+/// A Merk that no record hosts beside the root Merk: one that no element
+/// hosts, or a subtree that was dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Loose {
+    merk: MMerk,
+    dropped: bool,
+    /// Whether every value of it lies in value pages of its own, as its
+    /// row says.
+    own: bool,
+}
+
+/// A Merk of the model: the root Merk, the one at a position of a host,
+/// or one that no record hosts, by its generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MerkAt {
     Base,
     Hosted(u64, usize),
+    Loose(u64),
 }
 
 /// What a node hangs from: a node and the side, or a Merk as its root.
@@ -142,6 +202,9 @@ struct Model {
     /// Every step changes a flat row and nothing else, and no row names
     /// the root of the root Merk.
     rows_only: bool,
+    /// The Merks that no element hosts and the subtrees that were
+    /// dropped, by their generations.
+    loose: BTreeMap<u64, Loose>,
 }
 
 /// What a link says of a child, and the child.
@@ -241,6 +304,7 @@ impl Model {
         match merk {
             MerkAt::Base => self.root,
             MerkAt::Hosted(host, position) => self.nodes[&host].hosted[position].root,
+            MerkAt::Loose(merk) => self.loose[&merk].merk.root,
         }
     }
 
@@ -253,6 +317,7 @@ impl Model {
                 let hosted = &self.nodes[&host].hosted[position];
                 (hosted.generation, hosted.tree_type >= 6)
             }
+            MerkAt::Loose(merk) => (merk, self.loose[&merk].merk.tree_type >= 6),
         }
     }
 
@@ -273,7 +338,11 @@ impl Model {
         let hosted = self.nodes.iter().flat_map(|(&host, held)| {
             (0..held.hosted.len()).map(move |position| MerkAt::Hosted(host, position))
         });
-        std::iter::once(MerkAt::Base).chain(hosted).collect()
+        let loose = self.loose.keys().map(|&merk| MerkAt::Loose(merk));
+        std::iter::once(MerkAt::Base)
+            .chain(hosted)
+            .chain(loose)
+            .collect()
     }
 
     /// The nodes of a Merk, from its root down.
@@ -310,6 +379,9 @@ impl Model {
             Above::Root(MerkAt::Hosted(host, position)) => {
                 self.nodes.get_mut(&host).unwrap().hosted[position].root = child;
             }
+            Above::Root(MerkAt::Loose(merk)) => {
+                self.loose.get_mut(&merk).unwrap().merk.root = child;
+            }
             Above::Node(above, true) => self.nodes.get_mut(&above).unwrap().left = child,
             Above::Node(above, false) => self.nodes.get_mut(&above).unwrap().right = child,
         }
@@ -333,15 +405,19 @@ impl Model {
         }
     }
 
-    /// Takes a node out of the forest with everything it hosts.
+    /// Takes a node out of the forest. A Merk with a node that it hosted
+    /// is a subtree that was dropped from then on, until its nodes are
+    /// gone.
     fn forget(&mut self, node: u64) {
         let held = self.nodes.remove(&node).expect("the node");
         for merk in held.hosted {
-            let mut waiting: Vec<u64> = merk.root.into_iter().collect();
-            while let Some(below) = waiting.pop() {
-                let under = &self.nodes[&below];
-                waiting.extend(under.left.into_iter().chain(under.right));
-                self.forget(below);
+            if merk.root.is_some() {
+                let dropped = Loose {
+                    merk,
+                    dropped: true,
+                    own: false,
+                };
+                self.loose.insert(dropped.merk.generation, dropped);
             }
         }
     }
@@ -407,6 +483,13 @@ impl Model {
         if self.rows_only || rng.one_in(6) {
             return self.row_step(rng);
         }
+        self.forest_step(rng);
+        // A subtree that was dropped is gone with its last node.
+        self.loose
+            .retain(|_, loose| !loose.dropped || loose.merk.root.is_some());
+    }
+
+    fn forest_step(&mut self, rng: &mut Rng) {
         let merks = self.merks();
         // The root Merk half of the time, so that it stays the largest.
         let merk = match rng.one_in(2) {
@@ -426,7 +509,7 @@ impl Model {
             };
             rng.bytes(len as usize)
         };
-        match rng.below(20) {
+        match rng.below(24) {
             0..=9 => {
                 let len = match rng.one_in(20) {
                     true => 100 + rng.below(150) as usize,
@@ -484,6 +567,53 @@ impl Model {
                     }
                 }
             }
+            20 => {
+                // A Merk with no node that no element hosts.
+                self.given += 1;
+                let merk = MMerk {
+                    generation: self.given,
+                    tree_type: rng.below(8) as u8,
+                    unlinked: rng.one_in(6),
+                    root: None,
+                };
+                let unhosted = Loose {
+                    merk,
+                    dropped: false,
+                    own: false,
+                };
+                self.loose.insert(self.given, unhosted);
+            }
+            21 => {
+                // A node of the root Merk that hosts nothing begins to
+                // host a Merk that no element hosted.
+                let unhosted: Vec<u64> = (self.loose.iter())
+                    .filter(|(_, loose)| !loose.dropped)
+                    .map(|(&merk, _)| merk)
+                    .collect();
+                let host = self.any_key(MerkAt::Base, rng);
+                if let (false, Some((host, _))) = (unhosted.is_empty(), host)
+                    && self.nodes[&host].hosted.is_empty()
+                {
+                    let merk = unhosted[rng.below(unhosted.len() as u64) as usize];
+                    let hosted = self.loose.remove(&merk).expect("the Merk").merk;
+                    self.nodes.get_mut(&host).unwrap().hosted = vec![hosted];
+                }
+            }
+            22..=23 => {
+                // A subtree that was dropped loses some of its nodes.
+                let dropped: Vec<u64> = (self.loose.iter())
+                    .filter(|(_, loose)| loose.dropped)
+                    .map(|(&merk, _)| merk)
+                    .collect();
+                if !dropped.is_empty() {
+                    let merk = MerkAt::Loose(dropped[rng.below(dropped.len() as u64) as usize]);
+                    for _ in 0..1 + rng.below(6) {
+                        if let Some((_, key)) = self.any_key(merk, rng) {
+                            self.remove_or_turn(merk, &key);
+                        }
+                    }
+                }
+            }
             _ => {
                 if let Some((_, key)) = self.any_key(merk, rng) {
                     self.remove_or_turn(merk, &key);
@@ -491,6 +621,19 @@ impl Model {
             }
         }
     }
+}
+
+/// A root that a group of the model names.
+#[derive(Debug, Clone)]
+struct OwnedRoot {
+    kind: RootKind,
+    generation: u64,
+    /// What the epoch below said of the values of its Merk.
+    own: bool,
+    root: Option<Named>,
+    /// The key of its row, the type of its tree and whether its Merk
+    /// holds a record that no node links, where the maker writes the row.
+    row: Option<(Vec<u8>, u8, bool)>,
 }
 
 #[derive(Debug, Clone)]
@@ -524,18 +667,13 @@ struct OwnedGroup {
     entries: BTreeMap<u64, (Option<NodePlace>, OwnedChange)>,
     /// The generation of the Merk of each entry's node.
     generations: HashMap<u64, u64>,
-    root: Option<Named>,
-    /// What the epoch below said of the values of the root Merk.
-    base_own: bool,
-    /// The generations of the Merks that went with their hosts.
-    dropped: Vec<u64>,
+    /// The roots: that of the root Merk first, then those of the Merks
+    /// that no element hosts and of the subtrees that were dropped, and
+    /// last, with no node and no row, the Merks that are gone.
+    roots: Vec<OwnedRoot>,
     /// The flat rows that changed, in the order of their keys: each with
     /// its value, or `None` for one that went.
     rows: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    /// Whether the root of the root Merk is named with its row.
-    base_row: bool,
-    /// The key of that row.
-    base_key: Vec<u8>,
     covers: u64,
     counter: u64,
 }
@@ -559,30 +697,30 @@ impl OwnedGroup {
                 rows.insert(key.clone(), Some(value.clone()));
             }
         }
+        // The row of a Merk that no record hosted goes where the Merk is
+        // hosted now, is another kind of root now, or is gone.
+        for (&merk, was) in &before.loose {
+            if (after.loose.get(&merk)).is_none_or(|now| now.dropped != was.dropped) {
+                rows.insert(loose_row_key(merk, was.dropped), None);
+            }
+        }
         let mut group = Self {
-            root: after.root.map(named),
-            base_own: before.base_own,
             rows: rows.into_iter().collect(),
-            base_row: !after.rows_only,
-            base_key: base_row_key(),
             covers,
             counter: after.given,
             ..Self::default()
         };
         // An entry states the generation of its node's Merk, a removed
-        // node's too; and a Merk that went with its host is named as one
-        // that was dropped, with no node.
+        // node's too.
         group.generations = before.generations();
         group.generations.extend(after.generations());
-        let hosted = |model: &Model| -> std::collections::BTreeSet<u64> {
-            (model.nodes.values())
-                .flat_map(|held| held.hosted.iter().map(|merk| merk.generation))
-                .collect()
-        };
-        let stay = hosted(after);
-        group.dropped = (hosted(before).into_iter())
-            .filter(|generation| !stay.contains(generation))
-            .collect();
+        group.roots.push(OwnedRoot {
+            kind: RootKind::Base,
+            generation: BASE,
+            own: before.base_own,
+            root: after.root.map(named),
+            row: (!after.rows_only).then(|| (base_row_key(), 3, false)),
+        });
         for (&node, held) in &after.nodes {
             let links = [
                 after.link(held.left, &mut new),
@@ -697,6 +835,56 @@ impl OwnedGroup {
                 group.entries.insert(node, (at, OwnedChange::Removed));
             }
         }
+        // A Merk that no record hosts is named where the group changed
+        // a node of it or its root, where it is such a Merk only now,
+        // and now and then where nothing changed.
+        let touched: HashSet<u64> = (group.entries.keys())
+            .map(|node| group.generations[node])
+            .collect();
+        for (&merk, loose) in &after.loose {
+            let was = before.loose.get(&merk);
+            let same = was.is_some_and(|was| {
+                was.merk.root == loose.merk.root && was.dropped == loose.dropped
+            });
+            if same && !touched.contains(&merk) && !rng.one_in(5) {
+                continue;
+            }
+            group.roots.push(OwnedRoot {
+                kind: match loose.dropped {
+                    true => RootKind::Dropped,
+                    false => RootKind::Unhosted,
+                },
+                generation: merk,
+                own: was.is_some_and(|was| was.own && was.dropped == loose.dropped),
+                root: loose.merk.root.map(named),
+                row: Some((
+                    loose_row_key(merk, loose.dropped),
+                    loose.merk.tree_type,
+                    loose.merk.unlinked,
+                )),
+            });
+        }
+        // A Merk that is gone is named as one that was dropped, with no
+        // node and no row.
+        let merks = |model: &Model| -> std::collections::BTreeSet<u64> {
+            (model.nodes.values())
+                .flat_map(|held| held.hosted.iter().map(|merk| merk.generation))
+                .chain(model.loose.keys().copied())
+                .collect()
+        };
+        let stay = merks(after);
+        for gone in merks(before)
+            .into_iter()
+            .filter(|merk| !stay.contains(merk))
+        {
+            group.roots.push(OwnedRoot {
+                kind: RootKind::Dropped,
+                generation: gone,
+                own: false,
+                root: None,
+                row: None,
+            });
+        }
         group
     }
 
@@ -775,26 +963,18 @@ impl Group for OwnedGroup {
     }
 
     fn roots(&self) -> impl Iterator<Item = RootBy<'_>> + '_ {
-        let base = RootBy {
-            kind: RootKind::Base,
-            generation: generation(BASE),
-            own_value_pages: self.base_own,
-            root: self.root,
-            row: self.base_row.then_some(RootRow {
-                key: &self.base_key,
-                tree_type: 3,
-                columns: Columns::NONE,
-                unlinked: false,
+        self.roots.iter().map(|root| RootBy {
+            kind: root.kind,
+            generation: generation(root.generation),
+            own_value_pages: root.own,
+            root: root.root,
+            row: (root.row.as_ref()).map(|(key, tree_type, unlinked)| RootRow {
+                key,
+                tree_type: *tree_type,
+                columns: columns_of(*unlinked),
+                unlinked: *unlinked,
             }),
-        };
-        let dropped = self.dropped.iter().map(|&dropped| RootBy {
-            kind: RootKind::Dropped,
-            generation: generation(dropped),
-            own_value_pages: false,
-            root: None,
-            row: None,
-        });
-        std::iter::once(base).chain(dropped)
+        })
     }
 
     fn rows(&self) -> impl Iterator<Item = RowBy<'_>> + '_ {
@@ -807,9 +987,14 @@ impl Group for OwnedGroup {
 
 type Images = Vec<(PageNumber, Place, Box<Image>)>;
 
-/// What a write-back made: the root Merk's root after it, the nodes that
-/// were given a place, the images and the counts.
-type Written = (RootMade, Vec<(Identity, NodePlace)>, Images, MakeReport);
+/// What a write-back made: the roots of the group after it, the nodes
+/// that were given a place, the images and the counts.
+type Written = (
+    Vec<RootMade>,
+    Vec<(Identity, NodePlace)>,
+    Images,
+    MakeReport,
+);
 
 /// What a walk saw of a record: its node, its place, its value, the keys
 /// of its children and their hashes, the hash of its value where the
@@ -838,7 +1023,38 @@ fn write_back(store: &mut MemStore, group: &OwnedGroup) -> Result<Written, MakeE
         .map(|moved| (moved.identity, moved.place))
         .collect();
     store.carry_out(back)?;
-    Ok((made.roots()[0], moved, images, made.report()))
+    Ok((made.roots().to_vec(), moved, images, made.report()))
+}
+
+/// Takes into the model what a write-back said: the place of every node
+/// that was given one, and of each root that the group named whether
+/// every value of its Merk lies in value pages of its own. It gives the
+/// root of the root Merk.
+fn take(
+    model: &mut Model,
+    group: &OwnedGroup,
+    roots: &[RootMade],
+    moved: &[(Identity, NodePlace)],
+) -> RootMade {
+    for &(identity, place) in moved {
+        assert!(model.nodes.contains_key(&identity.get()));
+        model.places.insert(identity.get(), place);
+    }
+    let nodes = &model.nodes;
+    model.places.retain(|node, _| nodes.contains_key(node));
+    assert_eq!(group.roots.len(), roots.len());
+    for (named, made) in group.roots.iter().zip(roots) {
+        assert_eq!(named.kind, made.kind);
+        match named.kind {
+            RootKind::Base => model.base_own = made.own_value_pages,
+            _ => {
+                if let Some(loose) = model.loose.get_mut(&named.generation) {
+                    loose.own = made.own_value_pages;
+                }
+            }
+        }
+    }
+    roots[0]
 }
 
 /// Holds the pages of the store to the model: every record under its
@@ -856,11 +1072,21 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
     let mut walk = Walk::new(store);
     let mut seen: BTreeMap<(MerkAt, Vec<u8>), Read> = BTreeMap::new();
     let mut own = 0;
-    if let Some(root) = root {
-        walk.merk(root, base.own_value_pages, &mut |record| {
+    // The root Merk, then every Merk that no record hosts, each from
+    // the root that its row names.
+    let mut tops = vec![(MerkAt::Base, root, base.own_value_pages)];
+    for (&merk, loose) in &model.loose {
+        let root = loose.merk.root.map(|root| model.places[&root]);
+        tops.push((MerkAt::Loose(merk), root, loose.own));
+    }
+    for (top, root, own_value_pages) in tops {
+        let Some(root) = root else {
+            continue;
+        };
+        walk.merk(root, own_value_pages, &mut |record: &Seen<'_>| {
             let node = &record.node;
             let merk = match record.host {
-                None => MerkAt::Base,
+                None => top,
                 Some((host, position)) => MerkAt::Hosted(host.get(), position),
             };
             if let Hosting::Merks(merks) = &node.hosting {
@@ -945,6 +1171,15 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
             base_row_value(base.root, base.own_value_pages),
         );
     }
+    // Each Merk that no record hosts has its row, with the place its
+    // root has: also one that the last group did not name.
+    for (&merk, loose) in &model.loose {
+        let root = loose.merk.root.map(|root| model.places[&root]);
+        expected.insert(
+            loose_row_key(merk, loose.dropped),
+            loose_row_value(loose, root),
+        );
+    }
     let held = rows.iter().map(|(key, value)| (key, value));
     assert!(held.eq(expected.iter()));
     assert_eq!(store.flat_root().is_some(), !expected.is_empty());
@@ -971,11 +1206,20 @@ struct Held {
     kept_hosting: u64,
     removed: u64,
     /// Hosted Merks with a node whose every value lay in value pages of
-    /// their own, the write-backs after which the root Merk's did, and
-    /// the Merks that went with their hosts.
+    /// their own, and the write-backs after which the root Merk's did.
     own: u64,
     base_own: u64,
+    /// The roots that groups named: of Merks that no element hosts, of
+    /// subtrees that were dropped, and of Merks that are gone; and the
+    /// Merks that no record hosts which a group did not name.
+    unhosted: u64,
     dropped: u64,
+    gone: u64,
+    loose_kept: u64,
+    /// The Merks that no element hosted and that a node hosts now, and
+    /// the subtrees that were dropped whose last node went.
+    hosted_later: u64,
+    reclaimed: u64,
 }
 
 impl Held {
@@ -990,7 +1234,17 @@ impl Held {
                 self.deep += u64::from(!base.contains(node));
             }
         }
-        self.dropped += group.dropped.len() as u64;
+        for root in &group.roots {
+            match (root.kind, &root.row, root.root) {
+                (RootKind::Base, ..) => {}
+                (RootKind::Unhosted, ..) => self.unhosted += 1,
+                (RootKind::Dropped, Some(_), _) => self.dropped += 1,
+                (RootKind::Dropped, None, _) => self.gone += 1,
+            }
+        }
+        self.loose_kept += (model.loose.keys())
+            .filter(|merk| group.roots.iter().all(|root| root.generation != **merk))
+            .count() as u64;
         for (_, change) in group.entries.values() {
             match change {
                 OwnedChange::Removed => self.removed += 1,
@@ -1032,6 +1286,12 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
         }
         let group = OwnedGroup::between(&before, &model, round + 1, &mut rng);
         held.count(&model, &group);
+        for (merk, was) in &before.loose {
+            if !model.loose.contains_key(merk) {
+                held.hosted_later += u64::from(!was.dropped);
+                held.reclaimed += u64::from(was.dropped);
+            }
+        }
         // The same group over the same pages gives the same bytes.
         let mut twin = store.clone();
         let (twin_root, twin_moved, twin_images, _) =
@@ -1057,21 +1317,14 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
             images.len() as u64,
             report.made + report.value_made + report.long_made + report.flat_made
         );
-        assert_eq!((root, &moved), (twin_root, &twin_moved));
+        assert_eq!((&root, &moved), (&twin_root, &twin_moved));
         assert_eq!(images.len(), twin_images.len());
         for (one, other) in images.iter().zip(&twin_images) {
             assert_eq!((one.0, one.1), (other.0, other.1));
             assert!(one.2[..] == other.2[..], "page {} differs", one.0);
         }
         // Every node that was given a place is in the list, once.
-        for (identity, place) in moved {
-            assert!(model.nodes.contains_key(&identity.get()));
-            model.places.insert(identity.get(), place);
-        }
-        model
-            .places
-            .retain(|node, _| model.nodes.contains_key(node));
-        model.base_own = root.own_value_pages;
+        let root = take(&mut model, &group, &root, &moved);
         held.own += hold(&store, &model, root);
         held.base_own += u64::from(root.own_value_pages && root.root.is_some());
         sum.value_read += report.value_read;
@@ -1121,7 +1374,12 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         held.removed += of_run.removed;
         held.own += of_run.own;
         held.base_own += of_run.base_own;
+        held.unhosted += of_run.unhosted;
         held.dropped += of_run.dropped;
+        held.gone += of_run.gone;
+        held.loose_kept += of_run.loose_kept;
+        held.hosted_later += of_run.hosted_later;
+        held.reclaimed += of_run.reclaimed;
         all.value_read += report.value_read;
         all.value_made += report.value_made;
         all.value_new += report.value_new;
@@ -1182,12 +1440,15 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
     // hint did not lead back.
     assert!(all.before_by_spine > 0, "{all:?}");
     // Hosts said of Merks, and write-backs of the root Merk, that every
-    // value lies in pages of the Merk's own; and Merks went with their
-    // hosts.
-    assert!(
-        held.own > 0 && held.base_own > 0 && held.dropped > 0,
-        "{held:?}"
-    );
+    // value lies in pages of the Merk's own.
+    assert!(held.own > 0 && held.base_own > 0, "{held:?}");
+    // Groups named roots of all three kinds, and Merks that were gone;
+    // Merks that no record hosts kept their rows through groups that did
+    // not name them; Merks that no element hosted got a host; and
+    // subtrees that were dropped lost their nodes over several groups.
+    assert!(held.unhosted > 0 && held.dropped > 0, "{held:?}");
+    assert!(held.gone > 0 && held.loose_kept > 0, "{held:?}");
+    assert!(held.hosted_later > 0 && held.reclaimed > 0, "{held:?}");
 }
 
 #[test]
@@ -1203,11 +1464,8 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
     let (outside, _) = model.seek(MerkAt::Base, b"outside");
     let outside = outside.expect("the node");
     let first = OwnedGroup::between(&Model::default(), &model, 1, &mut rng);
-    let (root, moved, ..) = write_back(&mut store, &first).unwrap();
-    for (identity, place) in moved {
-        model.places.insert(identity.get(), place);
-    }
-    model.base_own = root.own_value_pages;
+    let (roots, moved, ..) = write_back(&mut store, &first).unwrap();
+    let root = take(&mut model, &first, &roots, &moved);
     hold(&store, &model, root);
     let before = model.clone();
     for _ in 0..30 {
@@ -1228,7 +1486,8 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
             .expect("the group has such an entry")
     };
     let made = some(&|change| matches!(change, OwnedChange::Record { .. }));
-    let gone = some(&|change| matches!(change, OwnedChange::Removed));
+    // A node of the root Merk that the group removed.
+    let gone = outside;
 
     // An entry that nothing names.
     let mut group = good.clone();
@@ -1251,14 +1510,14 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
     );
     // A root that the group removed.
     let mut group = good.clone();
-    group.root = Some(Named {
+    group.roots[0].root = Some(Named {
         identity: id(gone),
         at: good.entries[&gone].0,
     });
     assert_eq!(refused(&group), GroupFault::Removed { identity: id(gone) });
     // A root with no record and no entry.
     let mut group = good.clone();
-    group.root = Some(Named {
+    group.roots[0].root = Some(Named {
         identity: id(stray),
         at: None,
     });
@@ -1270,7 +1529,7 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
     );
     // An entry at another place than its node is named at.
     let mut group = good.clone();
-    let root = good.root.unwrap();
+    let root = good.roots[0].root.unwrap();
     if let Some(entry) = group.entries.get_mut(&root.identity.get()) {
         entry.0 = None;
         assert_eq!(
@@ -1316,21 +1575,34 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
     );
     // A Merk that is named twice.
     let mut group = good.clone();
-    group.dropped.push(BASE);
+    group.roots.push(OwnedRoot {
+        kind: RootKind::Dropped,
+        generation: BASE,
+        own: false,
+        root: None,
+        row: None,
+    });
     assert_eq!(
         refused(&group),
         GroupFault::MerkTwice {
             generation: generation(BASE)
         }
     );
-    // The group as it was is taken.
-    let (root, moved, ..) = write_back(&mut store, &good).unwrap();
-    for (identity, place) in moved {
-        model.places.insert(identity.get(), place);
+    // Rows out of the order of their keys, a row twice, and a row that
+    // names a root of the group.
+    let row = |key: &[u8]| (key.to_vec(), Some(vec![1]));
+    for rows in [
+        vec![row(&[2, 9]), row(&[2, 3])],
+        vec![row(&[2, 9]), row(&[2, 9])],
+        vec![row(&base_row_key())],
+    ] {
+        let mut group = good.clone();
+        group.rows = rows;
+        assert_eq!(refused(&group), GroupFault::RowOrder);
     }
-    model
-        .places
-        .retain(|node, _| model.nodes.contains_key(node));
+    // The group as it was is taken.
+    let (roots, moved, ..) = write_back(&mut store, &good).unwrap();
+    let root = take(&mut model, &good, &roots, &moved);
     hold(&store, &model, root);
 }
 
@@ -1360,13 +1632,8 @@ impl Bench {
         change(&mut self.model);
         self.round += 1;
         let group = OwnedGroup::between(&before, &self.model, self.round, &mut self.rng);
-        let (root, moved, _, report) = write_back(&mut self.store, &group).unwrap();
-        for (identity, place) in moved {
-            self.model.places.insert(identity.get(), place);
-        }
-        let nodes = &self.model.nodes;
-        self.model.places.retain(|node, _| nodes.contains_key(node));
-        self.model.base_own = root.own_value_pages;
+        let (roots, moved, _, report) = write_back(&mut self.store, &group).unwrap();
+        let root = take(&mut self.model, &group, &roots, &moved);
         hold(&self.store, &self.model, root);
         report
     }
@@ -1598,4 +1865,100 @@ fn a_tree_whose_every_row_goes_has_no_page_and_a_row_put_as_it_is_changes_none()
     assert!(report.flat_given_up > 3, "{report:?}");
     assert_eq!(bench.store.flat_root(), None);
     assert_eq!(bench.store.numbers().count(), 0);
+}
+
+#[test]
+fn the_row_of_a_root_is_written_where_the_root_has_another_place_and_not_otherwise() {
+    let mut bench = Bench::new();
+    let key = |at: u8| [b'k', at];
+    // The first group makes the row with the root's place.
+    let report = bench.group(|model| {
+        for at in [5u8, 3, 7] {
+            model.put(MerkAt::Base, &key(at), vec![at; 20]);
+        }
+    });
+    assert_eq!((report.flat_new, report.flat_made), (1, 1));
+    // Another node under the same root, which stays where it lies: the
+    // row is read, and no flat page is made.
+    let report = bench.group(|model| model.put(MerkAt::Base, &key(4), vec![4; 20]));
+    assert_eq!((report.flat_read, report.flat_made), (1, 0));
+    // Another node is the root: the row names its place.
+    let before = bench.model.root;
+    let report = bench.group(|model| Bench::remove(model, &key(5)));
+    assert_ne!(bench.model.root, before);
+    assert_eq!((report.flat_read, report.flat_made), (1, 1));
+    // The root Merk loses its last node: the row names no root.
+    let report = bench.group(|model| {
+        for at in [3u8, 4, 7] {
+            Bench::remove(model, &key(at));
+        }
+    });
+    assert_eq!(bench.model.root, None);
+    assert_eq!((report.flat_made, report.given_up), (1, 1));
+}
+
+#[test]
+fn leaves_that_lost_rows_and_are_under_half_join_the_leaf_beside_them() {
+    let mut bench = Bench::new();
+    bench.model.rows_only = true;
+    // Rows of one size, some forty to a leaf.
+    let key = |at: u16| [&[2u8; 38][..], &at.to_be_bytes()].concat();
+    let report = bench.group(|model| {
+        for at in 0..600u16 {
+            model.rows.insert(key(at), vec![at as u8; 100]);
+        }
+    });
+    let leaves = |store: &MemStore| {
+        (store.numbers())
+            .filter(|&page| store.page(page).unwrap()[0] == PageKind::FlatLeaf as u8)
+            .count() as u64
+    };
+    let before = leaves(&bench.store);
+    assert!(before > 12 && report.flat_split + 1 >= before, "{report:?}");
+    // Three rows of four go. No leaf loses its last row, and every leaf
+    // is under half: each takes in the leaf behind it while the two fill
+    // no more than nine tenths.
+    let report = bench.group(|model| {
+        for at in (0..600u16).filter(|at| at % 4 != 0) {
+            model.rows.remove(&key(at));
+        }
+    });
+    let after = leaves(&bench.store);
+    assert!(after * 2 <= before, "{before} {after}");
+    assert_eq!(report.flat_joined, before - after);
+    assert_eq!(report.flat_given_up, report.flat_joined);
+}
+
+#[test]
+fn two_leaves_that_fill_more_than_nine_tenths_together_stay_two() {
+    let mut bench = Bench::new();
+    bench.model.rows_only = true;
+    let key = |at: u16| [&[2u8; 38][..], &at.to_be_bytes()].concat();
+    let leaves = |store: &MemStore| {
+        (store.numbers())
+            .filter(|&page| store.page(page).unwrap()[0] == PageKind::FlatLeaf as u8)
+            .count()
+    };
+    // Forty rows are more than a leaf holds: two leaves of twenty.
+    bench.group(|model| {
+        for at in 0..40u16 {
+            model.rows.insert(key(at), vec![at as u8; 100]);
+        }
+    });
+    assert_eq!(leaves(&bench.store), 2);
+    // The first loses three rows and is under half. A leaf would hold
+    // what the two have, at more than nine tenths: they stay two.
+    let report = bench.group(|model| {
+        for at in 0..3u16 {
+            model.rows.remove(&key(at));
+        }
+    });
+    assert_eq!((leaves(&bench.store), report.flat_joined), (2, 0));
+    // Six rows fewer, and the two fill less than nine tenths: one leaf.
+    let report = bench.group(|model| {
+        for at in 3..9u16 {
+            model.rows.remove(&key(at));
+        }
+    });
+    assert_eq!((leaves(&bench.store), report.flat_joined), (1, 1));
 }
