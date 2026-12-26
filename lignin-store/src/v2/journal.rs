@@ -308,9 +308,14 @@ impl Journal {
         let id = FileId::new(self.last_id.get().wrapping_add(1)).ok_or(Error::Damaged {
             what: "the ids of the files of the journal are used up",
         })?;
-        let file = JournalFile::create(&*self.vfs, &self.dir, id, &[])?;
-        self.last_id = id;
-        Ok(file)
+        let made = JournalFile::create(&*self.vfs, &self.dir, id, &[]);
+        // A file that the creation left and could not remove keeps its
+        // name until the next open: its id is used up.
+        let path = (self.dir.join(JOURNAL_DIR)).join(numbered_name(id, "jnl"));
+        if made.is_ok() || self.vfs.open(&path, OpenMode::Read).is_ok() {
+            self.last_id = id;
+        }
+        made
     }
 
     /// A durable manifest names `next` and no longer the file before it:

@@ -26,6 +26,7 @@
 //!   table, and the lock of the store is held for as long as a view is.
 
 use std::{
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -154,7 +155,19 @@ impl Core {
         if slot.get().is_none() {
             let _one = (self.making.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
             if slot.get().is_none() {
-                let made = Own::create(&*self.vfs, &self.dir, file)?;
+                let made = match Own::create(&*self.vfs, &self.dir, file) {
+                    // The store has no such file, so no manifest names
+                    // one: what lies under its name was left by a
+                    // creation that failed, and could not be removed
+                    // then.
+                    Err(Error::Io { error, .. }) if error.kind() == ErrorKind::AlreadyExists => {
+                        let path = files::page_file_path(&self.dir, file);
+                        (remove_if_present(&*self.vfs, &path))
+                            .map_err(io("removing what a creation of a page file left"))?;
+                        Own::create(&*self.vfs, &self.dir, file)?
+                    }
+                    made => made?,
+                };
                 let _ = slot.set(FileSlot::Own(made));
             }
         }

@@ -647,3 +647,31 @@ fn a_file_that_cannot_be_made_leaves_the_log_as_it_was_and_uses_up_no_id() {
     assert!(vfs.open(&third, OpenMode::Read).is_err());
     assert_eq!(log.next_file().expect("a file of the log").id(), file_id(4));
 }
+
+#[test]
+fn a_file_that_a_failed_creation_could_not_remove_uses_up_its_id() {
+    let vfs = sim(8);
+    let mut log = log_after(&vfs, 0);
+    append(&mut log, 1).expect("an append");
+    // The start of the file is refused, and so is the removal of the file
+    // that was made for it.
+    vfs.add_rule(
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false),
+    );
+    vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::RemoveFile).times(1));
+    assert!(matches!(log.next_file(), Err(Error::Io { .. })));
+    let second = (dir().join(LOG_DIR)).join(numbered_name(file_id(2), "log"));
+    assert!(vfs.open(&second, OpenMode::Read).is_ok());
+    // No file is made under that name again in this session: the log
+    // turns to the file after it.
+    assert_eq!(log.last_id(), file_id(2));
+    turn(&vfs, &mut log);
+    assert_eq!(log.last_id(), file_id(3));
+    append(&mut log, 2).expect("an append");
+    log.sync().expect("a sync");
+    let files = log.live(None).expect("the files");
+    assert_eq!(versions(&read(&vfs, &files, 0).expect("the log")), [1, 2]);
+}

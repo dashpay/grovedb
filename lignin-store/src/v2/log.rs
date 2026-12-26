@@ -458,9 +458,14 @@ impl Log {
             base: self.address,
             after: self.last,
         };
-        let file = LogFile::create(&*self.vfs, &self.dir, id, start, &[], self.last)?;
-        self.last_id = id;
-        Ok(file)
+        let made = LogFile::create(&*self.vfs, &self.dir, id, start, &[], self.last);
+        // A file that the creation left and could not remove keeps its
+        // name until the next open: its id is used up.
+        let path = (self.dir.join(LOG_DIR)).join(numbered_name(id, "log"));
+        if made.is_ok() || self.vfs.open(&path, OpenMode::Read).is_ok() {
+            self.last_id = id;
+        }
+        made
     }
 
     /// The files of the log as a manifest names them once the log has

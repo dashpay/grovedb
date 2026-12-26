@@ -446,3 +446,25 @@ fn what_whole_frames_hold_and_is_no_record_refuses_the_store() {
     .expect("a file")];
     assert!(damaged(read(&vfs, &longer, start(1))).contains("shorter than the manifest says"));
 }
+
+#[test]
+fn a_file_that_a_failed_creation_could_not_remove_uses_up_its_id() {
+    let vfs = sim(9);
+    let mut journal = journal(&vfs);
+    // The start of the file is refused, and so is the removal of the file
+    // that was made for it.
+    vfs.add_rule(
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false),
+    );
+    vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::RemoveFile).times(1));
+    assert!(matches!(journal.next_file(), Err(Error::Io { .. })));
+    assert!(vfs.open(&path_of(2), OpenMode::Read).is_ok());
+    // No file is made under that name again in this session: the next
+    // base begins the file after it.
+    assert_eq!(journal.last_id(), file_id(2));
+    let next = journal.next_file().expect("a file of the journal");
+    assert_eq!(next.id(), file_id(3));
+}

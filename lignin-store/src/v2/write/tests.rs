@@ -28,7 +28,7 @@ use held::{Gate, Holding};
 
 use crate::v2::{
     error::{Error, Refusal},
-    files::{numbered_name, read_manifest, JOURNAL_DIR, LOG_DIR},
+    files::{numbered_name, read_manifest, JOURNAL_DIR, LOG_DIR, PAGES_DIR},
     make::First,
     rules::{Rule, Rules},
     seam::{Load, Pages, Places, WriteBack},
@@ -2624,4 +2624,41 @@ fn a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for() {
     ]);
     assert_eq!(reads(&store, &expected(&pages)), Ok(()));
     assert_eq!(made_since(&vfs), 0);
+}
+
+#[test]
+fn a_page_file_that_a_failed_creation_could_not_remove_is_made_again() {
+    let vfs = sim(61);
+    let options = Options {
+        file_places: 16,
+        ..in_order()
+    };
+    let store = made(&vfs, options);
+    // The header of the second page file is refused, and so is the
+    // removal of the file that was made for it.
+    let second = dir().join(PAGES_DIR).join("02.pg");
+    vfs.add_rule(
+        FaultRule::new(Fault::Eio)
+            .on(OpKind::Write)
+            .at(&second)
+            .times(1),
+    );
+    vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::RemoveFile).times(1));
+    let mut load = store.load().expect("a load");
+    fill(&mut load, 12, 3);
+    assert!(matches!(load.finish(), Err(Error::Io { .. })));
+    assert!(vfs.open(&second, OpenMode::Read).is_ok());
+    assert_eq!(store.ended(), None);
+    // The store has no such file: what lies under its name is removed,
+    // and the file is made again.
+    let (load, adopted) = loaded(&store, 12, 9);
+    (store.commit(&group(MADE_AT + 1, &adopted), Some(&load))).expect("a commit");
+    store.sync_log().expect("a sync");
+    drop(load);
+    drop(store);
+    let store = open(&vfs, options).expect("the store");
+    let more: Vec<(u32, u8)> = (adopted.iter())
+        .map(|adopted| (adopted.page.get(), 9))
+        .collect();
+    assert_eq!(reads(&store, &pages(&more)), Ok(()));
 }
