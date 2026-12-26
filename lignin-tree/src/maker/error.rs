@@ -51,15 +51,14 @@ impl fmt::Display for ShapeError {
 /// Why the maker stopped.
 #[derive(Debug)]
 pub enum MakeError {
-    /// The store refused.
+    /// The store answered a call with an error.
     Store(StoreError),
     /// A page or a record cannot be built from what was given.
     Format(FormatError),
     /// The nodes of a Merk do not form the tree they state.
     Shape(ShapeError),
     /// A Merk, or a Merk a host was given, is not one that this builder
-    /// holds: it was ended, hosted or placed before, or is another
-    /// builder's.
+    /// holds: it was ended, hosted or placed before.
     NoSuchMerk,
     /// A node hosts more Merks than a record holds.
     TooManyHosted {

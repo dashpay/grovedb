@@ -307,27 +307,25 @@ fn height(link: Option<&HeldLink>) -> u16 {
 ///
 /// The records whose page is not made yet, and the values that wait for
 /// a value page: of a Merk that is being given, less than half a page of
-/// them and the page that is filled; of a small Merk, all of them, until
-/// its root has a spine page. While those are within the budget
-/// ([`BulkParams::budget`]), a page is made only
-/// when the node at the top of all that hangs together was given, and the
-/// spine is laid out from that node down, as [`pack`](super) says.
+/// them; of a small Merk, all of them, until its root has a spine page.
+/// The rules are those of `docs/lignindb/v2-maker.md`, by their numbers.
 ///
-/// Near the budget the largest subtree that waits for its parent, and of
-/// which no record has a page yet, is laid out by itself. Its top stays
-/// held, a few levels of it, and is laid out with what comes above. Its
-/// pages below are made, each as deep as a page is, so that a way
-/// through them passes as many pages as it would in a spine that was
-/// laid out in one piece, or one more. The subtrees that are laid out so
-/// lie beside each other, and what is held of them is a handful of
-/// records each. Only where no such subtree is left and the builder
-/// still holds more than its budget does it lay out one that has pages
-/// under it already, and a way through that one can pass a page more
-/// for each time.
+/// Where no layout was early, [`Self::place`] lays out the spine of its
+/// Merk in one layout, as [`pack`](super) says (M9, M10).
+///
+/// Above seven eighths of the budget ([`BulkParams::budget`]) the builder
+/// makes early layouts (M24). Of what waits for a node that was not given
+/// yet, it takes the largest subtree of which no record has a page. The
+/// top of that subtree stays held, one to five levels of it, and is laid
+/// out later with what comes above; the records of the level under the
+/// top begin pages. Only where no such subtree is left does it lay out
+/// one that has pages under it already. A way can pass a page more for
+/// each early layout it goes through than in a spine that was laid out in
+/// one piece (M25).
 ///
 /// The last page of a layout is as full as what was left over, so it is
 /// held too: the next layout goes on in it with what fits it whole, and
-/// [`Self::finish`] makes it.
+/// [`Self::finish`] makes it (M11).
 ///
 /// # Hashes
 ///
@@ -337,8 +335,10 @@ fn height(link: Option<&HeldLink>) -> u16 {
 ///
 /// # Errors
 ///
-/// An error ends the builder: every later call is refused. The load may
-/// hold a part of what was given, which nothing names.
+/// An error ends the builder: after [`Self::push`], [`Self::end`] or
+/// [`Self::place`] has returned one, those three and [`Self::finish`] are
+/// refused. The load may hold a part of what was given, which nothing
+/// names.
 #[derive(Debug, Default)]
 pub struct Bulk {
     params: BulkParams,
