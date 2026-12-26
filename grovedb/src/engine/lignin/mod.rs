@@ -334,14 +334,50 @@ impl LigninEngine {
         self.unkept.as_ref().map(|(session, ..)| session.view())
     }
 
+    /// A transaction of the writer that keeps nothing, as the store
+    /// reads and writes through it.
+    fn unkept_alone(&self) -> Option<grovedb_merk::store::lignin::LigninUnkept<'_>> {
+        let (session, lease, opened) = self.unkept.as_ref()?;
+        let base = LigninSnapshot::sharing(self.db.snapshot().under(*lease), opened);
+        let unkept = grovedb_merk::store::lignin::LigninUnkept::new(base, session.begin());
+        Some(unkept)
+    }
+
+    /// What a call that no transaction of a caller carries reads
+    /// through: the latest version, as the engine's transactions see it.
+    fn alone(&self) -> Alone<'_> {
+        match self.unkept_alone() {
+            Some(unkept) => Alone::Unkept(unkept),
+            None => Alone::Latest(LigninSnapshot::new(self.db.snapshot())),
+        }
+    }
+
+    /// Writes `batch` as one commit that no transaction of a caller
+    /// carries. `read` is what the call read for it, which is let go
+    /// before the database's own write; on the writer that keeps
+    /// nothing the batch is applied to the transaction that made the
+    /// reads, and that transaction is committed.
+    fn write_alone(&self, read: Alone<'_>, batch: &Batch<'_>) -> Result<(), Error> {
+        match read {
+            Alone::Latest(snapshot) => {
+                drop(snapshot);
+                (self.db.write(batch, &mut NoStaleHashes)).map_err(write_error)?;
+                Ok(())
+            }
+            Alone::Unkept(unkept) => {
+                unkept.write(batch).map_err(merk_error)?;
+                WriteView::commit(&unkept, &self.db)
+            }
+        }
+    }
+
     /// A transaction of the writer that keeps nothing.
     fn unkept_transaction(&self) -> Option<LigninTransaction<'_>> {
-        let (session, lease, opened) = self.unkept.as_ref()?;
+        let (session, ..) = self.unkept.as_ref()?;
         // The version is read before the transaction begins, as
         // [`Self::start_transaction`] reads it.
         let began_at = session.version();
-        let base = LigninSnapshot::sharing(self.db.snapshot().under(*lease), opened);
-        let unkept = grovedb_merk::store::lignin::LigninUnkept::new(base, session.begin());
+        let unkept = self.unkept_alone()?;
         Some(LigninTransaction {
             kind: Kind::Write(Box::new(unkept)),
             db: &self.db,
@@ -431,16 +467,79 @@ impl LigninEngine {
     /// holds it (`GroveDb::has_incomplete_restore`): the aux record that
     /// state sync keeps at the root from the first commit of a session
     /// that commits in parts until the commit at its end. It is read
-    /// through a snapshot.
+    /// through a snapshot, or through a transaction of the writer that
+    /// keeps nothing where the engine writes through that.
     fn incomplete_restore_mark(&self) -> Result<Option<Vec<u8>>, Error> {
         #[cfg(test)]
         if MARK_READ_FAILS.with(|fails| fails.replace(false)) {
             return Err(not_supported("a read that a test has fail"));
         }
-        let snapshot = LigninSnapshot::new(self.db.snapshot());
-        let handle = LigninNodeStore::read_only(&snapshot, LigninSubtree::alone(ROOT));
+        let alone = self.alone();
+        let handle = LigninNodeStore::read_only(alone.view(), LigninSubtree::alone(ROOT));
         let aux = handle.aux();
         grovedb_storage::FlatStore::get(&aux, INCOMPLETE_RESTORE_AUX_KEY).value
+    }
+
+    /// Removes what is under `prefix`, as
+    /// [`PendingPrefixDrops::delete_prefix_ranges`] says, in one commit
+    /// where there is anything.
+    fn delete_prefix_range(&self, prefix: &SubtreePrefix) -> Result<(), Error> {
+        let namespace = *pending_prefix_drops_namespace();
+        let subtree = Subtree::new(*prefix);
+        let alone = self.alone();
+        // Where the root-key record of the prefix is kept, and whether
+        // there is one. The record of the root Merk is in its own
+        // subtree and leaves with it: it is not looked for.
+        let (home, key, keeps_a_root_key) = {
+            let handle = LigninNodeStore::read_only(alone.view(), LigninSubtree::alone(*prefix));
+            let handle = keeping_its_root_key(handle);
+            let (home, key) = handle.root_key_place();
+            let kept = *prefix != ROOT
+                && (NodeStore::root_key(&handle).value)
+                    .map_err(merk_error)?
+                    .is_some();
+            (home, key, kept)
+        };
+        // The marks of what a flat drop left behind under the prefix.
+        let marks = behind::marks_of(alone.view(), prefix)?;
+        let entered = match &alone {
+            Alone::Latest(_) => self.entered(subtree)?,
+            Alone::Unkept(_) => (alone.view().entry(prefix)).map_err(merk_error)?.is_some(),
+        };
+        if !entered && !keeps_a_root_key && marks.is_empty() {
+            return Ok(());
+        }
+        let kept_record = RecordWrite::delete(Column::Roots, Subtree::new(home), &key);
+        let kept_record = keeps_a_root_key.then_some(kept_record);
+        let marks = (marks.iter())
+            .map(|key| RecordWrite::delete(Column::Aux, Subtree::new(namespace), key));
+        let every_record_of = |column| RecordWrite::DeleteRange {
+            unit: Unit::new(column, subtree),
+            start: &[],
+            end: None,
+        };
+        let (subtrees, records): (Vec<_>, Vec<_>) = match *prefix == namespace {
+            // What is under the namespace's own prefix. Of what it
+            // keeps for other prefixes, that is the marks, which are
+            // records of its aux keyspace, and no root-key record.
+            true => {
+                let own = [Column::Data, Column::Aux, Column::Meta].map(every_record_of);
+                (Vec::new(), own.into_iter().chain(kept_record).collect())
+            }
+            false => {
+                let drop = entered.then_some(SubtreeWrite::Drop { subtree });
+                (
+                    drop.into_iter().collect(),
+                    kept_record.into_iter().chain(marks).collect(),
+                )
+            }
+        };
+        let batch = Batch {
+            subtrees: &subtrees,
+            records: &records,
+            ..Batch::default()
+        };
+        self.write_alone(alone, &batch)
     }
 
     /// Whether the latest version has `subtree` in its subtree directory.
@@ -1418,11 +1517,49 @@ impl Drop for LigninEngine {
     }
 }
 
+/// What a call of the engine that no transaction of a caller carries
+/// reads through: a snapshot of the latest version, or, where the engine
+/// writes through the writer that keeps nothing, a transaction of that
+/// writer, whose newest view is the latest version there.
+enum Alone<'a> {
+    Latest(LigninSnapshot<'a>),
+    Unkept(grovedb_merk::store::lignin::LigninUnkept<'a>),
+}
+
+impl Alone<'_> {
+    fn view(&self) -> LigninView<'_> {
+        match self {
+            Self::Latest(snapshot) => snapshot.into(),
+            Self::Unkept(unkept) => unkept.into(),
+        }
+    }
+}
+
+/// How often a write that no transaction of a caller carries is made
+/// again where a commit beside it met what it read: on the writer that
+/// keeps nothing such a write is a transaction with its reads, and the
+/// database's own write reads nothing.
+const WRITES_AGAIN: usize = 8;
+
+/// `once` until it ends otherwise than with the conflict of a commit, a
+/// few times ([`WRITES_AGAIN`]).
+fn past_conflicts(once: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
+    let mut left = WRITES_AGAIN;
+    loop {
+        match once() {
+            Err(Error::Commit(grovedb_storage::error::CommitError::Conflict)) if left > 0 => {
+                left -= 1;
+            }
+            ended => return ended,
+        }
+    }
+}
+
 impl PendingPrefixDrops for LigninEngine {
     fn pending_prefix_drop_records(&self) -> Result<Vec<PendingPrefixDropRecord>, Error> {
-        let snapshot = LigninSnapshot::new(self.db.snapshot());
+        let alone = self.alone();
         let namespace = LigninSubtree::alone(*pending_prefix_drops_namespace());
-        let handle = LigninNodeStore::read_only(&snapshot, namespace);
+        let handle = LigninNodeStore::read_only(alone.view(), namespace);
         let meta = handle.meta();
         let mut cursor = grovedb_storage::FlatStore::cursor(&meta);
         let mut records = Vec::new();
@@ -1437,7 +1574,11 @@ impl PendingPrefixDrops for LigninEngine {
         Ok(records)
     }
 
-    /// Removes what is under each of `prefixes`, outside any transaction.
+    /// Removes what is under each of `prefixes`, outside any transaction
+    /// of a caller. Where the engine writes through the writer that
+    /// keeps nothing, the reads and the write of a prefix are one
+    /// transaction of that writer, which is made again where a commit
+    /// beside it met what it read.
     /// A subtree that the latest version has entered under the prefix is
     /// dropped, with every subtree below it, but for the namespace of the
     /// root-key records (below), and the root-key record that
@@ -1470,7 +1611,6 @@ impl PendingPrefixDrops for LigninEngine {
     /// whose Merk has a root, so the call fails while a Merk under the
     /// namespace's prefix has a node.
     fn delete_prefix_ranges(&self, prefixes: &[SubtreePrefix]) -> Result<(), Error> {
-        let namespace = *pending_prefix_drops_namespace();
         for prefix in prefixes {
             if *prefix == [0xFF; 32] {
                 // The words of the RocksDB engine, which refuses the same.
@@ -1479,61 +1619,7 @@ impl PendingPrefixDrops for LigninEngine {
                         .to_string(),
                 ));
             }
-            let subtree = Subtree::new(*prefix);
-            // Where the root-key record of the prefix is kept, and whether
-            // there is one. The record of the root Merk is in its own
-            // subtree and leaves with it: it is not looked for.
-            let (home, key, keeps_a_root_key) = {
-                let snapshot = LigninSnapshot::new(self.db.snapshot());
-                let handle = LigninNodeStore::read_only(&snapshot, LigninSubtree::alone(*prefix));
-                let handle = keeping_its_root_key(handle);
-                let (home, key) = handle.root_key_place();
-                let kept = *prefix != ROOT
-                    && (NodeStore::root_key(&handle).value)
-                        .map_err(merk_error)?
-                        .is_some();
-                (home, key, kept)
-            };
-            // The marks of what a flat drop left behind under the prefix.
-            let marks = {
-                let snapshot = LigninSnapshot::new(self.db.snapshot());
-                behind::marks_of((&snapshot).into(), prefix)?
-            };
-            let entered = self.entered(subtree)?;
-            if !entered && !keeps_a_root_key && marks.is_empty() {
-                continue;
-            }
-            let kept_record = RecordWrite::delete(Column::Roots, Subtree::new(home), &key);
-            let kept_record = keeps_a_root_key.then_some(kept_record);
-            let marks = (marks.iter())
-                .map(|key| RecordWrite::delete(Column::Aux, Subtree::new(namespace), key));
-            let every_record_of = |column| RecordWrite::DeleteRange {
-                unit: Unit::new(column, subtree),
-                start: &[],
-                end: None,
-            };
-            let (subtrees, records): (Vec<_>, Vec<_>) = match *prefix == namespace {
-                // What is under the namespace's own prefix. Of what it
-                // keeps for other prefixes, that is the marks, which are
-                // records of its aux keyspace, and no root-key record.
-                true => {
-                    let own = [Column::Data, Column::Aux, Column::Meta].map(every_record_of);
-                    (Vec::new(), own.into_iter().chain(kept_record).collect())
-                }
-                false => {
-                    let drop = entered.then_some(SubtreeWrite::Drop { subtree });
-                    (
-                        drop.into_iter().collect(),
-                        kept_record.into_iter().chain(marks).collect(),
-                    )
-                }
-            };
-            let batch = Batch {
-                subtrees: &subtrees,
-                records: &records,
-                ..Batch::default()
-            };
-            (self.db.write(&batch, &mut NoStaleHashes)).map_err(write_error)?;
+            past_conflicts(|| self.delete_prefix_range(prefix))?;
         }
         Ok(())
     }
@@ -1548,8 +1634,7 @@ impl PendingPrefixDrops for LigninEngine {
             records: &delete,
             ..Batch::default()
         };
-        (self.db.write(&batch, &mut NoStaleHashes)).map_err(write_error)?;
-        Ok(())
+        past_conflicts(|| self.write_alone(self.alone(), &batch))
     }
 }
 
@@ -2023,10 +2108,14 @@ impl Engine for LigninEngine {
         // A delete that came with no cost is charged from the record the
         // committed state holds, whatever a transaction wrote there
         // (`transactions.md` RD10): read where the delete is come to,
-        // through a write transaction that nothing is written into.
-        let committed = self.db.begin();
-        batch
-            .settle(&committed)
+        // through a write transaction that nothing is written into. On
+        // the writer that keeps nothing the committed state is the
+        // newest view of that writer, over the pages.
+        let settled = match self.unkept_alone() {
+            Some(committed) => batch.settle(&committed),
+            None => batch.settle(&self.db.begin()),
+        };
+        settled
             .map_ok(|settled| {
                 group.pending_cost += settled.pending_cost().clone();
                 group.parts.push(settled);

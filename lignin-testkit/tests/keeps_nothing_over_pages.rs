@@ -1452,8 +1452,12 @@ fn under_what_is_no_tree(under_an_item: bool) -> (Vec<u8>, Vec<Op>) {
 /// keeps the records of the dropped tree until the drain: the named
 /// open difference of today's engine that the differential runner has
 /// as `Family::DroppedTree`, which it knows by the drop. Here the drop
-/// is in the pages, so the writer is held to today's engine. The drain
-/// is not run: it does not go through the writer yet.
+/// is in the pages, so the writer is held to today's engine. The record
+/// of the drop is also drained through the writer: first of all, which
+/// removes it with the marks of the prefix, as RocksDB removes the
+/// records, so that the two do not differ and the writer is held to
+/// RocksDB; and after a tree was made at the path again, where the
+/// drain leaves the record of a path that is live.
 #[test]
 fn a_tree_whose_flat_drop_is_pending_in_the_pages_is_made_again_as_on_rocksdb() {
     let mut wrong = Vec::new();
@@ -1509,6 +1513,35 @@ fn a_tree_whose_flat_drop_is_pending_in_the_pages_is_made_again_as_on_rocksdb() 
                     all_of(&[]),
                 ],
             ),
+            (
+                "drained, and made again",
+                vec![
+                    Op::FlushPendingDrops,
+                    get(&[], &tree),
+                    insert(&[], &tree, Element::empty_tree()),
+                    Op::Commit,
+                    all_of(&under),
+                    insert(&under, b"new", item(b"in the tree made again")),
+                    Op::Commit,
+                    Op::FlushPendingDrops,
+                    get(&under, b"a"),
+                    all_of(&under),
+                    all_of(&[]),
+                ],
+            ),
+            (
+                "made again, and drained while the path is live",
+                vec![
+                    insert(&[], &tree, Element::empty_tree()),
+                    insert(&under, b"new", item(b"in the tree made again")),
+                    Op::Commit,
+                    Op::FlushPendingDrops,
+                    get(&under, b"new"),
+                    get(&under, b"a"),
+                    all_of(&under),
+                    all_of(&[]),
+                ],
+            ),
         ];
         for (what, ops) in histories {
             let named = format!("grove version {number}, a pending flat drop, {what}");
@@ -1533,7 +1566,10 @@ fn a_tree_whose_flat_drop_is_pending_in_the_pages_is_made_again_as_on_rocksdb() 
                     hex::encode(b"a")
                 ),
             };
-            match held_as_listed(&named, &setup, ops, version, Some(&listed)) {
+            // The difference shows where a tree stands at the path
+            // while the record is pending.
+            let listed = (!what.starts_with("drained")).then_some(&listed);
+            match held_as_listed(&named, &setup, ops, version, listed) {
                 Ok(run) => {
                     ran += 1;
                     println!("{named}: {}", outcome(&run));
@@ -1648,19 +1684,7 @@ fn the_workloads_of_the_suite_go_on(part: usize) {
 /// directory for every prefix: none is of the open of a subtree
 /// through its host. A workload leaves this list when the writer is
 /// repaired, and the test fails until its line is taken out.
-const OWED: [(&str, usize, &str, &str); 8] = [
-    (
-        "expiration",
-        10,
-        "stored records",
-        "a flat drop: the record of the drop",
-    ),
-    (
-        "flat-drops",
-        15,
-        "stored records",
-        "a flat drop: the record of the drop",
-    ),
+const OWED: [(&str, usize, &str, &str); 2] = [
     (
         "partial-batches",
         5,
@@ -1672,30 +1696,6 @@ const OWED: [(&str, usize, &str, &str); 8] = [
         48,
         "cost, error",
         "a read through a snapshot: the engine hands a transaction of the writer",
-    ),
-    (
-        "flag-epochs",
-        59,
-        "cost",
-        "the charge of a sectional delete",
-    ),
-    (
-        "tree-deletes",
-        34,
-        "cost",
-        "the charge of the delete of a tree",
-    ),
-    (
-        "wide-sums",
-        85,
-        "cost",
-        "the charge of the delete of a tree",
-    ),
-    (
-        "wide-ranks",
-        103,
-        "cost",
-        "the charge of a delete from an indexed tree",
     ),
 ];
 

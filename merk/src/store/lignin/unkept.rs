@@ -325,6 +325,22 @@ impl<'s> LigninUnkept<'s> {
         }
     }
 
+    /// Applies `batch` as one operation of the transaction, with
+    /// nothing that a handle staged: the write of a caller that names
+    /// its subtrees by their prefixes alone and holds no value of a
+    /// node, as the engine above writes what no handle carries.
+    pub fn write(&self, batch: &Batch<'_>) -> Result<(), Error> {
+        let staged = Staged {
+            stamp: None,
+            kept: &|_, _| None,
+            made: &|_, _| false,
+            tight: false,
+        };
+        let pages = Pages(&self.base);
+        self.txn.apply(batch, &staged, &pages).map_err(fault)?;
+        Ok(())
+    }
+
     /// What a read shows of the node of `record`, whose value is read
     /// where `with_value` asks for it.
     fn stored(
