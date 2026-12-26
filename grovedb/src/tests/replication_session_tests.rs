@@ -3494,9 +3494,12 @@ mod tests {
     /// `ProvableCountProvableSumIndexedTree` — one primary plus three axis
     /// secondaries in one group. Runs with the default batch size AND with
     /// `subtrees_batch_size` of 1, which forces the group's secondaries
-    /// through the discovery-pacing parking path.
+    /// through the discovery-pacing parking path. The incremental runs have
+    /// fewer slots than the group has secondaries, so some stay parked.
     #[test]
     fn state_sync_pcpsit_three_axes_round_trip() {
+        use crate::replication::RestoreCommitMode;
+
         let grove_version = GroveVersion::latest();
         let source = make_test_grovedb(grove_version);
 
@@ -3531,17 +3534,27 @@ mod tests {
                 .expect("insert PCPSIT entry");
         }
 
-        for batch_size in [64usize, 1] {
-            let dest = run_sync_with_version(
+        let incremental = |max_subtrees_in_flight| RestoreCommitMode::Incremental {
+            budget_bytes: 1,
+            max_subtrees_in_flight,
+        };
+        for (batch_size, mode) in [
+            (64usize, RestoreCommitMode::Atomic),
+            (1, RestoreCommitMode::Atomic),
+            (64, incremental(1)),
+            (64, incremental(2)),
+        ] {
+            let dest = run_sync_with_version_and_mode(
                 &source,
                 grove_version,
                 batch_size,
                 None,
                 None,
                 CURRENT_STATE_SYNC_VERSION,
+                mode,
             )
             .unwrap_or_else(|e| {
-                panic!("sync of a 3-axis PCPSIT (batch {batch_size}) failed: {e:?}")
+                panic!("sync of a 3-axis PCPSIT (batch {batch_size}, {mode:?}) failed: {e:?}")
             });
             assert_eq!(
                 source.root_hash(None, grove_version).unwrap().unwrap(),

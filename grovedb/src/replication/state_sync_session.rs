@@ -1734,11 +1734,11 @@ impl<'db> MultiStateSyncSession<'db> {
         Ok(subtrees_metadata)
     }
 
-    /// The order in which discovered subtrees are put in flight: axis
-    /// secondaries of in-flight indexed groups first, then everything
-    /// else in its natural [`SubtreePrefix`] order.
+    /// Takes out the axis secondaries of in-flight indexed groups, which are
+    /// put in flight before everything else. The rest follows in its natural
+    /// [`SubtreePrefix`] order.
     ///
-    /// The first tier is load-bearing, and it also reaches back into
+    /// Taking them first is load-bearing, and it also reaches back into
     /// `pending_discovered_subtrees` for secondaries parked there,
     /// because a group's secondaries are routinely parked in the same
     /// round its primary's descendants are discovered.
