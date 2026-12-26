@@ -112,6 +112,11 @@ impl TreeNodeInner {
         self.kv.value.as_slice()
     }
 
+    /// Get the stored value hash of the key value struct
+    pub fn value_hash(&self) -> &CryptoHash {
+        self.kv.value_hash()
+    }
+
     /// Get the key as owned of the key value struct
     pub fn key_as_owned(self) -> Vec<u8> {
         self.kv.key

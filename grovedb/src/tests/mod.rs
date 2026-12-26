@@ -175,6 +175,7 @@ mod v1_proof_tests;
 mod validated_path_query_tests;
 mod verify_grovedb_aggregate_recompute_tests;
 mod verify_grovedb_indexed_tests;
+mod verify_grovedb_single_read_tests;
 mod verify_path_query_shape_tests;
 mod visualize_tests;
 

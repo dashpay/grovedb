@@ -202,9 +202,9 @@ pub use grovedb_element::{
 pub use grovedb_merk::calculate_max_tree_depth_from_count;
 #[cfg(feature = "minimal")]
 use grovedb_merk::element::{
-    costs::ElementCostExtensions, decode::ElementDecodeExtensions,
-    get::ElementFetchFromStorageExtensions, insert::ElementInsertToStorageExtensions,
-    reconstruct::ElementReconstructExtensions, tree_type::ElementTreeTypeExtensions, ElementExt,
+    costs::ElementCostExtensions, get::ElementFetchFromStorageExtensions,
+    insert::ElementInsertToStorageExtensions, reconstruct::ElementReconstructExtensions,
+    tree_type::ElementTreeTypeExtensions, ElementExt,
 };
 #[cfg(feature = "estimated_costs")]
 pub use grovedb_merk::estimated_costs::{
@@ -242,7 +242,7 @@ pub use grovedb_merk::tree_type::{MaybeTree, TreeType};
 use grovedb_merk::{
     self,
     merk::NodeType,
-    tree::{combine_hash, combine_hash_three, value_hash},
+    tree::{combine_hash, combine_hash_three, value_hash, TreeNode, TreeNodeInner},
     BatchEntry, CryptoHash, KVIterator, Merk,
 };
 #[cfg(feature = "minimal")]
@@ -2166,7 +2166,7 @@ impl GroveDb {
                 issues.insert(p, ([0u8; 32], [0u8; 32], len_slot));
                 continue;
             }
-            let p_elem = Element::raw_decode(&p_value, grove_version)?;
+            let (p_node, p_elem) = decode_raw_node_and_element(&p_value, grove_version)?;
             let (count, sum) = crate::operations::indexed_tree::entry_count_and_sum(
                 &p_elem,
                 crate::operations::indexed_tree::is_wide_indexed_primary(primary_merk.tree_type),
@@ -2188,13 +2188,8 @@ impl GroveDb {
             // node was reachable at all. The walk continues so the rest of
             // the relational report still lands.
             let target_value_hash = primary_merk
-                .get_value_hash(
-                    &p_key,
-                    true,
-                    Some(&Element::value_defined_cost_for_serialized_value),
-                    grove_version,
-                )
-                .unwrap()?;
+                .value_and_value_hash_from_raw_node(&p_key, &p_node, true)
+                .map(|(_, value_hash)| value_hash);
             if target_value_hash.is_none() {
                 let mut p = new_path.to_vec();
                 p.push(sentinel("primary_unreachable_node"));
@@ -2225,14 +2220,14 @@ impl GroveDb {
         // told (a row under a malformed key that does not decode either).
         let mut rows_contributed = Some(ElementsAggregate::default());
         while let Some((sec_key, sec_value)) = sec_iter.next_kv().unwrap() {
-            let sec_elem = Element::raw_decode(&sec_value, grove_version);
+            let sec_decoded = decode_raw_node_and_element(&sec_value, grove_version);
             // Every row counts towards the secondary's aggregate, a row under
             // a malformed key included, so the contribution is taken before
             // the key is looked at.
-            let row_contribution = sec_elem
+            let row_contribution = sec_decoded
                 .as_ref()
                 .ok()
-                .and_then(|row| row.get_feature_type(secondary_merk.tree_type).ok());
+                .and_then(|(_, row)| row.get_feature_type(secondary_merk.tree_type).ok());
             rows_contributed = match (rows_contributed, row_contribution) {
                 (Some(mut total), Some(contribution)) => {
                     total.add(contribution);
@@ -2247,7 +2242,7 @@ impl GroveDb {
                 issues.insert(p, ([0u8; 32], [0u8; 32], [0u8; 32]));
                 continue;
             }
-            let sec_elem = sec_elem?;
+            let (sec_node, sec_elem) = sec_decoded?;
             // The row's COMMITTED value hash: for a canonical combined
             // reference this is `combine_hash(H(ref bytes), target hash)`, so
             // it is what proves the row still binds the primary entry's
@@ -2256,13 +2251,8 @@ impl GroveDb {
             // Same as the primary side: an unlinked row is corruption with its
             // own name, not a silent skip.
             let stored_value_hash = secondary_merk
-                .get_value_hash(
-                    &sec_key,
-                    true,
-                    Some(&Element::value_defined_cost_for_serialized_value),
-                    grove_version,
-                )
-                .unwrap()?;
+                .value_and_value_hash_from_raw_node(&sec_key, &sec_node, true)
+                .map(|(_, value_hash)| value_hash);
             if stored_value_hash.is_none() {
                 let mut p = new_path.to_vec();
                 p.push(sentinel("secondary_unreachable_node"));
@@ -2646,13 +2636,13 @@ impl GroveDb {
             // Look through NonCounted: verification dispatches on inner type.
             // The on-disk value bytes are still the wrapper bytes, so the
             // hash checks below operate on those.
-            let element = decode_element_adding_its_contribution(
+            let (node, element) = decode_node_and_element_adding_contribution(
                 &element_value,
                 merk.tree_type,
                 &mut contributed,
                 grove_version,
-            )?
-            .into_underlying();
+            )?;
+            let element = element.into_underlying();
             match element {
                 // CountIndexedTree / ProvableCountIndexedTree integrity:
                 // open both child Merks, read their root hashes, and
@@ -2665,19 +2655,14 @@ impl GroveDb {
                 // here.
                 Element::ProvableCountIndexedTree(..) => {
                     let (kv_value, element_value_hash) = merk
-                        .get_value_and_value_hash(
-                            &key,
-                            allow_cache,
-                            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                            grove_version,
-                        )
-                        .unwrap()
-                        .map_err(MerkError)?
-                        .ok_or(Error::CorruptedData(format!(
-                            "expected merk to contain value at key {} for {}",
-                            hex_to_ascii(&key),
-                            element.type_str()
-                        )))?;
+                        .value_and_value_hash_from_raw_node(&key, &node, allow_cache)
+                        .ok_or_else(|| {
+                            Error::CorruptedData(format!(
+                                "expected merk to contain value at key {} for {}",
+                                hex_to_ascii(&key),
+                                element.type_str()
+                            ))
+                        })?;
                     let new_path = path.derive_owned_with_child(key);
                     let new_path_ref = SubtreePath::from(&new_path);
 
@@ -2772,19 +2757,14 @@ impl GroveDb {
                 | Element::DenseAppendOnlyFixedSizeTree(..)
                 | Element::PrivateDocumentStore(..) => {
                     let (kv_value, element_value_hash) = merk
-                        .get_value_and_value_hash(
-                            &key,
-                            allow_cache,
-                            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                            grove_version,
-                        )
-                        .unwrap()
-                        .map_err(MerkError)?
-                        .ok_or(Error::CorruptedData(format!(
-                            "expected merk to contain value at key {} for {}",
-                            hex_to_ascii(&key),
-                            element.type_str()
-                        )))?;
+                        .value_and_value_hash_from_raw_node(&key, &node, allow_cache)
+                        .ok_or_else(|| {
+                            Error::CorruptedData(format!(
+                                "expected merk to contain value at key {} for {}",
+                                hex_to_ascii(&key),
+                                element.type_str()
+                            ))
+                        })?;
                     let new_path = path.derive_owned_with_child(key);
                     let new_path_ref = SubtreePath::from(&new_path);
 
@@ -2994,19 +2974,14 @@ impl GroveDb {
                 }
                 Element::Item(..) | Element::SumItem(..) | Element::ItemWithSumItem(..) => {
                     let (kv_value, element_value_hash) = merk
-                        .get_value_and_value_hash(
-                            &key,
-                            allow_cache,
-                            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                            grove_version,
-                        )
-                        .unwrap()
-                        .map_err(MerkError)?
-                        .ok_or(Error::CorruptedData(format!(
-                            "expected merk to contain value at key {} for {}",
-                            hex_to_ascii(&key),
-                            element.type_str()
-                        )))?;
+                        .value_and_value_hash_from_raw_node(&key, &node, allow_cache)
+                        .ok_or_else(|| {
+                            Error::CorruptedData(format!(
+                                "expected merk to contain value at key {} for {}",
+                                hex_to_ascii(&key),
+                                element.type_str()
+                            ))
+                        })?;
                     let actual_value_hash = value_hash(&kv_value).unwrap();
                     if actual_value_hash != element_value_hash {
                         issues.insert(
@@ -3022,19 +2997,14 @@ impl GroveDb {
                     // serialization with the referrer list emptied,
                     // recomputable from the stored bytes.
                     let (_, element_value_hash) = merk
-                        .get_value_and_value_hash(
-                            &key,
-                            allow_cache,
-                            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                            grove_version,
-                        )
-                        .unwrap()
-                        .map_err(MerkError)?
-                        .ok_or(Error::CorruptedData(format!(
-                            "expected merk to contain value at key {} for {}",
-                            hex_to_ascii(&key),
-                            element.type_str()
-                        )))?;
+                        .value_and_value_hash_from_raw_node(&key, &node, allow_cache)
+                        .ok_or_else(|| {
+                            Error::CorruptedData(format!(
+                                "expected merk to contain value at key {} for {}",
+                                hex_to_ascii(&key),
+                                element.type_str()
+                            ))
+                        })?;
                     let actual_value_hash = element.logical_value_hash(grove_version).unwrap()?;
                     if actual_value_hash != element_value_hash {
                         issues.insert(
@@ -3075,18 +3045,13 @@ impl GroveDb {
 
                     // Merk we're checking:
                     let (kv_value, element_value_hash) = merk
-                        .get_value_and_value_hash(
-                            &key,
-                            allow_cache,
-                            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                            grove_version,
-                        )
-                        .unwrap()
-                        .map_err(MerkError)?
-                        .ok_or(Error::CorruptedData(format!(
-                            "expected merk to contain value at key {} for reference",
-                            hex_to_ascii(&key)
-                        )))?;
+                        .value_and_value_hash_from_raw_node(&key, &node, allow_cache)
+                        .ok_or_else(|| {
+                            Error::CorruptedData(format!(
+                                "expected merk to contain value at key {} for reference",
+                                hex_to_ascii(&key)
+                            ))
+                        })?;
 
                     // A bidirectional reference commits to its bytes with
                     // the referrer list emptied and to the resolved end
@@ -3170,19 +3135,14 @@ impl GroveDb {
                 // recurse into the primary.
                 Element::ProvableSumIndexedTree(..) | Element::ProvableBigSumIndexedTree(..) => {
                     let (kv_value, element_value_hash) = merk
-                        .get_value_and_value_hash(
-                            &key,
-                            allow_cache,
-                            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                            grove_version,
-                        )
-                        .unwrap()
-                        .map_err(MerkError)?
-                        .ok_or(Error::CorruptedData(format!(
-                            "expected merk to contain value at key {} for {}",
-                            hex_to_ascii(&key),
-                            element.type_str()
-                        )))?;
+                        .value_and_value_hash_from_raw_node(&key, &node, allow_cache)
+                        .ok_or_else(|| {
+                            Error::CorruptedData(format!(
+                                "expected merk to contain value at key {} for {}",
+                                hex_to_ascii(&key),
+                                element.type_str()
+                            ))
+                        })?;
                     let new_path = path.derive_owned_with_child(key);
                     let new_path_ref = SubtreePath::from(&new_path);
 
@@ -3271,19 +3231,14 @@ impl GroveDb {
                 Element::ProvableCountProvableSumIndexedTree(..)
                 | Element::ProvableCountProvableBigSumIndexedTree(..) => {
                     let (kv_value, element_value_hash) = merk
-                        .get_value_and_value_hash(
-                            &key,
-                            allow_cache,
-                            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                            grove_version,
-                        )
-                        .unwrap()
-                        .map_err(MerkError)?
-                        .ok_or(Error::CorruptedData(format!(
-                            "expected merk to contain value at key {} for {}",
-                            hex_to_ascii(&key),
-                            element.type_str()
-                        )))?;
+                        .value_and_value_hash_from_raw_node(&key, &node, allow_cache)
+                        .ok_or_else(|| {
+                            Error::CorruptedData(format!(
+                                "expected merk to contain value at key {} for {}",
+                                hex_to_ascii(&key),
+                                element.type_str()
+                            ))
+                        })?;
                     let new_path = path.derive_owned_with_child(key);
                     let new_path_ref = SubtreePath::from(&new_path);
 
@@ -3981,23 +3936,27 @@ fn elements_aggregate_labels(
     }
 }
 
-/// Decode one stored element of a Merk of `tree_type` and add what it
-/// contributes to that Merk's aggregate to `contributed`.
-///
-/// The contribution comes from the element as stored: the `NonCounted` /
-/// `NotSummed` / `NotCountedOrSummed` wrappers decide it, so it is taken
-/// before the caller looks through them. `get_feature_type` is the rule every
-/// write uses to derive a node's own aggregate from its element.
 #[cfg(feature = "minimal")]
-fn decode_element_adding_its_contribution(
+fn decode_raw_node_and_element(
+    value: &[u8],
+    grove_version: &GroveVersion,
+) -> Result<(TreeNodeInner, Element), Error> {
+    let node = TreeNode::decode_raw_for_read(value)
+        .map_err(|e| grovedb_merk::Error::CorruptedData(e.to_string()))?;
+    let element = Element::deserialize(node.value_as_slice(), grove_version)?;
+    Ok((node, element))
+}
+
+#[cfg(feature = "minimal")]
+fn decode_node_and_element_adding_contribution(
     value: &[u8],
     tree_type: TreeType,
     contributed: &mut ElementsAggregate,
     grove_version: &GroveVersion,
-) -> Result<Element, Error> {
-    let element = Element::raw_decode(value, grove_version)?;
+) -> Result<(TreeNodeInner, Element), Error> {
+    let (node, element) = decode_raw_node_and_element(value, grove_version)?;
     contributed.add(element.get_feature_type(tree_type).map_err(MerkError)?);
-    Ok(element)
+    Ok((node, element))
 }
 
 /// Check what an indexed tree's parent holds for it against the tree's
