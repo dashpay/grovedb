@@ -1,0 +1,1160 @@
+//! The maker of one group: each page that the group changed is made once,
+//! from its last image and the entries of the group.
+//!
+//! [`lay_out`] reads the epoch below and the group, and decides where
+//! every record lies: it holds no pin when it returns. [`Layout::write`]
+//! takes numbers and places from the store and makes the images.
+//! [`Made::name_top`] then names the pages of the top through the new
+//! images and the pages that stay.
+//!
+//! # How the layout is restored
+//!
+//! A new record goes into the page of the record that names it. A page
+//! that then holds too much gives a subtree to the fullest page near it
+//! that takes it, and where none does, to a new page. A page that lost a
+//! record and is under half goes into a page near it. Only what hangs
+//! from a record at hand is moved: a subtree whose top is named by a
+//! record of the same page, or by a record that the group changed, or
+//! that the group changed itself, or that a root of the group names.
+
+use std::collections::{HashMap, HashSet};
+
+use lignin_format::v2::{
+    spine::{
+        self, Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpinePage, Value, ValueKind,
+    },
+    Error as FormatError, Generation, Hash, Identity, Image, NodePlace, PageNumber, Slot,
+    SpineBuilder,
+};
+use lignin_store::v2::{Pages, Places, WriteBack, TOP_LEVELS};
+
+use super::{
+    error::{GroupFault, MakeError},
+    group::{Change, Group, HostingBy, LinkBy, Named, RecordBy, RootKind, ValueBy},
+};
+
+/// The bytes of a slot in a page's directory.
+const SLOT_ENTRY: usize = 2;
+/// What a record is shorter by for each record it names in its own page.
+const NEAR: usize = NodePlace::ENCODED_LEN - Slot::ENCODED_LEN;
+/// The bytes that the records of a page and their slots may take.
+const CAP: usize = spine::ROOM;
+
+/// The node that a link or a hosted root names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum To {
+    /// The record at this place of the epoch below.
+    Page(NodePlace),
+    /// A node that has no record in the epoch below.
+    New(Identity),
+}
+
+#[derive(Debug, Clone)]
+struct Lk {
+    to: To,
+    key_len: u8,
+    heights: Heights,
+    hash: Hash,
+    aggregate: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct Mk {
+    tree_type: u8,
+    generation: Generation,
+    unlinked: bool,
+    own_value_pages: bool,
+    root: Option<To>,
+}
+
+#[derive(Debug, Clone)]
+enum Host {
+    Nothing,
+    Under,
+    Merks(Vec<Mk>),
+}
+
+#[derive(Debug, Clone)]
+enum Val {
+    Inline(Vec<u8>),
+    Outside {
+        page: PageNumber,
+        len: u32,
+        kind: ValueKind,
+    },
+}
+
+/// One record in memory: a record of a page that was read, or one that
+/// the group made.
+#[derive(Debug)]
+struct Rec {
+    identity: Identity,
+    key: Vec<u8>,
+    left: Option<Lk>,
+    right: Option<Lk>,
+    feature: Vec<u8>,
+    value_hash: Option<Hash>,
+    hosting: Host,
+    value: Val,
+    /// Where the record lay in the epoch below.
+    was: Option<NodePlace>,
+    /// The page it lies in, by its index here, and its slot once it has
+    /// one.
+    page: usize,
+    slot: Option<Slot>,
+    /// The record that names it, where that one is in memory.
+    above: Option<usize>,
+    /// A root of the group names it.
+    rooted: bool,
+    /// The group changed it or made it.
+    at_hand: bool,
+    /// It is in no page any more.
+    gone: bool,
+    /// The bytes of the record with everything it names in other pages.
+    alone: usize,
+}
+
+impl Rec {
+    fn names(&self) -> impl Iterator<Item = To> + '_ {
+        let links = (self.left.iter().chain(&self.right)).map(|link| link.to);
+        let roots = match &self.hosting {
+            Host::Merks(merks) => merks.as_slice(),
+            _ => &[],
+        };
+        links.chain(roots.iter().filter_map(|merk| merk.root))
+    }
+
+    /// The record as a page takes it, with the place of each record it
+    /// names by `place`.
+    fn node<'a>(
+        &'a self,
+        place: &dyn Fn(To) -> NodePlace,
+        merks: &'a mut Vec<HostedMerk>,
+    ) -> Node<'a> {
+        let link = |link: &'a Option<Lk>| {
+            link.as_ref().map(|link| Link {
+                child: place(link.to),
+                heights: link.heights,
+                key_len: link.key_len,
+                hash: &link.hash,
+                aggregate: &link.aggregate,
+            })
+        };
+        merks.clear();
+        let hosting = match &self.hosting {
+            Host::Nothing => Hosting::Nothing,
+            Host::Under => Hosting::Under,
+            Host::Merks(hosted) => {
+                merks.extend(hosted.iter().map(|merk| HostedMerk {
+                    tree_type: merk.tree_type,
+                    generation: merk.generation,
+                    root: merk.root.map(place),
+                    unlinked: merk.unlinked,
+                    own_value_pages: merk.own_value_pages,
+                }));
+                let merks: &'a [HostedMerk] = merks;
+                HostedMerks::new(merks).map_or(Hosting::Nothing, Hosting::Merks)
+            }
+        };
+        Node {
+            identity: self.identity,
+            key: &self.key,
+            left: link(&self.left),
+            right: link(&self.right),
+            feature: &self.feature,
+            value_hash: self.value_hash.as_ref(),
+            hosting,
+            value: match &self.value {
+                Val::Inline(bytes) => Value::Inline(bytes),
+                Val::Outside { page, len, kind } => Value::Outside {
+                    page: *page,
+                    len: *len,
+                    kind: *kind,
+                },
+            },
+        }
+    }
+
+    /// Works out [`Rec::alone`].
+    fn measure(&mut self) -> Result<(), MakeError> {
+        let own = PageNumber::MIN;
+        let away = PageNumber::new(2).ok_or(MakeError::Broken("no second page number"))?;
+        let elsewhere = NodePlace::new(away, Slot::MIN);
+        let mut merks = Vec::new();
+        let node = self.node(&|_| elsewhere, &mut merks);
+        self.alone = (node.encoded_len(own)).map_err(FormatError::Page)?;
+        Ok(())
+    }
+}
+
+/// One page in memory.
+#[derive(Debug, Default)]
+struct Pg {
+    /// Its number in the epoch below, or `None` for a new page.
+    number: Option<PageNumber>,
+    recs: Vec<usize>,
+    /// It is made again.
+    dirty: bool,
+    /// It lost a record.
+    lost: bool,
+}
+
+/// What a layout counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MakeReport {
+    /// The spine pages that were read.
+    pub read: u64,
+    /// The spine pages that are made.
+    pub made: u64,
+    /// Of them, the new ones.
+    pub new: u64,
+    /// The spine pages that are given up.
+    pub given_up: u64,
+    /// The subtrees that went to a page near them, the subtrees that went
+    /// to a new page, and the pages that were joined to one near them.
+    pub shared: u64,
+    /// See [`Self::shared`].
+    pub split: u64,
+    /// See [`Self::shared`].
+    pub joined: u64,
+    /// The records that were given another place than they had.
+    pub moved: u64,
+}
+
+/// Where every record of the pages that a group changed lies: what
+/// [`lay_out`] decided.
+#[derive(Debug)]
+pub struct Layout {
+    recs: Vec<Rec>,
+    pages: Vec<Pg>,
+    /// The records that were read, by their place in the epoch below.
+    by_place: HashMap<NodePlace, usize>,
+    /// The records that the group made, by their identity.
+    fresh: HashMap<Identity, usize>,
+    /// The pages that were read, by their number.
+    by_number: HashMap<PageNumber, usize>,
+    /// The roots of the group, as it named them: what names each, and its
+    /// record.
+    roots: Vec<(RootKind, Option<To>)>,
+    covers: lignin_format::CommitVersion,
+    counter: lignin_format::v2::Counter,
+    report: MakeReport,
+}
+
+fn hash_of(hash: &Hash) -> Hash {
+    *hash
+}
+
+impl Layout {
+    fn rec_of(&self, to: To) -> Option<usize> {
+        match to {
+            To::Page(place) => self.by_place.get(&place).copied(),
+            To::New(identity) => self.fresh.get(&identity).copied(),
+        }
+    }
+
+    /// Reads the page `number`, if it was not read, and gives its index.
+    fn load<P: Pages>(&mut self, pages: &P, number: PageNumber) -> Result<usize, MakeError> {
+        if let Some(&index) = self.by_number.get(&number) {
+            return Ok(index);
+        }
+        let index = self.pages.len();
+        let mut held = Pg {
+            number: Some(number),
+            ..Pg::default()
+        };
+        let image = pages.page(number)?;
+        let page = SpinePage::from_opened(&image)?;
+        for found in page.nodes() {
+            let (slot, node) = found?;
+            let link = |link: Option<Link<'_>>| {
+                link.map(|link| Lk {
+                    to: To::Page(link.child),
+                    key_len: link.key_len,
+                    heights: link.heights,
+                    hash: hash_of(link.hash),
+                    aggregate: link.aggregate.to_vec(),
+                })
+            };
+            let place = NodePlace::new(number, slot);
+            let mut rec = Rec {
+                identity: node.identity,
+                key: node.key.to_vec(),
+                left: link(node.left),
+                right: link(node.right),
+                feature: node.feature.to_vec(),
+                value_hash: node.value_hash.copied(),
+                hosting: match node.hosting {
+                    Hosting::Nothing => Host::Nothing,
+                    Hosting::Under => Host::Under,
+                    Hosting::Merks(merks) => Host::Merks(
+                        (merks.iter())
+                            .map(|merk| Mk {
+                                tree_type: merk.tree_type,
+                                generation: merk.generation,
+                                unlinked: merk.unlinked,
+                                own_value_pages: merk.own_value_pages,
+                                root: merk.root.map(To::Page),
+                            })
+                            .collect(),
+                    ),
+                },
+                value: match node.value {
+                    Value::Inline(bytes) => Val::Inline(bytes.to_vec()),
+                    Value::Outside { page, len, kind } => Val::Outside { page, len, kind },
+                },
+                was: Some(place),
+                page: index,
+                slot: Some(slot),
+                above: None,
+                rooted: false,
+                at_hand: false,
+                gone: false,
+                alone: 0,
+            };
+            rec.measure()?;
+            held.recs.push(self.recs.len());
+            self.by_place.insert(place, self.recs.len());
+            self.recs.push(rec);
+        }
+        drop(image);
+        self.by_number.insert(number, index);
+        self.pages.push(held);
+        self.report.read += 1;
+        // The records that name one another across this page and those
+        // read before it.
+        self.name_above();
+        Ok(index)
+    }
+
+    /// Says of every record in memory which record in memory names it.
+    fn name_above(&mut self) {
+        for index in 0..self.recs.len() {
+            if self.recs[index].gone {
+                continue;
+            }
+            let named: Vec<To> = self.recs[index].names().collect();
+            for to in named {
+                if let Some(below) = self.rec_of(to) {
+                    self.recs[below].above = Some(index);
+                }
+            }
+        }
+    }
+
+    /// The record of the node `named` that the epoch below has, read with
+    /// its page.
+    fn find<P: Pages>(&mut self, pages: &P, named: Named) -> Result<Option<usize>, MakeError> {
+        let Some(place) = named.at else {
+            return Ok(None);
+        };
+        self.load(pages, place.page())?;
+        let fault = GroupFault::NoRecord {
+            identity: named.identity,
+            place,
+        };
+        let index = (self.by_place.get(&place).copied()).ok_or(fault)?;
+        if self.recs[index].identity != named.identity {
+            return Err(fault.into());
+        }
+        Ok(Some(index))
+    }
+
+    /// The bytes the record takes in the page it lies in, with its slot.
+    fn size(&self, index: usize) -> usize {
+        let rec = &self.recs[index];
+        let near = (rec.names())
+            .filter(|&to| {
+                self.rec_of(to).is_some_and(|other| {
+                    !self.recs[other].gone && self.recs[other].page == rec.page
+                })
+            })
+            .count();
+        rec.alone + SLOT_ENTRY - NEAR * near
+    }
+
+    /// The bytes that the records of a page take with its directory: a
+    /// slot for each record, and for each slot below the highest that a
+    /// record of the page keeps.
+    fn used(&self, page: usize) -> usize {
+        let held = &self.pages[page];
+        let records: usize = held.recs.iter().map(|&index| self.size(index)).sum();
+        let kept = (held.recs.iter())
+            .filter_map(|&index| self.recs[index].slot)
+            .map(|slot| slot.index() + 1)
+            .max()
+            .unwrap_or(0);
+        records + SLOT_ENTRY * kept.saturating_sub(held.recs.len())
+    }
+
+    fn over(&self, page: usize) -> bool {
+        self.used(page) > CAP || self.pages[page].recs.len() > Slot::PER_PAGE
+    }
+
+    /// Whether `page` holds `bytes` and `count` records more with no more
+    /// than `within` used.
+    fn takes(&self, page: usize, bytes: usize, count: usize, within: usize) -> bool {
+        self.used(page) + bytes <= within && self.pages[page].recs.len() + count <= Slot::PER_PAGE
+    }
+
+    /// Puts the record into `page`.
+    fn put(&mut self, page: usize, index: usize) {
+        self.recs[index].page = page;
+        self.recs[index].slot = None;
+        self.pages[page].recs.push(index);
+        self.pages[page].dirty = true;
+    }
+
+    /// Takes the record out of its page.
+    fn take(&mut self, index: usize) {
+        let page = self.recs[index].page;
+        let held = &mut self.pages[page];
+        held.recs.retain(|&other| other != index);
+        held.dirty = true;
+        held.lost = true;
+    }
+
+    /// The record's page is made again.
+    fn touch(&mut self, index: usize) {
+        let page = self.recs[index].page;
+        self.pages[page].dirty = true;
+    }
+
+    /// The records of `page` at and under `top` that the page holds, and
+    /// the bytes they take there.
+    fn in_page(&self, top: usize, page: usize, members: &mut Vec<usize>) -> usize {
+        members.push(top);
+        let mut bytes = self.size(top);
+        let named: Vec<To> = self.recs[top].names().collect();
+        for to in named {
+            if let Some(below) = self.rec_of(to) {
+                let other = &self.recs[below];
+                if !other.gone && other.page == page && !members.contains(&below) {
+                    bytes += self.in_page(below, page, members);
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Whether the subtree under `top` may leave its page: the record
+    /// that names it is at hand. A record that is named by none in memory
+    /// stays, whatever the group says of it: nothing could be told where
+    /// it went.
+    fn movable(&self, top: usize) -> bool {
+        let rec = &self.recs[top];
+        if rec.rooted {
+            return true;
+        }
+        let Some(above) = rec.above.filter(|&above| !self.recs[above].gone) else {
+            return false;
+        };
+        let above = &self.recs[above];
+        rec.at_hand || above.page == rec.page || above.at_hand
+    }
+
+    /// The numbers of the pages that the subtree under `top`, whose
+    /// records in its page are `members`, may go to and stay beside its
+    /// relatives: the page of the record that names it, the pages of the
+    /// records that its own name, and the pages that hold what the
+    /// records of that first page name.
+    fn near(&self, top: usize, members: &[usize]) -> Vec<Result<usize, PageNumber>> {
+        let own = self.recs[top].page;
+        let mut near: Vec<Result<usize, PageNumber>> = Vec::new();
+        let add = |to: To, near: &mut Vec<Result<usize, PageNumber>>| {
+            let page = match (self.rec_of(to), to) {
+                (Some(other), _) if !self.recs[other].gone => Ok(self.recs[other].page),
+                (_, To::Page(place)) => Err(place.page()),
+                _ => return,
+            };
+            let page = match page {
+                Err(number) => self.by_number.get(&number).copied().ok_or(number),
+                read => read,
+            };
+            if page != Ok(own) && !near.contains(&page) {
+                near.push(page);
+            }
+        };
+        for &member in members {
+            for to in self.recs[member].names() {
+                add(to, &mut near);
+            }
+        }
+        if let Some(above) = self.recs[top].above.filter(|&above| !self.recs[above].gone) {
+            let upper = self.recs[above].page;
+            if upper != own && !near.contains(&Ok(upper)) {
+                near.push(Ok(upper));
+            }
+            for &beside in &self.pages[upper].recs {
+                for to in self.recs[beside].names() {
+                    add(to, &mut near);
+                }
+            }
+        }
+        near
+    }
+
+    /// Reads the pages of `near` that were not read, and gives the index
+    /// of each.
+    fn read_near<P: Pages>(
+        &mut self,
+        pages: &P,
+        near: Vec<Result<usize, PageNumber>>,
+    ) -> Result<Vec<usize>, MakeError> {
+        let mut read = Vec::with_capacity(near.len());
+        for page in near {
+            let index = match page {
+                Ok(index) => index,
+                Err(number) => self.load(pages, number)?,
+            };
+            if !read.contains(&index) {
+                read.push(index);
+            }
+        }
+        Ok(read)
+    }
+
+    /// Puts the records of `page` at and under `top` into `to`.
+    fn move_subtree(&mut self, top: usize, page: usize, to: usize) {
+        let mut members = Vec::new();
+        self.in_page(top, page, &mut members);
+        for &member in &members {
+            self.take(member);
+            self.put(to, member);
+        }
+        if let Some(above) = self.recs[top].above {
+            self.touch(above);
+        }
+    }
+
+    /// Takes a subtree out of a page that holds too much: the smallest
+    /// that makes the room goes to the fullest page near it that takes
+    /// it, and where there is none, the one nearest to half of the page
+    /// goes to a new page.
+    fn split<P: Pages>(&mut self, pages: &P, page: usize) -> Result<(), MakeError> {
+        let count = self.pages[page].recs.len();
+        let used = self.used(page);
+        let (target, excess) = (used / 2, used.saturating_sub(CAP));
+        let mut subtrees: Vec<(usize, usize, usize)> = Vec::new();
+        let mut members = Vec::new();
+        for top in self.pages[page].recs.clone() {
+            members.clear();
+            let bytes = self.in_page(top, page, &mut members);
+            if members.len() < count && self.movable(top) {
+                subtrees.push((bytes, members.len(), top));
+            }
+        }
+        if subtrees.is_empty() {
+            return Err(MakeError::Broken(
+                "a page holds too much and nothing of it may leave",
+            ));
+        }
+        subtrees.sort_unstable();
+        for &(bytes, records, top) in &subtrees {
+            if bytes < excess {
+                continue;
+            }
+            members.clear();
+            self.in_page(top, page, &mut members);
+            let near = self.near(top, &members);
+            let near = self.read_near(pages, near)?;
+            let fullest = (near.into_iter())
+                .filter(|&to| self.takes(to, bytes, records, CAP))
+                .max_by_key(|&to| (self.used(to), std::cmp::Reverse(to)));
+            if let Some(to) = fullest {
+                self.move_subtree(top, page, to);
+                self.report.shared += 1;
+                return Ok(());
+            }
+        }
+        let nearest =
+            (subtrees.iter()).min_by_key(|(bytes, _, top)| (bytes.abs_diff(target), *top));
+        let &(_, _, top) = nearest.ok_or(MakeError::Broken("no subtree of a page"))?;
+        let to = self.pages.len();
+        self.pages.push(Pg::default());
+        self.move_subtree(top, page, to);
+        self.report.split += 1;
+        Ok(())
+    }
+
+    /// Puts the records of a page that lost one and is under half into
+    /// the fullest page near one of its subtrees that takes them and is
+    /// then no more than nineteen twentieths full, where every record of
+    /// the page that no record of the page names may leave it.
+    fn join<P: Pages>(&mut self, pages: &P, page: usize) -> Result<(), MakeError> {
+        let held = &self.pages[page];
+        let bytes = self.used(page);
+        if held.recs.is_empty() || bytes * 2 >= CAP {
+            return Ok(());
+        }
+        let tops: Vec<usize> = (held.recs.iter().copied())
+            .filter(|&index| {
+                !(self.recs[index].above)
+                    .is_some_and(|above| !self.recs[above].gone && self.recs[above].page == page)
+            })
+            .collect();
+        if !tops.iter().all(|&top| self.movable(top)) {
+            return Ok(());
+        }
+        let count = held.recs.len();
+        let within = CAP * 19 / 20;
+        let mut chosen: Option<(usize, usize)> = None;
+        let mut members = Vec::new();
+        for &top in &tops {
+            members.clear();
+            self.in_page(top, page, &mut members);
+            let near = self.near(top, &members);
+            for to in self.read_near(pages, near)? {
+                let there = self.used(to);
+                let better = chosen.is_none_or(|(most, at)| {
+                    (there, std::cmp::Reverse(to)) > (most, std::cmp::Reverse(at))
+                });
+                if self.takes(to, bytes, count, within) && better {
+                    chosen = Some((there, to));
+                }
+            }
+        }
+        let Some((_, to)) = chosen else {
+            return Ok(());
+        };
+        for top in tops {
+            self.move_subtree(top, page, to);
+        }
+        self.report.joined += 1;
+        Ok(())
+    }
+
+    /// Restores the layout: pages that hold too much give, pages that
+    /// lost a record and hold little are joined.
+    fn settle<P: Pages>(&mut self, pages: &P) -> Result<(), MakeError> {
+        loop {
+            let over = (0..self.pages.len()).find(|&page| self.over(page));
+            if let Some(page) = over {
+                self.split(pages, page)?;
+                continue;
+            }
+            let sparse = (0..self.pages.len()).find(|&page| self.pages[page].lost);
+            let Some(page) = sparse else {
+                return Ok(());
+            };
+            self.pages[page].lost = false;
+            self.join(pages, page)?;
+        }
+    }
+}
+
+fn link_of(link: &LinkBy<'_>) -> Lk {
+    Lk {
+        to: match link.child.at {
+            Some(place) => To::Page(place),
+            None => To::New(link.child.identity),
+        },
+        key_len: link.key_len,
+        heights: link.heights,
+        hash: *link.hash,
+        aggregate: link.aggregate.to_vec(),
+    }
+}
+
+fn to_of(named: Named) -> To {
+    match named.at {
+        Some(place) => To::Page(place),
+        None => To::New(named.identity),
+    }
+}
+
+/// What a walk from the roots still has to visit: a node, and the record
+/// that names it.
+struct Visit {
+    named: Named,
+    from: Option<usize>,
+}
+
+/// Decides where every record lies after the group `group` over the
+/// pages `pages` of the epoch below it.
+///
+/// The group is held to its rules (`maker::group`, G1 to G4), and what
+/// breaks one is refused by its name ([`GroupFault`]).
+pub fn lay_out<P: Pages, G: Group>(pages: &P, group: &G) -> Result<Layout, MakeError> {
+    let mut layout = Layout {
+        recs: Vec::new(),
+        pages: Vec::new(),
+        by_place: HashMap::new(),
+        fresh: HashMap::new(),
+        by_number: HashMap::new(),
+        roots: Vec::new(),
+        covers: group.covers(),
+        counter: group.counter(),
+        report: MakeReport::default(),
+    };
+    // The entries by the place of their record, for the links of an
+    // entry that states hashes alone.
+    let mut at_place: HashMap<NodePlace, Identity> = HashMap::new();
+    let mut last: Option<Identity> = None;
+    let mut entries = 0usize;
+    for entry in group.entries() {
+        if last.is_some_and(|last| last >= entry.identity) {
+            return Err(GroupFault::Order.into());
+        }
+        last = Some(entry.identity);
+        entries += 1;
+        if let Some(place) = entry.at {
+            at_place.insert(place, entry.identity);
+        }
+    }
+    let mut reached: HashSet<Identity> = HashSet::new();
+    let mut waiting: Vec<Visit> = Vec::new();
+    for root in group.roots() {
+        layout.roots.push((root.kind, root.root.map(to_of)));
+        if let Some(named) = root.root {
+            waiting.push(Visit { named, from: None });
+        }
+    }
+    waiting.reverse();
+    while let Some(Visit { named, from }) = waiting.pop() {
+        let identity = named.identity;
+        let Some(entry) = group.entry(identity) else {
+            // A node the group did not change: it stays where it is.
+            if named.at.is_none() {
+                return Err(GroupFault::NoEntry { identity }.into());
+            }
+            if from.is_none()
+                && let Some(index) = layout.find(pages, named)?
+            {
+                layout.recs[index].rooted = true;
+            }
+            continue;
+        };
+        if entry.at != named.at {
+            return Err(GroupFault::Place { identity }.into());
+        }
+        if !reached.insert(identity) {
+            return Err(GroupFault::ReachedTwice { identity }.into());
+        }
+        let found = layout.find(pages, named)?;
+        let index = match (entry.change, found) {
+            (Change::Removed, _) => return Err(GroupFault::Removed { identity }.into()),
+            (Change::Hashes { .. }, None) => {
+                return Err(GroupFault::NothingKept { identity }.into())
+            }
+            (
+                Change::Hashes {
+                    left,
+                    right,
+                    value_hash,
+                },
+                Some(index),
+            ) => {
+                let rec = &mut layout.recs[index];
+                for (link, hash) in [(&mut rec.left, left), (&mut rec.right, right)] {
+                    match (link, hash) {
+                        (Some(link), Some(hash)) => link.hash = *hash,
+                        (None, Some(_)) => return Err(GroupFault::NoLink { identity }.into()),
+                        _ => {}
+                    }
+                }
+                if let Some(hash) = value_hash {
+                    rec.value_hash = Some(*hash);
+                }
+                index
+            }
+            (Change::Record(record), found) => layout.state(identity, &record, found, from)?,
+        };
+        layout.recs[index].at_hand = true;
+        layout.recs[index].rooted = from.is_none();
+        layout.recs[index].measure()?;
+        layout.touch(index);
+        // Its children and the roots it hosts, where the group changed
+        // them.
+        let named: Vec<To> = layout.recs[index].names().collect();
+        for to in named.into_iter().rev() {
+            let below = match to {
+                To::New(identity) => Named { identity, at: None },
+                To::Page(place) => match at_place.get(&place) {
+                    Some(&identity) => Named {
+                        identity,
+                        at: Some(place),
+                    },
+                    None => continue,
+                },
+            };
+            waiting.push(Visit {
+                named: below,
+                from: Some(index),
+            });
+        }
+    }
+    // What the group removed leaves its page, and every other entry was
+    // reached.
+    for entry in group.entries() {
+        let identity = entry.identity;
+        match entry.change {
+            Change::Removed if reached.contains(&identity) => {
+                return Err(GroupFault::Removed { identity }.into())
+            }
+            Change::Removed => {
+                let named = Named {
+                    identity,
+                    at: entry.at,
+                };
+                if let Some(index) = layout.find(pages, named)? {
+                    layout.take(index);
+                    layout.recs[index].gone = true;
+                }
+            }
+            _ if !reached.contains(&identity) => {
+                return Err(GroupFault::Unreached { identity }.into())
+            }
+            _ => {}
+        }
+    }
+    let _ = entries;
+    layout.name_above();
+    layout.settle(pages)?;
+    Ok(layout)
+}
+
+impl Layout {
+    /// Takes the record that an entry states: over the record `found` of
+    /// the epoch below, or as a new record in the page of the record
+    /// `from` that names it.
+    fn state(
+        &mut self,
+        identity: Identity,
+        record: &RecordBy<'_>,
+        found: Option<usize>,
+        from: Option<usize>,
+    ) -> Result<usize, MakeError> {
+        let nothing_kept = GroupFault::NothingKept { identity };
+        let hosting = match (record.hosting, found) {
+            (HostingBy::Kept, Some(index)) => self.recs[index].hosting.clone(),
+            (HostingBy::Kept, None) | (HostingBy::Nothing, _) => Host::Nothing,
+            (HostingBy::Under, _) => Host::Under,
+            (HostingBy::Merks(merks), _) => {
+                if merks.is_empty() || merks.len() > spine::MAX_HOSTED {
+                    return Err(MakeError::TooManyHosted { given: merks.len() });
+                }
+                // Whether a Merk's values lie in pages of its own is said
+                // of the image: what the record had stays until the
+                // values are laid out.
+                let before = match found.map(|index| &self.recs[index].hosting) {
+                    Some(Host::Merks(before)) => before.as_slice(),
+                    _ => &[],
+                };
+                Host::Merks(
+                    (merks.iter().enumerate())
+                        .map(|(position, merk)| Mk {
+                            tree_type: merk.tree_type,
+                            generation: merk.generation,
+                            unlinked: merk.unlinked,
+                            own_value_pages: (before.get(position)).is_some_and(|before| {
+                                before.generation == merk.generation && before.own_value_pages
+                            }),
+                            root: merk.root.map(to_of),
+                        })
+                        .collect(),
+                )
+            }
+        };
+        let value = match (record.value, found) {
+            (ValueBy::Kept, Some(index)) => self.recs[index].value.clone(),
+            (ValueBy::Kept, None) => return Err(nothing_kept.into()),
+            (ValueBy::Stated(bytes, _), _) if bytes.len() <= spine::INLINE_VALUE_MAX => {
+                Val::Inline(bytes.to_vec())
+            }
+            (ValueBy::Stated(..), _) => {
+                return Err(MakeError::Broken(
+                    "a value outside its record: the maker of a group lays none out yet",
+                ))
+            }
+        };
+        let index = match found {
+            Some(index) => index,
+            None => {
+                // A new record goes into the page of the record that
+                // names it, and the root of a Merk that no record hosts
+                // into a new page.
+                let page = match from {
+                    Some(from) => self.recs[from].page,
+                    None => {
+                        self.pages.push(Pg::default());
+                        self.pages.len() - 1
+                    }
+                };
+                let index = self.recs.len();
+                self.recs.push(Rec {
+                    identity,
+                    key: Vec::new(),
+                    left: None,
+                    right: None,
+                    feature: Vec::new(),
+                    value_hash: None,
+                    hosting: Host::Nothing,
+                    value: Val::Inline(Vec::new()),
+                    was: None,
+                    page,
+                    slot: None,
+                    above: from,
+                    rooted: false,
+                    at_hand: true,
+                    gone: false,
+                    alone: 0,
+                });
+                self.fresh.insert(identity, index);
+                self.pages[page].recs.push(index);
+                index
+            }
+        };
+        let rec = &mut self.recs[index];
+        rec.key = record.key.to_vec();
+        rec.left = record.left.as_ref().map(link_of);
+        rec.right = record.right.as_ref().map(link_of);
+        rec.feature = record.feature.to_vec();
+        rec.value_hash = record.value_hash.copied();
+        rec.hosting = hosting;
+        rec.value = value;
+        Ok(index)
+    }
+
+    /// What the layout counted so far.
+    pub fn report(&self) -> MakeReport {
+        self.report
+    }
+
+    /// Makes the images: takes a number for each new page and a place for
+    /// each page that is made, the lowest number first, and gives every
+    /// record without a slot the lowest free one of its page.
+    pub fn write<S: Places>(mut self, places: &mut S) -> Result<Made, MakeError> {
+        let mut back = WriteBack::new(self.covers, self.counter);
+        // The numbers of the new pages, and what is given up.
+        for page in 0..self.pages.len() {
+            let held = &mut self.pages[page];
+            match (held.number, held.recs.is_empty()) {
+                (None, false) => {
+                    held.number = Some(places.number()?);
+                    self.report.new += 1;
+                }
+                (Some(number), true) => {
+                    back.give_up(number);
+                    self.report.given_up += 1;
+                }
+                _ => {}
+            }
+        }
+        // The slots.
+        for page in 0..self.pages.len() {
+            if !self.pages[page].dirty {
+                continue;
+            }
+            let members = self.pages[page].recs.clone();
+            let mut taken = [false; Slot::PER_PAGE];
+            for &index in &members {
+                if let Some(slot) = self.recs[index].slot {
+                    taken[slot.index()] = true;
+                }
+            }
+            let mut free = (0..Slot::PER_PAGE).filter(|&slot| !taken[slot]);
+            for &index in &members {
+                if self.recs[index].slot.is_none() {
+                    let slot = free.next().and_then(Slot::new);
+                    self.recs[index].slot =
+                        Some(slot.ok_or(MakeError::Broken("a page with more records than slots"))?);
+                }
+            }
+        }
+        // The images, the lowest number first.
+        let mut made: Vec<(PageNumber, usize)> = (0..self.pages.len())
+            .filter(|&page| self.pages[page].dirty && !self.pages[page].recs.is_empty())
+            .filter_map(|page| self.pages[page].number.map(|number| (number, page)))
+            .collect();
+        made.sort_unstable();
+        let mut images: HashMap<PageNumber, usize> = HashMap::new();
+        for &(number, page) in &made {
+            let mut members = self.pages[page].recs.clone();
+            members.sort_unstable_by_key(|&index| self.recs[index].slot);
+            let mut builder = SpineBuilder::new(number);
+            let mut merks = Vec::new();
+            for &index in &members {
+                let rec = &self.recs[index];
+                for to in rec.names() {
+                    self.place_of(to)?;
+                }
+                let node = rec.node(
+                    &|to| {
+                        self.place_of(to)
+                            .unwrap_or(NodePlace::new(number, Slot::MIN))
+                    },
+                    &mut merks,
+                );
+                let slot = rec
+                    .slot
+                    .ok_or(MakeError::Broken("a record without a slot"))?;
+                builder.push(slot, &node)?;
+            }
+            let place = places.place()?;
+            images.insert(number, back.images().count());
+            back.image(number, place, builder.finish(place)?);
+            self.report.made += 1;
+        }
+        // The nodes that were given a place.
+        for index in 0..self.recs.len() {
+            let rec = &self.recs[index];
+            if rec.gone {
+                continue;
+            }
+            let now = self.place_of_rec(index)?;
+            if rec.was != Some(now) {
+                back.moved(rec.identity, now);
+                self.report.moved += 1;
+            }
+        }
+        let mut roots = Vec::with_capacity(self.roots.len());
+        for &(kind, to) in &self.roots {
+            roots.push((kind, to.map(|to| self.place_of(to)).transpose()?));
+        }
+        Ok(Made {
+            back,
+            roots,
+            report: self.report,
+        })
+    }
+
+    fn place_of_rec(&self, index: usize) -> Result<NodePlace, MakeError> {
+        let rec = &self.recs[index];
+        let number = self.pages[rec.page].number;
+        match (number, rec.slot) {
+            (Some(number), Some(slot)) => Ok(NodePlace::new(number, slot)),
+            _ => Err(MakeError::Broken("a record that is named has no place")),
+        }
+    }
+
+    /// The place, after the write-back, of the record that `to` names.
+    fn place_of(&self, to: To) -> Result<NodePlace, MakeError> {
+        match (self.rec_of(to), to) {
+            (Some(index), _) if self.recs[index].gone => {
+                Err(MakeError::Broken("a record names one that is gone"))
+            }
+            (Some(index), _) => self.place_of_rec(index),
+            (None, To::Page(place)) => Ok(place),
+            (None, To::New(identity)) => Err(GroupFault::NoEntry { identity }.into()),
+        }
+    }
+}
+
+/// What the maker made of a group.
+#[derive(Debug)]
+pub struct Made {
+    back: WriteBack,
+    roots: Vec<(RootKind, Option<NodePlace>)>,
+    report: MakeReport,
+}
+
+/// The pages of the epoch below with the images of a write-back over
+/// them: what the next epoch reads.
+struct Over<'a, P> {
+    below: &'a P,
+    back: &'a WriteBack,
+    images: HashMap<PageNumber, &'a Image>,
+    given_up: HashSet<PageNumber>,
+}
+
+/// An image of the epoch below, or one of the write-back.
+enum Either<'a, P: Pages + 'a> {
+    Below(P::Pin<'a>),
+    Made(&'a Image),
+}
+
+impl<'a, P: Pages + 'a> std::ops::Deref for Either<'a, P> {
+    type Target = Image;
+
+    fn deref(&self) -> &Image {
+        match self {
+            Self::Below(pin) => pin,
+            Self::Made(image) => image,
+        }
+    }
+}
+
+impl<'b, P: Pages> Pages for Over<'b, P> {
+    type Pin<'a>
+        = Either<'a, P>
+    where
+        Self: 'a;
+
+    fn epoch(&self) -> lignin_format::v2::Epoch {
+        self.below.epoch()
+    }
+
+    fn page(&self, page: PageNumber) -> Result<Self::Pin<'_>, lignin_store::v2::Error> {
+        if let Some(image) = self.images.get(&page) {
+            return Ok(Either::Made(image));
+        }
+        if self.given_up.contains(&page) {
+            return Err(lignin_store::v2::Error::NoPage { page });
+        }
+        self.below.page(page).map(Either::Below)
+    }
+
+    fn moved(&self, identity: Identity) -> Option<NodePlace> {
+        (self.back.moved_nodes().iter())
+            .find(|moved| moved.identity == identity)
+            .map(|moved| moved.place)
+    }
+
+    fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {
+        let mut numbers: Vec<PageNumber> = (self.below.numbers())
+            .filter(|page| !self.given_up.contains(page) && !self.images.contains_key(page))
+            .chain(self.images.keys().copied())
+            .collect();
+        numbers.sort_unstable();
+        numbers.into_iter()
+    }
+}
+
+impl Made {
+    /// The write-back.
+    pub fn back(&self) -> &WriteBack {
+        &self.back
+    }
+
+    /// The roots that the group named, in its order, each with the place
+    /// of its record after the write-back, or `None` for a Merk with no
+    /// node.
+    pub fn roots(&self) -> &[(RootKind, Option<NodePlace>)] {
+        &self.roots
+    }
+
+    /// What the maker counted.
+    pub fn report(&self) -> MakeReport {
+        self.report
+    }
+
+    /// Names the pages of the top of the spine in the write-back: the
+    /// first levels from the page of the root Merk's root, through the
+    /// images that were made and the pages of `pages`, the epoch below,
+    /// that stay.
+    pub fn name_top<P: Pages>(&mut self, pages: &P) -> Result<(), MakeError> {
+        let base = (self.roots.iter()).find_map(|&(kind, root)| match kind {
+            RootKind::Base => root,
+            _ => None,
+        });
+        let Some(root) = base else {
+            return Ok(());
+        };
+        let over = Over {
+            below: pages,
+            back: &self.back,
+            images: (self.back.images())
+                .map(|((page, _), image)| (page, image))
+                .collect(),
+            given_up: self.back.given_up().iter().copied().collect(),
+        };
+        let top = super::check::top(&over, root, TOP_LEVELS)
+            .map_err(|_| MakeError::Broken("the top of the spine does not read"))?;
+        drop(over);
+        for (page, level) in top {
+            self.back.top(page, level);
+        }
+        Ok(())
+    }
+}

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use lignin_format::v2::Error as FormatError;
+use lignin_format::v2::{Error as FormatError, Identity, NodePlace};
 
 use lignin_store::v2::Error as StoreError;
 
@@ -48,6 +48,92 @@ impl fmt::Display for ShapeError {
     }
 }
 
+/// What a group is not that the maker of a group was given: the rule of
+/// `maker::group` that it breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupFault {
+    /// The entries are not in the order of their identities (G4).
+    Order,
+    /// An entry that does not say "removed" is reached from no root of
+    /// the group (G3).
+    Unreached {
+        /// The entry's node.
+        identity: Identity,
+    },
+    /// Two records, or a record and a root, name one node.
+    ReachedTwice {
+        /// The node.
+        identity: Identity,
+    },
+    /// A link or a root names a node that has no record in the epoch
+    /// below, and the group has no entry of it (G2).
+    NoEntry {
+        /// The node.
+        identity: Identity,
+    },
+    /// What names a node and the node's entry say two places (G1, G2).
+    Place {
+        /// The node.
+        identity: Identity,
+    },
+    /// The epoch below has no record at the place that is said of a
+    /// node, or the record of another node (G1, G2).
+    NoRecord {
+        /// The node.
+        identity: Identity,
+        /// The place that was said of it.
+        place: NodePlace,
+    },
+    /// A record or a root names a node that the group removed.
+    Removed {
+        /// The node.
+        identity: Identity,
+    },
+    /// An entry keeps what its node's record in the epoch below has,
+    /// and the node has no record there.
+    NothingKept {
+        /// The node.
+        identity: Identity,
+    },
+    /// An entry states the hash of a child that its record does not
+    /// link.
+    NoLink {
+        /// The node.
+        identity: Identity,
+    },
+}
+
+impl fmt::Display for GroupFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Order => f.write_str("the entries are not in the order of their identities"),
+            Self::Unreached { identity } => {
+                write!(f, "the entry of node {identity} is reached from no root")
+            }
+            Self::ReachedTwice { identity } => write!(f, "node {identity} is named twice"),
+            Self::NoEntry { identity } => {
+                write!(f, "node {identity} is named with no place and has no entry")
+            }
+            Self::Place { identity } => write!(
+                f,
+                "node {identity} is named at another place than its entry says"
+            ),
+            Self::NoRecord { identity, place } => {
+                write!(f, "node {identity} has no record at {place}")
+            }
+            Self::Removed { identity } => write!(f, "node {identity} is removed and named"),
+            Self::NothingKept { identity } => write!(
+                f,
+                "the entry of node {identity} keeps what a record has, and the node has none"
+            ),
+            Self::NoLink { identity } => write!(
+                f,
+                "the entry of node {identity} states the hash of a child it does not link"
+            ),
+        }
+    }
+}
+
 /// Why the maker stopped.
 #[derive(Debug)]
 pub enum MakeError {
@@ -79,6 +165,8 @@ pub enum MakeError {
     KeyOrder,
     /// The rows of a flat tree were not given in the order of their keys.
     RowOrder,
+    /// A group breaks a rule of groups.
+    Group(GroupFault),
     /// The maker's own account of what it holds is not what it has to be:
     /// a fault of its code, which no input makes.
     Broken(&'static str),
@@ -103,6 +191,7 @@ impl fmt::Display for MakeError {
                 f.write_str("the nodes of a Merk were not given in the order of their keys")
             }
             Self::RowOrder => f.write_str("the rows were not given in the order of their keys"),
+            Self::Group(fault) => write!(f, "no group: {fault}"),
             Self::Broken(what) => write!(f, "a fault of the maker: {what}"),
         }
     }
@@ -119,6 +208,12 @@ impl From<StoreError> for MakeError {
 impl From<FormatError> for MakeError {
     fn from(error: FormatError) -> Self {
         Self::Format(error)
+    }
+}
+
+impl From<GroupFault> for MakeError {
+    fn from(fault: GroupFault) -> Self {
+        Self::Group(fault)
     }
 }
 

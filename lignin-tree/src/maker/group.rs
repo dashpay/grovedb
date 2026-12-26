@@ -1,0 +1,186 @@
+//! What the maker of one group is given: the changes that the commits of a
+//! group made, in the new store's terms.
+//!
+//! The maker reads no layer and no log. Whoever has a group gives it as a
+//! [`Group`]: the writer from its layer, a test from maps. Everything is
+//! borrowed, so nothing is copied only to be handed over.
+//!
+//! # What a group holds
+//!
+//! - **G1. An entry for each node that the group changed, by the node's
+//!   identity.** It says where the node's record lies in the epoch below,
+//!   exactly, or that it has none there, and what became of the node: a
+//!   whole record, other hashes, or that it is removed.
+//! - **G2. A link and a hosted root name their node by its identity,** and
+//!   say of it what an entry says: its place in the epoch below, exactly,
+//!   or that it has none. A node that has no record in the epoch below
+//!   has an entry.
+//! - **G3. Every entry but one that says "removed" is reached from a root
+//!   that the group names,** through the links and the hosted roots of
+//!   entries alone. An entry that only states hashes links what its
+//!   record in the epoch below links.
+//! - **G4. The entries come in the order of their identities,** so that
+//!   the same group gives the same pages.
+
+use lignin_format::{
+    v2::{
+        spine::{Heights, ValueKind},
+        Counter, Generation, Hash, Identity, NodePlace,
+    },
+    CommitVersion,
+};
+
+/// A node that a link, a hosted root or a root of the group names (G2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Named {
+    /// The node.
+    pub identity: Identity,
+    /// The place of its record in the epoch below, or `None` for a node
+    /// that has none there.
+    pub at: Option<NodePlace>,
+}
+
+/// A link of a record that an entry states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkBy<'a> {
+    /// The child.
+    pub child: Named,
+    /// The length of the child's key.
+    pub key_len: u8,
+    /// The heights under the child.
+    pub heights: Heights,
+    /// The child's hash.
+    pub hash: &'a Hash,
+    /// The aggregate of the subtree under the child, in Merk's own bytes.
+    pub aggregate: &'a [u8],
+}
+
+/// A Merk that the element of a node hosts, as an entry states it.
+///
+/// Whether every value of the Merk lies in value pages of its own is not
+/// stated: that is of the image, and the maker says it anew with each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MerkBy {
+    /// The type of the tree, as the one byte its writer gives it.
+    pub tree_type: u8,
+    /// The generation of the subtree.
+    pub generation: Generation,
+    /// The Merk holds a record that no node links.
+    pub unlinked: bool,
+    /// The Merk's root, or `None` for a Merk with no node.
+    pub root: Option<Named>,
+}
+
+/// What hangs under a node, as an entry states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostingBy<'a> {
+    /// What the node's record in the epoch below has, and nothing for a
+    /// node with no record there.
+    Kept,
+    /// Nothing.
+    Nothing,
+    /// A subtree, though the node's element is no tree.
+    Under,
+    /// These Merks, by position: one to four.
+    Merks(&'a [MerkBy]),
+}
+
+/// The value of a record that an entry states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueBy<'a> {
+    /// The value that the node's record in the epoch below has.
+    Kept,
+    /// These bytes, of an element of this kind.
+    Stated(&'a [u8], ValueKind),
+}
+
+/// A whole record, as an entry states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordBy<'a> {
+    /// The node's key.
+    pub key: &'a [u8],
+    /// The link to the left child.
+    pub left: Option<LinkBy<'a>>,
+    /// The link to the right child.
+    pub right: Option<LinkBy<'a>>,
+    /// The node's feature with its aggregate, in Merk's own bytes.
+    pub feature: &'a [u8],
+    /// The hash of the value, or `None` where the record goes without
+    /// it: its writer made it from the value alone.
+    pub value_hash: Option<&'a Hash>,
+    /// What hangs under the node.
+    pub hosting: HostingBy<'a>,
+    /// The value.
+    pub value: ValueBy<'a>,
+}
+
+/// What became of a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change<'a> {
+    /// This record.
+    Record(RecordBy<'a>),
+    /// The record of the epoch below with other hashes: each that is
+    /// given takes the place of the one the record has.
+    Hashes {
+        /// The left child's hash.
+        left: Option<&'a Hash>,
+        /// The right child's hash.
+        right: Option<&'a Hash>,
+        /// The hash of the value.
+        value_hash: Option<&'a Hash>,
+    },
+    /// The node is gone.
+    Removed,
+}
+
+/// What a group holds of one node (G1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryBy<'a> {
+    /// The node.
+    pub identity: Identity,
+    /// The place of its record in the epoch below, or `None` for a node
+    /// that has none there.
+    pub at: Option<NodePlace>,
+    /// What became of it.
+    pub change: Change<'a>,
+}
+
+/// What names the root of a Merk that no record hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootKind {
+    /// The root Merk.
+    Base,
+    /// A Merk that no element hosts: its entry among the namespaces.
+    Unhosted,
+    /// A subtree that was dropped: its drop record.
+    Dropped,
+}
+
+/// A root that the group names: the root of a Merk that no record hosts,
+/// as the group's last commit has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootBy {
+    /// What names the root.
+    pub kind: RootKind,
+    /// The root, or `None` for a Merk with no node.
+    pub root: Option<Named>,
+}
+
+/// The changes of one group.
+pub trait Group {
+    /// The commit that the group ends with.
+    fn covers(&self) -> CommitVersion;
+
+    /// The identity counter after that commit.
+    fn counter(&self) -> Counter;
+
+    /// The entry of the node `identity`, if the group has one.
+    fn entry(&self, identity: Identity) -> Option<EntryBy<'_>>;
+
+    /// Every entry, in the order of the identities (G4).
+    fn entries(&self) -> impl Iterator<Item = EntryBy<'_>> + '_;
+
+    /// The roots that the group names, in an order that is the group's:
+    /// the maker answers with the new place of each in that order.
+    fn roots(&self) -> impl Iterator<Item = RootBy> + '_;
+}

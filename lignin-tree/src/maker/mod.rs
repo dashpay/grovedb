@@ -19,7 +19,9 @@ mod bulk;
 pub mod check;
 mod error;
 mod flat;
+pub mod group;
 mod held;
+mod make;
 pub mod mem;
 mod pack;
 mod values;
@@ -31,6 +33,7 @@ pub use bulk::{
     Built, Bulk, BulkParams, BulkReport, HostedIn, HostingIn, LinkIn, MerkId, MerkIn, NodeIn,
     Placed,
 };
-pub use error::{MakeError, ShapeError};
+pub use error::{GroupFault, MakeError, ShapeError};
 pub use flat::{FlatBulk, FlatCounts};
+pub use make::{lay_out, Layout, Made, MakeReport};
 pub use values::ValueCounts;
