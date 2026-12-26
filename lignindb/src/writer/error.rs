@@ -1,0 +1,91 @@
+//! What the writer refuses.
+
+use std::fmt;
+
+use crate::txn::{BatchError, Unit};
+
+/// A read or a write that the writer did not perform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriterError {
+    /// The base under the layer could not be read.
+    Base(String),
+    /// A commit outside the transaction wrote a key that the transaction
+    /// had written before (`transactions.md` CF2).
+    Conflict,
+    /// A batch is refused as the engine's transaction refuses it, with
+    /// the same error: a link that names no node (`NoChild`), a kept
+    /// value with no node to keep it of (`NoValue`, and `ValueTaken`
+    /// where commits outside the transaction are the cause), a kept
+    /// value of the committed state that names no read (`NoRead`), a
+    /// write under a subtree that is not entered (`NotEntered`), an
+    /// enter of one that is (`Entered`, `EnteredOtherwise`), a drop
+    /// under another node than the subtree hangs under
+    /// (`HungOtherwise`).
+    ///
+    /// A commit is refused with one too, and the transaction is then as
+    /// it was: where a commit beside it entered a subtree that it had
+    /// entered as new (`Entered`) or found not entered under a node
+    /// (`EnteredSince`), and where the host of a subtree that it
+    /// entered if absent has no node (`HostAbsent`).
+    Batch(BatchError),
+    /// The base has a page whose number leaves no room for the
+    /// identities of new nodes.
+    BaseTooLarge,
+    /// No identity is left to give to a new node.
+    NoIdentityLeft,
+    /// A savepoint was asked for inside an undo scope: the transaction
+    /// takes no write and no commit until it is rolled back
+    /// (`transactions.md` WT8a).
+    Poisoned,
+    /// A commit was asked for while an undo scope is open.
+    UndoScopeOpen,
+    /// The call needs a unit that another open write scope of the
+    /// transaction holds, or one below a subtree that such a scope took
+    /// out (`transactions.md` SC3). Nothing was read or written, and
+    /// the scope that asked stays open.
+    ScopeOverlap(Unit),
+    /// The call needs every write scope of the transaction closed
+    /// (SC8): its commit and its rollback. A write scope is answered
+    /// so for what the transaction alone takes.
+    ScopesOpen,
+    /// A write that this writer does not take yet.
+    NotYet(&'static str),
+    /// The commit cannot be stated as a group of the log: the
+    /// transaction is empty afterwards, and nothing was published.
+    Group(String),
+}
+
+impl fmt::Display for WriterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Base(error) => write!(f, "the pages under the layer could not be read: {error}"),
+            Self::Conflict => f.write_str("a commit outside the transaction wrote one of its keys"),
+            Self::Batch(error) => fmt::Display::fmt(error, f),
+            Self::BaseTooLarge => f.write_str(
+                "the pages under the layer leave no room for the identities of new nodes",
+            ),
+            Self::NoIdentityLeft => f.write_str("no identity is left for a new node"),
+            Self::Poisoned => fmt::Display::fmt(&crate::savepoint::SavepointError::Poisoned, f),
+            Self::UndoScopeOpen => {
+                fmt::Display::fmt(&crate::savepoint::SavepointError::UndoScopeOpen, f)
+            }
+            Self::ScopeOverlap(unit) => {
+                write!(f, "another open scope of the transaction holds {unit}")
+            }
+            Self::ScopesOpen => fmt::Display::fmt(&crate::savepoint::SavepointError::ScopesOpen, f),
+            Self::NotYet(what) => write!(f, "the writer that keeps nothing does not take {what}"),
+            Self::Group(why) => write!(f, "the commit is no group of the log: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for WriterError {}
+
+impl WriterError {
+    /// Whether the error is a conflict to the caller: it rolls its
+    /// transaction back and makes its reads and writes again.
+    pub const fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict)
+            || matches!(self, Self::Batch(refused) if refused.is_conflict())
+    }
+}

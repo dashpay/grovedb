@@ -173,6 +173,9 @@ mod place;
 pub mod reader;
 #[cfg(all(test, feature = "rocksdb_storage"))]
 mod tests;
+mod unkept;
+#[cfg(all(test, feature = "rocksdb_storage"))]
+mod unkept_tests;
 mod view;
 
 use std::{
@@ -204,6 +207,7 @@ pub use self::{
     },
     flat::{LigninFlatCursor, LigninKeyspace},
     left::left_behind_key,
+    unkept::LigninUnkept,
     view::{LigninSnapshot, LigninView},
 };
 use super::{NodeChange, NodeStore};
@@ -343,6 +347,14 @@ struct Held<'db> {
     /// Where the handle says that it wrote at once, if it was told a
     /// place ([`LigninNodeStore::telling_that_it_wrote`]).
     wrote: Option<&'db AtomicBool>,
+    /// The stamp of the transaction when the handle was opened, of a
+    /// transaction that holds a waiting batch to one (`Access::stamp`).
+    /// Everything the handle knows it read under this stamp or later.
+    stamp: Option<(u64, u64)>,
+    /// The version each node was first read at, by key, of the nodes
+    /// that the handle first read at another version than its stamp's
+    /// (`Access::version`).
+    read_at: RefCell<HashMap<NodeKey, u64>>,
 }
 
 /// A root-key record that does not name the root of its Merk: the record
@@ -539,6 +551,8 @@ impl<'db> LigninNodeStore<'db> {
                 told: RefCell::new([None, None]),
                 root_left_behind: RefCell::new(None),
                 wrote: None,
+                stamp: access.stamp(),
+                read_at: RefCell::new(HashMap::new()),
             }),
         }
     }
@@ -767,7 +781,14 @@ impl<'db> LigninNodeStore<'db> {
         let prefix = &self.held.subtree.prefix;
         let mut hint = self.take_hint(key);
         'node: loop {
-            let Some(mut node) = self.held.access.node(prefix, key, hint, with_value)? else {
+            // The host is asked only for a node that the read has no
+            // place of.
+            let host = match hint {
+                None => self.held.subtree.host.as_ref(),
+                Some(_) => None,
+            };
+            let read = (self.held.access).node_under(prefix, host, key, hint, with_value)?;
+            let Some(mut node) = read else {
                 if self.writes() {
                     self.held.loose.set(key, false);
                 }
@@ -811,6 +832,15 @@ impl<'db> LigninNodeStore<'db> {
                     seen_at(&mut hints, child, location);
                 }
             }
+            if self.held.access.names_children() {
+                // The place a link states names the child, so the read
+                // of the child goes there and looks for no key.
+                for link in [&node.left, &node.right].into_iter().flatten() {
+                    if let (Some(child), Some(location)) = (link.key.as_deref(), link.location) {
+                        seen_at(&mut hints, child, location);
+                    }
+                }
+            }
             if walked {
                 // Where the read said the cells of the children are, for
                 // the reads of them, in the place of what the walk's last
@@ -834,6 +864,15 @@ impl<'db> LigninNodeStore<'db> {
                 self.held.loose.set(key, node.unlinked);
                 let mut reads = self.held.reads.borrow_mut();
                 reads.entry(NodeKey::new(key)).or_insert(node.location);
+                // A node that is first read at a later version than the
+                // handle was opened at is dated by that read.
+                if let Some((_, opened)) = self.held.stamp
+                    && let Some(now) = self.held.access.version()
+                    && now != opened
+                {
+                    let mut read_at = self.held.read_at.borrow_mut();
+                    read_at.entry(NodeKey::new(key)).or_insert(now);
+                }
                 self.note_tree(key, node.value.as_deref());
             }
             return Ok(Some(node));
@@ -973,7 +1012,11 @@ impl<'db> LigninNodeStore<'db> {
         // nothing of it.
         let own = change_set.is_of(&self.held.subtree.prefix);
         if own {
-            change_set.hint(&self.held.hints.borrow(), &self.held.reads.borrow());
+            change_set.hint(
+                &self.held.hints.borrow(),
+                &self.held.reads.borrow(),
+                &self.held.read_at.borrow(),
+            );
             change_set.note_trees(&self.held.trees.borrow(), &self.held.reads.borrow());
         }
         if own && self.writes() {
@@ -1003,7 +1046,9 @@ impl<'db> LigninNodeStore<'db> {
                 let writes_nodes = change_set.writes_nodes();
                 let began_empty = own && writes_nodes && self.began_empty(&change_set);
                 let path = self.held.path.as_deref().filter(|_| own);
-                let staged = staged.and_then(|()| batch.stage(change_set, began_empty, path));
+                let stamp = self.held.stamp;
+                let staged =
+                    staged.and_then(|()| batch.stage(change_set, began_empty, path, stamp));
                 // The first change set of nodes of the handle's subtree
                 // that is staged decides what the handle's writer began
                 // with.
@@ -1234,6 +1279,7 @@ impl<'db> NodeStore<'db> for LigninNodeStore<'db> {
         LigninChangeSet::new(self.held.subtree.clone(), immediate)
             .of_handle(self.held.loose.clone())
             .keeping_root_keys_in(self.held.root_keys)
+            .holding_values(self.held.stamp.is_some())
     }
 
     fn commit(&self, change_set: LigninChangeSet) -> CostResult<(), Error> {

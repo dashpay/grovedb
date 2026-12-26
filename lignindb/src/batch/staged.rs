@@ -362,6 +362,17 @@ impl<C> Staged<C> {
         self.generation += 1;
     }
 
+    /// The operation the batch is in, counted from its first.
+    pub(super) const fn operation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Makes `operation` the operation that calls are stamped with, and
+    /// gives back the one that it was.
+    pub(super) const fn set_operation(&mut self, operation: u64) -> u64 {
+        std::mem::replace(&mut self.generation, operation)
+    }
+
     fn refuse(&mut self, error: BatchError) {
         self.refused.get_or_insert(error);
     }

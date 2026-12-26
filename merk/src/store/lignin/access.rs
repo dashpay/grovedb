@@ -9,7 +9,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use grovedb_storage::{
@@ -58,6 +58,11 @@ pub(super) struct Location(NodeHandle);
 impl Location {
     pub(super) const fn handle(self) -> NodeHandle {
         self.0
+    }
+
+    /// The location that `handle` names.
+    pub(super) const fn at(handle: NodeHandle) -> Self {
+        Self(handle)
     }
 }
 
@@ -211,6 +216,17 @@ pub(super) struct NodeWrite {
     /// The Merks the node's element hosts, by position, when the write
     /// names them. Without it the node keeps the ones it has.
     pub(super) hosted: Option<Vec<Prefix>>,
+    /// The value's bytes as Merk held them, of a node that keeps its
+    /// value, where the change set was asked to hold them
+    /// ([`Access::stamp`]).
+    pub(super) held: Option<Box<[u8]>>,
+    /// The version the handle first read the node at, where that is not
+    /// the version of its stamp ([`Access::version`]).
+    pub(super) read_at: Option<u64>,
+    /// Whether Merk says that the node is new to the Merk as its writer
+    /// has it (`KeyValueStorageCost::new_node`): it did not read the node
+    /// from the store and did not write it before.
+    pub(super) made: bool,
 }
 
 /// What a write does to the key of a Merk's root node.
@@ -421,6 +437,21 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
         with_value: bool,
     ) -> Result<Option<StoredNode>, Error>;
 
+    /// As [`Self::node`], from a handle that names the element which
+    /// hosts the Merk of `subtree`. An access that keeps what such an
+    /// element's record says of the Merk can find the Merk's root through
+    /// it; the node it gives is the one [`Self::node`] gives.
+    fn node_under(
+        &self,
+        subtree: &Prefix,
+        _host: Option<&LigninHost>,
+        key: &[u8],
+        hint: Option<Location>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        self.node(subtree, key, hint, with_value)
+    }
+
     /// The node under `key` as the committed state has it, whatever the
     /// transaction wrote there, without its value's bytes.
     fn committed_node(&self, subtree: &Prefix, key: &[u8]) -> Result<Option<StoredNode>, Error>;
@@ -432,6 +463,34 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
     /// answered from it (`WriteTxn::place`). A view that only reads, and
     /// the writer of a write scope, take nothing.
     fn place(&self, _subtree: &Prefix, _key: &[u8], _location: Location) {}
+
+    /// The stamp of the transaction, for a transaction that holds a batch
+    /// which waits to it: a batch whose handles were opened under another
+    /// stamp than the one the transaction has when the batch is applied
+    /// is applied by key in everything, and a node of it that keeps its
+    /// value takes the bytes its handle held. `None` for a transaction
+    /// that takes a batch as it finds it, which is told nothing of this.
+    fn stamp(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Whether the place that a read of a node states for each child
+    /// names that child for as long as it is a node, whatever is written
+    /// meanwhile: a handle then keeps it for its read of the child from
+    /// every read, and not only from the fetch of a walk. `false` for an
+    /// access whose places are of cells, which a write can move.
+    fn names_children(&self) -> bool {
+        false
+    }
+
+    /// The version that the last read through this access was made at,
+    /// for an access that tells a stamp ([`Self::stamp`]): a handle
+    /// notes it for a node it reads later than it was opened, and a
+    /// write that keeps the node's value is dated by it
+    /// (`transactions.md` CF2a).
+    fn version(&self) -> Option<u64> {
+        None
+    }
 
     /// The child a link of the node at `parent` leads to.
     fn child(&self, subtree: &Prefix, parent: Location, left: bool) -> Result<Child, Error>;
@@ -546,7 +605,7 @@ pub enum LigninEntryRefused {
     NoRoom,
 }
 
-fn entry_refused(error: &TxnError) -> Option<LigninEntryRefused> {
+pub(super) fn entry_refused(error: &TxnError) -> Option<LigninEntryRefused> {
     match error {
         TxnError::Fragment(FragmentError::NoRoom { .. }) => Some(LigninEntryRefused::NoRoom),
         TxnError::Batch(BatchError::NotEntered { subtree }) => {
@@ -579,6 +638,134 @@ pub(super) trait BatchPart {
     /// ([`held_by_a_part`]).
     fn holds(&self) -> bool {
         false
+    }
+
+    /// What the handles that staged the batch held beside it
+    /// ([`Access::stamp`]), where the batch keeps that.
+    fn held(&self) -> Option<&HeldBeside> {
+        None
+    }
+
+    /// The value that the handle of the batch's put of the node under
+    /// `key` of `subtree` held, of a put that keeps its value
+    /// ([`KeptValue`]).
+    fn kept(&self, subtree: &Prefix, key: &[u8]) -> Option<KeptValue<'_>> {
+        self.held()?.value(subtree, key)
+    }
+
+    /// Whether the handle of the batch's put of the node under `key` of
+    /// `subtree` made the node ([`NodeWrite::made`]), where the batch
+    /// keeps that.
+    fn made(&self, _subtree: &Prefix, _key: &[u8]) -> bool {
+        false
+    }
+
+    /// Whether the nodes of each Merk of the batch are one change set of
+    /// one handle, as that handle's Merk made it: `false` where the
+    /// batch does not know.
+    fn tight(&self) -> bool {
+        false
+    }
+}
+
+/// The value of a node as the handle held it that staged a put which
+/// keeps it: the bytes, the version the handle read them at where that is
+/// not its stamp's, and the stamp the handle was opened under
+/// ([`Access::stamp`]).
+pub(super) type KeptValue<'a> = (&'a [u8], Option<u64>, Option<(u64, u64)>);
+
+/// What the handles that staged a batch held beside it: the stamp they
+/// were opened under, and the value of each node that a put of theirs
+/// keeps, as the handle held it.
+#[derive(Debug, Default)]
+pub(super) struct HeldBeside {
+    stamp: Stamped,
+    /// The values in the order they were staged, each with the version
+    /// its handle read it at where that is not its stamp's, and with the
+    /// stamp its handle was opened under.
+    values: Vec<(Prefix, NodeKey, Box<[u8]>, Option<u64>, Option<(u64, u64)>)>,
+    /// The places of `values` by subtree and key, and for one key in the
+    /// order of the staging: made where a value is first asked for.
+    order: OnceLock<Vec<u32>>,
+}
+
+/// The stamps the handles of a batch were opened under.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Stamped {
+    /// No handle told one.
+    #[default]
+    Untold,
+    /// Every handle that told one told this.
+    One((u64, u64)),
+    /// Two handles told different ones.
+    Two,
+}
+
+impl HeldBeside {
+    /// The stamp every handle of the batch was opened under, where they
+    /// told one and the same.
+    pub(super) const fn stamp(&self) -> Option<(u64, u64)> {
+        match self.stamp {
+            Stamped::One(stamp) => Some(stamp),
+            Stamped::Untold | Stamped::Two => None,
+        }
+    }
+
+    /// Takes in that a handle opened under `stamp` staged into the batch.
+    pub(super) fn stage(&mut self, stamp: Option<(u64, u64)>) {
+        self.stamp = match (self.stamp, stamp) {
+            (held, None) => held,
+            (Stamped::Untold, Some(stamp)) => Stamped::One(stamp),
+            (Stamped::One(held), Some(stamp)) if held == stamp => Stamped::One(held),
+            (Stamped::One(_) | Stamped::Two, Some(_)) => Stamped::Two,
+        };
+    }
+
+    /// Keeps `value` as what the handle held of the node under `key` of
+    /// `subtree`, which it read at the version `read` where that is not
+    /// its stamp's: the handle was opened under `stamp`.
+    pub(super) fn keep(
+        &mut self,
+        subtree: Prefix,
+        key: NodeKey,
+        value: Box<[u8]>,
+        read: Option<u64>,
+        stamp: Option<(u64, u64)>,
+    ) {
+        self.values.push((subtree, key, value, read, stamp));
+        self.order = OnceLock::new();
+    }
+
+    /// Takes in what a later operation held.
+    pub(super) fn take_in(&mut self, other: Self) {
+        self.stamp = match (self.stamp, other.stamp) {
+            (held, Stamped::Untold) => held,
+            (Stamped::Untold, other) => other,
+            (Stamped::One(held), Stamped::One(other)) if held == other => Stamped::One(held),
+            _ => Stamped::Two,
+        };
+        self.values.extend(other.values);
+        self.order = OnceLock::new();
+    }
+
+    /// The value the handle of the latest staged put that keeps the
+    /// value of the node under `key` of `subtree` held, with the version
+    /// it read the value at where that is not its stamp's, and its
+    /// stamp.
+    pub(super) fn value(&self, subtree: &Prefix, key: &[u8]) -> Option<KeptValue<'_>> {
+        let named = |at: u32| {
+            let (subtree, key, ..) = &self.values[at as usize];
+            (subtree, key.as_slice())
+        };
+        let order = self.order.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.values.len() as u32).collect();
+            order.sort_by(|one, other| named(*one).cmp(&named(*other)).then(one.cmp(other)));
+            order
+        });
+        let past = order.partition_point(|at| named(*at) <= (subtree, key));
+        let latest = *order.get(past.checked_sub(1)?)?;
+        let (_, _, value, read, stamp) = &self.values[latest as usize];
+        (named(latest) == (subtree, key)).then_some((&**value, *read, *stamp))
     }
 }
 
@@ -1182,7 +1369,7 @@ fn link_put<'a>(link: Option<LinkPut<'a>>, held: &'a Option<CryptoHash>) -> Opti
     })
 }
 
-fn subtree_write(change: &SubtreeChange) -> SubtreeWrite<'_> {
+pub(super) fn subtree_write(change: &SubtreeChange) -> SubtreeWrite<'_> {
     match change {
         SubtreeChange::Enter {
             subtree,
@@ -1629,6 +1816,9 @@ fn as_it_is(reads: &impl Reads, subtree: Subtree, key: &[u8]) -> Result<Option<N
         hint: stored.location,
         read: stored.location,
         hosted: None,
+        held: None,
+        read_at: None,
+        made: false,
     }))
 }
 

@@ -1146,6 +1146,7 @@
 mod arena;
 mod below;
 mod check;
+pub(crate) use check::check as check_form;
 #[cfg(test)]
 pub(crate) use check::once_by_order;
 mod commits;

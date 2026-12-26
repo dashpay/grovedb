@@ -1,0 +1,161 @@
+//! Faults that a test plants in the writer: each takes one rule out, and
+//! the test of the writer against a map by record key has to fail with
+//! it. Outside a test build nothing is planted and every question here
+//! is answered with a constant.
+
+/// One rule of the writer, taken out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) enum Fault {
+    /// A batch is applied as its handles read, whatever its stamp says:
+    /// a written node is the one its handle named.
+    StampIgnored,
+    /// Under a changed stamp a node that keeps its value takes what its
+    /// key has, and not the bytes its handle held.
+    KeepTakesWhatIsThere,
+    /// A transaction that a commit has met still reads by identity.
+    MetReadsByIdentity,
+    /// A write of a key does not look for the transaction's own newest
+    /// write of the key first.
+    OwnWriteNotAskedByKey,
+    /// A rewind leaves the stamp as it was.
+    RewindKeepsStamp,
+    /// An application leaves the stamp as it was.
+    ApplicationKeepsStamp,
+    /// A rewind leaves the nodes of the writes it takes back.
+    RewindKeepsNodes,
+    /// A rewind leaves the notes of keys.
+    RewindKeepsNotes,
+    /// A rewind leaves the dates and the newest writes of record keys.
+    RewindKeepsDates,
+    /// A rewind leaves the flat records.
+    RewindKeepsFlat,
+    /// A removal of a key that has no node is not a write of the key.
+    RemovalOfNothingUndated,
+    /// A kept value of the committed state is not dated at its read.
+    KeptValueUndated,
+    /// A link to a key that has no node is laid by its key in a
+    /// transaction that no commit has met.
+    NoChildLaid,
+    /// A commit is not compared with what open transactions wrote.
+    CommitsNotCompared,
+    /// A put of a node that its handle made takes a new identity with
+    /// no lookup under a changed stamp too, and in a batch that is not
+    /// tight.
+    MadeWhateverTheStamp,
+    /// A put of a node that its handle made takes a new identity with
+    /// no lookup also after an application that was made by key or was
+    /// not tight.
+    MadeWhateverCameBefore,
+    /// A link to a child that the same change set removes is taken as
+    /// the node had it before.
+    RemovedChildLinked,
+    /// The root that the record of a host names is taken for the Merk's
+    /// root whatever the layer holds of that node: where the node is
+    /// gone, the key is read as one with no node.
+    RootByHostUnchecked,
+    /// What the pages hold under a prefix answers whatever stands
+    /// there: a Merk that was dropped, cleared or moved away is read
+    /// still, under one that was made again too.
+    EntryWhateverItsGeneration,
+    /// The group of a commit states no entry of a Merk that nothing
+    /// hosts: one that the commit entered, whose root it moved or that
+    /// it marked is in the log as it was before.
+    EntryLeftOut,
+    /// The group of a commit states no drop record: a committed Merk
+    /// that the commit took out is in the log as one that stands.
+    DropRecordLeftOut,
+    /// An enter if absent that finds a committed subtree is nothing of
+    /// its transaction: it is not laid out again over a commit that
+    /// takes the subtree out.
+    FoundEnterForgotten,
+    /// A write scope that merges lets its undo list go whatever mark of
+    /// the transaction is open: a rewind of that mark leaves what the
+    /// scope wrote.
+    MergeForgetsItsWrites,
+    /// What a write changes of a node is noted as that write's alone:
+    /// what the transaction's writes before changed of the node is not
+    /// in the group of its commit.
+    ChangeOfTheNewestWriteAlone,
+    /// A rewind puts a record back as one that the transaction changed
+    /// nothing of: what it had changed of the node before the mark is
+    /// not in the group of its commit.
+    RewindForgetsWhatChanged,
+    /// No rule: a commit ends where it has laid its nodes and not yet
+    /// its flat records ([`fail_where_planted`]).
+    CommitFailsInItsLay,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLANTED: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `fault` is planted in this thread.
+#[cfg(test)]
+pub(super) fn planted(fault: Fault) -> bool {
+    PLANTED.with(|planted| planted.get() == Some(fault))
+}
+
+/// Whether `fault` is planted: never, outside a test build.
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) const fn planted(_fault: Fault) -> bool {
+    false
+}
+
+/// Ends the call that asks, where `fault` is planted in this thread: how
+/// a test makes a call fail in its middle.
+#[cfg(test)]
+pub(super) fn fail_where_planted(fault: Fault) {
+    assert!(!planted(fault), "planted: {fault:?}");
+}
+
+/// Ends no call outside a test build.
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) const fn fail_where_planted(_fault: Fault) {}
+
+/// Plants `fault` in this thread, or with `None` takes out what is
+/// planted.
+#[cfg(test)]
+pub(super) fn plant(fault: Option<Fault>) {
+    PLANTED.with(|planted| planted.set(fault));
+}
+
+#[cfg(test)]
+impl Fault {
+    /// Every fault that takes a rule out.
+    pub(super) const ALL: [Self; 21] = [
+        Self::StampIgnored,
+        Self::KeepTakesWhatIsThere,
+        Self::MetReadsByIdentity,
+        Self::OwnWriteNotAskedByKey,
+        Self::RewindKeepsStamp,
+        Self::ApplicationKeepsStamp,
+        Self::RewindKeepsNodes,
+        Self::RewindKeepsNotes,
+        Self::RewindKeepsDates,
+        Self::RewindKeepsFlat,
+        Self::RemovalOfNothingUndated,
+        Self::KeptValueUndated,
+        Self::NoChildLaid,
+        Self::CommitsNotCompared,
+        Self::MadeWhateverTheStamp,
+        Self::MadeWhateverCameBefore,
+        Self::RemovedChildLinked,
+        Self::RootByHostUnchecked,
+        Self::MergeForgetsItsWrites,
+        Self::ChangeOfTheNewestWriteAlone,
+        Self::RewindForgetsWhatChanged,
+    ];
+
+    /// Every fault that takes out a rule of what stands under a prefix:
+    /// the random histories of subtrees have to fail with each.
+    pub(super) const OF_SUBTREES: [Self; 4] = [
+        Self::EntryWhateverItsGeneration,
+        Self::EntryLeftOut,
+        Self::DropRecordLeftOut,
+        Self::FoundEnterForgotten,
+    ];
+}

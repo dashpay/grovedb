@@ -9,7 +9,7 @@ mod below;
 mod both_kinds;
 mod converted;
 mod drops;
-mod enters;
+pub(crate) mod enters;
 mod errors;
 mod evaluate;
 mod handles;

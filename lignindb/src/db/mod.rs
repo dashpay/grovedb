@@ -1698,6 +1698,27 @@ impl Db {
         self.shared.reads().snapshot()
     }
 
+    /// A session of the writer that keeps nothing ([`crate::writer`])
+    /// over the pages of this database: the identities of the nodes it
+    /// makes lie above every page the database has had.
+    ///
+    /// **No API of this crate.** It is for the tests and the bench of
+    /// the writer: what a session takes is gone when it ends, and the
+    /// database must be written by nothing else while the session
+    /// lives, since the session reads the pages as they were when it
+    /// was made.
+    #[doc(hidden)]
+    pub fn keep_nothing(&self) -> Result<crate::writer::Session, crate::writer::WriterError> {
+        // Every page id that was ever in use counts: the page of a
+        // commit that is not written back yet has no link in the table,
+        // and a snapshot reads its cells all the same.
+        let store = &self.shared.store;
+        let high = [store.ids.census().high_water, store.table.high_water()];
+        let high = high.into_iter().flatten().map(|page| page.get()).max();
+        let pages = high.map_or(1, |page| page.saturating_add(1));
+        crate::writer::Session::over(pages)
+    }
+
     /// One operation that pins no version (RD4): it takes its guard and
     /// reads the latest version. `lease` is the caller's, kept from one
     /// operation to the next ([`LatestLease`]).

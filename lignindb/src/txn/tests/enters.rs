@@ -861,3 +861,201 @@ fn a_line_of_subtrees_one_in_the_other_is_shown_by_key_as_with_frames() {
     (framed.txn.rollback()).expect("it is rolled back");
     (by_key.txn.rollback()).expect("it is rolled back");
 }
+
+/// How the commit of a transaction ends that entered a subtree which
+/// was absent, as one that is new or if it is absent, and then dropped
+/// it or cleared its Merk, where a commit beside it entered the subtree
+/// meanwhile: with the tree type and no host as the transaction stated
+/// them (`0`), with another tree type (`1`), or under an element (`2`).
+/// `None` for a commit that is published.
+pub(crate) fn entered_then_taken(if_absent: bool, clear: bool, beside: u8) -> Option<BatchError> {
+    let (db, versions) = Db::new(128);
+    let mut world = World::new(&db, &versions);
+    let tx = world.begin();
+    planted(&world, &tx);
+    assert!(committed(world.commit(tx, &[])));
+    let subtree = model::subtree(NEW);
+    let apply = |tx: &Tx<'_>, subtrees: &[SubtreeWrite<'_>]| {
+        let scope = tx.txn.scope().expect("a scope");
+        let applied = scope.apply(&Batch {
+            subtrees,
+            ..Batch::default()
+        });
+        scope.merge();
+        applied.expect("the batch is applied");
+    };
+    let (mine, other) = (world.begin(), world.begin());
+    let first = match if_absent {
+        true => SubtreeWrite::EnterIfAbsent {
+            subtree,
+            tree_type: TREE_TYPE,
+            host: None,
+        },
+        false => SubtreeWrite::Enter {
+            subtree,
+            tree_type: TREE_TYPE,
+            host: None,
+        },
+    };
+    apply(&mine, &[first]);
+    let taken = match clear {
+        true => SubtreeWrite::Clear { subtree },
+        false => SubtreeWrite::Drop { subtree },
+    };
+    apply(&mine, &[taken]);
+    let host = HostPut {
+        subtree: model::subtree(OUTER),
+        key: b"host",
+        position: 1,
+    };
+    let (tree_type, host) = match beside {
+        0 => (TREE_TYPE, None),
+        1 => (&b"other"[..], None),
+        _ => (TREE_TYPE, Some(host)),
+    };
+    apply(
+        &other,
+        &[SubtreeWrite::EnterIfAbsent {
+            subtree,
+            tree_type,
+            host,
+        }],
+    );
+    (db.commit(&versions, &other.txn)).expect("the commit beside is published");
+    match db.commit(&versions, &mine.txn) {
+        Ok(_) => None,
+        Err(TxnError::Batch(refused)) => Some(refused),
+        Err(other) => panic!("the commit ends as {other:?}"),
+    }
+}
+
+/// How the commit of a transaction ends that entered a subtree if it is
+/// absent and found it entered, and wrote a record elsewhere, where a
+/// commit beside it then dropped that subtree: and entered nothing under
+/// the prefix (`0`), the subtree again as it was (`1`), as a tree of
+/// another type (`2`), or under an element (`3`). With how the commit
+/// ended (`None` for one that is published), the tree type of what is
+/// entered under the prefix afterwards.
+pub(crate) fn found_then_dropped(again: u8) -> (Option<BatchError>, Option<Vec<u8>>) {
+    let (db, versions) = Db::new(128);
+    let mut world = World::new(&db, &versions);
+    let tx = world.begin();
+    planted(&world, &tx);
+    assert!(committed(world.commit(tx, &[])));
+    let subtree = model::subtree(NEW);
+    let apply = |tx: &Tx<'_>, subtrees: &[SubtreeWrite<'_>], records: &[RecordWrite<'_>]| {
+        let scope = tx.txn.scope().expect("a scope");
+        let applied = scope.apply(&Batch {
+            subtrees,
+            records,
+            ..Batch::default()
+        });
+        scope.merge();
+        applied.expect("the batch is applied");
+    };
+    let enter = |tree_type, host| SubtreeWrite::EnterIfAbsent {
+        subtree,
+        tree_type,
+        host,
+    };
+    let first = world.begin();
+    apply(&first, &[enter(TREE_TYPE, None)], &[]);
+    (db.commit(&versions, &first.txn)).expect("the subtree is entered");
+    let (mine, other) = (world.begin(), world.begin());
+    // It finds the subtree entered, and writes a record elsewhere.
+    let elsewhere = [RecordWrite::put(
+        Column::Aux,
+        model::subtree(OUTER),
+        b"mine",
+        b"v",
+    )];
+    apply(&mine, &[enter(TREE_TYPE, None)], &elsewhere);
+    apply(&other, &[SubtreeWrite::Drop { subtree }], &[]);
+    let host = HostPut {
+        subtree: model::subtree(OUTER),
+        key: b"host",
+        position: 1,
+    };
+    match again {
+        0 => {}
+        1 => apply(&other, &[enter(TREE_TYPE, None)], &[]),
+        2 => apply(&other, &[enter(&b"other"[..], None)], &[]),
+        _ => apply(&other, &[enter(TREE_TYPE, Some(host))], &[]),
+    }
+    (db.commit(&versions, &other.txn)).expect("the commit beside is published");
+    let ended = match db.commit(&versions, &mine.txn) {
+        Ok(_) => None,
+        Err(TxnError::Batch(refused)) => Some(refused),
+        Err(other) => panic!("the commit ends as {other:?}"),
+    };
+    let after = world.begin();
+    let entered = shown(&after, NEW).map(|(_, tree_type, _)| tree_type);
+    (ended, entered)
+}
+
+/// An enter of a subtree if it is absent that finds the subtree entered
+/// is one of the transaction's writes all the same, and is laid out
+/// again over a commit beside it. Where that commit dropped the
+/// subtree, the transaction's commit enters it, as the enter states it.
+/// Where that commit also entered it again as it was, the transaction
+/// commits and leaves it. Where it entered it with another tree type,
+/// or under an element, the transaction's commit is refused for the
+/// difference and the subtree stays as that commit entered it.
+#[test]
+fn an_enter_if_absent_that_found_its_subtree_is_laid_out_again_over_a_drop() {
+    let stated = Some(TREE_TYPE.to_vec());
+    assert_eq!(found_then_dropped(0), (None, stated.clone()));
+    assert_eq!(found_then_dropped(1), (None, stated.clone()));
+    let (refused, entered) = found_then_dropped(2);
+    assert!(
+        matches!(
+            &refused,
+            Some(BatchError::EnteredOtherwise { differs, .. })
+                if matches!(**differs, Differs::TreeType { .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(entered, Some(b"other".to_vec()));
+    let (refused, entered) = found_then_dropped(3);
+    assert!(
+        matches!(
+            &refused,
+            Some(BatchError::EnteredOtherwise { differs, .. })
+                if matches!(**differs, Differs::Host { .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(entered, stated);
+}
+
+/// An enter is judged again where its transaction's writes are laid out
+/// over a commit beside it, whatever the transaction did to the subtree
+/// afterwards: a drop or a clear of what it entered does not take the
+/// enter out of what is laid out.
+#[test]
+fn an_enter_that_its_transaction_drops_or_clears_is_judged_again_at_the_commit() {
+    let subtree = model::subtree(NEW);
+    for clear in [false, true] {
+        // An enter if absent finds the subtree that the commit entered as
+        // it states it, and is refused where that one is another.
+        assert_eq!(entered_then_taken(true, clear, 0), None, "{clear}");
+        for beside in [1, 2] {
+            let ended = entered_then_taken(true, clear, beside);
+            let named = matches!(
+                &ended,
+                Some(BatchError::EnteredOtherwise { subtree: of, .. }) if *of == subtree
+            );
+            assert!(named, "{clear} {beside}: {ended:?}");
+        }
+        // An enter of a subtree that is new is refused whatever the
+        // commit entered.
+        for beside in 0..3 {
+            let ended = entered_then_taken(false, clear, beside);
+            assert_eq!(
+                ended,
+                Some(BatchError::Entered { subtree }),
+                "{clear} {beside}"
+            );
+        }
+    }
+}

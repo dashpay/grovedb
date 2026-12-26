@@ -675,6 +675,211 @@ fn details(stats: &DbStats) -> Vec<Detail> {
         .collect()
 }
 
+/// Whether the bench writes LigninDB through the writer that keeps
+/// nothing (`lignindb::writer`): `LIGNIN_BENCH_KEEPS_NOTHING=1`.
+fn keeps_nothing() -> bool {
+    std::env::var_os("LIGNIN_BENCH_KEEPS_NOTHING").is_some_and(|value| value == "1")
+}
+
+/// The names of the writer's counts, in the order [`counted`] gives them.
+const COUNTED: [&str; 22] = [
+    "hits",
+    "misses",
+    "by_key",
+    "page_reads_at_writes",
+    "hashes",
+    "records",
+    "made",
+    "removed",
+    "stated",
+    "same",
+    "applications",
+    "by_key_applications",
+    "by_key_lost",
+    "by_key_root",
+    "by_key_unplaced",
+    "roots",
+    "roots_by_host",
+    "groups",
+    "group_bytes",
+    "entered",
+    "taken_out",
+    "found",
+];
+
+/// What the writer that keeps nothing has counted so far.
+fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 22]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counts = db.engine().unkept_counts()?;
+    Some([
+        counts.hits.load(Relaxed),
+        counts.misses.load(Relaxed),
+        counts.by_key.load(Relaxed),
+        counts.base_reads_at_writes.load(Relaxed),
+        counts.hashes.load(Relaxed),
+        counts.records.load(Relaxed),
+        counts.made.load(Relaxed),
+        counts.removed.load(Relaxed),
+        counts.stated.load(Relaxed),
+        counts.same.load(Relaxed),
+        counts.applications.load(Relaxed),
+        counts.by_key_applications.load(Relaxed),
+        counts.by_key_lost.load(Relaxed),
+        counts.by_key_root.load(Relaxed),
+        counts.by_key_unplaced.load(Relaxed),
+        counts.roots.load(Relaxed),
+        counts.roots_by_host.load(Relaxed),
+        counts.groups.load(Relaxed),
+        counts.group_bytes.load(Relaxed),
+        counts.entered.load(Relaxed),
+        counts.taken_out.load(Relaxed),
+        counts.found.load(Relaxed),
+    ])
+}
+
+/// The writer's counts as each block found them when it began and left
+/// them when it was committed, in the order of the blocks: kept in memory
+/// and printed when the engine is dropped, so that a block prints
+/// nothing.
+static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 22])>> = std::sync::Mutex::new(Vec::new());
+
+fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
+    if let Some(counts) = counted(db) {
+        let mut blocks = BLOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        blocks.push((committed, counts));
+    }
+}
+
+/// What the bench does beside the workload on the writer that keeps
+/// nothing, by `LIGNIN_BENCH_DROPS`: it measures what a subtree that was
+/// dropped costs the transitions that come after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    Nothing,
+    /// `once`: before the first block, one commit enters a small tree
+    /// under the root and a second drops it ([`write_beside`]).
+    DropOnce,
+    /// `each`: in each transition, before its batch, a small tree is
+    /// entered under the root and dropped.
+    DropEach,
+    /// `item`: in each transition, before its batch, an item is put
+    /// under the root three times and deleted: as many calls as `each`
+    /// makes, and no subtree.
+    ItemEach,
+}
+
+fn beside() -> Beside {
+    let asked = std::env::var_os("LIGNIN_BENCH_DROPS");
+    match asked.as_ref().and_then(|value| value.to_str()) {
+        Some("once") => Beside::DropOnce,
+        Some("each") => Beside::DropEach,
+        Some("item") => Beside::ItemEach,
+        _ => Beside::Nothing,
+    }
+}
+
+/// The key under the root that [`Beside`] writes at.
+const BESIDE_KEY: &[u8] = b"\xfe beside the workload";
+
+/// How often a subtree was dropped, or an item deleted, beside the
+/// workload.
+static BESIDE_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many calls [`write_beside`] makes.
+const BESIDE_CALLS: usize = 4;
+
+/// Makes, through `transaction`, those of the calls beside the workload
+/// that `calls` names. With `tree` they enter a small tree under the root
+/// and drop it: the tree is put with nothing in it, an item is put into
+/// it, an item is put over the tree, with which its subtree leaves, and
+/// that item is deleted. Without, an item is put under the root three
+/// times and deleted: as many calls, and no subtree. A tree is not
+/// deleted here: the delete of a tree asks for a cursor over the nodes of
+/// its Merk, which the writer that keeps nothing does not take. What the
+/// calls cost is not counted for the workload.
+fn write_beside(
+    db: &GroveDb<LigninEngine>,
+    transaction: &Transaction<'_, LigninEngine>,
+    tree: bool,
+    calls: std::ops::Range<usize>,
+    grove_version: &GroveVersion,
+) -> Result<(), BenchError> {
+    use grovedb::{operations::insert::InsertOptions, BackwardsReferences, Element};
+
+    use crate::workload::apply::{DELETE_OPTIONS, INSERT_OPTIONS};
+    let over = InsertOptions {
+        validate_insertion_does_not_override_tree: false,
+        backwards_references: BackwardsReferences::DontCheck,
+        ..INSERT_OPTIONS
+    };
+    let item = |bytes: &[u8]| Element::new_item(bytes.to_vec());
+    let (root, under): (Vec<Vec<u8>>, _) = (Vec::new(), vec![BESIDE_KEY.to_vec()]);
+    let put = |path: &[Vec<u8>], key: &[u8], element, options| {
+        db.insert(
+            path,
+            key,
+            element,
+            Some(options),
+            Some(transaction),
+            grove_version,
+        )
+    };
+    for call in calls {
+        let made = match (call, tree) {
+            (0, true) => put(&root, BESIDE_KEY, Element::empty_tree(), INSERT_OPTIONS),
+            (0, false) => put(&root, BESIDE_KEY, item(b"u"), INSERT_OPTIONS),
+            (1, true) => put(&under, b"k", item(b"v"), INSERT_OPTIONS),
+            (1, false) => put(&root, BESIDE_KEY, item(b"v"), INSERT_OPTIONS),
+            (2, _) => put(&root, BESIDE_KEY, item(b"w"), over.clone()),
+            _ => db.delete(
+                root.as_slice(),
+                BESIDE_KEY,
+                Some(DELETE_OPTIONS),
+                Some(transaction),
+                grove_version,
+            ),
+        };
+        made.value?;
+    }
+    Ok(())
+}
+
+/// Whether the bench holds a view of the writer that keeps nothing
+/// across every commit, as a reader that answers queries does:
+/// `LIGNIN_BENCH_HOLDS_VIEW=1`. A commit then finds the view before it
+/// held, and writes to one that shares with it.
+fn holds_view() -> bool {
+    std::env::var_os("LIGNIN_BENCH_HOLDS_VIEW").is_some_and(|value| value == "1")
+}
+
+impl Drop for LigninDbEngine {
+    fn drop(&mut self) {
+        let Some(counts) = counted(&self.db) else {
+            return;
+        };
+        eprintln!("KEEPS NOTHING columns: {}", COUNTED.join(" "));
+        let beside = BESIDE_MADE.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("KEEPS NOTHING beside the workload: {beside}");
+        let blocks = BLOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = |counts: &[u64; 22]| {
+            let row: Vec<String> = counts.iter().map(u64::to_string).collect();
+            row.join(" ")
+        };
+        for (committed, counts) in blocks.iter() {
+            let what = match committed {
+                true => "commit",
+                false => "begin",
+            };
+            eprintln!("KEEPS NOTHING {what}: {}", row(counts));
+        }
+        eprintln!("KEEPS NOTHING end: {}", row(&counts));
+    }
+}
+
 impl LigninDbEngine {
     /// The database underneath.
     pub fn grove(&self) -> &GroveDb<LigninEngine> {
@@ -687,8 +892,11 @@ impl LigninDbEngine {
 
     /// Opens the database in `dir` as `tuning` says.
     pub(super) fn open_tuned(dir: &Path, tuning: Tuning) -> Result<Self, BenchError> {
-        let engine =
-            LigninEngine::open_with(dir, &tuning.options).map_err(grovedb::Error::StorageError)?;
+        let engine = match keeps_nothing() {
+            true => LigninEngine::open_keeping_nothing(dir, &tuning.options),
+            false => LigninEngine::open_with(dir, &tuning.options),
+        }
+        .map_err(grovedb::Error::StorageError)?;
         Ok(LigninDbEngine {
             db: GroveDb::from_engine(engine),
             dir: dir.to_path_buf(),
@@ -746,6 +954,23 @@ impl Engine for LigninDbEngine {
     }
 
     fn begin_block(&self) -> LigninDbBlock<'_> {
+        // One commit enters a small tree and a second drops it, before
+        // the first block of the sitting.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if keeps_nothing() && beside() == Beside::DropOnce {
+            ONCE.call_once(|| {
+                let version = GroveVersion::latest();
+                for calls in [0..2, 2..BESIDE_CALLS] {
+                    let transaction = self.db.start_transaction();
+                    let made = write_beside(&self.db, &transaction, true, calls, version);
+                    made.expect("the calls beside the workload");
+                    let committed = self.db.commit_transaction(transaction).value;
+                    committed.expect("a commit beside the workload");
+                }
+                BESIDE_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        count_block(&self.db, false);
         LigninDbBlock {
             db: &self.db,
             transaction: self.db.start_transaction(),
@@ -760,6 +985,8 @@ impl Engine for LigninDbEngine {
         self.stood.look(watch.log_held, watch.unwritten as u64);
         match self.pace {
             Pace::Free => Ok(()),
+            // Nothing is written back where nothing is kept.
+            Pace::Block if keeps_nothing() => Ok(()),
             Pace::Block => self.wait_for_write_back(Instant::now() + BACKGROUND_TIMEOUT),
         }
     }
@@ -897,6 +1124,17 @@ impl Block for LigninDbBlock<'_> {
             }
             _ => &self.transaction,
         };
+        if matches!(op, Op::Batch(_)) && keeps_nothing() {
+            let tree = match beside() {
+                Beside::DropEach => Some(true),
+                Beside::ItemEach => Some(false),
+                Beside::Nothing | Beside::DropOnce => None,
+            };
+            if let Some(tree) = tree {
+                write_beside(self.db, transaction, tree, 0..BESIDE_CALLS, grove_version)?;
+                BESIDE_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let CostContext { value, cost } = apply(self.db, op, Some(transaction), grove_version);
         match value? {
             Outcome::Abandoned => self.transaction = self.db.start_transaction(),
@@ -917,7 +1155,14 @@ impl Block for LigninDbBlock<'_> {
                     .to_string(),
             ));
         }
-        Ok(self.db.commit_transaction(self.transaction).value?)
+        let held = match holds_view() {
+            true => self.db.engine().unkept_view(),
+            false => None,
+        };
+        let committed = self.db.commit_transaction(self.transaction).value;
+        drop(held);
+        count_block(self.db, true);
+        Ok(committed?)
     }
 }
 

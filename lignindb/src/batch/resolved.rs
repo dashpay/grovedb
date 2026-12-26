@@ -189,6 +189,24 @@ impl<C> Resolved<C> {
         &self.enters
     }
 
+    /// Stages more into the batch that was resolved, and resolves it
+    /// again: `stage` is given the batch as it was before it was
+    /// resolved, where it held the outcomes of keys alone, with no
+    /// statement of a subtree and no move. Where the batch is refused
+    /// then, this one is left with nothing.
+    pub fn stage_more(
+        &mut self,
+        stage: impl FnOnce(&super::StagedBatch<C>),
+    ) -> Result<(), BatchError> {
+        let batch = super::StagedBatch::of(std::mem::take(&mut self.staged));
+        stage(&batch);
+        self.hung.clear();
+        self.leaves.clear();
+        self.enters.clear();
+        *self = Self::new(batch.into_staged())?;
+        Ok(())
+    }
+
     /// Whether the batch moves a subtree ([`StagedBatch::move_subtree`](super::StagedBatch::move_subtree)).
     pub fn moves(&self) -> bool {
         !self.staged.moves.is_empty()

@@ -23,9 +23,9 @@ use lignindb::{
 
 use super::{
     access::{
-        column, fault, kept_key, link_of, own_key, Access, BatchPart, LigninEntryRefused,
-        LinkWrite, Location, MerkChange, NodeKey, NodeWrite, Prefix, RecordChange, RootWrite,
-        SubtreeChange, ValueWrite, Write, Written,
+        column, fault, kept_key, link_of, own_key, Access, BatchPart, HeldBeside, KeptValue,
+        LigninEntryRefused, LinkWrite, Location, MerkChange, NodeKey, NodeWrite, Prefix,
+        RecordChange, RootWrite, SubtreeChange, ValueWrite, Write, Written,
     },
     feature::{encode_aggregate, encode_feature},
     hash::{held_link, stale_hashes, HeldLink},
@@ -63,7 +63,7 @@ fn link_write(link: &Link) -> Result<(LinkWrite, HeldLink), Error> {
     Ok((write, held))
 }
 
-fn prepare(node: &TreeNode, change: NodeChange) -> Result<(NodeWrite, usize), Error> {
+fn prepare(node: &TreeNode, change: NodeChange, holds: bool) -> Result<(NodeWrite, usize), Error> {
     use ed::Encode;
 
     let stale = stale_hashes(node);
@@ -110,6 +110,18 @@ fn prepare(node: &TreeNode, change: NodeChange) -> Result<(NodeWrite, usize), Er
             hint: None,
             read: None,
             hosted: None,
+            // A node that Merk holds without its value has none to keep
+            // here.
+            held: match change {
+                NodeChange::StructureChanged | NodeChange::HashOnly
+                    if holds && !node.value_absent() =>
+                {
+                    Some(node.value_as_slice().into())
+                }
+                _ => None,
+            },
+            read_at: None,
+            made: false,
         },
         record_len,
     ))
@@ -162,6 +174,9 @@ pub struct LigninChangeSet {
     /// The subtree that the handle of the change set keeps its root-key
     /// record under, where it keeps it outside its own.
     root_keys: Option<Prefix>,
+    /// Whether the change set holds the value of each node that keeps
+    /// its value ([`Self::holding_values`]).
+    holds: bool,
 }
 
 impl fmt::Debug for LigninChangeSet {
@@ -198,6 +213,7 @@ impl LigninChangeSet {
             loose: None,
             tree_reads: Vec::new(),
             root_keys: None,
+            holds: false,
         }
     }
 
@@ -205,6 +221,15 @@ impl LigninChangeSet {
     /// `home`, if its handle keeps it outside its own.
     pub(super) fn keeping_root_keys_in(mut self, home: Option<Prefix>) -> Self {
         self.root_keys = home;
+        self
+    }
+
+    /// The change set, which with `holds` keeps the value of each node
+    /// that Merk writes with its value kept, as Merk holds it: for a
+    /// transaction that holds a waiting batch to a stamp
+    /// ([`Access::stamp`]).
+    pub(super) const fn holding_values(mut self, holds: bool) -> Self {
+        self.holds = holds;
         self
     }
 
@@ -241,7 +266,7 @@ impl LigninChangeSet {
         change: NodeChange,
     ) -> Result<Self, Error> {
         let mut change_set = Self::new(subtree, false);
-        let (node, record_len) = prepare(node, change)?;
+        let (node, record_len) = prepare(node, change, false)?;
         change_set.nodes.push((
             node,
             PutSizes {
@@ -267,16 +292,21 @@ impl LigninChangeSet {
         change_set
     }
 
-    /// Takes the hint of each written node from `hints`, and the handle its
-    /// value was read with from `reads`.
+    /// Takes the hint of each written node from `hints`, the handle its
+    /// value was read with from `reads`, and the version of that read
+    /// from `read_at` where the handle noted one.
     pub(super) fn hint(
         &mut self,
         hints: &HashMap<NodeKey, Location>,
         reads: &HashMap<NodeKey, Option<Location>>,
+        read_at: &HashMap<NodeKey, u64>,
     ) {
         for (node, _) in &mut self.nodes {
             node.hint = hints.get(node.key.as_slice()).copied();
             node.read = reads.get(node.key.as_slice()).copied().flatten();
+            if !read_at.is_empty() {
+                node.read_at = read_at.get(node.key.as_slice()).copied();
+            }
         }
     }
 
@@ -463,6 +493,7 @@ impl NodeChangeSet for LigninChangeSet {
                 true => NodeChange::ValueWritten,
                 false => change,
             },
+            self.holds,
         ))
     }
 
@@ -485,6 +516,7 @@ impl NodeChangeSet for LigninChangeSet {
             None => (None, None),
         };
         let cost = MODEL.complete_new_key_cost(cost, stored_key_len(key));
+        node.made = cost.as_ref().is_some_and(|cost| cost.new_node);
         let sizes = match &mut self.immediate {
             Some(charge) => {
                 charge
@@ -594,7 +626,7 @@ pub struct LigninApplied {
     /// Each batch that was applied, with where its written nodes are, for
     /// each of its Merks in the order of the batch. A node that is kept as
     /// an unlinked record has no cell, and none is named for it.
-    parts: Vec<(Resolved<Charge>, Vec<Vec<Option<Location>>>)>,
+    parts: Vec<(Resolved<Charge>, Vec<Laid>, Vec<Vec<Option<Location>>>)>,
     /// How many node values the batch stated that the transaction did not
     /// hold: the values that were written.
     pub values_written: usize,
@@ -604,10 +636,10 @@ pub struct LigninApplied {
 }
 
 impl LigninApplied {
-    fn take_in(&mut self, part: Resolved<Charge>, written: Written) {
+    fn take_in(&mut self, part: Resolved<Charge>, laid: Vec<Laid>, written: Written) {
         self.values_written += written.values_written;
         self.values_kept += written.values_kept;
-        self.parts.push((part, written.locations));
+        self.parts.push((part, laid, written.locations));
     }
 
     /// Shows `seen` where each batch that was applied left each node of
@@ -626,7 +658,18 @@ impl LigninApplied {
         mut seen: impl FnMut(&[u8], Option<Location>),
     ) {
         let subtree = Subtree::new(*subtree);
-        for (part, locations) in &self.parts {
+        for (part, laid, locations) in &self.parts {
+            // The Merks that were kept beside the resolved batch are
+            // the first of the batch that was handed over.
+            let mut locations = locations.iter();
+            for (laid, locations) in laid.iter().zip(locations.by_ref()) {
+                if laid.prefix != *subtree.as_bytes() {
+                    continue;
+                }
+                for ((node, _), location) in laid.nodes.iter().zip(locations) {
+                    seen(node.key.as_slice(), *location);
+                }
+            }
             part.with_batch(|batch| {
                 let merks = batch.merks.iter().zip(locations);
                 for (merk, locations) in merks.filter(|(merk, _)| merk.subtree == subtree) {
@@ -744,6 +787,118 @@ pub struct LigninBatch {
     marks: Mutex<Marks>,
 }
 
+/// The nodes of one change set as its handle staged them, kept beside
+/// the engine's batch ([`Marks::laid`]): the change set of a handle that
+/// told a stamp ([`Access::stamp`]), of a Merk that the batch was told
+/// nothing else of. Its nodes are in the order of their keys, each key
+/// once, and so are the keys it removes, which are none of the nodes'.
+struct Laid {
+    prefix: Prefix,
+    /// The element that the handle named as the host of the Merk.
+    host: Option<LigninHost>,
+    /// The operation of the engine's batch that the change set was staged
+    /// in ([`StagedBatch::operation`]).
+    at: u64,
+    /// The stamp its handle was opened under.
+    stamp: Option<(u64, u64)>,
+    nodes: Vec<(NodeWrite, PutSizes)>,
+    /// What the put of each node is charged, worked out where it was
+    /// staged, in the order of the nodes.
+    charges: Vec<Charge>,
+    removed: Vec<(Vec<u8>, Option<KeyValueStorageCost>)>,
+    root: RootWrite,
+}
+
+impl fmt::Debug for Laid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Laid")
+            .field("prefix", &self.prefix)
+            .field("nodes", &self.nodes.len())
+            .field("removed", &self.removed.len())
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Laid {
+    /// The node that the change set puts under `key`.
+    fn node(&self, key: &[u8]) -> Option<&NodeWrite> {
+        let found = (self.nodes).binary_search_by(|(node, _)| node.key.as_slice().cmp(key));
+        found.ok().map(|at| &self.nodes[at].0)
+    }
+
+    /// Whether the change set removes the node under `key`.
+    fn removes(&self, key: &[u8]) -> bool {
+        let found = (self.removed).binary_search_by(|(removed, _)| removed.as_slice().cmp(key));
+        found.is_ok()
+    }
+
+    /// What the change set holds for each key, in the order of the keys.
+    fn outcomes(&self) -> impl Iterator<Item = (&[u8], LigninOutcome<'_>)> {
+        let mut nodes = self.nodes.iter().map(|(node, _)| node).peekable();
+        let mut removed = self
+            .removed
+            .iter()
+            .map(|(key, _)| key.as_slice())
+            .peekable();
+        std::iter::from_fn(move || {
+            let first = match (nodes.peek(), removed.peek()) {
+                (Some(node), Some(removed)) => node.key.as_slice() < *removed,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            match first {
+                true => nodes.next().map(|node| {
+                    let stated = match &node.value {
+                        ValueWrite::Stated(value) => Some(value.as_slice()),
+                        ValueWrite::Kept => None,
+                    };
+                    (node.key.as_slice(), LigninOutcome::Put(stated))
+                }),
+                false => removed.next().map(|key| (key, LigninOutcome::Removed)),
+            }
+        })
+    }
+
+    /// Makes the calls of the change set on the engine's batch, as the
+    /// operation it was staged in, and keeps the values its handle held
+    /// in `held`.
+    fn stage(self, staged: &StagedBatch<Charge>, held: &mut HeldBeside) {
+        let subtree = Subtree::new(self.prefix);
+        staged.as_operation(self.at, |earlier| {
+            if let Some(host) = &self.host {
+                let hosted: Vec<Subtree> = host.hosted.iter().copied().map(Subtree::new).collect();
+                earlier.host(Subtree::new(host.subtree), &host.key, &hosted);
+            }
+            for ((mut node, _), charge) in self.nodes.into_iter().zip(self.charges) {
+                if let Some(value) = node.held.take() {
+                    held.keep(
+                        self.prefix,
+                        node.key.clone(),
+                        value,
+                        node.read_at,
+                        self.stamp,
+                    );
+                }
+                earlier.put_node(subtree, &node_put(&node), charge);
+            }
+            for (key, cost) in self.removed {
+                earlier.delete_node(subtree, &key, Charge::Delete(cost));
+            }
+            if let RootWrite::Set(root) = &self.root {
+                earlier.set_root(subtree, root.as_deref());
+            }
+        });
+    }
+}
+
+/// The place of the change set of the Merk `prefix` among `laid`, which is
+/// in the order of the prefixes.
+fn laid_of<'a>(laid: &'a [Laid], prefix: &Prefix) -> Option<&'a Laid> {
+    let found = laid.binary_search_by(|laid| laid.prefix.cmp(prefix));
+    found.ok().map(|at| &laid[at])
+}
+
 /// What a batch keeps beside the outcomes: the subtrees that a staged
 /// write is in, in any column, each as its handle named it, what it was
 /// told of subtrees that are moved, and the subtrees that the batch states
@@ -788,6 +943,15 @@ struct Marks {
     /// name their root, each as the latest such read found it
     /// ([`LigninBatch::note_root_left_behind`]).
     roots_left_behind: BTreeMap<Prefix, RootLeftBehind>,
+    /// What the handles that staged into the batch held beside it.
+    held: HeldBeside,
+    /// The change sets that are kept beside the engine's batch, in the
+    /// order they were staged, each of another Merk ([`Laid`]).
+    laid: Vec<Laid>,
+    /// Whether the batch keeps no change set beside the engine's batch
+    /// any more: it was told something that a change set kept so could
+    /// meet ([`LigninBatch::unlay`]).
+    unlaid: bool,
 }
 
 impl Marks {
@@ -842,6 +1006,8 @@ impl Marks {
         for (home, keys) in other.kept {
             self.kept.entry(home).or_default().extend(keys);
         }
+        self.held.take_in(other.held);
+        self.unlaid = true;
     }
 }
 
@@ -871,8 +1037,24 @@ impl LigninBatch {
         let marks = self.marks();
         marks.moved.is_empty()
             && marks.moves.is_empty()
+            && marks.laid.is_empty()
             && self.staged.is_empty()
             && marks.converted.is_empty()
+    }
+
+    /// Makes the calls of every change set that the batch keeps beside
+    /// the engine's batch on that batch, each as the operation it was
+    /// staged in, and keeps none beside it from here on: whoever calls
+    /// this is about to tell the batch something that such a change set
+    /// could meet. A key of such a change set was staged once and nothing
+    /// was said of its Merk or of a subtree since, so its calls come to
+    /// what they would have come to at their time
+    /// ([`StagedBatch::as_operation`]).
+    fn unlay(&self, marks: &mut Marks) {
+        marks.unlaid = true;
+        for laid in std::mem::take(&mut marks.laid) {
+            laid.stage(&self.staged, &mut marks.held);
+        }
     }
 
     /// Marks the boundary between two operations that share the batch:
@@ -896,7 +1078,9 @@ impl LigninBatch {
     /// states it from the subtree directory ([`LigninSettled::move_as`]):
     /// a batch with a pair that nobody stated is refused there.
     pub fn move_subtree(&self, from: &Prefix, to: &Prefix) {
-        self.marks().moves.push((*from, *to));
+        let mut marks = self.marks();
+        self.unlay(&mut marks);
+        marks.moves.push((*from, *to));
     }
 
     /// Says that the walk of a move was asked for the subtree `from`, to
@@ -906,7 +1090,9 @@ impl LigninBatch {
     /// ([`LigninSettled::moves_of_none`]), and can hold the element that
     /// the batch puts over `to` against it.
     pub fn move_of_none(&self, from: &Prefix, to: &Prefix) {
-        self.marks().absent.push((*from, *to));
+        let mut marks = self.marks();
+        self.unlay(&mut marks);
+        marks.absent.push((*from, *to));
     }
 
     /// Stages what a record of a moved subtree is charged where it lands:
@@ -930,6 +1116,7 @@ impl LigninBatch {
         let cost = MODEL.complete_new_key_cost(Some(cost), stored_key_len(key));
         let charge = Charge::put(Keyspace::Data, key, record_len, None, cost);
         let mut marks = self.marks();
+        self.unlay(&mut marks);
         let at = marks.generation;
         marks.moved.insert((*to, key.to_vec()), (at, charge));
     }
@@ -940,6 +1127,7 @@ impl LigninBatch {
     /// and stands unless the same operation staged a charge for the key.
     pub fn charge_cleared(&self, from: &Prefix, key: &[u8], cost: KeyValueStorageCost) {
         let mut marks = self.marks();
+        self.unlay(&mut marks);
         let at = marks.generation;
         let charge = (at, Charge::Delete(Some(cost)));
         match marks.moved.entry((*from, key.to_vec())) {
@@ -973,8 +1161,13 @@ impl LigninBatch {
     /// Merges `other` as a later operation: each of its outcomes takes the
     /// place of what this batch holds for the key.
     pub fn merge_overwriting(&self, other: Self) {
+        // A change set that either batch keeps beside the engine's batch
+        // is put into that one first: the merge is of the engine's
+        // batches.
+        other.unlay(&mut other.marks());
         let marks = other.marks.into_inner();
         let mut own = self.marks();
+        self.unlay(&mut own);
         own.take_in(marks.unwrap_or_else(PoisonError::into_inner));
         self.staged.merge_overwriting(other.staged);
     }
@@ -1001,7 +1194,8 @@ impl LigninBatch {
         entering(subtree, tree_type, false)?;
         // What the element hosts and the enter are staged as one: no
         // batch is taken between the two.
-        let _held = self.marks();
+        let mut held = self.marks();
+        self.unlay(&mut held);
         self.host(subtree);
         (self.staged).enter(Subtree::new(subtree.prefix), tree_type);
         Ok(())
@@ -1022,6 +1216,7 @@ impl LigninBatch {
     pub fn convert(&self, subtree: &LigninSubtree, tree_type: &[u8]) -> Result<(), Error> {
         let convert = converting(subtree, tree_type)?;
         let mut marks = self.marks();
+        self.unlay(&mut marks);
         self.host(subtree);
         marks.converted.insert(subtree.prefix, convert);
         Ok(())
@@ -1035,7 +1230,8 @@ impl LigninBatch {
     /// is that element with the subtrees it hosts afterwards, and the batch
     /// names them in its node if it writes one.
     pub fn drop_subtree(&self, subtree: &LigninSubtree) {
-        let _held = self.marks();
+        let mut held = self.marks();
+        self.unlay(&mut held);
         self.host(subtree);
         self.staged.drop_subtree(Subtree::new(subtree.prefix));
     }
@@ -1060,14 +1256,16 @@ impl LigninBatch {
     }
 
     /// Stages `change_set`. `began_empty` says that it is of a writer
-    /// that began with no node ([`LigninSettled::began_empty`]), and
-    /// `path` is the path that the handle which hands it over was opened
-    /// by, if it was told one.
+    /// that began with no node ([`LigninSettled::began_empty`]), `path`
+    /// is the path that the handle which hands it over was opened by, if
+    /// it was told one, and `stamp` the stamp that handle was opened
+    /// under ([`Access::stamp`]).
     pub(super) fn stage(
         &self,
         change_set: LigninChangeSet,
         began_empty: bool,
         path: Option<&[Vec<u8>]>,
+        stamp: Option<(u64, u64)>,
     ) -> Result<(), Error> {
         // A batch keeps one outcome for each key and not the change set, so
         // nothing would tell the transaction that the Merk is whole.
@@ -1100,8 +1298,36 @@ impl LigninBatch {
         let kept_outside = |record: &RecordOp| record.change.home.is_some();
         let into_the_subtree = writes_nodes || !records.iter().all(kept_outside);
         let mut marks = self.marks();
+        // The nodes of a handle that told a stamp are kept as they are,
+        // beside the engine's batch, while the batch is told nothing
+        // that they could meet: a Merk comes once, its keys in their
+        // order, a removed key is none that is put, and no flat record
+        // of the data column is charged among them. Anything else puts
+        // what is kept so into the engine's batch first.
+        let data_records = (records.iter()).any(|record| record.change.keyspace == Keyspace::Data);
+        let in_order = || {
+            let keys = |at: usize| nodes[at].0.key.as_slice();
+            let nodes_in_order = (1..nodes.len()).all(|at| keys(at - 1) < keys(at));
+            let removed_in_order = removed.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            let put = |key: &[u8]| {
+                (nodes.binary_search_by(|(node, _)| node.key.as_slice().cmp(key))).is_ok()
+            };
+            nodes_in_order && removed_in_order && !removed.iter().any(|(key, _)| put(key))
+        };
+        let lays = writes_nodes
+            && stamp.is_some()
+            && !marks.unlaid
+            && !data_records
+            && !marks.laid.iter().any(|laid| laid.prefix == named.prefix)
+            && in_order();
+        if (writes_nodes || data_records) && !lays {
+            self.unlay(&mut marks);
+        }
+        marks.held.stage(stamp);
         if writes_nodes {
-            self.host(&named);
+            if !lays {
+                self.host(&named);
+            }
             *marks.merks.entry(named.prefix).or_default() |= began_empty;
             let over = over_trees.into_iter().map(|key| (named.prefix, key));
             marks.over_trees.extend(over);
@@ -1112,18 +1338,43 @@ impl LigninBatch {
         if let (true, Some(path)) = (into_the_subtree, path) {
             (marks.paths.entry(named.prefix)).or_insert_with(|| path.to_vec());
         }
-        for (node, sizes) in nodes {
-            let (record_len, children) = (sizes.record_len, sizes.children);
-            let key = node.key.as_slice();
-            let charge = Charge::put(Keyspace::Data, key, record_len, children, sizes.cost);
-            self.staged.put_node(subtree, &node_put(&node), charge);
-        }
-        for (key, cost) in removed {
-            (self.staged).delete_node(subtree, &key, Charge::Delete(cost));
-        }
-        // The root of a Merk changes only with a node.
-        if let (true, RootWrite::Set(root)) = (writes_nodes, &root) {
-            self.staged.set_root(subtree, root.as_deref());
+        if lays {
+            let mut nodes = nodes;
+            let charges = (nodes.iter_mut())
+                .map(|(node, sizes)| {
+                    let (children, cost) = (sizes.children.take(), sizes.cost.take());
+                    let key = node.key.as_slice();
+                    Charge::put(Keyspace::Data, key, sizes.record_len, children, cost)
+                })
+                .collect();
+            marks.laid.push(Laid {
+                prefix: named.prefix,
+                host: named.host.clone(),
+                at: self.staged.operation(),
+                stamp,
+                nodes,
+                charges,
+                removed,
+                root,
+            });
+        } else {
+            for (mut node, sizes) in nodes {
+                let (record_len, children) = (sizes.record_len, sizes.children);
+                if let Some(held) = node.held.take() {
+                    let key = node.key.clone();
+                    (marks.held).keep(named.prefix, key, held, node.read_at, stamp);
+                }
+                let key = node.key.as_slice();
+                let charge = Charge::put(Keyspace::Data, key, record_len, children, sizes.cost);
+                self.staged.put_node(subtree, &node_put(&node), charge);
+            }
+            for (key, cost) in removed {
+                (self.staged).delete_node(subtree, &key, Charge::Delete(cost));
+            }
+            // The root of a Merk changes only with a node.
+            if let (true, RootWrite::Set(root)) = (writes_nodes, &root) {
+                self.staged.set_root(subtree, root.as_deref());
+            }
         }
         for RecordOp { change, cost } in records {
             // A record that its handle keeps outside its subtree is
@@ -1174,6 +1425,8 @@ impl LigninBatch {
         let LigninBatch { staged, marks } = self.take_pending();
         let mut marks = marks.into_inner().unwrap_or_else(PoisonError::into_inner);
         let moved = std::mem::take(&mut marks.moved);
+        let mut laid = std::mem::take(&mut marks.laid);
+        laid.sort_by_key(|one| one.prefix);
         let mut charge = MODEL.batch();
         let left_behind = (marks.roots_left_behind.iter())
             .find(|(subtree, _)| marks.merks.contains_key(*subtree));
@@ -1186,12 +1439,16 @@ impl LigninBatch {
             .and_then(|resolved| {
                 let committed = committed.into().0;
                 charge_outcomes(&resolved, moved, kept, committed, &mut charge)?;
+                // The nodes that are kept beside the engine's batch are
+                // of the data keyspace, the last, and that batch holds
+                // none of it.
+                charge_laid(&laid, committed, &mut charge)?;
                 Ok(resolved)
             });
         match settled {
             Ok(resolved) => {
                 let (at_once, pending) = charge.into_parts();
-                Ok(LigninSettled::new(resolved, marks, pending)).wrap_with_cost(at_once)
+                Ok(LigninSettled::new(resolved, marks, laid, pending)).wrap_with_cost(at_once)
             }
             Err(error) => Err(error).wrap_with_cost(charge.finish(false)),
         }
@@ -1222,6 +1479,17 @@ impl LigninBatch {
 #[derive(Debug)]
 pub struct LigninSettled {
     resolved: Resolved<Charge>,
+    /// The change sets that the batch kept beside the engine's batch
+    /// ([`Laid`]), in the order of their prefixes: the resolved batch
+    /// holds no node then, and nothing of the data keyspace.
+    laid: Vec<Laid>,
+    /// Why the resolved batch refused the change sets that were kept
+    /// beside it, where they were put into it ([`Self::unlay`]).
+    refused: Option<lignindb::txn::BatchError>,
+    /// Whether the nodes of the batch went through the engine's batch,
+    /// which keeps one outcome a key of what may be several change sets
+    /// of a Merk.
+    unlaid: bool,
     written: BTreeMap<Prefix, LigninSubtree>,
     moves: Vec<(Prefix, Prefix)>,
     absent: Vec<(Prefix, Prefix)>,
@@ -1253,6 +1521,8 @@ pub struct LigninSettled {
     merks: BTreeMap<Prefix, bool>,
     /// The paths the handles of written subtrees were opened by.
     paths: BTreeMap<Prefix, Vec<Vec<u8>>>,
+    /// What the handles that staged into the batch held beside it.
+    held: HeldBeside,
     /// The subtrees that whoever applies the batch dropped with it
     /// ([`Self::drop_subtree`], [`Self::drop_under`],
     /// [`Self::drop_if_entered`]).
@@ -1477,18 +1747,82 @@ struct StatedMove {
 /// what was said of an element since ([`LigninSettled::host`]) in the
 /// place of what its handles said.
 impl BatchPart for LigninSettled {
+    fn held(&self) -> Option<&HeldBeside> {
+        Some(&self.held)
+    }
+
+    fn kept(&self, subtree: &Prefix, key: &[u8]) -> Option<KeptValue<'_>> {
+        match laid_of(&self.laid, subtree) {
+            Some(laid) => {
+                let node = laid.node(key)?;
+                Some((node.held.as_deref()?, node.read_at, laid.stamp))
+            }
+            None => self.held.value(subtree, key),
+        }
+    }
+
+    fn made(&self, subtree: &Prefix, key: &[u8]) -> bool {
+        let node = laid_of(&self.laid, subtree).and_then(|laid| laid.node(key));
+        node.is_some_and(|node| node.made)
+    }
+
+    fn tight(&self) -> bool {
+        !self.unlaid
+    }
+
     fn with_batch(
         &self,
         run: &mut dyn FnMut(&Batch<'_>) -> Result<Written, Error>,
     ) -> Result<Written, Error> {
+        if let Some(refused) = &self.refused {
+            return Err(fault(TxnError::Batch(refused.clone())));
+        }
         let told = self.drops.is_empty()
             && self.left_out.is_empty()
             && self.removing.is_empty()
             && self.not_under.is_empty()
             && self.moved.is_empty()
             && self.left_behind.is_empty();
-        if self.hosts.is_empty() && told {
+        if self.hosts.is_empty() && told && self.laid.is_empty() {
             return self.resolved.with_batch(run);
+        }
+        // The change sets that are kept beside the resolved batch are
+        // handed over as they were staged, before the Merks of that
+        // batch, of which it has none: every statement that changes what
+        // is handed over puts them into it first ([`Self::unlay`]).
+        if !self.laid.is_empty() {
+            // A put names no Merk here: what a record states of the
+            // Merks its element hosts is kept, and a root that one of
+            // these change sets states is taken into it where it is
+            // applied.
+            let nodes: Vec<Vec<NodePut<'_>>> = (self.laid.iter())
+                .map(|laid| laid.nodes.iter().map(|(node, _)| node_put(node)).collect())
+                .collect();
+            let removed: Vec<Vec<&[u8]>> = (self.laid.iter())
+                .map(|laid| laid.removed.iter().map(|(key, _)| key.as_slice()).collect())
+                .collect();
+            return self.resolved.with_batch(|batch| {
+                let laid = self.laid.iter().zip(&nodes).zip(&removed);
+                let merks: Vec<MerkWrite<'_>> = laid
+                    .map(|((laid, nodes), removed)| MerkWrite {
+                        subtree: Subtree::new(laid.prefix),
+                        nodes,
+                        removed,
+                        root: match &laid.root {
+                            RootWrite::Keep => RootPut::Keep,
+                            RootWrite::Set(root) => RootPut::Set(root.as_deref()),
+                        },
+                        anchored: false,
+                        whole: false,
+                    })
+                    .chain(batch.merks.iter().copied())
+                    .collect();
+                run(&Batch {
+                    records: batch.records,
+                    merks: &merks,
+                    subtrees: batch.subtrees,
+                })
+            });
         }
         self.resolved.with_batch(|batch| {
             // The Merks whose writes stay with the batch: a written node
@@ -1641,7 +1975,12 @@ pub enum LigninOutcome<'a> {
 }
 
 impl LigninSettled {
-    fn new(resolved: Resolved<Charge>, marks: Marks, pending: OperationCost) -> Self {
+    fn new(
+        resolved: Resolved<Charge>,
+        marks: Marks,
+        laid: Vec<Laid>,
+        pending: OperationCost,
+    ) -> Self {
         // A subtree whose every write a later operation of the batch took
         // back is written into no more. A record that its handle keeps
         // outside its subtree is a write into no subtree for this:
@@ -1658,6 +1997,8 @@ impl LigninSettled {
                 .map(|outcome| *outcome.unit.subtree.as_bytes())
                 .collect(),
         };
+        let mut live = live;
+        live.extend(laid.iter().map(|laid| laid.prefix));
         let mut written = marks.written;
         written.retain(|prefix, _| live.contains(prefix));
         let (mut merks, mut paths) = (marks.merks, marks.paths);
@@ -1665,6 +2006,9 @@ impl LigninSettled {
         paths.retain(|prefix, _| live.contains(prefix));
         Self {
             resolved,
+            laid,
+            refused: None,
+            unlaid: marks.unlaid,
             written,
             moves: marks.moves,
             absent: marks.absent,
@@ -1679,6 +2023,7 @@ impl LigninSettled {
             moved: Vec::new(),
             merks,
             paths,
+            held: marks.held,
             drops: Once::default(),
             left_out: BTreeSet::new(),
             kept,
@@ -1747,6 +2092,9 @@ impl LigninSettled {
     /// batch holds, whatever whoever applies it leaves out of it
     /// ([`Self::leave_out`]).
     pub fn empties(&self, prefix: &[u8; 32]) -> bool {
+        if let Some(laid) = laid_of(&self.laid, prefix) {
+            return laid.root == RootWrite::Set(None);
+        }
         let subtree = Subtree::new(*prefix);
         self.resolved.with_batch(|batch| {
             let mut merks = batch.merks.iter().filter(|merk| merk.subtree == subtree);
@@ -1773,10 +2121,15 @@ impl LigninSettled {
     /// applies the batch looks at what the directory has under each and
     /// drops it ([`Self::drop_subtree`]).
     pub fn removed_nodes(&self) -> impl Iterator<Item = ([u8; 32], &[u8])> {
-        self.resolved.outcomes().filter_map(|outcome| {
+        let laid = self.laid.iter().flat_map(|laid| {
+            let removed = laid.removed.iter();
+            removed.map(move |(key, _)| (laid.prefix, key.as_slice()))
+        });
+        let resolved = self.resolved.outcomes().filter_map(|outcome| {
             let node = matches!(outcome.write, Staged::NodeRemoved);
             node.then(|| (*outcome.unit.subtree.as_bytes(), outcome.key))
-        })
+        });
+        resolved.chain(laid)
     }
 
     /// The subtree of each node and each record that the batch puts, in
@@ -1786,7 +2139,9 @@ impl LigninSettled {
         let puts = (self.resolved.outcomes()).filter(|outcome| {
             outcome.is_put() && !kept_record(&self.kept, outcome.unit, outcome.key)
         });
+        let laid = (self.laid.iter()).flat_map(|laid| laid.nodes.iter().map(move |_| laid.prefix));
         puts.map(|outcome| *outcome.unit.subtree.as_bytes())
+            .chain(laid)
     }
 
     /// The path that the handle which wrote into the subtree `prefix` was
@@ -1855,7 +2210,37 @@ impl LigninSettled {
     }
 
     fn state_drop(&mut self, drop: StatedDrop) {
+        self.unlay();
         self.drops.state(drop.subtree, drop);
+    }
+
+    /// How many change sets the batch keeps beside its resolved batch.
+    #[cfg(test)]
+    pub(super) fn kept_beside(&self) -> usize {
+        self.laid.len()
+    }
+
+    /// Puts the change sets that the batch keeps beside its resolved
+    /// batch into that one, each as the operation it was staged in
+    /// ([`Laid::stage`]): whoever applies the batch states something
+    /// that changes what the batch hands over, and that is made of the
+    /// resolved batch. Where that batch refuses them, the batch is
+    /// refused with that where it is applied.
+    fn unlay(&mut self) {
+        if self.laid.is_empty() {
+            return;
+        }
+        self.unlaid = true;
+        let laid = std::mem::take(&mut self.laid);
+        let held = &mut self.held;
+        let staged = self.resolved.stage_more(|batch| {
+            for laid in laid {
+                laid.stage(batch, held);
+            }
+        });
+        if let Err(refused) = staged {
+            self.refused.get_or_insert(refused);
+        }
     }
 
     /// Says that what the batch removes under the subtree `prefix` is
@@ -1866,6 +2251,7 @@ impl LigninSettled {
     /// subtree for which the batch removes alone
     /// ([`Self::removes_alone`]).
     pub fn remove_if_entered(&mut self, prefix: &[u8; 32]) {
+        self.unlay();
         self.removing.insert(Subtree::new(*prefix));
     }
 
@@ -1873,6 +2259,11 @@ impl LigninSettled {
     /// are removals alone: it puts no node and no record under it, and
     /// states no root key for its Merk.
     pub fn removes_alone(&self, prefix: &[u8; 32]) -> bool {
+        let puts =
+            |laid: &Laid| !laid.nodes.is_empty() || matches!(laid.root, RootWrite::Set(Some(_)));
+        if laid_of(&self.laid, prefix).is_some_and(puts) {
+            return false;
+        }
         let subtree = Subtree::new(*prefix);
         let mut puts = self.resolved.outcomes().filter(|outcome| outcome.is_put());
         if puts.any(|outcome| outcome.unit.subtree == subtree) {
@@ -1898,6 +2289,7 @@ impl LigninSettled {
     /// is none of them, neither for the handle's subtree nor for the one
     /// it is kept under: the batch hands it over.
     pub fn leave_out(&mut self, prefix: &[u8; 32]) {
+        self.unlay();
         self.left_out.insert(Subtree::new(*prefix));
     }
 
@@ -1928,6 +2320,7 @@ impl LigninSettled {
     /// refuses a batch that names a subtree so twice.
     pub fn not_under(&mut self, prefix: &[u8; 32], above: &[u8; 32], key: &[u8]) {
         let stated = (Subtree::new(*prefix), Subtree::new(*above), key.to_vec());
+        self.unlay();
         self.not_under.state(stated.clone(), stated);
     }
 
@@ -1954,6 +2347,7 @@ impl LigninSettled {
             return;
         };
         let mark = (Subtree::new(*home), key);
+        self.unlay();
         self.left_behind.state(mark.clone(), mark);
     }
 
@@ -1968,14 +2362,22 @@ impl LigninSettled {
     ) -> impl Iterator<Item = (&[u8], LigninOutcome<'_>)> {
         let unit = Unit::new(column(keyspace), Subtree::new(*prefix));
         let held = self.resolved.outcomes_of(unit);
-        held.map(|outcome| {
+        // The nodes that are kept beside the resolved batch are of the
+        // data keyspace, of which that batch then holds nothing.
+        let laid = match keyspace {
+            Keyspace::Data => laid_of(&self.laid, prefix),
+            Keyspace::Aux | Keyspace::Roots | Keyspace::Meta => None,
+        };
+        let laid = laid.into_iter().flat_map(Laid::outcomes);
+        let held = held.map(|outcome| {
             let write = match outcome.write {
                 Staged::Record(value) => LigninOutcome::Put(Some(value)),
                 Staged::Node(node) => LigninOutcome::Put(node.value.as_deref()),
                 Staged::Removed | Staged::NodeRemoved => LigninOutcome::Removed,
             };
             (outcome.key, write)
-        })
+        });
+        held.chain(laid)
     }
 
     /// States a move that the batch was told of
@@ -1995,6 +2397,7 @@ impl LigninSettled {
     pub fn move_as(&mut self, moved: &LigninMove) {
         let subtree = |prefix: &Prefix| Subtree::new(*prefix);
         let host = (moved.above, moved.old_key.clone());
+        self.unlay();
         self.moved.push(StatedMove {
             from: subtree(&moved.from),
             to: subtree(&moved.to),
@@ -2118,6 +2521,7 @@ impl LigninSettled {
     /// element hosts that hosts more than the subtree of its own path. Of
     /// two statements of one element the later stands.
     pub fn host(&mut self, host: &LigninHost) {
+        self.unlay();
         let hosted = host.hosted.iter().copied().map(Subtree::new).collect();
         (self.hosts).say(Subtree::new(host.subtree), &host.key, hosted);
     }
@@ -2174,7 +2578,8 @@ impl LigninSettled {
     pub fn is_empty(&self) -> bool {
         let stated = self.converted.is_empty() && self.restated.is_empty();
         let told = self.drops.is_empty();
-        self.resolved.is_empty() && self.moves.is_empty() && stated && told
+        let nothing = self.resolved.is_empty() && self.laid.is_empty();
+        nothing && self.moves.is_empty() && stated && told
     }
 
     /// The subtrees the batch moves, each with the prefix it goes to, in
@@ -2203,10 +2608,18 @@ impl LigninSettled {
     pub fn stated(&self, prefix: &[u8; 32]) -> impl Iterator<Item = (&[u8], &[u8])> {
         // A node is a record of the data column.
         let nodes = (self.resolved).outcomes_of(Unit::data(Subtree::new(*prefix)));
-        nodes.filter_map(|outcome| match outcome.write {
+        let laid = laid_of(&self.laid, prefix).into_iter().flat_map(|laid| {
+            let nodes = laid.nodes.iter();
+            nodes.filter_map(|(node, _)| match &node.value {
+                ValueWrite::Stated(value) => Some((node.key.as_slice(), value.as_slice())),
+                ValueWrite::Kept => None,
+            })
+        });
+        let nodes = nodes.filter_map(|outcome| match outcome.write {
             Staged::Node(node) => Some((outcome.key, node.value.as_deref()?)),
             _ => None,
-        })
+        });
+        nodes.chain(laid)
     }
 
     /// The nodes that the batch puts with a stated value, in every Merk:
@@ -2214,13 +2627,23 @@ impl LigninSettled {
     /// Merk come in the order of [`Self::stated`]. Whoever needs the
     /// nodes of many Merks reads the batch once by this.
     pub fn stated_nodes(&self) -> impl Iterator<Item = ([u8; 32], &[u8], &[u8])> {
-        (self.resolved.outcomes()).filter_map(|outcome| match outcome.write {
+        let laid = self.laid.iter().flat_map(|laid| {
+            let nodes = laid.nodes.iter();
+            nodes.filter_map(move |(node, _)| match &node.value {
+                ValueWrite::Stated(value) => {
+                    Some((laid.prefix, node.key.as_slice(), value.as_slice()))
+                }
+                ValueWrite::Kept => None,
+            })
+        });
+        let resolved = (self.resolved.outcomes()).filter_map(|outcome| match outcome.write {
             Staged::Node(node) => {
                 let subtree = *outcome.unit.subtree.as_bytes();
                 Some((subtree, outcome.key, node.value.as_deref()?))
             }
             _ => None,
-        })
+        });
+        resolved.chain(laid)
     }
 
     /// The subtrees the batch holds a write for, in any column, each as
@@ -2251,6 +2674,15 @@ impl LigninSettled {
     /// What the batch holds for the node `key` of the Merk under `prefix`,
     /// or `None` if it holds nothing for it.
     pub fn node(&self, prefix: &[u8; 32], key: &[u8]) -> Option<LigninOutcome<'_>> {
+        if let Some(laid) = laid_of(&self.laid, prefix) {
+            if let Some(node) = laid.node(key) {
+                return Some(LigninOutcome::Put(match &node.value {
+                    ValueWrite::Stated(value) => Some(value.as_slice()),
+                    ValueWrite::Kept => None,
+                }));
+            }
+            return laid.removes(key).then_some(LigninOutcome::Removed);
+        }
         match self.resolved.held(Subtree::new(*prefix), key)? {
             Staged::Node(node) => Some(LigninOutcome::Put(node.value.as_deref())),
             Staged::NodeRemoved => Some(LigninOutcome::Removed),
@@ -2405,7 +2837,7 @@ impl LigninSettled {
             Ok(written) => {
                 let mut applied = LigninApplied::default();
                 for (part, written) in parts.drain(..).zip(written) {
-                    applied.take_in(part.resolved, written);
+                    applied.take_in(part.resolved, part.laid, written);
                 }
                 Ok(applied).wrap_with_cost(MODEL.batch_written(pending, true))
             }
@@ -2564,6 +2996,47 @@ fn charge_outcomes(
     }
     for (_, (_, attached)) in moved {
         charge_moved(charge, attached)?;
+    }
+    Ok(())
+}
+
+/// Feeds `charge` the nodes of the change sets that a batch kept beside
+/// the engine's batch (`laid`, in the order of their prefixes): the puts
+/// and the removals of each Merk by key, which is the order their stored
+/// keys have in the data keyspace. A put adds what was worked out for it
+/// where it was staged, and a removal is charged as [`charge_outcomes`]
+/// charges one.
+fn charge_laid(laid: &[Laid], access: &dyn Access, charge: &mut BatchCharge) -> Result<(), Error> {
+    for laid in laid {
+        let delete =
+            |charge: &mut BatchCharge, key: &[u8], cost: &Option<KeyValueStorageCost>| match cost {
+                Some(cost) => {
+                    charge.delete(cost.clone());
+                    Ok(())
+                }
+                None => {
+                    let committed = access
+                        .committed_node(&laid.prefix, key)
+                        .and_then(|node| node.as_deref().map(record_len).transpose());
+                    charge.delete_uncosted(stored_key_len(key), committed)
+                }
+            };
+        let mut removed = laid.removed.iter().peekable();
+        for ((node, _), put) in laid.nodes.iter().zip(&laid.charges) {
+            let key = node.key.as_slice();
+            while let Some((gone, cost)) = removed.next_if(|(gone, _)| gone.as_slice() < key) {
+                delete(charge, gone, cost)?;
+            }
+            let Charge::Put(put) = put else {
+                return Err(Error::CorruptedState(
+                    "a put that a batch kept beside it does not have the charge of a put",
+                ));
+            };
+            charge.put_staged(put).map_err(cost_refused)?;
+        }
+        for (gone, cost) in removed {
+            delete(charge, gone, cost)?;
+        }
     }
     Ok(())
 }

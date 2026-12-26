@@ -210,6 +210,7 @@ pub mod snapshot;
 pub mod space;
 pub mod txn;
 pub mod verify;
+pub mod writer;
 
 pub use db::Db;
 pub use options::Options;

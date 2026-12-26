@@ -147,6 +147,10 @@ pub struct LigninEngine {
     /// How many groups were applied as planned, and how many took the
     /// looks ([`Self::names_taken`]).
     taken: named::Taken,
+    /// The session of the writer that keeps nothing, where the engine
+    /// writes through it ([`Self::open_keeping_nothing`]), and the lease
+    /// that every snapshot under its layer reads under.
+    unkept: Option<(lignindb::writer::Session, lignin_tree::node::Lease)>,
 }
 
 impl LigninEngine {
@@ -186,6 +190,7 @@ impl LigninEngine {
             vfs: None,
             reader: reader::Reader::default(),
             taken: named::Taken::default(),
+            unkept: None,
         };
         engine.enter_hostless()?;
         Ok(engine)
@@ -215,6 +220,69 @@ impl LigninEngine {
         Ok(engine)
     }
 
+    /// As [`Self::open_with`], with every write from here on made through
+    /// the writer that keeps nothing (`lignindb::writer`): **what is
+    /// written is in memory alone and is gone when the engine is
+    /// dropped.** The database's pages are read and not written.
+    ///
+    /// **No API of this crate.** It is for the tests and the bench of
+    /// that writer, and nothing else opens an engine this way: no
+    /// option of `GroveDb` and no setting of the environment does.
+    #[doc(hidden)]
+    pub fn open_keeping_nothing<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
+        let mut engine = Self::open_with(path, options)?;
+        let session = engine.db.keep_nothing();
+        let session = session.map_err(|error| failed(error.to_string()))?;
+        // The Merk at the root of a grove is the base Merk of the store.
+        let session = session.with_base(lignindb::txn::Subtree::new(ROOT));
+        engine.unkept = Some((session, lignin_tree::node::Lease::take()));
+        Ok(engine)
+    }
+
+    /// What the writer that keeps nothing counted, where the engine
+    /// writes through it. No API of this crate
+    /// ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_counts(&self) -> Option<&lignindb::writer::Counts> {
+        self.unkept.as_ref().map(|(session, _)| session.counts())
+    }
+
+    /// The newest view of the writer that keeps nothing, where the engine
+    /// writes through it: whoever holds it reads the version it is of,
+    /// whatever is committed after. No API of this crate
+    /// ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_view(&self) -> Option<std::sync::Arc<lignindb::writer::View>> {
+        self.unkept.as_ref().map(|(session, _)| session.view())
+    }
+
+    /// A transaction of the writer that keeps nothing.
+    fn unkept_transaction(&self) -> Option<LigninTransaction<'_>> {
+        let (session, lease) = self.unkept.as_ref()?;
+        // The version is read before the transaction begins, as
+        // [`Self::start_transaction`] reads it.
+        let began_at = session.version();
+        let base = LigninSnapshot::new(self.db.snapshot().under(*lease));
+        let unkept = grovedb_merk::store::lignin::LigninUnkept::new(base, session.begin());
+        Some(LigninTransaction {
+            kind: Kind::Write(Box::new(unkept)),
+            db: &self.db,
+            scope_of: 0,
+            known: Mutex::new(named::Known::beginning_at(began_at)),
+            wrote_at_once: AtomicBool::new(false),
+        })
+    }
+
+    /// The latest version that a transaction of this engine reads: the
+    /// one of the database, or the one of the newest view of the writer
+    /// that keeps nothing, where the engine writes through it.
+    fn latest(&self) -> u64 {
+        match &self.unkept {
+            Some((session, _)) => session.version(),
+            None => self.db.version().get(),
+        }
+    }
+
     /// How many groups of batches this engine applied on what the
     /// batches said of their subtrees, and how many it looked for in the
     /// subtree directory, by the reason, since it was made
@@ -238,7 +306,7 @@ impl LigninEngine {
         if transaction.wrote_at_once.load(Ordering::SeqCst) {
             known.turn_off(Looked::WrittenPast);
         }
-        known.may_plan(self.db.version().get())?;
+        known.may_plan(self.latest())?;
         #[cfg(test)]
         if a_look_is_waited_for() {
             return Err(Looked::Waited);
@@ -259,7 +327,7 @@ impl LigninEngine {
         // have met and the handles of the batch have not: the plan is
         // given up, and the looks are made for this group and for every
         // group of the transaction after it.
-        let made_at = self.db.version().get();
+        let made_at = self.latest();
         known.may_plan(made_at)?;
         Ok((planned, made_at))
     }
@@ -727,6 +795,92 @@ impl WriteView for WriteTxn<'_> {
 
     fn lend(&self, to: &mut dyn FnMut(&WriteTxn<'_>)) {
         to(self)
+    }
+}
+
+impl WriteView for grovedb_merk::store::lignin::LigninUnkept<'_> {
+    fn view(&self) -> LigninView<'_> {
+        self.into()
+    }
+
+    fn commit(&self, _db: &Db) -> Result<(), Error> {
+        match self.txn().commit() {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_conflict() => {
+                Err(Error::Commit(grovedb_storage::error::CommitError::Conflict))
+            }
+            Err(lignindb::writer::WriterError::ScopesOpen) => {
+                Err(Error::WriteScope(WriteScopeError::ScopesOpen))
+            }
+            Err(error) => Err(failed(error.to_string())),
+        }
+    }
+
+    fn rollback(&self, _db: &Db) -> Result<(), Error> {
+        (self.txn().rollback()).map_err(|error| merk_error(error.into()))
+    }
+
+    fn set_savepoint(&self) -> Result<(), Error> {
+        error::savepoint_asked(self.txn().set_savepoint())
+    }
+
+    fn rollback_to_savepoint(&self) -> Result<(), Error> {
+        (self.txn().rollback_to_savepoint()).map_err(error::savepoint_error)
+    }
+
+    fn begin_undo_scope(&self) -> Result<(), Error> {
+        (self.txn().begin_undo_scope()).map_err(error::savepoint_error)
+    }
+
+    fn finish_undo_scope(&self) -> Result<(), Error> {
+        (self.txn().finish_undo_scope()).map_err(error::savepoint_error)
+    }
+
+    fn rollback_undo_scope(&self) -> Result<(), Error> {
+        (self.txn().rollback_undo_scope()).map_err(error::savepoint_error)
+    }
+
+    fn undo_scope_depth(&self) -> usize {
+        self.txn().undo_scope_depth()
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.txn().is_poisoned()
+    }
+
+    fn scope(&self) -> Result<Box<dyn ScopeView + '_>, Error> {
+        let view = Self::scope(self).map_err(merk_error)?;
+        // Read with the scope open: no undo scope is opened or closed
+        // beside it.
+        let undo_scopes = self.txn().undo_scope_depth();
+        Ok(Box::new(UnkeptScope { view, undo_scopes }))
+    }
+
+    fn lend(&self, _to: &mut dyn FnMut(&WriteTxn<'_>)) {}
+}
+
+/// The view of a write scope of the writer that keeps nothing, with how
+/// many undo scopes of its transaction were open when the scope was.
+struct UnkeptScope<'s> {
+    view: grovedb_merk::store::lignin::LigninUnkept<'s>,
+    undo_scopes: usize,
+}
+
+impl ScopeView for UnkeptScope<'_> {
+    fn view(&self) -> LigninView<'_> {
+        (&self.view).into()
+    }
+
+    fn merge(self: Box<Self>) {
+        self.view.end_scope(true);
+    }
+
+    fn rollback(self: Box<Self>) {
+        self.view.end_scope(false);
+    }
+
+    fn undo_scope_depth(&self) -> usize {
+        self.undo_scopes
     }
 }
 
@@ -1434,6 +1588,9 @@ impl Engine for LigninEngine {
     fn start_transaction(&self) -> LigninTransaction<'_> {
         // The version is read before the transaction begins: what a
         // handle of the transaction reads is read after it.
+        if let Some(unkept) = self.unkept_transaction() {
+            return unkept;
+        }
         let began_at = self.db.version().get();
         LigninTransaction {
             kind: Kind::Write(Box::new(self.db.begin())),
@@ -1445,10 +1602,16 @@ impl Engine for LigninEngine {
     }
 
     fn start_snapshot_read_transaction(&self) -> LigninTransaction<'_> {
+        if let Some(unkept) = self.unkept_transaction() {
+            return unkept;
+        }
         LigninTransaction::snapshot(&self.db)
     }
 
     fn start_read_transaction(&self) -> LigninTransaction<'_> {
+        if let Some(unkept) = self.unkept_transaction() {
+            return unkept;
+        }
         LigninTransaction::snapshot(&self.db)
     }
 
@@ -1481,7 +1644,7 @@ impl Engine for LigninEngine {
                 let rolled_back = written.rollback(&self.db);
                 // The transaction holds no write: it is as one that
                 // begins here.
-                let began_at = self.db.version().get();
+                let began_at = self.latest();
                 *transaction.known() = named::Known::beginning_at(began_at);
                 transaction.wrote_at_once.store(false, Ordering::SeqCst);
                 rolled_back
@@ -1815,7 +1978,7 @@ impl Engine for LigninEngine {
             LOOKS_MADE.set(LOOKS_MADE.get() + 1);
             // A commit that is published from here on is one the look may
             // not have read.
-            let before = self.db.version();
+            let before = self.latest();
             // What leaves by a removed node is looked for first: nothing
             // is entered on account of a write that is left out. Where
             // an element is written over a tree and its look states a
@@ -2013,7 +2176,7 @@ impl Engine for LigninEngine {
             // unless a commit was published since it was made: the looks
             // can have read what the plan did not.
             if let Some((planned, at)) = held_to.take() {
-                if self.db.version().get() != at {
+                if self.latest() != at {
                     why = Some(Looked::CommitBeside);
                     self.taken.look(Looked::CommitBeside);
                 } else if let Some(differs) = named::differs(&planned, &stated) {
@@ -2104,7 +2267,7 @@ impl Engine for LigninEngine {
                 let own_doing = left.own_doing(entry) && !gone.leaves_out(entry);
                 found_otherwise && !own_doing
             });
-            if !stale || own || self.db.version() == before {
+            if !stale || own || self.latest() == before {
                 return applied.map_err(|refused| merk_error(refused.error));
             }
         }
