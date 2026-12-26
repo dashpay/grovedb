@@ -224,7 +224,7 @@ pub(super) trait Asks<E> {
     ) -> Result<PagesHosted, E>;
 
     /// Whether the cell of the node under the key of `host` names the
-    /// root of a Merk at any position.
+    /// root of a Merk at the position of `host` or at a later one.
     fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, E>;
 }
 
@@ -338,8 +338,9 @@ pub(super) struct ToldHost {
     /// had it.
     pub(super) at: Option<NodeHandle>,
     /// Whether the position of the subtree among those the element
-    /// hosts is said. Where it is not, the cell of the element answers
-    /// only where it names no root at all.
+    /// hosts is said. Where it is not, the position of `host` is the
+    /// first that the subtree can have, and the cell of the element
+    /// answers only where it names no root from there on.
     pub(super) placed: bool,
 }
 

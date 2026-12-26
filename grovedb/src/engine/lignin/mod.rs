@@ -93,6 +93,7 @@ use grovedb_costs::{
     storage_cost::key_value_cost::KeyValueStorageCost, CostContext, CostResult, CostsExt,
     OperationCost,
 };
+use grovedb_element::indexed::IndexAxis;
 use grovedb_merk::{
     store::{
         lignin::{
@@ -111,7 +112,7 @@ use grovedb_storage::{
     flat::{
         pending_prefix_drops_namespace, PendingPrefixDropRecord, PendingPrefixDrops, SubtreePrefix,
     },
-    prefix::build_prefix,
+    prefix::{build_prefix, secondary_prefix_for},
     Error, FlatStore, RawIterator,
 };
 use grovedb_version::version::GroveVersion;
@@ -1746,6 +1747,14 @@ fn beside<'b, B: AsRef<[u8]> + 'b>(
 /// told as well, from the innermost outwards, and no further than the
 /// first that the view takes nothing of, which it has heard of before.
 ///
+/// A subtree beside the path's own is a secondary of the tree at the
+/// path, under the tag of one of its axes. Which place it has among the
+/// Merks of the element is the element's to say, so the view is told
+/// that it is not the first: a batch that deletes a tree opens the
+/// three by their prefixes whatever the tree is, and under a tree that
+/// is not indexed the cell of the element names nothing after the
+/// first.
+///
 /// A view that finds a subtree by its prefix takes nothing and derives
 /// nothing. The writer that keeps nothing asks once for a prefix.
 fn tell_host<'b, B: AsRef<[u8]> + 'b>(
@@ -1757,12 +1766,19 @@ fn tell_host<'b, B: AsRef<[u8]> + 'b>(
     // The prefix of the first is the caller's, and may be of a subtree
     // beside the path's own: those above are derived here.
     let mut given = true;
+    let beside = std::cell::Cell::new(false);
     loop {
         let above = std::cell::Cell::new(None);
         let taken = view.tell_host(&of, &|| {
             let (parent, key) = hung.derive_parent()?;
-            if given && build_prefix(hung.clone()).value != of {
-                return None;
+            if given {
+                let own = build_prefix(hung.clone()).value;
+                if own != of {
+                    let axes = [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg];
+                    let mut tags = axes.iter().map(|axis| axis.tag());
+                    beside.set(tags.any(|tag| secondary_prefix_for(&own, tag).value == of));
+                    return None;
+                }
             }
             let host = build_prefix(parent).value;
             above.set(Some(host));
@@ -1772,6 +1788,17 @@ fn tell_host<'b, B: AsRef<[u8]> + 'b>(
                 position: 0,
             })
         });
+        if beside.take() {
+            view.tell_host_from(&of, &|| {
+                let (parent, key) = hung.derive_parent()?;
+                Some(LigninHosted {
+                    subtree: build_prefix(parent).value,
+                    key: key.to_vec(),
+                    position: 1,
+                })
+            });
+            return;
+        }
         let (true, Some(host), Some((parent, _))) = (taken, above.take(), hung.derive_parent())
         else {
             return;

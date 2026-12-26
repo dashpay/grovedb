@@ -217,7 +217,9 @@ impl Base for Under {
     }
 
     fn hosts_any(&self, host: &HostName, _at: Option<NodeHandle>) -> Result<bool, String> {
-        Ok(Self::hosts(host))
+        // What a node of H hosts is its first: no cell names a root at
+        // a later position.
+        Ok(host.position == 0 && Self::hosts(host))
     }
 
     fn below(&self, of: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
@@ -263,6 +265,10 @@ impl Pages for Under {
         _at: Option<NodeHandle>,
     ) -> Result<PagesHosted, WriterError> {
         Ok(super::hosted_as_entered(Self::entered(subtree), host))
+    }
+
+    fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, WriterError> {
+        Base::hosts_any(self, host, at).map_err(WriterError::Base)
     }
 
     fn beside(
@@ -2459,6 +2465,46 @@ fn a_statement_that_names_a_node_and_no_position_asks_the_cell_of_that_node() {
     assert_eq!(unsaid(), 1);
     let (_, read) = (txn.read(&under, subtree(0), None, &[0], None, true)).unwrap();
     assert!(matches!(read, Read::None), "{read:?}");
+}
+
+/// A subtree beside the first of its element is told the element with
+/// the first position it can have. The cell of the node that hosts A
+/// names a root at the first position and none after it: asked from
+/// the second on, nothing hangs there, and the directory is not asked.
+/// Asked from the first on, the cell does not say which subtree its
+/// root is of, and the directory is.
+#[test]
+fn a_subtree_beside_the_first_of_its_element_asks_the_cell_from_its_position_on() {
+    let under = Under::new();
+    let session = Session::over(2).unwrap();
+    let session = session.with_namespaces(Under::namespaces());
+    let before = stirred(&session, &under);
+    let unsaid = || session.counts().unsaid_hosts.load(Relaxed);
+    let from = |position: u8| HostName {
+        position,
+        ..Under::hosting(0)
+    };
+    let txn = session.begin();
+    // C is no subtree of the pages: told as one beside A, it is not
+    // looked for in their directory.
+    assert!(txn.tell_host_from(subtree(2), || Some(from(1))));
+    let (_, read) = (txn.read(&under, subtree(2), None, &[0], None, true)).unwrap();
+    assert!(matches!(read, Read::None), "{read:?}");
+    let after = asks(&session);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        (0, 1, 1)
+    );
+    assert_eq!(unsaid(), 0);
+    // B is one, under a node of its own: told as hanging under the
+    // node of A at the first position or a later one, the cell names a
+    // root there, and the directory says what B is.
+    assert!(txn.tell_host_from(subtree(1), || Some(from(0))));
+    let (_, read) = (txn.read(&under, subtree(1), None, &[0], None, true)).unwrap();
+    assert!(matches!(read, Read::Page(_)), "{read:?}");
+    let now = asks(&session);
+    assert_eq!((now.0 - after.0, now.2 - after.2), (1, 0));
+    assert_eq!(unsaid(), 1);
 }
 
 #[test]

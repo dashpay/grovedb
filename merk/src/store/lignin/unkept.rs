@@ -797,6 +797,16 @@ impl Access for LigninUnkept<'_> {
         })
     }
 
+    fn tell_host_from(&self, subtree: &Prefix, host: &dyn Fn() -> Option<LigninHosted>) -> bool {
+        self.txn.tell_host_from(Subtree::new(*subtree), || {
+            host().map(|host| HostName {
+                subtree: Subtree::new(host.subtree),
+                key: host.key.into(),
+                position: host.position,
+            })
+        })
+    }
+
     fn subtree(&self, subtree: &Prefix) -> Result<Option<LigninEntry>, Error> {
         let entered = (self.txn).entry(&Under(&self.base), Subtree::new(*subtree))?;
         Ok(match entered {

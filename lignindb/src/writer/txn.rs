@@ -6625,6 +6625,29 @@ impl<'s> Txn<'s> {
         })
     }
 
+    /// Tells the session that the subtree under `subtree` is one that
+    /// the element `host` hosts at the position it names or at a later
+    /// one, as a caller knows it that opens a subtree beside the first
+    /// of its element and cannot say which place it has
+    /// ([`Self::tell_host`] where it can). The cell of the element then
+    /// answers only where it names no root from that position on: with
+    /// one there, the pages' directory is asked.
+    pub fn tell_host_from(
+        &self,
+        subtree: Subtree,
+        host: impl FnOnce() -> Option<HostName>,
+    ) -> bool {
+        self.session.tell(subtree, || {
+            let host = host()?;
+            let at = self.placed(host.subtree, &host.key);
+            Some(ToldHost {
+                host,
+                at: at.filter(|at| !at.has_no_cell()),
+                placed: false,
+            })
+        })
+    }
+
     /// In a test: whether what the transaction keeps of what stands
     /// under `subtree` is what it works out afresh.
     #[cfg(test)]

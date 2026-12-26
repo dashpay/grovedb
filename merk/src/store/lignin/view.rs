@@ -97,6 +97,18 @@ impl LigninView<'_> {
         self.0.tell_host(prefix, host)
     }
 
+    /// As [`Self::tell_host`], for a subtree that the element hosts at
+    /// the position that `host` names or at a later one: a subtree
+    /// beside the first of its element, from a caller that cannot say
+    /// which place it has.
+    pub fn tell_host_from(
+        &self,
+        prefix: &[u8; 32],
+        host: &dyn Fn() -> Option<LigninHosted>,
+    ) -> bool {
+        self.0.tell_host_from(prefix, host)
+    }
+
     /// Sets the pending mark of the transaction on the element under
     /// `key` of the subtree `subtree`, or with `pending` false takes it
     /// off (`transactions.md` SC9). A write that stops below an element
@@ -411,8 +423,8 @@ impl<'s> LigninSnapshot<'s> {
     }
 
     /// Whether the cell of the node under the key of `host` names the
-    /// root of a Merk at any position, at the snapshot's version
-    /// (`lignindb::writer::Base::hosts_any`).
+    /// root of a Merk at the position of `host` or at a later one, at
+    /// the snapshot's version (`lignindb::writer::Base::hosts_any`).
     pub(super) fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, Error> {
         let operation = self.snapshot.operation();
         let Some(opened) = self.open(&operation, host.subtree.as_bytes(), Looked::Host)? else {
@@ -421,7 +433,11 @@ impl<'s> LigninSnapshot<'s> {
         let reader = operation.nodes();
         let mut buffers = LoadBuffers::new();
         let (node, sought) = host_node(&reader, &mut buffers, &opened, &host.key, at)?;
-        let any = node.is_some_and(|node| node.node().hosted_roots().any(|root| root.is_some()));
+        let from = usize::from(host.position);
+        let any = node.is_some_and(|node| {
+            let mut later = node.node().hosted_roots().skip(from);
+            later.any(|root| root.is_some())
+        });
         let said = match any {
             true => HostSaid::Unsaid,
             false => HostSaid::Nothing,

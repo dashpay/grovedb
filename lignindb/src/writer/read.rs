@@ -66,7 +66,7 @@ pub trait Pages {
     ) -> Result<PagesHosted, Self::Error>;
 
     /// Whether the cell of the node under the key of `host` names the
-    /// root of a Merk at any position
+    /// root of a Merk at the position of `host` or at a later one
     /// ([`Base::hosts_any`](super::Base::hosts_any)).
     fn hosts_any(&self, _host: &HostName, _at: Option<NodeHandle>) -> Result<bool, Self::Error> {
         Ok(true)
