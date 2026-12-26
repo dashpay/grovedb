@@ -8,7 +8,7 @@
 //! is also why V1..V3 (which skip the classification entirely) and V4 charge
 //! identical costs for overwrite-capable ops.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Bound};
 
 use grovedb_version::version::GroveVersion;
 
@@ -138,16 +138,83 @@ pub(crate) fn classify_cidx_overwrite(
     // and the hazard is live again. Do not treat it as protection that exists
     // today.
     let cidx_path_len = cidx_path.len();
-    for q_path in ops_by_qualified_paths.keys() {
-        if q_path.len() > cidx_path_len && q_path[..cidx_path_len] == cidx_path[..] {
-            return Err(Error::InvalidBatchOperation(
-                "batch contains a write under a cidx primary path that is being \
-                 safe-subset-overwritten in the same batch; the post-apply cleanup \
-                 would silently clear the descendant write. Split into two batches: \
-                 delete + recreate first, then populate.",
-            ));
-        }
+    if let Some((next_path, _)) = ops_by_qualified_paths
+        .range::<[Vec<u8>], _>((Bound::Excluded(cidx_path.as_slice()), Bound::Unbounded))
+        .next()
+        && next_path.len() > cidx_path_len
+        && next_path[..cidx_path_len] == cidx_path[..]
+    {
+        return Err(Error::InvalidBatchOperation(
+            "batch contains a write under a cidx primary path that is being \
+             safe-subset-overwritten in the same batch; the post-apply cleanup \
+             would silently clear the descendant write. Split into two batches: \
+             delete + recreate first, then populate.",
+        ));
     }
 
     Ok(Some(cidx_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use grovedb_version::version::v4::GROVE_V4;
+
+    use super::*;
+
+    fn has_strict_descendant_old(
+        cidx_path: &[Vec<u8>],
+        ops_by_qualified_paths: &BTreeMap<Vec<Vec<u8>>, GroveOp>,
+    ) -> bool {
+        let cidx_path_len = cidx_path.len();
+        ops_by_qualified_paths
+            .keys()
+            .any(|q_path| q_path.len() > cidx_path_len && q_path[..cidx_path_len] == cidx_path[..])
+    }
+
+    #[test]
+    fn differential_classify_cidx_overwrite_descendant_check() {
+        let alphabet: &[&[u8]] = &[b"", b"a", b"b"];
+        let mut seed = 0xC1D0_5EED_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let old_elem = Element::ProvableCountIndexedTree(None, None, 0, None);
+        let old_bytes = old_elem.serialize(&GROVE_V4).expect("serialize");
+        let new_elem = Element::new_item(vec![1]);
+
+        let mut saw_err = 0usize;
+        let mut saw_ok = 0usize;
+        for _ in 0..400 {
+            let mut ops = BTreeMap::new();
+            let count = next() % 16;
+            for _ in 0..count {
+                let len = next() % 5;
+                let path: Vec<Vec<u8>> = (0..len)
+                    .map(|_| alphabet[next() % alphabet.len()].to_vec())
+                    .collect();
+                ops.insert(path, GroveOp::Delete);
+            }
+            let parent_len = next() % 4;
+            let parent: Vec<Vec<u8>> = (0..parent_len)
+                .map(|_| alphabet[next() % alphabet.len()].to_vec())
+                .collect();
+            let key = alphabet[next() % alphabet.len()];
+            let mut full_path = parent.clone();
+            full_path.push(key.to_vec());
+
+            let expected_err = has_strict_descendant_old(&full_path, &ops);
+            let res = classify_cidx_overwrite(&old_bytes, &parent, key, &new_elem, &ops, &GROVE_V4);
+            if expected_err {
+                assert!(matches!(res, Err(Error::InvalidBatchOperation(_))));
+                saw_err += 1;
+            } else {
+                assert_eq!(res.expect("expected Ok"), Some(full_path));
+                saw_ok += 1;
+            }
+        }
+        assert!(saw_err > 0 && saw_ok > 0);
+    }
 }
