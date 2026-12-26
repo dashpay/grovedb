@@ -24,6 +24,9 @@ commands:
   engine    the campaign through the full engine, GroveDB on LigninDB with
             its three threads at work: `lignin-crash engine` prints its
             commands and options
+  v2        the campaign of the page store of 4 KiB pages
+            (`lignin_store::v2`): `lignin-crash v2` prints its commands and
+            options
 
 options:
   --seed N            the seed of the first run (default: 1)
@@ -355,6 +358,9 @@ pub const PLANTED_RUNS: u64 = 12;
 pub fn run_command(arguments: &[String], out: &mut dyn Write) -> u8 {
     if arguments.first().is_some_and(|first| first == "engine") {
         return engine(&arguments[1..], out);
+    }
+    if arguments.first().is_some_and(|first| first == "v2") {
+        return super::v2::cli::run_command(&arguments[1..], out);
     }
     let invocation = match parse(arguments) {
         Ok(invocation) => invocation,

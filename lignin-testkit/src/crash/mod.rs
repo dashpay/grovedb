@@ -365,4 +365,5 @@ pub mod engine;
 pub mod model;
 pub mod observe;
 pub mod store;
+pub mod v2;
 pub mod workload;
