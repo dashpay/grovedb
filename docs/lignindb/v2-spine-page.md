@@ -22,8 +22,9 @@ again, or how a reader finds a page: those belong to the maker and to the
 page store. The page does not interpret Merk's feature types, aggregates,
 tree types or elements. It keeps them as the bytes their writer gives it.
 
-The layout is open until the store's size and its cold reads are decided.
-`INLINE_VALUE_MAX`, `KIND_LEN` and `MAX_HOSTED` name what a decision moves.
+The layout is frozen (`v2-format.md`, section 7). `INLINE_VALUE_MAX`,
+`KIND_LEN`, `MERK_LEN` and `MAX_HOSTED` name its sizes in the code: 128, 2,
+2 and 4.
 
 The code is `lignin_format::v2::spine`. Section 8 maps each rule to its code
 and its tests.
@@ -166,7 +167,9 @@ kind of element the value is without the value page being read.
 ## 3. Example
 
 The page 7 as it lies at the place of file 1, index 7. It holds five records
-in six slots; slot 2 is free.
+in six slots; slot 2 is free. It is the golden file `spine_page`, and
+`the_examples_of_the_documents_are_the_golden_pages` holds that file to the
+bytes written here. The offsets in front of a line are hexadecimal.
 
 ```
 0000  10 06 07 00 00 00                  kind 16, 6 slots, page 7
@@ -444,3 +447,4 @@ children.
 | R11, R1 | `SpinePage::check` | `no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form`, `random_bytes_are_no_page_and_random_records_never_panic`; the fuzz target `v2_spine` |
 | W1 to W4 | `SpineBuilder` | `a_page_gives_back_every_node_it_was_given`, `what_was_read_writes_back_to_the_same_bytes`, `a_full_page_says_so_and_stays_as_it_was`, `a_record_always_fits_an_empty_page` |
 | P3, P4 | `SpinePage::{open, from_opened}` | `a_page_is_refused_at_another_place_under_another_number_or_as_another_kind`, `an_image_that_was_opened_is_taken_again_without_its_checksum` |
+| The golden file `spine_page`, which is the example of section 3 | `SpineBuilder` | `lignin-format/tests/v2_golden_files.rs`: `the_writers_write_the_golden_files`, `the_spine_page_reads_to_its_contents`, `the_examples_of_the_documents_are_the_golden_pages` |

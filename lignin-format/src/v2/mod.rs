@@ -1,8 +1,11 @@
 //! The formats of the new store, format version 2: pages of 4 KiB that are
 //! used as they were read.
 //!
-//! The layout of format version 2 is not final: no store is to be kept in
-//! it, and its golden files follow with the freeze.
+//! Format version 2 is frozen. Under its format version and its kind code
+//! a byte never changes again: a change comes as another format version or
+//! as a kind code that is not given yet, and a code that is not known is
+//! refused by name (`docs/lignindb/v2-format.md`, section 7). The golden
+//! files in `fuzz/golden/v2` hold that.
 //!
 //! Every format here is a pure function over bytes and knows no file, pool,
 //! transaction or Merk. They stand beside the formats of the store before,
