@@ -15,7 +15,7 @@ A test reads this document and the sources and fails when they differ: `lignin-s
 | `merk/src/store/lignin` | None. | Merk's own lints; the scan below covers the directory. |
 | `grovedb/src/engine/lignin/tests/proof_stack.rs` | A test's: 2 blocks in its module `guard`, which is built for Linux on aarch64 with glibc alone (section 9). | GroveDB's own lints, which do not forbid it. The scan below covers it, in a build for any target: it reads source text. |
 | The rest of `grovedb/src/engine/lignin` | None. | GroveDB's own lints; the scan below covers the directory. |
-| Nine test targets (section 5) | A counting allocator each: one `unsafe impl GlobalAlloc` that hands every call to `System`. | A test target is a crate of its own, which the library's lint does not reach. The scan below does. |
+| Ten test targets (section 5) | A counting allocator each: one `unsafe impl GlobalAlloc` that hands every call to `System`. | A test target is a crate of its own, which the library's lint does not reach. The scan below does. |
 
 ## 2. What keeps it so
 
@@ -194,7 +194,7 @@ The pool's account of its memory is held by `a_large_pool_allocates_its_fixed_me
 
 ## 5. The counting allocators
 
-Tests that promise "this path allocates nothing" measure it at the allocator. Each such test target has its own `CountingAllocator`: an `unsafe impl GlobalAlloc` of four methods, each of which counts in a thread-local cell and hands its arguments to the same method of `System`. They are test targets, outside their crates' libraries, which keep `#![forbid(unsafe_code)]` (or, for `lignin-store`, the one `allow` of section 1).
+Tests that promise "this path allocates nothing", and the one that measures what a builder holds under a budget, measure it at the allocator. Each such test target has its own `CountingAllocator`: an `unsafe impl GlobalAlloc` of four methods, each of which counts in a thread-local cell and hands its arguments to the same method of `System`. They are test targets, outside their crates' libraries, which keep `#![forbid(unsafe_code)]` (or, for `lignin-store`, the one `allow` of section 1).
 
 <!-- allocators:start -->
 | Test target | A test that runs under the allocator |
@@ -208,6 +208,7 @@ Tests that promise "this path allocates nothing" measure it at the allocator. Ea
 | `lignin-store/tests/load_alloc.rs` | `a_load_with_grown_buffers_allocates_nothing` |
 | `lignin-tree/tests/cursor_alloc.rs` | `a_cursor_that_has_grown_allocates_nothing` |
 | `lignin-tree/tests/hash_alloc.rs` | `an_evaluation_allocates_for_its_lists_and_not_for_each_node` |
+| `lignin-tree/tests/maker_alloc.rs` | `a_merk_of_150_000_nodes_is_built_within_its_budget` |
 | `lignin-tree/tests/node_alloc.rs` | `reading_a_node_allocates_nothing` |
 <!-- allocators:end -->
 

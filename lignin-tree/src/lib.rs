@@ -12,6 +12,7 @@ mod guard;
 pub mod hash;
 pub mod inline;
 pub mod layer;
+pub mod maker;
 pub mod mixing;
 pub mod node;
 pub mod value;
