@@ -205,6 +205,12 @@ impl<'db> Tx<'db> {
         self.snapshot_read_since.is_some()
     }
 
+    /// Latest committed sequence in the backing database. This excludes pending
+    /// writes and advances even when this transaction reads a pinned snapshot.
+    pub fn latest_sequence_number(&self) -> u64 {
+        self.storage.db.latest_sequence_number()
+    }
+
     /// How long this transaction's snapshot has been held, or `None`
     /// for a plain transaction. While held, the snapshot pins every
     /// post-snapshot version in RocksDB — intended holds are

@@ -239,7 +239,7 @@ impl ElementQueryExtensions for Element {
             query_options,
             result_type,
             transaction,
-            add_element_function,
+            Some(add_element_function),
             grove_version,
         )
         .add_cost(cost)
@@ -468,8 +468,11 @@ impl ElementQueryExtensions for Element {
         );
 
         let mut budget = QueryBudget::new(*limit, None, *offset);
+        let tx = crate::util::TxRef::new(storage, transaction);
         let result = query_item_internal(
             storage,
+            tx.as_ref(),
+            &mut None,
             item,
             results,
             path,
@@ -546,8 +549,10 @@ impl ElementQueryExtensions for Element {
 /// The body of [`ElementQueryExtensions::query_item`], threading the
 /// frame's [`QueryBudget`] instead of bare limit/offset counters.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn query_item_internal(
-    storage: &RocksDbStorage,
+fn query_item_internal<'a>(
+    storage: &'a RocksDbStorage,
+    tx: &'a crate::Transaction,
+    opened: &mut Option<crate::util::compat::QueryMerk<'a>>,
     item: &QueryItem,
     results: &mut Vec<QueryResultElement>,
     path: &[&[u8]],
@@ -561,7 +566,7 @@ pub(crate) fn query_item_internal(
 ) -> CostResult<(), Error> {
     use grovedb_storage::Storage;
 
-    use crate::util::{compat, validate_path_segment_lengths, TxRef};
+    use crate::util::{compat, validate_path_segment_lengths};
 
     // Subordinate slot check — see `get_query_apply_function_internal`.
     check_grovedb_v0_with_cost!(
@@ -570,36 +575,30 @@ pub(crate) fn query_item_internal(
     );
 
     let mut cost = OperationCost::default();
-    let tx = TxRef::new(storage, transaction);
-
     let subtree_path: SubtreePath<_> = path.into();
 
     if !item.is_range() {
         // this is a query on a key
         if let QueryItem::Key(key) = item {
-            let subtree_res =
-                compat::merk_optional_tx(storage, subtree_path, tx.as_ref(), None, grove_version);
-
-            if subtree_res.value().is_err()
-                && !matches!(subtree_res.value(), Err(Error::PathParentLayerNotFound(..)))
-            {
-                // simulating old macro's behavior by letting this particular kind of error to
-                // pass and to short circuit with the rest
-                return subtree_res.map_ok(|_| ());
-            }
-
-            let element_res = subtree_res
-                .flat_map_ok(|subtree| {
-                    Element::get(&subtree, key, query_options.allow_cache, grove_version)
+            let element_res = compat::QueryMerk::read(
+                opened,
+                tx,
+                || compat::merk_optional_tx(storage, subtree_path, tx, None, grove_version),
+                |subtree| {
+                    Element::get(subtree, key, query_options.allow_cache, grove_version)
                         .add_context(format!("path is {}", path_as_slices_hex_to_ascii(path)))
                         .map_err(|e| e.into())
-                })
-                .unwrap_add_cost(&mut cost);
+                },
+            )
+            .unwrap_add_cost(&mut cost);
 
             match element_res {
                 Ok(element) => {
                     let (subquery_path, subquery) =
                         Element::subquery_paths_and_value_for_sized_query(sized_query, key);
+                    if subquery.is_some() || subquery_path.is_some() {
+                        *opened = None;
+                    }
                     match add_element_function(
                         PathQueryPushArgs {
                             storage,
@@ -653,10 +652,11 @@ pub(crate) fn query_item_internal(
             ))
         }
     } else {
+        *opened = None;
         // this is a query on a range
         cost_return_on_error_no_add!(cost, validate_path_segment_lengths(&subtree_path));
         let ctx = storage
-            .get_transactional_storage_context(subtree_path, None, tx.as_ref())
+            .get_transactional_storage_context(subtree_path, None, tx)
             .unwrap_add_cost(&mut cost);
 
         let mut iter = ctx.raw_iter();
@@ -751,7 +751,7 @@ pub(crate) fn query_item_internal(
 /// result rows plus empty-subtree charges — which the v1
 /// `path_query_push` engine uses to reconcile the parent frame.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn get_query_apply_function_internal(
+fn get_query_apply_function_internal(
     storage: &RocksDbStorage,
     path: &[&[u8]],
     sized_query: &SizedQuery,
@@ -759,7 +759,7 @@ pub(crate) fn get_query_apply_function_internal(
     query_options: QueryOptions,
     result_type: QueryResultType,
     transaction: TransactionArg,
-    add_element_function: fn(PathQueryPushArgs, &GroveVersion) -> CostResult<(), Error>,
+    custom_push: Option<fn(PathQueryPushArgs, &GroveVersion) -> CostResult<(), Error>>,
     grove_version: &GroveVersion,
 ) -> CostResult<(QueryResultElements, u16, u16, u16), Error> {
     // The subordinate method-version slot holds for the internal body
@@ -841,6 +841,7 @@ pub(crate) fn get_query_apply_function_internal(
         }
     }
 
+    let add_element_function = custom_push.unwrap_or(Element::path_query_push);
     let mut results = Vec::new();
 
     if sized_query.offset.is_some() && sized_query.query.has_instance_offset_anywhere() {
@@ -872,47 +873,39 @@ pub(crate) fn get_query_apply_function_internal(
         .add_cost(cost);
     }
 
+    let tx = crate::util::TxRef::new(storage, transaction);
+    let mut opened = None;
+    // A custom push function may write to the caller's transaction.
+    let mut visit = |item: &QueryItem| {
+        let result = query_item_internal(
+            storage,
+            tx.as_ref(),
+            &mut opened,
+            item,
+            &mut results,
+            path,
+            sized_query,
+            transaction,
+            &mut budget,
+            query_options,
+            result_type,
+            add_element_function,
+            grove_version,
+        );
+        if custom_push.is_some() && transaction.is_some() {
+            opened = None;
+        }
+        result.map_ok(|_| budget.is_exhausted())
+    };
     if sized_query.query.left_to_right {
         for item in sized_query.query.iter() {
-            cost_return_on_error!(
-                &mut cost,
-                query_item_internal(
-                    storage,
-                    item,
-                    &mut results,
-                    path,
-                    sized_query,
-                    transaction,
-                    &mut budget,
-                    query_options,
-                    result_type,
-                    add_element_function,
-                    grove_version,
-                )
-            );
-            if budget.is_exhausted() {
+            if cost_return_on_error!(&mut cost, visit(item)) {
                 break;
             }
         }
     } else {
         for item in sized_query.query.rev_iter() {
-            cost_return_on_error!(
-                &mut cost,
-                query_item_internal(
-                    storage,
-                    item,
-                    &mut results,
-                    path,
-                    sized_query,
-                    transaction,
-                    &mut budget,
-                    query_options,
-                    result_type,
-                    add_element_function,
-                    grove_version,
-                )
-            );
-            if budget.is_exhausted() {
+            if cost_return_on_error!(&mut cost, visit(item)) {
                 break;
             }
         }
@@ -1009,10 +1002,13 @@ pub(crate) fn get_path_query_internal(
         query_options,
         result_type,
         transaction,
-        Element::path_query_push,
+        None,
         grove_version,
     )
 }
+
+#[cfg(test)]
+mod reuse_tests;
 
 #[cfg(test)]
 mod tests {

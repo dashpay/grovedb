@@ -1,4 +1,6 @@
-use grovedb_costs::{cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt};
+use grovedb_costs::{
+    cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
+};
 use grovedb_merk::{
     element::{
         costs::ElementCostExtensions, get::ElementFetchFromStorageExtensions,
@@ -149,5 +151,43 @@ where
         Err(Error::CorruptedData("path is empty".to_owned())).wrap_with_cost(Default::default())
     } else {
         merk_optional_tx(db, path, tx, batch, grove_version)
+    }
+}
+
+type ReadMerk<'a> = Merk<PrefixedRocksDbTransactionContext<'a>>;
+
+pub(crate) struct QueryMerk<'a> {
+    merk: ReadMerk<'a>,
+    open_cost: OperationCost,
+    sequence: u64,
+}
+
+impl<'a> QueryMerk<'a> {
+    pub(crate) fn read(
+        slot: &mut Option<Self>,
+        tx: &Transaction,
+        open: impl FnOnce() -> CostResult<ReadMerk<'a>, Error>,
+        get: impl Fn(&ReadMerk<'a>) -> CostResult<Element, Error>,
+    ) -> CostResult<Element, Error> {
+        let sequence = tx.latest_sequence_number();
+        if let Some(cached) = slot
+            && cached.sequence == sequence
+        {
+            let result = get(&cached.merk);
+            // Plain transactions read live data. Discard a hit spanning a commit
+            // and repeat the original open and get, charging only that attempt.
+            if sequence == tx.latest_sequence_number() {
+                return result.add_cost(cached.open_cost.clone());
+            }
+        }
+        let mut open_cost = OperationCost::default();
+        let merk = cost_return_on_error!(&mut open_cost, open());
+        let result = get(&merk).add_cost(open_cost.clone());
+        *slot = Some(Self {
+            merk,
+            open_cost,
+            sequence,
+        });
+        result
     }
 }

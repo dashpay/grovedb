@@ -258,12 +258,13 @@ where {
         }
     }
 
-    fn follow_element(
-        &self,
+    fn follow_element<'t>(
+        &'t self,
         element: Element,
         allow_cache: bool,
         cost: &mut OperationCost,
-        transaction: TransactionArg,
+        transaction: &'t crate::Transaction,
+        opened: &mut super::ReferenceMerks<'t>,
         grove_version: &GroveVersion,
     ) -> Result<Element, Error> {
         check_grovedb_v0!(
@@ -307,11 +308,13 @@ where {
                         // path; the sum carried on the source element does
                         // not affect what `follow_reference` returns.
                         let maybe_item = self
-                            .follow_reference_with_max_hop(
+                            .follow_reference_with_max_hop_visiting(
                                 absolute_path.as_slice().into(),
                                 bidirectional_edge_budget,
+                                std::collections::HashSet::new(),
                                 allow_cache,
-                                transaction,
+                                Some(transaction),
+                                Some(opened),
                                 grove_version,
                             )
                             .unwrap_add_cost(cost)?
@@ -387,6 +390,7 @@ where {
             grove_version.grovedb_versions.operations.query.query
         );
         let mut cost = OperationCost::default();
+        let tx = TxRef::new(&self.db, transaction);
 
         let (elements, skipped) = cost_return_on_error!(
             &mut cost,
@@ -397,16 +401,24 @@ where {
                 error_if_intermediate_path_tree_not_present,
                 result_type,
                 false,
-                transaction,
+                Some(tx.as_ref()),
                 grove_version
             )
         );
 
+        let mut opened = super::ReferenceMerks::default();
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| {
                 result_item.map_element(|element| {
-                    self.follow_element(element, allow_cache, &mut cost, transaction, grove_version)
+                    self.follow_element(
+                        element,
+                        allow_cache,
+                        &mut cost,
+                        tx.as_ref(),
+                        &mut opened,
+                        grove_version,
+                    )
                 })
             })
             .collect::<Result<Vec<QueryResultElement>, Error>>();

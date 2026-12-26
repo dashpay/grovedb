@@ -31,12 +31,28 @@ use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
 use crate::bidirectional_references::BidirectionalReference;
 use crate::{
     reference_path::{path_from_reference_path_type, path_from_reference_qualified_path_type},
-    util::{validate_path_segment_lengths, TxRef},
+    util::{compat::QueryMerk, validate_path_segment_lengths, TxRef},
     Element, Error, GroveDb, Transaction, TransactionArg,
 };
 
 /// Limit of possible indirections
 pub const MAX_REFERENCE_HOPS: usize = 10;
+
+#[derive(Default)]
+struct ReferenceMerks<'a>(Vec<(Vec<Vec<u8>>, Option<QueryMerk<'a>>)>);
+
+impl<'a> ReferenceMerks<'a> {
+    fn slot(&mut self, path: &[Vec<u8>]) -> Option<&mut Option<QueryMerk<'a>>> {
+        if let Some(i) = self.0.iter().position(|(p, _)| p == path) {
+            return Some(&mut self.0[i].1);
+        }
+        if self.0.len() == MAX_REFERENCE_HOPS {
+            return None;
+        }
+        self.0.push((path.to_vec(), None));
+        self.0.last_mut().map(|(_, slot)| slot)
+    }
+}
 
 impl GroveDb {
     /// Get an element from the backing store
@@ -253,6 +269,7 @@ impl GroveDb {
             visited,
             allow_cache,
             transaction,
+            None,
             grove_version,
         )
     }
@@ -276,6 +293,7 @@ impl GroveDb {
             HashSet::new(),
             allow_cache,
             transaction,
+            None,
             grove_version,
         )
     }
@@ -287,13 +305,15 @@ impl GroveDb {
     /// reaches any qualified path already in the set (a reference being
     /// written seeds its own position; see
     /// [`Self::follow_reference_as_stored_for_write`]).
-    fn follow_reference_with_max_hop_visiting<B: AsRef<[u8]>>(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn follow_reference_with_max_hop_visiting<'a, B: AsRef<[u8]>>(
+        &'a self,
         path: SubtreePath<B>,
         max_hop: Option<u8>,
         mut visited: HashSet<Vec<Vec<u8>>>,
         allow_cache: bool,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'_, 'a>,
+        mut opened: Option<&mut ReferenceMerks<'a>>,
         grove_version: &GroveVersion,
     ) -> CostResult<Element, Error> {
         let mut cost = OperationCost::default();
@@ -311,16 +331,26 @@ impl GroveDb {
                 return Err(Error::CyclicReference).wrap_with_cost(cost);
             }
             if let Some((key, path_slice)) = current_path.split_last() {
-                current_element = cost_return_on_error!(
-                    &mut cost,
-                    self.get_raw_caching_optional(
+                let read = match (transaction, opened.as_deref_mut()) {
+                    (Some(tx), Some(merks)) => self.get_raw_on_transaction_caching_optional(
+                        path_slice.into(),
+                        key,
+                        allow_cache,
+                        tx,
+                        merks.slot(path_slice),
+                        grove_version,
+                    ),
+                    _ => self.get_raw_caching_optional(
                         path_slice.into(),
                         key,
                         allow_cache,
                         transaction,
-                        grove_version
-                    )
-                    .map_err(|e| match e {
+                        grove_version,
+                    ),
+                };
+                current_element = cost_return_on_error!(
+                    &mut cost,
+                    read.map_err(|e| match e {
                         Error::PathParentLayerNotFound(p) => {
                             Error::CorruptedReferencePathParentLayerNotFound(p)
                         }
@@ -441,15 +471,6 @@ impl GroveDb {
         transaction: TransactionArg,
         grove_version: &GroveVersion,
     ) -> CostResult<Element, Error> {
-        check_grovedb_v0_with_cost!(
-            "get_raw_caching_optional",
-            grove_version
-                .grovedb_versions
-                .operations
-                .get
-                .get_raw_caching_optional
-        );
-
         let tx = TxRef::new(&self.db, transaction);
 
         self.get_raw_on_transaction_caching_optional(
@@ -457,9 +478,9 @@ impl GroveDb {
             key,
             allow_cache,
             tx.as_ref(),
+            None,
             grove_version,
         )
-        .map_ok(|element| element.stripped_of_backward_references())
     }
 
     /// Get Element at specified path and key
@@ -515,31 +536,41 @@ impl GroveDb {
     }
 
     /// Get tree item without following references
-    pub(crate) fn get_raw_on_transaction_caching_optional<B: AsRef<[u8]>>(
-        &self,
+    fn get_raw_on_transaction_caching_optional<'a, B: AsRef<[u8]>>(
+        &'a self,
         path: SubtreePath<B>,
         key: &[u8],
         allow_cache: bool,
-        transaction: &Transaction,
+        transaction: &'a Transaction,
+        opened: Option<&mut Option<QueryMerk<'a>>>,
         grove_version: &GroveVersion,
     ) -> CostResult<Element, Error> {
-        let mut cost = OperationCost::default();
-
-        let merk_to_get_from = cost_return_on_error!(
-            &mut cost,
-            self.open_transactional_merk_at_path(path.clone(), transaction, None, grove_version)
-                .map_err(|e| match e {
-                    Error::InvalidParentLayerPath(s) => {
-                        Error::PathParentLayerNotFound(s)
-                    }
-                    _ => e,
-                })
+        check_grovedb_v0_with_cost!(
+            "get_raw_caching_optional",
+            grove_version
+                .grovedb_versions
+                .operations
+                .get
+                .get_raw_caching_optional
         );
 
-        Element::get(&merk_to_get_from, key, allow_cache, grove_version)
-            .add_context(format!("path is {}", path))
-            .map_err(|e| e.into())
-            .add_cost(cost)
+        let open = || {
+            self.open_transactional_merk_at_path(path.clone(), transaction, None, grove_version)
+                .map_err(|e| match e {
+                    Error::InvalidParentLayerPath(s) => Error::PathParentLayerNotFound(s),
+                    _ => e,
+                })
+        };
+        let get = |merk: &_| {
+            Element::get(merk, key, allow_cache, grove_version)
+                .add_context(format!("path is {}", path))
+                .map_err(|e| e.into())
+        };
+        match opened {
+            Some(slot) => QueryMerk::read(slot, transaction, open, get),
+            None => open().flat_map_ok(|merk| get(&merk)),
+        }
+        .map_ok(|element| element.stripped_of_backward_references())
     }
 
     /// Get tree item without following references
