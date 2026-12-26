@@ -32,6 +32,10 @@ lignin-store = { version = "7.0.0", path = "../lignin-store" }
 # `lignindb/held_reads` turns it on with its own checks, and `lignindb` has
 # it on for its own tests by a dev-dependency.
 held_reads = []
+# A page store in memory (`maker::mem`): the traits that the maker asks of
+# the page store, over maps. For tests and for measurements that need no
+# file; nothing that ships reads through it.
+mem = []
 
 [dev-dependencies]
 lignin-io = { version = "7.0.0", path = "../lignin-io" }
