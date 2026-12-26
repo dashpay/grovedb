@@ -11,4 +11,7 @@ pub mod crash;
 pub mod diff;
 pub mod golden;
 pub mod layout_sim;
+// The feeder asks GroveDB's LigninDB engine what an element hosts.
+#[cfg(grovedb_engine_seam)]
+pub mod maker;
 pub mod workload;
