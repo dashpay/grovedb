@@ -46,6 +46,12 @@
 //!   are, and the journal's file behind it stays. Once it is, the journal
 //!   goes on in a file of its own, and the files of the log whose every
 //!   commit a record covers are named no more.
+//! - **W12. Several writes of a write-back are in flight at once,** at
+//!   most [`Options::writes_in_flight`](super::Options) of them. Each is
+//!   of images that lie one behind the other in a page file, no two are
+//!   of one place, and the page files they go to are there before the
+//!   first begins. The first write that is refused is the answer of the
+//!   write-back, and no write begins behind it.
 //! - **W11. The log is cut up to what a durable record covers**
 //!   ([`Store::cut_log`]): the log turns to another file once the one
 //!   that takes groups holds [`Options::log_file_bytes`](super::Options),
@@ -72,7 +78,14 @@
 //!   the log over an append and no more, and what replaces the manifest
 //!   has a turn that is taken only by trying.
 
-use std::{cell::Cell, collections::BTreeSet, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, PoisonError,
+    },
+};
 
 use lignin_format::{
     v2::{
@@ -232,6 +245,41 @@ impl Store {
             log.needs_turn() || log.active_len() >= self.options().log_file_bytes
         };
         self.name_log_files(turn, Some(covers))
+    }
+
+    /// Writes `runs`, each the images that lie one behind the other from
+    /// its place on, with as many writes in flight as the options allow
+    /// (W12).
+    fn write_runs(&self, runs: &[(Place, Vec<u8>)]) -> Result<(), Error> {
+        let write = |(first, images): &(Place, Vec<u8>)| {
+            (self.core.own(first.file())?.write(*first, images))
+                .map_err(io("writing the pages of a write-back"))
+        };
+        let threads = (self.options().writes_in_flight).clamp(1, runs.len().max(1));
+        if threads == 1 {
+            return runs.iter().try_for_each(write);
+        }
+        let next = AtomicUsize::new(0);
+        let refused: Mutex<Option<Error>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    while let Some(run) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Err(error) = write(run) {
+                            // No write begins behind one that was refused.
+                            next.store(runs.len(), Ordering::Relaxed);
+                            (refused.lock())
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .get_or_insert(error);
+                        }
+                    }
+                });
+            }
+        });
+        match refused.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Replaces the manifest by one that names the files of the log as
@@ -858,11 +906,11 @@ impl<'s> WriteSession<'s> {
             .collect();
         images.sort_unstable_by_key(|(place, ..)| *place);
         let mut files = BTreeSet::new();
-        let mut run: Vec<u8> = Vec::new();
+        let mut runs: Vec<(Place, Vec<u8>)> = Vec::new();
         let mut at = 0;
         while at < images.len() {
             let first = images[at].0;
-            run.clear();
+            let mut run = Vec::new();
             let mut next = at;
             while next < images.len()
                 && next - at < RUN
@@ -876,13 +924,17 @@ impl<'s> WriteSession<'s> {
                 run.extend_from_slice(images[next].2);
                 next += 1;
             }
-            // A write that is refused involved no sync: the write-back is
-            // not made, and its places are free again when it is dropped.
-            (store.core.own(first.file())?.write(first, &run))
-                .map_err(io("writing the pages of a write-back"))?;
             files.insert(first.file());
+            runs.push((first, run));
             at = next;
         }
+        // The page files are there before a write of them is under way.
+        for file in &files {
+            store.core.own(*file)?;
+        }
+        // A write that is refused involved no sync: the write-back is not
+        // made, and its places are free again when it is dropped.
+        store.write_runs(&runs)?;
         if rules.holds(Rule::FileNamedFirst) {
             store.name_page_files(&files, true)?;
         }

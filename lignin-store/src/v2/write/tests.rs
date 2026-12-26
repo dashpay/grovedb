@@ -20,8 +20,10 @@ use lignin_io::{
     Create, OpenMode, SimVfs, Vfs,
 };
 
+mod flight;
 mod held;
 
+use flight::{Flight, Meeting};
 use held::{Gate, Holding};
 
 use crate::v2::{
@@ -43,6 +45,16 @@ const PAGES: u32 = 12;
 
 fn sim(seed: u64) -> SimVfs {
     SimVfs::new(SimConfig::new(seed))
+}
+
+/// The options of these tests: the writes of a write-back are made one
+/// behind the other, so that a seed gives one order of the operations of
+/// the file layer.
+fn in_order() -> Options {
+    Options {
+        writes_in_flight: 1,
+        ..Options::default()
+    }
 }
 
 fn dir() -> PathBuf {
@@ -157,7 +169,7 @@ fn pages(more: &[(u32, u8)]) -> Vec<(u32, u8)> {
 #[test]
 fn a_commit_is_in_the_log_and_an_open_finds_it() {
     let vfs = sim(1);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     assert_eq!(store.versions(), (version(MADE_AT), version(MADE_AT)));
     for raw in MADE_AT + 1..=MADE_AT + 3 {
         let committed = store.commit(&group(raw, &[]), None).expect("a commit");
@@ -181,26 +193,26 @@ fn a_commit_is_in_the_log_and_an_open_finds_it() {
 
     // The open goes on where the log ends, in files of its own, twice.
     for _ in 0..2 {
-        let store = open(&vfs, Options::default()).expect("the store");
+        let store = open(&vfs, in_order()).expect("the store");
         assert_eq!(
             store.versions(),
             (version(MADE_AT + 3), version(MADE_AT + 3))
         );
         assert_eq!(reads(&store, &pages(&[])), Ok(()));
     }
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     store
         .commit(&group(MADE_AT + 4, &[]), None)
         .expect("a commit");
     drop(store);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(store.versions().0, version(MADE_AT + 4));
 }
 
 #[test]
 fn a_commit_adopts_the_pages_of_its_load_and_an_open_finds_them() {
     let vfs = sim(2);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let before = store.view();
     let (load, adopted) = loaded(&store, 3, 7);
     assert_eq!(load.pages(), 3);
@@ -229,7 +241,7 @@ fn a_commit_adopts_the_pages_of_its_load_and_an_open_finds_them() {
     drop(load);
     drop((before, committed, store));
 
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(reads(&store, &pages(&more)), Ok(()));
     // The places of the adopted pages are given to no later load.
     let (_, later) = loaded(&store, 2, 9);
@@ -247,7 +259,7 @@ fn a_commit_adopts_the_pages_of_its_load_and_an_open_finds_them() {
 #[test]
 fn a_group_adopts_what_its_load_wrote_and_nothing_else() {
     let vfs = sim(3);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let (load, adopted) = loaded(&store, 3, 1);
     let refused = |group: &[u8], load: Option<&Loaded<'_>>| match store.commit(group, load) {
         Err(Error::Refused(Refusal::Adopted)) => {}
@@ -272,7 +284,7 @@ fn a_group_adopts_what_its_load_wrote_and_nothing_else() {
 #[test]
 fn a_load_writes_what_it_was_given_once_and_no_page_of_the_flat_tree() {
     let vfs = sim(4);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let mut load = store.load().expect("a load");
     let other = store.load().expect("a load");
     let (number, place) = (
@@ -344,7 +356,7 @@ fn a_page_file_that_a_load_fills_is_named_before_its_pages_are_adopted() {
     let vfs = sim(5);
     let options = Options {
         file_places: 16,
-        ..Options::default()
+        ..in_order()
     };
     let store = made(&vfs, options);
     let (load, adopted) = loaded(&store, 40, 3);
@@ -364,7 +376,7 @@ fn a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn() {
     let (mut failed, mut happened) = (0, 0);
     for seed in 0..40 {
         let vfs = sim(seed);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         store
             .commit(&group(MADE_AT + 1, &[]), None)
             .expect("a commit");
@@ -402,7 +414,7 @@ fn a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn() {
         store.sync_log().expect("a sync");
         drop(load);
         drop(store);
-        let store = open(&vfs, Options::default()).expect("the store");
+        let store = open(&vfs, in_order()).expect("the store");
         assert_eq!(store.versions().0, version(MADE_AT + 2), "{seed}");
         assert_eq!(store.view().numbers().count(), PAGES as usize + 150);
     }
@@ -413,7 +425,7 @@ fn a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn() {
 #[test]
 fn a_sync_of_the_log_that_failed_ends_the_session_for_every_write() {
     let vfs = sim(6);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     store
         .commit(&group(MADE_AT + 1, &[]), None)
         .expect("a commit");
@@ -431,7 +443,7 @@ fn a_sync_of_the_log_that_failed_ends_the_session_for_every_write() {
     assert_eq!(store.versions(), (version(MADE_AT + 1), version(MADE_AT)));
     drop(store);
     // The open settles it: with no crash the commit is there.
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(store.versions().0, version(MADE_AT + 1));
     assert_eq!(store.ended(), None);
 }
@@ -439,7 +451,7 @@ fn a_sync_of_the_log_that_failed_ends_the_session_for_every_write() {
 #[test]
 fn a_sync_of_a_page_file_that_failed_ends_the_session() {
     let vfs = sim(7);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let mut load = store.load().expect("a load");
     fill(&mut load, 3, 1);
     vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::SyncData).times(1));
@@ -517,7 +529,7 @@ fn fill_or(load: &mut LoadSession<'_>, count: u32, salt: u8) -> Result<Vec<Adopt
 /// is at a version from `durable` to `last`, and has the pages of the
 /// load exactly where the commit that adopted them is there.
 fn settle(after: &SimVfs, durable: u64, last: u64) -> Result<u64, String> {
-    let store = open(after, Options::default()).map_err(|error| format!("an open: {error}"))?;
+    let store = open(after, in_order()).map_err(|error| format!("an open: {error}"))?;
     let at = store.versions().0.get();
     if !(durable..=last).contains(&at) {
         return Err(format!(
@@ -536,7 +548,7 @@ fn settle(after: &SimVfs, durable: u64, last: u64) -> Result<u64, String> {
         .sync_log()
         .map_err(|error| format!("a sync: {error}"))?;
     drop(store);
-    let store = open(after, Options::default()).map_err(|error| format!("an open: {error}"))?;
+    let store = open(after, in_order()).map_err(|error| format!("an open: {error}"))?;
     if store.versions().0.get() != at + 1 {
         return Err(format!(
             "after a commit the store is at {}",
@@ -553,7 +565,7 @@ fn a_crash_at_any_moment_of_commits_and_loads_leaves_a_store_at_a_commit_that_ha
     let mut states = 0;
     for point in 1.. {
         let vfs = sim(8);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
         let (durable, last) = life(&store);
         let ended = !vfs.is_powered_off();
@@ -580,13 +592,13 @@ fn a_crash_at_any_moment_of_an_open_leaves_what_the_next_open_takes() {
     let mut states = 0;
     for point in 1.. {
         let vfs = sim(9);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         let (durable, last) = life(&store);
         assert_eq!((durable, last), (MADE_AT + 2, MADE_AT + 3));
         store.sync_log().expect("a sync");
         drop(store);
         vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
-        let opened = open(&vfs, Options::default());
+        let opened = open(&vfs, in_order());
         let ended = !vfs.is_powered_off();
         drop(opened);
         for after in crash_states(&vfs) {
@@ -606,7 +618,7 @@ fn a_crash_at_any_moment_of_an_open_leaves_what_the_next_open_takes() {
 #[test]
 fn a_log_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_cut() {
     let vfs = sim(10);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     store
         .commit(&group(MADE_AT + 1, &[]), None)
         .expect("a commit");
@@ -624,7 +636,7 @@ fn a_log_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_
     file.append(&group(MADE_AT + 2, &[])).expect("an append");
     drop(file);
     let before = vfs.fingerprint();
-    match open(&vfs, Options::default()) {
+    match open(&vfs, in_order()) {
         Err(Error::LaterVersion { what }) => assert!(what.contains("log"), "{what}"),
         other => panic!("{other:?}"),
     }
@@ -633,13 +645,13 @@ fn a_log_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_
     // commit behind it is gone for good.
     let without = Options {
         rules: Rules::ALL.without(Rule::KnownKinds),
-        ..Options::default()
+        ..in_order()
     };
     let store = open(&vfs, without).expect("the store");
     assert_eq!(store.versions().0, version(MADE_AT + 1));
     drop(store);
     assert_ne!(vfs.fingerprint(), before);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(store.versions().0, version(MADE_AT + 1));
 }
 
@@ -697,7 +709,7 @@ fn made_pages() -> Expected {
 #[test]
 fn a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it() {
     let vfs = sim(11);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     store
         .commit(&group(MADE_AT + 1, &[]), None)
         .expect("a commit");
@@ -727,7 +739,7 @@ fn a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it() 
     drop((older, view));
     drop(store);
 
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
     assert_eq!(store.view().epoch(), epoch.next().expect("an epoch"));
     // The number that was given up is given out again, and the places
@@ -739,7 +751,7 @@ fn a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it() 
 #[test]
 fn a_write_back_covers_no_commit_that_has_not_happened_and_one_at_a_time_waits() {
     let vfs = sim(12);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     match write_back(&store, MADE_AT + 1, &[2], 0, &[], 1) {
         Err(Error::Refused(Refusal::Ahead { covers, last })) => {
             assert_eq!((covers, last), (version(MADE_AT + 1), version(MADE_AT)));
@@ -764,7 +776,7 @@ fn a_write_back_covers_no_commit_that_has_not_happened_and_one_at_a_time_waits()
 #[test]
 fn a_write_back_that_could_not_be_written_is_not_made_and_is_made_again() {
     let vfs = sim(13);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     // The write of its images is refused: nothing names them, the session
     // goes on, and the same write-back is then made.
     vfs.add_rule(FaultRule::new(Fault::Enospc).on(OpKind::Write).times(1));
@@ -780,7 +792,7 @@ fn a_write_back_that_could_not_be_written_is_not_made_and_is_made_again() {
     after.extend([(2, 1), (3, 1), (new[0], 1)]);
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
     drop(store);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
 
     // A sync of its page file that is refused ends the session.
@@ -796,7 +808,7 @@ fn a_write_back_that_could_not_be_written_is_not_made_and_is_made_again() {
 
     // A sync of the journal that is refused: whether the write-back is in
     // force is not known, and the session has ended. The open settles it.
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     vfs.add_rule(
         FaultRule::new(Fault::Eio)
             .on(OpKind::SyncData)
@@ -809,7 +821,7 @@ fn a_write_back_that_could_not_be_written_is_not_made_and_is_made_again() {
     ));
     assert!(store.ended().is_some());
     drop(store);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     let mut settled = after.clone();
     settled.insert(4, 2);
     assert_eq!(reads(&store, &expected(&settled)), Ok(()));
@@ -877,7 +889,7 @@ fn pages_of_the_life(records: u64, at: u64, adopted: &[u32]) -> Expected {
 /// Opens what a crash left of the life and holds it to what the life
 /// reached. Answers the write-backs that the open found and its version.
 fn settle_life(after: &SimVfs, reached: &Reached, first: u64) -> Result<(u64, u64), String> {
-    let store = open(after, Options::default()).map_err(|error| format!("an open: {error}"))?;
+    let store = open(after, in_order()).map_err(|error| format!("an open: {error}"))?;
     let at = store.versions().0.get();
     let records = store.view().epoch().get() - first;
     if !(reached.durable..=reached.last).contains(&at) {
@@ -905,7 +917,7 @@ fn settle_life(after: &SimVfs, reached: &Reached, first: u64) -> Result<(u64, u6
     made.hand_over()
         .map_err(|error| format!("a hand-over: {error}"))?;
     drop(store);
-    let store = open(after, Options::default()).map_err(|error| format!("an open: {error}"))?;
+    let store = open(after, in_order()).map_err(|error| format!("an open: {error}"))?;
     let mut pages = pages;
     pages.insert(1, 9);
     reads(&store, &expected(&pages))?;
@@ -918,7 +930,7 @@ fn a_crash_at_any_moment_of_write_backs_leaves_the_state_of_the_records_that_are
     let mut states = 0;
     for point in 1.. {
         let vfs = sim(14);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         let first = store.view().epoch().get();
         vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
         let mut reached = Reached::default();
@@ -958,7 +970,7 @@ fn journal_files(vfs: &SimVfs) -> Vec<u32> {
 #[test]
 fn a_base_is_the_table_as_its_last_record_left_it() {
     let vfs = sim(15);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let first = store.view().epoch();
     store
         .commit(&group(MADE_AT + 1, &[]), None)
@@ -996,7 +1008,7 @@ fn a_base_is_the_table_as_its_last_record_left_it() {
 
     // An open reads the base and no record, and the group brings the
     // adopted pages.
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(store.view().epoch(), first.next().expect("an epoch"));
     assert_eq!(store.versions().0, version(MADE_AT + 2));
     assert_eq!(reads(&store, &expected(&pages)), Ok(()));
@@ -1020,14 +1032,14 @@ fn a_base_is_the_table_as_its_last_record_left_it() {
         "five bases and their pages lie in {extent} bytes: places are used again"
     );
     drop(store);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(reads(&store, &expected(&pages)), Ok(()));
 }
 
 #[test]
 fn a_record_whose_append_failed_waits_for_the_file_that_a_base_begins() {
     let vfs = sim(16);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     vfs.add_rule(
         FaultRule::new(Fault::Enospc)
             .on(OpKind::Append)
@@ -1053,7 +1065,7 @@ fn a_record_whose_append_failed_waits_for_the_file_that_a_base_begins() {
     after.insert(2, 1);
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
     drop(store);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
 }
 
@@ -1061,7 +1073,7 @@ fn a_record_whose_append_failed_waits_for_the_file_that_a_base_begins() {
 fn a_base_that_was_not_installed_leaves_the_one_before_in_force() {
     for op in [OpKind::Write, OpKind::Rename, OpKind::SyncAll] {
         let vfs = sim(17);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         let (made, _) = write_back(&store, MADE_AT, &[2], 0, &[], 1).expect("a write-back");
         made.hand_over().expect("a hand-over");
         let before = manifest_of(&vfs);
@@ -1082,7 +1094,7 @@ fn a_base_that_was_not_installed_leaves_the_one_before_in_force() {
             store.verify().expect("a whole store");
         }
         drop(store);
-        let store = open(&vfs, Options::default()).expect("the store");
+        let store = open(&vfs, in_order()).expect("the store");
         assert_eq!(reads(&store, &expected(&after)), Ok(()), "{op:?}");
     }
 }
@@ -1123,7 +1135,7 @@ fn a_crash_at_any_moment_of_bases_leaves_the_state_of_the_records_that_are_durab
     let mut states = 0;
     for point in 1.. {
         let vfs = sim(18);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         let first = store.view().epoch().get();
         vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
         let mut reached = Reached::default();
@@ -1171,7 +1183,7 @@ fn load_over_the_border(store: &Store) -> (LoadSession<'_>, [u32; 2]) {
 #[test]
 fn a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it() {
     let vfs = sim(19);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let (load, last) = load_over_the_border(&store);
     assert_eq!(last, [RANGE + 1, RANGE + 2]);
     // The write-back's new page lies beyond the border: the range below
@@ -1202,7 +1214,7 @@ fn a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it() {
     assert_eq!(manifest.base.directory.len(), 2);
     assert_eq!(manifest.base.pages, Some(page(RANGE + 3)));
     drop(store);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(reads(&store, &above), Ok(()));
     assert!(in_table(&store, RANGE));
 
@@ -1227,7 +1239,7 @@ fn a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it() {
     store.base().expect("a base");
     assert_eq!(manifest_of(&vfs).base.directory.len(), 1);
     drop(store);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(reads(&store, &pages(&[])), Ok(()));
 }
 
@@ -1235,7 +1247,7 @@ fn a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it() {
 fn a_commit_that_adopts_a_page_beyond_the_border_is_given_its_filler_by_the_write_back_that_covers_it(
 ) {
     let vfs = sim(20);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let (mut load, last) = load_over_the_border(&store);
     // The load writes one page, under its last number.
     let place = load.place().expect("a place");
@@ -1270,7 +1282,7 @@ fn a_commit_that_adopts_a_page_beyond_the_border_is_given_its_filler_by_the_writ
     after.extend([(2, 1), (3, 1), (last[1], 4)]);
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
     drop(store);
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
 }
 
@@ -1280,7 +1292,7 @@ fn a_crash_while_a_write_back_crosses_a_directory_range_leaves_no_range_without_
     let mut states = 0;
     for point in 1.. {
         let vfs = sim(21);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         // As if a load held every number up to the border, which
         // `a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it`
         // does in full: the next numbers lie at the border.
@@ -1299,7 +1311,7 @@ fn a_crash_while_a_write_back_crosses_a_directory_range_leaves_no_range_without_
         drop(store);
         for after in crash_states(&vfs) {
             let settle = || -> Result<bool, String> {
-                let store = open(&after, Options::default()).map_err(|error| error.to_string())?;
+                let store = open(&after, in_order()).map_err(|error| error.to_string())?;
                 let below = in_table(&store, RANGE - 1);
                 let above = in_table(&store, RANGE + 1);
                 // The filler is there exactly where the page beyond the
@@ -1319,7 +1331,7 @@ fn a_crash_while_a_write_back_crosses_a_directory_range_leaves_no_range_without_
                 // A base of what was found is written, and read again.
                 store.base().map_err(|error| format!("a base: {error}"))?;
                 drop(store);
-                let store = open(&after, Options::default()).map_err(|error| error.to_string())?;
+                let store = open(&after, in_order()).map_err(|error| error.to_string())?;
                 reads(&store, &pages(more))?;
                 Ok(above)
             };
@@ -1340,7 +1352,7 @@ fn a_making_whose_pages_lie_beyond_a_border_writes_the_filler_below_them() {
     for point in 0.. {
         let vfs = sim(22);
         let lived = (|| -> Result<Store, Error> {
-            let mut making = Store::make(Arc::new(vfs.clone()), &dir(), Options::default())?;
+            let mut making = Store::make(Arc::new(vfs.clone()), &dir(), in_order())?;
             vfs.sync_dir(Path::new("/")).map_err(|error| Error::Io {
                 doing: "syncing the root",
                 error,
@@ -1382,7 +1394,7 @@ fn a_making_whose_pages_lie_beyond_a_border_writes_the_filler_below_them() {
         let ended = !vfs.is_powered_off();
         drop(lived);
         for after in crash_states(&vfs) {
-            match open(&after, Options::default()) {
+            match open(&after, in_order()) {
                 Ok(store) => assert_eq!(whole(&store), Ok(()), "after change {point}"),
                 Err(Error::Unfinished | Error::NoStore) => {}
                 Err(other) => panic!("after change {point}: {other}"),
@@ -1419,7 +1431,7 @@ fn log_file(vfs: &SimVfs) -> u32 {
 #[test]
 fn a_journal_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_cut() {
     let vfs = sim(23);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let (made, _) = write_back(&store, MADE_AT, &[2], 0, &[], 1).expect("a write-back");
     made.hand_over().expect("a hand-over");
     drop(store);
@@ -1428,7 +1440,7 @@ fn a_journal_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing
     write_record(&[9, 1, 0, 0, 0, 0, 0xAA], &mut later).expect("a frame");
     tail(&vfs, JOURNAL_DIR, "jnl", journal_files(&vfs)[0], &later);
     let before = vfs.fingerprint();
-    match open(&vfs, Options::default()) {
+    match open(&vfs, in_order()) {
         Err(Error::LaterVersion { what }) => assert_eq!(what, "a record of the journal"),
         other => panic!("{other:?}"),
     }
@@ -1436,7 +1448,7 @@ fn a_journal_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing
     // A store without the rule takes it for the end of the journal.
     let without = Options {
         rules: Rules::ALL.without(Rule::KnownKinds),
-        ..Options::default()
+        ..in_order()
     };
     let store = open(&vfs, without).expect("the store");
     let mut after = made_pages();
@@ -1454,7 +1466,7 @@ fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
     // The same number at the same place: nothing new, and the store
     // opens.
     let vfs = sim(24);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     let agrees = Adopted {
         page: page(3),
         place: place_of(&store, 3),
@@ -1468,7 +1480,7 @@ fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
         log_file(&vfs),
         &group(MADE_AT + 1, &[agrees]),
     );
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(store.versions().0, version(MADE_AT + 1));
     assert_eq!(reads(&store, &pages(&[])), Ok(()));
     drop(store);
@@ -1492,7 +1504,7 @@ fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
         ),
     ] {
         let vfs = sim(24);
-        drop(made(&vfs, Options::default()));
+        drop(made(&vfs, in_order()));
         tail(
             &vfs,
             LOG_DIR,
@@ -1501,7 +1513,7 @@ fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
             &group(MADE_AT + 1, &[adopted]),
         );
         let before = vfs.fingerprint();
-        match open(&vfs, Options::default()) {
+        match open(&vfs, in_order()) {
             Err(Error::Damaged { what: found }) => assert!(found.contains(what), "{found}"),
             other => panic!("{what}: {other:?}"),
         }
@@ -1509,7 +1521,7 @@ fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
     }
     // Two commits that adopt one place.
     let vfs = sim(24);
-    drop(made(&vfs, Options::default()));
+    drop(made(&vfs, in_order()));
     let at = Place::new(1, 500).expect("a place");
     for (raw, number) in [(MADE_AT + 1, 70), (MADE_AT + 2, 71)] {
         let adopted = Adopted {
@@ -1524,7 +1536,7 @@ fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
             &group(raw, &[adopted]),
         );
     }
-    match open(&vfs, Options::default()) {
+    match open(&vfs, in_order()) {
         Err(Error::Damaged { what }) => assert!(what.contains("two commits adopt"), "{what}"),
         other => panic!("{other:?}"),
     }
@@ -1537,7 +1549,7 @@ fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
 fn made_holding(seed: u64) -> (Store, Arc<Gate>) {
     let sim = sim(seed);
     let gate = Arc::new(Gate::default());
-    let store = made_through(Holding::new(&sim, &gate), &sim, Options::default());
+    let store = made_through(Holding::new(&sim, &gate), &sim, in_order());
     (store, gate)
 }
 
@@ -1768,7 +1780,7 @@ fn a_fault_at_any_operation_of_a_life_leaves_a_store_that_agrees_with_what_it_wa
         let (mut lives, mut ended, mut whole) = (0, 0, 0);
         for op in 1.. {
             let vfs = sim(27);
-            let store = made(&vfs, Options::default());
+            let store = made(&vfs, in_order());
             let first = store.view().epoch().get();
             let before = vfs.stats();
             vfs.add_rule(FaultRule::new(fault).from_op(before.ops + op).times(1));
@@ -1826,7 +1838,7 @@ fn a_commit_whose_append_cannot_be_settled_ends_the_session() {
     let mut met = 0;
     for seed in 0..24 {
         let vfs = sim(seed);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         store
             .commit(&group(MADE_AT + 1, &[]), None)
             .expect("a commit");
@@ -1856,7 +1868,7 @@ fn a_commit_whose_append_cannot_be_settled_ends_the_session() {
         drop(store);
         // The open settles it, in every state a crash can leave.
         for after in crash_states(&vfs) {
-            let store = open(&after, Options::default()).expect("the store");
+            let store = open(&after, in_order()).expect("the store");
             let at = store.versions().0.get();
             assert!((MADE_AT..=MADE_AT + 2).contains(&at), "{seed}: at {at}");
             assert_eq!(store.ended(), None);
@@ -1868,7 +1880,7 @@ fn a_commit_whose_append_cannot_be_settled_ends_the_session() {
 #[test]
 fn what_a_sync_that_failed_left_is_written_again_by_the_next_session_and_is_durable_then() {
     let vfs = sim(28);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     for raw in MADE_AT + 1..=MADE_AT + 3 {
         store.commit(&group(raw, &[]), None).expect("a commit");
     }
@@ -1880,7 +1892,7 @@ fn what_a_sync_that_failed_left_is_written_again_by_the_next_session_and_is_dura
     drop(store);
     let lost: BTreeSet<u64> = (crash_states(&vfs).iter())
         .map(|after| {
-            let store = open(after, Options::default()).expect("the store");
+            let store = open(after, in_order()).expect("the store");
             store.versions().0.get()
         })
         .collect();
@@ -1888,14 +1900,14 @@ fn what_a_sync_that_failed_left_is_written_again_by_the_next_session_and_is_dura
     // The next session writes the groups it finds into a file of its own
     // and makes that durable through its own handle: once it is open, no
     // crash loses them.
-    let store = open(&vfs, Options::default()).expect("the store");
+    let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(
         store.versions(),
         (version(MADE_AT + 3), version(MADE_AT + 3))
     );
     drop(store);
     for after in crash_states(&vfs) {
-        let store = open(&after, Options::default()).expect("the store");
+        let store = open(&after, in_order()).expect("the store");
         assert_eq!(store.versions().0, version(MADE_AT + 3));
     }
 }
@@ -1905,7 +1917,7 @@ fn a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads() {
     let mut met = BTreeSet::new();
     for point in 1.. {
         let vfs = sim(29);
-        let store = made(&vfs, Options::default());
+        let store = made(&vfs, in_order());
         store
             .commit(&group(MADE_AT + 1, &[]), None)
             .expect("a commit");
@@ -1926,7 +1938,7 @@ fn a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads() {
         let ended = !vfs.is_powered_off();
         drop(store);
         for after in crash_states(&vfs) {
-            let store = open(&after, Options::default())
+            let store = open(&after, in_order())
                 .unwrap_or_else(|error| panic!("after change {point}: {error}"));
             let at = store.versions().0.get();
             // The commit before the turn was made durable by the append
@@ -1953,7 +1965,7 @@ fn a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads() {
 #[test]
 fn a_store_goes_on_through_one_crash_after_another() {
     let mut vfs = sim(30);
-    drop(made(&vfs, Options::default()));
+    drop(made(&vfs, in_order()));
     let mut draws = 0x51CE_u64;
     let mut draw = |bound: u64| {
         draws ^= draws << 13;
@@ -1964,7 +1976,7 @@ fn a_store_goes_on_through_one_crash_after_another() {
     let (mut least, mut most) = (MADE_AT, MADE_AT);
     let mut crashes = 0;
     for round in 0..40u64 {
-        let store = open(&vfs, Options::default())
+        let store = open(&vfs, in_order())
             .unwrap_or_else(|error| panic!("round {round}: an open: {error}"));
         let at = store.versions().0.get();
         assert!(
@@ -2015,7 +2027,7 @@ fn a_store_goes_on_through_one_crash_after_another() {
 fn a_page_file_that_no_manifest_names_is_removed_by_the_open_and_made_again() {
     let options = Options {
         file_places: 16,
-        ..Options::default()
+        ..in_order()
     };
     let mut met = BTreeSet::new();
     let mut states = 0;
@@ -2086,7 +2098,7 @@ fn log_files(vfs: &SimVfs) -> Vec<u32> {
 fn turning() -> Options {
     Options {
         log_file_bytes: 1,
-        ..Options::default()
+        ..in_order()
     }
 }
 
@@ -2095,7 +2107,7 @@ fn the_log_is_cut_up_to_what_a_durable_record_covers() {
     // With room in the file and no file that a record covers, a cut makes
     // no call of the file layer.
     let vfs = sim(31);
-    let store = made(&vfs, Options::default());
+    let store = made(&vfs, in_order());
     store
         .commit(&group(MADE_AT + 1, &[]), None)
         .expect("a commit");
@@ -2172,7 +2184,7 @@ fn a_file_of_the_log_that_no_record_covers_is_kept() {
         store.cut_log().expect("a cut");
         drop(store);
         assert_eq!(log_files(&vfs).len(), if opens { 2 } else { 1 });
-        match open(&vfs, Options::default()) {
+        match open(&vfs, in_order()) {
             Ok(store) => {
                 assert!(opens);
                 assert_eq!(store.versions().0, version(MADE_AT + 2));
@@ -2266,4 +2278,82 @@ fn a_crash_at_any_moment_of_cuts_of_the_log_loses_no_commit_that_was_durable() {
     eprintln!("cuts of the log: {states} states settled, as (write-backs, version): {met:?}");
     assert!(met.contains(&(0, MADE_AT)) && met.contains(&(1, MADE_AT + 3)));
     assert!(states > 100);
+}
+
+// Several writes in flight.
+
+/// A store of these tests through a file layer whose writes to the page
+/// files meet, with `flight` writes in flight at most: the pages 2, 4, 6,
+/// 8 and 10 are given up, so that five places with a page between each
+/// two are free.
+fn made_with_gaps(seed: u64, flight: usize) -> (SimVfs, Arc<Meeting>, Store) {
+    let vfs = sim(seed);
+    let meeting = Arc::new(Meeting::default());
+    let options = Options {
+        writes_in_flight: flight,
+        ..Options::default()
+    };
+    let store = made_through(Flight::new(&vfs, &meeting), &vfs, options);
+    let (made, _) =
+        write_back(&store, MADE_AT, &[], 0, &[2, 4, 6, 8, 10], 0).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    (vfs, meeting, store)
+}
+
+#[test]
+fn the_writes_of_a_write_back_are_in_flight_together_up_to_the_limit() {
+    for (flight, most) in [(1, 1), (2, 2), (4, 4), (9, 5)] {
+        let (vfs, meeting, store) = made_with_gaps(40, flight);
+        // Five pages are written again, into the five places that became
+        // free: five writes, of which as many meet as may be in flight.
+        meeting.of(most);
+        let (made, _) =
+            write_back(&store, MADE_AT, &[1, 3, 5, 7, 9], 0, &[], 4).expect("a write-back");
+        assert_eq!(meeting.seen(), (most, 5), "{flight} in flight");
+        meeting.of(0);
+        made.hand_over().expect("a hand-over");
+        let mut pages = made_pages();
+        for gone in [2, 4, 6, 8, 10] {
+            pages.remove(&gone);
+        }
+        pages.extend([(1, 4), (3, 4), (5, 4), (7, 4), (9, 4)]);
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()), "{flight}");
+        drop(store);
+        let store = open(&vfs, in_order()).expect("the store");
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()), "{flight}");
+    }
+}
+
+#[test]
+fn a_write_in_flight_that_is_refused_is_the_answer_and_the_write_back_is_made_again() {
+    for skip in 0..5 {
+        let (vfs, meeting, store) = made_with_gaps(41, 4);
+        meeting.of(0);
+        vfs.add_rule(
+            FaultRule::new(Fault::Eio)
+                .on(OpKind::Write)
+                .skip(skip)
+                .times(1),
+        );
+        let refused = write_back(&store, MADE_AT, &[1, 3, 5, 7, 9], 0, &[], 4);
+        assert!(
+            matches!(refused, Err(Error::Io { doing, .. }) if doing.contains("write-back")),
+            "{skip}"
+        );
+        assert_eq!(store.ended(), None);
+        let mut pages = made_pages();
+        for gone in [2, 4, 6, 8, 10] {
+            pages.remove(&gone);
+        }
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()), "{skip}");
+        // Its places are free again, and it is made again.
+        let (made, _) =
+            write_back(&store, MADE_AT, &[1, 3, 5, 7, 9], 0, &[], 4).expect("a write-back");
+        made.hand_over().expect("a hand-over");
+        pages.extend([(1, 4), (3, 4), (5, 4), (7, 4), (9, 4)]);
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()), "{skip}");
+        drop(store);
+        let store = open(&vfs, in_order()).expect("the store");
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()), "{skip}");
+    }
 }

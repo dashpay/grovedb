@@ -75,6 +75,10 @@ pub struct Options {
     /// The bytes a file of the log holds before [`Store::cut_log`] turns
     /// the log to the next.
     pub log_file_bytes: u64,
+    /// How many writes of the images of a write-back are in flight at
+    /// once, at most. With 1 they are made one behind the other, in the
+    /// order of their places.
+    pub writes_in_flight: usize,
     /// The rules the store keeps: all of them, but in a test that takes
     /// one out.
     pub rules: Rules,
@@ -86,6 +90,7 @@ impl Default for Options {
             pool_bytes: 256 << 20,
             file_places: Place::MAX_INDEX,
             log_file_bytes: 1 << 20,
+            writes_in_flight: 4,
             rules: Rules::ALL,
         }
     }
