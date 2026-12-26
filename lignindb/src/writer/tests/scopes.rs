@@ -5,13 +5,13 @@
 //! subtree `Z` under the node `h`. Nothing is entered under `Y`.
 
 use super::{
-    apply as put_in_x,
-    looks::{apply, entered, merk, pages},
+    apply as put_in_x, cell,
+    looks::{apply, entered, host, merk, pages},
     put, Asked, X, Y, Z,
 };
 use crate::{
     savepoint::SavepointError,
-    txn::{Column, HostPut, NodePut, RecordWrite, Subtree, SubtreeWrite, Unit, ValuePut},
+    txn::{Column, HostNode, HostPut, NodePut, RecordWrite, Subtree, SubtreeWrite, Unit, ValuePut},
     writer::{
         fault::{plant, Fault},
         Committed, Flat, Session, Txn, WriterError,
@@ -308,4 +308,80 @@ fn what_is_below_a_subtree_that_an_open_scope_took_out_is_refused_and_not_read_a
     c.merge();
     assert!(!entered(&txn, &pages, Y) && !entered(&txn, &pages, Z));
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+}
+
+/// A batch that says a subtree is not under a node reads the entry of
+/// the subtree. A scope that says so while another open scope of the
+/// transaction has entered the subtree is refused by the claim (SC2):
+/// what it says is not judged on an enter that the other scope can
+/// still take back. Once that scope has taken it back, the statement
+/// is taken.
+#[test]
+fn a_subtree_that_is_stated_as_not_under_a_node_is_claimed_as_read() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let (stating, entering) = (txn.scope().unwrap(), txn.scope().unwrap());
+    let enter = [SubtreeWrite::Enter {
+        subtree: Y,
+        tree_type: &[0],
+        host: host(b"g", 0),
+    }];
+    let record = [RecordWrite::put(Column::Aux, Y, b"k", b"v")];
+    apply(entering.txn(), &pages, &enter, &[], &record).expect("the subtree is entered");
+    let stated = [SubtreeWrite::NotUnder {
+        subtree: Y,
+        host: HostNode {
+            subtree: X,
+            key: b"g",
+        },
+    }];
+    let refused = apply(stating.txn(), &pages, &stated, &[], &[]);
+    assert_eq!(refused, overlap(Unit::data(Y)));
+    entering.rollback();
+    assert_eq!(apply(stating.txn(), &pages, &stated, &[], &[]), Ok(()));
+    stating.merge();
+    assert!(!entered(&txn, &pages, Y));
+}
+
+/// A dated drop reads the node it names. A scope that states one while
+/// another open scope of the transaction has written the Merk of that
+/// node is refused by the claim (SC2): the date is not taken from a
+/// write that the other scope can still take back. A drop under the
+/// node that names no read claims none, and is taken.
+#[test]
+fn a_dated_drop_claims_a_read_of_the_merk_that_its_node_is_in() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let txn = session.begin();
+    let writer = txn.scope().unwrap();
+    let again = [put(
+        b"h",
+        &[5; 32],
+        ValuePut::Value(b"written again"),
+        Some(cell(1)),
+    )];
+    apply(writer.txn(), &pages, &[], &[merk(X, &again, &[])], &[])
+        .expect("the node is written through a scope");
+    let beside = txn.scope().unwrap();
+    let drop_under = |read| {
+        [SubtreeWrite::DropUnder {
+            subtree: Z,
+            host: HostNode {
+                subtree: X,
+                key: b"h",
+            },
+            read,
+        }]
+    };
+    let refused = apply(beside.txn(), &pages, &drop_under(Some(cell(1))), &[], &[]);
+    assert_eq!(refused, overlap(Unit::data(X)));
+    assert_eq!(
+        apply(beside.txn(), &pages, &drop_under(None), &[], &[]),
+        Ok(())
+    );
+    assert!(!entered(beside.txn(), &pages, Z));
+    beside.rollback();
+    writer.rollback();
+    assert!(entered(&txn, &pages, Z));
 }

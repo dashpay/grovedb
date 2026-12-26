@@ -130,6 +130,20 @@ impl Under {
     }
 }
 
+impl Under {
+    /// The node whose cell has the address that `identity` is the
+    /// identity of.
+    fn page(&self, identity: lignin_tree::layer::Identity) -> Option<Record> {
+        let address = cell_of(identity)?;
+        let of_cell =
+            |(record, _): &&(Record, u8)| record.cell.is_some_and(|cell| cell.address() == address);
+        self.nodes
+            .values()
+            .find(of_cell)
+            .map(|(record, _)| record.clone())
+    }
+}
+
 impl Base for Under {
     fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
         Ok(self.found(subtree, key).map(|(record, _)| record.clone()))
@@ -260,6 +274,11 @@ enum Did {
     /// Entered the prefix if nothing was entered there, under a node of
     /// the Merk of another prefix or alone.
     Enter(usize, Option<usize>),
+    /// Stated the same where a subtree was entered under the prefix,
+    /// with the host that one had: nothing then, and an enter of the
+    /// prefix where its writes are laid out again over a commit that
+    /// took the subtree out.
+    Found(usize, Option<usize>),
     /// Entered the prefix as a subtree that is new, under a node of
     /// the Merk of another prefix or alone.
     Make(usize, Option<usize>),
@@ -275,7 +294,11 @@ impl Did {
     /// Whether it states something of the subtree under `p` as a whole.
     fn states(&self, p: usize) -> bool {
         match *self {
-            Self::Enter(of, _) | Self::Make(of, _) | Self::Drop(of) | Self::Clear(of) => of == p,
+            Self::Enter(of, _)
+            | Self::Found(of, _)
+            | Self::Make(of, _)
+            | Self::Drop(of)
+            | Self::Clear(of) => of == p,
             Self::Move(from, to) => from == p || to == p,
             Self::Put(..) | Self::Del(..) => false,
         }
@@ -335,7 +358,7 @@ impl Map {
             Did::Del(p, key) => {
                 self.records.remove(&(p, key));
             }
-            Did::Enter(p, host) => {
+            Did::Enter(p, host) | Did::Found(p, host) => {
                 if !self.entered[p] {
                     self.entered[p] = true;
                     self.host[p] = host;
@@ -682,11 +705,11 @@ impl<'s> Case<'s> {
                 assert!(owed.contains(&refused), "{refused:?}");
             }
             Step::Enter(t, p) => {
-                let did = [Did::Enter(p, None)];
+                let did = [self.entering(t, p, None)];
                 (self.subtrees(t, &[enter(p, None)], &did)).expect("the enter is applied");
             }
             Step::EnterUnder(t, p, host) => {
-                let did = [Did::Enter(p, Some(host))];
+                let did = [self.entering(t, p, Some(host))];
                 (self.subtrees(t, &[enter(p, Some(host))], &did)).expect("the enter is applied");
             }
             Step::Make(t, p) => {
@@ -707,13 +730,18 @@ impl<'s> Case<'s> {
             }
             Step::Move(t, p, q) => self.moved(t, p, q).expect("the subtree is moved"),
             Step::Commit(t) => {
+                let before = self.session.view();
                 let ended = self.txns[t].commit();
-                match self.did[t].is_empty() {
+                match self.nothing(t) {
                     false => {
                         assert_eq!(ended, Ok(Committed::Published(self.version + 1)));
+                        self.group_held(&before).expect("the group of the commit");
                         self.published(t);
                     }
-                    true => assert_eq!(ended, Ok(Committed::Empty)),
+                    true => {
+                        assert_eq!(ended, Ok(Committed::Empty));
+                        self.ended(t);
+                    }
                 }
             }
             Step::Conflict(t) => {
@@ -745,6 +773,31 @@ impl<'s> Case<'s> {
             map.take(*did);
         }
         map
+    }
+
+    /// What an enter if absent of the prefix by the transaction `t` is
+    /// among what it did: what it found, where a subtree is entered
+    /// there that is none of its own, and an enter otherwise.
+    fn entering(&self, t: usize, p: usize, host: Option<usize>) -> Did {
+        let view = self.view(Some(t));
+        match view.entered[p] && !self.stated(t, p) {
+            true => Did::Found(p, view.host[p]),
+            false => Did::Enter(p, host),
+        }
+    }
+
+    /// Whether the transaction `t` stated something itself of the
+    /// subtree under the prefix as a whole: what stands there for it is
+    /// what it made of it, and an enter if absent finds its own.
+    fn stated(&self, t: usize, p: usize) -> bool {
+        self.did[t].iter().any(|did| did.states(p))
+    }
+
+    /// Whether the transaction `t` has nothing to commit: it did
+    /// nothing but find subtrees entered that are committed now.
+    fn nothing(&self, t: usize) -> bool {
+        let found = |did: &Did| matches!(did, Did::Found(p, _) if self.committed.entered[*p]);
+        self.did[t].iter().all(found)
     }
 
     /// What the map has the transaction `t` read under the key of the
@@ -1100,6 +1153,12 @@ struct Tally {
     by_key: usize,
     /// Reads of a transaction's own record by one that a commit had met.
     own_once_met: usize,
+    /// Commits whose group was held in everything it states, to the
+    /// view before the commit and to the published one.
+    groups_whole: usize,
+    /// Commits with a move or a clear, whose group leaves the rows of
+    /// it out and was held in its nodes and its flat records.
+    groups_in_part: usize,
 }
 
 impl Case<'_> {
@@ -1199,9 +1258,16 @@ impl Case<'_> {
             }
             17..=23 => {
                 // Entered where it is absent, and left as it is where it
-                // is entered.
-                let entering = [Did::Enter(p, new_host)];
-                let did: &[Did] = match entered || decided {
+                // is entered. It is one of what the transaction did
+                // either way: where a commit beside it takes the
+                // subtree it found, the enter is laid out again and
+                // enters it.
+                let entering = [match entered {
+                    true => Did::Found(p, view.host[p]),
+                    false => Did::Enter(p, new_host),
+                }];
+                // What it finds of its own is nothing.
+                let did: &[Did] = match decided || (entered && self.stated(t, p)) {
                     true => &[],
                     false => &entering,
                 };
@@ -1300,13 +1366,23 @@ impl Case<'_> {
         Ok(())
     }
 
+    /// Holds the group of the commit that was just published to the
+    /// view `before` it and to the published one (`super::group`).
+    fn group_held(&self, before: &crate::writer::View) -> Result<super::group::Held, String> {
+        let after = self.session.view();
+        let page = |identity| self.under.page(identity);
+        super::group::holds(self.session, before, &after, &page)
+            .map_err(|error| format!("the group of the version {}: {error}", after.version()))
+    }
+
     /// A commit of the transaction `t` in a random history.
     fn random_commit(&mut self, t: usize, tally: &mut Tally) -> Result<(), String> {
+        let before = self.session.view();
         let ended = self.txns[t].commit();
         // A subtree that the transaction first made as new, where a
         // commit has entered one since.
         let entered_since = (0..3).find(|p| self.made_first(t, *p) && self.committed.entered[*p]);
-        let nothing = self.did[t].is_empty();
+        let nothing = self.nothing(t);
         let owed = match (self.conflicts(t), entered_since) {
             (true, _) => Err(WriterError::Conflict),
             (false, Some(p)) => Err(WriterError::Batch(BatchError::Entered {
@@ -1321,9 +1397,14 @@ impl Case<'_> {
         match ended {
             Ok(Committed::Published(_)) => {
                 tally.published += 1;
+                match self.group_held(&before)? {
+                    super::group::Held::Whole => tally.groups_whole += 1,
+                    super::group::Held::InPart => tally.groups_in_part += 1,
+                }
                 self.published(t);
             }
-            Ok(Committed::Empty) => {}
+            // What it found is forgotten with it.
+            Ok(Committed::Empty) => self.ended(t),
             Err(WriterError::Conflict) => {
                 tally.conflicts += 1;
                 self.ended(t);
@@ -1398,11 +1479,16 @@ fn history(seed: u64, steps: usize, fault: Option<Fault>, tally: &mut Tally) -> 
         // entered otherwise than it stated.
         case.hosted = seed % 8 != 0;
         if seed % 8 == 0 {
-            for step in [Step::Make(0, 2), Step::Enter(1, 2), Step::Commit(1)] {
+            for step in [Step::Make(0, 2), Step::Enter(1, 2)] {
                 case.trace.push(format!("{step:?}"));
                 case.step(step);
             }
-            case.held(tally)?;
+            // The commit is held as every commit of the history is: a
+            // planted fault that it finds fails the history.
+            case.trace.push(format!("{:?}", Step::Commit(1)));
+            case.random_commit(1, tally)
+                .and_then(|()| case.held(tally))
+                .map_err(|error| format!("in its first steps: {error}: {:?}", case.trace))?;
         }
         for at in 0..steps {
             case.random(&mut rng, tally)
@@ -1449,6 +1535,8 @@ fn random_histories_of_subtrees_read_as_the_map_and_end_as_the_conflict_rule_has
         tally.moves,
         tally.by_key,
         tally.own_once_met,
+        tally.groups_whole,
+        tally.groups_in_part,
     ];
     assert!(counted.iter().all(|count| *count >= floor), "{tally:?}");
     for fault in Fault::OF_SUBTREES {

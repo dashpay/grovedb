@@ -1690,10 +1690,9 @@ impl<'s> Case<'s> {
                 }
                 // The group of the commit, applied to the view before
                 // it, is the view it published.
-                let (after, group) = (self.session.view(), self.session.group());
-                let counter = self.session.source.given();
+                let after = self.session.view();
                 let page = |identity| self.world.page(identity);
-                super::group::holds(&before, &after, &group, counter, &page)
+                super::group::holds(self.session, &before, &after, &page)
                     .map_err(|error| format!("the group of the version {version}: {error}"))?;
                 Ended::Published
             }

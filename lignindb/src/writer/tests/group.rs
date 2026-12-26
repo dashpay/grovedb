@@ -3,11 +3,20 @@
 //! held against the view that the commit published, for everything a
 //! group states: the identity counter, each node with its links, its
 //! hashes, its value and what it hosts, the Merk that each node is of,
-//! and the flat records.
+//! the flat records, the entry of each Merk that nothing hosts, and the
+//! drop record of each committed Merk that was taken out.
 //!
 //! A node that the group says nothing of has to be in the published view
 //! as it was before, so a field that a group leaves out is found as
-//! surely as one that it states wrongly.
+//! surely as one that it states wrongly. The same holds of the
+//! subtrees: a Merk that nothing hosts and that stands otherwise than
+//! before has an entry, and a name of a committed Merk that the view
+//! has left has a drop record.
+//!
+//! A commit with a move or a clear states no row of the move or the
+//! clear, and its group says so (`Session::group_leaves_rows_out`): its
+//! nodes and its flat records are held all the same, its entries and
+//! drop records are not, and the caller counts it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,8 +25,8 @@ use lignin_format::{
     v2::{
         file::{FileHeader, FileKind},
         log::{
-            scan, write_file_start, Change, Entry as Stated, LogHosting, LogLink, LogRecord,
-            LogStart, LogValue,
+            scan, write_file_start, Change, Entry as Stated, LogHosting, LogLink, LogNamespace,
+            LogRecord, LogStart, LogValue,
         },
         rows::{Column as RowColumn, Row},
     },
@@ -26,10 +35,199 @@ use lignin_tree::layer::{
     Counter, Entry, Generation, HostedRoot, Hosts, Identity, Link, Record, Value,
 };
 
+use std::{ops::Bound, sync::Arc};
+
 use crate::{
-    txn::Column,
-    writer::{session::flat_key, View},
+    txn::{Column, Subtree},
+    writer::{
+        session::flat_key,
+        stands::{Name, Standing},
+        Session, View,
+    },
 };
+
+/// How a group was held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Held {
+    /// In everything it states.
+    Whole,
+    /// In its nodes and its flat records: it leaves the rows of a move
+    /// or of a clear out.
+    InPart,
+}
+
+/// The Merk that stands under `prefix` for a reader of `view`: what a
+/// commit left there, else what the pages hold, unless its name or a
+/// name above it was left.
+fn stood_in(view: &View, session: &Session, prefix: &[u8; 32]) -> Option<Arc<Standing>> {
+    let merk = match view.subtrees.stands.get(prefix) {
+        Some(left) => left.clone(),
+        None => session.cached(Subtree::new(*prefix)).flatten(),
+    }?;
+    let left = |name: &Name| view.subtrees.gone.get(&name.bytes()).is_some();
+    (!left(&merk.name) && !merk.above.iter().any(left)).then_some(merk)
+}
+
+/// The key of the root of the Merk `merk` in `view`.
+fn root_in(view: &View, merk: &Standing) -> Option<Vec<u8>> {
+    let stated = (view.subtrees.roots).get(&merk.generation.get().to_be_bytes());
+    let root = match stated {
+        Some(stated) => stated.as_ref(),
+        None => merk.root.as_ref(),
+    };
+    root.map(|key| key.to_vec())
+}
+
+/// Holds the root that an entry or a drop record names to the root
+/// that `view` has for the Merk `merk`: the node under the key of the
+/// root, or none where the view notes that key as one with no node.
+fn root_held(
+    view: &View,
+    merk: &Standing,
+    stated: &LogNamespace<'_>,
+    page: &dyn Fn(Identity) -> Option<Record>,
+) -> Result<(), String> {
+    let named = stated
+        .unhosted
+        .and_then(|merk| merk.root)
+        .map(|(root, _)| root);
+    match (root_in(view, merk), named) {
+        (None, None) => Ok(()),
+        // A key that was left with no node names no root.
+        (Some(key), None) if view.nodes.noted(merk.generation, &key) == Some(None) => Ok(()),
+        (Some(key), Some(root)) => match in_view(view, root, page)? {
+            Some(node) if node.key == key => Ok(()),
+            node => Err(format!(
+                "the root {root:?} is {node:?}, and the key of the root is {key:?}"
+            )),
+        },
+        (key, named) => Err(format!(
+            "the root is named as {named:?}, and its key is {key:?}"
+        )),
+    }
+}
+
+/// Holds the entries of namespaces and the drop records of a group to
+/// the views before and after its commit.
+fn subtrees_held(
+    session: &Session,
+    before: &View,
+    after: &View,
+    entries: &[LogNamespace<'_>],
+    dropped: &[LogNamespace<'_>],
+    removed: &[([u8; 32], Generation)],
+    page: &dyn Fn(Identity) -> Option<Record>,
+) -> Result<(), String> {
+    let byte = |merk: &Standing| merk.tree_type.first().copied().unwrap_or(0);
+    let marked = |view: &View, merk: &Standing| {
+        let marks = &view.subtrees.unreached;
+        marks.get(&merk.generation.get().to_be_bytes()).is_some()
+    };
+    // Each entry is of the Merk that stands under its prefix, which
+    // nothing hosts.
+    for entry in entries {
+        let of = format!(
+            "the entry of {:?} under {:02x?}",
+            entry.generation,
+            &entry.prefix[..4]
+        );
+        let now = stood_in(after, session, entry.prefix).ok_or(format!("{of}: nothing stands"))?;
+        let same = now.generation == entry.generation
+            && now.host.is_none()
+            && entry.unhosted.is_some()
+            && byte(&now) == entry.tree_type
+            && marked(after, &now) == entry.unlinked;
+        if !same {
+            return Err(format!("{of}: the view has {now:?}, the group {entry:?}"));
+        }
+        root_held(after, &now, entry, page).map_err(|error| format!("{of}: {error}"))?;
+    }
+    // Each Merk that nothing hosts and that stands otherwise than
+    // before, or has another root, has an entry.
+    for (prefix, now) in after.subtrees.stands.range(Bound::Unbounded, false) {
+        let Ok(prefix) = <&[u8; 32]>::try_from(prefix) else {
+            return Err(format!("a prefix of {} bytes", prefix.len()));
+        };
+        let Some(now) = now.as_ref().filter(|now| now.host.is_none()) else {
+            continue;
+        };
+        if stood_in(after, session, prefix).is_none_or(|stands| stands.generation != now.generation)
+        {
+            continue;
+        }
+        let was = stood_in(before, session, prefix);
+        let as_before = was.is_some_and(|was| {
+            was.generation == now.generation && root_in(before, &was) == root_in(after, now)
+        });
+        let stated =
+            |entry: &LogNamespace<'_>| entry.prefix == prefix && entry.generation == now.generation;
+        if !as_before && !entries.iter().any(stated) {
+            return Err(format!(
+                "the Merk {:?} under {:02x?} is hosted by nothing, stands otherwise than before, \
+                 and has no entry",
+                now.generation,
+                &prefix[..4]
+            ));
+        }
+    }
+    // Each drop record is of the Merk that stood under its prefix
+    // before, whose name the view has left since.
+    let mut taken: Vec<Name> = Vec::new();
+    for record in dropped {
+        let of = format!(
+            "the drop record of {:?} under {:02x?}",
+            record.generation,
+            &record.prefix[..4]
+        );
+        let was = stood_in(before, session, record.prefix).ok_or(format!("{of}: nothing stood"))?;
+        let left = |view: &View| view.subtrees.gone.get(&was.name.bytes()).is_some();
+        let same = was.generation == record.generation
+            && record.unhosted.is_some()
+            && byte(&was) == record.tree_type
+            && marked(before, &was) == record.unlinked
+            && left(after)
+            && !left(before);
+        if !same {
+            return Err(format!(
+                "{of}: the view before has {was:?}, the group {record:?}"
+            ));
+        }
+        root_held(before, &was, record, page).map_err(|error| format!("{of}: {error}"))?;
+        // The entry of a Merk that nothing hosted goes with it.
+        let entry_goes = removed.contains(&(*record.prefix, record.generation));
+        if entry_goes != was.host.is_none() {
+            return Err(format!(
+                "{of}: its entry is removed: {entry_goes}, of {was:?}"
+            ));
+        }
+        taken.push(was.name);
+    }
+    if removed.len() > dropped.len() {
+        return Err(format!(
+            "entries are removed of Merks with no drop record: {removed:?}"
+        ));
+    }
+    // Each name of a committed Merk that the view has left since has a
+    // drop record. A Merk that its own transaction made and took out
+    // again was never committed.
+    let mut committed: Vec<Name> = Vec::new();
+    for (_, was) in before.subtrees.stands.range(Bound::Unbounded, false) {
+        committed.extend(was.as_ref().map(|was| was.name));
+    }
+    for (name, ()) in after.subtrees.gone.range(Bound::Unbounded, false) {
+        if before.subtrees.gone.get(name).is_some() {
+            continue;
+        }
+        let of_pages = name.first() == Name::Pages(0).bytes().first();
+        let known = committed.iter().find(|known| known.bytes() == *name);
+        if (of_pages || known.is_some()) && !taken.iter().any(|taken| taken.bytes() == *name) {
+            return Err(format!(
+                "the view left the name {name:02x?}, and no drop record states it"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// A link, as a group and a view both say it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,17 +408,18 @@ fn applied(was: Option<Node>, stated: Option<&Of<'_>>) -> Result<Option<Node>, S
     }
 }
 
-/// Holds the group `bytes` of the commit that made the view `after` of
-/// the view `before`: decoded and applied to `before`, it gives `after`.
-/// `counter` is the identity counter of the session, and `page` reads
-/// the record of a node from the pages under the layer.
+/// Holds the group of the newest commit of `session`, which made the
+/// view `after` of the view `before`: decoded and applied to `before`,
+/// it gives `after`. `page` reads the record of a node from the pages
+/// under the layer.
 pub(super) fn holds(
+    session: &Session,
     before: &View,
     after: &View,
-    bytes: &[u8],
-    counter: Counter,
     page: &dyn Fn(Identity) -> Option<Record>,
-) -> Result<(), String> {
+) -> Result<Held, String> {
+    let bytes = session.group();
+    let counter: Counter = session.source.given();
     let fault = |error| format!("the group is no group of the log: {error}");
     let header = FileHeader::new(FileKind::Log, 1).map_err(fault)?;
     let start = LogStart {
@@ -229,7 +428,7 @@ pub(super) fn holds(
     };
     let mut file = Vec::new();
     write_file_start(&header, &start, &mut file).map_err(fault)?;
-    file.extend_from_slice(bytes);
+    file.extend_from_slice(&bytes);
     let (_, _, mut groups) = scan(&file).map_err(fault)?;
     let (_, group) = groups.next().ok_or("the commit left no group")?;
     if groups.next().is_some() || groups.failure().is_some() {
@@ -249,6 +448,7 @@ pub(super) fn holds(
     }
     let mut nodes: BTreeMap<Identity, (Generation, Of<'_>)> = BTreeMap::new();
     let mut flat: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    let (mut entries, mut dropped, mut removed) = (Vec::new(), Vec::new(), Vec::new());
     let mut merk = None;
     for entry in group.entries() {
         let of = match entry {
@@ -273,9 +473,23 @@ pub(super) fn holds(
                 continue;
             }
             Stated::FlatRemove(key) => {
+                // The row of a namespace's entry goes with a dropped
+                // Merk that nothing hosted.
+                if let Ok(Row::Namespace { prefix, generation }) = Row::of(key) {
+                    removed.push((*prefix, generation));
+                    continue;
+                }
                 if flat.insert(key.to_vec(), None).is_some() {
                     return Err(format!("the flat row {key:?} is stated twice"));
                 }
+                continue;
+            }
+            Stated::Namespace(entry) => {
+                entries.push(entry);
+                continue;
+            }
+            Stated::Dropped(record) => {
+                dropped.push(record);
                 continue;
             }
             other => {
@@ -381,5 +595,19 @@ pub(super) fn holds(
             ));
         }
     }
-    Ok(())
+    // And none that the view before had is gone from the published
+    // view with no removal stated.
+    for (key, _) in before.flat.range(std::ops::Bound::Unbounded, false) {
+        if after.flat.get(key).is_none() && !written.contains(key) {
+            return Err(format!(
+                "the flat record {key:?} is no more in the published view, and the group does \
+                 not state it"
+            ));
+        }
+    }
+    if session.group_leaves_rows_out() {
+        return Ok(Held::InPart);
+    }
+    subtrees_held(session, before, after, &entries, &dropped, &removed, page)?;
+    Ok(Held::Whole)
 }

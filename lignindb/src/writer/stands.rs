@@ -29,7 +29,7 @@ use std::{
     sync::Arc,
 };
 
-use lignin_tree::layer::{Generation, Key, Ordered, Small};
+use lignin_tree::layer::{Generation, Identity, Key, Ordered, Small};
 
 use crate::txn::{HostName, Subtree, Unit};
 
@@ -248,6 +248,13 @@ pub(super) struct Own {
     /// subtrees of its host, where the statement gives one: said of
     /// what stands under the prefix, whoever entered it.
     pub(super) anew: BTreeMap<Subtree, (Small, Option<u8>)>,
+    /// The nodes of the pages that a change set stated as the root of
+    /// a Merk which nothing hosts, and that no write named: the
+    /// generation of the Merk, the key and the node. The entry of
+    /// such a Merk names its root by the node, and the commit reads no
+    /// page. The pages do not change while the session lives, so none
+    /// of these is taken back.
+    pub(super) page_roots: Vec<(Generation, Key, Identity)>,
 }
 
 impl Own {
@@ -312,4 +319,28 @@ pub(super) struct Took {
     /// The range of the flat records of a unit that it removed: from
     /// the first key to before the second, or to the end of the unit.
     pub(super) range: Option<(Unit, Box<[u8]>, Option<Box<[u8]>>)>,
+    /// The committed Merks whose nodes it took: what the group of the
+    /// commit states a drop record of.
+    pub(super) dropped: Vec<Dropped>,
+}
+
+/// A committed Merk that a drop or a clear took the nodes of, as the
+/// drop record of the log states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Dropped {
+    /// The prefix it was entered under.
+    pub(super) subtree: Subtree,
+    pub(super) generation: Generation,
+    /// The first byte of its tree type.
+    pub(super) tree_type: u8,
+    /// Its root as it was committed, or `None` for a Merk with no node
+    /// and for one whose root no entry of the layer and no page names.
+    pub(super) root: Option<Identity>,
+    /// Whether it may hold a record that its tree does not reach.
+    pub(super) unreached: bool,
+    /// Whether an element hosted it.
+    pub(super) hosted: bool,
+    /// Whether a clear took it: its nodes alone, and not the flat
+    /// records of its other columns.
+    pub(super) cleared: bool,
 }

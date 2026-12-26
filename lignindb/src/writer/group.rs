@@ -15,7 +15,25 @@
 //!   transaction changed of it where a change entry can name that
 //!   ([`Changed`]), or that it is gone;
 //! - each flat record that the transaction put or removed, under the key
-//!   that its row has in the flat tree.
+//!   that its row has in the flat tree;
+//! - the entry of each Merk that nothing hosts, where the transaction
+//!   entered the Merk, moved its root, or was the first to mark it as
+//!   one that may hold a record which its tree does not reach: prefix,
+//!   generation, tree type, root and that mark. The root is named by
+//!   its node, and as none where its key was left with no node;
+//! - the drop record of each committed Merk whose nodes the transaction
+//!   took, with the root it had as it was committed, and the removal of
+//!   its own entry where nothing hosted it.
+//!
+//! A Merk that an element hosts has no entry of its own: the record of
+//! its host states it. Nothing is stated of what was entered below a
+//! dropped Merk, which is reached from the drop record.
+//!
+//! **A commit with a move or a clear is stated in part.** A move writes
+//! the entries and the flat records of what it moves under their new
+//! prefixes, and a clear the flat records that stay under the new
+//! generation. Neither is stated here, and the session says of such a
+//! group that it leaves rows out (`Session::group_leaves_rows_out`).
 //!
 //! The nodes of a Merk come in the order in which the transaction first
 //! wrote them, and a Merk is named again wherever the nodes of another
@@ -27,16 +45,22 @@
 //! made and removed again, which was never a node of the store, nor one
 //! that it wrote as it was.
 //!
-//! Three things are not as a store that is opened from its log needs
-//! them, since the pages under this writer are not that store's:
+//! These are not as a store that is opened from its log needs them,
+//! since the pages under this writer are not that store's:
 //!
 //! - **No hint.** A hint is a place in a page of the new store, and the
 //!   cells here are in pages of another layout.
+//! - **No adopted entry.** This writer only reads today's pages and
+//!   never adopts a page.
 //! - **The hash of a value is always stated.** Whether it follows from
 //!   the value is not said where a node is written.
 //! - **The kind of a kept value is two zero bytes,** and the tree type
 //!   of a hosted Merk that the pages have is zero: neither is said where
 //!   a node is written.
+//! - **Every column is named** in an entry and in a drop record, but for
+//!   the drop record of a clear, which names the data column: which
+//!   columns hold records is not kept here, and a named column may hold
+//!   none.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -47,7 +71,8 @@ use lignin_format::{
             Change, GroupWriter, LogHosting, LogLink, LogMerk, LogMerks, LogRecord, LogValue,
             MerkEntry,
         },
-        rows::{Column as RowColumn, Row},
+        log::{LogNamespace, LogUnhosted},
+        rows::{Column as RowColumn, Columns, Row},
         spine::{Heights, ValueKind, KIND_LEN},
         Error,
     },
@@ -57,7 +82,11 @@ use lignin_tree::layer::{
     Record, Value,
 };
 
-use super::WriterError;
+use super::{
+    fault::{planted, Fault},
+    stands::Dropped,
+    WriterError,
+};
 use crate::txn::{Column, Subtree, Unit};
 
 /// What the log names a Merk as.
@@ -69,6 +98,18 @@ pub(super) enum Kind {
     Base,
     /// Another that nothing hosts, with its prefix.
     Unhosted(Subtree),
+}
+
+/// A Merk that nothing hosts, as its entry states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Unhosted {
+    pub(super) subtree: Subtree,
+    pub(super) generation: Generation,
+    /// The first byte of its tree type.
+    pub(super) tree_type: u8,
+    pub(super) root: Option<Identity>,
+    /// Whether it may hold a record that its tree does not reach.
+    pub(super) unreached: bool,
 }
 
 /// What a commit hands over to be stated.
@@ -94,6 +135,20 @@ pub(super) struct Commit<'a> {
     /// The generation that the flat records of each unit are kept
     /// under, or `None` for a unit under whose prefix nothing stands.
     pub(super) flat_under: &'a BTreeMap<Unit, Option<Generation>>,
+    /// The Merks that nothing hosts and that the transaction entered or
+    /// moved the root of.
+    pub(super) unhosted: &'a [Unhosted],
+    /// The committed Merks whose nodes the transaction took.
+    pub(super) dropped: &'a [&'a Dropped],
+}
+
+/// The columns that hold records.
+fn columns(of: &[RowColumn]) -> Columns {
+    let mut columns = Columns::NONE;
+    for column in of {
+        columns = columns.with(*column).unwrap_or(columns);
+    }
+    columns
 }
 
 fn refused(error: Error) -> WriterError {
@@ -175,6 +230,53 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             None => group.flat_remove(&key),
         }
         .map_err(refused)?;
+    }
+    for merk in commit.unhosted {
+        if planted(Fault::EntryLeftOut) {
+            break;
+        }
+        let entry = LogNamespace {
+            prefix: merk.subtree.as_bytes(),
+            generation: merk.generation,
+            tree_type: merk.tree_type,
+            columns: columns(&RowColumn::RECORDS),
+            unlinked: merk.unreached,
+            unhosted: Some(LogUnhosted {
+                root: merk.root.map(|root| (root, None)),
+            }),
+        };
+        group.namespace(&entry).map_err(refused)?;
+    }
+    for merk in commit.dropped {
+        if planted(Fault::DropRecordLeftOut) {
+            break;
+        }
+        let record = LogNamespace {
+            prefix: merk.subtree.as_bytes(),
+            generation: merk.generation,
+            tree_type: merk.tree_type,
+            columns: match merk.cleared {
+                true => columns(&[RowColumn::Data]),
+                false => columns(&RowColumn::RECORDS),
+            },
+            unlinked: merk.unreached,
+            unhosted: Some(LogUnhosted {
+                root: merk.root.map(|root| (root, None)),
+            }),
+        };
+        group.dropped(&record).map_err(refused)?;
+        // The entry of a Merk that nothing hosted goes with the Merk. A
+        // clear leaves the namespace, whose entry is of the new Merk.
+        if !merk.hosted && !merk.cleared {
+            let row = Row::Namespace {
+                prefix: merk.subtree.as_bytes(),
+                generation: merk.generation,
+            };
+            key.clear();
+            row.write(&mut key)
+                .map_err(|fault| refused(Error::Body(fault)))?;
+            group.flat_remove(&key).map_err(refused)?;
+        }
     }
     group.finish().map_err(refused)
 }

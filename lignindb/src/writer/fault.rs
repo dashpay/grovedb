@@ -58,6 +58,17 @@ pub(super) enum Fault {
     /// there: a Merk that was dropped, cleared or moved away is read
     /// still, under one that was made again too.
     EntryWhateverItsGeneration,
+    /// The group of a commit states no entry of a Merk that nothing
+    /// hosts: one that the commit entered, whose root it moved or that
+    /// it marked is in the log as it was before.
+    EntryLeftOut,
+    /// The group of a commit states no drop record: a committed Merk
+    /// that the commit took out is in the log as one that stands.
+    DropRecordLeftOut,
+    /// An enter if absent that finds a committed subtree is nothing of
+    /// its transaction: it is not laid out again over a commit that
+    /// takes the subtree out.
+    FoundEnterForgotten,
     /// A write scope that merges lets its undo list go whatever mark of
     /// the transaction is open: a rewind of that mark leaves what the
     /// scope wrote.
@@ -141,5 +152,10 @@ impl Fault {
 
     /// Every fault that takes out a rule of what stands under a prefix:
     /// the random histories of subtrees have to fail with each.
-    pub(super) const OF_SUBTREES: [Self; 1] = [Self::EntryWhateverItsGeneration];
+    pub(super) const OF_SUBTREES: [Self; 4] = [
+        Self::EntryWhateverItsGeneration,
+        Self::EntryLeftOut,
+        Self::DropRecordLeftOut,
+        Self::FoundEnterForgotten,
+    ];
 }

@@ -132,8 +132,18 @@ pub struct Counts {
     /// with nothing looked up, while another Merk than theirs may hold
     /// a record that its tree does not reach.
     pub made_beside_unreached: AtomicU64,
+    /// Subtrees that a batch entered.
+    pub entered: AtomicU64,
+    /// Subtrees that a batch took out: by a drop or a clear.
+    pub taken_out: AtomicU64,
+    /// Enters if absent that found a committed subtree as they state
+    /// it, each kept by its transaction.
+    pub found: AtomicU64,
     /// Commits that were stated as a group of the log.
     pub groups: AtomicU64,
+    /// Of those, the commits with a move or a clear, whose group leaves
+    /// out the rows of it.
+    pub groups_without_rows: AtomicU64,
     /// The bytes of those groups.
     pub group_bytes: AtomicU64,
 }
@@ -174,8 +184,11 @@ pub struct Session {
     pub(super) latest: AtomicU64,
     pub(super) commit: Mutex<()>,
     /// The group of the newest commit, as the log of the new store
-    /// would hold it (`super::group`): kept until the next commit.
-    pub(super) group: Mutex<Vec<u8>>,
+    /// would hold it (`super::group`): kept until the next commit. With
+    /// it, whether that commit held a move or a clear: its group then
+    /// leaves out the rows of the flat tree that the move or the clear
+    /// writes.
+    pub(super) group: Mutex<(Vec<u8>, bool)>,
     /// The prefix of the base Merk of the store, where the session was
     /// told it: the log names that Merk as what it is.
     pub(super) base: Option<Subtree>,
@@ -288,7 +301,18 @@ impl Session {
     /// would hold it: no bytes before the first commit.
     pub fn group(&self) -> Vec<u8> {
         let group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
-        group.clone()
+        group.0.clone()
+    }
+
+    /// Whether the group of the newest commit leaves rows out: the
+    /// commit held a move or a clear of a subtree. A move writes the
+    /// entries and the flat records of what it moves under their new
+    /// prefixes, and a clear the flat records that stay under the new
+    /// generation; this writer states neither. Whoever reads a group as
+    /// the whole of its commit asks this first.
+    pub fn group_leaves_rows_out(&self) -> bool {
+        let group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
+        group.1
     }
 
     /// What the session counted.
