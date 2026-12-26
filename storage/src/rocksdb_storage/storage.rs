@@ -81,6 +81,13 @@ pub(crate) const ROOTS_CF_NAME: &str = "roots";
 /// Name of column family used to store metadata
 pub(crate) const META_CF_NAME: &str = "meta";
 
+fn with_bloom_filter(mut opts: rocksdb::Options) -> rocksdb::Options {
+    let mut table = rocksdb::BlockBasedOptions::default();
+    table.set_bloom_filter(10.0, false);
+    opts.set_block_based_table_factory(&table);
+    opts
+}
+
 lazy_static! {
     static ref DEFAULT_OPTS: rocksdb::Options = {
         let mut opts = rocksdb::Options::default();
@@ -90,7 +97,7 @@ lazy_static! {
         opts.set_allow_mmap_reads(true);
         opts.create_missing_column_families(true);
         opts.set_atomic_flush(true);
-        opts
+        with_bloom_filter(opts)
     };
 }
 
@@ -114,6 +121,19 @@ lazy_static! {
         opts.increase_parallelism(1);
         opts
     };
+}
+
+fn column_families() -> [ColumnFamilyDescriptor; 4] {
+    [
+        ColumnFamilyDescriptor::new(AUX_CF_NAME, DEFAULT_OPTS.clone()),
+        ColumnFamilyDescriptor::new(ROOTS_CF_NAME, DEFAULT_OPTS.clone()),
+        ColumnFamilyDescriptor::new(META_CF_NAME, DEFAULT_OPTS.clone()),
+        // Match the options rust-rocksdb used when it appended this family implicitly.
+        ColumnFamilyDescriptor::new(
+            DEFAULT_COLUMN_FAMILY_NAME,
+            with_bloom_filter(rocksdb::Options::default()),
+        ),
+    ]
 }
 
 /// Type alias for a database
@@ -411,16 +431,8 @@ const DEFAULT_LOG_SIZE_FOR_CHECKPOINT_FLUSH: u64 = u64::MAX; // Never flush
 impl RocksDbStorage {
     /// Create RocksDb storage with default parameters using `path`.
     pub fn default_rocksdb_with_path<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
-        let db = Db::open_cf_descriptors(
-            &DEFAULT_OPTS,
-            &path,
-            [
-                ColumnFamilyDescriptor::new(AUX_CF_NAME, DEFAULT_OPTS.clone()),
-                ColumnFamilyDescriptor::new(ROOTS_CF_NAME, DEFAULT_OPTS.clone()),
-                ColumnFamilyDescriptor::new(META_CF_NAME, DEFAULT_OPTS.clone()),
-            ],
-        )
-        .map_err(RocksDBError)?;
+        let db = Db::open_cf_descriptors(&DEFAULT_OPTS, &path, column_families())
+            .map_err(RocksDBError)?;
         Ok(RocksDbStorage {
             cf_ids: OnceLock::new(),
             db,
@@ -430,16 +442,8 @@ impl RocksDbStorage {
     /// Create RocksDb storage with checkpoint parameters using `path` in read
     /// only mode.
     pub fn checkpoint_rocksdb_with_path<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
-        let db = Db::open_cf_descriptors(
-            &READ_ONLY_CHECKPOINTS_OPTS,
-            &path,
-            [
-                ColumnFamilyDescriptor::new(AUX_CF_NAME, DEFAULT_OPTS.clone()),
-                ColumnFamilyDescriptor::new(ROOTS_CF_NAME, DEFAULT_OPTS.clone()),
-                ColumnFamilyDescriptor::new(META_CF_NAME, DEFAULT_OPTS.clone()),
-            ],
-        )
-        .map_err(RocksDBError)?;
+        let db = Db::open_cf_descriptors(&READ_ONLY_CHECKPOINTS_OPTS, &path, column_families())
+            .map_err(RocksDBError)?;
         Ok(RocksDbStorage {
             cf_ids: OnceLock::new(),
             db,
@@ -1435,6 +1439,59 @@ mod tests {
             .expect("remove");
         let records = storage.pending_prefix_drop_records().expect("list");
         assert_eq!(records, vec![record_b]);
+    }
+
+    #[test]
+    fn bloom_filters_skip_absent_keys_in_live_and_checkpoint_reads() {
+        use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+
+        let storage = TempStorage::new();
+        let tx = storage.start_transaction();
+        let ctx = storage
+            .get_immediate_storage_context_by_subtree_prefix([7; 32], &tx)
+            .unwrap();
+        for key in [0u8, 128, 255] {
+            ctx.put([key], &[key], None, None).unwrap().unwrap();
+            ctx.put_aux([key], &[key], None).unwrap().unwrap();
+            ctx.put_root([key], &[key], None).unwrap().unwrap();
+            ctx.put_meta([key], &[key], None).unwrap().unwrap();
+        }
+        storage.commit_transaction(tx).unwrap().unwrap();
+
+        let read = |store: &RocksDbStorage| {
+            let tx = store.start_transaction();
+            let ctx = store
+                .get_immediate_storage_context_by_subtree_prefix([7; 32], &tx)
+                .unwrap();
+            (0..=255u8)
+                .map(|k| {
+                    [
+                        ctx.get([k]),
+                        ctx.get_aux([k]),
+                        ctx.get_root([k]),
+                        ctx.get_meta([k]),
+                    ]
+                    .map(|result| (result.value.unwrap(), result.cost))
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = read(&storage);
+        storage.flush().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        storage.create_checkpoint(&path).unwrap();
+        let checkpoint = RocksDbStorage::checkpoint_rocksdb_with_path(path).unwrap();
+
+        let mut perf = PerfContext::default();
+        for store in [&*storage, &checkpoint] {
+            set_perf_stats(PerfStatsLevel::EnableCount);
+            perf.reset();
+            let actual = read(store);
+            set_perf_stats(PerfStatsLevel::Disable);
+            assert_eq!(actual, expected);
+            // Three filtered families could reject at most 3 * 253 misses.
+            assert!(perf.metric(PerfMetric::BloomSstMissCount) > 3 * 253);
+        }
     }
 
     #[test]
