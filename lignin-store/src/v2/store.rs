@@ -61,7 +61,7 @@ use super::{
     recover::{recover, PageFiles},
     rules::Rules,
     seam::Pages,
-    table::Table,
+    table::{filler, filler_number, range_of, reserved, Table},
 };
 
 /// How a store is opened.
@@ -175,6 +175,11 @@ impl Core {
         place: Place,
         background: bool,
     ) -> Result<Arc<Frame>, Error> {
+        // A number of the store's own is no page for a reader. Its image
+        // never comes into the pool, so every read of it comes here.
+        if reserved(page) {
+            return Err(Error::NoPage { page });
+        }
         let file = self.file(place)?;
         let mut frame = Frame::blank(page, place);
         let Some(image) = Frame::fill(&mut frame) else {
@@ -308,7 +313,8 @@ impl Pages for View {
     }
 
     fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {
-        self.inner.table.numbers()
+        // The numbers of the store's own are shown to no reader.
+        (self.inner.table.numbers()).filter(|page| !reserved(*page))
     }
 }
 
@@ -693,6 +699,21 @@ impl Store {
         }
         for page in view.numbers() {
             view.page(page)?;
+        }
+        // A number of the store's own that is in use holds a filler.
+        let table = view.table();
+        let highest = table.highest().map_or(0, range_of);
+        for number in (0..=highest).filter_map(filler_number) {
+            let Some(place) = table.place(number) else {
+                continue;
+            };
+            let mut image = [0; PAGE_SIZE];
+            self.core.read(place, &mut image)?;
+            if image != filler(number, place)? {
+                return Err(Error::Damaged {
+                    what: "a page number of the store's own holds another image than its filler",
+                });
+            }
         }
         Ok(())
     }

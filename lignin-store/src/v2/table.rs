@@ -14,9 +14,14 @@
 use std::sync::{Arc, Mutex};
 
 use lignin_format::{
-    v2::{Counter, Epoch, Identity, Moved, NodePlace, PageNumber, Place, TABLE_ENTRIES},
+    v2::{
+        long_page, Counter, Epoch, Identity, Image, Moved, NodePlace, PageNumber, Place,
+        TABLE_ENTRIES,
+    },
     CommitVersion,
 };
+
+use super::error::Error;
 
 /// The places of the page numbers of one table page.
 #[derive(Clone)]
@@ -52,6 +57,32 @@ fn position(page: PageNumber) -> (usize, usize) {
 fn number(part: usize, position: usize) -> Option<PageNumber> {
     let raw = (part as u64) * (TABLE_ENTRIES as u64) + position as u64 + 1;
     PageNumber::new(u32::try_from(raw).ok()?)
+}
+
+/// How many page numbers one directory page of the table stands for: a
+/// directory range.
+pub(crate) const RANGE: u32 = (TABLE_ENTRIES * TABLE_ENTRIES) as u32;
+
+/// Whether `page` is a number of the store's own: the last of a directory
+/// range, under which the store keeps a filler and nothing else lies.
+pub(crate) fn reserved(page: PageNumber) -> bool {
+    page.get().is_multiple_of(RANGE)
+}
+
+/// The directory range that `page` lies in.
+pub(crate) fn range_of(page: PageNumber) -> u32 {
+    (page.get() - 1) / RANGE
+}
+
+/// The number of the filler of the directory range `range`.
+pub(crate) fn filler_number(range: u32) -> Option<PageNumber> {
+    PageNumber::new(range.checked_add(1)?.checked_mul(RANGE)?)
+}
+
+/// The image of the filler `number` as it lies at `place`: a page of a
+/// long value of one byte, which nothing names.
+pub(crate) fn filler(number: PageNumber, place: Place) -> Result<Image, Error> {
+    long_page(number, &[0], place).map_err(Error::File)
 }
 
 /// What a state of the table stands for, beside its places.
@@ -162,6 +193,23 @@ impl Table {
         let part = self.parts.len().checked_sub(1)?;
         let last = self.parts[part].as_ref()?.written().len().checked_sub(1)?;
         number(part, last)
+    }
+
+    /// The highest page number in use that is none of the store's own.
+    pub(crate) fn highest_unreserved(&self) -> Option<PageNumber> {
+        for (index, part) in self.parts.iter().enumerate().rev() {
+            let Some(part) = part else {
+                continue;
+            };
+            for (position, place) in part.written().iter().enumerate().rev() {
+                if let Some(page) = number(index, position).filter(|page| !reserved(*page))
+                    && place.is_some()
+                {
+                    return Some(page);
+                }
+            }
+        }
+        None
     }
 
     /// Each page number in use with its place, in ascending order of the

@@ -46,6 +46,17 @@
 //!   are, and the journal's file behind it stays. Once it is, the journal
 //!   goes on in a file of its own, and the files of the log whose every
 //!   commit a record covers are named no more.
+//! - **F1. The last page number of every directory range is the store's
+//!   own.** A directory page of the table stands for 1,042,441 page
+//!   numbers, and the format writes none that has no page while a higher
+//!   one has. So the store never gives the last number of such a range to
+//!   a session, takes no image under it, and shows it to no reader.
+//! - **F2. Every directory range below the one that holds the highest
+//!   page of an epoch has a filler** under that number, a page of the
+//!   store's own that nothing names, and no other range has one. The
+//!   write-back that moves the highest page into a higher range writes
+//!   the fillers below it, and the one that brings it back gives them up,
+//!   each in its own record; a making writes them with its first base.
 //! - **W5. A sync that failed ends the session for every write.** After a
 //!   sync of the log or of a page file that failed, the store takes no
 //!   commit, no load and no write-back, and says why; reads go on.
@@ -78,6 +89,7 @@ use super::{
     pool::Frame,
     seam::{Load, Places, WriteBack},
     store::{State, Store, View},
+    table::filler,
 };
 
 /// How many images a load writes with one call at most.
@@ -728,12 +740,28 @@ impl<'s> WriteSession<'s> {
         if durable < value.covers() {
             store.sync_log()?;
         }
-        let prepared = store.state().ledger.prepare(session, value)?;
+        // The fillers that the epoch needs and those it needs no more are
+        // written and given up with it, in its record (F2).
+        let (prepared, fillers) = {
+            let mut state = store.state();
+            let (write, gone) = state.ledger.fillers(value);
+            let mut fillers = Vec::with_capacity(write.len());
+            for number in write {
+                let place = state.ledger.place(session)?;
+                fillers.push((number, place, filler(number, place)?));
+            }
+            let placed: Vec<(PageNumber, Place)> = (fillers.iter())
+                .map(|(number, place, _)| (*number, *place))
+                .collect();
+            let prepared = state.ledger.prepare_with(session, value, &placed, &gone)?;
+            (prepared, fillers)
+        };
 
         // The images, in the order of their places: those that lie one
         // behind the other are one write.
         let mut images: Vec<(Place, PageNumber, &Image)> = (value.images())
             .map(|((page, place), image)| (place, page, image))
+            .chain((fillers.iter()).map(|(number, place, image)| (*place, *number, image)))
             .collect();
         images.sort_unstable_by_key(|(place, ..)| *place);
         let mut files = BTreeSet::new();

@@ -33,7 +33,7 @@ use super::{
     rules::{Rule, Rules},
     seam::WriteBack,
     space::{PlaceState, Space},
-    table::{Edit, Head, Lineage, Table},
+    table::{filler_number, range_of, reserved, Edit, Head, Lineage, Table},
 };
 
 /// The name of a session in its ledger.
@@ -102,6 +102,9 @@ pub(crate) struct Ledger {
     /// The numbers that were given out and that the newest state has no
     /// place for yet (S2).
     numbers: BTreeSet<PageNumber>,
+    /// Every number below this one is in use or given out: where the
+    /// search for the next number begins.
+    floor: PageNumber,
     sessions: BTreeMap<SessionId, Given>,
     next_session: u64,
     /// The pages that commits above the covered one adopted, in the order
@@ -148,6 +151,7 @@ impl Ledger {
             alive,
             blocked: BTreeMap::new(),
             numbers: BTreeSet::new(),
+            floor: PageNumber::MIN,
             sessions: BTreeMap::new(),
             next_session: 0,
             adopted: adoptions,
@@ -187,20 +191,40 @@ impl Ledger {
 
     /// The lowest page number that the newest state of the table has no
     /// place for and that is not reserved (S4), reserved for `session`.
+    /// A number of the store's own is given to no session (F1).
     pub(crate) fn number(&mut self, session: SessionId) -> Result<PageNumber, Error> {
         self.given(session)?;
-        let mut from = PageNumber::MIN;
+        let after = |page: PageNumber| {
+            PageNumber::new(page.get().checked_add(1).ok_or(Error::NoNumber)?)
+                .ok_or(Error::NoNumber)
+        };
+        let mut from = self.floor;
         let number = loop {
             let unused = self.latest.lowest_unused(from).ok_or(Error::NoNumber)?;
-            if !self.numbers.contains(&unused) {
+            if !self.numbers.contains(&unused) && !reserved(unused) {
                 break unused;
             }
-            from = PageNumber::new(unused.get().checked_add(1).ok_or(Error::NoNumber)?)
-                .ok_or(Error::NoNumber)?;
+            from = after(unused)?;
         };
+        self.floor = after(number).unwrap_or(number);
         self.numbers.insert(number);
         self.given(session)?.numbers.insert(number);
         Ok(number)
+    }
+
+    /// Has the search for the next number begin at `floor`, as if every
+    /// number below it were given out: for a test that needs numbers
+    /// beyond a border without asking for a million.
+    #[cfg(test)]
+    pub(crate) fn begin_numbers_at(&mut self, floor: PageNumber) {
+        self.floor = floor;
+    }
+
+    /// A number below the floor may be unused again.
+    fn lower_floor(&mut self, unused: Option<PageNumber>) {
+        if let Some(unused) = unused {
+            self.floor = self.floor.min(unused);
+        }
     }
 
     /// The lowest free place above the last that `session` was given (S3),
@@ -241,6 +265,7 @@ impl Ledger {
         for number in &given.numbers {
             self.numbers.remove(number);
         }
+        self.lower_floor(given.numbers.first().copied());
         Ok(())
     }
 
@@ -307,6 +332,7 @@ impl Ledger {
         for number in &given.numbers {
             self.numbers.remove(number);
         }
+        self.lower_floor(given.numbers.first().copied());
         let mut edit = Edit::of(&self.latest);
         for (&page, &place) in &given.staged {
             edit.set(page, Some(place));
@@ -329,9 +355,57 @@ impl Ledger {
         table
     }
 
-    /// Holds a write-back against the ledger, after its own check, and
-    /// makes the lists of its record. Nothing changes.
+    /// The fillers that the write-back `value` has to write, and those it
+    /// has to give up (F2): after it, every directory range below the one
+    /// that holds the highest page of its epoch has a filler, and no
+    /// other range has one.
+    pub(crate) fn fillers(&self, value: &WriteBack) -> (Vec<PageNumber>, Vec<PageNumber>) {
+        // The table as the record of the write-back leaves it.
+        let mut edit = Edit::of(&self.latest);
+        for (version, adopted) in &self.adopted {
+            if *version > value.covers() {
+                edit.set(adopted.page, None);
+            }
+        }
+        for ((page, place), _) in value.images() {
+            edit.set(page, Some(place));
+        }
+        for &page in value.given_up() {
+            edit.set(page, None);
+        }
+        let after = edit.finish(self.latest.head(), self.latest.moved_list(), u64::MAX);
+        let needed = after.highest_unreserved().map_or(0, range_of);
+        let has =
+            |range: &u32| filler_number(*range).is_some_and(|number| after.place(number).is_some());
+        let highest = after.highest().map_or(0, range_of);
+        let write = (0..needed)
+            .filter(|range| !has(range))
+            .filter_map(filler_number)
+            .collect();
+        let give_up = (needed..=highest)
+            .filter(has)
+            .filter_map(filler_number)
+            .collect();
+        (write, give_up)
+    }
+
+    /// As [`Self::prepare_with`], for a write-back with no filler.
+    #[cfg(test)]
     pub(crate) fn prepare(&self, session: SessionId, value: &WriteBack) -> Result<Prepared, Error> {
+        self.prepare_with(session, value, &[], &[])
+    }
+
+    /// Holds a write-back against the ledger, after its own check, and
+    /// makes the lists of its record. `fillers` are the fillers the store
+    /// writes with it, at places of the session, and `gone` those it gives
+    /// up. Nothing changes.
+    pub(crate) fn prepare_with(
+        &self,
+        session: SessionId,
+        value: &WriteBack,
+        fillers: &[(PageNumber, Place)],
+        gone: &[PageNumber],
+    ) -> Result<Prepared, Error> {
         value.check()?;
         let given = self.sessions.get(&session).ok_or(Error::NoSession)?;
         let later = |page: PageNumber| {
@@ -346,7 +420,8 @@ impl Ledger {
                 return Err(Refusal::ForeignPlace { place }.into());
             }
             let before = self.latest.place(page);
-            if later(page) || (before.is_none() && !given.numbers.contains(&page)) {
+            if later(page) || reserved(page) || (before.is_none() && !given.numbers.contains(&page))
+            {
                 return Err(Refusal::ForeignPage { page }.into());
             }
             freed.extend(before);
@@ -357,18 +432,37 @@ impl Ledger {
             });
         }
         for &page in value.given_up() {
-            let Some(before) = self.latest.place(page).filter(|_| !later(page)) else {
+            let before = self.latest.place(page);
+            let Some(before) = before.filter(|_| !later(page) && !reserved(page)) else {
                 return Err(Refusal::ForeignPage { page }.into());
             };
             freed.push(before);
             edit.set(page, None);
             pages.push(PagePlace { page, place: None });
         }
+        // The fillers are pages of the record like any other.
+        for &(page, place) in fillers {
+            if !given.places.contains(&place) {
+                return Err(Refusal::ForeignPlace { place }.into());
+            }
+            freed.extend(edit.set(page, Some(place)));
+            pages.push(PagePlace {
+                page,
+                place: Some(place),
+            });
+        }
+        for &page in gone {
+            let Some(before) = edit.set(page, None) else {
+                return Err(Refusal::ForeignPage { page }.into());
+            };
+            freed.push(before);
+            pages.push(PagePlace { page, place: None });
+        }
         // The pages that stay are pages of the new epoch: as the covered
         // commit has them, so none that a later commit adopted.
         let stays = (value.top_pages().iter().map(|(page, _)| *page)).chain(value.flat_root());
         for page in stays {
-            if edit.place(page).is_none() || later(page) {
+            if edit.place(page).is_none() || later(page) || reserved(page) {
                 return Err(Refusal::NoSuchPage { page }.into());
             }
         }
@@ -465,6 +559,9 @@ impl Ledger {
         for number in &numbers {
             self.numbers.remove(number);
         }
+        self.lower_floor(numbers.first().copied());
+        let given_up = (prepared.pages.iter()).find(|page| page.place.is_none());
+        self.lower_floor(given_up.map(|page| page.page));
         let before = Arc::clone(&self.latest);
         let mut edit = Edit::of(&before);
         let mut retired = Vec::with_capacity(prepared.freed.len());

@@ -70,7 +70,7 @@ use super::{
     seam::{Load, Places},
     space::{PlaceState, Space},
     store::{Options, Store},
-    table::{Edit, Head, Table},
+    table::{filler, filler_number, range_of, reserved, Edit, Head, Table},
 };
 
 /// What a store that is made begins with.
@@ -100,6 +100,8 @@ pub struct Making {
     edit: Edit,
     /// The next number to give out: every number below it was given.
     next: u32,
+    /// The highest page that was written.
+    highest: Option<PageNumber>,
     /// The last place that was given out.
     last: Option<Place>,
     /// Images that follow one another from `run_at` on and are not
@@ -196,6 +198,7 @@ impl Making {
             lock,
             files: Vec::new(),
             next: 1,
+            highest: None,
             last: None,
             run: Vec::new(),
             run_at: None,
@@ -248,13 +251,25 @@ impl Making {
             (self.space.change(place, PlaceState::Held, PlaceState::Free))
                 .map_err(Error::Misplaced)?;
         }
+        // Every directory range below the one of the highest page has a
+        // filler.
+        let mut edit = std::mem::replace(&mut self.edit, Edit::of(&Table::empty(Arc::default())));
+        for range in 0..self.highest.map_or(0, range_of) {
+            let number = filler_number(range).ok_or(Error::NoNumber)?;
+            let place = self.space.lowest_free(None).ok_or(Error::NoPlace)?;
+            (self
+                .space
+                .change(place, PlaceState::Free, PlaceState::Taken))
+            .map_err(Error::Misplaced)?;
+            self.write_own(place, &filler(number, place)?)?;
+            edit.set(number, Some(place));
+        }
         let head = Head {
             epoch: Epoch::FIRST,
             covers: first.covers,
             counter: first.counter,
             flat_root: first.flat_root,
         };
-        let edit = std::mem::replace(&mut self.edit, Edit::of(&Table::empty(Arc::default())));
         let table = edit.finish(head, Arc::from([]), 0);
         let (lies, pages) = lay_out(&table, &mut self.space, None)?;
         for page in &pages {
@@ -385,8 +400,13 @@ impl Making {
 
 impl Places for Making {
     fn number(&mut self) -> Result<PageNumber, Error> {
-        let number = PageNumber::new(self.next).ok_or(Error::NoNumber)?;
-        self.next = self.next.checked_add(1).ok_or(Error::NoNumber)?;
+        let mut number = PageNumber::new(self.next).ok_or(Error::NoNumber)?;
+        // A number of the store's own is given to nobody.
+        if reserved(number) {
+            number = PageNumber::new(self.next.checked_add(1).ok_or(Error::NoNumber)?)
+                .ok_or(Error::NoNumber)?;
+        }
+        self.next = number.get().checked_add(1).ok_or(Error::NoNumber)?;
         Ok(number)
     }
 
@@ -400,7 +420,7 @@ impl Places for Making {
 
 impl Load for Making {
     fn write(&mut self, page: PageNumber, place: Place, image: &Image) -> Result<(), Error> {
-        if page.get() >= self.next {
+        if page.get() >= self.next || reserved(page) {
             return Err(Refusal::ForeignPage { page }.into());
         }
         if self.edit.place(page).is_some() {
@@ -430,6 +450,7 @@ impl Load for Making {
             .change(place, PlaceState::Held, PlaceState::Taken))
         .map_err(Error::Misplaced)?;
         self.edit.set(page, Some(place));
+        self.highest = self.highest.max(Some(page));
         Ok(())
     }
 }

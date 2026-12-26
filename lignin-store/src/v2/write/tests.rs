@@ -27,6 +27,7 @@ use crate::v2::{
     rules::{Rule, Rules},
     seam::{Load, Pages, Places, WriteBack},
     store::{Options, Store},
+    table::RANGE,
     write::{LoadSession, Loaded, Made},
 };
 
@@ -1135,4 +1136,251 @@ fn a_crash_at_any_moment_of_bases_leaves_the_state_of_the_records_that_are_durab
     let records: BTreeSet<u64> = met.iter().map(|(records, _)| *records).collect();
     assert_eq!(records.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
     assert!(met.contains(&(2, MADE_AT + 3)));
+}
+
+// The numbers of the store's own, and the fillers.
+
+/// Whether the table of the newest state of `store` has a page under
+/// `number`, shown to a reader or not.
+fn in_table(store: &Store, number: u32) -> bool {
+    store.view().table().place(page(number)).is_some()
+}
+
+/// A load of `store` that is given every number up to the first border
+/// of a directory range and two beyond it. Answers it with the last two.
+fn load_over_the_border(store: &Store) -> (LoadSession<'_>, [u32; 2]) {
+    let mut load = store.load().expect("a load");
+    let mut last = [0; 2];
+    for _ in PAGES + 1..RANGE + 2 {
+        let number = load.number().expect("a number").get();
+        assert_ne!(number, RANGE, "the border's own number is given to nobody");
+        last = [last[1], number];
+    }
+    (load, last)
+}
+
+#[test]
+fn a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it() {
+    let vfs = sim(19);
+    let store = made(&vfs, Options::default());
+    let (load, last) = load_over_the_border(&store);
+    assert_eq!(last, [RANGE + 1, RANGE + 2]);
+    // The write-back's new page lies beyond the border: the range below
+    // it is given its filler in the same record.
+    let (made, new) = write_back(&store, MADE_AT, &[], 1, &[], 1).expect("a write-back");
+    assert_eq!(new, [RANGE + 3]);
+    made.hand_over().expect("a hand-over");
+    let above = pages(&[(RANGE + 3, 1)]);
+    assert_eq!(reads(&store, &above), Ok(()));
+    assert!(in_table(&store, RANGE), "the filler");
+    // No reader is shown it.
+    assert!(matches!(
+        store.view().page(page(RANGE)),
+        Err(Error::NoPage { .. })
+    ));
+    assert!(matches!(
+        store.keep_top(&[(page(RANGE), 1)]),
+        Err(Error::NoPage { .. })
+    ));
+    // The load that held the numbers is dropped: they are given again.
+    drop(load);
+    let mut session = store.write_back().expect("a write-back");
+    assert_eq!(session.number().expect("a number"), page(PAGES + 1));
+    drop(session);
+    // The base of that table has two directory pages.
+    store.base().expect("a base");
+    let manifest = manifest_of(&vfs);
+    assert_eq!(manifest.base.directory.len(), 2);
+    assert_eq!(manifest.base.pages, Some(page(RANGE + 3)));
+    drop(store);
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(reads(&store, &above), Ok(()));
+    assert!(in_table(&store, RANGE));
+
+    // No maker's write-back takes or gives up the number.
+    for refused in [
+        write_back(&store, MADE_AT, &[RANGE], 0, &[], 3).map(|_| ()),
+        write_back(&store, MADE_AT, &[], 0, &[RANGE], 3).map(|_| ()),
+    ] {
+        match refused {
+            Err(Error::Refused(Refusal::ForeignPage { page: refused })) => {
+                assert_eq!(refused, page(RANGE));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // The write-back that brings the highest page back below the border
+    // gives the filler up, and the base has one directory page again.
+    let (made, _) = write_back(&store, MADE_AT, &[], 0, &[RANGE + 3], 2).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+    assert!(!in_table(&store, RANGE));
+    store.base().expect("a base");
+    assert_eq!(manifest_of(&vfs).base.directory.len(), 1);
+    drop(store);
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+}
+
+#[test]
+fn a_commit_that_adopts_a_page_beyond_the_border_is_given_its_filler_by_the_write_back_that_covers_it(
+) {
+    let vfs = sim(20);
+    let store = made(&vfs, Options::default());
+    let (mut load, last) = load_over_the_border(&store);
+    // The load writes one page, under its last number.
+    let place = load.place().expect("a place");
+    let number = page(last[1]);
+    let image = long_page(number, &payload(last[1], 4), place).expect("a page");
+    load.write(number, place, &image).expect("a write");
+    let load = load.finish().expect("a load that ended");
+    let adopted = [Adopted {
+        page: number,
+        place,
+    }];
+    (store.commit(&group(MADE_AT + 1, &adopted), Some(&load))).expect("a commit");
+    drop(load);
+    let above = pages(&[(last[1], 4)]);
+    assert_eq!(reads(&store, &above), Ok(()));
+    // No record covers the commit yet: the base is of the table without
+    // the page, and has no filler.
+    assert!(!in_table(&store, RANGE));
+    store.base().expect("a base");
+    assert_eq!(manifest_of(&vfs).base.directory.len(), 1);
+    // A write-back that does not cover the commit writes none either.
+    let (made, _) = write_back(&store, MADE_AT, &[2], 0, &[], 1).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    assert!(!in_table(&store, RANGE));
+    // The one that covers it does, and the base has two directory pages.
+    let (made, _) = write_back(&store, MADE_AT + 1, &[3], 0, &[], 1).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    assert!(in_table(&store, RANGE));
+    store.base().expect("a base");
+    assert_eq!(manifest_of(&vfs).base.directory.len(), 2);
+    let mut after = made_pages();
+    after.extend([(2, 1), (3, 1), (last[1], 4)]);
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+    drop(store);
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+}
+
+#[test]
+fn a_crash_while_a_write_back_crosses_a_directory_range_leaves_no_range_without_a_page() {
+    let mut met = BTreeSet::new();
+    let mut states = 0;
+    for point in 1.. {
+        let vfs = sim(21);
+        let store = made(&vfs, Options::default());
+        // As if a load held every number up to the border, which
+        // `a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it`
+        // does in full: the next numbers lie at the border.
+        (store.state().ledger).begin_numbers_at(page(RANGE - 1));
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+        let lived = (|| -> Result<(), Error> {
+            let (made, new) = write_back(&store, MADE_AT, &[], 2, &[], 1)?;
+            assert_eq!(new, [RANGE - 1, RANGE + 1]);
+            made.hand_over()?;
+            store.base()?;
+            let (made, _) = write_back(&store, MADE_AT, &[], 0, &[RANGE + 1], 2)?;
+            made.hand_over()?;
+            store.base()
+        })();
+        let ended = !vfs.is_powered_off();
+        drop(store);
+        for after in crash_states(&vfs) {
+            let settle = || -> Result<bool, String> {
+                let store = open(&after, Options::default()).map_err(|error| error.to_string())?;
+                let below = in_table(&store, RANGE - 1);
+                let above = in_table(&store, RANGE + 1);
+                // The filler is there exactly where the page beyond the
+                // border is.
+                if in_table(&store, RANGE) != above {
+                    return Err(format!(
+                        "the filler is not where the page above is: {above}"
+                    ));
+                }
+                let more: Vec<(u32, u8)> = [(RANGE - 1, below), (RANGE + 1, above)]
+                    .into_iter()
+                    .filter(|(_, there)| *there)
+                    .map(|(number, _)| (number, 1))
+                    .collect();
+                let more = &more[..];
+                reads(&store, &pages(more))?;
+                // A base of what was found is written, and read again.
+                store.base().map_err(|error| format!("a base: {error}"))?;
+                drop(store);
+                let store = open(&after, Options::default()).map_err(|error| error.to_string())?;
+                reads(&store, &pages(more))?;
+                Ok(above)
+            };
+            met.insert(settle().unwrap_or_else(|error| panic!("after change {point}: {error}")));
+            states += 1;
+        }
+        if ended {
+            lived.expect("a life with no crash");
+            break;
+        }
+    }
+    eprintln!("a crossing of a directory range: {states} states settled");
+    assert_eq!(met.into_iter().collect::<Vec<_>>(), [false, true]);
+}
+
+#[test]
+fn a_making_whose_pages_lie_beyond_a_border_writes_the_filler_below_them() {
+    for point in 0.. {
+        let vfs = sim(22);
+        let lived = (|| -> Result<Store, Error> {
+            let mut making = Store::make(Arc::new(vfs.clone()), &dir(), Options::default())?;
+            vfs.sync_dir(Path::new("/")).map_err(|error| Error::Io {
+                doing: "syncing the root",
+                error,
+            })?;
+            if point > 0 {
+                vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+            }
+            // It asks for a number beyond the border, and writes only the
+            // page of that one.
+            let mut number = making.number()?;
+            while number.get() <= RANGE {
+                assert_ne!(number.get(), RANGE);
+                number = making.number()?;
+            }
+            let place = making.place()?;
+            let image = long_page(number, &payload(number.get(), 3), place).expect("a page");
+            making.write(number, place, &image)?;
+            making.finish(First {
+                covers: version(MADE_AT),
+                counter: Counter::at(Identity::new(COUNTER).expect("an identity")),
+                flat_root: None,
+            })
+        })();
+        let whole = |store: &Store| -> Result<(), String> {
+            reads(store, &[(RANGE + 1, 3)])?;
+            if !in_table(store, RANGE) {
+                return Err("the range below the page has no filler".to_owned());
+            }
+            store.base().map_err(|error| format!("a base: {error}"))
+        };
+        if point == 0 {
+            // With no crash: the store, its filler, and two directory
+            // pages.
+            let store = lived.expect("a store");
+            assert_eq!(whole(&store), Ok(()));
+            assert_eq!(manifest_of(&vfs).base.directory.len(), 2);
+            continue;
+        }
+        let ended = !vfs.is_powered_off();
+        drop(lived);
+        for after in crash_states(&vfs) {
+            match open(&after, Options::default()) {
+                Ok(store) => assert_eq!(whole(&store), Ok(()), "after change {point}"),
+                Err(Error::Unfinished | Error::NoStore) => {}
+                Err(other) => panic!("after change {point}: {other}"),
+            }
+        }
+        if ended {
+            break;
+        }
+    }
 }
