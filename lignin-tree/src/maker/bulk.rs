@@ -22,13 +22,14 @@ pub struct BulkParams {
     /// How full a spine page is made, in percent of the room of its
     /// records: 50 to 100.
     pub fill: u8,
-    /// The memory of the records the builder holds before it lays out a
-    /// part of what it holds, in bytes.
+    /// The memory the builder holds at most, in bytes: the records whose
+    /// page is not made, and the values that wait for a value page. Near
+    /// it, the builder lays out a part of what it holds.
     pub budget: usize,
 }
 
 impl BulkParams {
-    /// Pages 90% full, and half a gibibyte of held records.
+    /// Pages 90% full, and half a gibibyte of memory.
     pub const DEFAULT: Self = Self {
         fill: 90,
         budget: 512 << 20,
@@ -169,7 +170,8 @@ pub struct BulkReport {
     /// How often it laid out what it held before the node above came,
     /// because it held more than its budget.
     pub stretches: u64,
-    /// The most memory its held records took.
+    /// The most memory it held, by its own account: the records whose
+    /// page was not made, and the values that waited for a value page.
     pub held_peak: usize,
 }
 
@@ -250,6 +252,8 @@ struct Open {
     values: Values,
     nodes: u64,
     outside: u64,
+    /// The key of the node that was given last.
+    last_key: Vec<u8>,
 }
 
 /// A Merk that is ended and waits for its host.
@@ -262,6 +266,9 @@ struct Ended {
 /// The least memory of a subtree that is laid out before its parent
 /// came: under it, a layout makes a page or two and frees little.
 const LEAST_STRETCH: u64 = 32 << 10;
+
+/// How many of the top levels of such a subtree stay held at most.
+const DEEPEST_ANCHOR: usize = 5;
 
 /// The height of the subtree under a link, or zero for none.
 fn height(link: Option<&HeldLink>) -> u16 {
@@ -297,22 +304,29 @@ fn height(link: Option<&HeldLink>) -> u16 {
 ///
 /// # What it holds
 ///
-/// The records whose page is not made yet, and of each Merk that is
-/// being given less than half a page of values. While the held records
-/// are within the budget ([`BulkParams::budget`]), a page is made only
+/// The records whose page is not made yet, and the values that wait for
+/// a value page: of a Merk that is being given, less than half a page of
+/// them and the page that is filled; of a small Merk, all of them, until
+/// its root has a spine page. While those are within the budget
+/// ([`BulkParams::budget`]), a page is made only
 /// when the node at the top of all that hangs together was given, and the
-/// spine is laid out from that node down, as [`pack`](super) says. Above
-/// the budget the largest subtree that waits for its parent is laid out
-/// by itself, down from its root: all its pages are made but the first,
-/// whose records stay held and are laid out with what comes above them.
-/// The paths through such a root can pass one page more than they would
-/// in a spine that was laid out in one piece. So the builder holds its
-/// budget, and beyond it a page of records for each subtree that waits:
-/// as many as the Merks that are being given are deep, together.
+/// spine is laid out from that node down, as [`pack`](super) says.
+///
+/// Near the budget the largest subtree that waits for its parent, and of
+/// which no record has a page yet, is laid out by itself. Its top stays
+/// held, a few levels of it, and is laid out with what comes above. Its
+/// pages below are made, each as deep as a page is, so that a way
+/// through them passes as many pages as it would in a spine that was
+/// laid out in one piece, or one more. The subtrees that are laid out so
+/// lie beside each other, and what is held of them is a handful of
+/// records each. Only where no such subtree is left and the builder
+/// still holds more than its budget does it lay out one that has pages
+/// under it already, and a way through that one can pass a page more
+/// for each time.
 ///
 /// The last page of a layout is as full as what was left over, so it is
-/// held too: the next layout goes on in it, and [`Self::finish`] makes
-/// it.
+/// held too: the next layout goes on in it with what fits it whole, and
+/// [`Self::finish`] makes it.
 ///
 /// # Hashes
 ///
@@ -351,9 +365,9 @@ impl Bulk {
         }
     }
 
-    /// The memory of the records the builder holds.
+    /// The memory the builder holds, by its own account.
     pub const fn held(&self) -> usize {
-        self.arena.memory()
+        self.arena.memory() + self.report.values.waiting
     }
 
     /// Begins a Merk.
@@ -364,6 +378,7 @@ impl Bulk {
             values: Values::Undecided(Vec::new(), 0),
             nodes: 0,
             outside: 0,
+            last_key: Vec::new(),
         });
         MerkId { slot, nonce }
     }
@@ -377,8 +392,10 @@ impl Bulk {
     ) -> Result<(), MakeError> {
         self.guarded(|bulk| {
             bulk.take_node(load, merk, node)?;
-            bulk.report.held_peak = bulk.report.held_peak.max(bulk.arena.memory());
-            if bulk.arena.memory() > bulk.params.budget {
+            bulk.report.held_peak = bulk.report.held_peak.max(bulk.held());
+            // An eighth of the budget is left for what a layout itself
+            // takes while it runs.
+            if bulk.held() > bulk.params.budget / 8 * 7 {
                 bulk.relieve(load)?;
             }
             Ok(())
@@ -399,7 +416,7 @@ impl Bulk {
                 .take(built.slot, built.nonce)
                 .ok_or(MakeError::NoSuchMerk)?;
             let root = match ended.root {
-                Some(root) => bulk.lay_out(load, root, false)?,
+                Some(root) => bulk.lay_out(load, root)?,
                 None => None,
             };
             Ok(Placed {
@@ -447,6 +464,11 @@ impl Bulk {
             .open
             .get_mut(merk.slot, merk.nonce)
             .ok_or(MakeError::NoSuchMerk)?;
+        if open.nodes > 0 && node.key <= open.last_key.as_slice() {
+            return Err(MakeError::KeyOrder);
+        }
+        open.last_key.clear();
+        open.last_key.extend_from_slice(node.key);
         let no_record = |fault| MakeError::Format(FormatError::Record { at: 0, fault });
         // The left child is the subtree that ended right before the node.
         let left = match (&node.left, open.done.take()) {
@@ -595,16 +617,43 @@ impl Bulk {
         Ok(())
     }
 
-    /// Makes the memory under a record the sum of its own and of what is
-    /// held under the records it names.
+    /// Makes what a record says of all that is held at and under it: the
+    /// memory, the bytes in pages, and whether every record there is
+    /// held.
     fn sum_below(arena: &mut Arena, index: u32) {
         let record = arena.get(index);
-        let below: u64 = (record.held_below())
-            .filter(|&below| below != NONE)
-            .map(|below| arena.get(below).below)
-            .sum();
-        let own = record.memory() as u64;
-        arena.get_mut(index).below = own + below;
+        let (mut below, mut weight, mut pure) = (0, 0, record.names_no_page());
+        for under in record.held_below().filter(|&under| under != NONE) {
+            let under = arena.get(under);
+            below += under.below;
+            weight += under.weight;
+            pure &= under.pure;
+        }
+        let own = record.memory() as u64 + u64::from(record.attached);
+        let own_weight = u64::from(record.alone) + 2;
+        let record = arena.get_mut(index);
+        record.below = own + below;
+        record.weight = own_weight + weight;
+        record.pure = pure;
+    }
+
+    /// The memory that is held at and under a record whose sums may be
+    /// behind: one that names a record with a page, under which a layout
+    /// took records away.
+    fn held_under(arena: &Arena, index: u32) -> u64 {
+        let mut held = 0;
+        let mut stack = vec![index];
+        while let Some(index) = stack.pop() {
+            let record = arena.get(index);
+            match record.pure {
+                true => held += record.below,
+                false => {
+                    held += record.memory() as u64 + u64::from(record.attached);
+                    stack.extend(record.held_below().filter(|&under| under != NONE));
+                }
+            }
+        }
+        held
     }
 
     /// Gives a Merk that is being given value pages of its own, and its
@@ -661,10 +710,15 @@ impl Bulk {
                             (self.smalls.len() - 1) as u32
                         }
                     };
+                    let mut memory = 0;
                     for entry in &small.entries {
                         self.arena.get_mut(entry.node).value = ValueAt::Small(index);
+                        memory += entry.memory();
                     }
-                    self.arena.get_mut(root).small = index;
+                    let root_record = self.arena.get_mut(root);
+                    root_record.small = index;
+                    root_record.attached = memory.min(u32::MAX as usize) as u32;
+                    Self::sum_below(&mut self.arena, root);
                     self.smalls[index as usize] = Some(small);
                 }
                 false
@@ -678,17 +732,22 @@ impl Bulk {
     }
 
     /// Lays out the largest subtrees that wait for their parents until
-    /// the held records are well within the budget again, or nothing that
-    /// waits is larger than a page.
+    /// what is held is well within the budget again, or nothing that
+    /// waits is worth a layout.
+    ///
+    /// A subtree of which no record has a page is taken before any
+    /// other, the largest first: so the subtrees that are laid out early
+    /// lie beside each other and not one inside the other, and a way from
+    /// a root passes one of them.
     fn relieve<L: Load>(&mut self, load: &mut L) -> Result<(), MakeError> {
         // A record that leaves memory names the page of its value, so
         // every Merk that is being given gets its value pages now.
         for open in self.open.each_mut() {
             Self::own_pages(&mut self.arena, open, load, &mut self.report.values)?;
         }
-        let target = self.params.budget / 4 * 3;
+        let target = self.params.budget / 8 * 5;
         let mut tried = HashSet::new();
-        while self.arena.memory() > target {
+        while self.held() > target {
             let arena = &self.arena;
             // What waits: the left subtree of each node that waits for
             // its right one and the Merks such a node hosts, the subtree
@@ -701,17 +760,39 @@ impl Bulk {
                 };
                 record.held_below().filter(move |&below| below != right)
             };
-            let waiting = (self.open.each())
-                .flat_map(|open| open.waiting.iter().flat_map(under).chain(open.done));
-            let largest = waiting
+            let waiting: Vec<u32> = (self.open.each())
+                .flat_map(|open| open.waiting.iter().flat_map(under).chain(open.done))
                 .chain(self.ended.each().filter_map(|ended| ended.root))
-                .filter(|&root| root != NONE && !tried.contains(&root))
-                .max_by_key(|&root| (arena.get(root).below, std::cmp::Reverse(root)));
-            let Some(root) = largest.filter(|&root| arena.get(root).below >= LEAST_STRETCH) else {
+                .filter(|&root| root != NONE)
+                .collect();
+            // Of each, the subtrees that are held whole.
+            let mut whole = Vec::new();
+            let mut stack = waiting.clone();
+            while let Some(index) = stack.pop() {
+                let record = arena.get(index);
+                match record.pure {
+                    true => whole.push(index),
+                    false => stack.extend(record.held_below().filter(|&under| under != NONE)),
+                }
+            }
+            let largest = (whole.into_iter())
+                .filter(|root| !tried.contains(root))
+                .map(|root| (arena.get(root).below, std::cmp::Reverse(root)))
+                .max()
+                .filter(|largest| largest.0 >= LEAST_STRETCH);
+            // Where none is left, the most that is held under what waits.
+            let largest = largest.or_else(|| {
+                (waiting.into_iter())
+                    .filter(|root| !tried.contains(root) && !arena.get(*root).pure)
+                    .map(|root| (Self::held_under(arena, root), std::cmp::Reverse(root)))
+                    .max()
+                    .filter(|largest| largest.0 >= LEAST_STRETCH)
+            });
+            let Some((_, std::cmp::Reverse(root))) = largest else {
                 break;
             };
             tried.insert(root);
-            self.lay_out(load, root, true)?;
+            self.stretch(load, root)?;
             self.report.stretches += 1;
         }
         Ok(())
@@ -737,29 +818,85 @@ impl Bulk {
         Ok(())
     }
 
-    /// Lays out everything that is held under `root`, from the top. With
-    /// `keep_top` the first page is not made: its records stay held, for
-    /// the layout of what comes above them. Returns the place of the
-    /// root, if it got one.
+    /// Lays out what is held under `root` before the record above it
+    /// came. The top of it stays held: `root`, and as many levels under
+    /// it as cost the ways through it least. The records of the level
+    /// under those begin pages.
     ///
-    /// The last page of a layout is as full as what was left over. It is
-    /// not made yet: the next layout goes on in it, and the builder's end
-    /// makes it.
+    /// What stays held is laid out with what comes above, from the top
+    /// of that. Its lowest pages end where the pages made here begin,
+    /// wherever that is. So the pages made here should be whole to their
+    /// bottom, and what does not fill a page under `root` should stay
+    /// with the top. Which level that is depends on how deep the subtree
+    /// is: each is tried, and the one is taken at which a way passes the
+    /// fewest pages, a level that stays held counted as its share of a
+    /// page.
+    fn stretch<L: Load>(&mut self, load: &mut L, root: u32) -> Result<(), MakeError> {
+        let mut levels = vec![vec![root]];
+        while levels.len() <= DEEPEST_ANCHOR {
+            let last = &levels[levels.len() - 1];
+            let next: Vec<u32> = (last.iter())
+                .flat_map(|&index| self.arena.get(index).held_below())
+                .filter(|&under| under != NONE)
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            levels.push(next);
+        }
+        let begun = (self.filling.as_ref()).map(|(_, records, used)| (*used, records.len()));
+        let mut best: Option<(f64, usize, pack::Plan)> = None;
+        for (anchor, roots) in levels.iter().enumerate().skip(1) {
+            let plan = pack::plan(&self.arena, roots, self.room, begun);
+            if plan.records == 0 {
+                continue;
+            }
+            let bytes: usize = plan.pages.iter().map(|page| page.1).sum();
+            let bytes = bytes - begun.map_or(0, |begun| begun.0);
+            let a_page = (self.room as f64 * plan.records as f64 / bytes.max(1) as f64).max(1.0);
+            let cost =
+                plan.way as f64 / plan.records as f64 + anchor as f64 / (a_page + 1.0).log2();
+            if best.as_ref().is_none_or(|best| cost < best.0) {
+                best = Some((cost, anchor, plan));
+            }
+        }
+        let Some((_, anchor, plan)) = best else {
+            return Ok(());
+        };
+        self.make(load, plan, &levels[..anchor], None)?;
+        Ok(())
+    }
+
+    /// Lays out everything that is held under `root`, from `root` down,
+    /// and says where `root` went.
     fn lay_out<L: Load>(
         &mut self,
         load: &mut L,
         root: u32,
-        keep_top: bool,
     ) -> Result<Option<NodePlace>, MakeError> {
-        let kept = usize::from(keep_top);
-        let begun = (self.filling.as_ref()).map(|(_, records, used)| (kept, *used, records.len()));
-        let mut pages = pack::plan(&self.arena, root, self.room, begun);
-        let made = pages.split_off(kept.min(pages.len()));
-        let mut numbered = Vec::with_capacity(made.len());
-        for (position, (page, used)) in made.into_iter().enumerate() {
+        let begun = (self.filling.as_ref()).map(|(_, records, used)| (*used, records.len()));
+        let plan = pack::plan(&self.arena, &[root], self.room, begun);
+        self.make(load, plan, &[], Some(root))
+    }
+
+    /// Gives the records of `plan` their places and makes its pages, all
+    /// but the last, which is as full as what was left over: the next
+    /// layout goes on in it, and the builder's end makes it. The records
+    /// of `kept`, which stay held, level by level from the top, are told
+    /// where the records they name went. Says where the record `watched`
+    /// went.
+    fn make<L: Load>(
+        &mut self,
+        load: &mut L,
+        plan: pack::Plan,
+        kept: &[Vec<u32>],
+        watched: Option<u32>,
+    ) -> Result<Option<NodePlace>, MakeError> {
+        let mut numbered = Vec::with_capacity(plan.pages.len());
+        for (page, used) in plan.pages {
             let (number, mut records) = match self.filling.take() {
-                Some((number, records, _)) if position == 0 => (number, records),
-                _ => (load.number()?, Vec::new()),
+                Some((number, records, _)) => (number, records),
+                None => (load.number()?, Vec::new()),
             };
             for &index in &page {
                 let slot = Slot::new(records.len()).ok_or(MakeError::Broken(
@@ -770,11 +907,11 @@ impl Bulk {
             }
             numbered.push((number, records, used));
         }
-        let placed = self.arena.get(root).placed;
+        let placed = watched.and_then(|watched| self.arena.get(watched).placed);
         // What stays held is told where the records it names went, and
-        // how much is held under it now.
-        for (page, _) in &pages {
-            for &index in page.iter().rev() {
+        // what is held under it now, before those are let go.
+        for level in kept.iter().rev() {
+            for &index in level {
                 let moved: Vec<(u32, NodePlace)> = (self.arena.get(index).held_below())
                     .filter(|&below| below != NONE)
                     .filter_map(|below| Some((below, self.arena.get(below).placed?)))

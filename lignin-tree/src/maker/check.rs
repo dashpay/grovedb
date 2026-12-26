@@ -137,9 +137,17 @@ pub struct Seen<'a> {
     pub node: Node<'a>,
     /// The node's value, wherever it lies.
     pub value: &'a [u8],
+    /// The keys of the node's children, from the children's own records:
+    /// the left one's and the right one's, each of no byte where the node
+    /// has no such child.
+    pub child_keys: [&'a [u8]; 2],
     /// The node that hosts the record's Merk and the position of the Merk
     /// under it, or `None` for a Merk that the walk was given.
     pub host: Option<(Identity, usize)>,
+    /// How many spine pages the way to the record passes, its own
+    /// counted, from the root of the Merk that the walk was given: down
+    /// the links of each Merk, and from a host to the root it hosts.
+    pub pages: u32,
 }
 
 /// What a walk counted.
@@ -162,6 +170,18 @@ struct Hosted {
     root: NodePlace,
     own_value_pages: bool,
     host: Option<(Identity, usize)>,
+    /// The page of the host's record, and how many pages the way to it
+    /// passes.
+    above: Option<(PageNumber, u32)>,
+}
+
+/// How many pages the way to a record in `page` passes, where the record
+/// above it lies in the page `above.0` on a way of `above.1` pages.
+fn pages_to(page: PageNumber, above: Option<(PageNumber, u32)>) -> u32 {
+    match above {
+        None => 1,
+        Some((before, pages)) => pages + u32::from(before != page),
+    }
 }
 
 /// Where the next value of a Merk lies in the chain of its own value
@@ -275,6 +295,7 @@ impl<'p, P: Pages> Walk<'p, P> {
             root,
             own_value_pages,
             host: None,
+            above: None,
         }];
         while let Some(merk) = waiting.pop() {
             self.one_merk(&merk, &mut waiting, seen)?;
@@ -289,32 +310,36 @@ impl<'p, P: Pages> Walk<'p, P> {
         seen: &mut dyn FnMut(&Seen<'_>),
     ) -> Result<(), CheckError> {
         self.census.merks += 1;
-        let pages = self.pages;
-        let mut path: Vec<NodePlace> = Vec::new();
-        let mut down = Some(merk.root);
+        let store = self.pages;
+        // The records from which the walk went left, each with the pages
+        // of the way to it.
+        let mut path: Vec<(NodePlace, u32)> = Vec::new();
+        let mut down = Some((merk.root, pages_to(merk.root.page(), merk.above)));
         let mut last_key: Option<Vec<u8>> = None;
         let mut chain: Option<Chain> = None;
         let mut value = Vec::new();
+        let mut child_keys = [Vec::new(), Vec::new()];
         loop {
             // Down the left links, as far as they go.
-            while let Some(place) = down {
+            while let Some((place, pages)) = down {
                 if path.len() == DEEPEST {
                     return Err(CheckError::TooDeep(place));
                 }
-                let image = pages.page(place.page())?;
+                let image = store.page(place.page())?;
                 self.spine(&image, place.page())?;
                 let spine = SpinePage::from_opened(&image).map_err(Self::fail(place.page()))?;
                 let record = (spine
                     .record(place.slot())
                     .map_err(Self::fail(place.page()))?)
                 .ok_or(CheckError::NoRecord(place))?;
-                path.push(place);
-                down = record.left_child().map_err(Self::fail(place.page()))?;
+                path.push((place, pages));
+                let left = record.left_child().map_err(Self::fail(place.page()))?;
+                down = left.map(|left| (left, pages_to(left.page(), Some((place.page(), pages)))));
             }
-            let Some(place) = path.pop() else {
+            let Some((place, pages)) = path.pop() else {
                 break;
             };
-            let image = pages.page(place.page())?;
+            let image = store.page(place.page())?;
             let spine = SpinePage::from_opened(&image).map_err(Self::fail(place.page()))?;
             let node = (spine.node(place.slot()).map_err(Self::fail(place.page()))?)
                 .ok_or(CheckError::NoRecord(place))?;
@@ -325,9 +350,13 @@ impl<'p, P: Pages> Walk<'p, P> {
                 return Err(CheckError::KeyOrder(place));
             }
             last_key = Some(node.key.to_vec());
-            for link in [&node.left, &node.right].into_iter().flatten() {
-                if self.key_len(link.child)? != usize::from(link.key_len) {
-                    return Err(CheckError::ChildKey(place));
+            for (side, link) in [&node.left, &node.right].into_iter().enumerate() {
+                child_keys[side].clear();
+                if let Some(link) = link {
+                    self.key_of(link.child, &mut child_keys[side])?;
+                    if child_keys[side].len() != usize::from(link.key_len) {
+                        return Err(CheckError::ChildKey(place));
+                    }
                 }
             }
             value.clear();
@@ -352,6 +381,7 @@ impl<'p, P: Pages> Walk<'p, P> {
                             root,
                             own_value_pages: hosted.own_value_pages,
                             host: Some((node.identity, position)),
+                            above: Some((place.page(), pages)),
                         });
                     }
                 }
@@ -362,13 +392,16 @@ impl<'p, P: Pages> Walk<'p, P> {
                 place,
                 node,
                 value: &value,
+                child_keys: [&child_keys[0], &child_keys[1]],
                 host: merk.host,
+                pages,
             });
-            down = node.right.map(|link| link.child);
+            let above = Some((place.page(), pages));
+            down = (node.right).map(|link| (link.child, pages_to(link.child.page(), above)));
         }
         // The chain ends with the Merk's last value.
         if let Some(chain) = chain {
-            let image = pages.page(chain.page)?;
+            let image = store.page(chain.page)?;
             let page = ValuePage::from_opened(&image).map_err(Self::fail(chain.page))?;
             if chain.position != page.count() || page.next().is_some() {
                 return Err(CheckError::Chain(chain.page));
@@ -377,15 +410,16 @@ impl<'p, P: Pages> Walk<'p, P> {
         Ok(())
     }
 
-    /// The length of the key of the record at `place`.
-    fn key_len(&mut self, place: NodePlace) -> Result<usize, CheckError> {
+    /// Appends the key of the record at `place` to `out`.
+    fn key_of(&mut self, place: NodePlace, out: &mut Vec<u8>) -> Result<(), CheckError> {
         let image = self.pages.page(place.page())?;
         let spine = SpinePage::from_opened(&image).map_err(Self::fail(place.page()))?;
         let record = (spine
             .record(place.slot())
             .map_err(Self::fail(place.page()))?)
         .ok_or(CheckError::NoRecord(place))?;
-        Ok(record.key().map_err(Self::fail(place.page()))?.len())
+        out.extend_from_slice(record.key().map_err(Self::fail(place.page()))?);
+        Ok(())
     }
 
     /// Reads the value of `node` from the value page `number` into `out`,

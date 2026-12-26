@@ -369,40 +369,83 @@ fn a_merk_that_was_placed_is_hosted_by_its_place() {
 
 #[test]
 fn above_its_budget_the_builder_lays_out_what_waits_and_holds_little() {
+    // A Merk of 60,000 nodes with records of one length, balanced: 21 MiB
+    // of held records in one piece.
+    let merk = plain(31, 60_000, 16, 30, Shape::Even);
+    let (whole, at, all_held) = build(&merk, BulkParams::DEFAULT);
+    assert_eq!(all_held.stretches, 0);
+    let (whole_sum, nodes, whole_longest) = paths(&whole, at.root.unwrap());
+    assert_eq!(nodes, 60_000);
+    for budget in [8 << 20, 4 << 20, 2 << 20] {
+        let (store, placed, report) = build(&merk, BulkParams { fill: 90, budget });
+        assert!(
+            all_held.held_peak > 2 * budget,
+            "held {} bytes",
+            all_held.held_peak
+        );
+        assert!(report.stretches >= 2, "{} stretches", report.stretches);
+        // What it holds at most, by its own account: the budget.
+        assert!(
+            report.held_peak <= budget,
+            "held {} bytes of {budget}",
+            report.held_peak
+        );
+        assert_eq!(held_to(&store, placed, &merk, true), store.len());
+        // A stretch can leave one page that is not full.
+        let more = report.spine_pages.saturating_sub(all_held.spine_pages);
+        assert!(
+            more <= report.stretches + 1,
+            "{more} pages more for {} stretches",
+            report.stretches
+        );
+        // The top that stays held ends where the pages of a stretch
+        // begin, and not where a page of one piece would: a way passes
+        // up to a page more, and in the mean about half a page.
+        let (sum, same, longest) = paths(&store, placed.root.unwrap());
+        assert_eq!(same, nodes);
+        let (mean, whole_mean) = (sum as f64 / nodes as f64, whole_sum as f64 / nodes as f64);
+        assert!(
+            mean < whole_mean + 0.6 && mean > whole_mean - 0.1,
+            "budget {budget}: a way of {mean} pages for {whole_mean} in one piece, {} stretches",
+            report.stretches
+        );
+        assert!(
+            longest <= whole_longest + 1,
+            "a way of {longest} pages for {whole_longest}"
+        );
+    }
+}
+
+#[test]
+fn a_grove_of_many_merks_under_a_small_budget_reads_back() {
     let mut ids = Ids::default();
     let mut rng = Rng::new(31);
     let mut merk = grove(&mut rng, &mut ids, 2, 20_000);
     while merk.count() < 20_000 {
         merk = grove(&mut rng, &mut ids, 2, 20_000);
     }
-    let budget = 1 << 20;
-    let (store, placed, report) = build(&merk, BulkParams { fill: 90, budget });
-    assert!(report.stretches > 3, "{} stretches", report.stretches);
-    // What it holds at most: the budget, a node, and a page of records
-    // for each subtree that waits.
-    assert!(
-        report.held_peak < budget + (budget >> 2),
-        "held {} bytes",
-        report.held_peak
-    );
-    assert_eq!(held_to(&store, placed, &merk, true), store.len());
-    // The same grove within a budget that holds all of it: no more pages
-    // by a tenth, and a path that is no page longer in the mean.
-    let (whole, at, all_held) = build(&merk, BulkParams::DEFAULT);
-    assert_eq!(all_held.stretches, 0);
-    assert!(
-        all_held.held_peak > 4 * budget,
-        "held {} bytes",
-        all_held.held_peak
-    );
-    assert!(report.spine_pages * 100 <= all_held.spine_pages * 101 + 100);
-    let (sum, nodes, _) = paths(&store, placed.root.unwrap());
-    let (whole_sum, whole_nodes, _) = paths(&whole, at.root.unwrap());
-    assert_eq!(nodes, whole_nodes);
-    assert!(
-        sum <= whole_sum + nodes,
-        "paths of {sum} pages for {whole_sum}"
-    );
+    let (_, _, all_held) = build(&merk, BulkParams::DEFAULT);
+    for budget in [256 << 10, 1 << 20] {
+        let (store, placed, report) = build(&merk, BulkParams { fill: 90, budget });
+        assert!(report.stretches > 3, "{} stretches", report.stretches);
+        assert!(
+            all_held.held_peak > 4 * budget,
+            "held {} bytes",
+            all_held.held_peak
+        );
+        assert!(
+            report.held_peak <= budget + (budget >> 2),
+            "held {} bytes of {budget}",
+            report.held_peak
+        );
+        assert_eq!(held_to(&store, placed, &merk, true), store.len());
+        let more = report.spine_pages.saturating_sub(all_held.spine_pages);
+        assert!(
+            more <= report.stretches + 2,
+            "{more} pages more for {} stretches",
+            report.stretches
+        );
+    }
 }
 
 #[test]
@@ -582,6 +625,40 @@ fn nodes_that_form_no_tree_are_refused_by_name() {
         ));
         assert!(matches!(bulk.finish(&mut store), Err(MakeError::Stopped)));
     }
+}
+
+#[test]
+fn nodes_out_of_the_order_of_their_keys_are_refused_by_name() {
+    let hash = [5; 32];
+    // A key that is below the one before it, and the same key again:
+    // each where the heights alone would make a tree.
+    for second in [&b"a"[..], b"m"] {
+        let (mut bulk, mut store) = (Bulk::new(BulkParams::DEFAULT), MemStore::new());
+        let merk = bulk.begin();
+        bulk.push(&mut store, merk, &leaf(1, b"m", &hash)).unwrap();
+        let above = NodeIn {
+            left: link(&hash, 0, 0),
+            ..leaf(2, second, &hash)
+        };
+        let error = bulk.push(&mut store, merk, &above).unwrap_err();
+        assert!(matches!(error, MakeError::KeyOrder), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "the nodes of a Merk were not given in the order of their keys"
+        );
+        assert!(matches!(
+            bulk.end(&mut store, merk),
+            Err(MakeError::Stopped)
+        ));
+    }
+    // Each Merk has an order of its own: a Merk that is given inside
+    // another begins below the key its host's Merk stands at.
+    let (mut bulk, mut store) = (Bulk::new(BulkParams::DEFAULT), MemStore::new());
+    let outer = bulk.begin();
+    bulk.push(&mut store, outer, &leaf(1, b"m", &hash)).unwrap();
+    let inner = bulk.begin();
+    bulk.push(&mut store, inner, &leaf(2, b"a", &hash)).unwrap();
+    bulk.end(&mut store, inner).unwrap();
 }
 
 #[test]
@@ -808,10 +885,10 @@ impl Load for Refusing {
 #[test]
 fn a_refusal_of_the_store_at_any_call_ends_the_builder() {
     let mut ids = Ids::default();
-    let merk = grove(&mut Rng::new(44), &mut ids, 1, 120);
+    let merk = grove(&mut Rng::new(44), &mut ids, 1, 400);
     let params = BulkParams {
         fill: 90,
-        budget: 24 << 10,
+        budget: 64 << 10,
     };
     // How many calls a build makes of the store: three a page, its
     // number, its place and its write.

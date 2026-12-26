@@ -28,9 +28,22 @@ pub(super) fn room(fill: u8) -> usize {
     spine::ROOM * usize::from(fill.clamp(LEAST_FILL, 100)) / 100
 }
 
-/// Lays out everything that is held under `root`, from the top: the
-/// records of each page, in the order of their slots, and the bytes that
-/// they and their slots take.
+/// What a plan lays out.
+#[derive(Debug, Default)]
+pub(super) struct Plan {
+    /// The records of each page, in the order of their slots, and the
+    /// bytes that the page's records take with their slots. Where a page
+    /// was begun before, the first is what joins it, which may be
+    /// nothing.
+    pub pages: Vec<(Vec<u32>, usize)>,
+    /// The records.
+    pub records: u64,
+    /// The sum, over the records, of the pages of the plan that the way
+    /// from a root of the plan to the record passes.
+    pub way: u64,
+}
+
+/// Lays out everything that is held under `roots`, from the top.
 ///
 /// A page takes a record, then the records that one names (its children,
 /// then the roots it hosts), then theirs, level by level, until one does
@@ -40,26 +53,28 @@ pub(super) fn room(fill: u8) -> usize {
 /// it has room for, a small Merk lies in the page of its host, and small
 /// subtrees beside each other share a page.
 ///
-/// `begun` names a page of the plan that holds records already: its
-/// position, the bytes they take with their slots, and how many they are.
-/// That page takes what fits behind them, which may be nothing.
+/// `begun` is a page that holds records already: the bytes they take with
+/// their slots, and how many they are. It takes a subtree that waits only
+/// whole. A subtree that has more than the room left begins a page of its
+/// own, so that its top lies together.
 pub(super) fn plan(
     arena: &Arena,
-    root: u32,
+    roots: &[u32],
     room: usize,
-    begun: Option<(usize, usize, usize)>,
-) -> Vec<(Vec<u32>, usize)> {
-    let mut pages = Vec::new();
-    let mut waiting = VecDeque::from([root]);
-    let mut near = VecDeque::new();
+    begun: Option<(usize, usize)>,
+) -> Plan {
+    let mut plan = Plan::default();
+    // What waits for a page: a record, and the pages on the way to the
+    // record that names it.
+    let mut waiting: VecDeque<(u32, u32)> = roots.iter().map(|&root| (root, 0)).collect();
+    let mut near: VecDeque<(u32, u32)> = VecDeque::new();
+    let mut begun = begun;
     while !waiting.is_empty() {
-        let (mut used, held) = match begun {
-            Some((position, used, held)) if position == pages.len() => (used, held),
-            _ => (0, 0),
-        };
+        let is_begun = begun.is_some();
+        let (mut used, held) = begun.take().unwrap_or((0, 0));
         let mut page = Vec::new();
         loop {
-            let (next, is_near) = match near.pop_front() {
+            let ((next, above), is_near) = match near.pop_front() {
                 Some(next) => (next, true),
                 None => match waiting.pop_front() {
                     Some(next) => (next, false),
@@ -71,21 +86,31 @@ pub(super) fn plan(
             // shorter for it.
             let size = usize::from(record.alone) + SLOT_ENTRY - if is_near { NEAR } else { 0 };
             let count = held + page.len();
-            if (used + size > room && count > 0) || count == Slot::PER_PAGE {
+            let is_full = (used + size > room && count > 0) || count == Slot::PER_PAGE;
+            let is_whole = is_near || !is_begun || used as u64 + record.weight <= room as u64;
+            if is_full || !is_whole {
                 match is_near {
-                    true => near.push_front(next),
-                    false => waiting.push_front(next),
+                    true => near.push_front((next, above)),
+                    false => waiting.push_front((next, above)),
                 }
                 break;
             }
             used += size;
             page.push(next);
-            near.extend(record.held_below().filter(|&below| below != NONE));
+            let way = above + u32::from(!is_near);
+            plan.records += 1;
+            plan.way += u64::from(way);
+            near.extend(
+                record
+                    .held_below()
+                    .filter(|&below| below != NONE)
+                    .map(|below| (below, way)),
+            );
         }
         waiting.extend(near.drain(..));
-        pages.push((page, used));
+        plan.pages.push((page, used));
     }
-    pages
+    plan
 }
 
 fn place_of(arena: &Arena, at: At) -> Option<NodePlace> {

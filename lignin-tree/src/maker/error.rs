@@ -76,6 +76,8 @@ pub enum MakeError {
     },
     /// The builder stopped at an earlier error and takes nothing more.
     Stopped,
+    /// The nodes of a Merk were not given in the order of their keys.
+    KeyOrder,
     /// The rows of a flat tree were not given in the order of their keys.
     RowOrder,
     /// The maker's own account of what it holds is not what it has to be:
@@ -98,6 +100,9 @@ impl fmt::Display for MakeError {
                 "the builder holds {open} Merks that were not ended and {loose} that nothing took"
             ),
             Self::Stopped => f.write_str("the builder stopped at an earlier error"),
+            Self::KeyOrder => {
+                f.write_str("the nodes of a Merk were not given in the order of their keys")
+            }
             Self::RowOrder => f.write_str("the rows were not given in the order of their keys"),
             Self::Broken(what) => write!(f, "a fault of the maker: {what}"),
         }

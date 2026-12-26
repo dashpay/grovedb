@@ -20,7 +20,6 @@ pub mod check;
 mod error;
 mod flat;
 mod held;
-#[cfg(any(test, feature = "mem"))]
 pub mod mem;
 mod pack;
 pub mod seam;

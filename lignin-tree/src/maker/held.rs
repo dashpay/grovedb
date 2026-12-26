@@ -109,11 +109,33 @@ pub(super) struct Held {
     pub alone: u16,
     /// The memory of the held records at and under this one.
     pub below: u64,
+    /// The bytes that the held records at and under this one take in
+    /// pages, with their slots.
+    pub weight: u64,
+    /// Whether every record at and under this one is held: none of them
+    /// names a record that has a page.
+    pub pure: bool,
     /// For the root of a small Merk whose values wait for a shared page:
     /// the index of those values.
     pub small: u32,
+    /// The memory of those values, which is held for as long as this
+    /// record waits for its page.
+    pub attached: u32,
     /// The place the record was given, once its page is planned.
     pub placed: Option<NodePlace>,
+}
+
+/// What a record takes among the held records beside its allocations: its
+/// pointer there, and its index once it is let go.
+const SLOT: usize = 16;
+
+/// The memory that an allocation of `len` bytes takes: an allocator
+/// rounds it up to 16 bytes and keeps as many for itself.
+pub(super) const fn allocated(len: usize) -> usize {
+    match len {
+        0 => 0,
+        len => len.next_multiple_of(16) + 16,
+    }
 }
 
 /// A page number that is no page of a record that is measured.
@@ -166,7 +188,10 @@ impl Held {
             kind: parts.kind,
             alone: 0,
             below: 0,
+            weight: 0,
+            pure: true,
             small: NONE,
+            attached: 0,
             placed: None,
         };
         let mut merks = Vec::new();
@@ -175,16 +200,20 @@ impl Held {
             (record.node(&|_| elsewhere, &|_| ELSEWHERE, &mut merks)).encoded_len(MEASURED)?;
         record.alone = alone as u16;
         record.below = record.memory() as u64;
+        record.weight = alone as u64 + 2;
+        record.pure = record.names_no_page();
         Ok(record)
     }
 
-    /// The memory the record takes.
+    /// The memory the record takes: itself, its bytes and the Merks it
+    /// hosts, each as an allocation of its own, and its slot among the
+    /// held records.
     pub fn memory(&self) -> usize {
         let hosted = match &self.hosting {
-            HeldHosting::Merks(merks) => std::mem::size_of_val(&**merks),
+            HeldHosting::Merks(merks) => allocated(std::mem::size_of_val(&**merks)),
             _ => 0,
         };
-        std::mem::size_of::<Self>() + self.bytes.len() + hosted
+        SLOT + allocated(std::mem::size_of::<Self>()) + allocated(self.bytes.len()) + hosted
     }
 
     /// The length of the record's key.
@@ -198,6 +227,18 @@ impl Held {
             true => self.left.as_mut(),
             false => self.right.as_mut(),
         }
+    }
+
+    /// Whether the record names no record that has a page.
+    pub fn names_no_page(&self) -> bool {
+        let hosted: &[HeldMerk] = match &self.hosting {
+            HeldHosting::Merks(merks) => merks,
+            _ => &[],
+        };
+        let links = [&self.left, &self.right].into_iter().flatten();
+        (links.map(|link| link.at))
+            .chain(hosted.iter().filter_map(|merk| merk.root))
+            .all(|at| matches!(at, At::Held(_)))
     }
 
     /// The held records that this one names: its children and the roots
@@ -310,7 +351,7 @@ impl Held {
 /// The held records, by index.
 #[derive(Debug, Default)]
 pub(super) struct Arena {
-    records: Vec<Option<Held>>,
+    records: Vec<Option<Box<Held>>>,
     free: Vec<u32>,
     memory: usize,
 }
@@ -321,11 +362,11 @@ impl Arena {
         self.memory += record.memory();
         match self.free.pop() {
             Some(index) => {
-                self.records[index as usize] = Some(record);
+                self.records[index as usize] = Some(Box::new(record));
                 index
             }
             None => {
-                self.records.push(Some(record));
+                self.records.push(Some(Box::new(record)));
                 (self.records.len() - 1) as u32
             }
         }

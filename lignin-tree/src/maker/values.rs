@@ -11,7 +11,7 @@ use lignin_format::v2::{
     Identity, PageNumber,
 };
 
-use super::{error::MakeError, seam::Load};
+use super::{error::MakeError, held::allocated, seam::Load};
 
 /// The bytes of an entry's field in the directory of its page.
 const DIRECTORY_ENTRY: usize = 2;
@@ -59,6 +59,15 @@ impl Entry {
         DIRECTORY_ENTRY + ENTRY_HEAD + self.key.len() + body
     }
 
+    /// The memory the entry takes while it waits for its page.
+    pub fn memory(&self) -> usize {
+        let body = match &self.body {
+            Body::Whole(value) => allocated(value.len()),
+            Body::Long { list, tail, .. } => allocated(list.len()) + allocated(tail.len()),
+        };
+        std::mem::size_of::<Self>() + allocated(self.key.len()) + body
+    }
+
     fn view(&self) -> Result<ValueEntry<'_>, MakeError> {
         let value = match &self.body {
             Body::Whole(value) => EntryValue::Whole(value),
@@ -85,6 +94,9 @@ impl Entry {
 /// What the pages of values counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ValueCounts {
+    /// The memory of the entries that wait for their page: not a count of
+    /// what was made, and zero once every page is.
+    pub(super) waiting: usize,
     /// Value pages of a Merk's own.
     pub own_pages: u64,
     /// The bytes their entries take, with the fields of the directories.
@@ -187,12 +199,14 @@ pub(super) fn entry<L: Load>(
             write_long(load, bytes, level, tail, counts)?
         }
     };
-    Ok(Entry {
+    let entry = Entry {
         node: super::held::NONE,
         identity,
         key: key.into(),
         body,
-    })
+    };
+    counts.waiting += entry.memory();
+    Ok(entry)
 }
 
 /// The value pages of one Merk's own, as its values come in the order of
@@ -251,6 +265,7 @@ impl OwnPages {
         let mut builder = ValueBuilder::own(number, next, self.before)?;
         for entry in &entries {
             builder.push(&entry.view()?)?;
+            counts.waiting = counts.waiting.saturating_sub(entry.memory());
         }
         let place = load.place()?;
         load.write(number, place, &builder.finish(place)?)?;
@@ -266,6 +281,7 @@ impl OwnPages {
 #[derive(Debug, Default)]
 pub(super) struct Small {
     pub entries: Vec<Entry>,
+    /// The bytes the entries take in a page.
     pub bytes: usize,
     /// The shared page, once it is chosen.
     pub page: Option<PageNumber>,
@@ -334,6 +350,7 @@ impl SharedPages {
         let mut builder = ValueBuilder::shared(number);
         for entry in &entries {
             builder.push(&entry.view()?)?;
+            counts.waiting = counts.waiting.saturating_sub(entry.memory());
         }
         let place = load.place()?;
         load.write(number, place, &builder.finish(place)?)?;
