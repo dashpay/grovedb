@@ -198,8 +198,11 @@ pub enum Fault {
     Cycle,
     /// Two entries of one value page have the same identity.
     Duplicate,
-    /// The first byte of a record or of an entry is no kind that its file
-    /// has.
+    /// The first byte of a record or of an entry is no kind that stands
+    /// in its place: a code that this version does not give, a record of
+    /// a log file of another kind than the one its place has, or a part
+    /// of a record of the journal whose kind is not that of the record's
+    /// first part.
     RecordKind,
     /// A field that holds a commit version holds none.
     NoVersion,
@@ -309,7 +312,9 @@ impl fmt::Display for Fault {
             Self::SelfLink => "a page names itself as its neighbour",
             Self::Cycle => "the links of the page lead back to a record already passed",
             Self::Duplicate => "two entries of the page have one identity",
-            Self::RecordKind => "the first byte is no kind of record or entry of the file",
+            Self::RecordKind => {
+                "the first byte is no kind that a record or an entry has in its place"
+            }
             Self::NoVersion => "a field holds no commit version",
             Self::PageSize => "the page size is not 4,096 bytes",
             Self::File => "a file has a kind, a state, a number or a length it cannot have",

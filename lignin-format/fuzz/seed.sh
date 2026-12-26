@@ -7,6 +7,8 @@ set -euo pipefail
 
 out=${1:?usage: seed.sh <dir>}
 golden="$(cd "$(dirname "$0")" && pwd)/golden/v1"
+# The pages and the files of the new store.
+golden2="$(dirname "$golden")/v2"
 
 # A control byte, given as two hex digits.
 control() { printf "\\x$1"; }
@@ -84,3 +86,39 @@ done
     piece "$golden/doc_flat_leaf"
     piece "$scratch/pending"
 } | seed wal_record doc_records
+# The new store's pages: the image, and behind it what the target looks for.
+{ control 00; cat "$golden2/spine_page"; printf 'f'; } | seed v2_spine spine_page
+{ control 00; cat "$golden2/spine_page"; printf 'zz'; } | seed v2_spine spine_page-away
+{ control 00; cat "$golden2/value_page_own"; printf '\x09\x00\x00\x00\x00'; } | seed v2_value own
+{ control 00; cat "$golden2/value_page_shared"; printf '\x05\x00\x00\x00\x00'; } |
+    seed v2_value shared
+{ control 00; cat "$golden2/long_page"; printf '\x1e\x00\x00\x00\x1f\x00\x00\x00'; } |
+    seed v2_long long_page
+{ control 00; cat "$golden2/long_index_page"; printf '\x58\x23\x00\x00\x3e\x03\x00\x00'; } |
+    seed v2_long long_index_page
+{ control 00; cat "$golden2/table_page"; printf '\x07\x00\x00\x04\x01'; } | seed v2_table table_page
+{ control 00; cat "$golden2/table_directory_page"; } | seed v2_table table_directory_page
+{ control 00; cat "$golden2/free_map_page"; } | seed v2_table free_map_page
+# A key of the leaf of records: the aux column, the prefix, the generation,
+# and the record's own key.
+{
+    control 00
+    cat "$golden2/flat_leaf"
+    printf '\x02'
+    head -c 32 /dev/zero | tr '\0' '\010'
+    printf '\x00\x00\x00\x00\x07user/bob'
+} | seed v2_flat flat_leaf
+{ control 00; cat "$golden2/flat_rows"; printf '\x12\x02\x01'; } | seed v2_flat flat_rows
+{ control 00; cat "$golden2/flat_branch"; printf '\x04'; } | seed v2_flat flat_branch
+# The new store's files: the file alone.
+{ control 00; cat "$golden2/journal"; } | seed v2_journal journal
+{ control 00; cat "$golden2/manifest"; } | seed v2_manifest manifest
+{ control 00; cat "$golden2/log"; } | seed v2_log log
+# What fuzzing found beyond the seeds above (`found/`, see the README): each
+# input as it is, beside the seeds of its target.
+found="$(dirname "$(dirname "$golden")")/found"
+for kept in "$found"/*/; do
+    target=$(basename "$kept")
+    mkdir -p "$out/$target"
+    cp "$kept"* "$out/$target/"
+done

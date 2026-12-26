@@ -18,7 +18,7 @@ It does not say which values share a page, when a Merk is given pages of its
 own, or when a page is split or joined: those are the maker's. It says what
 a reader may rely on (V4, V5).
 
-The layout is open until the store's size and its cold reads are decided.
+The layout is frozen (`v2-format.md`, section 7).
 
 The code is `lignin_format::v2::value` and `lignin_format::v2::long`.
 Section 8 maps each rule to its code and its tests.
@@ -81,7 +81,10 @@ An entry:
 ## 3. Example
 
 The shared page 22 as it lies at the place of file 1, index 22: two values
-of two Merks.
+of two Merks. It is the golden file `value_page_shared`, and the entry of a
+long value below is one of the golden file `value_page_own`;
+`the_examples_of_the_documents_are_the_golden_pages` holds both files to the
+bytes written here. The offsets in front of a line are hexadecimal.
 
 ```
 0000  12 02 16 00 00 00      kind 18, 2 entries, page 22
@@ -244,3 +247,4 @@ The faults by rule:
 | R14, R1 | `ValuePage::check` | `no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form`, `random_entries_never_panic_and_what_reads_writes_back`; the fuzz targets `v2_value` and `v2_long` |
 | W5, W6 | `ValueBuilder` | `the_builder_keeps_the_order_and_says_when_the_page_is_full` |
 | P3, P4 | `ValuePage::{open, from_opened}` | `a_page_is_refused_at_another_place_under_another_number_or_as_another_kind`, `an_image_that_was_opened_is_taken_again_without_its_checksum` |
+| The golden files `value_page_own`, `value_page_shared`, `long_page` and `long_index_page`; the example of section 3 | `ValueBuilder`, `long_page`, `long_index_page` | `lignin-format/tests/v2_golden_files.rs`: `the_writers_write_the_golden_files`, `the_value_pages_read_to_their_contents`, `the_pages_of_a_long_value_read_to_their_contents`, `the_examples_of_the_documents_are_the_golden_pages` |

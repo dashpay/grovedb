@@ -66,7 +66,9 @@ offset  size  field
 - **H1. The checks run in this order:** length, magic, checksum, format
   version, kind, sequence.
 - **H2. A file of today's store is refused by name,** before its kind is
-  looked at: its format version is 1. Any other version is unknown.
+  looked at: its format version is 1. Any other version is unknown, and is
+  refused by its number before the kind is looked at too: a later version
+  may have kinds of file that this one has not (`v2-format.md`, section 7).
 - **H3. A sequence is one its kind has.** A file id is a number from 1 that
   is not the reserved one of `format.md`.
 - **H4. The first 4,096 bytes of a page file are its header and no page.**
@@ -188,7 +190,10 @@ A write-back record of one part, as its payload:
   one byte of the body.
 - **J2. A record counts only when all its parts are there.** A journal ends
   where the first record begins that is not whole or not valid; what lies
-  behind is no part of the journal.
+  behind is no part of the journal. One case is kept apart: a record of a
+  kind that this version does not give (`v2-format.md`, Z4). The frame
+  that holds its kind passed its checksum, so a writer wrote that kind, and
+  a reader that does not know it refuses the file and drops nothing.
 - **J3. Each list ascends by its first field, and holds none of them
   twice:** the pages by their numbers, the places by file and index, the
   adopted pages by their numbers, the moved nodes by their identities. So a
@@ -298,9 +303,14 @@ of a kind the reader asks for.
 A scan of a journal file reads its header and gives the records in order,
 each with the offset it begins at, after all its parts were read and its
 body held to J3 to J6. A record of one part is read where it lies, and
-reading it allocates nothing; one of several parts is joined first. The scan ends at the first record that is
-not whole or not valid, and says how long the valid part of the file is
-and why it ended.
+reading it allocates nothing; one of several parts is joined first. The scan
+ends at the first record that is not whole or not valid, and says how long
+the valid part of the file is and why it ended: with `Frame` at a frame
+that is cut or damaged, which is what a crash leaves, and with `Body` where
+the fault lies in frames whose checksums hold. Of the frames of the record
+behind those the scan says nothing: it has not read them. A record of a kind
+that this version does not give ends the scan with `RecordKind` (J2), and
+so does a part whose kind is not that of its record's first part (J1).
 
 The writers of the three records are given the record's fields and lists
 and append its parts. A list that does not ascend is refused, and nothing
@@ -357,3 +367,5 @@ The pages of the free map are read and written as `v2-format.md` says
 | Section 5, U1 to U3 | `free::{FreeMapPage, FreeMapBuilder, first_index, FREE_MAP_PLACES}` | `the_bytes_of_a_small_free_map_page`, `a_page_says_which_of_its_places_are_free`, `a_page_is_refused_where_it_is_not_itself`, `the_builder_refuses_a_place_that_is_not_the_pages` |
 | R1 | the readers | the fuzz targets `v2_journal`, `v2_manifest` and `v2_table`; `no_bytes_make_the_reader_panic`, `no_body_makes_the_reader_panic`; `every_target_takes_the_files_and_what_is_made_of_them` |
 | R2 | `FreeMapPage`, `journal::scan` over records of one part | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |
+| A code that is not given (`v2-format.md`, Z4) | `FileHeader::decode`, `journal::scan`, `Record::decode`, `Manifest::decode` | `lignin-format/tests/v2_later_version.rs`: `a_file_of_a_format_version_that_is_not_given_is_refused_by_name`, `a_file_of_a_kind_that_is_not_given_is_refused_by_name`, `a_record_of_the_journal_of_a_kind_that_is_not_given_is_refused_by_name`, `the_manifest_changes_only_with_the_format_version` |
+| The golden files | the writers of section 6 | `lignin-format/tests/v2_golden_files.rs`: `the_writers_write_the_golden_files`, `the_files_read_to_their_contents`, `the_page_of_the_free_map_reads_to_its_contents`, `the_checksums_of_a_file_are_the_reference_crc32c_of_its_header_and_its_frames` |

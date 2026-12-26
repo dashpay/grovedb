@@ -54,6 +54,10 @@ place: the page number is not in use, or the table page does not exist.
 
 The table page 0 as it lies at the place of file 2, index 1. It holds the
 places of the pages 1, 3 and 7; the numbers 2, 4, 5 and 6 are not in use.
+It and the directory page below are the golden files `table_page` and
+`table_directory_page`, and
+`the_examples_of_the_documents_are_the_golden_pages` holds both files to the
+bytes written here. The offsets in front of a line are hexadecimal.
 
 ```
 0000  17 00 07 00 00 00 00 00    kind 23, 7 places, index 0
@@ -64,7 +68,7 @@ places of the pages 1, 3 and 7; the numbers 2, 4, 5 and 6 are not in use.
                                  pages 4, 5 and 6: no place
 0020  07 00 00 04                page 7: file 1, index 7
 0024  zeros up to 4092
-4092  a1 46 2f d5                checksum
+0ffc  a1 46 2f d5                checksum, at 4092
 ```
 
 The directory page 0, at the place of file 2, index 2, names that table
@@ -74,7 +78,7 @@ page:
 0000  18 00 01 00 00 00 00 00    kind 24, 1 place, index 0
 0008  01 00 00 08                table page 0: file 2, index 1
 000c  zeros up to 4092
-4092  88 74 81 6d                checksum
+0ffc  88 74 81 6d                checksum, at 4092
 ```
 
 ## 4. Where a place stands
@@ -140,3 +144,4 @@ will lie at.
 | T1 to T3 | `TablePage::{from_opened, place, check}` | `the_builder_refuses_what_is_no_table_page`, `no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form` |
 | T4, P3 | `TablePage::open`, `TableDirectoryPage::open` | `a_table_page_is_refused_where_it_is_not_itself`, `an_image_that_was_opened_is_taken_again_without_its_checksum` |
 | R1 | the readers | the fuzz target `v2_table` |
+| The golden files `table_page` and `table_directory_page`, which are the example of section 3 | `table_page`, `table_directory_page` | `lignin-format/tests/v2_golden_files.rs`: `the_writers_write_the_golden_files`, `the_pages_of_the_table_read_to_their_contents`, `the_examples_of_the_documents_are_the_golden_pages` |

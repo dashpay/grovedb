@@ -322,7 +322,11 @@ One part of 176 bytes of entries; the frame's eight bytes stand before it.
   one entry.
 - **G3. A group counts whole or not at all.** A log ends where the first
   group begins that is not whole or not valid; what lies behind is no part
-  of the log.
+  of the log. One case is kept apart: a group that holds an entry, or is a
+  record, of a kind that this version does not give (`v2-format.md`, Z4).
+  The frame that holds the kind passed its checksum, so a writer wrote that
+  kind, and a reader that does not know it refuses the file and drops no
+  commit.
 - **G4. The counter is the first entry of a group and stands nowhere
   else.**
 - **G5. A record, a change and a removed entry stand behind a Merk entry of
@@ -377,7 +381,18 @@ groups in order, each with the offset it begins at. A group is given after
 all its parts were read and held to G1 to G12, so its entries are read
 without a second check of their checksums. The scan ends at the first group
 that is not whole or not valid, and says how long the valid part of the
-file is and, where the file goes on behind it, why the scan ended.
+file is and, where the file goes on behind it, why the scan ended: with
+`Frame` at a frame that is cut or damaged, which is what a crash leaves,
+and with `Body` where the fault lies in frames whose checksums hold. Of the
+parts of the group behind those the scan says nothing: it has not read
+them. An entry of a kind that this version does not give ends the scan
+with `RecordKind` (G3), and so does a record behind the start record that
+is no part of a group.
+
+The first record of a file is read as the start record, under the limit of
+its 17 bytes of payload. A longer frame there is refused as a frame, before
+its first byte is read; one that fits and does not begin with 1 is
+`RecordKind`.
 
 A reader never panics, copies nothing and allocates nothing (R1, R2): an
 entry it gives is the bytes of the file.
@@ -397,7 +412,7 @@ header as `v2-files.md` has it.
 | `Order`, `Empty`, `TooMany`, `Reserved` | G2 |
 | `EntryOrder` | G4, G5, G6 |
 | `ValueLength` | G6: a group ends inside a value; a stated value with more bytes than its length; G8: a value that goes on and is kept |
-| `RecordKind` | the first byte of an entry, or of a record of the file, is no kind |
+| `RecordKind` | the first byte of an entry is no kind of entry; a record behind the start record does not begin with 4; the first record, in a frame of at most 17 bytes of payload, does not begin with 1 |
 | `Reserved`, `Varint`, `Features`, `Empty` | G7 |
 | `ValueHash` | G8 |
 | `KeyLength`, `Features` | G9 |
@@ -423,3 +438,5 @@ header as `v2-files.md` has it.
 | G7 to G12 | `Entry::write`, the reader of an entry | `an_entry_that_is_not_in_its_form_is_refused_by_name`, `the_writer_refuses_what_is_no_group`, `what_is_read_is_written_in_one_form` |
 | R1 | the readers | the fuzz target `v2_log`; `no_bytes_make_the_reader_panic`; `every_target_takes_the_files_and_what_is_made_of_them` |
 | R2 | `log::scan`, `Group::entries` | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |
+| A code that is not given (`v2-format.md`, Z4) | `log::scan`, the reader of an entry | `lignin-format/tests/v2_later_version.rs`: `an_entry_of_the_log_of_a_kind_that_is_not_given_is_refused_by_name`, `a_record_of_a_log_file_of_a_kind_that_is_not_given_is_refused_by_name` |
+| The golden file `log` | `log::write_file_start`, `GroupWriter` | `lignin-format/tests/v2_golden_files.rs`: `the_writers_write_the_golden_files`, `the_files_read_to_their_contents` |

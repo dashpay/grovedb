@@ -288,7 +288,7 @@ there is to say of it.
 | 0 | no element hosts the Merk: what a host would say of it is here |
 | 1 | the Merk has a root |
 | 2 | the Merk holds a record that no node links |
-| 3 | every value of the Merk lies in value pages of the Merk's own |
+| 3 | every value of the Merk lies in value pages of the Merk's own: the flag that a host's record has for its Merk (`v2-spine-page.md`, 2.5), which says what a writer keeps |
 
 - **E1. The bits 1 and 3 are zero where bit 0 is.** Whether a Merk that an
   element hosts has a root, and where its values lie, is said by the host's
@@ -421,3 +421,4 @@ log.
 | The rows in a leaf | `check_row` over `FlatLeaf::entries` | `the_rows_lie_in_a_leaf_in_the_order_of_their_keys` |
 | R1 | the readers | the fuzz target `v2_flat`; `random_rows_round_trip_and_random_bytes_never_panic`; `every_target_takes_the_pages_and_what_is_made_of_them` |
 | R2 | `FlatLeaf`, `FlatBranch`, the readers of `rows` | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |
+| The golden files `flat_leaf`, `flat_rows` and `flat_branch` | `FlatLeafBuilder`, `FlatBranchBuilder`, the writers of the rows | `lignin-format/tests/v2_golden_files.rs`: `the_writers_write_the_golden_files`, `the_flat_pages_read_to_their_contents` |

@@ -1,8 +1,10 @@
 # LigninDB on-disk format of the new store: numbers, pages and checksums
 
-**The layout of format version 2 is not final.** No store is to be kept in
-it, and its golden files follow with the freeze. That holds for every
-document of the table below.
+**Format version 2 is frozen.** Under its format version and its kind code,
+a byte of these formats never changes again. A change comes as another
+format version or as a kind code that is not given yet, and a build that
+does not know a code refuses it by name (section 7). The golden files hold
+that. It holds for every document of the table below.
 
 This is the first of the documents of the formats of the new store, which
 the section "The redesign" of the LigninDB plan
@@ -15,6 +17,7 @@ defines what the pages share:
 - how the records of a page lie in it (section 4)
 - what reading a page checks, and what it leaves to a whole check (section 5)
 - the errors (section 6)
+- what the freeze fixes, and the room a later version has (section 7)
 
 The pages themselves, and the files that are no pages, are in documents of
 their own:
@@ -40,12 +43,8 @@ and C2. No page of one store is a page of the other (N4).
 
 The code is `lignin_format::v2`: the numbers in `ids`, the page in `page`,
 the errors in `error`. It encodes, checks and reads bytes, and knows no file
-of a file system, no pool of pages, no transaction and no Merk. Section 7
+of a file system, no pool of pages, no transaction and no Merk. Section 8
 maps each rule to its code and its tests.
-
-The layouts of the spine page, the value pages and the pages of a long value
-are open until the store's size and its cold reads are decided. Their
-constants are named in the code so that a decision moves one of them.
 
 ## 1. Terms
 
@@ -218,7 +217,102 @@ The errors of a file's header and of its frames are in `v2-files.md`.
 A `Fault` names the rule that was broken. Each page's document names the
 faults of its rules.
 
-## 7. Code and tests
+## 7. The freeze, and a later version
+
+Format version 2 is frozen: it is the format a store is kept in. The rules
+below say what that fixes and where a later version of the format finds its
+room. No byte is spent on that room. It is the codes that this version does
+not give.
+
+- **Z1. Under its format version and its kind code a byte never changes.**
+  The format version in a file's header, and the kind code in front of a
+  page, a record or an entry, fix every byte behind them and what each
+  means. A byte or a bit that is reserved stays zero, and a value that a
+  field does not have stays refused.
+- **Z2. A change comes as another format version or as a code that is not
+  given.** A later version may add a kind of file, of page, of record of the
+  journal and of entry of the log, and a column of the flat tree, each under
+  a code of the table below that this version does not give. What it changes
+  of a kind that exists it writes under a new code beside the old one, or in
+  a file whose header has the later format version.
+- **Z3. A code once given is never given another meaning,** also after its
+  kind has gone out of use. So a build of any later version reads a page, a
+  record or an entry of a code of this version as this version wrote it,
+  whichever store it lies in.
+- **Z4. A build that does not know a code refuses it by name, and does not
+  guess.** It does not skip what stands under the code, does not read it as
+  a kind it knows, and does not take it for the torn end of a file. For each
+  place a code lies, the table names the error. `RecordKind` is given for a
+  kind byte and for nothing else: for a code that is not given, and for a
+  code that is given where another stands (below). `Column` is also the
+  fault of other rules of the rows (`v2-flat-page.md`, sections 7 and 8).
+- **Z5. A store says in its manifest what it holds.** The format version in
+  the header of the manifest is the store's. A later version that writes
+  into a store what this version does not know writes that manifest with the
+  later format version first. A build of this version then refuses the
+  store when it opens it, by the manifest's header, before it has read a
+  page or written a byte. Z4 is what it falls back on at every other read.
+
+| Code | Where it lies | Given in version 2 | A code that is not given |
+| --- | --- | --- | --- |
+| format version | bytes 10 and 11 of every file's header | 2; 1 is the store before | `UnknownVersion`, read before the file's kind; for 1 `OldStore` |
+| file kind | bytes 8 and 9 of the header | 1, 2, 6, 7 (`v2-files.md`, section 2) | `UnknownFileKind` |
+| page kind | the first byte of a page | 16 to 25 (P2); 1 to 3 are the store before | `UnknownPageKind`; for 1 to 3 `OldPageKind` |
+| record of a log file behind its start record | the first byte of a frame's payload | 4, a part of a group | `Body(RecordKind)` |
+| entry of the log | the first byte of an entry | 16 to 28 (`v2-log.md`, section 4) | `Body(RecordKind)` |
+| record of the journal | the first byte of each part's payload | 1 to 3 (`v2-files.md`, section 3) | `Body(RecordKind)` |
+| column of the flat tree | the first byte of a row's key | 1 to 4 and 16 to 19 (`v2-flat-page.md`, section 7) | the fault `Column` |
+
+**The manifest has no code of its own.** Its layout is that of its file's
+format version. Under version 2 its one record has no room for a field
+more: a byte behind its last list is refused (`Trailing`), and so is a file
+of a kind or in a state that this version does not give (`File`). A later
+layout of the manifest is a later format version, and Z5 makes that the
+first thing an older build reads of the store.
+
+**The start record of a log file changes only with the format version
+too.** It is the first record of every log file: kind 1, in a frame whose
+payload is 17 bytes. The first record is read under that limit. A first
+record that is longer, as a part of a group is, is refused as a frame
+(`Frame`: too long) before its first byte is read, and one that fits and
+begins with another byte than 1 is `Body(RecordKind)`. A later layout of
+the start record is a later format version, in the header of the log file.
+
+**In a file of records, a kind that is not known is no torn end.** A scan of
+a log file or of a journal file ends at the first record it does not take
+and says why (`v2-log.md`, section 8; `v2-files.md`, section 6).
+
+- Where a frame is cut, or its checksum does not hold, the scan ends with
+  `Frame`. That is what a crash leaves at the end of a file.
+- Where the scan reads, in a frame whose checksum holds, a kind byte that
+  this version does not have in that place, it ends with
+  `Body(RecordKind)`, and stands at the first byte of the record or the
+  group that the frame is a part of.
+
+The checksum says that the frame with the kind byte was written as it is
+read. Of the frames behind it, of the same record or group, the scan says
+nothing: it has not read them, and they may be missing. A store may take the
+first for the end of the file. It never takes the second for it: a writer
+wrote there what this build does not read, so the store refuses the file
+and cuts nothing.
+
+`RecordKind` is also given for a code of this version that stands where
+another does: for a record behind the start record of a log file that is no
+part of a group, the start record among them, and for a part of a record of
+the journal whose kind is not that of the record's first part (J1). A store
+refuses the file for these as well.
+
+**The golden files** are `lignin-format/fuzz/golden/v2`: a page of each
+kind, a journal, a manifest and a log, written once from fixed contents.
+Each is a page or a file by itself. Together they are no store: a place, an
+identity or a flag in one of them is not held to what another holds.
+`lignin-format/tests/v2_golden_files.rs` holds every one of them to the
+bytes that the writers write today and to its contents as the readers read
+it, and never writes a file again that is there. That is how Z1 is held: a
+change of a byte under a code of this version fails that test. A later
+version adds the files of what it adds beside them.
+
+## 8. Code and tests
 
 | Rule | Code | Tests |
 | --- | --- | --- |
@@ -232,3 +326,11 @@ faults of its rules.
 | R1 | every reader | the fuzz targets `v2_spine`, `v2_value`, `v2_long`, `v2_table`, `v2_flat`, `v2_journal`, `v2_manifest`, `v2_log`; `every_target_takes_the_pages_and_what_is_made_of_them`, `every_target_takes_the_files_and_what_is_made_of_them` |
 | R2 | every reader | `lignin-format/tests/v2_alloc.rs`, under a counting allocator |
 | R4, R5 | each page's `check` | the fuzz targets; `no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form` |
+| Z1 | the writers of every page and file | `lignin-format/tests/v2_golden_files.rs`: `the_writers_write_the_golden_files`, which writes no file that is there; `every_stored_checksum_is_the_reference_crc32c_of_the_place_and_the_page`, `the_checksums_of_a_file_are_the_reference_crc32c_of_its_header_and_its_frames`, and a test of each file's contents; `the_examples_of_the_documents_are_the_golden_pages` |
+| Z2 to Z4, the format version | `file::FileHeader::decode` | `lignin-format/tests/v2_later_version.rs`: `a_file_of_a_format_version_that_is_not_given_is_refused_by_name` |
+| Z2 to Z4, a kind of file | `file::FileKind::from_code` | `a_file_of_a_kind_that_is_not_given_is_refused_by_name` |
+| Z2 to Z4, a kind of page | `page::PageKind::from_code`, `page::kind_at`, each page's `open` | `a_page_of_a_kind_that_is_not_given_is_refused_by_name`; `a_kind_has_one_code_and_no_code_of_the_store_before` |
+| Z2 to Z4, the log | `log::scan`, the reader of an entry | `an_entry_of_the_log_of_a_kind_that_is_not_given_is_refused_by_name`, `a_record_of_a_log_file_of_a_kind_that_is_not_given_is_refused_by_name` |
+| Z2 to Z4, the journal | `journal::scan`, `journal::Record::decode` | `a_record_of_the_journal_of_a_kind_that_is_not_given_is_refused_by_name` |
+| Z2 to Z4, a column | `rows::Row::of`, `rows::check_row` | `a_row_of_a_column_that_is_not_given_is_refused_by_name` |
+| Z5, the manifest | `manifest::Manifest::decode` | `the_manifest_changes_only_with_the_format_version` |
