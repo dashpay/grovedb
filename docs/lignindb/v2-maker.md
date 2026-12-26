@@ -253,8 +253,8 @@ it the pages of the next epoch: each page that changes, once.
 
 ```
 lay_out(pages, flat_root, group) -> Layout      reads, decides, takes nothing
-Layout::write(places)            -> Made        takes numbers and places, makes the images
-Made::name_top(pages)                           names the top of the spine
+Layout::write(places)            -> Written     takes numbers and places, makes the images
+Written::name_top(pages)         -> Made        names the top of the spine
 Made::back()                     -> WriteBack   what the store carries out
 ```
 
@@ -267,17 +267,29 @@ Made::back()                     -> WriteBack   what the store carries out
   with the generation of its Merk, the place of its record in the epoch
   below or that it has none, and what became of it (a whole record, other
   hashes, or that it is removed); the roots of the Merks that no record
-  hosts; and the flat rows that changed. The rules of a group are G1 to G7
+  hosts; and the flat rows that changed. The rules of a group are G1 to G8
   in `maker::group`.
-- **M38. A group that breaks a rule is refused by the rule's name**
-  (`GroupFault`), by `lay_out`, which takes no number and no place.
-- **M39. A Merk that no record hosts has its root named by the group.**
-  There are three kinds: the root Merk, a Merk that no element hosts, and
-  a subtree that was dropped, which stays a tree like any other until its
-  nodes are removed. An entry that is reached from no root, through the
-  links and the hosted roots of entries, is a fault, except one that says
-  "removed". A root that the group does not name stays where it lies
-  (M43).
+- **M38. A group that breaks a rule where the maker sees it is refused by
+  the rule's name** (`GroupFault`), by `lay_out`, which takes no number
+  and no place. The maker sees a breach in what it is given and in the
+  pages it reads to lay the group out. It reads no page to look for one.
+  `maker::group` lists what it sees and what it takes as it is given:
+  that a node stated as new has no record, what is said of a node with
+  no entry whose page is not read, and the Merk of a removed node that
+  was the root of a Merk no record hosted, among them. What the maker
+  makes of a group that breaks a rule where it does not see it need not
+  be a store. Whoever makes groups holds them to the rules.
+- **M39. A Merk that no record hosts has its root named by the group**
+  where the group changed a node of it or its root, **and the root Merk
+  by every group** (G8). There are three kinds: the root Merk, a Merk
+  that no element hosts, and a subtree that was dropped, which stays a
+  tree like any other until its nodes are removed. An entry that is
+  reached from no root, through the links and the hosted roots of
+  entries, is a fault, except one that says "removed". A root that the
+  group does not name stays where it lies (M43). A Merk that ended, one
+  that has no node and that nothing names after the group, is named as a
+  root with no node and no row where a node it lost had its value
+  outside its record (G5): the page of that value is found by its Merk.
 
 ### 9.2 The spine
 
@@ -290,14 +302,17 @@ Made::back()                     -> WriteBack   what the store carries out
   no record hosts into a new page. A record that comes into a page takes
   the lowest free slot.
 - **M41. A page that holds too much gives a subtree away.** The subtrees
-  of the page that may leave (M43) are tried from the smallest: the first
-  that makes the room and that a page near it takes goes to the fullest
-  such page. Where none does, the subtree that is nearest to half of what
-  the page holds goes to a new page.
+  of the page that may leave (M43) are tried from the smallest, each
+  counted by what its records take in the page they lie in: the first
+  that is no less than what the page holds too much, and that a page
+  near it takes by that count, goes to the fullest such page. Where none
+  does, the subtree that is nearest to half of what the page holds goes
+  to a new page. The page is looked at again while it holds too much.
 - **M42. A page that lost a record and is under half goes into the fullest
-  page near it** that takes all of it and is then no more than nineteen
-  twentieths full, where every record of the page that no record of the
-  page names may leave (M43).
+  page near it** that takes all of it, by what its records take where
+  they lie, and is then no more than nineteen twentieths full, where
+  every record of the page that no record of the page names may leave
+  (M43).
 - **Near** a subtree are: the page of the record that names its top, the
   pages of the records that the subtree's own records name, and the pages
   that hold what the records of that first page name. The maker reads the
@@ -307,8 +322,8 @@ Made::back()                     -> WriteBack   what the store carries out
   record that names its top is in memory and lies in the same page, or
   that record or the top itself is one the group changed. So what names
   a record that moves is written with it: the record above it, or for a
-  root its row (M59) and the answer to the group (M62). A root that the
-  group does not name never moves.
+  root its row, which a root that has a node states (M59), and the answer
+  to the group (M62). A root that the group does not name never moves.
 - **M44. So no spine page is made for nothing but a subtree that moved
   from under a record of it,** and the spine pages that are made are no
   more than the pages that held a record of an entry, the subtrees that
@@ -327,33 +342,41 @@ whether it has pages of its own. So the maker finds the value pages of a
 Merk from its records, each of which names the page of its value.
 
 - **M46. A Merk of at most 64 nodes is read whole when a value of it needs
-  a place.** Of a larger Merk the maker reads the nearest node on each
-  side of the value's key that is not itself waiting for a place.
-- **M47. A value goes into the page of its Merk's own that holds the
-  nearest key below it,** and where no value below it lies in such a
-  page, into the one that holds the nearest above. The keys of the pages
+  a place.** A Merk is known to be larger when more of its records than
+  that are read. The place of a value of a larger Merk is decided by two
+  nodes: on each side of the value's key the nearest that is not itself
+  waiting for a place, found from the root by the key.
+- **M47. A value goes into a page of its Merk's own.** Of a Merk that is
+  read whole it is the page that holds the nearest key below the
+  value's, and where no value below it lies in such a page, the one that
+  holds the nearest above. Of a larger Merk the two nodes of M46 are
+  asked: the page of the one below where it is a page of the Merk's own,
+  else that of the one above where that is one. The keys of the pages
   stay in their order (the value page's V4).
 - **M48. A page of a Merk's own that holds too much shares with the pages
   around it.** The pages from it to the nearest page, among the two
-  before it and the two behind it, with which they would all keep 256
-  bytes each to spare share out what they hold; of two such runs of
-  pages that are as long, the one that holds less. Where there is none,
-  the three pages around it that hold the least become four, the new one
-  in the middle. The entries are shared out to about the same fill, in
-  their order, and none is cut.
-- **M49. A page of a Merk's own that lost a value joins the pages around
-  it where they then hold little:** the three pages around it that hold
-  the least become two where the two then fill no more than nine tenths.
-  **A page that lost its last value leaves its Merk's pages, and the page
-  before it is written again** with the next page it then has (V4). The
-  page before is found by the hint (V5): the page the hint names, and up
-  to three pages on from it, each held to naming this page as its next.
-  Where that does not lead back, the page before is the one that holds
-  the nearest value below, found through the records of the Merk, and the
-  pages on from it.
-- **M50. A value that takes the place of one in a page of its Merk's own
-  lies where that one lay.** The page then shares as M48 has it where it
-  holds too much, and as M49 has it only where it holds less than before.
+  before it and the two behind it, share out what they hold where they
+  together keep 256 bytes to spare for each of them and their entries
+  fit so; of two such runs of pages that are as long, the one that holds
+  less. Where there is none, the pages around it that hold the least, up
+  to three, become one more, the new one in the middle, or as many more
+  as their entries need in their order. The entries are shared out to
+  about the same fill, in their order, and none is cut.
+- **M49. Pages of a Merk's own become one fewer around a page that lost
+  a value, where they then hold little:** the pages around it that hold
+  the least, up to three, where their entries fit so and fill no more
+  than nine tenths of those pages together. **A page that lost its last
+  value leaves its Merk's pages, and the page before it, where there is
+  one, is written again** with the next page it then has (V4). The page
+  before is found by the hint (V5): the page the hint names, and up to
+  three pages on from it, each held to naming this page as its next.
+  Where that does not lead back, the page before is found through the
+  records of the Merk: the page of the Merk's own that holds the nearest
+  value below, and the pages on from it.
+- **M50. A value that takes the place of the value of the same node in a
+  page of its Merk's own lies where that one lay.** The page then shares
+  as M48 has it where it holds too much, and as M49 has it only where it
+  holds less than before.
 - **M51. The values of a Merk that is read whole and has no page of its
   own lie together in one shared page** while their entries are less than
   half the room of a page of a Merk's own (2,039 bytes) and the page has
@@ -362,35 +385,45 @@ Merk from its records, each of which names the page of its value.
   takes them. Otherwise they go together to the first shared page with
   room for all of them among those that the records in the spine page of
   the Merk's root name, then those in the page of its host, of which the
-  maker reads at most eight value pages, and to a new shared page where
-  there is none. A value of a larger Merk whose two neighbours lie in no
-  page of the Merk's own goes alone into a shared page: the one it lay
-  in, a neighbour's, one found as above, or a new one.
+  first eight value pages that those records name are asked, and to a
+  new shared page where there is none. All this is done when a value
+  comes to such a Merk: values that it has in several shared pages stay
+  there until one does. A value of a larger Merk whose two neighbours
+  lie in no page of the Merk's own goes alone into a shared page: the
+  one it lay in, a neighbour's, one found as above, or a new one.
 - **M52. Whenever an entry goes to another page, the record of its node
   is written again,** so a record always names the page of its value. The
-  record is found by its key from the root of its Merk.
+  record is the one at hand, or it is found by its key from the root of
+  its Merk.
 - **M53. A value that is longer than a value page's entry is a long
   value** (M16). Its pages are images of the write-back. The pages of one
   that is replaced or removed are given up, the index pages that list
   them too.
-- **M54. A shared page that lost its last value is given up.**
+- **M54. A shared page that holds no value after the group is given
+  up.**
 - **M55. Whether every value of a Merk lies in pages of its own is said
   anew** (bit 3 of the hosted Merk's flags, and `RootMade` for a Merk
-  that no record hosts). It stays set while no value that the group
-  stated lies in its record or in a shared page, and no value page is
-  read for it. Where it is clear and a value of the Merk came into a
-  value page or left one, a Merk of at most 64 nodes is asked anew: it is
-  set where the Merk has a node, no node has its value in its record, and
-  every value page that its records name is one of its own (M18). Of a
-  larger Merk it is not set anew. A flag that is clear costs a range its
-  shorter way and no more.
+  that no record hosts). **It is clear of a Merk with no node.** What
+  was said of a Merk before the group is what its root stated, or what
+  its host's record said at the same position of a Merk of the same
+  generation, and is clear otherwise. It stays set while the Merk has a
+  node and no value that the group stated lies in its record or in a
+  shared page, and no value page is read for it. Where it is clear and a
+  value of the Merk came into a value page or left one, a Merk of at
+  most 64 nodes is asked anew: it is set where the Merk has a node, no
+  node has its value in its record, and every value page that its
+  records name is one of its own (M18). Of a larger Merk it is not set
+  anew. A flag that is clear costs a range its shorter way and no more.
 
-On a Merk whose every value lies outside its record, M46 to M51 are the
-rules that the layouts were measured with: the nearest key below is then
-always in a page of the Merk's own, or the Merk has none. A Merk of more
-than 64 nodes that mixes values in its records with longer ones may have
-values in shared pages beside its own pages, and where its hint fails the
-page before one of its pages is found by reading its keys back to the
+M46 to M51 are the rules that the layouts were measured with. On a Merk
+whose every value lies outside its record and that got its first values
+while it had at most 64 nodes, the nearest key below is then always in a
+page of the Merk's own, or the Merk has none. Shared pages can stay
+beside a Merk's own pages, or in their stead: of a Merk of more than 64
+nodes that mixes values in its records with longer ones, and of a Merk
+whose values came only when it had more than 64 nodes, which this maker
+gives no page of its own. Where the hint of such a Merk's page fails,
+the page before it is found by reading the Merk's keys back to the
 nearest value in a page of its own.
 
 ### 9.4 The flat tree
@@ -398,25 +431,33 @@ nearest value in a page of its own.
 - **M56. Each row that the group changed is put into the leaf that its key
   leads to, or taken out of it.** A row that is put with the bytes it has
   changes no page; a row whose value is a long value is made again.
-- **M57. A page that holds too much becomes two that are as full as each
-  other,** and three where an entry leaves one of the two too full. The
-  branch above is told what divides them: for leaves the shortest key that
-  does. A root that is shared out gets a branch above it.
+- **M57. A page that holds too much becomes two, divided where the
+  fuller of the two is least full,** and three where two do not hold it.
+  The branch above is told what divides them: for leaves the shortest key
+  that does. A root that is shared out gets a branch above it.
 - **M58. A page that lost an entry and is under half takes in the page
   behind it under the same branch,** or goes into the one before it where
   it is the branch's last, if the two then fill no more than nine tenths.
   A leaf with no row and a branch with no separator always do, and two
-  branches that one page does not hold share out what they have. A root
-  that is a branch with one child gives way to the child. A tree with no
-  row has no page.
+  branches that one page does not hold share out what they have: the
+  branch above them then has another key between them, and is held to
+  its room as M57 has it. A root that is a branch with one child gives
+  way to the child. A root that is a leaf and loses its last row is
+  given up, and the tree has no page until a row comes: within a group
+  that is at the latest the row of the root Merk (M59), so the tree that
+  a group leaves has a page.
 - **M59. The row that names a root is the maker's to write.** A root of
   the group states the key of its row and what the row holds beside the
-  root. The maker puts the row with the place that the root's record has
-  after the group, and with what M55 says of the Merk: an entry among the
-  namespaces for the root Merk and for a Merk that no element hosts, a
-  drop record for a subtree that was dropped. Where the root's record
-  stays where it lay and nothing else of the row changes, no flat page is
-  made for it.
+  root: a root that has a node states them, and the root Merk's always.
+  The key is that of an entry among the namespaces for the root Merk and
+  for a Merk that no element hosts, and of a drop record for a subtree
+  that was dropped, each of the Merk's generation. The maker puts the
+  row with the place that the root's record has after the group, and
+  with what M55 says of the Merk. Where nothing of the row changes, no
+  flat page is made for it. No row that the group gives among its rows
+  with a value names a root. Of a Merk that ended (M39) the maker writes
+  no row: the group removes the row that named it, where one did, among
+  its rows.
 
 ### 9.5 What the store is handed
 
@@ -426,19 +467,24 @@ nearest value in a page of its own.
   pages and the pages of long values, in that order. A page that holds
   nothing any more has its number given up.
 - **M61. The write-back names the root of the flat tree, and
-  `Made::name_top` the pages of the top of the spine** (M36), from the
-  root of the root Merk through the images that were made and the pages
-  that stay.
+  `Written::name_top` the pages of the top of the spine** (M36), from the
+  root of the root Merk, which every group names, through the images
+  that were made and the pages that stay. `Layout::write` gives a
+  `Written`, and `name_top` makes of it the `Made` that holds the
+  write-back: no write-back is had without its top.
 - **M62. `Made::roots` gives each root that the group named, in the
   group's order:** the place of its record, or that its Merk has no node,
   and what M55 says of the Merk.
-- **M63. The same pages, the same root of the flat tree and the same group
-  give the same write-back,** byte for byte.
-- **M64. `MemStore::carry_out` carries a write-back out as a page store
-  does, or changes nothing:** it holds the write-back to the seam's
-  rules, takes each image under its number and place, frees the numbers
-  given up, and keeps the moved list, the top and the root of the flat
-  tree for the epoch it makes.
+- **M63. The same pages, the same root of the flat tree, the same group
+  and the same numbers and places to take give the same write-back,**
+  byte for byte.
+- **M64. `MemStore::carry_out` holds a write-back to what can be said of
+  it alone and to its table before it changes anything, and changes
+  nothing where it refuses.** It then takes each image under its number
+  and place, frees the numbers given up, ends the reservation of every
+  number and every place that was given and not used, and keeps the
+  moved list, the top and the root of the flat tree for the epoch it
+  makes. It has one state of the table, the newest.
 
 `MakeReport` counts what a layout read, made, gave up and moved, by kind
 of page.
@@ -446,7 +492,7 @@ of page.
 The layout of the spine from the top, level by level, and an order of
 images that lets the store write several at once are not rules of this
 document: `lay_out` restores the layout where a group changed it, and
-gives its images lowest number first.
+`Layout::write` gives its images lowest number first.
 
 ## 10. Measured
 
@@ -551,9 +597,12 @@ hash. The making refused nothing, and the store verified itself.
 | of them in pages of the store's own | 114,688 | 737,280 | 1,060,864 |
 
 The pages of the feed, their fill and the ways are those of the tables
-above, to the page. The pages of the store's own are its table and its
-free map, 28, 180 and 259 pages; beside the page file the directory holds a
-manifest, a journal and a log of 242 to 270 bytes together.
+above, to the page. The example prints the bytes of the directory. How
+they are split is from a listing of the directory's files after each run:
+the page file holds the pages of the feed and the pages of the store's
+own, which are its table and its free map, 28, 180 and 259 pages; beside
+the page file the directory holds a manifest, a journal and a log of 242
+to 270 bytes together.
 
 ## 11. Code and tests
 
@@ -587,65 +636,84 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M34 | `check::Walk::flat` | `a_walk_refuses_a_tree_whose_pages_are_not_in_their_order_or_at_their_level` |
 | M35 | `check::Walk::{lost, unnamed_values}` | `a_page_that_nothing_names_is_lost`, `a_node_with_two_values_and_a_value_that_nothing_names_are_found` |
 | M36 | `check::top` | `the_top_of_the_spine_is_the_pages_from_the_root_level_by_level`, `the_top_names_the_pages_of_the_roots_that_records_host`, `the_walk_of_the_top_refuses_what_is_no_spine` |
-| M37, M38 | `group::Group`, `lay_out`, `GroupFault` | `a_group_that_breaks_a_rule_is_refused_by_the_rules_name` |
-| M39 | `lay_out`, `group::RootKind` | `a_forest_that_groups_change_reads_back_after_every_write_back`: roots of each kind, Merks that are gone, a Merk that gets a host later and a subtree that loses its nodes over several groups are counted |
-| M40, M41, M42, M45 | `Layout::{state, split, join, settle, write}` (`make.rs`) | `a_forest_that_groups_change_reads_back_after_every_write_back`, `a_node_with_something_under_it_though_its_element_is_no_tree_comes_through` |
-| M43, M44 | `Layout::movable` | the same test: the bound of each group, and the subtrees that stayed |
-| M46, M47 | `Layout::{whole, beside, enter_small, enter_large}` (`make/outside.rs`) | `a_forest_that_groups_change_reads_back_after_every_write_back`, `a_value_of_a_large_merk_between_values_in_their_records_goes_to_a_shared_page` |
-| M48 | `Layout::{after_insert, spread}` | `a_forest_that_groups_change_reads_back_after_every_write_back` |
+| M37, M38 | `group::Group`, `lay_out`, `GroupFault` | `a_group_that_breaks_a_rule_is_refused_by_the_rules_name`: each fault by a group made for it |
+| M39 | `lay_out`, `group::RootKind` | `a_forest_that_groups_change_reads_back_after_every_write_back`: roots of each kind, Merks that are gone, a Merk that gets a host later, and subtrees that were dropped and lost nodes in more than one group before their last went are counted |
+| M40, M41, M42, M45 | `Layout::{state, split, join, settle, write}` (`make.rs`) | `a_forest_that_groups_change_reads_back_after_every_write_back`: every record at the place the model has from the moved list, with what its entry stated, and the counts of subtrees shared and pages joined; `a_record_that_stays_in_its_page_keeps_its_slot_and_one_that_comes_takes_the_lowest_free`, `a_node_with_something_under_it_though_its_element_is_no_tree_comes_through` |
+| M43, M44 | `Layout::movable` | the same test: the bound of each group, its count of pages made for nothing but a subtree that moved, which is zero in every group, and the subtrees that stayed. Two of its runs are ones in which that count is not zero where the rule is taken out: about one group in some thousands is such a group |
+| M46, M47 | `Layout::{whole, beside, enter_small, enter_large}` (`make/outside.rs`) | `a_value_goes_into_the_page_of_its_merks_own_that_holds_the_nearest_key_below_it`, `a_value_of_a_large_merk_between_values_in_their_records_goes_to_a_shared_page`, `a_forest_that_groups_change_reads_back_after_every_write_back` |
+| M48 | `Layout::{after_insert, spread}` | `a_forest_that_groups_change_reads_back_after_every_write_back`: the walk holds every chain, and pages shared out and became one more |
 | M49 | `Layout::{after_delete, vbefore}` | `a_page_that_loses_its_last_value_leaves_and_the_page_before_it_names_the_next`, `a_forest_that_groups_change_reads_back_after_every_write_back` |
 | M50 | `Layout::lay_merk` | `a_value_that_replaces_one_in_a_page_of_its_merks_own_takes_its_place` |
 | M51 | `Layout::{enter_small, enter_large, shared_with_room}` | `half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own`, `a_value_of_a_large_merk_between_values_in_their_records_goes_to_a_shared_page` |
 | M52 | `Layout::repoint` | `half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own`, `a_forest_that_groups_change_reads_back_after_every_write_back` |
 | M53, M54 | `Layout::{ventry, give_up_body, lay_values}`, `long_jobs` | `the_pages_of_a_value_longer_than_a_page_are_made_and_given_up_with_it` |
-| M55 | `Layout::{lay_merk, lay_values}`, `RootMade` | `a_forest_that_groups_change_reads_back_after_every_write_back` (the walk holds every flag), `half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own`, `a_value_that_replaces_one_in_a_page_of_its_merks_own_takes_its_place`, `the_pages_of_a_value_longer_than_a_page_are_made_and_given_up_with_it` (a Merk with no node) |
-| M56 | `Layout::row` (`make/rows.rs`) | `rows_that_groups_change_read_back_from_the_flat_tree_after_every_write_back`, `a_tree_whose_every_row_goes_has_no_page_and_a_row_put_as_it_is_changes_none` |
+| M55 | `Layout::{lay_merk, lay_values}`, `RootMade` | `a_forest_that_groups_change_reads_back_after_every_write_back` (the walk holds every flag of a Merk with a node, and no Merk without one is said to have its values so), `half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own`, `a_value_that_replaces_one_in_a_page_of_its_merks_own_takes_its_place`, `a_merk_that_loses_every_node_is_not_said_to_have_its_values_in_pages_of_its_own`, `values_that_come_into_a_shared_page_end_what_was_said_of_pages_of_the_merks_own` |
+| M56 | `Layout::row` (`make/rows.rs`) | `rows_that_groups_change_read_back_from_the_flat_tree_after_every_write_back`, `a_row_put_as_it_is_changes_no_page_and_rows_that_go_leave_the_row_of_the_root_merk` |
 | M57 | `Layout::split_flat` | `rows_that_groups_change_read_back_from_the_flat_tree_after_every_write_back` |
-| M58 | `Layout::{settle_flat, join_flat}` | `leaves_that_lost_rows_and_are_under_half_join_the_leaf_beside_them`, `two_leaves_that_fill_more_than_nine_tenths_together_stay_two`, `a_tree_whose_every_row_goes_has_no_page_and_a_row_put_as_it_is_changes_none` |
-| M59 | `Layout::{root_row, root_value}` | `the_row_of_a_root_is_written_where_the_root_has_another_place_and_not_otherwise`, `a_forest_that_groups_change_reads_back_after_every_write_back` |
-| M60, M61, M62 | `Layout::write`, `Made::{name_top, roots}` | `a_forest_that_groups_change_reads_back_after_every_write_back` |
-| M63 | `lay_out`, `Layout::write` | `a_forest_that_groups_change_reads_back_after_every_write_back`: every group is made twice |
+| M58 | `Layout::{settle_flat, join_flat}` | `leaves_that_lost_rows_and_are_under_half_join_the_leaf_beside_them`, `two_leaves_that_fill_more_than_nine_tenths_together_stay_two`, `branches_that_share_out_give_the_branch_above_a_key_that_it_is_held_to`, `a_tree_that_loses_its_last_row_gives_its_page_up` |
+| M59 | `lay_out`, `Layout::{root_row, root_value}` | `the_row_of_a_root_follows_the_roots_place_and_a_row_that_stays_as_it_is_is_not_made`, `a_group_that_breaks_a_rule_is_refused_by_the_rules_name`, `a_forest_that_groups_change_reads_back_after_every_write_back` |
+| M60, M61, M62 | `Layout::write`, `Written::name_top`, `Made::roots` | `a_forest_that_groups_change_reads_back_after_every_write_back`: the images of every write-back ascend by number and by place, the top that was named is the top of the table that came of it, and each root is said at the place of its node; `a_group_that_changes_rows_alone_names_the_top_of_the_spine_as_it_is` |
+| M63 | `lay_out`, `Layout::write` | `a_forest_that_groups_change_reads_back_after_every_write_back`: every group is made twice, and the images, the moved list, the numbers given up, the top and the root of the flat tree are the same |
 | M64 | `mem::MemStore::carry_out` | `the_store_in_memory_carries_a_write_back_out_or_changes_nothing` |
-| The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `only_a_tree_put_over_a_tree_leaves_a_secondary_a_root_that_no_element_names` (`lignin-testkit/tests/v2_bulk.rs`) |
+| The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
 
 M22 and M26 state what the builder does not do; no test holds them.
 
 ### Each rule of section 9 taken out
 
 Each line is one change of the code, made alone, with the tests of the
-maker of one group run over it. Every one makes a test fail. "The model
-test" is `a_forest_that_groups_change_reads_back_after_every_write_back`.
+maker of one group run over it, and for M64 the test of the store in
+memory. Every one makes a test fail. "The model test" is
+`a_forest_that_groups_change_reads_back_after_every_write_back`, and "the
+refusal test" is `a_group_that_breaks_a_rule_is_refused_by_the_rules_name`.
 
 | Rule | What was taken out | What fails |
 | --- | --- | --- |
-| M39 | an entry that no root reaches is taken | `a_group_that_breaks_a_rule_is_refused_by_the_rules_name`: the group is laid out |
-| M39 | the record of a removed node stays in its page | the model test: a page that nothing names |
+| M38 | the node that a record states at the place of a child that has an entry is not asked | the refusal test: the group is laid out |
+| M38 | a node with no entry is not held to the record in memory at its place | the refusal test: the group is laid out |
+| M38 | a removed node is not held to the Merk that the epoch below named it in | the refusal test: the group is laid out |
+| M38 | a record that stays and names a removed node is taken | the refusal test: the group is laid out |
+| M38 | a place in no page, or in a page that is no spine page, is left to the error of the store or of the format | the refusal test: the store's error and no fault of a group |
+| M38 | the rows are not held to their order | the refusal test: the group is laid out |
+| M39 | an entry that no root reaches is taken | the refusal test: the group is laid out |
+| M39 | the group need not name the root Merk once | the refusal test: a group without it is refused under another name |
+| M39 | the record of a removed node stays in its page | the model test and four more: a page that nothing names |
+| M40 | a record that stays in its page is given a slot anew | `a_record_that_stays_in_its_page_keeps_its_slot_and_one_that_comes_takes_the_lowest_free` and ten more |
+| M40 | a record that comes takes the highest free slot | the same test, and three more: in the model test a page has no room for its records |
 | M41 | no subtree goes to a page near it | the model test: its count of subtrees that did is zero |
 | M42 | no page is joined | the model test: its count of joined pages is zero |
-| M42, M60 | a page with no record keeps its number | the model test: a page that nothing names |
-| M43 | a subtree may leave wherever the record that names its top is in memory | the model test, at the group: a page is made for nothing but a subtree that moved from under a record of it |
-| M45 | a new record is not in the moved list | the model test: it has no place for the node |
-| M47 | a value goes behind the nearest key above it | the format refuses the page: its entries are out of their order |
+| M42, M60 | a page with no record keeps its number | the model test and three more: a page that nothing names |
+| M43 | a subtree may leave wherever the record that names its top is in memory | the model test, at a group of one of its two runs for this rule: a page is made for nothing but a subtree that moved from under a record of it |
+| M45 | a new record is not in the moved list | twelve tests: the model has no place for the node |
+| M47 | an entry is put into its page one place behind where its key belongs | the format refuses the page: its entries are out of their order |
+| M47 | a value goes into the page of the nearest key above it, and into that of the nearest below only where there is none | `a_value_goes_into_the_page_of_its_merks_own_that_holds_the_nearest_key_below_it` |
 | M48 | pages do not share out: a page that holds too much always becomes one more | the model test: its count of pages that shared out is zero |
-| M48 | the last of the pages that shared out does not name the page behind them | the walk: a page is out of its Merk's chain |
+| M48 | the last of the pages that shared out does not name the page behind them | the model test: the maker stops at a value page that is named and has no number |
 | M49 | pages that lost a value do not become one fewer | the model test: its count is zero |
 | M49 | the page before a page that left is not written again | the walk: a page is out of its Merk's chain |
 | M49 | the page before a page that left keeps naming it | the walk: a page is out of its Merk's chain |
-| M49 | the hint is taken as it is | the format refuses a page that names itself |
-| M50 | a page shares as after a loss whenever a value took another's place | `a_value_that_replaces_one_in_a_page_of_its_merks_own_takes_its_place`: five value pages are read for one |
-| M51 | a Merk gets pages of its own only with more than a whole page of values | `half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own` |
+| M49 | the page that the hint names is taken for the page before, unasked | the walk: a page is out of its Merk's chain |
+| M50 | a page shares as after a loss whenever a value took another's place | `a_value_that_replaces_one_in_a_page_of_its_merks_own_takes_its_place`: more than one value page is read for one |
+| M51 | a Merk gets pages of its own only with more than a whole page of values | `half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own` and two more |
 | M52 | the record of a value that went to another page is not written again | the walk: the page that the record names has no entry of its node |
-| M53 | the pages of a long value that goes are kept | the model test: pages that nothing names |
-| M53 | the value of a removed node stays in its page | the model test: pages that nothing names |
+| M53 | the pages of a long value that goes are kept | the model test and three more: pages that nothing names |
+| M53 | the value of a removed node stays in its page | the model test and four more: a value that no record names |
 | M54 | a shared page with no value keeps its number | the format refuses a page with no entry |
 | M55 | the flag stays set when a value of the Merk goes into its record | the walk: a value that is not in a page of its Merk's own |
-| M55 | the flag stays set when the values of the Merk go into a shared page | the walk: a value that is not in a page of its Merk's own |
-| M55 | a Merk with no node is said to have every value in pages of its own | `the_pages_of_a_value_longer_than_a_page_are_made_and_given_up_with_it` |
-| M56 | a row that is put with the bytes it has is written | `a_tree_whose_every_row_goes_has_no_page_and_a_row_put_as_it_is_changes_none`, `the_row_of_a_root_is_written_where_the_root_has_another_place_and_not_otherwise` |
-| M56, M53 | the pages of a long row that goes are kept | `a_tree_whose_every_row_goes_has_no_page_and_a_row_put_as_it_is_changes_none` |
-| M57 | the branch above is not told of the pages that came of one | the rows read back are not the model's |
-| M58 | only a page with no entry joins | `leaves_that_lost_rows_and_are_under_half_join_the_leaf_beside_them`, `two_leaves_that_fill_more_than_nine_tenths_together_stay_two` |
+| M55 | the flag stays set when the values of the Merk come into a shared page | `values_that_come_into_a_shared_page_end_what_was_said_of_pages_of_the_merks_own`: the walk finds a value that is not in a page of its Merk's own |
+| M55 | a Merk with no node that is asked anew is said to have every value in pages of its own | the model test and two more: a root with no node is said to have them so |
+| M55 | what was said of a Merk that lost every node stays | `a_merk_that_loses_every_node_is_not_said_to_have_its_values_in_pages_of_its_own`, the model test |
+| M56 | a row that is put with the bytes it has is written | `a_row_put_as_it_is_changes_no_page_and_rows_that_go_leave_the_row_of_the_root_merk`, `the_row_of_a_root_follows_the_roots_place_and_a_row_that_stays_as_it_is_is_not_made` |
+| M56, M53 | the pages of a long row that goes are kept | the first of those two, and the two model tests: pages that nothing names |
+| M57 | the branch above is not told of the pages that came of one | five tests: the rows read back are not the model's |
+| M58 | only a page with no entry joins | `leaves_that_lost_rows_and_are_under_half_join_the_leaf_beside_them`, `two_leaves_that_fill_more_than_nine_tenths_together_stay_two`, `branches_that_share_out_give_the_branch_above_a_key_that_it_is_held_to` |
 | M58 | two pages join where one page holds them | `two_leaves_that_fill_more_than_nine_tenths_together_stay_two` |
-| M59 | the rows of the roots are not written | the rows read back are not the model's |
+| M58 | the branch above two branches that shared out is not looked at | `branches_that_share_out_give_the_branch_above_a_key_that_it_is_held_to`: the format refuses a page that holds too much |
+| M59 | the rows of the roots are not written | seventeen tests: the rows read back are not the model's |
 | M59 | the row of a root keeps the place it waited with | the model test: the rows read back are not the model's |
-| M61 | the write-back names no root of the flat tree | every test of the maker of one group |
+| M59 | a root with a node, and the root Merk's, may state no row | the refusal test: the group is laid out |
+| M59 | the key of a root's row is not held to its kind and its generation | the refusal test: the group is laid out |
+| M59 | a row of the group may name a root | the refusal test: the group is laid out |
+| M61 | the write-back names no root of the flat tree | every test of the maker of one group that was run: no row is read back |
+| M61 | the top of the spine is not named | twelve tests: the top that the store was given is not the top of its table |
+| M64 | a place that was given and not written is kept when a write-back is carried out | `the_store_in_memory_carries_a_write_back_out_or_changes_nothing` |
