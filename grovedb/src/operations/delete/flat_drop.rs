@@ -60,8 +60,9 @@
 //! drained. As defense in depth the drain re-resolves each record's path
 //! against the live element graph first and skips (rather than tombstones)
 //! any record whose path resolves to a live element — a contract violation
-//! degrades to a bounded, reported storage leak, never to destruction of
-//! live data.
+//! committed before the drain degrades to a bounded, reported storage leak,
+//! never to destruction of live data. The guard does not cover a path that is
+//! re-created while the drain runs: that data can be lost.
 //!
 //! A path below an element that is not a tree resolves to nothing, so a
 //! record whose path came to run through an item is reclaimed. When the
