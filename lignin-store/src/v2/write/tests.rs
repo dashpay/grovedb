@@ -2511,6 +2511,34 @@ fn a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_
 }
 
 #[test]
+fn a_turn_of_the_log_settles_a_doubt_first_and_turns_only_where_the_log_asks() {
+    for rename in [true, false] {
+        let vfs = sim(74);
+        let store = made(&vfs, turning());
+        store
+            .commit(&group(MADE_AT + 1, &[]), None)
+            .expect("a commit");
+        // The log asks for no turn: none is made.
+        store.turn_log().expect("no turn");
+        assert_eq!(log_files(&vfs).len(), 1, "{rename}");
+        // A cut that turns the log is left in doubt. The turn that a
+        // commit asks for has the turn of the store, and settles the doubt
+        // before it replaces the manifest. Then the log asks for no turn
+        // any more: it has turned, or it takes groups as before.
+        in_doubt(&vfs, rename);
+        assert!(not_ready(store.cut_log()).contains("in doubt"), "{rename}");
+        store.turn_log().expect("a doubt that is settled");
+        assert!(!store.log().needs_turn(), "{rename}");
+        assert_eq!(log_files(&vfs).len(), 1 + usize::from(!rename), "{rename}");
+        (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+        store.sync_log().expect("a sync");
+        drop(store);
+        let store = open(&vfs, turning()).expect("the store");
+        assert_eq!(store.versions().0, version(MADE_AT + 2), "{rename}");
+    }
+}
+
+#[test]
 fn page_files_whose_naming_is_left_in_doubt_are_named_before_a_load_ends() {
     for rename in [true, false] {
         let vfs = sim(52);
@@ -2799,4 +2827,79 @@ fn a_commit_whose_append_was_taken_back_is_settled_with_no_lock_of_the_log_held(
     drop(store);
     let store = open(&sim, in_order()).expect("the store");
     assert_eq!(store.versions().0, version(MADE_AT + 2));
+}
+
+#[test]
+fn a_call_that_comes_while_a_doubt_is_settled_takes_nothing() {
+    let (sim, store, gate) = made_holding_with(71, in_order());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let (made, _) = write_back(&store, MADE_AT + 1, &[2], 0, &[], 1).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    in_doubt(&sim, false);
+    assert!(not_ready(store.base()).contains("in doubt"));
+    // A commit settles the doubt first. While it is in the sync of the
+    // directory the doubt is there for everyone else: a commit, a load and
+    // a write-back that come then take nothing.
+    let (committed, held) = at_each_sync(
+        &gate,
+        || store.commit(&group(MADE_AT + 2, &[]), None),
+        |_| {
+            assert!(store.state.try_lock().is_ok());
+            let why = not_ready(store.commit(&group(MADE_AT + 2, &[]), None));
+            assert!(why.contains("in doubt"), "{why}");
+            assert!(not_ready(store.load().map(|_| ())).contains("in doubt"));
+            assert!(not_ready(store.write_back().map(|_| ())).contains("in doubt"));
+            assert!(not_ready(store.cut_log()).contains("turn"));
+            assert_eq!(store.versions().0, version(MADE_AT + 1));
+            assert!(store.view().page(page(2)).is_ok());
+        },
+    );
+    assert_eq!(held, 1);
+    assert_eq!(committed.expect("a commit").version, version(MADE_AT + 2));
+    // The base is in force, and the session goes on.
+    store.base().expect("a base");
+    drop(store);
+    let store = open(&sim, in_order()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 2));
+}
+
+#[test]
+fn a_doubt_whose_manifest_cannot_be_read_stays_and_one_that_does_not_read_ends_the_session() {
+    let vfs = sim(72);
+    let store = made(&vfs, in_order());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    in_doubt(&vfs, false);
+    assert!(not_ready(store.base()).contains("in doubt"));
+    // A read of the manifest that is refused is a refusal like that of the
+    // sync: the doubt stays, and the next call asks once more.
+    let manifest = dir().join(crate::v2::files::MANIFEST);
+    vfs.add_rule(
+        FaultRule::new(Fault::Eio)
+            .on(OpKind::Open)
+            .at(&manifest)
+            .times(1),
+    );
+    let why = not_ready(store.commit(&group(MADE_AT + 2, &[]), None));
+    assert!(why.contains("in doubt"), "{why}");
+    assert_eq!(store.ended(), None);
+    // A manifest that does not read is no doubt: the name is durable, and
+    // what has it is damaged. The session has ended, and says why.
+    let file = (vfs.open(&manifest, OpenMode::Write(Create::Never))).expect("the manifest");
+    file.set_len(11).expect("a cut");
+    drop(file);
+    match store.commit(&group(MADE_AT + 2, &[]), None) {
+        Err(Error::Manifest(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(store
+        .ended()
+        .is_some_and(|why| why.contains("does not read")));
+    assert!(matches!(
+        store.commit(&group(MADE_AT + 2, &[]), None),
+        Err(Error::Ended { .. })
+    ));
 }

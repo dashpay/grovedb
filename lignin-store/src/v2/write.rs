@@ -51,12 +51,25 @@
 //!   sync of its name was refused, it is not known which of the two a
 //!   crash would leave. Both stay whole, with everything either names:
 //!   the files of the log and of the journal of both, and the pages of
-//!   both bases. Until it is settled the store takes no commit, no
-//!   write-back, no base and no cut of the log, and ends no load: each is
-//!   answered as not ready, with nothing taken. Each of those calls
-//!   settles it first: the directory is synced again, the manifest that
-//!   is there is read, and what the replacement was for is done or
-//!   undone.
+//!   both bases. And nothing is written that only one of the two would
+//!   bring back. No other replacement is made: every call that replaces
+//!   the manifest has the turn and settles the doubt first. No record is
+//!   appended to the journal: a write-back is carried out with the turn.
+//!   No group is appended to a file of the log that one of the two
+//!   closes: a turn in doubt leaves the log closed to groups. No page is
+//!   adopted from a page file that only one of the two names: a load
+//!   ends only once the manifest in force names its files. A commit, the
+//!   beginning and the end of a load, the beginning of a write-back and
+//!   its carrying out, a base and a cut of the log that find the doubt
+//!   settle it first, and where it cannot be settled each is answered as
+//!   not ready, with nothing taken. A load that was begun goes on
+//!   writing into its own places, which neither manifest names. To
+//!   settle it, a call that has the turn syncs the directory again and
+//!   reads the manifest that is there; the doubt is there for every
+//!   other call until what the replacement was for is done or undone. A
+//!   sync or a read that is refused leaves the doubt for the next call;
+//!   a manifest that does not read, or is neither of the two, is damage
+//!   and ends the session.
 //! - **W12. Several writes of a write-back are in flight at once,** at
 //!   most [`Options::writes_in_flight`](super::Options) of them. Each is
 //!   of images that lie one behind the other in a page file, no two are
@@ -249,12 +262,21 @@ impl Store {
         self.log().end_sync(ticket, result)
     }
 
-    /// Turns the log to another file (W2): a manifest that names the file
-    /// before closed, at the length of its groups, and the next one open.
+    /// Turns the log to another file where it asks for one (W2): a
+    /// manifest that names the file before closed, at the length of its
+    /// groups, and the next one open.
     pub(super) fn turn_log(&self) -> Result<(), Error> {
         let Ok(_turn) = self.turn.try_lock() else {
             return Err(Error::NotReady { why: NOT_TURNED });
         };
+        // With the turn nothing but this call replaces the manifest. A
+        // replacement that another call left in doubt meanwhile is
+        // settled first (W13), and that, or the turn of another commit,
+        // may have left nothing to turn.
+        self.settle(true)?;
+        if !self.log().needs_turn() {
+            return Ok(());
+        }
         self.name_log_files(true, None)
     }
 
@@ -452,7 +474,10 @@ impl Store {
                 (self.replaced(manifest, follows, false)).map(|()| Some(error))
             }
             Err(Install::InDoubt(_)) => {
-                self.state().doubt = Some(Doubt { manifest, follows });
+                self.state().doubt = Some(Doubt {
+                    manifest,
+                    follows: Some(follows),
+                });
                 Err(Error::NotReady { why: IN_DOUBT })
             }
         }
@@ -523,32 +548,53 @@ impl Store {
         if self.state().doubt.is_none() {
             return Ok(());
         }
+        // Whoever settles has the turn. The doubt stays where every call
+        // sees it until what the replacement was for is done or undone:
+        // a call that comes meanwhile finds the turn taken, and takes
+        // nothing.
         let turn = (!have_turn).then(|| self.turn.try_lock());
         if matches!(turn, Some(Err(_))) {
             return Err(Error::NotReady { why: IN_DOUBT });
         }
-        let Some(doubt) = self.state().doubt.take() else {
+        let Some(new) = (self.state().doubt.as_ref()).map(|doubt| doubt.manifest.clone()) else {
             return Ok(());
         };
         let (vfs, dir) = (&*self.core.vfs, &self.core.dir);
-        let found = (vfs.sync_dir(dir))
-            .map_err(io("syncing the name of the manifest"))
-            .and_then(|()| read_manifest(vfs, dir));
-        let in_force = match found {
-            Ok(Some(found)) if found == doubt.manifest => true,
-            Ok(Some(found)) if found == self.state().manifest => false,
-            Ok(_) => {
-                self.end("the manifest is neither the one that was replaced nor its replacement");
-                return Err(Error::Damaged {
-                    what: "the manifest is neither the one that was replaced nor its replacement",
-                });
-            }
-            Err(_) => {
-                self.state().doubt = Some(doubt);
-                return Err(Error::NotReady { why: IN_DOUBT });
+        // The sync of a directory that was refused may be made again, and
+        // a read that was refused may be: the doubt stays, and the next
+        // call asks once more.
+        if vfs.sync_dir(dir).is_err() {
+            return Err(Error::NotReady { why: IN_DOUBT });
+        }
+        let found = match read_manifest(vfs, dir) {
+            Ok(found) => found,
+            Err(Error::Io { .. }) => return Err(Error::NotReady { why: IN_DOUBT }),
+            // The name is durable, and what has it does not read: that
+            // is no doubt any more.
+            Err(damage) => {
+                self.end("the manifest behind a replacement in doubt does not read");
+                return Err(damage);
             }
         };
-        self.replaced(doubt.manifest, doubt.follows, in_force)
+        let in_force = match found {
+            Some(found) if found == new => true,
+            Some(found) if found == self.state().manifest => false,
+            _ => {
+                let what = "the manifest is neither the one that was replaced nor its replacement";
+                self.end(what);
+                return Err(Error::Damaged { what });
+            }
+        };
+        let Some(follows) = (self.state().doubt.as_mut()).and_then(|doubt| doubt.follows.take())
+        else {
+            return Err(Error::NotReady { why: IN_DOUBT });
+        };
+        let done = self.replaced(new, follows, in_force);
+        match done {
+            Ok(()) => self.state().doubt = None,
+            Err(_) => self.end("what a replacement of the manifest was for could not be done"),
+        }
+        done
     }
 
     /// Has a durable manifest name every page file of `files` (W4).
@@ -565,13 +611,13 @@ impl Store {
             (manifest.files.iter())
                 .any(|live| live.kind() == FileKind::Pages && live.number() == u32::from(file))
         };
-        let missing: Vec<u8> = {
+        let unnamed = || -> Vec<u8> {
             let state = self.state();
             (files.iter().copied())
                 .filter(|file| !names(&state.manifest, *file))
                 .collect()
         };
-        if missing.is_empty() {
+        if unnamed().is_empty() {
             return Ok(());
         }
         let not_ready = Error::NotReady {
@@ -580,6 +626,15 @@ impl Store {
         let turn = (!have_turn).then(|| self.turn.try_lock());
         if matches!(turn, Some(Err(_))) {
             return Err(not_ready);
+        }
+        // With the turn nothing but this call replaces the manifest. A
+        // replacement that another call left in doubt meanwhile is
+        // settled first (W13), and the manifest in force is asked once
+        // more: the end of another load may have had the files named.
+        self.settle(true)?;
+        let missing = unnamed();
+        if missing.is_empty() {
+            return Ok(());
         }
         // The files and their names are durable before the manifest names
         // them.
@@ -645,6 +700,7 @@ impl Store {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
         }
+        self.settle(false)?;
         let session = self.state().ledger.begin()?;
         Ok(LoadSession {
             store: self,
@@ -810,6 +866,7 @@ impl Store {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
         }
+        self.settle(false)?;
         let mut state = self.state();
         // The places that only views named which are held no more are
         // free for it.

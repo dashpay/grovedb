@@ -413,7 +413,9 @@ pub(super) struct NewBase {
 /// may leave either (W13).
 pub(super) struct Doubt {
     pub(super) manifest: Manifest,
-    pub(super) follows: Follows,
+    /// What the replacement was for, until whoever settles the doubt has
+    /// taken it to do or undo it.
+    pub(super) follows: Option<Follows>,
 }
 
 /// A store of pages.
