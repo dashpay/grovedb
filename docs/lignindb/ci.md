@@ -12,8 +12,8 @@ GroveDB's CI runs on pull requests into `develop`, `master` and the `vX.Y-dev` b
 | --- | --- | --- | --- |
 | Test Ubuntu (1/3 to 3/3) | Linux x86_64 | the workspace but the two imported crates `grovedb-bincode` and `grovedb-bincode-derive` (the job Bincode tests them when they change), with every feature, in three shards, with coverage (`cargo llvm-cov nextest`): every suite on its first engine, the LigninDB crates' tests among them, the golden corpus replayed (`lignin-testkit --test golden`), the corpus's streams on RocksDB and on LigninDB side by side (`--test pair_replay`), the differential fuzzer's acceptance test (`--test diff`), the short form of the store crash campaign with its planted defects (`--test crash`) and the short form of the engine crash campaign (`--test engine_crash`, `--test engine_restore_mark`, `--test engine_thread_panic`) | `cargo test --workspace --exclude grovedb-bincode --exclude grovedb-bincode-derive --all-features`, which runs the doc tests too |
 | Test *package* on *engine* | Linux x86_64 | each suite on each engine of its registry but the first ([`test-engines.md`](test-engines.md)) | `.github/scripts/engine-suites.sh run` |
-| LigninDB on Linux aarch64 | `ubuntu-24.04-arm` | the LigninDB crates' tests, then the tests of Merk's node store on LigninDB | `.github/scripts/lignin-ci.sh test` |
-| LigninDB on macOS aarch64 | `macos-15` | the same | the same |
+| LigninDB on Linux aarch64 | `ubuntu-24.04-arm` | the LigninDB crates' tests, then the tests of Merk's node store and of GroveDB's engine on LigninDB, then the check that the two parts below are all of them ("The two parts on macOS") | `.github/scripts/lignin-ci.sh test`, then `lignin-ci.sh test-parts` |
+| LigninDB on macOS aarch64, part 1 of 2 and part 2 of 2 | `macos-15` | the same tests, in two jobs beside each other | `lignin-ci.sh test --part 1/2`, `lignin-ci.sh test --part 2/2` |
 | LigninDB loom models | Linux x86_64 | the loom models of the buffer pool (`lignin-store` `cache::tests::races`), the write scopes and the snapshots (`lignindb` `scope::tests::model`, `snapshot::tests::loom`), and the pool and the page ids under the real versions, with a page that is freed while write-back holds it (`lignindb` `models`), at the bounds the models set | `lignin-ci.sh loom` |
 | LigninDB Miri and fuzz targets | `ubuntu-latest` | Miri over `lignin-io` under Stacked Borrows, the ring of its direct I/O path and the buffer pool under both borrow models, and the checksum's software path; a build of the fuzz targets of `lignin-format` | `lignin-ci.sh miri`, `lignin-ci.sh fuzz-targets` |
 | Cost model replay | Linux x86_64 | the golden corpus replayed on the cost model ([`cost-model.md`](cost-model.md)) | `lignin-ci.sh cost-model` |
@@ -51,9 +51,22 @@ The job on LigninDB runs `lignin-golden replay --engine lignindb` in a release b
 | --- | --- |
 | Linux x86_64 | the three test shards |
 | Linux aarch64 | LigninDB on Linux aarch64 |
-| macOS aarch64 | LigninDB on macOS aarch64 |
+| macOS aarch64 | LigninDB on macOS aarch64, parts 1 and 2 of 2 |
 
-The LigninDB code outside those crates is Merk's node store on LigninDB (`merk/src/store/lignin`, in `grovedb-merk` behind the feature `lignin_storage`). The shards build with every feature and run its tests on Linux x86_64. On the two aarch64 platforms, `lignin-ci.sh test` runs them after the crates' tests, as a command of their own: `cargo test -p grovedb-merk --features lignin_storage --lib store::lignin`. It runs whether or not the crates' tests passed, and fails when its tests do not build or the filter matches no test. Arguments given to `lignin-ci.sh test` (a test name, for example) go to the crates' run only.
+The LigninDB code outside those crates is Merk's node store on LigninDB (`merk/src/store/lignin`, in `grovedb-merk` behind the feature `lignin_storage`). The shards build with every feature and run its tests on Linux x86_64. On the two aarch64 platforms, `lignin-ci.sh test` runs them after the crates' tests, as a command of their own: `cargo test -p grovedb-merk --features lignin_storage --lib store::lignin`. It runs whether or not the crates' tests passed, and fails when its tests do not build or the filter matches no test. So does GroveDB's LigninDB engine after it (`cargo test -p grovedb --features lignin_storage --lib engine::lignin`). Arguments given to `lignin-ci.sh test` (a test name, for example) go to the crates' run only.
+
+### The two parts on macOS
+
+On macOS the tests of `lignin-ci.sh test` took 154, 185 and 175 minutes as one job, 142 of the 175 in the tests themselves, so they run as two jobs beside each other: `lignin-ci.sh test --part 1/2` and `lignin-ci.sh test --part 2/2`. What a part holds is a rule of the script, not a list:
+
+- part 2 is the integration tests of `lignin-testkit` (its `tests/*.rs`), by name: `--test NAME` for each;
+- part 1 is everything else that `test` runs: the unit tests of the libraries (`--lib`); by name, the binaries, the other crates' integration tests, and the examples and benches that `cargo test` runs (`--bin`, `--test`, `--example`, `--bench NAME`); the doc tests in a run of their own (`--doc`); the examples that `cargo test` builds without testing them (`test = false`), built as it builds them, in the test profile and without `cfg(test)` (`cargo build --profile test --example NAME`; with ARGS given, which are `cargo test`'s, they are not built); then the runs of Merk's node store and of GroveDB's engine.
+
+A target is named to cargo only where its `test` flag is true, as `cargo test` with no target runs it only then, and cargo tests a target it is given by name whatever the flag says. So a target added later is in a part without an edit: in part 2 when it is an integration test of the test kit, in part 1 when it is any other target that `cargo test` runs, and in neither when `cargo test` does not run it. A library with `test = false` is the exception: `--lib` takes it, and `test-parts` fails on it (no LigninDB crate has one). Both parts name the same crates with `--all-features` as `test` does and select targets alone, so every crate is built with the features it has in `test`, and the executables are the same.
+
+From the log of the job on `26abc23c9`: the test kit's integration tests took 87 minutes, the other tests of the crates 37, and the runs of Merk's node store and of GroveDB's engine 7 and 30 with their builds. With the build of the crates (10 minutes for all of them there) and the job's start, part 1 is expected to take about 85 minutes and part 2 about 97. Those are expectations from the one job, not times of the parts. Each part has a cache of its own (the `key` of `Swatinem/rust-cache`, `part-1` and `part-2`), so neither overwrites what the other built. The first run of each finds none and builds for about half an hour more.
+
+`lignin-ci.sh test-parts` checks that the two parts are all of `test`. It lists the tests of `test`, of part 1 and of part 2 with `cargo test ... -- --list`, the doc tests and the two runs beside the crates included, each test after the executable it is in. It fails where a test is in both parts or twice in one, where a test of `test` is in neither, and where a part lists a test that `test` does not. `test` and `test-parts` go through one function of the script for each part, so the check lists what the run runs. LigninDB on Linux aarch64 runs it after its tests, whether or not they passed: every test is built there, so the lists rebuild no crate. A part holds a target by its name, which is the same on macOS, so a check on Linux holds for the parts there; a test that one platform alone compiles is in the part of its target.
 
 The two aarch64 runners take the paths that x86_64 never does: `crc32c` uses the CRC instructions of aarch64 there, and on macOS `lignin-io` runs on its own system calls (the conformance suite of IO-01 had been run on macOS by hand only). The checksum's table-driven path, which neither platform takes, runs under Miri on a big-endian target.
 
@@ -68,7 +81,7 @@ A value the variable has before the command runs is kept, so a job's environment
 | --- | --- |
 | Test Ubuntu on the self-hosted runners (a pull request from the repository) | none of the system: the runners refuse them, the tests of a ring check the refusal, and batches run on single reads |
 | Test Ubuntu on `ubuntu-latest` (a pull request from a fork), LigninDB on Linux aarch64 | rings of the system where the job's line says `given`; these runners are virtual machines, with no container around the job |
-| LigninDB on macOS aarch64 | none: the path is not built there, and the line says so |
+| LigninDB on macOS aarch64, both parts | none: the path is not built there, and the line says so |
 | LigninDB Miri and fuzz targets, and the nightly Miri | the queue code on a model of the system's side, which is where the path's unsafe code runs under Miri (below); no ring of the system |
 
 For a pull request from the repository, then, LigninDB on Linux aarch64 is the one job that can make a ring of the system, and no job makes one on x86_64 ("What CI does not run").
@@ -171,5 +184,6 @@ Gate M2 asks for one million crash points: `lignin-crash run --seed 1 --points 1
 ## Adding to it
 
 - A new LigninDB crate (a workspace member whose name begins with `lignin`) is in `lignin-ci.sh test` and `docs` with no change: the script lists the members.
+- A new test target of a LigninDB crate is in one of the two parts on macOS with no change: an integration test of `lignin-testkit` in part 2, any other in part 1 ("The two parts on macOS"). A test that neither part runs, or one that a part runs and `test` does not, fails `lignin-ci.sh test-parts`.
 - A new loom model is in `lignin-ci.sh loom` when its module is: the script names the modules of the models, because under `--cfg loom` the other tests of a library compile too and fail outside a model.
 - A new engine of a test suite is one registry line ([`test-engines.md`](test-engines.md)).
