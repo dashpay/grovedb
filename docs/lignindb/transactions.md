@@ -179,6 +179,21 @@ tree's entries. For that case one batch is not refused:
   call of the cursor is refused before it reads is for the other rules
   to say: by MV7 it can be given the refusal that stopped a layout, one
   of the first point among them.
+- **A node that a change set leaves without a link** under such a tree
+  is a flat entry of its key from that write on (below). A read of flat
+  entries and a cursor of them show it in the transaction that left it
+  as after its commit: the pages of *T* keep it, where its write set
+  names nothing under the key. Which nodes a change set leaves is found
+  where it is laid out, so a *T* that has no pages, because a commit met
+  one of its writes, knows of none that it left. Such a *T* reads the
+  node as the committed tree has it where it reads nodes. Where one of
+  its change sets names the Merk of a subtree, it is refused the read
+  of a flat entry of that subtree under the key of a node of the
+  committed tree, and a cursor of the subtree's flat entries
+  (`RecordsByKey`, WT7b): a conflict, as its commit is (CF2), and of
+  that read alone. Once a rollback has taken back every write that was
+  met (CF4), the next read of *T* makes its pages again (WT7a), the
+  read of a cursor of flat entries too, and shows the entry.
 
 The physical invariant checker holds a version to this where its caller
 says which tree types keep flat entries (`lignindb::verify`, "The data
@@ -188,12 +203,23 @@ any other tree type it takes no flat entry but an unlinked record
 tree type that keeps flat entries to its place under its host.
 
 A Merk node is a record of its key whether or not a link of its Merk's tree
-leads to it. A storage batch can leave one that no link leads to (GM0). It
-is read by its key and under an iterator, written and deleted as any
-record, and in no hash. LigninDB keeps a written node that its tree does
-not reach outside its tree pages, as an **unlinked record** in the flat
-keyspace of the `data` column, by the rule of `lignindb::txn` (`MerkWrite`,
-"Unlinked records"; MERK-09).
+leads to it. A storage batch can leave one that no link leads to (GM0), and
+so can a change set that states a root of its own over a subtree which
+holds nodes: the nodes that were the tree are linked by nothing, and
+nothing deletes them. Such a record is read by its key and under an
+iterator, written and deleted as any record, and in no hash. LigninDB
+keeps a written node that its tree does not reach, and a node that a
+change set leaves without a link, outside its tree pages, as an **unlinked
+record** in the flat keyspace of the `data` column, by the rule of
+`lignindb::txn` (`MerkWrite`, "Unlinked records"; MERK-09). Under a tree
+that keeps its data as flat entries, a node that is left is kept as the
+record its store makes of it, a flat entry beside the nodes of the
+subtree (`Scope::apply_by_kind_keeping`), which is the record RocksDB has
+under the key. *T* reads a node that one of its change sets left as that
+record from the write on, by key and under a cursor, as a node's read and
+as a read of flat entries, though it wrote nothing under the key (RD3,
+RD6). It reads so from its pages; with none it is refused the read of
+flat entries there (ST1, WT7b).
 
 `aux`, `roots` and `meta` records are plain values. `roots` holds the base
 root key (`ROOT_KEY_KEY`).
@@ -438,13 +464,11 @@ since the enter is held to the host it has there, and the refusal names
 it by that prefix.
 
 The search is left out where *T*'s newest write under the host's key is
-a node which *T*'s pages did not keep as an unlinked record (ST1). So a
-host is not found out where the tree of its Merk does not reach its cell
-and *T*'s pages keep no unlinked record for it. There are two such
-cells: one that a change set of *T* stops linking and neither writes nor
-removes, and one that a change set writes under a root that is kept
-while its parent stops linking it (`MerkWrite`, "Only written nodes are
-looked at").
+a node which *T*'s pages keep in its tree: one that they did not keep as
+an unlinked record, and that no later change set of *T* left without a
+link (ST1). A node whose cell names a Merk that it hosts does not leave
+its tree so: the change set that would leave it is refused
+(`HostUnlinked`; `MerkWrite`, "Unlinked records").
 
 The refusal says what the layout holds, and not how it came to hold it.
 It is told as a conflict (CF6) for the writer that reads the element
@@ -556,6 +580,13 @@ read through transaction *T* returns:
 3. if *T* has no write that covers *K*: the record *S(L)* has under *K*, for
    *L* as RD4 defines it
 
+One record of *T* is under a key that *T* did not write: a Merk node that a
+change set of *T* left without a link, which *T*'s pages keep as a record
+of its key (ST1). A read of *K* through *T* returns that record from the
+write that left the node on, where *T*'s newest write that covers *K*
+is no put and no delete of a flat entry. A *T* that serves its records
+by key is refused that read (WT7b).
+
 This is RocksDB's rule (P-08), not snapshot isolation. *T* has no snapshot of
 its own. A commit made outside *T* while *T* is open is visible to *T*'s next
 read of any key *T* has not written, and invisible for the keys it has.
@@ -593,6 +624,11 @@ run on RocksDB.
   committed record.
 - Writing through *T* to the key the cursor stands on leaves the current
   entry unspecified until the cursor moves. TXN-03 may tighten this.
+- A node of a Merk that a change set of *T* left without a link is one of
+  *T*'s own records, though *T* wrote nothing under its key: the cursor
+  comes to the key and shows the record that *T*'s pages keep (ST1).
+  Its read makes those pages where a rollback left *T* none, and is
+  refused where *T* serves its records by key (WT7b).
 
 A cursor on a snapshot reads *S(s)* for its whole life (TREE-06).
 
@@ -817,13 +853,16 @@ for a private frame, the frame itself:
   with the same key. So finding the expected key at a location does not
   show that the location is still good.
 - Every location into a private frame ends at a write of the same
-  transaction that leaves a cell of a Merk in its page and out of the
-  Merk's tree, or may. There are two kinds. One drops, clears or moves a
-  Merk. In the other, a cell loses the link that led to it, and is not
-  removed by the change set, is not the root after it, and is not linked
-  again from the root by the nodes of the change set (`MerkWrite`, "Only
-  written nodes are looked at"). A cell that is left out keeps its key, and
-  a later write could link it again where no search from the root finds it.
+  transaction that takes cells out of a Merk's tree which its change set
+  does not name, or may. There are two kinds. One drops, clears or moves
+  a Merk, whose cells stay in their pages. In the other, a cell loses the
+  link that led to it, and is not removed by the change set, is not the
+  root after it, and is not linked again from the root by the nodes of
+  the change set (`MerkWrite`, "Only written nodes are looked at"): the
+  node is left without a link, its cell leaves its page with the write,
+  and so does every cell below it that the tree does not reach (ST1). A
+  location of such a cell names no node any more, and its slot can be
+  given to another cell.
   A write of the second kind ends the locations that it reports of its own
   nodes with the others: a node that it wrote can be in a branch it cut
   off. A write that is of the first kind alone makes its report under the
@@ -1141,12 +1180,32 @@ where it wrote them and the committed records elsewhere:
 - a cursor over a Merk lists the committed keys of that subtree merged with
   *T*'s own, whether or not *T*'s root reaches them
 
-The engine must not repair, reorder or refuse this state, with one
+The engine must not repair, reorder or refuse this state, with a first
 exception: what a move of *T* decides (MV7). Mainnet blocks
 32326 to 32328 were executed in it (P-09), and VER-08 replays them: the root
 hash and the costs computed through *T* have to be the ones RocksDB
 computed. A transaction in this state fails at commit (CF2), unless a
 savepoint rollback empties its overlap set first (WT8).
+
+The second exception is a read: the flat entries beside a change set of
+*T*. A node that a change set leaves without a link is a flat entry of
+its key (ST1), and which nodes a change set leaves is known where it is
+laid out, which nothing is in this state. An answer by key would leave
+those entries out, in a *T* that can still commit after a rollback. So
+where a change set of *T* names the Merk of a subtree, a read of a flat
+entry in the subtree's data column is refused (`RecordsByKey`) under a
+key that the committed tree of the Merk has a node under and *T* wrote
+nothing under, and so is a cursor of those flat entries while that tree
+has a node. The tree is the one of the version that the read is of: for
+a cursor, the version it reads (RD6). RocksDB answers both. The refusal
+is a conflict
+(CF6) and is of that read alone: it writes nothing, claims nothing, and
+is no read that the conflict rule keeps. It ends with this state: once a
+rollback has emptied the overlap set, *T* has its pages again at its
+next read and is answered. Every other read of flat entries is answered
+by key as before: in a subtree that no change set of *T* names, under a
+key that *T* wrote, and under a key that the committed tree has no node
+under.
 
 **WT7c. No speed target applies to a rebase.** In Platform a foreign commit
 during the block transaction is a bug that was fixed at height 32329. The
@@ -2150,7 +2209,7 @@ else.** GROVE-01 maps it to the engine-neutral conflict error of SEAM-04, the
 one RocksDB's `Busy` also satisfies. A commit that fails for another reason
 must not return it, and a conflict must not be reported as anything else.
 
-Six refusals are conflicts too, and say so. `ValueTaken` is the refusal of
+Seven refusals are conflicts too, and say so. `ValueTaken` is the refusal of
 a write: the keep of a value that a foreign commit took away since its read
 (CF2a), what CF10 tells in the same way for a move and for a write
 into a subtree that a foreign commit took, and a drop under a node that a
@@ -2160,6 +2219,9 @@ a move of *T* decides, a move, and a drop or a clear beside a move.
 `BothByKey` is what a batch that was given the tree types which keep flat
 entries is told in place of `NotFlat` or `NotMerk` where it is taken by
 key, once a foreign commit has met *T* (ST1).
+`RecordsByKey` is the refusal of a read of flat entries beside a change
+set of *T*, by key or under a cursor, once a foreign commit has met *T*
+(WT7b).
 `MerkTaken` is the refusal of a load into a Merk that a foreign commit
 gave a root, or whose subtree it took out, after *T* was shown the subtree
 entered with no root (LD6). `EnteredSince` is the refusal of a layout of
@@ -2208,6 +2270,7 @@ together with the differences that are not about conflicts.
 | A foreign commit moves a subtree away or drops it, so that nothing is entered under its prefix, and *T* then writes into it by a call that lays the writes of *T* out over the latest version (WT7a) | success: *T*'s records are under the old prefix, which no element leads to | the batch is refused: as a conflict (`ValueTaken`) where *T* holds the key set of a commit that names the subtree as one it moved or dropped, and as `NotEntered` where it holds none (CF10) | only with two writers at a time |
 | A foreign commit meets a write of *T*, and *T* then states a move, reads or writes where a move of its own decides, or drops or clears a subtree while it holds a move | the call is served, and the commit is decided by RocksDB's own check of the writes of *T* (A4, A9, A10) | the call is refused as a conflict (`MovedByKey`, MV7), and the commit fails with `Conflict` while the met write is among the writes of *T* | only with two writers at a time |
 | A foreign commit meets a write of *T*, and *T* then applies a batch that is given the tree types which keep flat entries and that is refused by key as a batch that is given none is: with `NotFlat` or `NotMerk`, by what *T* wrote and what the committed state holds (ST1) | the call is served, and the commit is decided by RocksDB's own check of the writes of *T* (A4, A9, A10) | the call is refused as a conflict (`BothByKey`, ST1), and the commit fails with `Conflict` while the met write is among the writes of *T*. A batch that is not refused so goes on to the other checks of a batch that is taken by key | only with two writers at a time. Where GroveDB writes both kinds into one subtree: `engine.md`, "What differs on grove versions 1 to 3 under a tree that keeps flat records" |
+| A foreign commit meets a write of *T*, and *T* then reads a flat entry in the data column of a subtree whose Merk one of its change sets names, under a key that the committed tree of the Merk has a node under and *T* wrote nothing under, or under a cursor while that tree has a node in the version the cursor reads (WT7b) | the call is served: the subtree has one record under each key, the node that the change set left without a link among them | the call is refused as a conflict (`RecordsByKey`, WT7b), and the commit fails with `Conflict` while the met write is among the writes of *T*. Once a rollback has taken the met write back, *T* has its pages again and the same read is answered | only with two writers at a time, and a change set of a Merk under a tree that keeps flat entries |
 | *T* puts or deletes a flat entry under the key of a node of its subtree's Merk, in a batch that is given the tree types which keep flat entries, is laid out on the pages of *T*, and leaves the subtree with one of those tree types (ST1) | the call is served: the subtree has one record under the key, which a put replaces and a delete removes | the call is refused (`RecordUnderNode`, ST1), with no conflict, and the batch adds no write. Under another tree type the refusal is `NotFlat`, and by key it is what a batch that is given no tree types is refused, or the conflict of the row above | GroveDB's store writes such a batch only where a tree that keeps flat entries has a keyed child under a key of one of its own entries (grove versions 1 to 3; `engine.md`, "What differs on grove versions 1 to 3 under a tree that keeps flat records") |
 | A foreign commit is published while *T* holds a cursor, and *T* then reads through that cursor where a move that it holds decides, with none of its writes met by a commit when it calls | the call is served: an iterator reads the snapshot it was made on under the writes of *T* | the call is refused, with no conflict (MV7): with the refusal that stops the layout of the writes of *T* over the latest version where one does, and with `MoveBeside` otherwise | only with two writers at a time |
 
@@ -3335,6 +3398,7 @@ document or of the engine.
 | D13 | A batch that is given the tree types which keep flat entries and is refused by key as one that is given none is, with `NotFlat` or `NotMerk` (ST1), after a foreign commit has met a write of *T* | served; the commit is decided by RocksDB's own check of the writes of *T* (A4, A9, A10) | refused as a conflict (`BothByKey`, ST1); the commit fails while the met write is among the writes of *T* | needs two writers at a time. Where GroveDB writes both kinds into one subtree: `engine.md`, "What differs on grove versions 1 to 3 under a tree that keeps flat records". |
 | D14 | A put or a delete of a flat entry under the key of a node of its subtree's Merk, where the batch is laid out and the subtree is of a tree type that keeps flat entries: such a tree has a keyed child under a key that the tree writes an entry of its own under (grove versions 1 to 3) | served; the subtree has one record under the key, which a put replaces and a delete removes | refused (`RecordUnderNode`, ST1), and GroveDB's engine answers `NotSupported`; the batch adds no write. By key, in a transaction that a commit has met, the answer is the conflict of D13 | open (D-311). The caller has to choose the child's key as a key of the tree's own entries (`engine.md`, "What differs on grove versions 1 to 3 under a tree that keeps flat records"). |
 | D15 | A key that the transaction wrote only inside an undo scope that it rolled back, after a foreign commit wrote that key | the scope's write and the write that compensates it stay among the writes of *T*. *T* reads under the key the value the scope found there, which the rollback wrote back, and its commit fails with `Busy` | *T* writes the key no more (WT8a): it reads the committed record, and its commit is decided by the writes that are left, as after a rollback to a savepoint on either engine (cases A4, B6) | RocksDB undoes a scope by writing the old values back, and LigninDB by taking the writes out of the write set (`engine.md`, "Undo scopes"). Needs two writers at a time, which the storage of the RocksDB engine forbids a caller of undo scopes: a commit beside the scope could be overwritten by the value that is written back. |
+| D16 | A read of a flat entry in the data column of a subtree whose Merk a change set of *T* names, under a key that the committed tree of the Merk has a node under and *T* wrote nothing under, or under a cursor while that tree has a node in the version the cursor reads, after a foreign commit has met a write of *T* | served; the subtree has one record under each key | refused as a conflict (`RecordsByKey`, WT7b), the read alone; the commit fails while the met write is among the writes of *T*, and after a rollback that takes it back the read is answered from the pages of *T* | needs two writers at a time, and a keyed child that *T* wrote under a tree that keeps flat entries. Which nodes a change set left as flat entries is known where it is laid out, and by key nothing is. |
 
 Three things that might look like differences are not. A second write
 transaction is allowed on both engines and conflicts by the same rule (CF7).

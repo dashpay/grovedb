@@ -305,7 +305,7 @@ A dump **does not carry**:
 
 - **what is under the subtree**: the subtrees of the trees that a dumped Merk holds, each of which is a subtree of its own, with its own prefix.
 - **the secondary Merks of an indexed tree**, which its element hosts beside the Merk of its path ([An indexed tree hosts several Merks](#an-indexed-tree-hosts-several-merks)). An indexed tree is refused, by the dump, by the load and by `subtree_root_as`.
-- **a Merk under the prefix of a tree that keeps its data flat**, which an append-only tree with a keyed child under it has on grove versions 1 to 3 (D-282). On RocksDB the flat cursor is the cursor of every record under the prefix, so such node records are dumped as flat records. The pair is not for such a tree.
+- **a Merk under the prefix of a tree that keeps its data flat**, which an append-only tree with a keyed child under it has on grove versions 1 to 3 (D-282). On RocksDB the flat cursor is the cursor of every record under the prefix, so such node records are dumped as flat records. In its own transaction the cursor of flat records stands on the key of a node that the transaction wrote and gives no value there; a walk is refused and not shortened. A dump through such a transaction is refused with the dump's own sentence, "a cursor at a record returned no key or value", and nothing is damaged there: every read through the transaction answers and is charged as before the dump, and the transaction commits (`tests/both_kinds.rs`, `a_dump_through_the_transaction_that_made_a_keyed_child_is_refused_and_damages_nothing`). The pair is not for such a tree.
 - **the entry of the subtree directory**, which LigninDB keeps of a subtree beside its records.
 - **the root Merk**, which no element hosts.
 
