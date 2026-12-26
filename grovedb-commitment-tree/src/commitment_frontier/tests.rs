@@ -7,6 +7,7 @@ use orchard::{
 use crate::{
     commitment_frontier::{empty_sinsemilla_root, CommitmentFrontier, EMPTY_SINSEMILLA_ROOT},
     test_utils::test_leaf,
+    CommitmentTreeError,
 };
 
 #[test]
@@ -305,4 +306,43 @@ fn test_deserialize_invalid_frontier_flag() {
         msg.contains("invalid frontier flag: 0x42"),
         "expected 'invalid frontier flag' error, got: {msg}"
     );
+}
+
+/// The last free position is accepted and the one after it is refused, with
+/// the root walk charged either way.
+#[test]
+fn deferred_root_fills_the_tree_like_append() {
+    let last = u64::from(u32::MAX);
+    let mut bytes = vec![0x01];
+    bytes.extend_from_slice(&(last - 1).to_be_bytes());
+    bytes.extend_from_slice(&test_leaf(0));
+    bytes.push(31);
+    for i in 1..=31 {
+        bytes.extend_from_slice(&test_leaf(i));
+    }
+    let mut eager = CommitmentFrontier::deserialize(&bytes).expect("frontier");
+    let mut deferred = eager.clone();
+
+    let e = eager.append(test_leaf(40));
+    let d = deferred.append_deferred_root(test_leaf(40));
+    assert_eq!(e.cost.sinsemilla_hash_calls, 32);
+    assert_eq!(e.cost, d.cost);
+    d.value.expect("last position");
+    assert_eq!(e.value.expect("last position"), deferred.root_hash());
+
+    let e = eager.append(test_leaf(41));
+    let d = deferred.append_deferred_root(test_leaf(41));
+    assert_eq!(e.cost.sinsemilla_hash_calls, 64);
+    assert_eq!(e.cost, d.cost);
+    assert!(matches!(e.value, Err(CommitmentTreeError::TreeFull)));
+    assert!(matches!(d.value, Err(CommitmentTreeError::TreeFull)));
+    assert_eq!(eager.serialize(), deferred.serialize());
+
+    let e = eager.append([0xFF; 32]);
+    let d = deferred.append_deferred_root([0xFF; 32]);
+    assert_eq!(e.cost, d.cost);
+    assert!(matches!(
+        d.value,
+        Err(CommitmentTreeError::InvalidFieldElement)
+    ));
 }

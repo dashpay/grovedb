@@ -19,8 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `undo_scope_depth` and `is_poisoned` on a transaction: how many undo scopes
   are open, and whether a failed rewind or a native savepoint set inside a
   scope left it usable only for a full `rollback`.
+- `CommitmentTree::append_raw_deferred_anchor` (`grovedb-commitment-tree`):
+  `append_raw` without deriving the Sinsemilla root, at the same cost.
 
 ### Changed
+- A batch of `CommitmentTreeInsert` ops derives the Sinsemilla root once per
+  tree instead of once per note and once more at the end. Roots, stored bytes,
+  errors and costs are unchanged.
 - Only for a transaction that uses undo scopes: a commit with a scope open is
   refused and consumes the transaction, `rollback_to_savepoint` is refused
   while one is open, and `set_savepoint` inside one poisons the transaction.

@@ -36,6 +36,7 @@ mod checkpoint_tests;
 mod chunk_branch_proof_tests;
 mod chunk_proof_row_binding_tests;
 mod clear_append_tree_tests;
+mod commitment_tree_batch_anchor_tests;
 mod commitment_tree_cost_bound_tests;
 mod commitment_tree_tests;
 mod conditional_branch_without_subquery_tests;
