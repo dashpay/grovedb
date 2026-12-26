@@ -1340,9 +1340,10 @@ impl Ord for QueryItem {
         let self_as_range_set = self.to_range_set();
         let other_as_range_set = other.to_range_set();
 
+        let compare_start = self_as_range_set.start.cmp(&other_as_range_set.start);
+
         // if start is equal then use the size of the set to compare
         // the smaller set is considered less
-        let compare_start = self_as_range_set.start.cmp(&other_as_range_set.start);
         if compare_start == Ordering::Equal {
             self_as_range_set.end.cmp(&other_as_range_set.end)
         } else {
