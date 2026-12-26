@@ -382,6 +382,9 @@ pub struct Session {
     /// The prefix of the base Merk of the store, where the session was
     /// told it: the log names that Merk as what it is.
     pub(super) base: Option<Subtree>,
+    /// Which tree types keep their data as flat records, where the
+    /// session was told ([`Self::with_flat_kinds`]).
+    pub(super) flat_kinds: Option<crate::txn::FlatKinds>,
     /// The transactions that are open, each by what it holds: a commit
     /// compares its key set with each of them when it is published
     /// (`transactions.md` CF3).
@@ -422,6 +425,7 @@ impl Session {
             commit: Mutex::default(),
             group: Mutex::default(),
             base: None,
+            flat_kinds: None,
             open: Mutex::default(),
             counts: Counts::default(),
         })
@@ -523,6 +527,19 @@ impl Session {
     #[must_use]
     pub fn with_base(mut self, base: Subtree) -> Self {
         self.base = Some(base);
+        self
+    }
+
+    /// The session, told which tree types keep their data as flat
+    /// records of the data column: `kinds` says it of the bytes that a
+    /// subtree was entered with. Under a subtree of such a type a key
+    /// holds a flat record or a node of the Merk of its keyed children,
+    /// and not both, so a node that a batch puts there takes the flat
+    /// record under its key (`transactions.md` ST1). A session that is
+    /// told nothing looks for no flat record under a node.
+    #[must_use]
+    pub fn with_flat_kinds(mut self, kinds: crate::txn::FlatKinds) -> Self {
+        self.flat_kinds = Some(kinds);
         self
     }
 

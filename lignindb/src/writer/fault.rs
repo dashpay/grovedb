@@ -119,6 +119,10 @@ pub(super) enum Fault {
     /// What stands under a prefix is kept over an enter of the
     /// transaction under that prefix.
     StandingKeptOverAnEnter,
+    /// A node that is put under a key of a tree that keeps flat records
+    /// leaves the flat record under that key. The model writes no flat
+    /// record into the data column: the tests of the kinds plant it.
+    NodeLeavesFlatRecord,
     /// The namespaces of the pages are not asked: a subtree that no
     /// host's record answers for is found only where a host's record
     /// answers for it, which is nowhere.

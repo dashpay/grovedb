@@ -30,6 +30,9 @@
 //!   a tree whose element has no field for the root of a Merk: with
 //!   nothing in it, with records, and, on the grove versions that take
 //!   one, with a keyed child.
+//! - [`a_child_made_under_the_key_of_a_record_of_its_tree_takes_the_record_over_pages`]:
+//!   a keyed child that is made under the key of a record of such a
+//!   tree: its node takes the record.
 //! - [`a_tree_that_was_emptied_in_the_pages_is_dropped_replaced_and_made_again_as_on_rocksdb`]:
 //!   a Merk with no node, which the cell of its host names no root for,
 //!   and a tree that was never written into.
@@ -80,7 +83,7 @@ use lignin_testkit::{
     golden::run::STACK_BYTES,
     workload::{
         apply, AppendEntry, BatchOp, Features, IndexedTree, Op, Path, Query, QueryItem, Read,
-        StreamEngine, Transactions, Workload, Write,
+        StreamEngine, Transactions, TreeRead, Workload, Write,
     },
 };
 use lignindb::{
@@ -1086,6 +1089,103 @@ fn a_tree_of_flat_records_in_the_pages_is_dropped_replaced_and_made_again_as_on_
             "no host left its answer unsaid: {kinds:?}"
         );
     }
+}
+
+/// The key of the first record of a Merkle mountain range in the data
+/// keyspace of its tree: the position of the node as eight bytes, with
+/// the first bit set.
+fn first_record() -> Vec<u8> {
+    (1u64 << 63).to_be_bytes().to_vec()
+}
+
+/// A keyed child is made under the key of a record of its tree. A key
+/// holds one record, so the node of the child takes the flat record:
+/// RocksDB has one record under the key still, and today's engine has
+/// the node and no flat record. The record stands in the pages, or was
+/// appended over them and is in the writer's layer. The tree has lost
+/// the record of its first node, and the typed reads that need it say
+/// so each in the engine's way, which is on the list of today's engine
+/// (`engine.md`, "What differs on grove versions 1 to 3 under a tree
+/// that keeps flat records"): RocksDB decodes the child's node as a
+/// node of the tree and fails, and today's engine finds no record. So
+/// the writer is held to today's engine, on the grove versions that
+/// take the child. The tree is then deleted or put over with an item,
+/// and a tree is made at its path again.
+///
+/// No stored records are compared: the listing of the runner reads the
+/// flat records of the tree by a cursor that is not for a tree with a
+/// node under the key of a record.
+#[test]
+fn a_child_made_under_the_key_of_a_record_of_its_tree_takes_the_record_over_pages() {
+    let mut wrong = Vec::new();
+    let mut ran = 0;
+    for (number, version) in grove_versions() {
+        for in_the_pages in [true, false] {
+            let tree = b"flat".to_vec();
+            let under = vec![tree.clone()];
+            let key = first_record();
+            let append = Op::Write(Write::Append {
+                path: under.clone(),
+                entry: AppendEntry::Mmr(b"a leaf".to_vec()),
+            });
+            let mut setup = vec![
+                insert(&[], b"beside", Element::empty_tree()),
+                insert(&[b"beside".to_vec()], b"k", item(b"v")),
+                insert(&[], &tree, Element::empty_mmr_tree()),
+            ];
+            // The record: in the pages, or appended over them.
+            let mut first = Vec::new();
+            match in_the_pages {
+                true => setup.push(append),
+                false => first.extend([append, Op::Commit]),
+            }
+            setup.push(Op::Commit);
+            let child = put_over(&under, &key, item(b"a keyed child"));
+            // A grove version that refuses the keyed child is no case.
+            let whole: Vec<Op> = (setup.iter().chain(&first).cloned())
+                .chain([child.clone()])
+                .collect();
+            if !taken(&whole, version) {
+                println!("grove version {number}: the child is not taken");
+                continue;
+            }
+            for how in [How::Dropped, How::Replaced] {
+                let named = format!(
+                    "grove version {number}, the record in the pages {in_the_pages}, {how:?}"
+                );
+                let typed = |read: TreeRead| {
+                    Op::Read(Read::Tree {
+                        path: under.clone(),
+                        read,
+                    })
+                };
+                let ops: Vec<Op> = (first.iter().cloned())
+                    .chain([child.clone(), Op::Commit, get(&under, &key)])
+                    .chain([TreeRead::MmrLeafCount, TreeRead::MmrValue(0)].map(typed))
+                    .chain(history(&[], &tree, how))
+                    .collect();
+                let listed = Listed {
+                    name: "a child made under the key of a record of its tree takes the record, \
+                           and the typed reads that need the record differ",
+                    parts: "cost, error",
+                    line: "deserialize node at pos 0".to_owned(),
+                };
+                match held_to_today(&named, &setup, ops, version, Stored::Never, &listed) {
+                    Ok(run) => {
+                        ran += 1;
+                        println!("{named}: {}", outcome(&run));
+                    }
+                    Err(error) => wrong.push(error),
+                }
+            }
+        }
+    }
+    println!("{ran} runs ended as today's engine's");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    assert!(
+        ran > 0 || setting("KEEPS_NOTHING_GROVE_VERSION", 0) > 3,
+        "no grove version took the child"
+    );
 }
 
 /// A tree that was written into and emptied, in the pages: its Merk

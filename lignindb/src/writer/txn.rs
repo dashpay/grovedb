@@ -1976,6 +1976,10 @@ struct Planned<'a> {
     dated: Vec<(Unit, Key, Held, bool)>,
     /// The record keys whose kept value is taken to be met.
     taken: Vec<(Unit, Key)>,
+    /// The flat records that a node of the batch takes: each under the
+    /// key of a node that is put, in the data column of a subtree whose
+    /// tree type keeps flat records.
+    flats: Vec<(Unit, Key)>,
     /// The Merks whose root the batch states as another than it was.
     roots: Vec<(Generation, Option<Key>)>,
     /// Of those that nothing hosts, the roots that are nodes of the
@@ -4778,6 +4782,10 @@ impl<'s> Txn<'s> {
         for (unit, key) in &planned.taken {
             state.take(*unit, key);
         }
+        // The key is dated by the write of its node.
+        for (unit, key) in &planned.flats {
+            state.put_flat(*unit, key.as_slice(), None);
+        }
         for record in batch.records {
             let (unit, key, value) = match *record {
                 RecordWrite::Put { unit, key, value } => {
@@ -4879,6 +4887,30 @@ impl<'s> Txn<'s> {
             keys.extend(of_pages);
         }
         Ok(keys)
+    }
+
+    /// Whether the Merk that stands under `subtree` is of a tree type
+    /// that keeps its data as flat records, by what the session was
+    /// told ([`Session::with_flat_kinds`]): the nodes of such a Merk are
+    /// those of the keyed children of its tree. `false` in a session
+    /// that was told nothing, and where nothing stands.
+    fn keeps_flat(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        subtree: Subtree,
+    ) -> Result<bool, WriterError> {
+        let Some(kinds) = self.session.flat_kinds else {
+            return Ok(false);
+        };
+        if state.quiet() {
+            let asked = OfBase(base, Asker::Write);
+            let of_pages = self.session.of_pages(subtree, &asked)?;
+            return Ok(of_pages.is_some_and(|merk| kinds(merk.tree_type.as_slice())));
+        }
+        let stood = state.stood(self.session, subtree)?;
+        let merk = stood.own.as_ref().or(stood.committed.as_ref());
+        Ok(merk.is_some_and(|merk| kinds(merk.tree_type.as_slice())))
     }
 
     /// Whether the transaction reads a flat record under `key` of `unit`.
@@ -5046,6 +5078,11 @@ impl<'s> Txn<'s> {
         let under = self.written_under(state, base, subtree, told)?;
         let generation = under.own;
         let counts = self.session.counts();
+        // Under a tree that keeps flat records a key holds one record:
+        // a node that is put takes the flat record under its key.
+        let takes_flat = !merk.nodes.is_empty()
+            && !planted(Fault::NodeLeavesFlatRecord)
+            && self.keeps_flat(state, base, subtree)?;
         // A batch that took a subtree out is applied as its handles
         // read into the Merks that stand as they stood before its
         // subtrees were applied, and into no other: a Merk that it
@@ -5123,6 +5160,9 @@ impl<'s> Txn<'s> {
         // what the node replaces.
         let mut nodes: Vec<(Identity, Old)> = Vec::with_capacity(merk.nodes.len());
         for node in merk.nodes {
+            if takes_flat && self.has_flat(state, base, unit, node.key)? {
+                planned.flats.push((unit, Key::new(node.key)));
+            }
             // The handle's place of the node names it only while the
             // transaction is as the handle read it.
             let named = node.at.filter(|_| told.as_read);

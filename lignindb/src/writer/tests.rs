@@ -1411,3 +1411,77 @@ fn a_kept_value_is_dated_at_its_read_as_far_back_as_64_commits() {
     // cannot be dated, and is taken to be met (CF3).
     assert_eq!(ended(65, false), Err(WriterError::Conflict));
 }
+
+/// The tree type that the pages of these tests have for `X`, taken as
+/// one that keeps flat records.
+fn keeps_flat(tree_type: &[u8]) -> bool {
+    tree_type == [0]
+}
+
+/// Whether `txn` reads a flat record under `key` of the data column of
+/// `X`, over `pages`.
+fn has_data_record(pages: &Pages, txn: &Txn<'_>, key: &[u8]) -> bool {
+    let unit = Unit::data(X);
+    match txn.flat(&Asked(pages), unit, key).unwrap() {
+        Flat::Held(held) => held.is_some(),
+        Flat::Pages(under) => {
+            let of_pages = Unit::new(unit.column, under);
+            pages.flat.contains_key(&(of_pages, key.to_vec()))
+        }
+    }
+}
+
+/// Under a subtree whose tree type keeps flat records a key holds one
+/// record (`transactions.md` ST1): a node that a batch puts takes the
+/// flat record of the data column under its key, whether a commit wrote
+/// the record, the pages hold it, or the transaction wrote it. The
+/// transaction reads none of the three afterwards, and neither does one
+/// that begins after its commit. A session that was told no such tree
+/// type leaves the records, and so does the planted fault.
+#[test]
+fn a_node_put_under_a_tree_that_keeps_flat_records_takes_the_flat_record_under_its_key() {
+    const KEYS: [&[u8]; 3] = [b"c", b"p", b"t"];
+    let unit = Unit::data(X);
+    let node = |key: &'static [u8]| put(key, &[3; 32], ValuePut::Value(b"a node"), None);
+    let record = |txn: &Txn<'_>, pages: &Pages, key: &'static [u8]| {
+        let record = [RecordWrite::put(Column::Data, X, key, b"a flat record")];
+        let batch = Batch {
+            records: &record,
+            ..Batch::default()
+        };
+        (txn.apply(&batch, &Staged::at(txn.stamp()), pages)).expect("the record is put");
+    };
+    // The records that are read once the three nodes are put: by the
+    // transaction that put them, and by one that begins after it.
+    let left = |told: bool, fault: Option<Fault>| {
+        let session = Session::over(2).unwrap();
+        let session = match told {
+            true => session.with_flat_kinds(keeps_flat),
+            false => session,
+        };
+        let mut pages = Pages::default();
+        let of_pages = (unit, b"p".to_vec());
+        pages.flat.insert(of_pages, b"a flat record".to_vec());
+        let first = session.begin();
+        record(&first, &pages, b"c");
+        assert_eq!(first.commit(), Ok(Committed::Published(1)));
+        let txn = session.begin();
+        record(&txn, &pages, b"t");
+        assert_eq!(
+            KEYS.map(|key| has_data_record(&pages, &txn, key)),
+            [true; 3]
+        );
+        plant(fault);
+        let applied = apply(&txn, &pages, &KEYS.map(node), &[]);
+        plant(None);
+        applied.expect("the nodes are put");
+        let own = KEYS.map(|key| has_data_record(&pages, &txn, key));
+        assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+        let after = session.begin();
+        (own, KEYS.map(|key| has_data_record(&pages, &after, key)))
+    };
+    assert_eq!(left(true, None), ([false; 3], [false; 3]));
+    assert_eq!(left(false, None), ([true; 3], [true; 3]));
+    let planted = left(true, Some(Fault::NodeLeavesFlatRecord));
+    assert_eq!(planted, ([true; 3], [true; 3]));
+}
