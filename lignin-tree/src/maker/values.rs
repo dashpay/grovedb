@@ -294,9 +294,8 @@ pub(super) struct Small {
 /// The shared value pages that are still filled.
 ///
 /// A small Merk's values go together into the first page with room for
-/// them among those that are still filled; where there is none, a new
-/// page is begun. A page is still filled while small Merks get their
-/// pages at the spine page it was begun at or at the next one.
+/// them among those that can accept entries; where there is none, a new
+/// page is begun.
 #[derive(Debug, Default)]
 pub(super) struct SharedPages {
     filling: VecDeque<(u64, PageNumber, Vec<Entry>, usize)>,
@@ -304,8 +303,8 @@ pub(super) struct SharedPages {
 
 impl SharedPages {
     /// Gives the values of a small Merk their page, at the spine page
-    /// with the ordinal `at`. The pages that were begun before the spine
-    /// page ahead of that one are made first.
+    /// with the ordinal `at`. Pages begun before the previous spine page
+    /// are made first.
     pub fn take<L: Load>(
         &mut self,
         load: &mut L,

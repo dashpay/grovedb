@@ -246,8 +246,8 @@ fn a_node_with_two_records_and_links_that_go_round_are_refused() {
 
 #[test]
 fn links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused() {
-    // Records that are each the right child of the one before: 512 of
-    // them are a Merk as deep as one may be, and one more is not.
+    // A chain of 512 right-linked records reaches the walk's depth
+    // limit. A chain of 513 exceeds it.
     const A_PAGE: usize = 50;
     for count in [512usize, 513] {
         let mut store = MemStore::new();

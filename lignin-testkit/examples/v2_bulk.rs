@@ -13,8 +13,8 @@
 //! record of its node in `DIR` byte for byte (unless `--no-source`), and
 //! the pages on the way to each record are counted.
 //!
-//! `--budget` is the memory the builder holds at most, in MiB; without it
-//! the builder holds the whole grove and lays it out in one piece.
+//! `--budget` is the builder's budget in MiB; without it the builder
+//! holds the whole grove and lays it out in one piece.
 
 use std::{path::PathBuf, time::Instant};
 

@@ -194,7 +194,7 @@ The pool's account of its memory is held by `a_large_pool_allocates_its_fixed_me
 
 ## 5. The counting allocators
 
-Tests that promise "this path allocates nothing", and the one that promises "this holds no more than its budget", measure it at the allocator. Each such test target has its own `CountingAllocator`: an `unsafe impl GlobalAlloc` of four methods, each of which counts in a thread-local cell and hands its arguments to the same method of `System`. They are test targets, outside their crates' libraries, which keep `#![forbid(unsafe_code)]` (or, for `lignin-store`, the one `allow` of section 1).
+Tests that promise "this path allocates nothing", and the one that measures what a builder holds under a budget, measure it at the allocator. Each such test target has its own `CountingAllocator`: an `unsafe impl GlobalAlloc` of four methods, each of which counts in a thread-local cell and hands its arguments to the same method of `System`. They are test targets, outside their crates' libraries, which keep `#![forbid(unsafe_code)]` (or, for `lignin-store`, the one `allow` of section 1).
 
 <!-- allocators:start -->
 | Test target | A test that runs under the allocator |
@@ -208,7 +208,7 @@ Tests that promise "this path allocates nothing", and the one that promises "thi
 | `lignin-store/tests/load_alloc.rs` | `a_load_with_grown_buffers_allocates_nothing` |
 | `lignin-tree/tests/cursor_alloc.rs` | `a_cursor_that_has_grown_allocates_nothing` |
 | `lignin-tree/tests/hash_alloc.rs` | `an_evaluation_allocates_for_its_lists_and_not_for_each_node` |
-| `lignin-tree/tests/maker_alloc.rs` | `the_builder_holds_no_more_than_its_budget` |
+| `lignin-tree/tests/maker_alloc.rs` | `a_merk_of_150_000_nodes_is_built_within_its_budget` |
 | `lignin-tree/tests/node_alloc.rs` | `reading_a_node_allocates_nothing` |
 <!-- allocators:end -->
 

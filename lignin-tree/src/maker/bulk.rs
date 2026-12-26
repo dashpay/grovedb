@@ -23,9 +23,9 @@ pub struct BulkParams {
     /// How full a spine page is made, in percent of the room of its
     /// records: 50 to 100.
     pub fill: u8,
-    /// The memory the builder holds at most, in bytes: the records whose
-    /// page is not made, and the values that wait for a value page. Near
-    /// it, the builder lays out a part of what it holds.
+    /// The memory the builder is to hold of the nodes it was given, in
+    /// bytes. Near it, the builder lays out a part of what it holds
+    /// (`docs/lignindb/v2-maker.md`, M23 and M24).
     pub budget: usize,
 }
 
@@ -171,8 +171,8 @@ pub struct BulkReport {
     /// How often it laid out what it held before the node above came,
     /// because it held more than its budget.
     pub stretches: u64,
-    /// The most memory it held, by its own account: the records whose
-    /// page was not made, and the values that waited for a value page.
+    /// The maximum of its account of what it holds, sampled after each
+    /// node.
     pub held_peak: usize,
 }
 
@@ -305,10 +305,9 @@ fn height(link: Option<&HeldLink>) -> u16 {
 ///
 /// # What it holds
 ///
-/// The records whose page is not made yet, and the values that wait for
-/// a value page: of a Merk that is being given, less than half a page of
-/// them; of a small Merk, all of them, until their shared page is made.
-/// The rules are those of `docs/lignindb/v2-maker.md`, by their numbers.
+/// It holds records awaiting their spine pages and entries awaiting
+/// encoding into value pages. The rules are those of
+/// `docs/lignindb/v2-maker.md`, by their numbers.
 ///
 /// Where no layout was early, [`Self::place`] lays out the spine of its
 /// Merk in one layout, as [`pack`](super) says (M9, M10).
@@ -692,14 +691,14 @@ impl Bulk {
         let own_value_pages = match &mut open.values {
             Values::Own(pages) => {
                 pages.end(load, &mut self.report.values)?;
-                // A Merk with no node is not said to have its values in
-                // pages of its own, though an early layout gave it some.
+                // An empty Merk can be in `Values::Own` with no value
+                // page.
                 open.nodes > 0 && open.outside == open.nodes
             }
             Values::Undecided(entries, bytes) => {
                 if let (Some(root), false) = (open.done, entries.is_empty()) {
-                    // Too few for pages of its own: they wait for the
-                    // shared page that the place of the root decides.
+                    // Too few for pages of its own: they wait for a
+                    // shared page (`docs/lignindb/v2-maker.md`, M15).
                     let small = Small {
                         asking: entries.len() + 1,
                         entries: std::mem::take(entries),

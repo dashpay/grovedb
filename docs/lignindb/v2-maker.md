@@ -153,12 +153,11 @@ rules here are for the longer ones.
 
 - **M23. `BulkParams::budget` is the memory that the builder is to hold of
   the nodes it was given,** in bytes; the default is 512 MiB. `Bulk::held`
-  is the builder's account of that memory: the held records, with their
-  keys, their values and what they say of the Merks they host, and the
-  values whose value page is not made yet. `BulkReport::held_peak` is the
-  most the account came to. The account leaves out the builder's tables of
-  the Merks that are open or ended and the lists that a layout makes while
-  it runs.
+  counts held records with their keys, inline values and hosting, plus
+  value entries awaiting encoding. `BulkReport::held_peak` tracks the
+  maximum sampled after each node. The account leaves out the builder's
+  tables of the Merks that are open or ended and the lists that a layout
+  makes while it runs.
 - **M24. Above seven eighths of the budget the builder makes early
   layouts** until it holds five eighths or nothing is left that is worth
   one (less than 32 KiB). Of what waits for a node that was not given yet,
@@ -167,11 +166,9 @@ rules here are for the longer ones.
   with what comes above; the records of the level under the top begin pages
   (M9). Only where no such subtree is left does it lay out one that has
   pages under it already. The eighth above is for what the account of M23
-  leaves out. The builder refuses no budget, and it keeps one only where
-  the budget is large against what an early layout leaves held: the nodes
-  that wait for a child that was not given yet, the tops of the subtrees
-  that were laid out early, and every waiting subtree of less than 32 KiB.
-  `held_peak` says what it came to.
+  leaves out. The builder accepts every budget. Records that an early
+  layout leaves held and value entries awaiting encoding can keep the
+  account above budget.
 - **M25. A budget changes no record and no value. It can make ways
   longer.** The pages above a subtree that was laid out early end where the
   pages of that subtree begin, wherever that is, so a way can pass a page
@@ -306,7 +303,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M18 | `Bulk::end` | `the_flag_is_set_only_where_every_value_lies_in_the_merks_own_pages`, `one_short_value_in_a_large_merk_is_read_by_a_range_of_its_records`, `a_merk_with_no_node_that_is_open_at_an_early_layout_has_no_flag` |
 | M19 | `FlatBulk::push` | `rows_out_of_their_order_are_refused_and_end_the_builder` |
 | M20 | `FlatBulk` | `rows_come_back_in_their_order_from_trees_of_one_to_three_levels`, `the_keys_of_a_page_share_its_prefix`, `the_longest_keys_divide_branches_of_two_separators`, `a_key_that_is_longer_than_a_branch_can_divide_is_refused`, `a_tree_with_no_row_has_no_page_and_one_with_one_row_is_a_leaf` |
-| M23, M24 | `Bulk::held`, `Bulk::relieve`, `Bulk::stretch` | `the_builder_holds_no_more_than_its_budget` (`lignin-tree/tests/maker_alloc.rs`, under a counting allocator), `above_its_budget_the_builder_lays_out_what_waits_and_holds_little` |
+| M23, M24 | `Bulk::held`, `Bulk::relieve`, `Bulk::stretch` | `a_merk_of_150_000_nodes_is_built_within_its_budget` (`lignin-tree/tests/maker_alloc.rs`, under a counting allocator), `above_its_budget_the_builder_lays_out_what_waits_and_holds_little` |
 | M25 | `Bulk::stretch` | `above_its_budget_the_builder_lays_out_what_waits_and_holds_little`, `a_large_merk_under_a_small_budget_keeps_its_chains_and_its_fill`, `a_grove_of_many_merks_under_a_small_budget_reads_back` |
 | M27 | `FlatBulk` | `the_builder_of_a_flat_tree_holds_a_page_of_each_level` (`lignin-tree/tests/maker_alloc.rs`) |
 | M28, M29 | `Bulk::make`, `values`, `FlatBulk` | `a_small_merk_is_one_page_that_reads_back`, `groves_of_every_shape_read_back_as_they_were_given`, `the_store_in_memory_gives_each_number_and_place_once_and_holds_an_image_to_both` |

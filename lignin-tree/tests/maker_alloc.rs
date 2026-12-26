@@ -1,14 +1,12 @@
-//! The bulk builder holds no more memory than its budget, measured at the
-//! allocator.
+//! What the bulk builder holds under a budget, measured at the allocator.
 //!
 //! The test binary runs under an allocator that counts the bytes the
 //! calling thread has asked for and not given back, and keeps the most.
 //! A Merk is given to the builder node by node from a generator that
 //! holds nothing of it, and the pages go to a store that keeps none. So
-//! what the allocator counts is the builder's own: the records whose page
-//! is not made, the values that wait for a value page, those of small
-//! Merks that wait for their host's page among them, and what a layout
-//! takes while it runs.
+//! what the allocator counts is the builder's own: the records awaiting
+//! their spine pages, the entries awaiting encoding into value pages, and
+//! what a layout takes while it runs.
 //!
 //! The builder of a flat tree has no budget: it holds a page of each
 //! level, and the test holds it to that.
@@ -241,7 +239,7 @@ fn build(nodes: u64, budget: usize) -> (BulkReport, u64, usize) {
 }
 
 #[test]
-fn the_builder_holds_no_more_than_its_budget() {
+fn a_merk_of_150_000_nodes_is_built_within_its_budget() {
     const NODES: u64 = 150_000;
     // In one piece it holds all of it: tens of mebibytes.
     let (whole, pages, held_whole) = build(NODES, usize::MAX);

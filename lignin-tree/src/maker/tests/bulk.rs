@@ -383,7 +383,8 @@ fn above_its_budget_the_builder_lays_out_what_waits_and_holds_little() {
             all_held.held_peak
         );
         assert!(report.stretches >= 2, "{} stretches", report.stretches);
-        // What it holds at most, by its own account: the budget.
+        // Its account, sampled after each node, stays within the
+        // budget on this Merk.
         assert!(
             report.held_peak <= budget,
             "held {} bytes of {budget}",
