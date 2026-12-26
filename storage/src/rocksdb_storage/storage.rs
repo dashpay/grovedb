@@ -291,8 +291,9 @@ impl<'db> Tx<'db> {
     ) -> Result<(), Error> {
         self.refuse_snapshot_write("put")?;
         let key = key.as_ref();
-        self.record_before_write(None, key)?;
-        self.tx.put(key, value).map_err(RocksDBError)
+        let value = value.as_ref();
+        self.record_before_write(None, key, Some(value))?;
+        self.written(self.tx.put(key, value))
     }
 
     /// Write into a named column family. Refused on a snapshot read
@@ -305,8 +306,9 @@ impl<'db> Tx<'db> {
     ) -> Result<(), Error> {
         self.refuse_snapshot_write("put")?;
         let key = key.as_ref();
-        self.record_before_write(Some(cf), key)?;
-        self.tx.put_cf(cf, key, value).map_err(RocksDBError)
+        let value = value.as_ref();
+        self.record_before_write(Some(cf), key, Some(value))?;
+        self.written(self.tx.put_cf(cf, key, value))
     }
 
     /// Delete from the default column family. Refused on a snapshot
@@ -314,8 +316,8 @@ impl<'db> Tx<'db> {
     pub(crate) fn delete<K: AsRef<[u8]>>(&self, key: K) -> Result<(), Error> {
         self.refuse_snapshot_write("delete")?;
         let key = key.as_ref();
-        self.record_before_write(None, key)?;
-        self.tx.delete(key).map_err(RocksDBError)
+        self.record_before_write(None, key, None)?;
+        self.written(self.tx.delete(key))
     }
 
     /// Delete from a named column family. Refused on a snapshot read
@@ -323,8 +325,8 @@ impl<'db> Tx<'db> {
     pub(crate) fn delete_cf<K: AsRef<[u8]>>(&self, cf: &ColumnFamily, key: K) -> Result<(), Error> {
         self.refuse_snapshot_write("delete")?;
         let key = key.as_ref();
-        self.record_before_write(Some(cf), key)?;
-        self.tx.delete_cf(cf, key).map_err(RocksDBError)
+        self.record_before_write(Some(cf), key, None)?;
+        self.written(self.tx.delete_cf(cf, key))
     }
 
     /// Replay a write batch into this transaction. Refused on a
@@ -336,7 +338,7 @@ impl<'db> Tx<'db> {
     ) -> Result<(), Error> {
         self.refuse_snapshot_write("batch apply")?;
         self.record_before_batch(batch)?;
-        self.tx.rebuild_from_writebatch(batch).map_err(RocksDBError)
+        self.written(self.tx.rebuild_from_writebatch(batch))
     }
 
     /// Consume and commit the transaction. Refused on a snapshot read
@@ -386,7 +388,9 @@ impl<'db> Tx<'db> {
     /// snapshot-read policy. Refuses open undo scopes and poisoned
     /// transactions without popping a savepoint.
     pub fn rollback_to_savepoint(&self) -> Result<(), Error> {
-        self.undo.borrow().require_closed()?;
+        let mut undo = self.undo.borrow_mut();
+        undo.require_closed()?;
+        undo.forget_written();
         self.tx.rollback_to_savepoint().map_err(RocksDBError)
     }
 }
