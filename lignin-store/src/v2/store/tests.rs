@@ -599,7 +599,7 @@ fn a_store_whose_manifest_was_taken_away_is_not_made_again() {
         Err(Error::NoStore)
     ));
     match Store::make(Arc::new(vfs.clone()), &dir(), Options::default()) {
-        Err(Error::NotAMaking { name }) => assert_eq!(name, "journal/00000001.jnl"),
+        Err(Error::NotAMaking { name }) => assert_eq!(name, "journal/00000002.jnl"),
         other => panic!("{other:?}"),
     }
     assert_eq!(fingerprint(&vfs), before, "byte for byte as it was");
@@ -1221,4 +1221,70 @@ fn a_path_is_read_as_the_file_layer_reads_it() {
         ),
         Err(Error::Io { .. })
     ));
+}
+
+#[test]
+fn a_background_view_beside_a_reader_changes_nothing_of_a_small_pool() {
+    // A reader walks 400 pages in a drawn order through a pool that holds
+    // a twentieth of them and a fifth of them. The same walk with a view
+    // of the background that reads four other pages behind each of its
+    // reads brings in and evicts as many frames, read for read.
+    const PAGES: u32 = 400;
+    const READS: u32 = 2_000;
+    for frames in [20, 80] {
+        let walk = |beside: bool| {
+            let vfs = sim();
+            let options = Options {
+                pool_bytes: frames * PAGE_SIZE,
+                ..Options::default()
+            };
+            let store = made(&vfs, options, PAGES, 4).expect("a store");
+            let view = store.view();
+            let background = view.for_background();
+            let mut draws = [0x9E37_79B9_7F4A_7C15_u64, 0xD1B5_4A32_D192_ED03];
+            let mut draw = |which: usize| {
+                let state = &mut draws[which];
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                1 + (*state % u64::from(PAGES)) as u32
+            };
+            let before = store.stats();
+            let mut misses = Vec::with_capacity(READS as usize);
+            for _ in 0..READS {
+                let inserted = store.stats().pool.inserted;
+                view.page(page(draw(0))).expect("a page");
+                misses.push(store.stats().pool.inserted != inserted);
+                for _ in 0..4 * u32::from(beside) {
+                    background.page(page(draw(1))).expect("a page");
+                }
+            }
+            let after = store.stats();
+            let read_from_files = after.brought_in - before.brought_in;
+            (
+                misses,
+                after.pool.inserted - before.pool.inserted,
+                after.pool.evicted - before.pool.evicted,
+                read_from_files,
+            )
+        };
+        let (alone, inserted, evicted, read) = walk(false);
+        let (beside, inserted_beside, evicted_beside, read_beside) = walk(true);
+        eprintln!(
+            "a pool of {frames} frames for {PAGES} pages, {READS} reads of a reader: \
+             {inserted} frames brought in and {evicted} evicted alone, {inserted_beside} and \
+             {evicted_beside} beside a background view that read {} pages from the files",
+            read_beside - inserted_beside
+        );
+        assert_eq!(
+            alone, beside,
+            "{frames}: the reader misses at the same reads"
+        );
+        assert_eq!((inserted, evicted), (inserted_beside, evicted_beside));
+        assert_eq!(
+            read, inserted,
+            "{frames}: a reader's miss is a read of a file"
+        );
+        assert!(inserted > u64::from(READS) / 2 && evicted > 0, "{frames}");
+    }
 }

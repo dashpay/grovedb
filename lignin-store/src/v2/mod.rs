@@ -29,15 +29,18 @@ pub(crate) mod base;
 pub mod error;
 pub mod files;
 pub mod image;
-#[cfg(test)]
+pub(crate) mod journal;
 pub(crate) mod ledger;
+pub(crate) mod log;
 pub mod make;
 pub mod pool;
+pub(crate) mod recover;
 pub mod rules;
 pub mod seam;
 pub mod space;
 pub mod store;
 pub mod table;
+pub mod write;
 
 pub use error::{Error, Refusal};
 pub use image::ImageFault;
@@ -50,3 +53,4 @@ pub use pool::{Pin, PoolStats};
 pub use seam::{Images, Load, Pages, Places, WriteBack, TOP_LEVELS};
 pub use store::{Options, Store, StoreStats, View};
 pub use table::{Head, Table};
+pub use write::{Committed, LoadSession, Loaded, Made, WriteSession};

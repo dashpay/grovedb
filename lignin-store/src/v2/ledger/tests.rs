@@ -8,7 +8,7 @@ use std::{
 };
 
 use lignin_format::{
-    v2::{long_page, Adopted, Counter, Identity, Image, PageNumber, Place},
+    v2::{long_page, Adopted, Counter, Identity, Image, PageNumber, PagePlace, Place},
     CommitVersion,
 };
 
@@ -18,7 +18,7 @@ use crate::v2::{
     rules::{Rule, Rules},
     seam::WriteBack,
     space::{PlaceState, Space},
-    table::Table,
+    table::{Edit, Table, RANGE},
 };
 
 fn page(number: u32) -> PageNumber {
@@ -535,6 +535,71 @@ fn a_write_back_is_held_against_the_ledger_before_anything_changes() {
     assert!(ledger
         .prepare(session, &WriteBack::new(version(6), ahead))
         .is_ok());
+}
+
+#[test]
+fn a_table_whose_lower_range_has_no_page_is_given_its_filler_by_the_next_write_back() {
+    // A table made directly in the state that the format does not write:
+    // a page beyond the border of a directory range, and no page of the
+    // store's own in the range below.
+    let empty = Table::empty(Arc::default());
+    let mut edit = Edit::of(&empty);
+    let mut space = Space::new(Place::MAX_INDEX);
+    for (number, at) in [(5, 1), (RANGE + 7, 2)] {
+        edit.set(page(number), Some(place(at)));
+        (space.change(place(at), PlaceState::Free, PlaceState::Taken)).expect("a free place");
+    }
+    let table = edit.finish(empty.head(), Arc::from([]), 0);
+    let mut ledger = Ledger::new(Rules::ALL, space, table, Vec::new()).expect("a ledger");
+    let nothing = WriteBack::new(version(0), Counter::NONE);
+    assert_eq!(ledger.fillers(&nothing), (vec![page(RANGE)], vec![]));
+
+    // The write-back writes it at a place of its own, in its record.
+    let session = ledger.begin().expect("a session");
+    let at = ledger.place(session).expect("a place");
+    let prepared =
+        (ledger.prepare_with(session, &nothing, &[(page(RANGE), at)], &[])).expect("a write-back");
+    assert_eq!(
+        prepared.pages,
+        [PagePlace {
+            page: page(RANGE),
+            place: Some(at)
+        }]
+    );
+    ledger.recorded(session, prepared).expect("a record");
+    ledger.hand_over().expect("a hand-over");
+    assert_eq!(ledger.latest().place(page(RANGE)), Some(at));
+    assert_eq!(ledger.fillers(&nothing), (vec![], vec![]));
+
+    // No session is given the number, below the border or beyond it, and
+    // a filler that the store was not given a place for is refused.
+    let session = ledger.begin().expect("a session");
+    ledger.begin_numbers_at(page(RANGE - 1));
+    assert_eq!(ledger.number(session).expect("a number"), page(RANGE - 1));
+    assert_eq!(ledger.number(session).expect("a number"), page(RANGE + 1));
+    assert_eq!(
+        refusal(ledger.prepare_with(session, &nothing, &[(page(2 * RANGE), place(900))], &[])),
+        Refusal::ForeignPlace { place: place(900) }
+    );
+    assert_eq!(
+        refusal(ledger.prepare_with(session, &nothing, &[], &[page(2 * RANGE)])),
+        Refusal::ForeignPage {
+            page: page(2 * RANGE)
+        }
+    );
+
+    // The page beyond the border is given up: the filler goes with it,
+    // in the same record, and its place is free after the hand-over.
+    let mut gone = WriteBack::new(version(0), Counter::NONE);
+    gone.give_up(page(RANGE + 7));
+    assert_eq!(ledger.fillers(&gone), (vec![], vec![page(RANGE)]));
+    let prepared =
+        (ledger.prepare_with(session, &gone, &[], &[page(RANGE)])).expect("a write-back");
+    assert_eq!(prepared.freed, [place(2), at]);
+    ledger.recorded(session, prepared).expect("a record");
+    ledger.hand_over().expect("a hand-over");
+    assert_eq!(ledger.latest().numbers().collect::<Vec<_>>(), [page(5)]);
+    assert_eq!(ledger.space().state(at), PlaceState::Free);
 }
 
 #[test]

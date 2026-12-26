@@ -92,6 +92,18 @@ pub(crate) fn lay_out(
     space: &mut Space,
     shared: Option<(&Table, &Lies)>,
 ) -> Result<(Lies, Vec<OwnPage>), Error> {
+    lay_out_with(table, space, shared, true)
+}
+
+/// As [`lay_out`]. With `clean` false it is the planted defect of
+/// `Rule::CleanFreeMap`: the free map says what `space` says, with every
+/// place that the running store holds or has given out.
+pub(crate) fn lay_out_with(
+    table: &Table,
+    space: &mut Space,
+    shared: Option<(&Table, &Lies)>,
+    clean_map: bool,
+) -> Result<(Lies, Vec<OwnPage>), Error> {
     let mut lies = Lies::default();
     let mut pages = Vec::new();
     for (index, part) in table.parts().iter().enumerate() {
@@ -123,23 +135,27 @@ pub(crate) fn lay_out(
         pages.push(OwnPage { place, image });
         lies.directory.push(place);
     }
-    // The free map has a page for every 32,672 places up to the last one
-    // that is taken, and its own pages are among those places.
-    loop {
-        let needed: u32 = space
+    // The free map is of what the table and the base's own pages name,
+    // and of nothing else that the store holds or has taken while it
+    // runs. It has a page for every 32,672 places up to the last one that
+    // is taken so, and its own pages are among those places.
+    let files: Vec<(u8, bool)> = space.own_files().map(|file| (file, true)).collect();
+    let clean = loop {
+        let clean = space_of(table, &lies, &files, space.limit())?;
+        let needed: u32 = clean
             .own_files()
-            .map(|file| free_map_pages(space.taken_extent(file)))
+            .map(|file| free_map_pages(clean.taken_extent(file)))
             .sum();
         if lies.free_map.len() as u32 >= needed {
-            break;
+            break clean;
         }
         lies.free_map.push(take(space)?);
-    }
+    };
     lies.free_map.sort_unstable();
     let mut places = lies.free_map.clone().into_iter();
     let mut ordered = Vec::with_capacity(lies.free_map.len());
-    for file in space.own_files() {
-        for page in 0..free_map_pages(space.taken_extent(file)) {
+    for file in clean.own_files() {
+        for page in 0..free_map_pages(clean.taken_extent(file)) {
             let place = places.next().ok_or(Error::Damaged {
                 what: "the free map has fewer places than pages",
             })?;
@@ -150,7 +166,11 @@ pub(crate) fn lay_out(
                 .min(Place::MAX_INDEX);
             for index in first..=last {
                 let at = Place::new(file, index).ok_or(Error::NoPlace)?;
-                if space.state(at) != PlaceState::Taken {
+                let free = match clean_map {
+                    true => clean.state(at) != PlaceState::Taken,
+                    false => space.state(at) == PlaceState::Free,
+                };
+                if free {
                     builder.free(at).map_err(format)?;
                 }
             }
@@ -163,6 +183,21 @@ pub(crate) fn lay_out(
     }
     lies.free_map = ordered;
     Ok((lies, pages))
+}
+
+/// The last place of each page file of `files` that the base of `table`,
+/// which lies in `lies`, has taken: what a manifest says of the length of
+/// a page file.
+pub(crate) fn extents_of(
+    table: &Table,
+    lies: &Lies,
+    files: &[(u8, bool)],
+    limit: u32,
+) -> Result<Vec<(u8, u32)>, Error> {
+    let clean = space_of(table, lies, files, limit)?;
+    Ok((files.iter())
+        .map(|(file, _)| (*file, clean.taken_extent(*file)))
+        .collect())
 }
 
 /// What reads a page of a base: the bytes at a place.

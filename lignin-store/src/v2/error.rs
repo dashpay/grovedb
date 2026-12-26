@@ -83,6 +83,45 @@ pub enum Error {
     /// The session is none of the store's: it was carried out, adopted or
     /// dropped before, or there is no write-back to hand over.
     NoSession,
+    /// The bytes that were given for a commit are not the one whole group
+    /// of the commit after the last, as the log reads groups: what the
+    /// scan failed, or `None` where the bytes hold more or less than one
+    /// group. Nothing was written.
+    Group(Option<lignin_format::v2::Error>),
+    /// The commit has not happened and never will: its group did not
+    /// reach the log. The session goes on, and takes the next commit once
+    /// the log has turned to another file.
+    CommitFailed {
+        /// The file layer's error.
+        error: io::Error,
+    },
+    /// Nothing was taken, and the call can be made again: the store has
+    /// something to settle first, which needs room on the device.
+    NotReady {
+        /// What it waits for.
+        why: &'static str,
+    },
+    /// Whether what was asked for happened is not known, now or after a
+    /// crash. The session takes no write any more; the next open settles
+    /// it.
+    Unsettled {
+        /// The file layer's error.
+        error: io::Error,
+    },
+    /// The session takes no write any more, since a sync failed or
+    /// something was left unsettled: the store is to be opened again.
+    /// Reads go on.
+    Ended {
+        /// What ended it.
+        why: &'static str,
+    },
+    /// The store holds something that this version does not give, in
+    /// frames whose checksums hold: a later version wrote it. Nothing was
+    /// cut or changed.
+    LaterVersion {
+        /// What it is.
+        what: &'static str,
+    },
     /// The store's own account of its places does not hold: a place is in
     /// another state than the step that changes it requires. The step was
     /// not made. This is a defect of the store and no answer to its caller.
@@ -124,6 +163,30 @@ impl fmt::Display for Error {
             Self::File(error) => write!(f, "a file of the store is not in its format: {error}"),
             Self::Damaged { what } => write!(f, "the store is damaged: {what}"),
             Self::NoSession => write!(f, "the session has ended, or there is none"),
+            Self::Group(Some(error)) => write!(
+                f,
+                "the bytes of the commit are not the group of the commit after the last: {error}"
+            ),
+            Self::Group(None) => write!(
+                f,
+                "the bytes of the commit are not the group of the commit after the last: they \
+                 hold more or less than one group"
+            ),
+            Self::CommitFailed { error } => {
+                write!(f, "the commit has not happened and never will: {error}")
+            }
+            Self::NotReady { why } => write!(f, "not ready, and nothing was taken: {why}"),
+            Self::Unsettled { error } => write!(
+                f,
+                "whether it happened is not known, and the session takes no write any more: \
+                 {error}"
+            ),
+            Self::Ended { why } => write!(f, "the session takes no write any more: {why}"),
+            Self::LaterVersion { what } => write!(
+                f,
+                "the store holds {what} of a kind that this version does not give: a later \
+                 version wrote it, and nothing was cut"
+            ),
             Self::Misplaced(misplaced) => {
                 write!(f, "the account of the places does not hold: {misplaced}")
             }
@@ -138,7 +201,8 @@ impl std::error::Error for Error {
             Self::Io { error, .. } => Some(error),
             Self::Refused(refusal) => Some(refusal),
             Self::Misplaced(misplaced) => Some(misplaced),
-            Self::Manifest(error) | Self::File(error) => Some(error),
+            Self::Manifest(error) | Self::File(error) | Self::Group(Some(error)) => Some(error),
+            Self::CommitFailed { error } | Self::Unsettled { error } => Some(error),
             Self::NoPage { .. }
             | Self::NoNumber
             | Self::NoPlace
@@ -149,6 +213,10 @@ impl std::error::Error for Error {
             | Self::Exists
             | Self::NoLockFile
             | Self::NotAMaking { .. }
+            | Self::Group(None)
+            | Self::NotReady { .. }
+            | Self::Ended { .. }
+            | Self::LaterVersion { .. }
             | Self::Damaged { .. } => None,
         }
     }
@@ -249,6 +317,22 @@ pub enum Refusal {
     Counter,
     /// The epochs are used up.
     Epoch,
+    /// The write-back covers a commit that has not happened.
+    Ahead {
+        /// The commit the write-back covers.
+        covers: CommitVersion,
+        /// The last commit.
+        last: CommitVersion,
+    },
+    /// The group of a commit adopts other pages than the load that was
+    /// given with it wrote, or adopts pages and no load was given.
+    Adopted,
+    /// A load into a store that is open was given a page of the flat
+    /// tree: its pages are written by a write-back.
+    FlatInLoad {
+        /// The page.
+        page: PageNumber,
+    },
 }
 
 impl fmt::Display for Refusal {
@@ -292,6 +376,20 @@ impl fmt::Display for Refusal {
             ),
             Self::Counter => write!(f, "the identity counter of the write-back went back"),
             Self::Epoch => write!(f, "no epoch is left"),
+            Self::Ahead { covers, last } => write!(
+                f,
+                "the write-back covers commit {covers}, and the last commit is {last}"
+            ),
+            Self::Adopted => write!(
+                f,
+                "the group adopts other pages than the load that was given with it wrote"
+            ),
+            Self::FlatInLoad { page } => {
+                write!(
+                    f,
+                    "page {page} is a page of the flat tree, which no load writes"
+                )
+            }
         }
     }
 }
@@ -406,6 +504,41 @@ mod tests {
                 Error::Misplaced(misplaced()),
                 "the account of the places does not hold: place 1@40 is free, not held",
             ),
+            (
+                Error::Group(Some(lignin_format::v2::Error::OldStore)),
+                "the bytes of the commit are not the group of the commit after the last: ",
+            ),
+            (Error::Group(None), "they hold more or less than one group"),
+            (
+                Error::CommitFailed {
+                    error: std::io::Error::other("no room"),
+                },
+                "the commit has not happened and never will: no room",
+            ),
+            (
+                Error::NotReady {
+                    why: "the log has to turn to another file",
+                },
+                "not ready, and nothing was taken: the log has to turn to another file",
+            ),
+            (
+                Error::Unsettled {
+                    error: std::io::Error::other("no answer"),
+                },
+                "the session takes no write any more: no answer",
+            ),
+            (
+                Error::Ended {
+                    why: "a sync of the log failed",
+                },
+                "the session takes no write any more: a sync of the log failed",
+            ),
+            (
+                Error::LaterVersion {
+                    what: "a record of the journal",
+                },
+                "the store holds a record of the journal of a kind that this version does not give",
+            ),
         ];
         for (error, text) in errors {
             let line = error.to_string();
@@ -476,6 +609,21 @@ mod tests {
                 "the identity counter of the write-back went back",
             ),
             (Refusal::Epoch, "no epoch is left"),
+            (
+                Refusal::Ahead {
+                    covers: version(9),
+                    last: version(7),
+                },
+                "the write-back covers commit 9, and the last commit is 7",
+            ),
+            (
+                Refusal::Adopted,
+                "the group adopts other pages than the load that was given with it wrote",
+            ),
+            (
+                Refusal::FlatInLoad { page: page(4) },
+                "page 4 is a page of the flat tree, which no load writes",
+            ),
         ];
         for (refusal, text) in refusals {
             let line = refusal.to_string();
@@ -517,12 +665,30 @@ mod tests {
                 name: String::new(),
             },
             Error::Damaged { what: "" },
+            Error::Group(None),
+            Error::NotReady { why: "" },
+            Error::Ended { why: "" },
+            Error::LaterVersion { what: "" },
         ] {
             assert!(error.source().is_none(), "{error}");
         }
         for error in [
+            Error::CommitFailed {
+                error: std::io::Error::other("the device said no"),
+            },
+            Error::Unsettled {
+                error: std::io::Error::other("the device said no"),
+            },
+        ] {
+            assert_eq!(
+                error.source().map(ToString::to_string).as_deref(),
+                Some("the device said no")
+            );
+        }
+        for error in [
             Error::Manifest(lignin_format::v2::Error::OldStore),
             Error::File(lignin_format::v2::Error::OldStore),
+            Error::Group(Some(lignin_format::v2::Error::OldStore)),
         ] {
             assert_eq!(
                 error.source().map(ToString::to_string),

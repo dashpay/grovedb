@@ -44,7 +44,6 @@ impl Frame {
     }
 
     /// A frame of the image `image` of `page` at `place`.
-    #[cfg(test)]
     pub(crate) fn of(image: &Image, page: PageNumber, place: Place) -> Arc<Self> {
         Arc::new(Self {
             image: *image,
@@ -219,8 +218,23 @@ impl Pool {
 
     /// The frame of the image at `place`, if the pool has it. It is the
     /// image of `page`, or the table that named the place is wrong.
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn get(&self, page: PageNumber, place: Place) -> Result<Option<Arc<Frame>>, Error> {
+        self.find(page, place, true)
+    }
+
+    /// The frame of the image at `place`, if the pool has it. It is the
+    /// image of `page`, or the table that named the place is wrong. With
+    /// `asked` the frame counts as asked for, which keeps it a turn of
+    /// the hand longer; a reader of the background asks without it, so
+    /// that the pool evicts what it would evict with no such reader.
+    #[inline]
+    pub(crate) fn find(
+        &self,
+        page: PageNumber,
+        place: Place,
+        asked: bool,
+    ) -> Result<Option<Arc<Frame>>, Error> {
         let key = key(place);
         let shard = read(self.shard(key));
         let Some(entry) = shard.frames.get(&key) else {
@@ -229,7 +243,7 @@ impl Pool {
         if entry.frame.page != page {
             return Err(another_page(page, place, entry.frame.page));
         }
-        if !entry.asked.load(Ordering::Relaxed) {
+        if asked && !entry.asked.load(Ordering::Relaxed) {
             entry.asked.store(true, Ordering::Relaxed);
         }
         Ok(Some(Arc::clone(&entry.frame)))
@@ -260,7 +274,6 @@ impl Pool {
 
     /// Puts `frame` into the pool in the place of what the pool had for
     /// its place: the image of a place that was written again.
-    #[cfg(test)]
     pub(crate) fn replace(&self, frame: Arc<Frame>) {
         let key = key(frame.place);
         let mut shard = write(self.shard(key));
@@ -275,7 +288,6 @@ impl Pool {
 
     /// Takes the frame of `place` out of the pool, if it has one: the
     /// place holds no image any more. Whoever holds the frame keeps it.
-    #[cfg(test)]
     pub(crate) fn forget(&self, place: Place) {
         let key = key(place);
         let mut shard = write(self.shard(key));
@@ -370,7 +382,7 @@ fn another_page(page: PageNumber, place: Place, found: PageNumber) -> Error {
 /// The pages of the top of the spine of one view, kept in memory for as
 /// long as the view is: found by page number, with no lock and no count
 /// to change.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Top {
     /// Open addressing by the page number, at most half full.
     slots: Box<[Option<Arc<Frame>>]>,

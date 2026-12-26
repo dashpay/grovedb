@@ -26,6 +26,7 @@
 //!   table, and the lock of the store is held for as long as a view is.
 
 use std::{
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -33,26 +34,35 @@ use std::{
     },
 };
 
-use lignin_format::v2::{
-    file::FileKind,
-    manifest::{FileState, Manifest},
-    Epoch, Identity, Image, NodePlace, PageNumber, Place, PAGE_SIZE,
+use lignin_format::{
+    v2::{
+        file::{FileHeader, FileKind},
+        log::{LogStart, FIRST_ITEM_OFFSET},
+        manifest::{Base, FileState, Manifest, Position},
+        Epoch, Identity, Image, NodePlace, PageNumber, Place, PAGE_SIZE,
+    },
+    FileId,
 };
-use lignin_io::{OpenMode, Vfs, VfsLock};
+use lignin_io::{OpenMode, SyncItem, Vfs, VfsLock};
 
 use super::{
     base::{check_free_map, read_table, space_of, Lies, ReadPlace},
     error::Error,
     files::{
-        self, io, read_manifest, remove_if_present, survey, survey_locked, Found, LockName, Own,
-        Readable, CHANGED, MANIFEST_TMP, MARKER, NO_MANIFEST_FILE,
+        self, install_manifest, io, numbered_id, numbered_name, read_manifest, remove_if_present,
+        survey, survey_locked, Found, Install, LockName, Own, Readable, CHANGED, JOURNAL_DIR,
+        LOG_DIR, MANIFEST_TMP, MARKER, NO_MANIFEST_FILE,
     },
     image::held,
+    journal::{Journal, JournalFile},
+    ledger::Ledger,
+    log::{Log, LogFile, Turning},
     make::Making,
     pool::{Frame, Pin, Pool, PoolStats, Top},
+    recover::{recover, PageFiles},
     rules::Rules,
     seam::Pages,
-    table::Table,
+    table::{filler, filler_number, range_of, reserved, Table},
 };
 
 /// How a store is opened.
@@ -63,6 +73,13 @@ pub struct Options {
     /// The highest index a place of a page file may have: a file that has
     /// it is followed by the next.
     pub file_places: u32,
+    /// The bytes a file of the log holds before [`Store::cut_log`] turns
+    /// the log to the next.
+    pub log_file_bytes: u64,
+    /// How many writes of the images of a write-back are in flight at
+    /// once, at most. With 1 they are made one behind the other, in the
+    /// order of their places.
+    pub writes_in_flight: usize,
     /// The rules the store keeps: all of them, but in a test that takes
     /// one out.
     pub rules: Rules,
@@ -73,6 +90,8 @@ impl Default for Options {
         Self {
             pool_bytes: 256 << 20,
             file_places: Place::MAX_INDEX,
+            log_file_bytes: 1 << 20,
+            writes_in_flight: 4,
             rules: Rules::ALL,
         }
     }
@@ -109,19 +128,57 @@ pub struct StoreStats {
 
 /// What a view reads through: the files and the pool. It lives for as
 /// long as the store or a view of it does, and so does the lock.
-struct Core {
-    vfs: Arc<dyn Vfs>,
-    dir: PathBuf,
+pub(super) struct Core {
+    pub(super) vfs: Arc<dyn Vfs>,
+    pub(super) dir: PathBuf,
     options: Options,
     /// The page files, by their numbers. A file is put here once and is
     /// read with no lock.
     files: [OnceLock<FileSlot>; Place::MAX_FILE as usize + 1],
-    pool: Pool,
+    pub(super) pool: Pool,
     brought_in: AtomicU64,
+    /// One maker of a page file at a time.
+    making: Mutex<()>,
     _lock: Box<dyn VfsLock>,
 }
 
 impl Core {
+    /// The highest index a place of a page file may have.
+    pub(super) fn file_places(&self) -> u32 {
+        self.options.file_places
+    }
+
+    /// The page file `file` of the store's own, which is made if the store
+    /// does not have it yet. Neither a new file nor its name is durable.
+    pub(super) fn own(&self, file: u8) -> Result<&Own, Error> {
+        let slot = &self.files[usize::from(file)];
+        if slot.get().is_none() {
+            let _one = (self.making.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.get().is_none() {
+                let made = match Own::create(&*self.vfs, &self.dir, file) {
+                    // The store has no such file, so no manifest names
+                    // one: what lies under its name was left by a
+                    // creation that failed, and could not be removed
+                    // then.
+                    Err(Error::Io { error, .. }) if error.kind() == ErrorKind::AlreadyExists => {
+                        let path = files::page_file_path(&self.dir, file);
+                        (remove_if_present(&*self.vfs, &path))
+                            .map_err(io("removing what a creation of a page file left"))?;
+                        Own::create(&*self.vfs, &self.dir, file)?
+                    }
+                    made => made?,
+                };
+                let _ = slot.set(FileSlot::Own(made));
+            }
+        }
+        match slot.get() {
+            Some(FileSlot::Own(own)) => Ok(own),
+            _ => Err(Error::Damaged {
+                what: "a place names a page file that the store does not write",
+            }),
+        }
+    }
+
     fn file(&self, place: Place) -> Result<&Readable, Error> {
         (self.files[usize::from(place.file())].get())
             .map(FileSlot::readable)
@@ -140,6 +197,11 @@ impl Core {
         place: Place,
         background: bool,
     ) -> Result<Arc<Frame>, Error> {
+        // A number of the store's own is no page for a reader. Its image
+        // never comes into the pool, so every read of it comes here.
+        if reserved(page) {
+            return Err(Error::NoPage { page });
+        }
         let file = self.file(place)?;
         let mut frame = Frame::blank(page, place);
         let Some(image) = Frame::fill(&mut frame) else {
@@ -170,8 +232,18 @@ struct ViewInner {
     core: Arc<Core>,
     table: Arc<Table>,
     top: Top,
-    /// Whether what this view reads from a file stays out of the pool.
+    /// Whether what this view reads from a file stays out of the pool,
+    /// and what it finds in the pool is not counted as asked for.
     background: bool,
+}
+
+impl ViewInner {
+    /// The frame of `page` at `place`, if the pool has it. A view of the
+    /// background leaves the pool as it would be without it.
+    #[inline]
+    fn in_pool(&self, page: PageNumber, place: Place) -> Result<Option<Arc<Frame>>, Error> {
+        self.core.pool.find(page, place, !self.background)
+    }
 }
 
 /// One state of the store to read: a state of the table, and the pages of
@@ -197,6 +269,18 @@ impl View {
         }
     }
 
+    /// The view of `table`, a later state of this view's table in which
+    /// every page that this view keeps lies where it lay: it keeps the
+    /// same pages.
+    pub(super) fn over(&self, table: Arc<Table>) -> Self {
+        Self::new(
+            Arc::clone(&self.inner.core),
+            table,
+            self.inner.top.clone(),
+            false,
+        )
+    }
+
     /// The state of the table this view reads through.
     pub fn table(&self) -> &Arc<Table> {
         &self.inner.table
@@ -208,8 +292,10 @@ impl View {
     }
 
     /// The same state for a reader of the background: what it reads from
-    /// a file is held for it alone and does not come into the pool, so
-    /// that it takes no frame from the readers of the foreground.
+    /// a file is held for it alone and does not come into the pool, and
+    /// what it finds in the pool is not counted as asked for. So it takes
+    /// no frame from the readers of the foreground, and the pool evicts
+    /// what it would evict without it.
     #[must_use]
     pub fn for_background(&self) -> Self {
         let inner = &self.inner;
@@ -229,7 +315,7 @@ impl View {
             return Ok(Arc::clone(frame));
         }
         let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
-        match inner.core.pool.get(page, place)? {
+        match inner.in_pool(page, place)? {
             Some(frame) => Ok(frame),
             None => inner.core.bring_in(page, place, inner.background),
         }
@@ -250,7 +336,7 @@ impl Pages for View {
             return Ok(Pin::kept(frame.image()));
         }
         let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
-        match inner.core.pool.get(page, place)? {
+        match inner.in_pool(page, place)? {
             Some(frame) => Ok(Pin::frame(frame)),
             None => (inner.core.bring_in(page, place, inner.background)).map(Pin::frame),
         }
@@ -261,7 +347,8 @@ impl Pages for View {
     }
 
     fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {
-        self.inner.table.numbers()
+        // The numbers of the store's own are shown to no reader.
+        (self.inner.table.numbers()).filter(|page| !reserved(*page))
     }
 }
 
@@ -275,19 +362,77 @@ impl std::fmt::Debug for View {
     }
 }
 
-struct State {
-    /// The base that is in force: the manifest, and the places its pages
-    /// lie at.
-    manifest: Manifest,
-    lies: Lies,
+/// What a store knows of itself in memory. Its lock is held over no call
+/// of the file layer.
+pub(super) struct State {
+    /// The manifest that is in force, and the base it names: the places
+    /// its pages lie at, and its table.
+    pub(super) manifest: Manifest,
+    pub(super) lies: Lies,
+    pub(super) base_table: Arc<Table>,
     /// The newest view.
-    view: View,
+    pub(super) view: View,
+    /// Why each place is in the state it is in.
+    pub(super) ledger: Ledger,
+    /// Why the session takes no write any more, if it does not.
+    pub(super) ended: Option<&'static str>,
+    /// A replacement of the manifest that did not end (W13).
+    pub(super) doubt: Option<Doubt>,
+}
+
+/// What a replacement of the manifest is for: what is done once the new
+/// manifest is in force, and undone where the one before stays.
+pub(super) enum Follows {
+    /// The log turns to `next`, where there is one, and the first
+    /// `covered` of its files are named no more. `turning` is the turn
+    /// that the log is in until then.
+    Log {
+        next: Option<LogFile>,
+        covered: usize,
+        turning: Option<Turning>,
+    },
+    /// Page files are named.
+    Pages,
+    /// A base.
+    Base(Box<NewBase>),
+}
+
+/// What a base that replaces another is: the journal goes on in `next`,
+/// the first `covered` files of the log are named no more, and the pages
+/// of `before` that `lies` does not share are free.
+pub(super) struct NewBase {
+    pub(super) next: JournalFile,
+    pub(super) covered: usize,
+    pub(super) table: Table,
+    pub(super) lies: Lies,
+    pub(super) before: Lies,
+}
+
+/// A replacement of the manifest whose rename or whose sync of the name
+/// was refused: `manifest` or the one before it is in force, and a crash
+/// may leave either (W13).
+pub(super) struct Doubt {
+    pub(super) manifest: Manifest,
+    /// What the replacement was for, until whoever settles the doubt has
+    /// taken it to do or undo it.
+    pub(super) follows: Option<Follows>,
 }
 
 /// A store of pages.
 pub struct Store {
-    core: Arc<Core>,
-    state: Mutex<State>,
+    pub(super) core: Arc<Core>,
+    pub(super) state: Mutex<State>,
+    /// The log. Its lock is held over an append, and over no sync.
+    pub(super) log: Mutex<Log>,
+    /// The journal. Only whoever has the turn takes its lock.
+    pub(super) journal: Mutex<Journal>,
+    /// The turn of whoever replaces the manifest or records a write-back.
+    /// It is taken only by trying, so nobody waits for a lock that is held
+    /// over a sync.
+    pub(super) turn: Mutex<()>,
+    /// One sync of the log at a time: a second waits for the one that
+    /// covers what it asked for.
+    pub(super) sync_turn: Mutex<()>,
 }
 
 impl Store {
@@ -384,24 +529,158 @@ impl Store {
             files: slots,
             pool: Pool::new(options.pool_bytes / PAGE_SIZE),
             brought_in: AtomicU64::new(0),
+            making: Mutex::new(()),
             _lock: lock,
         });
-        let (table, lies) = read_table(&manifest.base, &*core, Arc::default())?;
-        let space = space_of(&table, &lies, &owners, options.file_places)?;
-        check_free_map(&space, &manifest.base.free_map, &extents, &*core)?;
-        let view = View::new(Arc::clone(&core), Arc::new(table), Top::default(), false);
+        let vfs = &*core.vfs;
+        let pages = PageFiles {
+            files: &owners,
+            extents: &extents,
+            limit: options.file_places,
+        };
+        let recovered = recover(vfs, dir, &manifest, &*core, pages, options.rules)?;
+        // Everything has read (RC5). What an open that did not end left
+        // is removed, and this session makes the files it appends to
+        // (L2, JL2): the groups of the commits above the covered one and
+        // the records that no base holds yet are their beginning.
+        sweep(vfs, dir, &manifest)?;
+        let head = recovered.table.head();
+        let last = (recovered.log.facts.last()).map_or(head.covers, |facts| facts.version);
+        let counter = (recovered.log.facts.last())
+            .map_or(head.counter, |facts| facts.counter.max(head.counter));
+        let log_id = next_id(manifest.last_log)?;
+        let journal_id = next_id(manifest.last_journal)?;
+        let start = LogStart {
+            base: recovered.log.address,
+            after: head.covers,
+        };
+        let mut records = Vec::new();
+        for record in &recovered.records {
+            records.extend(record.encode()?);
+        }
+        let mut log_file = LogFile::create(vfs, dir, log_id, start, &recovered.log.groups, last)?;
+        let made = JournalFile::create(vfs, dir, journal_id, &records).and_then(|journal_file| {
+            let (log_dir, journal_dir) = (dir.join(LOG_DIR), dir.join(JOURNAL_DIR));
+            (vfs.sync_together(&[
+                SyncItem::Data(log_file.handle()),
+                SyncItem::Data(journal_file.handle()),
+                SyncItem::Dir(&log_dir),
+                SyncItem::Dir(&journal_dir),
+            ]))
+            .map_err(io("syncing the files of a session"))?;
+            Ok(journal_file)
+        });
+        let unmake = |log: bool, journal: bool| {
+            if log {
+                let _ = vfs.remove_file(&dir.join(LOG_DIR).join(numbered_name(log_id, "log")));
+            }
+            if journal {
+                let name = numbered_name(journal_id, "jnl");
+                let _ = vfs.remove_file(&dir.join(JOURNAL_DIR).join(name));
+            }
+        };
+        let journal_file = match made {
+            Ok(journal_file) => journal_file,
+            Err(error) => {
+                drop(log_file);
+                unmake(true, true);
+                return Err(error);
+            }
+        };
+        log_file.synced();
+        let log = Log::new(Arc::clone(&core.vfs), dir, log_file, counter, start.base);
+        let mut live = log.live(None)?;
+        live.extend(
+            (manifest.files.iter())
+                .filter(|file| file.kind() == FileKind::Pages)
+                .cloned(),
+        );
+        live.push(journal_file.live()?);
+        let next = Manifest {
+            last_log: Some(log_id),
+            last_journal: Some(journal_id),
+            base: Base {
+                log: Position {
+                    file: log_id,
+                    offset: FIRST_ITEM_OFFSET,
+                },
+                journal: Position {
+                    file: journal_id,
+                    offset: FileHeader::ENCODED_LEN as u64,
+                },
+                ..manifest.base.clone()
+            },
+            files: live,
+            ..manifest.clone()
+        };
+        match install_manifest(vfs, dir, &next) {
+            Ok(()) => {}
+            // The manifest before is in force, and the files of this
+            // session are nobody's.
+            Err(Install::NotMade(error)) => {
+                drop((log, journal_file));
+                unmake(true, true);
+                return Err(error);
+            }
+            // Either manifest may be in force: every file that either
+            // names stays.
+            Err(Install::InDoubt(error)) => return Err(error),
+        }
+        // The files of the session before are named by no manifest now.
+        for file in &manifest.files {
+            let (sub, extension) = match file.kind() {
+                FileKind::Log => (LOG_DIR, "log"),
+                FileKind::Journal => (JOURNAL_DIR, "jnl"),
+                _ => continue,
+            };
+            if let Some(id) = FileId::new(file.number()) {
+                let _ = vfs.remove_file(&dir.join(sub).join(numbered_name(id, extension)));
+            }
+        }
+        let journal = Journal::new(Arc::clone(&core.vfs), dir, journal_file);
+        let ledger = (Ledger::new(
+            options.rules,
+            recovered.space,
+            recovered.table,
+            recovered.adoptions,
+        ))
+        .map_err(|_| Error::Damaged {
+            what: "a commit of the log adopts a page at a place that is not free",
+        })?;
+        let view = View::new(Arc::clone(&core), ledger.latest(), Top::default(), false);
         Ok(Self {
             core,
             state: Mutex::new(State {
-                manifest,
-                lies,
+                manifest: next,
+                lies: recovered.lies,
+                base_table: recovered.base_table,
                 view,
+                ledger,
+                ended: None,
+                doubt: None,
             }),
+            log: Mutex::new(log),
+            journal: Mutex::new(journal),
+            turn: Mutex::new(()),
+            sync_turn: Mutex::new(()),
         })
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    pub(super) fn state(&self) -> MutexGuard<'_, State> {
         (self.state.lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn log(&self) -> MutexGuard<'_, Log> {
+        (self.log.lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn journal(&self) -> MutexGuard<'_, Journal> {
+        (self.journal.lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A view of `table` that keeps no page yet.
+    pub(super) fn view_of(&self, table: Arc<Table>) -> View {
+        View::new(Arc::clone(&self.core), table, Top::default(), false)
     }
 
     /// The newest state of the store, to read.
@@ -425,11 +704,16 @@ impl Store {
             false,
         );
         let mut state = self.state();
-        // Where a newer state took the place of the one the pages were
-        // read through, that one stays the newest.
         if Arc::ptr_eq(state.view.table(), view.table()) {
             state.view = kept.clone();
+        } else if state.view.table().epoch() == view.table().epoch() {
+            // Commits adopted pages since: every page that is kept lies
+            // where it lay.
+            let newest = Arc::clone(state.view.table());
+            state.view = kept.over(newest);
         }
+        // Where a write-back was handed over since, its view stays the
+        // newest.
         Ok(kept)
     }
 
@@ -455,9 +739,16 @@ impl Store {
     /// base is what its table and its own pages leave free (O2), and every
     /// page of the newest state is the image of its number at its place.
     pub fn verify(&self) -> Result<(), Error> {
-        let (view, extents) = {
+        let (manifest, opened_at, view) = {
             let state = self.state();
-            let extents: Vec<(u8, u32)> = (state.manifest.files.iter())
+            (
+                state.manifest.clone(),
+                state.lies.clone(),
+                state.view.for_background(),
+            )
+        };
+        {
+            let extents: Vec<(u8, u32)> = (manifest.files.iter())
                 .filter(|file| {
                     file.kind() == FileKind::Pages && file.state() != FileState::Inherited
                 })
@@ -468,26 +759,89 @@ impl Store {
                     )
                 })
                 .collect();
-            let owners: Vec<(u8, bool)> = (state.manifest.files.iter())
+            let owners: Vec<(u8, bool)> = (manifest.files.iter())
                 .filter(|file| file.kind() == FileKind::Pages)
                 .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
                 .collect();
-            let (table, lies) = read_table(&state.manifest.base, &*self.core, Arc::default())?;
-            if lies != state.lies {
+            let (table, lies) = read_table(&manifest.base, &*self.core, Arc::default())?;
+            if lies != opened_at {
                 return Err(Error::Damaged {
                     what: "the base lies at other places than it was opened at",
                 });
             }
             let space = space_of(&table, &lies, &owners, self.core.options.file_places)?;
-            check_free_map(&space, &state.manifest.base.free_map, &extents, &*self.core)?;
-            (state.view.for_background(), extents)
-        };
-        let _ = extents;
+            check_free_map(&space, &manifest.base.free_map, &extents, &*self.core)?;
+        }
         for page in view.numbers() {
             view.page(page)?;
         }
+        // A number of the store's own that is in use holds a filler.
+        let table = view.table();
+        let highest = table.highest().map_or(0, range_of);
+        for number in (0..=highest).filter_map(filler_number) {
+            let Some(place) = table.place(number) else {
+                continue;
+            };
+            let mut image = [0; PAGE_SIZE];
+            self.core.read(place, &mut image)?;
+            if image != filler(number, place)? {
+                return Err(Error::Damaged {
+                    what: "a page number of the store's own holds another image than its filler",
+                });
+            }
+        }
         Ok(())
     }
+}
+
+/// The id of the file after `last`.
+fn next_id(last: Option<FileId>) -> Result<FileId, Error> {
+    let raw = last.map_or(0, FileId::get).checked_add(1);
+    raw.and_then(FileId::new).ok_or(Error::Damaged {
+        what: "the ids of the files of the log or of the journal are used up",
+    })
+}
+
+/// Removes the files of the log and of the journal that `manifest` does
+/// not name, which an open that did not end left, and the page files that
+/// it does not name. Such a page file was made by a session that ended
+/// before a manifest named it, and holds no image that anything durable
+/// names (W4, W7): the store makes it again when it needs its places.
+fn sweep(vfs: &dyn Vfs, dir: &Path, manifest: &Manifest) -> Result<(), Error> {
+    let at = dir.join(files::PAGES_DIR);
+    let entries = vfs
+        .read_dir(&at)
+        .map_err(io("listing a directory of a store"))?;
+    for entry in entries {
+        let Some(number) = files::page_file_number(&entry.name) else {
+            continue;
+        };
+        let named = (manifest.files.iter())
+            .any(|file| file.kind() == FileKind::Pages && file.number() == u32::from(number));
+        if !named {
+            (remove_if_present(vfs, &at.join(&entry.name)))
+                .map_err(io("removing a page file that no manifest names"))?;
+        }
+    }
+    for (sub, extension, kind) in [
+        (LOG_DIR, "log", FileKind::Log),
+        (JOURNAL_DIR, "jnl", FileKind::Journal),
+    ] {
+        let at = dir.join(sub);
+        let entries = vfs
+            .read_dir(&at)
+            .map_err(io("listing a directory of a store"))?;
+        for entry in entries {
+            let named = numbered_id(&entry.name, extension).is_some_and(|id| {
+                (manifest.files.iter()).any(|file| file.kind() == kind && file.number() == id.get())
+            });
+            if !named && numbered_id(&entry.name, extension).is_some() {
+                (remove_if_present(vfs, &at.join(&entry.name)))
+                    .map_err(io("removing what an open left"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for Store {

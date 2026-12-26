@@ -66,6 +66,11 @@
 #                                         defects it must find, then the
 #                                         campaign; ARGS follow
 #                                         `lignin-crash run`
+#   lignin-ci.sh crash-v2 [ARGS]          the crash campaign of the page
+#                                         store of the new design: the
+#                                         defects it must find, then the
+#                                         campaign; ARGS follow
+#                                         `lignin-crash v2 run`
 #   lignin-ci.sh crash-engine [ARGS]      the engine crash campaign: the
 #                                         defects it must find, lineages that
 #                                         wipe again and again, then the
@@ -785,6 +790,17 @@ crash)
     cargo run --release -p lignin-testkit --bin lignin-crash -- planted
     say "lignin-crash run $*"
     cargo run --release -p lignin-testkit --bin lignin-crash -- run "$@"
+    ;;
+
+crash-v2)
+    shift
+    # As above, for the page store of the new design: every rule of it that
+    # can be taken out, and every sync the file layer can report and not
+    # make, is found before a campaign that finds nothing counts.
+    say "lignin-crash v2 planted"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- v2 planted
+    say "lignin-crash v2 run $*"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- v2 run "$@"
     ;;
 
 crash-engine)
