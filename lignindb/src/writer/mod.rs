@@ -22,7 +22,7 @@ mod read;
 mod session;
 mod set;
 mod stands;
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 mod txn;
 
