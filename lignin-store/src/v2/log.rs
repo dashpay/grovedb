@@ -1,0 +1,577 @@
+//! The log of the store: the groups of its commits, in files of its own.
+//!
+//! A commit has happened when its group is in the log
+//! (`docs/lignindb/transactions.md`, CM9). The bytes of a group are the
+//! caller's, in the format of `docs/lignindb/v2-log.md`; the log appends
+//! them, makes them durable, and gives them back to an open.
+//!
+//! # Rules
+//!
+//! - **L1. One group is one append,** to the one file that takes groups,
+//!   and nothing else: no sync, no turn to another file.
+//! - **L2. A session appends to files it made.** An open copies the groups
+//!   it keeps of the session before into a file of its own and makes that
+//!   durable through the handle that wrote it. A file of an earlier
+//!   session is read and never written or synced.
+//! - **L3. A file takes groups only once a durable manifest names it.**
+//! - **L4. A group whose append failed is not in the log and never will
+//!   be.** Where the append left nothing, the file is made durable as it
+//!   is before the failure is answered, so that no crash brings the group
+//!   back; where it left a part, or bytes of the group's length that are
+//!   not the group's, nothing completes them. The file takes no group any
+//!   more: the log turns to another file first, which closes this one at
+//!   the length of its groups. Where the append left the whole group as
+//!   it was given, the group is in the log and the commit has happened,
+//!   whatever the file layer answered. Where the log cannot tell, it says
+//!   that it does not know, and takes nothing more in this session.
+//! - **L5. A sync that failed cannot be made good:** from then on the log
+//!   makes nothing durable in this session, and says so.
+//! - **L6. A log ends at the first group that is not whole.** What a scan
+//!   meets in a frame that is cut or whose checksum does not hold is the
+//!   end of the log. What it meets in frames whose checksums hold and
+//!   cannot read is no end: the store is refused, by the name of a later
+//!   version where it is a kind of record or of entry that this one does
+//!   not give, and nothing is cut.
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use lignin_format::{
+    v2::{
+        file::{FileHeader, FileKind},
+        log::{scan, write_file_start, Entry, LogStart, FIRST_ITEM_OFFSET},
+        manifest::{FileState, LiveFile},
+        Adopted, Counter, Fault,
+    },
+    CommitVersion, FileId,
+};
+use lignin_io::{Create, OpenMode, Vfs, VfsFile};
+
+use super::{
+    error::Error,
+    files::{io as io_error, numbered_name, LOG_DIR},
+    rules::{Rule, Rules},
+};
+
+/// What a group says that the store itself has to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupFacts {
+    /// The version of the commit.
+    pub(crate) version: CommitVersion,
+    /// The identity counter after the commit.
+    pub(crate) counter: Counter,
+    /// The pages the commit adopted from a load, in the group's order.
+    pub(crate) adopted: Vec<Adopted>,
+}
+
+/// Reads `group` as the one whole group of the commit after `after`, and
+/// nothing behind it.
+pub(crate) fn group_facts(group: &[u8], after: CommitVersion) -> Result<GroupFacts, Error> {
+    // A group is read as a log file reads it: behind a header and a start
+    // record that says which commit the file comes after.
+    let mut file = Vec::with_capacity(FIRST_ITEM_OFFSET as usize + group.len());
+    let header = FileHeader::new(FileKind::Log, FileId::MIN.get()).map_err(Error::File)?;
+    write_file_start(&header, &LogStart { base: 0, after }, &mut file).map_err(Error::File)?;
+    file.extend_from_slice(group);
+    let (_, _, mut groups) = scan(&file).map_err(Error::File)?;
+    let Some((_, read)) = groups.next() else {
+        return Err(Error::Group(groups.failure()));
+    };
+    if read.encoded_len() != group.len() {
+        return Err(Error::Group(None));
+    }
+    let adopted = (read.entries())
+        .filter_map(|entry| match entry {
+            Entry::Adopted(adopted) => Some(adopted),
+            _ => None,
+        })
+        .collect();
+    Ok(GroupFacts {
+        version: read.version(),
+        counter: read.counter(),
+        adopted,
+    })
+}
+
+/// Why an append did not put its group into the log.
+#[derive(Debug)]
+pub(crate) enum NotAppended {
+    /// The group is not in the log and never will be (L4). The log takes
+    /// no group until it has turned to another file.
+    Failed(io::Error),
+    /// Whether the group is in the log, now or after a crash, is not
+    /// known. The log takes nothing more in this session.
+    Unsettled(io::Error),
+    /// The log has to turn to another file first: an append failed before.
+    NeedsTurn,
+    /// The log takes nothing more in this session, since this.
+    Ended(&'static str),
+}
+
+/// A file of the log that this session made.
+#[derive(Debug)]
+pub(crate) struct LogFile {
+    id: FileId,
+    file: Box<dyn VfsFile>,
+    /// The length of the file: its header, its start record and the groups
+    /// that are in it.
+    len: u64,
+    /// The length that is known to be durable.
+    synced: u64,
+    /// The version of the last group before the file, and of the last in
+    /// it.
+    after: CommitVersion,
+    last: CommitVersion,
+}
+
+impl LogFile {
+    /// Makes the log file `id` of the store at `dir`, which comes after
+    /// the commit `after` and begins at the address `base` of the log,
+    /// with `groups` as its first groups, the last of them that of the
+    /// commit `last`. Neither the file nor its name is durable.
+    pub(crate) fn create(
+        vfs: &dyn Vfs,
+        dir: &Path,
+        id: FileId,
+        start: LogStart,
+        groups: &[u8],
+        last: CommitVersion,
+    ) -> Result<Self, Error> {
+        let mut bytes = Vec::with_capacity(FIRST_ITEM_OFFSET as usize + groups.len());
+        let header = FileHeader::new(FileKind::Log, id.get()).map_err(Error::File)?;
+        write_file_start(&header, &start, &mut bytes).map_err(Error::File)?;
+        bytes.extend_from_slice(groups);
+        let path = dir.join(LOG_DIR).join(numbered_name(id, "log"));
+        let file = (vfs.open(&path, OpenMode::Append(Create::New)))
+            .map_err(io_error("making a file of the log"))?;
+        if let Err(error) = file.append(&bytes) {
+            drop(file);
+            let _ = vfs.remove_file(&path);
+            return Err(io_error("writing the start of a file of the log")(error));
+        }
+        Ok(Self {
+            id,
+            file,
+            len: bytes.len() as u64,
+            synced: 0,
+            after: start.after,
+            last,
+        })
+    }
+
+    /// The file's id.
+    pub(crate) fn id(&self) -> FileId {
+        self.id
+    }
+
+    /// The handle that wrote the file, for a sync of several files
+    /// together.
+    pub(crate) fn handle(&self) -> &dyn VfsFile {
+        &*self.file
+    }
+
+    /// Says that a sync through the file's handle covered all of it.
+    pub(crate) fn synced(&mut self) {
+        self.synced = self.len;
+    }
+
+    /// How a manifest names the file: `open` while it takes groups, with
+    /// the length that is durable, and closed at its whole length
+    /// otherwise.
+    fn live(&self, open: bool) -> Result<LiveFile, Error> {
+        let (state, len) = if open {
+            (FileState::Open, self.synced.max(FIRST_ITEM_OFFSET))
+        } else {
+            (FileState::Closed, self.len)
+        };
+        LiveFile::new(FileKind::Log, state, self.id.get(), len).map_err(Error::File)
+    }
+}
+
+/// The log of an open store.
+#[derive(Debug)]
+pub(crate) struct Log {
+    vfs: Arc<dyn Vfs>,
+    dir: PathBuf,
+    /// The files that take no group any more and that the manifest still
+    /// names, oldest first.
+    closed: Vec<LogFile>,
+    /// The file that takes groups.
+    active: LogFile,
+    /// Whether the active file takes no group any more (L4).
+    needs_turn: bool,
+    /// Why the log takes nothing more in this session, if it does not.
+    ended: Option<&'static str>,
+    /// The version of the last group in the log, and of the last that is
+    /// known to be durable.
+    last: CommitVersion,
+    durable: CommitVersion,
+    /// The identity counter of the last group.
+    counter: Counter,
+    /// The address in the log of the byte behind its last group.
+    address: u64,
+    /// The highest id a file of the log was given.
+    last_id: FileId,
+}
+
+impl Log {
+    /// The log that goes on in `active`, a file that a durable manifest
+    /// names, whose groups are durable. `address` is the address in the
+    /// log of the file's first byte.
+    pub(crate) fn new(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        active: LogFile,
+        counter: Counter,
+        address: u64,
+    ) -> Self {
+        Self {
+            vfs,
+            dir: dir.to_path_buf(),
+            closed: Vec::new(),
+            needs_turn: false,
+            ended: None,
+            last: active.last,
+            durable: active.last,
+            counter,
+            address: address + active.len,
+            last_id: active.id,
+            active,
+        }
+    }
+
+    /// The version of the last group in the log.
+    pub(crate) fn last(&self) -> CommitVersion {
+        self.last
+    }
+
+    /// The version of the last group that is known to be durable.
+    pub(crate) fn durable(&self) -> CommitVersion {
+        self.durable
+    }
+
+    /// The identity counter of the last group.
+    pub(crate) fn counter(&self) -> Counter {
+        self.counter
+    }
+
+    /// The highest id a file of the log was given.
+    pub(crate) fn last_id(&self) -> FileId {
+        self.last_id
+    }
+
+    /// Why the log takes nothing more in this session, if it does not.
+    pub(crate) fn ended(&self) -> Option<&'static str> {
+        self.ended
+    }
+
+    /// Whether the log has to turn to another file before it takes a
+    /// group.
+    pub(crate) fn needs_turn(&self) -> bool {
+        self.needs_turn
+    }
+
+    /// Appends the group of the commit `facts.version`, which is the one
+    /// after the last (L1). `Ok` says that the commit has happened.
+    pub(crate) fn append(&mut self, group: &[u8], facts: &GroupFacts) -> Result<(), NotAppended> {
+        if let Some(why) = self.ended {
+            return Err(NotAppended::Ended(why));
+        }
+        if self.needs_turn {
+            return Err(NotAppended::NeedsTurn);
+        }
+        let before = self.active.len;
+        match self.active.file.append(group) {
+            Ok(at) if at == before => {}
+            Ok(_) => {
+                // The file is not where the log has it: nothing is known
+                // of what a recovery reads there.
+                self.ended = Some("a group of the log was appended at another place than its own");
+                return Err(NotAppended::Unsettled(io::Error::other(
+                    "the log file had another length than the log knew",
+                )));
+            }
+            Err(error) => self.failed(group, before, error)?,
+        }
+        self.active.len = before + group.len() as u64;
+        self.active.last = facts.version;
+        self.last = facts.version;
+        self.counter = facts.counter;
+        self.address += group.len() as u64;
+        Ok(())
+    }
+
+    /// What an append that failed leaves (L4). `Ok` says that the group is
+    /// in the log all the same.
+    fn failed(&mut self, group: &[u8], before: u64, error: io::Error) -> Result<(), NotAppended> {
+        let unsettled = |log: &mut Self, error| {
+            log.ended = Some("an append to the log failed, and what it left is not known");
+            Err(NotAppended::Unsettled(error))
+        };
+        let whole = before + group.len() as u64;
+        match self.active.file.len() {
+            // The file has the length it had. What was written and taken
+            // back a crash can still bring back, until the file is
+            // durable as it is.
+            Ok(len) if len == before => {
+                self.needs_turn = true;
+                match self.active.file.sync_data() {
+                    Ok(()) => {
+                        self.active.synced = before;
+                        self.durable = self.last;
+                        Err(NotAppended::Failed(error))
+                    }
+                    Err(sync) => unsettled(self, sync),
+                }
+            }
+            // A part of the group stays. No recovery takes a group from
+            // it, and no crash completes it.
+            Ok(len) if len < whole => {
+                self.needs_turn = true;
+                Err(NotAppended::Failed(error))
+            }
+            // All of the group's length is there. The group is in the log
+            // if its bytes are there as they were given, whatever the file
+            // layer answered: a recovery would take it.
+            Ok(len) if len == whole => {
+                let mut back = vec![0; group.len()];
+                match self.active.file.read_exact_at(&mut back, before) {
+                    Ok(()) if back == group => Ok(()),
+                    // Bytes of its length that are not its bytes: no
+                    // recovery takes a group from them.
+                    Ok(()) => {
+                        self.needs_turn = true;
+                        Err(NotAppended::Failed(error))
+                    }
+                    Err(read) => {
+                        self.needs_turn = true;
+                        unsettled(self, read)
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {
+                self.needs_turn = true;
+                unsettled(self, error)
+            }
+        }
+    }
+
+    /// Makes every group of the log durable (L5), and answers the version
+    /// of the last.
+    pub(crate) fn sync(&mut self) -> Result<CommitVersion, Error> {
+        if let Some(why) = self.ended {
+            return Err(Error::Ended { why });
+        }
+        if self.active.synced < self.active.len {
+            if let Err(error) = self.active.file.sync_data() {
+                self.ended = Some("a sync of the log failed");
+                return Err(io_error("syncing the log")(error));
+            }
+            self.active.synced = self.active.len;
+        }
+        self.durable = self.last;
+        Ok(self.durable)
+    }
+
+    /// Makes every group of the log durable, and makes the file the log
+    /// turns to next, which comes after the last group. It takes groups
+    /// once [`Self::turned`] was told that a durable manifest names it
+    /// (L3).
+    pub(crate) fn next_file(&mut self) -> Result<LogFile, Error> {
+        // The file that the turn closes is named at its whole length: its
+        // groups are made durable first, through the handle that wrote
+        // them.
+        self.sync()?;
+        let id = FileId::new(self.last_id.get().wrapping_add(1)).ok_or(Error::Damaged {
+            what: "the ids of the files of the log are used up",
+        })?;
+        let start = LogStart {
+            base: self.address,
+            after: self.last,
+        };
+        let file = LogFile::create(&*self.vfs, &self.dir, id, start, &[], self.last)?;
+        self.last_id = id;
+        Ok(file)
+    }
+
+    /// The files of the log as a manifest names them once the log has
+    /// turned to `next`, or as it names them now.
+    pub(crate) fn live(&self, next: Option<&LogFile>) -> Result<Vec<LiveFile>, Error> {
+        let mut files = Vec::with_capacity(self.closed.len() + 2);
+        for file in &self.closed {
+            files.push(file.live(false)?);
+        }
+        files.push(self.active.live(next.is_none())?);
+        if let Some(next) = next {
+            files.push(next.live(true)?);
+        }
+        Ok(files)
+    }
+
+    /// A durable manifest names `next`: the log has turned to it.
+    pub(crate) fn turned(&mut self, next: LogFile) {
+        // The address of the log counts every byte of its files: the
+        // file's own beginning lies behind the last group before it.
+        self.address += next.len;
+        let before = std::mem::replace(&mut self.active, next);
+        self.closed.push(before);
+        self.needs_turn = false;
+    }
+
+    /// The oldest file of the log, with the version of the last group
+    /// before it: where an open begins to read.
+    pub(crate) fn first(&self) -> (FileId, CommitVersion) {
+        let first = self.closed.first().unwrap_or(&self.active);
+        (first.id, first.after)
+    }
+
+    /// The closed files whose every group is of a commit up to `covered`:
+    /// a manifest need not name them any more.
+    pub(crate) fn covered(&self, covered: CommitVersion) -> usize {
+        (self.closed.iter())
+            .take_while(|file| file.last <= covered)
+            .count()
+    }
+
+    /// A durable manifest names the first `count` closed files no more:
+    /// they are removed. A file that cannot be removed stays, and is no
+    /// file of the store.
+    pub(crate) fn dropped(&mut self, count: usize) {
+        for file in self.closed.drain(..count) {
+            let path = (self.dir.join(LOG_DIR)).join(numbered_name(file.id, "log"));
+            drop(file);
+            let _ = self.vfs.remove_file(&path);
+        }
+    }
+}
+
+/// What an open read of the log.
+#[derive(Debug, Default)]
+pub(crate) struct LogRead {
+    /// The bytes of the groups above the covered commit, one behind the
+    /// other, with what each says.
+    pub(crate) groups: Vec<u8>,
+    pub(crate) facts: Vec<GroupFacts>,
+    /// The version of the last group of the log, and the identity counter
+    /// it has.
+    pub(crate) last: Option<(CommitVersion, Counter)>,
+    /// The address in the log of the byte behind the last group.
+    pub(crate) address: u64,
+}
+
+/// Reads the log that `files` name, from the file `from` on: the groups
+/// of the commits above `covered` (L6).
+pub(crate) fn read_log(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    files: &[LiveFile],
+    from: FileId,
+    covered: CommitVersion,
+    rules: Rules,
+) -> Result<LogRead, Error> {
+    let mut read = LogRead::default();
+    let mut after = None;
+    let listed: Vec<&LiveFile> = (files.iter())
+        .filter(|file| file.kind() == FileKind::Log && file.number() >= from.get())
+        .collect();
+    for (at, live) in listed.iter().enumerate() {
+        let id = FileId::new(live.number()).ok_or(Error::Damaged {
+            what: "the manifest names a file of the log with no id",
+        })?;
+        let path = dir.join(LOG_DIR).join(numbered_name(id, "log"));
+        let file =
+            (vfs.open(&path, OpenMode::Read)).map_err(io_error("opening a file of the log"))?;
+        let len = file
+            .len()
+            .map_err(io_error("asking for the length of a file of the log"))?;
+        let closed = live.state() == FileState::Closed;
+        let open = !closed && at + 1 == listed.len();
+        if len < live.valid_len() {
+            return Err(Error::Damaged {
+                what: "a file of the log is shorter than the manifest says",
+            });
+        }
+        let len = if closed { live.valid_len() } else { len };
+        let mut bytes = vec![
+            0;
+            usize::try_from(len).map_err(|_| Error::Damaged {
+                what: "a file of the log is longer than memory",
+            })?
+        ];
+        (file.read_exact_at(&mut bytes, 0)).map_err(io_error("reading a file of the log"))?;
+        let (header, start, mut groups) = scan(&bytes).map_err(Error::File)?;
+        if header.file_id() != Some(id) {
+            return Err(Error::Damaged {
+                what: "a file of the log has the header of another file",
+            });
+        }
+        match after {
+            // The log begins at or below the commit that the pages cover.
+            None if start.after > covered => {
+                return Err(Error::Damaged {
+                    what: "the log begins above the commit that the pages cover",
+                });
+            }
+            Some(last) if start.after != last || start.base != read.address => {
+                return Err(Error::Damaged {
+                    what: "a file of the log does not go on where the file before it ends",
+                });
+            }
+            _ => {}
+        }
+        read.address = start.base;
+        let mut last = start.after;
+        for (offset, group) in &mut groups {
+            last = group.version();
+            read.last = Some((group.version(), group.counter()));
+            if group.version() > covered {
+                let end = offset as usize + group.encoded_len();
+                read.groups.extend_from_slice(&bytes[offset as usize..end]);
+                read.facts.push(GroupFacts {
+                    version: group.version(),
+                    counter: group.counter(),
+                    adopted: (group.entries())
+                        .filter_map(|entry| match entry {
+                            Entry::Adopted(adopted) => Some(adopted),
+                            _ => None,
+                        })
+                        .collect(),
+                });
+            }
+        }
+        read.address += groups.valid_len();
+        after = Some(last);
+        match groups.failure() {
+            None => {}
+            // A frame that is cut or damaged is the end of the log, in the
+            // file that took groups when the session ended.
+            Some(lignin_format::v2::Error::Frame(_)) if open => {}
+            // A kind that this version does not give, in a frame whose
+            // checksum holds, was written by a later one.
+            Some(lignin_format::v2::Error::Body(Fault::RecordKind))
+                if !open || rules.holds(Rule::KnownKinds) =>
+            {
+                return Err(Error::LaterVersion {
+                    what: "a record or an entry of the log",
+                });
+            }
+            Some(lignin_format::v2::Error::Body(Fault::RecordKind)) => {}
+            Some(error) => return Err(Error::File(error)),
+        }
+    }
+    let proven = after.ok_or(Error::Damaged {
+        what: "the manifest names no file of the log where the log goes on",
+    })?;
+    if proven < covered {
+        return Err(Error::Damaged {
+            what: "the pages cover a commit that the log does not have",
+        });
+    }
+    Ok(read)
+}
+
+#[cfg(test)]
+mod tests;

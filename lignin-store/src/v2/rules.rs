@@ -25,15 +25,20 @@ pub enum Rule {
     HeldTables,
     /// The manifest of a making is the last thing it makes durable.
     ManifestLast,
+    /// A record of a kind that this version does not give, in frames
+    /// whose checksums hold, is no end of the journal: the store is
+    /// refused, and nothing is cut.
+    KnownKinds,
 }
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Reserved,
         Self::FreePlaces,
         Self::HeldTables,
         Self::ManifestLast,
+        Self::KnownKinds,
     ];
 
     /// The rule's name, as a run of the campaign is told it.
@@ -43,6 +48,7 @@ impl Rule {
             Self::FreePlaces => "free-places",
             Self::HeldTables => "held-tables",
             Self::ManifestLast => "manifest-last",
+            Self::KnownKinds => "known-kinds",
         }
     }
 

@@ -30,7 +30,11 @@ pub mod error;
 pub mod files;
 pub mod image;
 #[cfg(test)]
+pub(crate) mod journal;
+#[cfg(test)]
 pub(crate) mod ledger;
+#[cfg(test)]
+pub(crate) mod log;
 pub mod make;
 pub mod pool;
 pub mod rules;
