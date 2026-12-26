@@ -1768,6 +1768,7 @@ impl<'s> Case<'s> {
     /// node, by whatever handle it is read. With `sound`, the view is
     /// one that no commit has met, and each link in it names the node
     /// that its key has.
+    #[allow(clippy::type_complexity)]
     fn check(
         &mut self,
         who: &str,
@@ -1873,6 +1874,7 @@ fn wanted_child(rec: Option<Rec>) -> Option<u8> {
 
 /// Runs `steps` with `fault` planted, and holds the writer against the
 /// map after each: what it came to, or the first difference.
+#[allow(clippy::type_complexity)]
 fn run(
     steps: &[Step],
     fault: Option<Fault>,
@@ -2732,6 +2734,7 @@ fn the_staging_sequences_of_the_protocol_s_model_end_as_the_model_has_them() {
 /// rewinds: an entry that comes back from behind a newer one of its
 /// node reads as the transaction wrote it, and a transaction that a
 /// commit met before a mark is met after the rollback to the mark.
+#[allow(clippy::type_complexity)]
 fn marks() -> Vec<(&'static str, Vec<Step>, Vec<(usize, Ended)>)> {
     use Ended::{Conflict, Published};
     use Step::{

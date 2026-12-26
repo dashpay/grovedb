@@ -62,7 +62,7 @@
 //!   columns hold records is not kept here, and a named column may hold
 //!   none.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use lignin_format::{
     ids::CommitVersion,
@@ -84,6 +84,7 @@ use lignin_tree::layer::{
 
 use super::{
     fault::{planted, Fault},
+    session::FlatPart,
     stands::Dropped,
     WriterError,
 };
@@ -131,7 +132,7 @@ pub(super) struct Commit<'a> {
     /// each by its generation.
     pub(super) merks: &'a [(Generation, Kind)],
     /// The flat records it put, and with `None` removed.
-    pub(super) flat: &'a BTreeMap<(Unit, Box<[u8]>), Option<Arc<[u8]>>>,
+    pub(super) flat: &'a FlatPart,
     /// The generation that the flat records of each unit are kept
     /// under, or `None` for a unit under whose prefix nothing stands.
     pub(super) flat_under: &'a BTreeMap<Unit, Option<Generation>>,

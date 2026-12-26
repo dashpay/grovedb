@@ -1027,24 +1027,24 @@ impl State {
         if let Some(own) = stood.own.as_ref().filter(|own| !keeps_its_name(own)) {
             self.leave(own.name);
         }
-        if let Some(committed) = &stood.committed {
-            if !keeps_its_name(committed) {
-                self.leave(committed.name);
-                took.names.push(committed.name);
-                took.above.extend(committed.above.iter().copied());
-                let generation = committed.generation;
-                let marked = &self.view.subtrees.unreached;
-                took.dropped.push(Dropped {
-                    subtree,
-                    generation,
-                    tree_type: committed.tree_type.first().copied().unwrap_or(0),
-                    root,
-                    unreached: self.unreached.contains(&generation)
-                        || marked.get(&generation.get().to_be_bytes()).is_some(),
-                    hosted: committed.host.is_some(),
-                    cleared: clear,
-                });
-            }
+        if let Some(committed) = &stood.committed
+            && !keeps_its_name(committed)
+        {
+            self.leave(committed.name);
+            took.names.push(committed.name);
+            took.above.extend(committed.above.iter().copied());
+            let generation = committed.generation;
+            let marked = &self.view.subtrees.unreached;
+            took.dropped.push(Dropped {
+                subtree,
+                generation,
+                tree_type: committed.tree_type.first().copied().unwrap_or(0),
+                root,
+                unreached: self.unreached.contains(&generation)
+                    || marked.get(&generation.get().to_be_bytes()).is_some(),
+                hosted: committed.host.is_some(),
+                cleared: clear,
+            });
         }
         // The root that the transaction stated for a Merk goes with the
         // Merk: nothing is read under its generation again.

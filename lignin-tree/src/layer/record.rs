@@ -231,7 +231,7 @@ impl Eq for Changed {}
 /// that nothing frees, and each record was then cut from fresh memory:
 /// 26 thousand instructions more for a document created on Linux with
 /// glibc, measured. A field that grows the record is weighed against
-/// that ([`tests::a_record_with_its_counts_is_allocated_at_520_bytes`]).
+/// that (`tests::a_record_with_its_counts_is_allocated_at_520_bytes`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     /// The node's key.

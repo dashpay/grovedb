@@ -248,8 +248,8 @@ fn a_tree_that_a_later_operation_writes_into_is_dropped_as_on_todays_transaction
             );
             assert!(wanted.value.is_ok(), "{place}: {:?}", wanted.value);
             assert_eq!(got.cost, wanted.cost, "the cost of {place}");
-            let hash = |db: &Grove, through| db.root_hash(Some(through), version).value;
-            let (wanted, got) = (hash(&kept, &here), hash(&unkept, &there));
+            let wanted = kept.root_hash(Some(&here), version).value;
+            let got = unkept.root_hash(Some(&there), version).value;
             assert_eq!(got.expect("a hash"), wanted.expect("a hash"), "{place}");
             if commit_each {
                 (kept.commit_transaction(here).value).expect("the commit of today's transaction");

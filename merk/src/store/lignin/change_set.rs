@@ -1426,7 +1426,7 @@ impl LigninBatch {
         let mut marks = marks.into_inner().unwrap_or_else(PoisonError::into_inner);
         let moved = std::mem::take(&mut marks.moved);
         let mut laid = std::mem::take(&mut marks.laid);
-        laid.sort_by(|one, other| one.prefix.cmp(&other.prefix));
+        laid.sort_by_key(|one| one.prefix);
         let mut charge = MODEL.batch();
         let left_behind = (marks.roots_left_behind.iter())
             .find(|(subtree, _)| marks.merks.contains_key(*subtree));

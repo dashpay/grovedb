@@ -232,7 +232,7 @@ impl LigninEngine {
     pub fn open_keeping_nothing<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
         let mut engine = Self::open_with(path, options)?;
         let session = engine.db.keep_nothing();
-        let session = session.map_err(|error| failed(&error.to_string()))?;
+        let session = session.map_err(|error| failed(error.to_string()))?;
         // The Merk at the root of a grove is the base Merk of the store.
         let session = session.with_base(lignindb::txn::Subtree::new(ROOT));
         engine.unkept = Some((session, lignin_tree::node::Lease::take()));
@@ -812,7 +812,7 @@ impl WriteView for grovedb_merk::store::lignin::LigninUnkept<'_> {
             Err(lignindb::writer::WriterError::ScopesOpen) => {
                 Err(Error::WriteScope(WriteScopeError::ScopesOpen))
             }
-            Err(error) => Err(failed(&error.to_string())),
+            Err(error) => Err(failed(error.to_string())),
         }
     }
 

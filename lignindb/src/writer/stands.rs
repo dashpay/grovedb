@@ -291,6 +291,10 @@ impl Stood {
     }
 }
 
+/// A range of the flat records of a unit: from the first key to before
+/// the second, or to the end of the unit.
+pub(super) type Range = (Unit, Box<[u8]>, Option<Box<[u8]>>);
+
 /// What a batch took out as a whole: a drop, a clear or a move
 /// (`transactions.md` CF5). One entry of the write set, with its own
 /// first-write version.
@@ -318,7 +322,7 @@ pub(super) struct Took {
     pub(super) moved: bool,
     /// The range of the flat records of a unit that it removed: from
     /// the first key to before the second, or to the end of the unit.
-    pub(super) range: Option<(Unit, Box<[u8]>, Option<Box<[u8]>>)>,
+    pub(super) range: Option<Range>,
     /// The committed Merks whose nodes it took: what the group of the
     /// commit states a drop record of.
     pub(super) dropped: Vec<Dropped>,
