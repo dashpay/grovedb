@@ -731,9 +731,10 @@ impl<'db, S: StorageContext<'db>> Restorer<S> {
             batch: &mut <S as StorageContext<'db>>::Batch,
             grove_version: &GroveVersion,
         ) -> Result<(u8, u8), Error> {
+            let stored_bytes = walker.tree().encode();
             let mut cloned_node = TreeNode::decode(
                 walker.tree().key().to_vec(),
-                walker.tree().encode().as_slice(),
+                stored_bytes.as_slice(),
                 None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
                 grove_version,
             )
@@ -782,9 +783,11 @@ impl<'db, S: StorageContext<'db>> Restorer<S> {
             }
 
             let bytes = cloned_node.encode();
-            batch
-                .put(walker.tree().key(), &bytes, None, None)
-                .map_err(CostsError)?;
+            if bytes != stored_bytes {
+                batch
+                    .put(walker.tree().key(), &bytes, None, None)
+                    .map_err(CostsError)?;
+            }
 
             Ok((left_height, right_height))
         }
@@ -860,9 +863,10 @@ impl<'db, S: StorageContext<'db>> Restorer<S> {
             grove_version: &GroveVersion,
             grove_db_elements: bool,
         ) -> Result<AggregateData, Error> {
+            let stored_bytes = walker.tree().encode();
             let mut cloned_node = TreeNode::decode(
                 walker.tree().key().to_vec(),
-                walker.tree().encode().as_slice(),
+                stored_bytes.as_slice(),
                 None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
                 grove_version,
             )
@@ -958,9 +962,11 @@ impl<'db, S: StorageContext<'db>> Restorer<S> {
             }
 
             let bytes = cloned_node.encode();
-            batch
-                .put(walker.tree().key(), &bytes, None, None)
-                .map_err(CostsError)?;
+            if bytes != stored_bytes {
+                batch
+                    .put(walker.tree().key(), &bytes, None, None)
+                    .map_err(CostsError)?;
+            }
 
             cloned_node.aggregate_data().map_err(|_| {
                 Error::CorruptedState("cannot combine aggregates during aggregate rewrite")
