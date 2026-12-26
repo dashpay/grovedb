@@ -1203,7 +1203,7 @@ mod tests {
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            self.0 % upper
+            (self.0 >> 33) % upper
         }
 
         fn key(&mut self) -> Vec<u8> {
@@ -1218,7 +1218,7 @@ mod tests {
             } else {
                 (right, left)
             };
-            match self.next(10) {
+            match self.next(12) {
                 0..=2 => QueryItem::Key(self.key()),
                 3 => QueryItem::Range(start..end),
                 4 => QueryItem::RangeInclusive(start..=end),
@@ -1226,6 +1226,8 @@ mod tests {
                 6 => QueryItem::RangeFrom(start..),
                 7 => QueryItem::RangeToInclusive(..=end),
                 8 => QueryItem::RangeAfterTo(start..end),
+                9 => QueryItem::RangeTo(..end),
+                10 => QueryItem::RangeAfter(start..),
                 _ => QueryItem::RangeAfterToInclusive(start..=end),
             }
         }
@@ -1286,7 +1288,8 @@ mod tests {
                 Query::merge_conditional_subquery_branches_with_new_at_query_item_unchecked(
                     branches, item, branch,
                 );
-            assert_eq!(actual, expected);
+            // `IndexMap` equality ignores the branch order, its debug output does not.
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         }
     }
 

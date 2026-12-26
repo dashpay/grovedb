@@ -235,7 +235,7 @@ mod tests {
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            self.0 % upper
+            (self.0 >> 33) % upper
         }
 
         fn key(&mut self) -> Vec<u8> {
