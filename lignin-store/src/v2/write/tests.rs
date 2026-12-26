@@ -2011,6 +2011,68 @@ fn a_store_goes_on_through_one_crash_after_another() {
     assert!(crashes >= 20 && most > MADE_AT + 20);
 }
 
+#[test]
+fn a_page_file_that_no_manifest_names_is_removed_by_the_open_and_made_again() {
+    let options = Options {
+        file_places: 16,
+        ..Options::default()
+    };
+    let mut met = BTreeSet::new();
+    let mut states = 0;
+    for point in 1.. {
+        let vfs = sim(34);
+        let store = made(&vfs, options);
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+        // A load that fills page files the store did not have, and the
+        // commit that adopts it.
+        let durable = (|| -> Result<(), Error> {
+            let mut load = store.load()?;
+            let adopted = fill_or(&mut load, 12, 3)?;
+            let load = load.finish()?;
+            store.commit(&group(MADE_AT + 1, &adopted), Some(&load))?;
+            store.sync_log()?;
+            Ok(())
+        })()
+        .is_ok();
+        let ended = !vfs.is_powered_off();
+        drop(store);
+        for after in crash_states(&vfs) {
+            let store = open(&after, options)
+                .unwrap_or_else(|error| panic!("after change {point}: an open: {error}"));
+            let at = store.versions().0.get();
+            assert!(!durable || at == MADE_AT + 1, "after change {point}: {at}");
+            let mut had: Vec<(u32, u8)> = Vec::new();
+            if at == MADE_AT + 1 {
+                had.extend((PAGES + 1..=PAGES + 12).map(|number| (number, 3)));
+            }
+            assert_eq!(reads(&store, &pages(&had)), Ok(()), "after change {point}");
+            // It goes on: a load that needs the places of those files,
+            // which the session before may have made and never named.
+            let mut load = store.load().expect("a load");
+            let again = fill_or(&mut load, 12, 9)
+                .unwrap_or_else(|error| panic!("after change {point}: a load: {error}"));
+            let load = load
+                .finish()
+                .unwrap_or_else(|error| panic!("after change {point}: a load: {error}"));
+            (store.commit(&group(at + 1, &again), Some(&load))).expect("a commit");
+            store.sync_log().expect("a sync");
+            drop(load);
+            drop(store);
+            let store = open(&after, options).expect("the store");
+            had.extend(again.iter().map(|adopted| (adopted.page.get(), 9)));
+            had.sort_unstable();
+            assert_eq!(reads(&store, &pages(&had)), Ok(()), "after change {point}");
+            met.insert(at);
+            states += 1;
+        }
+        if ended {
+            break;
+        }
+    }
+    eprintln!("a load that fills page files: {states} states settled, at {met:?}");
+    assert_eq!(met.into_iter().collect::<Vec<_>>(), [MADE_AT, MADE_AT + 1]);
+}
+
 // The cut of the log.
 
 fn log_files(vfs: &SimVfs) -> Vec<u32> {

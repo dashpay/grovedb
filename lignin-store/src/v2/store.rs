@@ -732,8 +732,26 @@ fn next_id(last: Option<FileId>) -> Result<FileId, Error> {
 }
 
 /// Removes the files of the log and of the journal that `manifest` does
-/// not name: what an open that did not end left.
+/// not name, which an open that did not end left, and the page files that
+/// it does not name. Such a page file was made by a session that ended
+/// before a manifest named it, and holds no image that anything durable
+/// names (W4, W7): the store makes it again when it needs its places.
 fn sweep(vfs: &dyn Vfs, dir: &Path, manifest: &Manifest) -> Result<(), Error> {
+    let at = dir.join(files::PAGES_DIR);
+    let entries = vfs
+        .read_dir(&at)
+        .map_err(io("listing a directory of a store"))?;
+    for entry in entries {
+        let Some(number) = files::page_file_number(&entry.name) else {
+            continue;
+        };
+        let named = (manifest.files.iter())
+            .any(|file| file.kind() == FileKind::Pages && file.number() == u32::from(number));
+        if !named {
+            (remove_if_present(vfs, &at.join(&entry.name)))
+                .map_err(io("removing a page file that no manifest names"))?;
+        }
+    }
     for (sub, extension, kind) in [
         (LOG_DIR, "log", FileKind::Log),
         (JOURNAL_DIR, "jnl", FileKind::Journal),
