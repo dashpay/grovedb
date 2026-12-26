@@ -2,7 +2,7 @@
 
 use lignin_format::v2::{
     flat::{self, FlatBranch, FlatLeaf},
-    long, Generation, Image, PageKind, PageNumber, Place,
+    long, FlatBranchBuilder, FlatLeafBuilder, Generation, Image, PageKind, PageNumber, Place,
 };
 
 use lignin_store::v2::{Error as StoreError, Load, Pages, Places};
@@ -317,53 +317,112 @@ fn a_refusal_of_the_store_at_any_call_ends_the_builder() {
     }
 }
 
+/// Gives `number` up and writes the image that `made` makes for its new
+/// place under it.
+fn put_again(store: &mut MemStore, number: PageNumber, made: impl FnOnce(Place) -> Image) {
+    store.give_up(number).unwrap();
+    let (again, place) = (store.number().unwrap(), store.place().unwrap());
+    assert_eq!(again, number);
+    store.write(number, place, &made(place)).unwrap();
+}
+
+/// Makes the page `number` of `store` again as the leaf `image`.
+fn leaf_under(store: &mut MemStore, number: PageNumber, image: &Image) {
+    let leaf = FlatLeaf::from_opened(image).unwrap();
+    let mut builder = FlatLeafBuilder::new(number, leaf.prefix()).unwrap();
+    for entry in leaf.entries() {
+        let entry = entry.unwrap();
+        builder.push_suffix(entry.suffix, &entry.value).unwrap();
+    }
+    put_again(store, number, |place| builder.finish(place).unwrap());
+}
+
+/// Makes the page `number` of `store` again as the branch `image`.
+fn branch_under(store: &mut MemStore, number: PageNumber, image: &Image) {
+    let branch = FlatBranch::from_opened(image).unwrap();
+    let first = branch.child(0).unwrap().unwrap();
+    let mut builder =
+        FlatBranchBuilder::new(number, branch.level(), branch.prefix(), first).unwrap();
+    for position in 0..branch.count() {
+        let (suffix, child) = branch.separator(position).unwrap().unwrap();
+        let separator = [branch.prefix(), suffix].concat();
+        builder.push(&separator, child).unwrap();
+    }
+    put_again(store, number, |place| builder.finish(place).unwrap());
+}
+
 #[test]
-fn a_walk_refuses_a_tree_whose_pages_are_not_in_their_order() {
-    let rows = rows(41, 300, 60, 30, 40);
+fn a_walk_refuses_a_tree_whose_pages_are_not_in_their_order_or_at_their_level() {
+    let rows = rows(41, 2_000, 90, 40, 60);
     let (store, root, _) = build(&rows, 90);
     let root = root.unwrap();
-    let top = FlatBranch::from_opened(store.page(root).unwrap()).unwrap();
-    let first = top.child(0).unwrap().unwrap();
-    let second = top.child(1).unwrap().unwrap();
-    // Each leaf walked under the other's keys.
+    let image = |number: PageNumber| *store.page(number).unwrap();
+    let top_image = image(root);
+    let top = FlatBranch::from_opened(&top_image).unwrap();
+    assert_eq!(top.level(), 2, "a tree of three levels");
+    let (b0, b1) = (
+        top.child(0).unwrap().unwrap(),
+        top.child(1).unwrap().unwrap(),
+    );
+    let (b0_image, b1_image) = (image(b0), image(b1));
+    let lower = FlatBranch::from_opened(&b0_image).unwrap();
+    assert_eq!(lower.level(), 1);
+    let (l0, l1) = (
+        lower.child(0).unwrap().unwrap(),
+        lower.child(1).unwrap().unwrap(),
+    );
+    let (l0_image, l1_image) = (image(l0), image(l1));
+    let refused = |store: &MemStore| Walk::new(store).flat(root, &mut |_, _| {}).unwrap_err();
+
+    // Two leaves of one branch, each under the other's keys.
     let mut swapped = store.clone();
-    let (first_image, second_image) = (*store.page(first).unwrap(), *store.page(second).unwrap());
-    let reseal = |image: &Image, number: PageNumber, store: &mut MemStore| {
-        let leaf = FlatLeaf::from_opened(image).unwrap();
-        let mut builder = lignin_format::v2::FlatLeafBuilder::new(number, leaf.prefix()).unwrap();
-        for entry in leaf.entries() {
-            let entry = entry.unwrap();
-            builder.push_suffix(entry.suffix, &entry.value).unwrap();
-        }
-        store.give_up(number).unwrap();
-        let (again, place) = (store.number().unwrap(), store.place().unwrap());
-        assert_eq!(again, number);
-        store
-            .write(number, place, &builder.finish(place).unwrap())
-            .unwrap();
-    };
-    if top.level() == 1 {
-        reseal(&second_image, first, &mut swapped);
-        reseal(&first_image, second, &mut swapped);
-        let error = Walk::new(&swapped).flat(root, &mut |_, _| {}).unwrap_err();
-        assert!(
-            matches!(error, CheckError::FlatOrder(page) if page == first),
-            "{error}"
-        );
-        assert!(error.to_string().contains("out of order"));
-    }
-    // A leaf where a branch names a branch's child of another level, and
-    // a page that two branches name.
-    let leaf_root = {
-        let mut walk = Walk::new(&store);
-        walk.flat(first, &mut |_, _| {}).unwrap();
-        let error = walk.flat(first, &mut |_, _| {}).unwrap_err();
-        assert!(
-            matches!(error, CheckError::Twice(page) if page == first),
-            "{error}"
-        );
-        assert_eq!(error.to_string(), format!("page {first} is reached twice"));
-        first
-    };
-    let _ = leaf_root;
+    leaf_under(&mut swapped, l0, &l1_image);
+    leaf_under(&mut swapped, l1, &l0_image);
+    let error = refused(&swapped);
+    assert!(
+        matches!(error, CheckError::FlatOrder(page) if page == l0),
+        "{error}"
+    );
+    assert!(error.to_string().contains("out of order"));
+
+    // Two branches of the root, each under the other's keys.
+    let mut swapped = store.clone();
+    branch_under(&mut swapped, b0, &b1_image);
+    branch_under(&mut swapped, b1, &b0_image);
+    let error = refused(&swapped);
+    assert!(
+        matches!(error, CheckError::FlatOrder(page) if page == b0),
+        "{error}"
+    );
+
+    // A leaf where the root names a branch.
+    let mut shallow = store.clone();
+    leaf_under(&mut shallow, b0, &l0_image);
+    let error = refused(&shallow);
+    assert!(
+        matches!(error, CheckError::FlatLevel(page) if page == b0),
+        "{error}"
+    );
+    assert!(error
+        .to_string()
+        .contains("is not one level under its branch"));
+
+    // A branch where a branch above the leaves names a leaf.
+    let mut deep = store.clone();
+    branch_under(&mut deep, l0, &b1_image);
+    let error = refused(&deep);
+    assert!(
+        matches!(error, CheckError::FlatLevel(page) if page == l0),
+        "{error}"
+    );
+
+    // A page that a walk comes to a second time.
+    let mut walk = Walk::new(&store);
+    walk.flat(l0, &mut |_, _| {}).unwrap();
+    let error = walk.flat(l0, &mut |_, _| {}).unwrap_err();
+    assert!(
+        matches!(error, CheckError::Twice(page) if page == l0),
+        "{error}"
+    );
+    assert_eq!(error.to_string(), format!("page {l0} is reached twice"));
 }

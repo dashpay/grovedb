@@ -1,6 +1,6 @@
 //! The bulk builder: what it lays out, and what it refuses.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use lignin_format::v2::{
     spine::{self, Heights},
@@ -522,6 +522,84 @@ fn the_top_of_the_spine_is_the_pages_from_the_root_level_by_level() {
     );
     assert_eq!(top(&store, root, 1).unwrap(), vec![(root.page(), 1)]);
     assert_eq!(top(&store, root, 0).unwrap(), Vec::new());
+}
+
+/// Calls `with` for every node of the tree under `node`.
+fn each_node(node: &mut TestNode, with: &mut dyn FnMut(&mut TestNode)) {
+    with(node);
+    for child in [&mut node.left, &mut node.right].into_iter().flatten() {
+        each_node(child, with);
+    }
+}
+
+#[test]
+fn the_top_names_the_pages_of_the_roots_that_records_host() {
+    // A Merk of 120 nodes, each of which hosts a Merk of 30: the root's
+    // page holds few of the hosted roots.
+    let mut rng = Rng::new(21);
+    let mut ids = Ids::default();
+    let host_keys = keys(&mut rng, 120, 8);
+    let mut root = tree(
+        &mut rng,
+        &mut ids,
+        &host_keys,
+        Shape::Even,
+        &mut |rng, _| rng.bytes(10),
+    )
+    .unwrap();
+    each_node(&mut root, &mut |node| {
+        let below_keys = keys(&mut rng, 30, 8);
+        let below = tree(
+            &mut rng,
+            &mut ids,
+            &below_keys,
+            Shape::Even,
+            &mut |rng, _| rng.bytes(10),
+        );
+        node.under = Under::Merks(vec![TestMerk {
+            tree_type: 1,
+            generation: ids.take(),
+            unlinked: false,
+            root: below,
+        }]);
+    });
+    let merk = TestMerk {
+        tree_type: 1,
+        generation: ids.take(),
+        unlinked: false,
+        root: Some(root),
+    };
+    let (store, placed, _) = build(&merk, BulkParams::DEFAULT);
+    let root = placed.root.unwrap();
+    let (all, _) = walk(&store, root, false);
+    // What the records of the root's page name in other pages: by their
+    // links, and as the roots of the Merks they host.
+    let (mut by_links, mut by_roots) = (BTreeSet::new(), BTreeSet::new());
+    for found in all
+        .values()
+        .filter(|found| found.place.page() == root.page())
+    {
+        for link in found.links.iter().flatten() {
+            by_links.insert(link.0.page());
+        }
+        for hosted in found.hosting.iter().flatten() {
+            by_roots.extend(hosted.2.map(|place| place.page()));
+        }
+    }
+    by_links.remove(&root.page());
+    by_roots.remove(&root.page());
+    assert!(
+        by_roots.difference(&by_links).next().is_some(),
+        "a page that the root's page names by a hosted root alone"
+    );
+    let second: BTreeSet<PageNumber> = top(&store, root, 2)
+        .unwrap()
+        .into_iter()
+        .filter(|page| page.1 == 2)
+        .map(|page| page.0)
+        .collect();
+    let named: BTreeSet<PageNumber> = by_links.union(&by_roots).copied().collect();
+    assert_eq!(second, named);
 }
 
 fn leaf<'a>(raw: u64, key: &'a [u8], hash: &'a [u8; 32]) -> NodeIn<'a> {
