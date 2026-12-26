@@ -28,11 +28,20 @@
 //!   node whose value lay outside its record is one that the group
 //!   reaches or names as a root, also where no node of it is left: what
 //!   shared a page with that value may have to be found.
+//! - **G6. The flat rows that the group changed come in the order of
+//!   their keys, each once.** A row says its value, or that it is
+//!   removed.
+//! - **G7. The row that names a root is the maker's to write.** A root
+//!   of the group says the key of its row and what the row holds beside
+//!   the root: the maker puts the row with the place the root's record
+//!   has after the group, and with whether every value of the Merk lies
+//!   in value pages of its own. Such a row is not among the rows of G6.
+//!   A root that states no row has none written.
 
 use lignin_format::{
     v2::{
         spine::{Heights, ValueKind},
-        Counter, Generation, Hash, Identity, NodePlace,
+        Columns, Counter, Generation, Hash, Identity, NodePlace,
     },
     CommitVersion,
 };
@@ -157,7 +166,7 @@ pub struct EntryBy<'a> {
 /// What names the root of a Merk that no record hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootKind {
-    /// The root Merk.
+    /// The root Merk: its entry among the namespaces.
     Base,
     /// A Merk that no element hosts: its entry among the namespaces.
     Unhosted,
@@ -165,10 +174,33 @@ pub enum RootKind {
     Dropped,
 }
 
+/// The flat row that names a root, without the root (G7): an entry among
+/// the namespaces, or a drop record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootRow<'a> {
+    /// The key of the row.
+    pub key: &'a [u8],
+    /// The type of the tree, as the one byte its writer gives it.
+    pub tree_type: u8,
+    /// The columns that hold records of the Merk's namespace.
+    pub columns: Columns,
+    /// The Merk holds a record that no node links.
+    pub unlinked: bool,
+}
+
+/// A flat row that a group changed (G6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowBy<'a> {
+    /// The key of the row.
+    pub key: &'a [u8],
+    /// Its value, or `None` for a row that is removed.
+    pub value: Option<&'a [u8]>,
+}
+
 /// A root that the group names: the root of a Merk that no record hosts,
 /// as the group's last commit has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RootBy {
+pub struct RootBy<'a> {
     /// What names the root.
     pub kind: RootKind,
     /// The generation of the Merk.
@@ -179,6 +211,9 @@ pub struct RootBy {
     pub own_value_pages: bool,
     /// The root, or `None` for a Merk with no node.
     pub root: Option<Named>,
+    /// The row that names the root, or `None` where the maker is to
+    /// write none.
+    pub row: Option<RootRow<'a>>,
 }
 
 /// The changes of one group.
@@ -199,5 +234,9 @@ pub trait Group {
     /// the maker answers with the new place of each in that order, and
     /// with whether every value of its Merk lies in value pages of the
     /// Merk's own.
-    fn roots(&self) -> impl Iterator<Item = RootBy> + '_;
+    fn roots(&self) -> impl Iterator<Item = RootBy<'_>> + '_;
+
+    /// The flat rows that the group changed, in the order of their keys
+    /// (G6).
+    fn rows(&self) -> impl Iterator<Item = RowBy<'_>> + '_;
 }

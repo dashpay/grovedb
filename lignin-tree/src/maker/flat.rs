@@ -16,13 +16,13 @@ use super::{
 };
 
 /// The bytes of an entry's field in the directory of its page.
-const DIRECTORY_ENTRY: usize = 2;
+pub(super) const DIRECTORY_ENTRY: usize = 2;
 /// The bytes of a leaf's entry before its suffix.
-const SUFFIX_LEN: usize = 2;
+pub(super) const SUFFIX_LEN: usize = 2;
 /// The bytes of a long value's entry between its suffix and its list.
-const LONG_HEAD: usize = 4 + 2;
+pub(super) const LONG_HEAD: usize = 4 + 2;
 /// The bytes of a branch's entry behind its suffix.
-const CHILD: usize = PageNumber::ENCODED_LEN;
+pub(super) const CHILD: usize = PageNumber::ENCODED_LEN;
 
 /// What a builder of a flat tree counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

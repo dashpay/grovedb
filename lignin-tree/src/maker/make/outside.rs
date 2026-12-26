@@ -819,12 +819,22 @@ impl Layout {
     /// The pages of a value that is longer than a page are given up, the
     /// index pages that list them too.
     fn give_up_long<P: Pages>(&mut self, pages: &P, entry: &Ve) -> Result<(), MakeError> {
-        let Body::Long { level, list, .. } = &entry.entry.body else {
-            return Ok(());
-        };
         if entry.fresh.is_some() {
             return Ok(());
         }
+        self.give_up_body(pages, &entry.entry.body)
+    }
+
+    /// The pages that a body lists, of a value that is longer than a
+    /// page and lies in the epoch below, are given up.
+    pub(super) fn give_up_body<P: Pages>(
+        &mut self,
+        pages: &P,
+        body: &Body,
+    ) -> Result<(), MakeError> {
+        let Body::Long { level, list, .. } = body else {
+            return Ok(());
+        };
         let numbers = |list: PageList<'_>| -> Result<Vec<PageNumber>, MakeError> {
             (list.iter())
                 .map(|number| number.map_err(|fault| FormatError::Page(fault).into()))

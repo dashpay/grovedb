@@ -120,6 +120,9 @@ pub enum GroupFault {
         /// The generation.
         generation: Generation,
     },
+    /// The rows are not in the order of their keys, a row is given
+    /// twice, or a row is given that names a root of the group (G6, G7).
+    RowOrder,
 }
 
 impl fmt::Display for GroupFault {
@@ -152,6 +155,9 @@ impl fmt::Display for GroupFault {
             Self::Generation { identity } => write!(
                 f,
                 "the entry of node {identity} states another generation than its Merk has"
+            ),
+            Self::RowOrder => f.write_str(
+                "the rows are not in the order of their keys, each once and none of a root",
             ),
             Self::MerkTwice { generation } => {
                 write!(f, "the Merk of generation {generation} is named twice")

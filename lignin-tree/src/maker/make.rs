@@ -41,14 +41,15 @@
 use std::collections::{HashMap, HashSet};
 
 use lignin_format::v2::{
+    flat,
     long::{self, PageList},
     long_index_page, long_page,
     spine::{
         self, Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpinePage, Value, ValueKind,
     },
-    value::ValueBuilder,
-    Error as FormatError, Generation, Hash, Identity, Image, NodePlace, PageNumber, Slot,
-    SpineBuilder,
+    value::{EntryValue, ValueBuilder},
+    Columns, Dropped, Error as FormatError, FlatBranchBuilder, FlatLeafBuilder, Generation, Hash,
+    Identity, Image, NamespaceEntry, NodePlace, PageNumber, Slot, SpineBuilder, Unhosted,
 };
 use lignin_store::v2::{Pages, Places, WriteBack, TOP_LEVELS};
 
@@ -59,8 +60,10 @@ use super::{
 };
 
 mod outside;
+mod rows;
 
 use outside::{Mrk, Next, Vop, Vp};
+use rows::{Fe, Fk, Fp, Fref};
 
 /// The bytes of a slot in a page's directory.
 const SLOT_ENTRY: usize = 2;
@@ -272,6 +275,20 @@ pub struct MakeReport {
     pub long_made: u64,
     /// See [`Self::long_made`].
     pub long_given_up: u64,
+    /// The pages of the flat tree that were read, that are made, of them
+    /// the new ones, and those that are given up.
+    pub flat_read: u64,
+    /// See [`Self::flat_read`].
+    pub flat_made: u64,
+    /// See [`Self::flat_read`].
+    pub flat_new: u64,
+    /// See [`Self::flat_read`].
+    pub flat_given_up: u64,
+    /// The pages of the flat tree that came of one that held too much,
+    /// and those that went into the page before them.
+    pub flat_split: u64,
+    /// See [`Self::flat_split`].
+    pub flat_joined: u64,
     /// The spine pages that were read.
     pub read: u64,
     /// The spine pages that are made.
@@ -295,6 +312,20 @@ pub struct MakeReport {
     pub held_back: u64,
 }
 
+/// A root of the group.
+#[derive(Debug)]
+struct Rooted {
+    kind: RootKind,
+    /// Its record.
+    to: Option<To>,
+    /// Its Merk among the Merks that the walk met.
+    merk: usize,
+    /// What its row holds beside the root, where the maker writes the
+    /// row: the type of the tree, the columns, and whether the Merk
+    /// holds a record that no node links.
+    row: Option<(u8, Columns, bool)>,
+}
+
 /// Where every record of the pages that a group changed lies: what
 /// [`lay_out`] decided.
 #[derive(Debug)]
@@ -307,9 +338,13 @@ pub struct Layout {
     fresh: HashMap<Identity, usize>,
     /// The pages that were read, by their number.
     by_number: HashMap<PageNumber, usize>,
-    /// The roots of the group, as it named them: what names each, its
-    /// record, and its Merk among `merks`.
-    roots: Vec<(RootKind, Option<To>, usize)>,
+    /// The roots of the group, as it named them.
+    roots: Vec<Rooted>,
+    /// The flat pages in memory, those that were read by their number,
+    /// and the root of the flat tree.
+    fps: Vec<Fp>,
+    by_fnumber: HashMap<PageNumber, usize>,
+    flat_root: Option<Fref>,
     /// The Merks that the walk met, and each by its generation.
     merks: Vec<Mrk>,
     by_generation: HashMap<Generation, usize>,
@@ -771,12 +806,17 @@ struct Visit {
     merk: usize,
 }
 
-/// Decides where every record lies after the group `group` over the
-/// pages `pages` of the epoch below it.
+/// Decides where every record, every value and every flat row lies after
+/// the group `group` over the pages `pages` of the epoch below it, whose
+/// flat tree has the root `flat_root`.
 ///
-/// The group is held to its rules (`maker::group`, G1 to G4), and what
+/// The group is held to its rules (`maker::group`, G1 to G7), and what
 /// breaks one is refused by its name ([`GroupFault`]).
-pub fn lay_out<P: Pages, G: Group>(pages: &P, group: &G) -> Result<Layout, MakeError> {
+pub fn lay_out<P: Pages, G: Group>(
+    pages: &P,
+    flat_root: Option<PageNumber>,
+    group: &G,
+) -> Result<Layout, MakeError> {
     let mut layout = Layout {
         recs: Vec::new(),
         pages: Vec::new(),
@@ -789,6 +829,9 @@ pub fn lay_out<P: Pages, G: Group>(pages: &P, group: &G) -> Result<Layout, MakeE
         vps: Vec::new(),
         by_vnumber: HashMap::new(),
         long_gone: Vec::new(),
+        fps: Vec::new(),
+        by_fnumber: HashMap::new(),
+        flat_root: flat_root.map(Fref::At),
         covers: group.covers(),
         counter: group.counter(),
         report: MakeReport::default(),
@@ -810,6 +853,7 @@ pub fn lay_out<P: Pages, G: Group>(pages: &P, group: &G) -> Result<Layout, MakeE
     }
     let mut reached: HashSet<Identity> = HashSet::new();
     let mut waiting: Vec<Visit> = Vec::new();
+    let mut root_rows: Vec<(Vec<u8>, usize)> = Vec::new();
     for (position, root) in group.roots().enumerate() {
         let to = root.root.map(to_of);
         let merk = layout.merk(Mrk::new(
@@ -818,7 +862,18 @@ pub fn lay_out<P: Pages, G: Group>(pages: &P, group: &G) -> Result<Layout, MakeE
             Err(position),
             root.own_value_pages,
         ))?;
-        layout.roots.push((root.kind, to, merk));
+        // The rows of the roots, by their keys.
+        if let Some(row) = root.row {
+            root_rows.push((row.key.to_vec(), position));
+        }
+        layout.roots.push(Rooted {
+            kind: root.kind,
+            to,
+            merk,
+            row: root
+                .row
+                .map(|row| (row.tree_type, row.columns, row.unlinked)),
+        });
         if let Some(named) = root.root {
             waiting.push(Visit {
                 named,
@@ -971,6 +1026,40 @@ pub fn lay_out<P: Pages, G: Group>(pages: &P, group: &G) -> Result<Layout, MakeE
     // A record is as long whichever page its value lies in, so the
     // values are laid out when the records lie where they stay.
     layout.lay_values(pages)?;
+    // The rows, those of the roots among them, in the order of their
+    // keys.
+    root_rows.sort();
+    let mut root_rows = root_rows.into_iter().peekable();
+    let mut last: Option<Vec<u8>> = None;
+    let mut rows = group.rows().peekable();
+    loop {
+        let of_root = match (rows.peek(), root_rows.peek()) {
+            (None, None) => break,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (Some(row), Some((key, _))) => key.as_slice() <= row.key,
+        };
+        let (key, entry) = match (
+            of_root,
+            rows.next_if(|_| !of_root),
+            root_rows.next_if(|_| of_root),
+        ) {
+            (false, Some(row), _) => {
+                let entry = row.value.map(|value| Fe::of(row.key, value)).transpose()?;
+                (row.key.to_vec(), entry)
+            }
+            (true, _, Some((key, root))) => {
+                let entry = layout.root_row(&key, root)?;
+                (key, Some(entry))
+            }
+            _ => return Err(MakeError::Broken("a row that was seen is gone")),
+        };
+        if last.as_ref().is_some_and(|last| *last >= key) {
+            return Err(GroupFault::RowOrder.into());
+        }
+        layout.row(pages, &key, entry)?;
+        last = Some(key);
+    }
     Ok(layout)
 }
 
@@ -1139,6 +1228,19 @@ impl Layout {
                 _ => {}
             }
         }
+        for held in &mut self.fps {
+            match (held.number, held.gone) {
+                (None, false) => {
+                    held.number = Some(places.number()?);
+                    self.report.flat_new += 1;
+                }
+                (Some(number), true) => {
+                    back.give_up(number);
+                    self.report.flat_given_up += 1;
+                }
+                _ => {}
+            }
+        }
         for &number in &self.long_gone {
             back.give_up(number);
             self.report.long_given_up += 1;
@@ -1153,36 +1255,28 @@ impl Layout {
                 continue;
             };
             for entry in &mut held.entries {
-                let Some(bytes) = entry.fresh.take() else {
-                    continue;
-                };
-                let Body::Long { level, list, .. } = &mut entry.entry.body else {
-                    return Err(MakeError::Broken("bytes for long pages of a short value"));
-                };
-                let mut listed = Vec::with_capacity(bytes.len().div_ceil(long::LONG_ROOM));
-                for chunk in bytes.chunks(long::LONG_ROOM) {
-                    let number = places.number()?;
-                    jobs.push((number, Job::Long(chunk.to_vec())));
-                    listed.push(number);
+                if let Some(bytes) = entry.fresh.take() {
+                    long_jobs(places, &bytes, &mut entry.entry.body, &mut jobs)?;
                 }
-                for index_level in 1..=*level {
-                    let mut above = Vec::with_capacity(listed.len().div_ceil(long::INDEX_ENTRIES));
-                    for chunk in listed.chunks(long::INDEX_ENTRIES) {
-                        let number = places.number()?;
-                        jobs.push((number, Job::Index(index_level, chunk.to_vec())));
-                        above.push(number);
-                    }
-                    listed = above;
-                }
-                let encoded = PageList::encode(&listed);
-                if encoded.len() != list.len() {
-                    return Err(MakeError::Broken(
-                        "a long value's list is not as long as planned",
-                    ));
-                }
-                *list = encoded.into_boxed_slice();
             }
             jobs.push((number, Job::Value(page)));
+        }
+        for page in 0..self.fps.len() {
+            let held = &mut self.fps[page];
+            let (Some(number), true, false) = (held.number, held.dirty, held.gone) else {
+                continue;
+            };
+            match &mut held.kind {
+                Fk::Leaf(entries) => {
+                    for entry in entries {
+                        if let Some(bytes) = entry.fresh.take() {
+                            long_jobs(places, &bytes, &mut entry.body, &mut jobs)?;
+                        }
+                    }
+                    jobs.push((number, Job::Leaf(page)));
+                }
+                Fk::Branch { .. } => jobs.push((number, Job::Branch(page))),
+            }
         }
         // The slots.
         for page in 0..self.pages.len() {
@@ -1208,6 +1302,36 @@ impl Layout {
         for (page, held) in self.pages.iter().enumerate() {
             if let (Some(number), true, false) = (held.number, held.dirty, held.recs.is_empty()) {
                 jobs.push((number, Job::Spine(page)));
+            }
+        }
+        // The rows of the roots whose records got their place just now.
+        for page in 0..self.fps.len() {
+            let Fk::Leaf(entries) = &self.fps[page].kind else {
+                continue;
+            };
+            for position in 0..entries.len() {
+                let Fk::Leaf(entries) = &self.fps[page].kind else {
+                    continue;
+                };
+                let Some(root) = entries[position].root else {
+                    continue;
+                };
+                let place = (self.roots[root].to)
+                    .map(|to| self.place_of(to))
+                    .transpose()?;
+                let value = self.root_value(root, place)?;
+                if let Fk::Leaf(entries) = &mut self.fps[page].kind {
+                    let entry = &mut entries[position];
+                    let planned =
+                        matches!(&entry.body, Body::Whole(held) if held.len() == value.len());
+                    if !planned {
+                        return Err(MakeError::Broken(
+                            "the row of a root is not as long as planned",
+                        ));
+                    }
+                    entry.body = Body::Whole(value.into_boxed_slice());
+                    entry.root = None;
+                }
             }
         }
         // The images, the lowest number first.
@@ -1263,6 +1387,53 @@ impl Layout {
                     self.report.value_made += 1;
                     builder.finish(place)?
                 }
+                Job::Leaf(page) => {
+                    let Fk::Leaf(entries) = &self.fps[page].kind else {
+                        return Err(MakeError::Broken("a leaf is none"));
+                    };
+                    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+                        return Err(MakeError::Broken("a leaf with no row stays"));
+                    };
+                    let shared = flat::common_prefix_len(&first.key, &last.key);
+                    let mut builder = FlatLeafBuilder::new(number, &first.key[..shared])?;
+                    for entry in entries {
+                        let value = match &entry.body {
+                            Body::Whole(value) => EntryValue::Whole(value),
+                            Body::Long {
+                                len,
+                                level,
+                                list,
+                                tail,
+                            } => EntryValue::Long {
+                                len: *len,
+                                level: *level,
+                                list: PageList::new(list)
+                                    .ok_or(MakeError::Broken("a list of no whole numbers"))?,
+                                tail,
+                            },
+                        };
+                        builder.push(&entry.key, &value)?;
+                    }
+                    self.report.flat_made += 1;
+                    builder.finish(place)?
+                }
+                Job::Branch(page) => {
+                    let Fk::Branch { level, first, seps } = &self.fps[page].kind else {
+                        return Err(MakeError::Broken("a branch is none"));
+                    };
+                    let (Some(low), Some(high)) = (seps.first(), seps.last()) else {
+                        return Err(MakeError::Broken("a branch with no separator stays"));
+                    };
+                    let shared = flat::common_prefix_len(&low.0, &high.0);
+                    let first = self.flat_number(*first)?;
+                    let mut builder =
+                        FlatBranchBuilder::new(number, *level, &low.0[..shared], first)?;
+                    for (separator, child) in seps {
+                        builder.push(separator, self.flat_number(*child)?)?;
+                    }
+                    self.report.flat_made += 1;
+                    builder.finish(place)?
+                }
                 Job::Long(bytes) => {
                     self.report.long_made += 1;
                     long_page(number, &bytes, place)?
@@ -1286,12 +1457,17 @@ impl Layout {
                 self.report.moved += 1;
             }
         }
+        back.set_flat_root(
+            (self.flat_root)
+                .map(|root| self.flat_number(root))
+                .transpose()?,
+        );
         let mut roots = Vec::with_capacity(self.roots.len());
-        for &(kind, to, merk) in &self.roots {
+        for rooted in &self.roots {
             roots.push(RootMade {
-                kind,
-                root: to.map(|to| self.place_of(to)).transpose()?,
-                own_value_pages: self.merks[merk].own,
+                kind: rooted.kind,
+                root: rooted.to.map(|to| self.place_of(to)).transpose()?,
+                own_value_pages: self.merks[rooted.merk].own,
             });
         }
         Ok(Made {
@@ -1308,6 +1484,79 @@ impl Layout {
             (Some(number), Some(slot)) => Ok(NodePlace::new(number, slot)),
             _ => Err(MakeError::Broken("a record that is named has no place")),
         }
+    }
+
+    /// The number, after the write-back, of a flat page that a branch or
+    /// the store names.
+    fn flat_number(&self, at: Fref) -> Result<PageNumber, MakeError> {
+        match at {
+            Fref::At(number) => Ok(number),
+            Fref::In(page) => match (self.fps[page].number, self.fps[page].gone) {
+                (Some(number), false) => Ok(number),
+                _ => Err(MakeError::Broken("a flat page that is named has no number")),
+            },
+        }
+    }
+
+    /// The place of the record that `to` names, where it is known before
+    /// the pages have their numbers: a record that stays where it lay.
+    fn known_place(&self, to: To) -> Option<NodePlace> {
+        match (self.rec_of(to), to) {
+            (Some(index), _) => {
+                let rec = &self.recs[index];
+                let number = self.pages[rec.page].number?;
+                Some(NodePlace::new(number, rec.slot?))
+            }
+            (None, To::Page(place)) => Some(place),
+            (None, To::New(_)) => None,
+        }
+    }
+
+    /// The bytes of the row that names the root `root` of the group,
+    /// with the place `place` of the root's record.
+    fn root_value(&self, root: usize, place: Option<NodePlace>) -> Result<Vec<u8>, MakeError> {
+        let rooted = &self.roots[root];
+        let (tree_type, columns, unlinked) =
+            (rooted.row).ok_or(MakeError::Broken("the row of a root that has none"))?;
+        let merk = Unhosted {
+            root: place,
+            own_value_pages: self.merks[rooted.merk].own,
+        };
+        let mut value = Vec::new();
+        let written = match rooted.kind {
+            RootKind::Base | RootKind::Unhosted => NamespaceEntry {
+                tree_type,
+                columns,
+                unlinked,
+                unhosted: Some(merk),
+            }
+            .write(&mut value),
+            RootKind::Dropped => Dropped {
+                tree_type,
+                columns,
+                unlinked,
+                merk,
+            }
+            .write(&mut value),
+        };
+        written.map_err(FormatError::Page)?;
+        Ok(value)
+    }
+
+    /// The row that names the root `root` of the group. Where the root's
+    /// record has no place yet, the row waits for it with a place in its
+    /// stead.
+    fn root_row(&self, key: &[u8], root: usize) -> Result<Fe, MakeError> {
+        let (place, waits) = match self.roots[root].to {
+            None => (None, false),
+            Some(to) => match self.known_place(to) {
+                Some(place) => (Some(place), false),
+                None => (Some(NodePlace::new(PageNumber::MIN, Slot::MIN)), true),
+            },
+        };
+        let mut entry = Fe::of(key, &self.root_value(root, place)?)?;
+        entry.root = waits.then_some(root);
+        Ok(entry)
     }
 
     /// The number, after the write-back, of the value page that a record
@@ -1351,12 +1600,53 @@ impl Layout {
     }
 }
 
+/// Gives the pages of a value that is longer than a page their numbers,
+/// puts them among the images to make, and gives the value's entry the
+/// list of them.
+fn long_jobs<S: Places>(
+    places: &mut S,
+    bytes: &[u8],
+    body: &mut Body,
+    jobs: &mut Vec<(PageNumber, Job)>,
+) -> Result<(), MakeError> {
+    let Body::Long { level, list, .. } = body else {
+        return Err(MakeError::Broken("bytes for long pages of a short value"));
+    };
+    let mut listed = Vec::with_capacity(bytes.len().div_ceil(long::LONG_ROOM));
+    for chunk in bytes.chunks(long::LONG_ROOM) {
+        let number = places.number()?;
+        jobs.push((number, Job::Long(chunk.to_vec())));
+        listed.push(number);
+    }
+    for index_level in 1..=*level {
+        let mut above = Vec::with_capacity(listed.len().div_ceil(long::INDEX_ENTRIES));
+        for chunk in listed.chunks(long::INDEX_ENTRIES) {
+            let number = places.number()?;
+            jobs.push((number, Job::Index(index_level, chunk.to_vec())));
+            above.push(number);
+        }
+        listed = above;
+    }
+    let encoded = PageList::encode(&listed);
+    if encoded.len() != list.len() {
+        return Err(MakeError::Broken(
+            "a long value's list is not as long as planned",
+        ));
+    }
+    *list = encoded.into_boxed_slice();
+    Ok(())
+}
+
 /// One image that a write-back makes.
 enum Job {
     /// The spine page with this index.
     Spine(usize),
     /// The value page with this index.
     Value(usize),
+    /// The leaf of the flat tree with this index.
+    Leaf(usize),
+    /// The branch of the flat tree with this index.
+    Branch(usize),
     /// A page of a value that is longer than a page, with these bytes.
     Long(Vec<u8>),
     /// An index page of this level that lists these pages.
