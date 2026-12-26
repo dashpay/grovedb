@@ -36,9 +36,9 @@
 //! GroveDB opens the secondary of an axis whose root its element does
 //! not name by the record of a root key under the secondary's prefix. A
 //! tree that was moved away or deleted leaves such records there, and
-//! the tree that is made under the same key finds them. In no history of
-//! moves, swaps and deletes does such a record name a node that is there
-//! (`lignin-testkit/tests/v2_bulk.rs` runs them): the secondary has no
+//! the tree that is made under the same key finds them. In the histories
+//! of moves, swaps and deletes that `lignin-testkit/tests/v2_bulk.rs`
+//! runs, no such record names a node that is there: the secondary has no
 //! node. The feeder gives it as a Merk with no node, and carries its
 //! record of a root key as a row like any other.
 //!
@@ -225,7 +225,9 @@ pub struct Fed {
 enum Rooted {
     /// In the element that hosts the Merk, which names this key or none.
     ByElement(Option<Vec<u8>>),
-    /// In the Merk's record of a root key: the root Merk.
+    /// In the Merk's record of a root key, and nowhere else: the root
+    /// Merk. With no such record it has no node, and a record that names
+    /// no node is a fault of the source.
     ByRecord,
     /// Nowhere: the secondary of an axis whose root its element does not
     /// name has no node.
@@ -424,9 +426,8 @@ impl<L: Load> Feeder<'_, L> {
         })
     }
 
-    /// Gives the Merk under `prefix`, whose root is the node under
-    /// `named` or, where that is `None`, the one its record of a root key
-    /// names. `path` is the path of the element that hosts it. `base`
+    /// Gives the Merk under `prefix`, whose root is read where `rooted`
+    /// says. `path` is the path of the element that hosts it. `base`
     /// says that no element hosts it, and `position` which of its host's
     /// subtrees it is, from 0.
     fn merk(

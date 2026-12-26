@@ -829,16 +829,20 @@ fn history(version: &GroveVersion, first: &Kind, second: &Kind, way: Way) -> Opt
 /// secondaries' root keys under their prefixes, and a tree that is made
 /// under the same key has the same prefixes.
 ///
-/// In the histories of moves, swaps and deletes such a record names no
+/// In the histories of moves, swaps and deletes that are run here, one
+/// for each grove version, pair of kinds and way, such a record names no
 /// node that is there: the secondary has no node, and the feeder gives
-/// it so. Only where the element of an empty tree is put over a tree, by
-/// a caller that waives the check that no tree is overridden, a record
+/// it so. Where the element of an empty tree is put over a tree, by a
+/// caller that waives the check that no tree is overridden, a record
 /// names a node that is there. GroveDB's own call that reconciles the
 /// secondaries answers that grove with a data corruption error, and the
 /// feeder refuses it by name.
 #[test]
-fn only_a_tree_put_over_a_tree_leaves_a_secondary_a_root_that_no_element_names() {
+fn moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does()
+{
     let mut by_way = [Left::default(); 4];
+    // The histories that did not hold what each of its way holds.
+    let mut not_held: Vec<String> = Vec::new();
     for version in GROVE_VERSIONS.iter() {
         for first in &KINDS {
             for second in &KINDS {
@@ -846,6 +850,20 @@ fn only_a_tree_put_over_a_tree_leaves_a_secondary_a_root_that_no_element_names()
                     let Some(left) = on_a_big_stack(|| history(version, first, second, way)) else {
                         continue;
                     };
+                    // Each history by itself: one that ended its first
+                    // tree left a record under a secondary with no node,
+                    // or, with a tree put over a tree, a grove that
+                    // GroveDB calls corrupt.
+                    let held = match way {
+                        Way::Overridden => left.corrupt > 0,
+                        _ => left.left_records > 0,
+                    };
+                    if left.ended > 0 && !held {
+                        not_held.push(format!(
+                            "{way:?}, {} then {}: {left:?}",
+                            first.name, second.name
+                        ));
+                    }
                     let all = &mut by_way[at];
                     all.histories += left.histories;
                     all.taken += left.taken;
@@ -864,6 +882,7 @@ fn only_a_tree_put_over_a_tree_leaves_a_secondary_a_root_that_no_element_names()
     for (way, all) in WAYS.iter().zip(&by_way) {
         println!("{way:?}: {all:?}");
     }
+    assert!(not_held.is_empty(), "{not_held:#?}");
     let mut refused: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for said in REFUSED.lock().unwrap().drain(..) {
         *refused.entry(said.chars().take(170).collect()).or_default() += 1;
