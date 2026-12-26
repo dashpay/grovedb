@@ -1336,6 +1336,129 @@ fn a_move_is_dated_at_the_read_of_the_node_that_hosted_the_subtree() {
     assert_eq!(txn.commit(), Ok(Committed::Published(4)));
 }
 
+/// Two subtrees change places in one batch, each with what is below it
+/// (`transactions.md` MV2, MV4). A Merk below the first, which its move
+/// names, goes with it. A Merk with no node below the second, which no
+/// move names, leaves with the move of the second: its prefix is free
+/// for the Merk that the first move brings there, and the batch is not
+/// refused for a subtree that is entered under it.
+#[test]
+fn a_merk_goes_to_the_prefix_of_one_that_leaves_with_another_move_of_the_batch() {
+    const BELOW_Z: Subtree = Subtree::new([10; 32]);
+    const BELOW_Y: Subtree = Subtree::new([11; 32]);
+    let under = |subtree, key| {
+        Some(HostPut {
+            subtree,
+            key,
+            position: 0,
+        })
+    };
+    let session = Session::over(3).unwrap().with_hosts_left_behind();
+    let pages = pages();
+    let txn = session.begin();
+    // `Y` under a new node `k` of `X`, and a subtree under the node `n`
+    // of each of `Z` and `Y`: the one below `Z` has a node, the one
+    // below `Y` has none.
+    let enters = [
+        SubtreeWrite::Enter {
+            subtree: Y,
+            tree_type: &[0],
+            host: host(b"k", 0),
+        },
+        SubtreeWrite::Enter {
+            subtree: BELOW_Z,
+            tree_type: &[0],
+            host: under(Z, b"n"),
+        },
+        SubtreeWrite::Enter {
+            subtree: BELOW_Y,
+            tree_type: &[0],
+            host: under(Y, b"n"),
+        },
+    ];
+    let tree = ValuePut::Value(b"tree");
+    let in_x = [
+        NodePut {
+            hosted: Hosted::Set(&[Z]),
+            ..put(b"h", &[1; 32], tree, Some(cell(1)))
+        },
+        NodePut {
+            hosted: Hosted::Set(&[Y]),
+            ..put(b"k", &[2; 32], tree, None)
+        },
+    ];
+    let in_y = [NodePut {
+        hosted: Hosted::Set(&[BELOW_Y]),
+        ..put(b"n", &[3; 32], tree, None)
+    }];
+    let in_z = [NodePut {
+        hosted: Hosted::Set(&[BELOW_Z]),
+        ..put(b"n", &[4; 32], tree, None)
+    }];
+    let below_z = [put(b"v", &[5; 32], ValuePut::Value(b"item"), None)];
+    let rooted = |subtree, nodes, root| MerkWrite {
+        root: RootPut::Set(Some(root)),
+        ..merk(subtree, nodes, &[])
+    };
+    let made = [
+        merk(X, &in_x, &[]),
+        rooted(Y, &in_y, b"n"),
+        rooted(Z, &in_z, b"n"),
+        rooted(BELOW_Z, &below_z, b"v"),
+    ];
+    apply(&txn, &pages, &enters, &made, &[]).expect("the subtrees are made");
+    for subtree in [Y, Z, BELOW_Y, BELOW_Z] {
+        assert!(entered(&txn, &pages, subtree), "{subtree}");
+    }
+
+    let pairs = [(BELOW_Z, BELOW_Y)];
+    let moves = [
+        SubtreeWrite::Move {
+            from: Z,
+            to: Y,
+            host: HostPut {
+                subtree: X,
+                key: b"k",
+                position: 0,
+            },
+            read: None,
+            below: &pairs,
+        },
+        SubtreeWrite::Move {
+            from: Y,
+            to: Z,
+            host: HostPut {
+                subtree: X,
+                key: b"h",
+                position: 0,
+            },
+            read: None,
+            below: &[],
+        },
+    ];
+    let hosts = [
+        NodePut {
+            hosted: Hosted::Set(&[Z]),
+            ..put(b"h", &[6; 32], tree, None)
+        },
+        NodePut {
+            hosted: Hosted::Set(&[Y]),
+            ..put(b"k", &[7; 32], tree, None)
+        },
+    ];
+    apply(&txn, &pages, &moves, &[merk(X, &hosts, &[])], &[]).expect("the two change places");
+    // The Merk that was below `Z` is below `Y`, and nothing came to the
+    // prefix it left.
+    let moved_along = |txn: &Txn<'_>| {
+        assert!(entered(txn, &pages, Y) && entered(txn, &pages, Z));
+        assert!(entered(txn, &pages, BELOW_Y), "the Merk below went along");
+        assert!(!entered(txn, &pages, BELOW_Z), "nothing came where it was");
+    };
+    moved_along(&txn);
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    moved_along(&session.begin());
+}
+
 /// An enter is judged again at the commit of its transaction, by the
 /// first thing the transaction stated of the prefix and whatever it did
 /// there afterwards: a subtree that it entered and then dropped, or

@@ -4465,10 +4465,15 @@ impl<'s> Txn<'s> {
             going.push((moving.from, moving.to, Arc::new(moved)));
         }
         // A prefix that a subtree is brought to has no subtree that no
-        // move of the batch takes from there.
+        // move of the batch takes from there, unless that one leaves
+        // with a move of the batch: a Merk below a moved one that no
+        // move names, which has no node (MV2).
         for brought in to.iter().filter(|brought| !from.contains(brought)) {
             asked(*brought)?;
-            if !state.stood(self.session, *brought)?.is_nothing() {
+            let stood = state.stood(self.session, *brought)?;
+            let leaves = |merk: &Arc<Standing>| merk.above.iter().any(|name| left.contains(name));
+            let there = [stood.own.as_ref(), stood.committed.as_ref()];
+            if there.into_iter().flatten().any(|merk| !leaves(merk)) {
                 let subtree = *brought;
                 return refuse(BatchError::Entered { subtree });
             }
