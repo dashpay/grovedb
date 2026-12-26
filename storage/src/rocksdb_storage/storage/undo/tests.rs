@@ -682,7 +682,7 @@ fn pending_values_stay_exact_when_not_retained() {
     assert_eq!(tx.get(b"grows").unwrap().unwrap(), large);
 
     let value = vec![6; MAX_SAMPLE_BYTES - 8];
-    let fitting = MAX_WRITTEN_BYTES / MAX_SAMPLE_BYTES;
+    let fitting = MAX_WRITTEN_BYTES / (WRITTEN_ENTRY_OVERHEAD + MAX_SAMPLE_BYTES);
     for i in 0..fitting as u64 {
         tx.put(i.to_be_bytes(), &value).unwrap();
     }
@@ -696,6 +696,17 @@ fn pending_values_stay_exact_when_not_retained() {
     }
     tx.rollback_undo_scope().unwrap();
     assert!(dump(&tx).is_empty());
+}
+
+#[test]
+fn small_pending_values_are_charged_for_their_bookkeeping() {
+    let mut written = Written::default();
+    let most = MAX_WRITTEN_BYTES / WRITTEN_ENTRY_OVERHEAD;
+    for i in 0..=most as u32 {
+        written.set(&i.to_be_bytes(), None);
+        assert!(written.values.len() * WRITTEN_ENTRY_OVERHEAD < MAX_WRITTEN_BYTES);
+    }
+    assert!(written.values.len() < most);
 }
 
 #[test]

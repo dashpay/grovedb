@@ -20,6 +20,9 @@ type Journal = IndexMap<(usize, Vec<u8>), Option<Vec<u8>>>;
 const READ_SLOTS: usize = 256;
 const MAX_SAMPLE_BYTES: usize = 2048;
 const MAX_WRITTEN_BYTES: usize = 16 * 1024 * 1024;
+// What an entry takes besides its bytes: its slot, with room for the slots a
+// growing map keeps free, and the bookkeeping of two allocations.
+const WRITTEN_ENTRY_OVERHEAD: usize = 3 * size_of::<(Vec<u8>, Option<Vec<u8>>)>();
 
 #[derive(Clone)]
 struct Sample {
@@ -60,12 +63,12 @@ struct Written {
 
 impl Written {
     fn size(key: &[u8], value: Option<&[u8]>) -> usize {
-        key.len() + value.map_or(0, <[u8]>::len)
+        WRITTEN_ENTRY_OVERHEAD + key.len() + value.map_or(0, <[u8]>::len)
     }
 
     fn set(&mut self, key: &[u8], value: Option<&[u8]>) {
         let size = Self::size(key, value);
-        if size > MAX_SAMPLE_BYTES {
+        if size > WRITTEN_ENTRY_OVERHEAD + MAX_SAMPLE_BYTES {
             if let Some(old) = self.values.remove(key) {
                 self.bytes -= Self::size(key, old.as_deref());
             }
@@ -255,7 +258,8 @@ impl Tx<'_> {
     /// Each scope retains one before-image per distinct (column family, key)
     /// plus up to 256 default-family reads of at most 2,048 key and value
     /// bytes each. From the first scope on, the transaction also retains up to
-    /// 16 MiB of its own latest default-family writes to serve reads of them.
+    /// 16 MiB, bookkeeping included, of its own latest default-family writes
+    /// to serve reads of them, until it ends.
     /// Only writes applied to this transaction participate.
     /// Capture and replay do not contribute to logical operation costs.
     pub fn begin_undo_scope(&self) -> Result<(), Error> {
