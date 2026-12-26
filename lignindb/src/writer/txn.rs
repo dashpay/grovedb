@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{btree_map, BTreeMap, BTreeSet, HashMap},
+    ops::Bound,
     sync::{atomic::Ordering, Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -19,7 +20,7 @@ use super::{
     error::WriterError,
     fault::{fail_where_planted, planted, Fault},
     group,
-    read::{Flat, Pages},
+    read::{Flat, Pages, Read},
     session::{flat_key, Counts, FlatPart, Session, View},
     set::{self, Dated, Held, Keys, Wrote, WroteUnder},
     stands::{Dropped, Entered, First, Name, Own, OwnUnder, PagesEntry, Standing, Stood, Took},
@@ -28,7 +29,7 @@ use crate::savepoint::SavepointError;
 use crate::scope::table::{Lineage, Refused, ScopeId, Scopes, Who};
 use crate::txn::{
     Batch, BatchError, Column, Differs, HostName, HostPut, Hosted, LinkPut, MerkWrite, NodePut,
-    RecordWrite, RootPut, Subtree, SubtreeWrite, Unit, ValuePut,
+    RecordWrite, RootPut, StandIns, Subtree, SubtreeWrite, Unit, ValuePut,
 };
 
 /// What the application of a batch reports.
@@ -172,6 +173,9 @@ enum Undo {
     /// A Merk that it had not taken to hold a record which its tree
     /// does not reach before.
     Unreached(Generation),
+    /// A pending mark that it set, or with `false` took off. It is kept
+    /// outside the entry, as a look is.
+    Pending(Box<(bool, Subtree, Key)>),
 }
 
 /// How a transaction reads and writes the nodes under a prefix
@@ -193,6 +197,18 @@ pub(super) struct Under {
     /// transaction: a place that was kept for a key under the prefix
     /// names a node of it.
     pub(super) first: bool,
+}
+
+/// What a read by the key finds of a node ([`State::by_key_at`]).
+enum ByKey {
+    /// No node is under the key.
+    None,
+    /// The node and its record, as the transaction or the view holds
+    /// it.
+    Entry(Identity, Arc<Record>),
+    /// Neither holds anything of the key: the pages' node, under the
+    /// prefix they have the Merk under, where they have it.
+    Pages(Option<Subtree>),
 }
 
 /// What a read of a node begins with.
@@ -313,6 +329,10 @@ pub(super) struct State {
     /// the transaction applied a batch to each by key, or one that was
     /// not tight.
     unreached: BTreeSet<Generation>,
+    /// The pending marks that stand: the elements, each by its subtree
+    /// and its key, that a write stopped below (`transactions.md`
+    /// SC9). No commit is taken while one stands (CM1).
+    pending: BTreeSet<(Subtree, Key)>,
     /// The nodes that the transaction holds an entry of, each with the
     /// generation of the Merk it was written into, in the order of
     /// their first writes: what its commit states, Merk by Merk
@@ -736,6 +756,351 @@ impl State {
     fn forget_resolved(&mut self) {
         self.resolved.get_mut().clear();
         self.resolved_last.set(None);
+    }
+
+    /// Runs `read` with the transaction as it is over the view `at`, in
+    /// the place of the view of its last operation: what stands under
+    /// a prefix and what the commits note are as `at` has them, and the
+    /// transaction's own writes are as they are. How it reads under a
+    /// prefix was resolved for its own view, and is set aside for the
+    /// call.
+    fn at_view<T>(&mut self, at: &Arc<View>, read: impl FnOnce(&Self) -> T) -> T {
+        if Arc::ptr_eq(&self.view, at) {
+            return read(self);
+        }
+        let newest = std::mem::replace(&mut self.view, Arc::clone(at));
+        let resolved = std::mem::take(self.resolved.get_mut());
+        let last = self.resolved_last.take();
+        let answer = read(self);
+        self.view = newest;
+        *self.resolved.get_mut() = resolved;
+        self.resolved_last.set(last);
+        answer
+    }
+
+    /// The nearest key from `from` on, or with `back` from `from` back,
+    /// under which the Merk that stands under `subtree` has a node
+    /// otherwise than the pages have it, or has none where they may
+    /// have one: by the transaction's own newest write of the key,
+    /// else by what the view notes of the committed Merk. With the
+    /// key, whether a node is under it. Beside it, the prefix under
+    /// which the pages have the nodes of that Merk, where they have
+    /// them. `None` where nothing is entered under the prefix.
+    #[allow(clippy::type_complexity)]
+    fn changed_beside(
+        &self,
+        session: &Session,
+        subtree: Subtree,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<(Option<Subtree>, Option<(Vec<u8>, bool)>)>, WriterError> {
+        let Some(under) = self.under(session, subtree)? else {
+            return Ok(None);
+        };
+        let nearer = |one: &[u8], other: &[u8]| match back {
+            true => one > other,
+            false => one < other,
+        };
+        // Its own side. While no commit has met the transaction, what
+        // it changed of the Merk is noted under the generation it
+        // writes the Merk under: the nodes it made and those it
+        // removed. Beside the notes, its removals by prefix and key: a
+        // removal that found no node left no note, and hides the record
+        // that the view of the cursor has under the key all the same.
+        // Its key set is asked for nothing else then, and not at all
+        // under a prefix that a move of it names: it can hold a key of
+        // a Merk that stood there before. Once a commit has met the
+        // transaction, its records are found by prefix and key (WT7b):
+        // its newest write of each key, a node or none; a flat record
+        // there is no node of the Merk.
+        let noted = match self.met {
+            0 => self.own.changed(under.own, from, back).next(),
+            _ => None,
+        };
+        let noted = noted.map(|(key, identity)| (key, identity.is_some()));
+        let by_key = (self.keys.get(&Unit::data(subtree)))
+            .filter(|_| self.met > 0 || !self.moved_to_or_from(subtree));
+        let removals_alone = self.met == 0;
+        let keyed = by_key.and_then(|keys| {
+            let range: (Bound<Key>, Bound<Key>) = match (back, from) {
+                (_, Bound::Unbounded) => (Bound::Unbounded, Bound::Unbounded),
+                (false, Bound::Included(key)) => (Bound::Included(Key::new(key)), Bound::Unbounded),
+                (false, Bound::Excluded(key)) => (Bound::Excluded(Key::new(key)), Bound::Unbounded),
+                (true, Bound::Included(key)) => (Bound::Unbounded, Bound::Included(Key::new(key))),
+                (true, Bound::Excluded(key)) => (Bound::Unbounded, Bound::Excluded(Key::new(key))),
+            };
+            fn node<'k>((key, dated): (&'k Key, &'k Dated)) -> Option<(&'k [u8], bool)> {
+                match dated.newest {
+                    Held::Node { .. } => Some((key.as_slice(), true)),
+                    Held::Removed => Some((key.as_slice(), false)),
+                    Held::Flat => None,
+                }
+            }
+            fn removed<'k>(written: (&'k Key, &'k Dated)) -> Option<(&'k [u8], bool)> {
+                node(written).filter(|(_, present)| !present)
+            }
+            let shown: for<'k> fn((&'k Key, &'k Dated)) -> Option<(&'k [u8], bool)> =
+                match removals_alone {
+                    true => removed,
+                    false => node,
+                };
+            let mut within = keys.range(range);
+            match back {
+                true => within.rev().find_map(shown),
+                false => within.find_map(shown),
+            }
+        });
+        // A note stands before a removal by key under the same key.
+        let own = match (noted, keyed) {
+            (Some(noted), Some(keyed)) => Some(match nearer(keyed.0, noted.0) {
+                true => keyed,
+                false => noted,
+            }),
+            (noted, keyed) => noted.or(keyed),
+        };
+        // What the view notes of the committed Merk: the nearest key of
+        // each of its groups, and of two groups that note one key the
+        // newer, which comes first.
+        let theirs = under.committed.and_then(|committed| {
+            let mut nearest: Option<(&[u8], bool)> = None;
+            for group in self.view.nodes.groups() {
+                let Some((key, identity)) = group.changed(committed, from, back).next() else {
+                    continue;
+                };
+                if nearest.is_none_or(|(known, _)| nearer(key, known)) {
+                    nearest = Some((key, identity.is_some()));
+                }
+            }
+            nearest
+        });
+        // Its own write of a key stands before what is committed there.
+        let changed = match (own, theirs) {
+            (Some(own), Some(theirs)) => Some(match nearer(theirs.0, own.0) {
+                true => theirs,
+                false => own,
+            }),
+            (own, theirs) => own.or(theirs),
+        };
+        let changed = changed.map(|(key, present)| (key.to_vec(), present));
+        Ok(Some((under.pages, changed)))
+    }
+
+    /// The nearest key from `from` on, or with `back` from `from` back,
+    /// under which the transaction holds a flat record of `unit`
+    /// otherwise than the pages do, or holds that there is none: by
+    /// its own write of the key, else by what the commits of its view
+    /// wrote into the Merk that stands under the prefix. With the key,
+    /// whether a record is under it. Beside it, the unit under which
+    /// the pages have the flat records of that Merk, where they have
+    /// them.
+    #[allow(clippy::type_complexity)]
+    fn flat_changed_beside(
+        &self,
+        session: &Session,
+        unit: Unit,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<(Option<Unit>, Option<(Vec<u8>, bool)>), WriterError> {
+        let nearer = |one: &[u8], other: &[u8]| match back {
+            true => one > other,
+            false => one < other,
+        };
+        // Its own writes of the unit, each a record or none.
+        let at = |key: &[u8]| (unit, Box::<[u8]>::from(key));
+        let after = |from: Bound<(Unit, Box<[u8]>)>| self.flat.range((from, Bound::Unbounded));
+        let own = match (back, from) {
+            (false, Bound::Unbounded) => after(Bound::Included(at(&[]))).next(),
+            (false, Bound::Included(key)) => after(Bound::Included(at(key))).next(),
+            (false, Bound::Excluded(key)) => after(Bound::Excluded(at(key))).next(),
+            (true, Bound::Unbounded) => {
+                let of_unit = after(Bound::Included(at(&[])));
+                of_unit.take_while(|((of, _), _)| *of == unit).last()
+            }
+            (true, Bound::Included(key)) => self.flat.range(..=at(key)).next_back(),
+            (true, Bound::Excluded(key)) => self.flat.range(..at(key)).next_back(),
+        };
+        let own = own.filter(|((of, _), _)| *of == unit);
+        let own = own.map(|((_, key), value)| (&**key, value.is_some()));
+        // The Merk whose flat records the commits wrote: the committed
+        // one where one stands and else its own, as a read by the key
+        // takes it (`Txn::flat`).
+        let (merk, prefix) = match self.quiet() {
+            true if self.view.flat.is_empty() => (None, Some(unit.subtree)),
+            true => (Some(session.generation(unit.subtree)?), Some(unit.subtree)),
+            false => {
+                let stood = self.stood(session, unit.subtree)?;
+                match stood.committed.as_ref().or(stood.own.as_ref()) {
+                    Some(merk) => {
+                        let (merk, prefix) = flat_of(merk, unit.column);
+                        (Some(merk), prefix)
+                    }
+                    None => (None, None),
+                }
+            }
+        };
+        let under = merk.map(|merk| flat_key(unit.column, merk, &[]));
+        let theirs = under.as_ref().and_then(|under| {
+            let flat = &self.view.flat;
+            let found = match (back, from) {
+                (false, Bound::Unbounded) => flat.range(Bound::Included(under), false).next(),
+                (true, Bound::Unbounded) => match past(under) {
+                    Some(past) => flat.range(Bound::Excluded(&past), true).next(),
+                    None => flat.range(Bound::Unbounded, true).next(),
+                },
+                (_, Bound::Included(key)) => {
+                    let sought = [under.as_slice(), key].concat();
+                    flat.range(Bound::Included(&sought), back).next()
+                }
+                (_, Bound::Excluded(key)) => {
+                    let sought = [under.as_slice(), key].concat();
+                    flat.range(Bound::Excluded(&sought), back).next()
+                }
+            };
+            let (key, value) = found?;
+            Some((key.strip_prefix(under.as_slice())?, value.is_some()))
+        });
+        // Its own write of a key stands before what is committed there.
+        let changed = match (own, theirs) {
+            (Some(own), Some(theirs)) => Some(match nearer(theirs.0, own.0) {
+                true => theirs,
+                false => own,
+            }),
+            (own, theirs) => own.or(theirs),
+        };
+        let changed = changed.map(|(key, present)| (key.to_vec(), present));
+        Ok((prefix.map(|prefix| Unit::new(unit.column, prefix)), changed))
+    }
+
+    /// The nearest subtree after `from` in the order of the prefixes,
+    /// or with `back` before it, that the transaction or a commit of
+    /// its view holds something of: one that either entered, took out
+    /// or brought with a move, and one that the transaction wrote a
+    /// record of `column` under.
+    fn held_beside(&self, column: Column, from: Subtree, back: bool) -> Option<Subtree> {
+        let own = match back {
+            false => (self.subtrees.stands)
+                .range((Bound::Excluded(from), Bound::Unbounded))
+                .next(),
+            true => self.subtrees.stands.range(..from).next_back(),
+        };
+        let own = own.map(|(subtree, _)| *subtree);
+        let stands = &self.view.subtrees.stands;
+        let committed = stands.range(Bound::Excluded(from.as_bytes()), back).next();
+        let committed =
+            committed.and_then(|(prefix, _)| Some(Subtree::new(prefix.try_into().ok()?)));
+        let unit = Unit::new(column, from);
+        let wrote = match back {
+            false => self
+                .keys
+                .range((Bound::Excluded(unit), Bound::Unbounded))
+                .next(),
+            true => self.keys.range(..unit).next_back(),
+        };
+        let wrote = wrote.map(|(unit, _)| *unit);
+        let wrote = wrote
+            .filter(|unit| unit.column == column)
+            .map(|unit| unit.subtree);
+        nearest(back, nearest(back, own, committed), wrote)
+    }
+
+    /// Refuses a call of a cursor that reads the view `at` where a move
+    /// of the transaction decides what is under `subtree`
+    /// (`transactions.md` MV7). Once a commit has met the transaction,
+    /// it serves its records by key and answers for no move: the
+    /// refusal is that conflict. Otherwise its moves are those of the
+    /// newest view, and the cursor reads `at`: once a commit was
+    /// published after `at`, whichever, the two are not one version,
+    /// and the refusal is of this cursor alone and no conflict. Which
+    /// subtrees the committed state has below a prefix is asked of the
+    /// view the cursor reads.
+    fn cursor_beside_a_move(
+        &mut self,
+        session: &Session,
+        at: &Arc<View>,
+        subtree: Subtree,
+    ) -> Result<(), WriterError> {
+        if !self.took.iter().any(|took| took.moved) {
+            return Ok(());
+        }
+        let behind = at.version < self.view.version;
+        if self.met == 0 && !behind {
+            return Ok(());
+        }
+        if !self.at_view(at, |state| state.decided_by_a_move(session, subtree)) {
+            return Ok(());
+        }
+        Err(WriterError::Batch(match self.met {
+            0 => BatchError::MoveBeside { subtree },
+            _ => BatchError::MovedByKey { subtree },
+        }))
+    }
+
+    /// The node under `key` of the Merk that stands under `subtree`,
+    /// found by the key: the transaction's own newest write of it, else
+    /// the node that the view notes under the key of the committed
+    /// Merk, else the pages' under the prefix they have that Merk
+    /// under.
+    fn by_key_at(
+        &self,
+        session: &Session,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<ByKey, WriterError> {
+        let Some(under) = self.under(session, subtree)? else {
+            return Ok(ByKey::None);
+        };
+        let record_of = |entry: Option<&Entry>, what: &str| match entry {
+            Some(Entry::Record(record) | Entry::Hashes(record)) => Ok(Arc::clone(record)),
+            Some(Entry::Removed(_)) | None => Err(WriterError::Base(what.to_owned())),
+        };
+        // A transaction that a commit has met is asked for its own
+        // write of the key first, by prefix and key (WT7b). One that no
+        // commit has met holds what it made and removed as notes of the
+        // Merk it writes, and a node that it wrote again by the node's
+        // identity: by the key it is asked for its removal alone, which
+        // left no note where it found no node ([`Self::changed_beside`]).
+        let wrote = self.newest(Unit::data(subtree), key);
+        let wrote = wrote.filter(|held| match self.met {
+            0 => *held == Held::Removed && !self.moved_to_or_from(subtree),
+            _ => true,
+        });
+        match wrote {
+            Some(Held::Node { identity, .. }) => {
+                let entry = (self.own.get(identity)).or_else(|| self.view.nodes.get(identity));
+                let record = record_of(entry, "a written node has no record")?;
+                return Ok(ByKey::Entry(identity, record));
+            }
+            Some(Held::Removed) => return Ok(ByKey::None),
+            Some(Held::Flat) | None => {}
+        }
+        match Txn::noted_in(self, &under, key) {
+            Some(None) => Ok(ByKey::None),
+            Some(Some(identity)) => {
+                let record = record_of(self.held_of(identity), "a noted node has no record")?;
+                Ok(ByKey::Entry(identity, record))
+            }
+            None => Ok(ByKey::Pages(under.pages)),
+        }
+    }
+
+    /// Whether a move of the transaction names the prefix, on either
+    /// side: what it wrote under the prefix by key can be of a Merk
+    /// that stood there before the move.
+    fn moved_to_or_from(&self, subtree: Subtree) -> bool {
+        let mut moves = self.took.iter().filter(|took| took.moved);
+        moves.any(|took| took.prefixes.contains(&subtree))
+    }
+
+    /// What the transaction reads of the node `identity` outside the
+    /// pages, where the node is not one that it found as its own write
+    /// of a key: its own entry while no commit has met it, else that of
+    /// its view (`Txn::committed_node`).
+    fn held_of(&self, identity: Identity) -> Option<&Entry> {
+        let own = match self.met {
+            0 => self.own.get(identity),
+            _ => None,
+        };
+        own.or_else(|| self.view.nodes.get(identity))
     }
 
     /// Whether no subtree was ever entered under `subtree`: the pages
@@ -1439,6 +1804,18 @@ impl State {
                 Some(Undo::Unreached(merk)) => {
                     self.unreached.remove(&merk);
                 }
+                Some(Undo::Pending(change)) => {
+                    let (set, subtree, key) = *change;
+                    match (set, planted(Fault::RewindKeepsMarks)) {
+                        (_, true) => {}
+                        (true, false) => {
+                            self.pending.remove(&(subtree, key));
+                        }
+                        (false, false) => {
+                            self.pending.insert((subtree, key));
+                        }
+                    }
+                }
                 // Every write under the second Merk since was taken
                 // back before this: what is under it is what was under
                 // the first.
@@ -1833,6 +2210,31 @@ fn moving<'a>(write: &SubtreeWrite<'a>) -> Option<Moving<'a>> {
 /// under, and the prefix under which the pages have them, where they
 /// have them. Those of the data column go with the Merk's nodes: a
 /// clear takes them, and leaves those of the other columns.
+/// The nearer of two subtrees in the order of the prefixes: the first
+/// of them, or with `back` the last.
+fn nearest(back: bool, one: Option<Subtree>, other: Option<Subtree>) -> Option<Subtree> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(match back {
+            false => one.min(other),
+            true => one.max(other),
+        }),
+        (one, other) => one.or(other),
+    }
+}
+
+/// The first key after every key that begins with `prefix`, where there
+/// is one.
+fn past(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut past = prefix.to_vec();
+    while let Some(last) = past.pop() {
+        if last < u8::MAX {
+            past.push(last + 1);
+            return Some(past);
+        }
+    }
+    None
+}
+
 fn flat_of(merk: &Standing, column: Column) -> (Generation, Option<Subtree>) {
     match column {
         Column::Data => (merk.generation, merk.pages),
@@ -2232,6 +2634,476 @@ impl<'s> Txn<'s> {
             state.stand(subtree, Some(Arc::new(merk)), false, Some(first));
             Counts::add(&self.session.counts().entered);
         }
+    }
+
+    /// The view that a cursor of the transaction reads the committed
+    /// side from: the newest, taken where the cursor is opened
+    /// (`transactions.md` RD6).
+    pub fn pin(&self) -> Arc<View> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        Arc::clone(&state.view)
+    }
+
+    /// The key that a cursor over the nodes of the Merk under `subtree`
+    /// comes to from `from` on, or with `back` from `from` back: the
+    /// nearest key on that side under which the Merk has a node, as the
+    /// transaction reads it over the view `at` (`transactions.md` RD6).
+    ///
+    /// Two sides are merged in the order of their keys. The committed
+    /// side is that of `at`, the view of the cursor's open
+    /// ([`Self::pin`]): the nodes that the pages have of the Merk which
+    /// stands under the prefix, with what the commits of `at` note of
+    /// that Merk. A commit after `at` is not seen. The transaction's
+    /// own writes are as they are at this call, and stand before the
+    /// committed side under their keys: a key that it removed has no
+    /// node, whatever is committed there.
+    ///
+    /// `None` where no key on that side has a node, and where nothing
+    /// is entered under the prefix. It is a read of the Merk's nodes
+    /// for the claims of the write scopes (SC2). Where a move of the
+    /// transaction decides what is under the prefix, the call is
+    /// refused once a commit has met the transaction, as its read is,
+    /// and once a commit was published that `at` does not hold (MV7):
+    /// it has then taken no claim.
+    pub fn step<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        subtree: Subtree,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        session.of_pages(subtree, || pages.entry(subtree))?;
+        state.cursor_beside_a_move(session, at, subtree)?;
+        self.claim_read(&mut state, Unit::data(subtree), |of| {
+            session.of_pages(of, || pages.entry(of))
+        })?;
+        let at = match planted(Fault::CursorReadsTheNewestView) {
+            true => Arc::clone(&state.view),
+            false => Arc::clone(at),
+        };
+        let nearer = |one: &[u8], other: &[u8]| match back {
+            true => one > other,
+            false => one < other,
+        };
+        let mut from: Bound<Vec<u8>> = match from {
+            Bound::Included(key) => Bound::Included(key.to_vec()),
+            Bound::Excluded(key) => Bound::Excluded(key.to_vec()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        loop {
+            let bound = match &from {
+                Bound::Included(key) => Bound::Included(key.as_slice()),
+                Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+                Bound::Unbounded => Bound::Unbounded,
+            };
+            let beside = state.at_view(&at, |state| {
+                state.changed_beside(session, subtree, bound, back)
+            });
+            let Some((prefix, changed)) = beside? else {
+                return Ok(None);
+            };
+            let page = match prefix {
+                Some(prefix) => pages.beside(prefix, bound, back)?,
+                None => None,
+            };
+            let Some((changed, present)) = changed else {
+                return Ok(page);
+            };
+            if let Some(page) = page
+                && nearer(&page, &changed)
+            {
+                return Ok(Some(page));
+            }
+            // The changed key is the nearest, or the page's own: it is
+            // shown where it has a node, and stepped over where it has
+            // none, with the page's node under it.
+            let shown = match present {
+                true => !planted(Fault::CursorMissesWhatChanged),
+                false => planted(Fault::CursorShowsWhatWasRemoved),
+            };
+            if shown {
+                return Ok(Some(changed));
+            }
+            from = Bound::Excluded(changed);
+        }
+    }
+
+    /// The node under `key` of the Merk under `subtree`, as a cursor
+    /// that stands on the key reads it over the view `at` of its open
+    /// ([`Self::step`]): by the key, the transaction's own newest write
+    /// of it first, then what `at` notes under it, then the pages' node
+    /// with what `at` holds of that node.
+    pub fn read_at<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        subtree: Subtree,
+        key: &[u8],
+        with_value: bool,
+    ) -> Result<Read<P::Node>, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        session.of_pages(subtree, || pages.entry(subtree))?;
+        state.cursor_beside_a_move(session, at, subtree)?;
+        self.claim_read(&mut state, Unit::data(subtree), |of| {
+            session.of_pages(of, || pages.entry(of))
+        })?;
+        let at = match planted(Fault::CursorReadsTheNewestView) {
+            true => Arc::clone(&state.view),
+            false => Arc::clone(at),
+        };
+        let found = state.at_view(&at, |state| state.by_key_at(session, subtree, key));
+        let mut held = |identity| state.at_view(&at, |state| state.held_of(identity).cloned());
+        Self::found_by_key(session, pages, &mut held, found?, key, with_value)
+    }
+
+    /// The read that `found` is of the node under `key`, which was
+    /// looked for by the key ([`State::by_key_at`]): where neither the
+    /// transaction nor its view notes anything under the key, the
+    /// pages' node, with what `held` says is read of that node outside
+    /// the pages ([`State::held_of`]).
+    fn found_by_key<P: Pages>(
+        session: &Session,
+        pages: &P,
+        held: &mut dyn FnMut(Identity) -> Option<Entry>,
+        found: ByKey,
+        key: &[u8],
+        with_value: bool,
+    ) -> Result<Read<P::Node>, P::Error> {
+        let prefix = match found {
+            ByKey::Entry(identity, record) => return Ok(Read::Entry(identity, record)),
+            ByKey::None | ByKey::Pages(None) => return Ok(Read::None),
+            ByKey::Pages(Some(prefix)) => prefix,
+        };
+        let Some(node) = pages.node(prefix, key, None, with_value)? else {
+            return Ok(Read::None);
+        };
+        // What is held of the page's node outside the pages stands
+        // before the page: its hashes and its links, where a write left
+        // its value. A node that is held as removed, or under another
+        // key, is none of this key.
+        let Some(cell) = pages.handle(&node) else {
+            return Ok(Read::Page(node));
+        };
+        let Some(identity) = session.identity_at(cell)? else {
+            return Ok(Read::None);
+        };
+        Ok(match held(identity) {
+            None => Read::Page(node),
+            Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
+                Read::Entry(identity, record)
+            }
+            Some(_) => Read::None,
+        })
+    }
+
+    /// The committed read of the node under `key` of the Merk under
+    /// `subtree` (`transactions.md` RD10): the node as the committed
+    /// state of this operation has it, whatever the transaction wrote
+    /// under the key or of the subtree. It is what a transaction reads
+    /// there that has written nothing: by the key, what the view notes
+    /// under it, else the pages' node with what the view holds of it.
+    ///
+    /// It is a read of the Merk's nodes for the claims of the write
+    /// scopes, and no move of the transaction refuses it (MV5).
+    pub fn committed_read<P: Pages>(
+        &self,
+        pages: &P,
+        subtree: Subtree,
+        key: &[u8],
+        with_value: bool,
+    ) -> Result<Read<P::Node>, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        self.claim_read(&mut state, Unit::data(subtree), |of| {
+            session.of_pages(of, || pages.entry(of))
+        })?;
+        session.of_pages(subtree, || pages.entry(subtree))?;
+        // What a transaction reads that has written nothing, at the
+        // view of this operation.
+        let committed = State::fresh(Arc::clone(&state.view), 0);
+        let reads: &State = match planted(Fault::CommittedReadShowsItsWrites) {
+            true => &state,
+            false => &committed,
+        };
+        let found = reads.by_key_at(session, subtree, key)?;
+        let mut held = |identity| reads.held_of(identity).cloned();
+        Self::found_by_key(session, pages, &mut held, found, key, with_value)
+    }
+
+    /// The committed read of the flat record under `key` in `unit`
+    /// (`transactions.md` RD10): what the commits wrote into the Merk
+    /// that is committed under the prefix, else that the pages are to
+    /// be asked, and under which prefix; whatever the transaction
+    /// wrote under the key or of the subtree.
+    pub fn committed_flat_read<P: Pages>(
+        &self,
+        pages: &P,
+        unit: Unit,
+        key: &[u8],
+    ) -> Result<Flat, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        self.claim_read(&mut state, unit, |of| {
+            session.of_pages(of, || pages.entry(of))
+        })?;
+        session.of_pages(unit.subtree, || pages.entry(unit.subtree))?;
+        if planted(Fault::CommittedReadShowsItsWrites)
+            && let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key)))
+        {
+            return Ok(Flat::Held(own.clone()));
+        }
+        let committed = State::fresh(Arc::clone(&state.view), 0);
+        Ok(Self::committed_flat(&committed, session, unit, key)?)
+    }
+
+    /// The key that a cursor over the flat records of `unit` comes to
+    /// from `from` on, or with `back` from `from` back: the nearest key
+    /// on that side under which the unit has a record, as the
+    /// transaction reads it over the view `at` of the cursor's open
+    /// (`transactions.md` RD6). The two sides are merged as
+    /// [`Self::step`] merges them: the flat records that the pages
+    /// have of the Merk which stands under the prefix, with what the
+    /// commits of `at` wrote of them, and the transaction's own writes
+    /// as they are at this call. It is a read of the unit for the
+    /// claims of the write scopes (SC2).
+    pub fn flat_step<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        unit: Unit,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        session.of_pages(unit.subtree, || pages.entry(unit.subtree))?;
+        state.cursor_beside_a_move(session, at, unit.subtree)?;
+        self.claim_read(&mut state, unit, |of| {
+            session.of_pages(of, || pages.entry(of))
+        })?;
+        let at = match planted(Fault::CursorReadsTheNewestView) {
+            true => Arc::clone(&state.view),
+            false => Arc::clone(at),
+        };
+        let nearer = |one: &[u8], other: &[u8]| match back {
+            true => one > other,
+            false => one < other,
+        };
+        let mut from: Bound<Vec<u8>> = match from {
+            Bound::Included(key) => Bound::Included(key.to_vec()),
+            Bound::Excluded(key) => Bound::Excluded(key.to_vec()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        loop {
+            let bound = match &from {
+                Bound::Included(key) => Bound::Included(key.as_slice()),
+                Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+                Bound::Unbounded => Bound::Unbounded,
+            };
+            let beside = state.at_view(&at, |state| {
+                state.flat_changed_beside(session, unit, bound, back)
+            });
+            let (under, changed) = beside?;
+            let page = match under {
+                Some(under) => pages.flat_beside(under, bound, back)?,
+                None => None,
+            };
+            let Some((changed, present)) = changed else {
+                return Ok(page);
+            };
+            if let Some(page) = page
+                && nearer(&page, &changed)
+            {
+                return Ok(Some(page));
+            }
+            let shown = match present {
+                true => !planted(Fault::CursorMissesWhatChanged),
+                false => planted(Fault::CursorShowsWhatWasRemoved),
+            };
+            if shown {
+                return Ok(Some(changed));
+            }
+            from = Bound::Excluded(changed);
+        }
+    }
+
+    /// The flat record under `key` in `unit`, as a cursor that stands
+    /// on the key reads it over the view `at` of its open
+    /// ([`Self::flat_step`]): the transaction's own write of the key,
+    /// else what the commits of `at` wrote into the Merk that stands
+    /// under the prefix, else that the pages are to be asked, and
+    /// under which prefix.
+    pub fn flat_at<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        unit: Unit,
+        key: &[u8],
+    ) -> Result<Flat, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        session.of_pages(unit.subtree, || pages.entry(unit.subtree))?;
+        state.cursor_beside_a_move(session, at, unit.subtree)?;
+        self.claim_read(&mut state, unit, |of| {
+            session.of_pages(of, || pages.entry(of))
+        })?;
+        if let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key))) {
+            return Ok(Flat::Held(own.clone()));
+        }
+        let at = match planted(Fault::CursorReadsTheNewestView) {
+            true => Arc::clone(&state.view),
+            false => Arc::clone(at),
+        };
+        let found = state.at_view(&at, |state| Self::committed_flat(state, session, unit, key));
+        Ok(found?)
+    }
+
+    /// How many records the column of `unit` holds in the subtrees
+    /// after the unit's own in the order of their prefixes, or with
+    /// `back` in those before it, as a cursor of the transaction over
+    /// each of them shows them which was opened at the view `at`:
+    /// counted from the nearest subtree on and up to `limit`. It is
+    /// what a step of a cursor from no key asks, where the records of
+    /// every subtree of a column lie in one order
+    /// (`flat-store.md`, rule 6).
+    ///
+    /// With `stand_ins`, as the engine's cursor counts
+    /// ([`Cursor::beside_with`](crate::txn::Cursor::beside_with)):
+    /// where their unit is of the same column, its subtree is passed
+    /// as one with no record, and each of its keys from
+    /// [`StandIns::low`] on and below [`StandIns::high`] counts as one
+    /// record, after those of the subtrees and up to `limit` with them.
+    ///
+    /// In the data column the nodes of the Merks are counted, and no
+    /// flat record of that column.
+    ///
+    /// The subtrees it comes to are those the pages have a record
+    /// under ([`Pages::neighbour`]), those that the transaction or a
+    /// commit of `at` entered, took out or brought, and every subtree
+    /// that the session has read or written a node under: a subtree
+    /// with no record for this cursor is passed, at the cost of a step
+    /// in it. Each is read as [`Self::step`] and [`Self::flat_step`]
+    /// read it, and is refused where they are.
+    pub fn beside<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        unit: Unit,
+        back: bool,
+        limit: usize,
+        stand_ins: Option<StandIns<'_>>,
+    ) -> Result<usize, P::Error> {
+        let column = unit.column;
+        let apart = stand_ins
+            .filter(|stand_ins| stand_ins.unit.column == column)
+            .map(|stand_ins| stand_ins.unit.subtree);
+        let (mut from, mut found) = (unit.subtree, 0);
+        while found < limit {
+            let held = {
+                let mut state = self.lock();
+                self.begin(&mut state);
+                state.at_view(at, |state| state.held_beside(column, from, back))
+            };
+            let known = match planted(Fault::BesideAsksThePagesAlone) {
+                true => None,
+                false => nearest(back, held, self.session.seen_beside(from, back)),
+            };
+            let next = nearest(back, known, pages.neighbour(column, from, back)?);
+            let Some(next) = next else {
+                break;
+            };
+            if Some(next) != apart {
+                let of = Unit::new(column, next);
+                found += self.count(pages, at, of, None, limit - found)?;
+            }
+            from = next;
+        }
+        if let Some(stand_ins) = stand_ins.filter(|_| found < limit) {
+            let range = Some((stand_ins.low, stand_ins.high));
+            found += self.count(pages, at, stand_ins.unit, range, limit - found)?;
+        }
+        Ok(found)
+    }
+
+    /// How many records of `unit` a cursor of the transaction shows
+    /// which was opened at the view `at`, up to `limit`: the nodes of
+    /// its Merk for the data column, and its flat records for another.
+    /// With `range`, those whose key is at or after its first key and
+    /// below its second.
+    fn count<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        unit: Unit,
+        range: Option<(&[u8], &[u8])>,
+        limit: usize,
+    ) -> Result<usize, P::Error> {
+        let mut found = 0;
+        let mut from: Bound<Vec<u8>> = match range {
+            Some((low, _)) => Bound::Included(low.to_vec()),
+            None => Bound::Unbounded,
+        };
+        while found < limit {
+            let bound = match &from {
+                Bound::Included(key) => Bound::Included(key.as_slice()),
+                Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+                Bound::Unbounded => Bound::Unbounded,
+            };
+            let came = match unit.column {
+                Column::Data => self.step(pages, at, unit.subtree, bound, false)?,
+                Column::Aux | Column::Roots | Column::Meta => {
+                    self.flat_step(pages, at, unit, bound, false)?
+                }
+            };
+            let within = |came: &Vec<u8>| range.is_none_or(|(_, high)| came.as_slice() < high);
+            let Some(came) = came.filter(within) else {
+                break;
+            };
+            found += 1;
+            from = Bound::Excluded(came);
+        }
+        Ok(found)
+    }
+
+    /// Sets the pending mark on the element under `key` of `subtree`,
+    /// or with `pending` false takes it off (`transactions.md` SC9): a
+    /// write stopped below that element, and the transaction is not
+    /// committed while the mark stands (CM1).
+    ///
+    /// A mark is no claim and writes no record: nothing is read for
+    /// it, and the stamp of the transaction stays. It is taken back
+    /// with the write scope, the savepoint or the undo scope that it
+    /// was set in, as a write is, and so is its taking off.
+    pub fn set_pending(&self, subtree: Subtree, key: &[u8], pending: bool) {
+        let mut state = self.lock();
+        let at = (subtree, Key::new(key));
+        let changed = match pending {
+            true => state.pending.insert(at.clone()),
+            false => state.pending.remove(&at),
+        };
+        if changed && state.marked() {
+            let (subtree, key) = at;
+            state
+                .undo
+                .push(Undo::Pending(Box::new((pending, subtree, key))));
+        }
+    }
+
+    /// Whether the pending mark stands on the element under `key` of
+    /// `subtree`.
+    pub fn is_pending(&self, subtree: Subtree, key: &[u8]) -> bool {
+        self.lock().pending.contains(&(subtree, Key::new(key)))
     }
 
     /// The version of the newest view.
@@ -4889,6 +5761,9 @@ impl<'s> Txn<'s> {
         }
         if !state.undo_scopes.is_empty() {
             return Err(WriterError::UndoScopeOpen);
+        }
+        if !state.pending.is_empty() && !planted(Fault::MarkLeftAtCommit) {
+            return Err(WriterError::NotFinalized);
         }
         self.begin(&mut state);
         let count = state.count + 1;

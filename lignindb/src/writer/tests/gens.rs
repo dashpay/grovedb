@@ -18,6 +18,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Bound,
     sync::Arc,
 };
 
@@ -210,6 +211,40 @@ impl Pages for Under {
 
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
         Ok(Self::entered(subtree))
+    }
+
+    fn beside(
+        &self,
+        subtree: Subtree,
+        from: std::ops::Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        let of = self.nodes.iter().filter(|((of, _), _)| *of == subtree);
+        Ok(super::nearest(
+            of.map(|(_, (record, _))| &*record.key),
+            from,
+            back,
+        ))
+    }
+
+    fn flat_beside(
+        &self,
+        _unit: crate::txn::Unit,
+        _from: std::ops::Bound<&[u8]>,
+        _back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        Ok(None)
+    }
+
+    fn neighbour(
+        &self,
+        column: crate::txn::Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, WriterError> {
+        let nodes = self.nodes.keys().map(|(of, _)| *of);
+        let nodes = nodes.filter(|_| column == crate::txn::Column::Data);
+        Ok(super::neighbour(nodes, from, back))
     }
 
     fn handle(&self, node: &Record) -> Option<NodeHandle> {
@@ -852,11 +887,41 @@ impl<'s> Case<'s> {
         let present = self.session.begin();
         let readers = (0..TXNS).map(|t| (Some(t), &self.txns[t]));
         for (t, txn) in readers.chain([(None, &present)]) {
+            // A cursor that is opened now over the nodes under each
+            // prefix comes to the keys that have a node there, both
+            // ways: whatever was dropped, cleared, moved or entered.
+            let at = txn.pin();
             for p in 0..3 {
                 for key in KEYS {
                     let (got, _) = self.read(txn, p, key).expect("a read");
                     let owed = self.owed(t, p, key);
                     assert_eq!(got, owed, "{after}: {t:?} reads {p}/{key}");
+                }
+                for back in [false, true] {
+                    let mut came = Vec::new();
+                    let mut from: Bound<Vec<u8>> = Bound::Unbounded;
+                    loop {
+                        let bound = match &from {
+                            Bound::Included(key) => Bound::Included(key.as_slice()),
+                            Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+                            Bound::Unbounded => Bound::Unbounded,
+                        };
+                        let next = txn.step(self.under, &at, subtree(p), bound, back);
+                        let Some(next) = next.expect("a step") else {
+                            break;
+                        };
+                        came.push(next[0]);
+                        from = Bound::Excluded(next);
+                    }
+                    let has = |key: &u8| self.owed(t, p, *key).is_some();
+                    let mut owed: Vec<u8> = KEYS.into_iter().filter(has).collect();
+                    if back {
+                        owed.reverse();
+                    }
+                    assert_eq!(
+                        came, owed,
+                        "{after}: a cursor of {t:?} over {p} (back: {back})"
+                    );
                 }
             }
         }
@@ -1454,6 +1519,48 @@ impl Case<'_> {
                         self.did[t].iter().any(wrote)
                     });
                     tally.own_once_met += usize::from(met && own && got.is_some());
+                }
+                // A cursor that is opened now over the nodes under the
+                // prefix: refused where the read by a key is, and else
+                // it comes to the keys that have a node, both ways.
+                let at = txn.pin();
+                for back in [false, true] {
+                    let mut came = Vec::new();
+                    let mut from: Bound<Vec<u8>> = Bound::Unbounded;
+                    loop {
+                        let bound = match &from {
+                            Bound::Included(key) => Bound::Included(key.as_slice()),
+                            Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+                            Bound::Unbounded => Bound::Unbounded,
+                        };
+                        let next = match txn.step(self.under, &at, subtree(p), bound, back) {
+                            Err(WriterError::Batch(BatchError::MovedByKey { .. })) if decided => {
+                                break;
+                            }
+                            next => next.map_err(|error| format!("a step: {error}"))?,
+                        };
+                        if decided {
+                            return Err(format!(
+                                "a cursor of {t:?} steps over {p}, which a move decides"
+                            ));
+                        }
+                        let Some(next) = next else {
+                            break;
+                        };
+                        came.push(next[0]);
+                        from = Bound::Excluded(next);
+                    }
+                    let has = |key: &u8| self.owed(t, p, *key).is_some();
+                    let mut owed: Vec<u8> = KEYS.into_iter().filter(has).collect();
+                    if back {
+                        owed.reverse();
+                    }
+                    if !decided && came != owed {
+                        return Err(format!(
+                            "a cursor of {t:?} over {p} (back: {back}) comes to {came:?}, owed \
+                             {owed:?}"
+                        ));
+                    }
                 }
             }
         }

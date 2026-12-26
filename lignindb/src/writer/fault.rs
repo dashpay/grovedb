@@ -81,6 +81,29 @@ pub(super) enum Fault {
     /// nothing of: what it had changed of the node before the mark is
     /// not in the group of its commit.
     RewindForgetsWhatChanged,
+    /// A cursor comes to a key that its transaction or a commit of its
+    /// view left with no node.
+    CursorShowsWhatWasRemoved,
+    /// A cursor steps over a key under which its transaction or a
+    /// commit of its view wrote a node.
+    CursorMissesWhatChanged,
+    /// A cursor reads the committed side from the newest view, and not
+    /// from the view of its open.
+    CursorReadsTheNewestView,
+    /// A step of a cursor from no key counts the records of the
+    /// subtrees that the pages have a record under, and of no other:
+    /// a subtree that only the transaction or a commit of its view
+    /// wrote a record under is passed.
+    BesideAsksThePagesAlone,
+    /// The committed read of a key shows what the transaction wrote
+    /// under it.
+    CommittedReadShowsItsWrites,
+    /// A commit is taken while a pending mark stands. The model sets no
+    /// mark: the tests of the marks plant it.
+    MarkLeftAtCommit,
+    /// A rewind leaves the pending marks as they are. The tests of the
+    /// marks plant it.
+    RewindKeepsMarks,
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
@@ -126,7 +149,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 21] = [
+    pub(super) const ALL: [Self; 26] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -148,6 +171,11 @@ impl Fault {
         Self::MergeForgetsItsWrites,
         Self::ChangeOfTheNewestWriteAlone,
         Self::RewindForgetsWhatChanged,
+        Self::CursorShowsWhatWasRemoved,
+        Self::CursorMissesWhatChanged,
+        Self::CursorReadsTheNewestView,
+        Self::BesideAsksThePagesAlone,
+        Self::CommittedReadShowsItsWrites,
     ];
 
     /// Every fault that takes out a rule of what stands under a prefix:

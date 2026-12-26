@@ -1,7 +1,8 @@
 //! A session of the writer: what its transactions share.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    ops::Bound,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -169,6 +170,16 @@ struct Known {
     pages: Option<Option<Arc<Standing>>>,
 }
 
+/// The subtrees that a session has given a generation, in the order of
+/// their prefixes. A subtree is listed where it is first seen, which is
+/// all that a read or a write pays, and is put in its place where the
+/// order is asked for: by a step of a cursor from no key.
+#[derive(Default)]
+struct Seen {
+    fresh: Vec<Subtree>,
+    order: BTreeSet<Subtree>,
+}
+
 /// What the transactions of one writer share: the identities given out,
 /// the newest view, and the lock that one commit holds at a time.
 pub struct Session {
@@ -176,6 +187,7 @@ pub struct Session {
     /// The first page number that no cell under the layer has.
     pages: u32,
     known: Mutex<HashMap<Subtree, Known>>,
+    seen: Mutex<Seen>,
     /// Whether a commit holds the record of each host to the root of
     /// the Merk it hosts, in a debug build (`Txn::commit`).
     pub(super) hosts_held: bool,
@@ -221,6 +233,7 @@ impl Session {
             source: Source::above(pages).ok_or(WriterError::BaseTooLarge)?,
             pages: pages.max(1),
             known: Mutex::default(),
+            seen: Mutex::default(),
             hosts_held: true,
             published: Mutex::new(Published {
                 view: Arc::default(),
@@ -342,7 +355,24 @@ impl Session {
         let generation = self.new_generation()?;
         let pages = None;
         known.insert(subtree, Known { generation, pages });
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.fresh.push(subtree);
         Ok(generation)
+    }
+
+    /// The nearest subtree after `from` in the order of the prefixes,
+    /// or with `back` before it, that the session has given a
+    /// generation: every subtree that a transaction of it has read or
+    /// written a node under is one.
+    pub(super) fn seen_beside(&self, from: Subtree, back: bool) -> Option<Subtree> {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let Seen { fresh, order } = &mut *seen;
+        order.extend(fresh.drain(..));
+        let near = match back {
+            false => (order.range((Bound::Excluded(from), Bound::Unbounded))).next(),
+            true => order.range(..from).next_back(),
+        };
+        near.copied()
     }
 
     /// What the pages hold of the subtree under `subtree`, where that

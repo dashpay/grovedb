@@ -332,6 +332,49 @@ impl Pages for World {
         Ok(Self::entered(subtree))
     }
 
+    fn beside(
+        &self,
+        subtree: Subtree,
+        from: std::ops::Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        let m = M::of(subtree);
+        let of = self.records.nodes.keys().filter(|(of, _)| *of == m);
+        let keys: Vec<[u8; 1]> = of.map(|(_, key)| [*key]).collect();
+        Ok(super::nearest(keys.iter().map(|key| &key[..]), from, back))
+    }
+
+    fn flat_beside(
+        &self,
+        unit: Unit,
+        from: std::ops::Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        let of = self.records.flat.keys().filter(|(of, _)| *of == unit);
+        Ok(super::nearest(
+            of.map(|(_, key)| key.as_slice()),
+            from,
+            back,
+        ))
+    }
+
+    fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, WriterError> {
+        let nodes = self.records.nodes.keys().map(|(m, _)| m.subtree());
+        let nodes = nodes.filter(|_| column == Column::Data);
+        let flat = self
+            .records
+            .flat
+            .keys()
+            .filter(|(of, _)| of.column == column);
+        let flat = flat.map(|(of, _)| of.subtree);
+        Ok(super::neighbour(nodes.chain(flat), from, back))
+    }
+
     fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
         let m = M::of(subtree);
         let root = self.records.flat.get(&m.root());
@@ -381,6 +424,19 @@ fn show(
 ) -> Result<Option<Shown>, String> {
     let read = txn.read(world, m.subtree(), m.host(), &[key], hint, true);
     let (version, read) = read.map_err(|error| format!("a read of {m:?}{key} failed: {error}"))?;
+    shown_of(txn, world, m, key, read, version)
+}
+
+/// What the read `read` of the node under `key` of `m`, made at
+/// `version`, shows.
+fn shown_of(
+    txn: &Txn<'_>,
+    world: &World,
+    m: M,
+    key: u8,
+    read: Read<Record>,
+    version: u64,
+) -> Result<Option<Shown>, String> {
     let (record, at, identity) = match read {
         Read::None => return Ok(None),
         Read::Page(record) => {
@@ -470,6 +526,40 @@ fn walk(txn: &Txn<'_>, world: &World, m: M) -> Result<Walked, String> {
         chain.push(shown);
     }
     Ok(Walked { root, chain })
+}
+
+/// The keys that a cursor of `txn` over the nodes of `m`, which reads
+/// the committed side from the view `at`, steps over: from the first
+/// on, and from the last back.
+fn stepped(
+    txn: &Txn<'_>,
+    world: &World,
+    at: &Arc<crate::writer::View>,
+    m: M,
+) -> Result<[Vec<u8>; 2], String> {
+    use std::ops::Bound;
+    let mut ways = [Vec::new(), Vec::new()];
+    for (way, back) in [false, true].into_iter().enumerate() {
+        let mut from: Bound<Vec<u8>> = Bound::Unbounded;
+        loop {
+            let bound = match &from {
+                Bound::Included(key) => Bound::Included(key.as_slice()),
+                Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+                Bound::Unbounded => Bound::Unbounded,
+            };
+            let next = txn.step(world, at, m.subtree(), bound, back);
+            let next = next.map_err(|error| format!("a step of a cursor in {m:?}: {error}"))?;
+            let Some(next) = next else {
+                break;
+            };
+            let [key] = next[..] else {
+                return Err(format!("a cursor of {m:?} comes to the key {next:?}"));
+            };
+            ways[way].push(key);
+            from = Bound::Excluded(next);
+        }
+    }
+    Ok(ways)
 }
 
 /// A written node of a staged batch.
@@ -810,6 +900,9 @@ struct Mine {
     waiting: Vec<Waiting>,
     /// The handle it keeps of a node it read.
     held: Option<HeldNode>,
+    /// The cursor it holds since a check: the version it was opened
+    /// at, and the view of that version.
+    pin: Option<(usize, Arc<crate::writer::View>)>,
 }
 
 impl Mine {
@@ -950,6 +1043,16 @@ struct Tally {
     /// with nothing looked up, while the other Merk may hold a record
     /// that its tree does not reach.
     made_beside_unreached: u32,
+    /// The checks of a cursor that a transaction held from before a
+    /// commit, where the Merk it steps over was committed otherwise at
+    /// its open than it is now.
+    cursors_behind: u32,
+    /// The counts of what lies beside a subtree that held a record of
+    /// a subtree which the pages have no record of in that column.
+    beside_past_the_pages: u32,
+    /// The reads by a handle that was given before a rewind of the
+    /// transaction which reads by it, in the same life of it.
+    handles_across_a_rewind: u32,
 }
 
 impl Tally {
@@ -983,6 +1086,12 @@ impl Tally {
             (&mut self.beside_a_scope, other.beside_a_scope),
             (&mut self.scopes_open, other.scopes_open),
             (&mut self.made_beside_unreached, other.made_beside_unreached),
+            (&mut self.cursors_behind, other.cursors_behind),
+            (&mut self.beside_past_the_pages, other.beside_past_the_pages),
+            (
+                &mut self.handles_across_a_rewind,
+                other.handles_across_a_rewind,
+            ),
         ];
         for (mine, theirs) in pairs {
             *mine += theirs;
@@ -1010,6 +1119,15 @@ struct Case<'s> {
     /// How each application of a waiting batch and each commit ended.
     log: Vec<(Step, Result<Applied, Ended>)>,
     values: u8,
+    /// The handles that were known where a transaction rewound, each
+    /// with the life of the transaction it rewound in: a read of that
+    /// life by one of them is a read by a handle from before a rewind.
+    rewound: Vec<Vec<(u64, NodeHandle)>>,
+    /// The transaction that is checked: `TXNS` for a new one.
+    checked: usize,
+    /// How often every transaction was checked: the cursors of one of
+    /// them are held at each check, by turns.
+    checks: usize,
 }
 
 const TXNS: usize = 3;
@@ -1028,7 +1146,18 @@ impl<'s> Case<'s> {
             tally: Tally::default(),
             log: Vec::new(),
             values: 0,
+            rewound: (0..TXNS).map(|_| Vec::new()).collect(),
+            checked: TXNS,
+            checks: 0,
         }
+    }
+
+    /// Takes in that the transaction `t` rewound: every handle that a
+    /// read has given so far is one from before a rewind of it.
+    fn note_rewind(&mut self, t: usize) {
+        let life = self.mine[t].life;
+        let known = self.hints.values().flatten().map(|hint| (life, *hint));
+        self.rewound[t].extend(known);
     }
 
     /// The handle that the transaction `t` reads and writes through: its
@@ -1061,6 +1190,240 @@ impl<'s> Case<'s> {
             Some(_) => None,
             None => self.latest().nodes.get(&(m, key)).cloned(),
         }
+    }
+
+    /// The node under a key as a cursor of the transaction `t` reads
+    /// it by the map, where the cursor was opened at the version
+    /// `opened`: the transaction's own newest write of the key, else
+    /// the record that was committed at that version (RD6).
+    fn node_at(&self, t: usize, opened: usize, m: M, key: u8) -> Option<Rec> {
+        match self.mine[t]
+            .newest(&At::Node(m, key))
+            .map(|wrote| &wrote.what)
+        {
+            Some(What::Node(rec, _)) => Some(rec.clone()),
+            Some(_) => None,
+            None => self.committed[opened].0.nodes.get(&(m, key)).cloned(),
+        }
+    }
+
+    /// Holds two cursors of the transaction `t`, through `txn`, against
+    /// the map: one that is opened now, and the one it has held since
+    /// an earlier check, which reads the committed side as it was
+    /// then. Each steps over both Merks from the first key on and from
+    /// the last back, seeks each key both ways, and reads the node
+    /// under each key.
+    fn cursors(&mut self, t: usize, (txn, flats): (&Txn<'_>, &Txn<'_>)) -> Result<(), String> {
+        use std::ops::Bound;
+        let newest = self.committed.len() - 1;
+        let now = (newest, txn.pin());
+        let held = self.mine[t].pin.get_or_insert_with(|| now.clone()).clone();
+        for (which, (opened, view)) in [("opened now", now), ("held", held)] {
+            self.flat_cursors(t, (txn, flats), which, opened, &view)?;
+            for m in M::BOTH {
+                let who = format!(
+                    "a cursor of the transaction {t} over {m:?}, {which}, of the version {opened}"
+                );
+                let wanted: Vec<u8> = (KEYS.into_iter())
+                    .filter(|key| self.node_at(t, opened, m, *key).is_some())
+                    .collect();
+                let [forward, back] = stepped(txn, self.world, &view, m)?;
+                let reversed: Vec<u8> = wanted.iter().rev().copied().collect();
+                if forward != wanted || back != reversed {
+                    return Err(format!(
+                        "{who} steps over {forward:?} and back over {back:?}, where the map has \
+                         {wanted:?}"
+                    ));
+                }
+                for key in KEYS {
+                    let sought = [key];
+                    for back in [false, true] {
+                        let from = Bound::Included(&sought[..]);
+                        let came = txn.step(self.world, &view, m.subtree(), from, back);
+                        let came = came.map_err(|error| format!("{who}: a seek: {error}"))?;
+                        let owed = match back {
+                            false => wanted.iter().find(|held| **held >= key),
+                            true => wanted.iter().rev().find(|held| **held <= key),
+                        };
+                        if came != owed.map(|owed| vec![*owed]) {
+                            return Err(format!(
+                                "{who} seeks {key} (back: {back}) and comes to {came:?}, where \
+                                 the map has {owed:?}"
+                            ));
+                        }
+                    }
+                    let read = txn.read_at(self.world, &view, m.subtree(), &[key], true);
+                    let read = read.map_err(|error| format!("{who}: a read of {key}: {error}"))?;
+                    let shown = shown_of(txn, self.world, m, key, read, 0)?;
+                    let (got, owed) = (
+                        shown.map(|shown| shown.rec),
+                        self.node_at(t, opened, m, key),
+                    );
+                    if got != owed {
+                        return Err(format!(
+                            "{who} reads {key} as {got:?}, where the map has {owed:?}"
+                        ));
+                    }
+                }
+                // What the cursor is worth: the committed Merk of its
+                // open is another than the newest.
+                let of = |version: usize| {
+                    let nodes = &self.committed[version].0.nodes;
+                    KEYS.map(|key| nodes.get(&(m, key)).cloned())
+                };
+                if opened < newest && of(opened) != of(newest) {
+                    self.tally.cursors_behind += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The flat record under a key as a cursor of the transaction `t`
+    /// reads it by the map, where the cursor was opened at the version
+    /// `opened`: the transaction's own newest write of the key, else
+    /// the record that was committed at that version (RD6).
+    fn flat_at(&self, t: usize, opened: usize, unit: Unit, key: &[u8]) -> Option<Vec<u8>> {
+        let at = At::Flat(unit, key.to_vec());
+        match self.mine[t].newest(&at).map(|wrote| &wrote.what) {
+            Some(What::Flat(value)) => Some(value.clone()),
+            Some(_) => None,
+            None => (self.committed[opened].0.flat)
+                .get(&(unit, key.to_vec()))
+                .cloned(),
+        }
+    }
+
+    /// Holds a cursor of the transaction `t` over the flat records of
+    /// each unit against the map, and what it counts beside each
+    /// subtree, in each column: the cursor was opened at the version
+    /// `opened`, whose view is `view`. The roots are read through the
+    /// handle that takes the nodes, and the other flat records through
+    /// the one that takes them.
+    fn flat_cursors(
+        &mut self,
+        t: usize,
+        (txn, flats): (&Txn<'_>, &Txn<'_>),
+        which: &str,
+        opened: usize,
+        view: &Arc<crate::writer::View>,
+    ) -> Result<(), String> {
+        use std::ops::Bound;
+        let world = self.world;
+        let mut columns: Vec<(&Txn<'_>, Column, Vec<Vec<u8>>)> = vec![
+            (txn, Column::Roots, vec![ROOT.to_vec()]),
+            (flats, Column::Meta, vec![b"0".to_vec(), b"1".to_vec()]),
+        ];
+        // The records that each Merk has for the cursor, by column: for
+        // the data column the keys of its nodes.
+        type Held<'a, 's> = (&'a Txn<'s>, Column, [Vec<Vec<u8>>; 2]);
+        let mut held: Vec<Held<'_, '_>> = Vec::new();
+        for (through, column, keys) in columns.drain(..) {
+            let mut of = [Vec::new(), Vec::new()];
+            for (m, of) in M::BOTH.into_iter().zip(&mut of) {
+                let unit = Unit::new(column, m.subtree());
+                let who = format!(
+                    "a cursor of the transaction {t} over {unit}, {which}, of the version {opened}"
+                );
+                let wanted: Vec<Vec<u8>> = (keys.iter())
+                    .filter(|key| self.flat_at(t, opened, unit, key).is_some())
+                    .cloned()
+                    .collect();
+                for back in [false, true] {
+                    let mut came = Vec::new();
+                    let mut from: Bound<Vec<u8>> = Bound::Unbounded;
+                    loop {
+                        let bound = match &from {
+                            Bound::Included(key) => Bound::Included(key.as_slice()),
+                            Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+                            Bound::Unbounded => Bound::Unbounded,
+                        };
+                        let next = through.flat_step(world, view, unit, bound, back);
+                        let next = next.map_err(|error| format!("{who}: a step: {error}"))?;
+                        let Some(next) = next else {
+                            break;
+                        };
+                        came.push(next.clone());
+                        from = Bound::Excluded(next);
+                    }
+                    let mut owed = wanted.clone();
+                    if back {
+                        owed.reverse();
+                    }
+                    if came != owed {
+                        return Err(format!(
+                            "{who} steps (back: {back}) over {came:?}, where the map has {owed:?}"
+                        ));
+                    }
+                }
+                for key in &keys {
+                    let read = through.flat_at(world, view, unit, key);
+                    let got = match read.map_err(|error| format!("{who}: a read: {error}"))? {
+                        Flat::Held(held) => held.map(|value| value.to_vec()),
+                        Flat::Pages(prefix) => {
+                            let under = Unit::new(unit.column, prefix);
+                            world.records.flat.get(&(under, key.clone())).cloned()
+                        }
+                    };
+                    let owed = self.flat_at(t, opened, unit, key);
+                    if got != owed {
+                        return Err(format!(
+                            "{who} reads {key:?} as {got:?}, where the map has {owed:?}"
+                        ));
+                    }
+                }
+                *of = wanted;
+            }
+            held.push((through, column, of));
+        }
+        let nodes = M::BOTH.map(|m| {
+            let keys = KEYS.into_iter();
+            let keys = keys.filter(|key| self.node_at(t, opened, m, *key).is_some());
+            keys.map(|key| vec![key]).collect::<Vec<_>>()
+        });
+        held.push((txn, Column::Data, nodes));
+        // What lies beside each subtree: the records of the other, on
+        // the side its prefix is on.
+        for (through, column, of) in &held {
+            for (m, other) in [(M::X, 1), (M::Y, 0)] {
+                let unit = Unit::new(*column, m.subtree());
+                for back in [false, true] {
+                    let that_way = match back {
+                        false => M::BOTH[other].subtree() > m.subtree(),
+                        true => M::BOTH[other].subtree() < m.subtree(),
+                    };
+                    let there = match that_way {
+                        true => of[other].len(),
+                        false => 0,
+                    };
+                    for limit in [1, 4] {
+                        let counted = through.beside(world, view, unit, back, limit, None);
+                        let counted = counted.map_err(|error| {
+                            format!("the transaction {t}: a count beside {unit}: {error}")
+                        })?;
+                        if counted != there.min(limit) {
+                            return Err(format!(
+                                "a cursor of the transaction {t} over {unit}, {which}, of the \
+                                 version {opened} counts {counted} beside it (back: {back}, up \
+                                 to {limit}), where the map has {there}"
+                            ));
+                        }
+                    }
+                    let from = M::BOTH[other].subtree();
+                    let pages_have = match *column {
+                        Column::Data => {
+                            (world.records.nodes.keys()).any(|(of, _)| of.subtree() == from)
+                        }
+                        column => (world.records.flat.keys())
+                            .any(|(of, _)| *of == Unit::new(column, from)),
+                    };
+                    if there > 0 && !pages_have {
+                        self.tally.beside_past_the_pages += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn flat(&self, t: usize, unit: Unit, key: &[u8]) -> Option<Vec<u8>> {
@@ -1432,6 +1795,7 @@ impl<'s> Case<'s> {
     fn rewind(&mut self, t: usize, to: usize) {
         self.mine[t].writes.truncate(to);
         self.tally.rewinds += 1;
+        self.note_rewind(t);
     }
 
     /// A call on the marks of the transaction `t` while a write scope of
@@ -1509,6 +1873,9 @@ impl<'s> Case<'s> {
                         self.tally.scopes_back += u32::from(wrote);
                         self.tally.rewinds += 1;
                     }
+                }
+                if matches!(step, Step::ScopeBack(..)) {
+                    self.note_rewind(t);
                 }
                 Ok(())
             }
@@ -1784,6 +2151,13 @@ impl<'s> Case<'s> {
                 let hints = self.hints.get(&(m, key)).cloned().unwrap_or_default();
                 for hint in std::iter::once(None).chain(hints.into_iter().map(Some)) {
                     let shown = show(txn, self.world, m, key, hint)?;
+                    if let Some(hint) = hint
+                        && self.checked < TXNS
+                    {
+                        let before = (self.mine[self.checked].life, hint);
+                        let across = self.rewound[self.checked].contains(&before);
+                        self.tally.handles_across_a_rewind += u32::from(across);
+                    }
                     let got = shown.as_ref().map(|shown| &shown.rec);
                     if got != wanted.as_ref() {
                         return Err(format!(
@@ -1832,6 +2206,39 @@ impl<'s> Case<'s> {
                      {wanted:?}"
                 ));
             }
+            // The committed read (RD10): the newest committed record,
+            // whatever the transaction wrote.
+            let read = through.committed_flat_read(self.world, unit, &key);
+            let got = match read.map_err(|error| format!("{who}: a committed read: {error}"))? {
+                Flat::Held(held) => held.map(|value| value.to_vec()),
+                Flat::Pages(prefix) => {
+                    let under = Unit::new(unit.column, prefix);
+                    (self.world.records.flat)
+                        .get(&(under, key.clone()))
+                        .cloned()
+                }
+            };
+            let wanted = self.latest().flat.get(&(unit, key.clone())).cloned();
+            if got != wanted {
+                return Err(format!(
+                    "{who} reads the committed flat record {key:?} of {unit} as {got:?} where \
+                     the map has {wanted:?}"
+                ));
+            }
+        }
+        for m in M::BOTH {
+            for key in KEYS {
+                let read = txn.committed_read(self.world, m.subtree(), &[key], true);
+                let read = read.map_err(|error| format!("{who}: a committed read: {error}"))?;
+                let got = shown_of(txn, self.world, m, key, read, 0)?.map(|shown| shown.rec);
+                let wanted = self.latest().nodes.get(&(m, key)).cloned();
+                if got != wanted {
+                    return Err(format!(
+                        "{who} reads the committed node {m:?}{key} as {got:?} where the map \
+                         has {wanted:?}"
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1840,11 +2247,13 @@ impl<'s> Case<'s> {
     /// transaction reads it, against the map.
     fn check_all(&mut self) -> Result<(), String> {
         let session = self.session;
+        self.checks += 1;
         for t in 0..TXNS {
             // Each kind of record through the handle that takes it.
             let txn = std::mem::replace(&mut self.txns[t], session.begin());
             let scopes = std::mem::take(&mut self.scopes[t]);
             let through = |which: usize| scopes[which].as_ref().map_or(&txn, Scope::txn);
+            self.checked = t;
             let checked = self.check(
                 &format!("the transaction {t}"),
                 !self.mine[t].met(),
@@ -1852,11 +2261,16 @@ impl<'s> Case<'s> {
                 &|case, m, key| case.node(t, m, key),
                 &|case, unit, key| case.flat(t, unit, key),
             );
+            let checked = checked.and_then(|()| match self.checks % TXNS == t {
+                true => self.cursors(t, (through(0), through(1))),
+                false => Ok(()),
+            });
             self.scopes[t] = scopes;
             self.txns[t] = txn;
             checked?;
         }
         let new = session.begin();
+        self.checked = TXNS;
         self.check(
             "a new transaction",
             true,
@@ -2350,6 +2764,18 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
             "a made node taken as new beside a Merk with an unreached record",
             tally.made_beside_unreached,
         ),
+        (
+            "a cursor held over a Merk that a commit has written since its open",
+            tally.cursors_behind,
+        ),
+        (
+            "a count beside a subtree of records that the pages have none of",
+            tally.beside_past_the_pages,
+        ),
+        (
+            "a read by a handle from before a rewind of its transaction",
+            tally.handles_across_a_rewind,
+        ),
     ];
     for (what, count) in made {
         assert!(
@@ -2357,6 +2783,50 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
             "{count} cases made {what}, of {floor}: {tally:?}"
         );
     }
+}
+
+/// A handle that its transaction keeps across a rewind
+/// (`transactions.md` PN8). Every check reads each key by its key and
+/// by every handle that a read has given for it, and holds them to one
+/// node: the one the map has. The writer names a node by an identity
+/// that is given once, so a handle from before a rewind is followed
+/// only to that node, and only while it is the node of the key it is
+/// asked for: a node that the rewind took out is found by no handle,
+/// one that it put back is read as it was, and a key that is made
+/// again afterwards has another node. The engine ends every handle at
+/// a rewind for what a page can do and an identity cannot: a slot that
+/// was freed is given to another cell.
+#[test]
+fn a_handle_that_is_kept_across_a_rewind_names_its_node_or_none() {
+    use Step::{Commit, Del, Put, SpBack, SpSet, UndoBack, UndoOpen};
+    let (t, x) = (0, M::X);
+    let steps = [
+        // A node that is made before the mark.
+        Put(t, x, 1),
+        SpSet(t),
+        // Behind the mark it is written again, removed, and made again
+        // as another node; a second key gets its first node.
+        Put(t, x, 1),
+        Del(t, x, 1),
+        Put(t, x, 1),
+        Put(t, x, 2),
+        // The rewind: the first node is back, and the handles of the
+        // two others name nothing.
+        SpBack(t),
+        // The second key is made again: a third node.
+        Put(t, x, 2),
+        UndoOpen(t),
+        Del(t, x, 1),
+        Del(t, x, 2),
+        UndoBack(t),
+        Commit(t),
+    ];
+    let (tally, _) = run(&steps, None).expect("the writer and the map agree after every step");
+    assert_eq!(tally.rewinds, 2);
+    assert!(
+        tally.handles_across_a_rewind >= 6,
+        "the checks read by handles from before a rewind: {tally:?}"
+    );
 }
 
 #[test]

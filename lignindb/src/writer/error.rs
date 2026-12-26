@@ -39,6 +39,9 @@ pub enum WriterError {
     Poisoned,
     /// A commit was asked for while an undo scope is open.
     UndoScopeOpen,
+    /// A commit was asked for while a pending mark stands
+    /// (`transactions.md` CM1, SC9). The transaction is as it was.
+    NotFinalized,
     /// The call needs a unit that another open write scope of the
     /// transaction holds, or one below a subtree that such a scope took
     /// out (`transactions.md` SC3). Nothing was read or written, and
@@ -69,6 +72,7 @@ impl fmt::Display for WriterError {
             Self::UndoScopeOpen => {
                 fmt::Display::fmt(&crate::savepoint::SavepointError::UndoScopeOpen, f)
             }
+            Self::NotFinalized => fmt::Display::fmt(&crate::txn::TxnError::NotFinalized, f),
             Self::ScopeOverlap(unit) => {
                 write!(f, "another open scope of the transaction holds {unit}")
             }

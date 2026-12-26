@@ -394,6 +394,131 @@ fn an_access_that_tells_a_handle_nothing_writes_by_key_and_keeps_no_value() {
     assert_eq!(unkept.txn().commit(), Ok(Committed::Empty));
 }
 
+/// What a cursor of a handle over `view` shows of the Merk at the root:
+/// each key with the bytes of its record from the first key on, the
+/// keys from the last back, the key that a seek to `sought` comes to
+/// each way, and what all of it cost.
+#[allow(clippy::type_complexity)]
+fn under_a_cursor(
+    view: LigninView<'_>,
+    sought: u64,
+) -> (
+    Vec<(Vec<u8>, Vec<u8>)>,
+    Vec<Vec<u8>>,
+    [Option<Vec<u8>>; 2],
+    OperationCost,
+) {
+    use crate::store::NodeCursor;
+
+    let store = LigninNodeStore::deferred(view, ROOT, None);
+    let mut cost = OperationCost::default();
+    let mut cursor = store.cursor();
+    let mut forward = Vec::new();
+    cursor.seek_to_first().unwrap_add_cost(&mut cost);
+    while cursor.valid().unwrap_add_cost(&mut cost) {
+        let key = cursor.key().unwrap_add_cost(&mut cost).map(<[u8]>::to_vec);
+        let record = cursor
+            .value()
+            .unwrap_add_cost(&mut cost)
+            .map(<[u8]>::to_vec);
+        forward.push((key.expect("a key"), record.expect("a record")));
+        cursor.next().unwrap_add_cost(&mut cost);
+        cursor.status().expect("the cursor steps");
+    }
+    let mut back = Vec::new();
+    cursor.seek_to_last().unwrap_add_cost(&mut cost);
+    while cursor.valid().unwrap_add_cost(&mut cost) {
+        let key = cursor.key().unwrap_add_cost(&mut cost).map(<[u8]>::to_vec);
+        back.push(key.expect("a key"));
+        cursor.prev().unwrap_add_cost(&mut cost);
+        cursor.status().expect("the cursor steps back");
+    }
+    cursor.seek(be(sought)).unwrap_add_cost(&mut cost);
+    let ahead = cursor.key().unwrap_add_cost(&mut cost).map(<[u8]>::to_vec);
+    cursor.seek_for_prev(be(sought)).unwrap_add_cost(&mut cost);
+    let behind = cursor.key().unwrap_add_cost(&mut cost).map(<[u8]>::to_vec);
+    cursor.status().expect("the cursor seeks");
+    (forward, back, [ahead, behind], cost)
+}
+
+/// A cursor of a handle over the writer that keeps nothing shows what a
+/// cursor of a handle over the engine's transaction shows, at the same
+/// cost: over the committed Merk, with the transaction's own puts and
+/// removals, and after the commit of those through a new transaction.
+/// A cursor that was opened before a commit beside its transaction
+/// shows the Merk as it was committed at its open.
+#[test]
+fn a_cursor_over_the_writer_shows_what_the_engine_s_cursor_shows() {
+    let through = |writer: bool| {
+        let lignin = Lignin::new();
+        let path = lignin.path();
+        let mut root = grown(&lignin);
+        let session = path.keep_nothing().expect("a session over the pages");
+        let begin = || match writer {
+            true => {
+                let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+                Side::Writer(LigninUnkept::new(base, session.begin()))
+            }
+            false => Side::Engine(&lignin, path.begin()),
+        };
+        let mut shown = Vec::new();
+        let first = begin();
+        shown.push(under_a_cursor(first.view(), 101));
+        // Its own writes: nodes that are made, replaced and removed.
+        let batch = [
+            put(3, 1),
+            put(100, 1),
+            put(101, 1),
+            (be(102), Op::Delete),
+            (be(298), Op::Delete),
+            put(1000, 1),
+        ];
+        write(first.view(), &mut root, &batch);
+        shown.push(under_a_cursor(first.view(), 101));
+        shown.push(under_a_cursor(first.view(), 298));
+        // A cursor that another transaction opens before the commit.
+        let beside = begin();
+        let held = {
+            use crate::store::NodeCursor;
+            let store = LigninNodeStore::deferred(beside.view(), ROOT, None);
+            let mut cursor = store.cursor();
+            cursor.seek(be(100)).unwrap();
+            assert_eq!(first.commit(), Ended::Published);
+            let mut keys = Vec::new();
+            while cursor.valid().unwrap() {
+                keys.push(cursor.key().unwrap().map(<[u8]>::to_vec).expect("a key"));
+                if keys.len() == 4 {
+                    break;
+                }
+                cursor.next().unwrap();
+                cursor.status().expect("the cursor steps");
+            }
+            keys
+        };
+        assert_eq!(held, [be(100), be(102), be(104), be(106)], "{writer}");
+        // And one that it opens afterwards.
+        shown.push(under_a_cursor(beside.view(), 101));
+        drop(beside);
+        let after = begin();
+        shown.push(under_a_cursor(after.view(), 1000));
+        shown
+    };
+    let (wanted, got) = (through(false), through(true));
+    assert_eq!(got.len(), wanted.len());
+    for (at, (got, wanted)) in got.iter().zip(&wanted).enumerate() {
+        assert_eq!(got.0, wanted.0, "the records, forward, of the walk {at}");
+        assert_eq!(got.1, wanted.1, "the keys, back, of the walk {at}");
+        assert_eq!(got.2, wanted.2, "the seeks of the walk {at}");
+        assert_eq!(got.3, wanted.3, "the cost of the walk {at}");
+    }
+    // The walks are of what they say: 150 nodes before the writes, and
+    // with them three more and two fewer.
+    assert_eq!(wanted[0].0.len(), 150);
+    assert_eq!(wanted[1].0.len(), 151);
+    assert_eq!(wanted[1].2, [Some(be(101)), Some(be(101))]);
+    assert_eq!(wanted[2].2, [Some(be(1000)), Some(be(296))]);
+}
+
 /// A transaction of the engine, or one of the writer that keeps nothing:
 /// a sequence of several transactions is made on either.
 enum Side<'a> {

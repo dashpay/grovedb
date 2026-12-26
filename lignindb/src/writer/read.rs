@@ -11,7 +11,7 @@
 //! key, or one it made. A transaction that such a commit has met is
 //! asked for its own write of the key before anything else.
 
-use std::sync::Arc;
+use std::{ops::Bound, sync::Arc};
 
 use lignin_format::CellAddress;
 use lignin_tree::{
@@ -26,7 +26,7 @@ use super::{
     stands::PagesEntry,
     txn::{Reading, Txn},
 };
-use crate::txn::Subtree;
+use crate::txn::{Column, Subtree, Unit};
 
 /// The pages under a layer, as a read goes to them: at the one version
 /// they have while the session lives.
@@ -55,6 +55,40 @@ pub trait Pages {
     /// `subtree`, or `None` where none is entered there
     /// ([`Base::entry`](super::Base::entry)).
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, Self::Error>;
+
+    /// The nearest key from `from` on, or with `back` from `from` back,
+    /// under which the Merk of `subtree` has a node: what a cursor over
+    /// the nodes of that Merk comes to. `None` where it has no node on
+    /// that side, and where no subtree is entered under the prefix.
+    fn beside(
+        &self,
+        subtree: Subtree,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// The nearest key from `from` on, or with `back` from `from` back,
+    /// under which the pages hold a flat record of `unit`: what a cursor
+    /// over the flat records of that unit comes to. `None` where they
+    /// hold none on that side.
+    fn flat_beside(
+        &self,
+        unit: Unit,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// The nearest subtree after `from` in the order of the prefixes,
+    /// or with `back` before it, under which the pages may hold a
+    /// record of `column`: a flat record of the column, and for the
+    /// data column a node of a Merk. `None` where no subtree that way
+    /// has either.
+    fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, Self::Error>;
 
     /// The handle of the cell of `node`.
     fn handle(&self, node: &Self::Node) -> Option<NodeHandle>;

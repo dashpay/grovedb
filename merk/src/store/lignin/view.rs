@@ -276,6 +276,21 @@ impl<'s> LigninSnapshot<'s> {
         })
     }
 
+    /// The nearest subtree after `from` in the order of the prefixes,
+    /// or with `back` before it, under which the snapshot's version may
+    /// hold a record of `column`, as the writer that keeps nothing asks
+    /// it for a step of a cursor from no key
+    /// (`Operation::neighbour` of `lignindb`).
+    pub(super) fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, Error> {
+        let operation = self.snapshot.operation();
+        operation.neighbour(column, from, back).map_err(unread)
+    }
+
     /// Every subtree that is entered below the Merk of `subtree` at
     /// the snapshot's version, at any depth, as the writer that keeps
     /// nothing asks it for a move of that Merk. It walks every entry of

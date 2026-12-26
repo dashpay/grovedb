@@ -1,9 +1,11 @@
 //! The writer held to small Merks whose pages are a map.
 
+mod cursors;
 mod gens;
 mod group;
 mod looks;
 mod model;
+mod pending;
 mod scopes;
 
 use std::{
@@ -180,6 +182,43 @@ impl Pages {
     }
 }
 
+/// The nearest of `keys`, which come in their order, from `from` on, or
+/// with `back` from `from` back: how the pages of a test answer a
+/// cursor.
+fn nearest<'a>(
+    keys: impl DoubleEndedIterator<Item = &'a [u8]> + 'a,
+    from: std::ops::Bound<&[u8]>,
+    back: bool,
+) -> Option<Vec<u8>> {
+    use std::ops::Bound;
+    let within = |key: &&[u8]| match (from, back) {
+        (Bound::Unbounded, _) => true,
+        (Bound::Included(from), false) => *key >= from,
+        (Bound::Excluded(from), false) => *key > from,
+        (Bound::Included(from), true) => *key <= from,
+        (Bound::Excluded(from), true) => *key < from,
+    };
+    let mut keys: Box<dyn Iterator<Item = &'a [u8]> + 'a> = match back {
+        true => Box::new(keys.rev()),
+        false => Box::new(keys),
+    };
+    keys.find(within).map(<[u8]>::to_vec)
+}
+
+/// The nearest of `subtrees` after `from` in the order of the prefixes,
+/// or with `back` before it: how the pages of a test answer a step of a
+/// cursor from no key.
+fn neighbour(
+    subtrees: impl Iterator<Item = Subtree>,
+    from: Subtree,
+    back: bool,
+) -> Option<Subtree> {
+    match back {
+        false => subtrees.filter(|of| *of > from).min(),
+        true => subtrees.filter(|of| *of < from).max(),
+    }
+}
+
 /// The pages as a read asks them what they hold of a subtree: no test
 /// here reads a node through them.
 struct Asked<'a>(&'a Pages);
@@ -204,6 +243,42 @@ impl super::Pages for Asked<'_> {
 
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
         Ok(self.0.entered(subtree))
+    }
+
+    fn beside(
+        &self,
+        subtree: Subtree,
+        from: std::ops::Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        let of = self.0.nodes.keys().filter(|(of, _)| *of == subtree);
+        Ok(nearest(of.map(|(_, key)| key.as_slice()), from, back))
+    }
+
+    fn flat_beside(
+        &self,
+        unit: Unit,
+        from: std::ops::Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        let of = self.0.flat.keys().filter(|(of, _)| *of == unit);
+        Ok(nearest(of.map(|(_, key)| key.as_slice()), from, back))
+    }
+
+    fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, WriterError> {
+        let nodes = self.0.nodes.keys().map(|(of, _)| *of);
+        let nodes = nodes.filter(|_| column == Column::Data);
+        let flat = self.0.flat.keys().filter(|(of, _)| of.column == column);
+        Ok(neighbour(
+            nodes.chain(flat.map(|(of, _)| of.subtree)),
+            from,
+            back,
+        ))
     }
 
     fn handle(&self, node: &Record) -> Option<NodeHandle> {
