@@ -8,6 +8,8 @@ use lignin_format::v2::{
     Identity, NodePlace, PageKind, PageNumber, SpinePage,
 };
 
+use lignin_store::v2::Pages;
+
 use super::{
     bulk::build,
     model::{entry_len, hold, keys, tree, walk, Ids, Rng, Shape, TestMerk, Under},
@@ -15,7 +17,6 @@ use super::{
 use crate::maker::{
     check::{CheckError, Walk},
     mem::MemStore,
-    seam::Pages,
     values::{long_plan, write_long, Body, ValueCounts},
     BulkParams,
 };

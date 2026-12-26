@@ -7,10 +7,11 @@ use lignin_format::v2::{
     PageNumber,
 };
 
+use lignin_store::v2::Load;
+
 use super::{
     error::MakeError,
     pack::LEAST_FILL,
-    seam::Load,
     values::{long_plan, write_long, Body, ValueCounts},
 };
 

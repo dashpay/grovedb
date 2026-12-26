@@ -8,10 +8,11 @@ use lignin_format::v2::{
     value, Generation, Identity, NodePlace, PageNumber,
 };
 
+use lignin_store::v2::Load;
+
 use crate::maker::{
     check::{Seen, Walk},
     mem::MemStore,
-    seam::Load,
     Built, Bulk, HostedIn, HostingIn, LinkIn, MakeError, MerkIn, NodeIn,
 };
 
@@ -553,10 +554,10 @@ fn dress(rng: &mut Rng, ids: &mut Ids, node: &mut TestNode, depth: usize, most: 
         let len = 1 + rng.below(9) as usize;
         node.feature = rng.bytes(len);
     }
-    for side in 0..2 {
+    for aggregate in &mut node.aggregates {
         if rng.one_in(6) {
             let len = 1 + rng.below(17) as usize;
-            node.aggregates[side] = rng.bytes(len);
+            *aggregate = rng.bytes(len);
         }
     }
     if rng.one_in(40) {

@@ -10,10 +10,13 @@ use lignin_format::v2::{
     Generation, Identity, Image, NodePlace, PageKind, PageNumber, Place, Slot, SpineBuilder,
 };
 
+use lignin_store::v2::{
+    image::held, Error as StoreError, ImageFault, Load, Pages, Places, Refusal,
+};
+
 use crate::maker::{
     check::{top, CheckError, Walk},
-    mem::{held, MemStore},
-    seam::{Load, Pages, Places, StoreError},
+    mem::MemStore,
 };
 
 const HASH: [u8; 32] = [9; 32];
@@ -129,7 +132,7 @@ fn a_link_that_names_no_record_or_no_page_is_refused() {
     );
     assert_eq!(
         error.to_string(),
-        format!("the page store refused: the table has no place for page {b}")
+        format!("the page store: the table has no place for page {b}")
     );
     // It is, and the slot is free.
     spine(&mut store, b, &[(1, leaf(2, b"a"))]);
@@ -678,42 +681,69 @@ fn the_store_in_memory_gives_each_number_and_place_once_and_holds_an_image_to_bo
     // An image for another place, and one of another number.
     let error = store.write(a, first, &image(a, second)).unwrap_err();
     assert!(
-        matches!(error, StoreError::Image { place, .. } if place == first),
+        matches!(
+            error,
+            StoreError::Refused(Refusal::Image { page, place, .. }) if page == a && place == first
+        ),
         "{error}"
     );
-    assert!(error.to_string().starts_with("what lies at place"));
+    assert!(error
+        .to_string()
+        .starts_with("refused: the image given for page"));
+    let error = store.write(b, second, &image(a, second)).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::Image { .. })),
+        "{error}"
+    );
+    // A write that is refused takes neither the number nor the place.
     assert!(store.is_empty());
-    // The refusals took the number and the place: each is given once.
-    let error = store.write(a, first, &image(a, first)).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!("refused: the number {a} was not given, or is written")
+    assert_eq!(store.unwritten(), (2, 5));
+    // A number and a place that the store did not give.
+    let stranger = PageNumber::new(77).unwrap();
+    let nowhere = Place::new(first.file(), 77).unwrap();
+    let error = store
+        .write(stranger, first, &image(stranger, first))
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::ForeignPage { page }) if page == stranger),
+        "{error}"
+    );
+    let error = store.write(a, nowhere, &image(a, nowhere)).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::ForeignPlace { place }) if place == nowhere),
+        "{error}"
+    );
+    // A page that is written is read, with its place. Its number and its
+    // place are written once.
+    store.write(a, first, &image(a, first)).unwrap();
+    assert_eq!(store.get(a).map(|found| found.0), Some(first));
+    assert_eq!(store.writes(), &[(a, first)]);
+    assert_eq!(store.unwritten(), (1, 4));
+    let error = store.write(a, second, &image(a, second)).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::PageTwice { page }) if page == a),
+        "{error}"
     );
     let error = store.write(b, first, &image(b, first)).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!("refused: the place {first} was not given, or is written")
+    assert!(
+        matches!(error, StoreError::Refused(Refusal::PlaceTwice { place }) if place == first),
+        "{error}"
     );
-    let c = store.number().unwrap();
-    let error = store.write(c, second, &image(a, second)).unwrap_err();
-    assert!(matches!(error, StoreError::Image { .. }), "{error}");
-    // A page that is written is read, with its place.
-    let (d, place) = (store.number().unwrap(), store.place().unwrap());
-    store.write(d, place, &image(d, place)).unwrap();
-    assert_eq!(store.get(d).map(|found| found.0), Some(place));
-    assert_eq!(store.writes(), &[(d, place)]);
     assert_eq!(store.kinds().get(&PageKind::Spine.code()), Some(&1));
     assert_eq!(
         (store.len(), store.epoch().get(), store.moved(id(1))),
         (1, 0, None)
     );
     // A number that is given up is the next one given.
-    store.give_up(d).unwrap();
-    assert!(matches!(store.give_up(d), Err(StoreError::NoPage { .. })));
-    assert!(matches!(store.page(d), Err(StoreError::NoPage { .. })));
-    assert_eq!(store.number().unwrap(), d);
+    store.give_up(a).unwrap();
+    assert!(matches!(store.give_up(a), Err(StoreError::NoPage { .. })));
+    assert!(matches!(store.page(a), Err(StoreError::NoPage { .. })));
+    assert_eq!(store.number().unwrap(), a);
     // A page of the table is no page of a maker.
     let table = lignin_format::v2::table_page(1, &[Some(first)], first).unwrap();
-    assert!(held(&table, a, first).is_err());
+    assert!(matches!(
+        held(&table, a, first),
+        Err(ImageFault::Unnumbered(PageKind::Table))
+    ));
     assert_eq!(StoreError::NoNumber.to_string(), "no page number is left");
 }

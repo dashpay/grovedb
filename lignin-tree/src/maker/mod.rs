@@ -13,7 +13,7 @@
 //!
 //! Nothing here knows a file, a rule of Merk's hashes or a cost. A hash
 //! is 32 bytes that were given, and the pages go to the page store
-//! through the traits of [`seam`].
+//! through the traits that the store has for it ([`lignin_store::v2`]).
 
 mod bulk;
 pub mod check;
@@ -22,7 +22,6 @@ mod flat;
 mod held;
 pub mod mem;
 mod pack;
-pub mod seam;
 mod values;
 
 #[cfg(test)]

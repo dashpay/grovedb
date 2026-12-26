@@ -19,8 +19,8 @@ use std::{
 };
 
 use lignin_format::v2::{spine::Heights, Generation, Identity, Image, PageNumber, Place};
+use lignin_store::v2::{Error as StoreError, Load, Places};
 use lignin_tree::maker::{
-    seam::{Load, Places, StoreError},
     Bulk, BulkParams, BulkReport, FlatBulk, HostedIn, HostingIn, LinkIn, MerkIn, NodeIn,
 };
 

@@ -8,11 +8,12 @@ use lignin_format::v2::{
     value, Error as FormatError, Generation, Hash, Identity, NodePlace, PageNumber, Slot,
 };
 
+use lignin_store::v2::Load;
+
 use super::{
     error::{MakeError, ShapeError},
     held::{Arena, At, Held, HeldHosting, HeldLink, HeldMerk, LinkParts, Parts, ValueAt, NONE},
     pack,
-    seam::Load,
     values::{self, Entry, OwnPages, SharedPages, Small, ValueCounts},
 };
 

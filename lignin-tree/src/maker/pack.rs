@@ -107,7 +107,7 @@ pub(super) fn plan(
                     .map(|below| (below, way)),
             );
         }
-        waiting.extend(near.drain(..));
+        waiting.append(&mut near);
         plan.pages.push((page, used));
     }
     plan

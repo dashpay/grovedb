@@ -22,7 +22,7 @@ use lignin_format::v2::{
     Error as FormatError, Identity, Image, NodePlace, PageKind, PageNumber, Slot, SpinePage,
 };
 
-use super::seam::{Pages, StoreError};
+use lignin_store::v2::{Error as StoreError, Pages};
 
 /// The records between a root and a leaf at most: a Merk whose links
 /// state heights of one byte is no deeper.
@@ -79,7 +79,7 @@ pub enum CheckError {
 impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Store(error) => write!(f, "the page store refused: {error}"),
+            Self::Store(error) => write!(f, "the page store: {error}"),
             Self::Page { page, error } => write!(f, "page {page}: {error}"),
             Self::NoRecord(place) => write!(f, "nothing lies at {place}, which a record names"),
             Self::TwoRecords(identity) => write!(f, "the node {identity} has two records"),

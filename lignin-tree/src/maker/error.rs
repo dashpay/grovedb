@@ -4,7 +4,7 @@ use std::fmt;
 
 use lignin_format::v2::Error as FormatError;
 
-use super::seam::StoreError;
+use lignin_store::v2::Error as StoreError;
 
 /// Why a stream of nodes is no Merk: what a node says of its children is
 /// not what the stream holds.
@@ -88,7 +88,7 @@ pub enum MakeError {
 impl fmt::Display for MakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Store(error) => write!(f, "the page store refused: {error}"),
+            Self::Store(error) => write!(f, "the page store: {error}"),
             Self::Format(error) => write!(f, "no page of the format: {error}"),
             Self::Shape(error) => write!(f, "no Merk: {error}"),
             Self::NoSuchMerk => f.write_str("no Merk that this builder holds"),

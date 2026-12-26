@@ -11,7 +11,9 @@ use lignin_format::v2::{
     Identity, PageNumber,
 };
 
-use super::{error::MakeError, held::allocated, seam::Load};
+use lignin_store::v2::Load;
+
+use super::{error::MakeError, held::allocated};
 
 /// The bytes of an entry's field in the directory of its page.
 const DIRECTORY_ENTRY: usize = 2;

@@ -8,12 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use lignin_format::v2::{
-    kind_at, Epoch, Error as FormatError, FlatBranch, FlatLeaf, Identity, Image, LongIndexPage,
-    LongPage, NodePlace, PageKind, PageNumber, Place, SpinePage, ValuePage,
-};
-
-use super::seam::{Load, Pages, Places, StoreError};
+use lignin_format::v2::{Epoch, Identity, Image, NodePlace, PageKind, PageNumber, Place};
+use lignin_store::v2::{image::held, Error as StoreError, Load, Pages, Places, Refusal};
 
 /// The file every place of a store in memory is in.
 const FILE: u8 = 1;
@@ -30,37 +26,10 @@ pub struct MemStore {
     /// The numbers and the places that were given and not written yet.
     numbers: HashSet<PageNumber>,
     places: HashSet<Place>,
+    /// The places that are written.
+    written: HashSet<Place>,
     /// Every write, in its order.
     writes: Vec<(PageNumber, Place)>,
-}
-
-fn refused(what: impl Into<String>) -> StoreError {
-    StoreError::Refused(what.into())
-}
-
-/// Holds `image` to the place it was sealed for and to the number it
-/// names itself by, and says of which kind it is. A page that names no
-/// number of its own, as a page of the table does, is no page of a maker
-/// and is refused.
-pub fn held(image: &Image, page: PageNumber, place: Place) -> Result<PageKind, FormatError> {
-    let kind = kind_at(image, place)?;
-    match kind {
-        PageKind::Spine => SpinePage::open(image, page, place).map(drop)?,
-        PageKind::ValueOwn | PageKind::ValueShared => {
-            ValuePage::open(image, page, place).map(drop)?
-        }
-        PageKind::Long => LongPage::open(image, page, place).map(drop)?,
-        PageKind::LongIndex => LongIndexPage::open(image, page, place).map(drop)?,
-        PageKind::FlatLeaf => FlatLeaf::open(image, page, place).map(drop)?,
-        PageKind::FlatBranch => FlatBranch::open(image, page, place).map(drop)?,
-        PageKind::Table | PageKind::TableDirectory | PageKind::FreeMap => {
-            return Err(FormatError::WrongPageKind {
-                found: kind,
-                expected: PageKind::Spine,
-            });
-        }
-    }
-    Ok(kind)
 }
 
 impl MemStore {
@@ -120,20 +89,6 @@ impl MemStore {
         self.given_up.insert(page.get());
         Ok(())
     }
-
-    /// Puts `image` under `page` in place of what the table holds there,
-    /// or beside it.
-    fn put(&mut self, page: PageNumber, place: Place, image: &Image) -> Result<(), StoreError> {
-        if !self.places.remove(&place) {
-            return Err(refused(format!(
-                "the place {place} was not given, or is written"
-            )));
-        }
-        held(image, page, place).map_err(|error| StoreError::Image { place, error })?;
-        self.table.insert(page, (place, Box::new(*image)));
-        self.writes.push((page, place));
-        Ok(())
-    }
 }
 
 impl Pages for MemStore {
@@ -181,12 +136,30 @@ impl Places for MemStore {
 }
 
 impl Load for MemStore {
+    /// As a load of the store: a number and a place that this store
+    /// gave, each written once, and an image that is the page at the
+    /// place. A write that is refused takes nothing.
     fn write(&mut self, page: PageNumber, place: Place, image: &Image) -> Result<(), StoreError> {
-        if !self.numbers.remove(&page) {
-            return Err(refused(format!(
-                "the number {page} was not given, or is written"
-            )));
+        if self.table.contains_key(&page) {
+            return Err(Refusal::PageTwice { page }.into());
         }
-        self.put(page, place, image)
+        if !self.numbers.contains(&page) {
+            return Err(Refusal::ForeignPage { page }.into());
+        }
+        if self.written.contains(&place) {
+            return Err(Refusal::PlaceTwice { place }.into());
+        }
+        if !self.places.contains(&place) {
+            return Err(Refusal::ForeignPlace { place }.into());
+        }
+        if let Err(fault) = held(image, page, place) {
+            return Err(Refusal::Image { page, place, fault }.into());
+        }
+        self.numbers.remove(&page);
+        self.places.remove(&place);
+        self.written.insert(place);
+        self.table.insert(page, (place, Box::new(*image)));
+        self.writes.push((page, place));
+        Ok(())
     }
 }

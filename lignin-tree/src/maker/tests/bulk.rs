@@ -7,16 +7,15 @@ use lignin_format::v2::{
     Generation, Image, NodePlace, PageKind, PageNumber, Place, SpinePage,
 };
 
+use lignin_store::v2::{Error as StoreError, Load, Pages, Places};
+
 use super::model::{
     give, grove, hash_of, hold, identity, keys, kind_of, tree, walk, Ids, Rng, Shape, TestMerk,
     TestNode, Under,
 };
 use crate::maker::{
-    check::top,
-    mem::MemStore,
-    seam::{Load, Pages, Places, StoreError},
-    Bulk, BulkParams, BulkReport, HostedIn, HostingIn, LinkIn, MakeError, MerkIn, NodeIn, Placed,
-    ShapeError,
+    check::top, mem::MemStore, Bulk, BulkParams, BulkReport, HostedIn, HostingIn, LinkIn,
+    MakeError, MerkIn, NodeIn, Placed, ShapeError,
 };
 
 /// Builds `merk` into a new store and places its root.
@@ -858,7 +857,10 @@ impl Refusing {
                 self.after = left;
                 Ok(())
             }
-            None => Err(StoreError::Refused("the store was told to".into())),
+            None => Err(StoreError::Io {
+                doing: "a call that the test fails",
+                error: std::io::Error::other("the store was told to"),
+            }),
         }
     }
 }
@@ -919,12 +921,12 @@ fn a_refusal_of_the_store_at_any_call_ends_the_builder() {
             Err(error) => {
                 refused += 1;
                 assert!(
-                    matches!(error, MakeError::Store(StoreError::Refused(_))),
+                    matches!(error, MakeError::Store(StoreError::Io { .. })),
                     "{error}"
                 );
                 assert_eq!(
                     error.to_string(),
-                    "the page store refused: refused: the store was told to"
+                    "the page store: a call that the test fails: the store was told to"
                 );
             }
         }

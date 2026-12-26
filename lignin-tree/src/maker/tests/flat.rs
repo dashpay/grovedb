@@ -5,11 +5,12 @@ use lignin_format::v2::{
     long, Generation, Image, PageKind, PageNumber, Place,
 };
 
+use lignin_store::v2::{Error as StoreError, Load, Pages, Places};
+
 use super::model::Rng;
 use crate::maker::{
     check::{CheckError, Walk},
     mem::MemStore,
-    seam::{Load, Pages, Places, StoreError},
     FlatBulk, FlatCounts, MakeError,
 };
 
@@ -307,9 +308,11 @@ fn a_refusal_of_the_store_at_any_call_ends_the_builder() {
             matches!(error, MakeError::Store(StoreError::NoPlace)),
             "{error}"
         );
-        assert_eq!(
-            error.to_string(),
-            "the page store refused: no place is left"
+        assert!(
+            error
+                .to_string()
+                .starts_with("the page store: no place is left"),
+            "{error}"
         );
     }
 }
