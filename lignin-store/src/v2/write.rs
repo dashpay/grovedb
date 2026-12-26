@@ -46,6 +46,13 @@
 //!   are, and the journal's file behind it stays. Once it is, the journal
 //!   goes on in a file of its own, and the files of the log whose every
 //!   commit a record covers are named no more.
+//! - **W11. The log is cut up to what a durable record covers**
+//!   ([`Store::cut_log`]): the log turns to another file once the one
+//!   that takes groups holds [`Options::log_file_bytes`](super::Options),
+//!   and a file of it is named no more, and then removed, only when a
+//!   record of a write-back that is durable covers every commit in it.
+//!   The file before a turn is durable at its whole length before a
+//!   manifest names it closed.
 //! - **F1. The last page number of every directory range is the store's
 //!   own.** A directory page of the table stands for 1,042,441 page
 //!   numbers, and the format writes none that has no page while a higher
@@ -85,7 +92,7 @@ use super::{
     image::held,
     journal::{NotRecorded, Recorded},
     ledger::SessionId,
-    log::{group_facts, NotAppended},
+    log::{group_facts, LogFile, NotAppended},
     pool::Frame,
     rules::Rule,
     seam::{Load, Places, WriteBack},
@@ -95,6 +102,9 @@ use super::{
 
 /// How many images a load writes with one call at most.
 const RUN: usize = 256;
+
+/// Why a turn or a cut of the log was not made.
+const NOT_TURNED: &str = "the log could not turn to another file yet";
 
 /// A commit that has happened.
 #[derive(Debug, Clone)]
@@ -197,55 +207,123 @@ impl Store {
     /// Turns the log to another file (W2): a manifest that names the file
     /// before closed, at the length of its groups, and the next one open.
     pub(super) fn turn_log(&self) -> Result<(), Error> {
-        let not_ready = Error::NotReady {
-            why: "the log could not turn to another file yet",
-        };
         let Ok(_turn) = self.turn.try_lock() else {
-            return Err(not_ready);
+            return Err(Error::NotReady { why: NOT_TURNED });
         };
-        let (mut next, live) = {
+        self.name_log_files(true, None)
+    }
+
+    /// Cuts the log (W11): turns it to another file once the one that
+    /// takes groups holds [`Options::log_file_bytes`](super::Options), and
+    /// has a durable manifest name no file of it whose every commit a
+    /// durable record of a write-back covers. Those files are removed.
+    /// Where there is nothing to turn and nothing to cut it makes no call
+    /// of the file layer.
+    pub fn cut_log(&self) -> Result<(), Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::NotReady { why: NOT_TURNED });
+        };
+        let covers = self.state().ledger.recorded_covers();
+        let turn = {
+            let log = self.log();
+            log.needs_turn() || log.active_len() >= self.options().log_file_bytes
+        };
+        self.name_log_files(turn, Some(covers))
+    }
+
+    /// Replaces the manifest by one that names the files of the log as
+    /// they are after a turn, where `turn` asks for one, and without
+    /// those whose every commit is at or below `cut`. The caller has the
+    /// turn.
+    fn name_log_files(&self, turn: bool, cut: Option<CommitVersion>) -> Result<(), Error> {
+        let not_ready = Error::NotReady { why: NOT_TURNED };
+        let (mut next, live, covered) = {
             let mut log = self.log();
-            let next = log.next_file()?;
-            let live = log.live(Some(&next));
-            (next, live)
+            let next = match turn {
+                true => Some(log.next_file()?),
+                false => None,
+            };
+            let live = log.live(next.as_ref());
+            let covered = cut.map_or(0, |cut| log.covered(cut, next.is_some()));
+            (next, live, covered)
+        };
+        let unmade = |store: &Self, next: Option<LogFile>| {
+            if let Some(next) = next {
+                store.log().unmade(next);
+            }
         };
         let vfs = &*self.core.vfs;
         let log_dir = self.core.dir.join(LOG_DIR);
         let named = live.and_then(|live| {
-            (vfs.sync_together(&[SyncItem::Data(next.handle()), SyncItem::Dir(&log_dir)]))
-                .map_err(io("syncing a file of the log"))?;
+            if let Some(next) = &next {
+                (vfs.sync_together(&[SyncItem::Data(next.handle()), SyncItem::Dir(&log_dir)]))
+                    .map_err(io("syncing a file of the log"))?;
+            }
             Ok(live)
         });
         let live = match named {
             Ok(live) => live,
             Err(_) => {
-                self.log().unmade(next);
+                unmade(self, next);
                 return Err(not_ready);
             }
         };
-        next.synced();
+        // The defect: every file but the one that takes groups is named
+        // no more.
+        let covered = match self.options().rules.holds(Rule::LogCut) {
+            true => covered,
+            false if cut.is_some() => live.len() - 1,
+            false => 0,
+        };
+        if next.is_none() && covered == 0 {
+            return Ok(());
+        }
+        let Some(first) = FileId::new(live[covered].number()) else {
+            unmade(self, next);
+            return Err(Error::Damaged {
+                what: "a file of the log has no id",
+            });
+        };
+        if let Some(next) = &mut next {
+            next.synced();
+        }
         let manifest = {
             let state = self.state();
-            let mut files = live;
+            let mut files = live[covered..].to_vec();
             files.extend(
                 (state.manifest.files.iter())
                     .filter(|file| file.kind() != FileKind::Log)
                     .cloned(),
             );
-            Manifest {
-                last_log: Some(next.id()),
+            let mut manifest = Manifest {
+                last_log: (next.as_ref().map(LogFile::id)).or(state.manifest.last_log),
                 files,
                 ..state.manifest.clone()
+            };
+            if covered > 0 {
+                manifest.base.log = Position {
+                    file: first,
+                    offset: FIRST_ITEM_OFFSET,
+                };
             }
+            manifest
         };
         match install_manifest(vfs, &self.core.dir, &manifest) {
             Ok(()) => {
-                self.log().turned(next);
+                let mut log = self.log();
+                if let Some(next) = next {
+                    log.turned(next);
+                }
+                log.dropped(covered);
+                drop(log);
                 self.state().manifest = manifest;
                 Ok(())
             }
             Err(Install::NotMade(_)) => {
-                self.log().unmade(next);
+                unmade(self, next);
                 Err(not_ready)
             }
             Err(Install::InDoubt(error)) => {
@@ -608,7 +686,7 @@ impl Store {
             let head = table.head();
             let (covered, logs) = {
                 let log = self.log();
-                (log.covered(head.covers), log.live(None)?)
+                (log.covered(head.covers, false), log.live(None)?)
             };
             // The defect: every file of the log but the one that takes
             // groups is named no more.

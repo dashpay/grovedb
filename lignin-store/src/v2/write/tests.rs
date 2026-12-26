@@ -2010,3 +2010,198 @@ fn a_store_goes_on_through_one_crash_after_another() {
     eprintln!("one crash after another: {crashes} of 40 sessions ended in a crash, at {most}");
     assert!(crashes >= 20 && most > MADE_AT + 20);
 }
+
+// The cut of the log.
+
+fn log_files(vfs: &SimVfs) -> Vec<u32> {
+    (manifest_of(vfs).files.iter())
+        .filter(|file| file.kind() == FileKind::Log)
+        .map(|file| file.number())
+        .collect()
+}
+
+/// Options with which every cut of the log turns it to another file.
+fn turning() -> Options {
+    Options {
+        log_file_bytes: 1,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn the_log_is_cut_up_to_what_a_durable_record_covers() {
+    // With room in the file and no file that a record covers, a cut makes
+    // no call of the file layer.
+    let vfs = sim(31);
+    let store = made(&vfs, Options::default());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let ops = vfs.stats().ops;
+    store.cut_log().expect("a cut");
+    assert_eq!(vfs.stats().ops, ops);
+    drop(store);
+
+    let vfs = sim(31);
+    let store = made(&vfs, turning());
+    let first = log_files(&vfs);
+    assert_eq!(first.len(), 1);
+    for raw in [MADE_AT + 1, MADE_AT + 2] {
+        store.commit(&group(raw, &[]), None).expect("a commit");
+    }
+    // The log turns, and the file before it is durable at its whole
+    // length: no record covers its commits, so it stays.
+    store.cut_log().expect("a cut");
+    assert_eq!(
+        store.versions(),
+        (version(MADE_AT + 2), version(MADE_AT + 2))
+    );
+    let two = log_files(&vfs);
+    assert_eq!((two.len(), two[0]), (2, first[0]));
+    assert_eq!(manifest_of(&vfs).base.log.file.get(), first[0]);
+
+    // A record covers them: the file is named no more, and is removed.
+    store
+        .commit(&group(MADE_AT + 3, &[]), None)
+        .expect("a commit");
+    let (made, _) = write_back(&store, MADE_AT + 2, &[2], 0, &[], 1).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    store.cut_log().expect("a cut");
+    let three = log_files(&vfs);
+    assert_eq!((three.len(), three[0]), (2, two[1]));
+    assert_eq!(manifest_of(&vfs).base.log.file.get(), two[1]);
+    let gone = dir().join(LOG_DIR).join(numbered_name(
+        lignin_format::FileId::new(first[0]).expect("an id"),
+        "log",
+    ));
+    assert!(vfs.open(&gone, OpenMode::Read).is_err());
+
+    // A record that is durable and not handed over covers as well: the
+    // file with the commit behind the first record goes, and the one
+    // file that is left is the one that takes groups.
+    let (pending, _) = write_back(&store, MADE_AT + 3, &[5], 0, &[], 2).expect("a write-back");
+    store.cut_log().expect("a cut");
+    assert_eq!(log_files(&vfs).len(), 1);
+    drop(pending);
+    drop(store);
+
+    let store = open(&vfs, turning()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 3));
+    let mut pages = made_pages();
+    pages.extend([(2, 1), (5, 2)]);
+    assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+}
+
+#[test]
+fn a_file_of_the_log_that_no_record_covers_is_kept() {
+    // The store without the rule names the file no more at its first cut,
+    // with two commits in it that no record covers, and does not open
+    // again: the log begins above the commit that the pages cover.
+    for (rules, opens) in [
+        (Rules::ALL, true),
+        (Rules::ALL.without(Rule::LogCut), false),
+    ] {
+        let vfs = sim(32);
+        let options = Options { rules, ..turning() };
+        let store = made(&vfs, options);
+        for raw in [MADE_AT + 1, MADE_AT + 2] {
+            store.commit(&group(raw, &[]), None).expect("a commit");
+        }
+        store.cut_log().expect("a cut");
+        drop(store);
+        assert_eq!(log_files(&vfs).len(), if opens { 2 } else { 1 });
+        match open(&vfs, Options::default()) {
+            Ok(store) => {
+                assert!(opens);
+                assert_eq!(store.versions().0, version(MADE_AT + 2));
+            }
+            Err(Error::Damaged { what }) => {
+                assert!(!opens && what.contains("begins above"), "{what}");
+            }
+            Err(other) => panic!("{other}"),
+        }
+    }
+}
+
+/// A life of a store whose log is cut: a commit, a cut, a commit, a
+/// write-back of it that writes the page 2 again, a cut, a commit, a cut.
+fn life_with_cuts(store: &Store, reached: &mut Reached) -> Result<(), Error> {
+    (reached.durable, reached.last) = (MADE_AT, MADE_AT);
+    store.commit(&group(MADE_AT + 1, &[]), None)?;
+    reached.last = MADE_AT + 1;
+    store.cut_log()?;
+    reached.durable = MADE_AT + 1;
+    store.commit(&group(MADE_AT + 2, &[]), None)?;
+    reached.last = MADE_AT + 2;
+    let (made, _) = write_back(store, MADE_AT + 2, &[2], 0, &[], 1)?;
+    (reached.in_force, reached.durable) = (1, MADE_AT + 2);
+    made.hand_over()?;
+    store.cut_log()?;
+    store.commit(&group(MADE_AT + 3, &[]), None)?;
+    reached.last = MADE_AT + 3;
+    store.cut_log()?;
+    reached.durable = MADE_AT + 3;
+    Ok(())
+}
+
+#[test]
+fn a_crash_at_any_moment_of_cuts_of_the_log_loses_no_commit_that_was_durable() {
+    let mut met = BTreeSet::new();
+    let mut states = 0;
+    for point in 1.. {
+        let vfs = sim(33);
+        let store = made(&vfs, turning());
+        let first = store.view().epoch().get();
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+        let mut reached = Reached::default();
+        let lived = life_with_cuts(&store, &mut reached);
+        let ended = !vfs.is_powered_off();
+        drop(store);
+        for after in crash_states(&vfs) {
+            let found = (|| -> Result<(u64, u64), String> {
+                let store = open(&after, turning()).map_err(|error| format!("an open: {error}"))?;
+                let at = store.versions().0.get();
+                let records = store.view().epoch().get() - first;
+                if !(reached.durable..=reached.last).contains(&at) {
+                    return Err(format!(
+                        "at {at}, not from {} to {}",
+                        reached.durable, reached.last
+                    ));
+                }
+                if records < u64::from(reached.in_force) || records > 1 {
+                    return Err(format!("{records} write-backs"));
+                }
+                if records == 1 && at < MADE_AT + 2 {
+                    return Err(format!("a write-back of a commit above {at}"));
+                }
+                let mut pages = made_pages();
+                pages.insert(2, records as u8);
+                reads(&store, &expected(&pages))?;
+                // It goes on: a commit, a cut, and an open finds the commit.
+                (store.commit(&group(at + 1, &[]), None))
+                    .map_err(|error| format!("a commit: {error}"))?;
+                (store.cut_log()).map_err(|error| format!("a cut: {error}"))?;
+                drop(store);
+                let store = open(&after, turning()).map_err(|error| format!("an open: {error}"))?;
+                if store.versions().0.get() != at + 1 {
+                    return Err("the commit behind the crash is gone".to_string());
+                }
+                reads(&store, &expected(&pages))?;
+                Ok((records, at))
+            })()
+            .unwrap_or_else(|error| panic!("after change {point}: {error}\n{reached:?}"));
+            met.insert(found);
+            states += 1;
+        }
+        if ended {
+            lived.expect("a life with no crash");
+            // The file with the commit that no record covers, and the one
+            // that takes groups.
+            assert_eq!(log_files(&vfs).len(), 2);
+            break;
+        }
+    }
+    eprintln!("cuts of the log: {states} states settled, as (write-backs, version): {met:?}");
+    assert!(met.contains(&(0, MADE_AT)) && met.contains(&(1, MADE_AT + 3)));
+    assert!(states > 100);
+}

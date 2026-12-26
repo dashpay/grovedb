@@ -245,7 +245,19 @@ fn the_log_turns_to_another_file_and_drops_what_is_covered() {
     );
 
     // A closed file all of whose groups are covered is dropped.
-    assert_eq!((log.covered(version(2)), log.covered(version(3))), (0, 1));
+    assert_eq!(
+        (
+            log.covered(version(2), false),
+            log.covered(version(3), false)
+        ),
+        (0, 1)
+    );
+    // A turn closes the file that takes groups: it is covered with the
+    // others once a record covers its last commit.
+    let last = log.last();
+    assert_eq!(log.covered(last, false), 1);
+    assert_eq!(log.covered(last, true), 2);
+    assert_eq!(log.covered(version(3), true), 1);
     log.dropped(1);
     assert_eq!(log.first(), (file_id(2), version(3)));
     let first = (dir().join(LOG_DIR)).join(numbered_name(FileId::MIN, "log"));
@@ -553,7 +565,7 @@ fn every_state_a_crash_can_leave_of_long_sessions() {
                 }
                 _ => {
                     // What a record covers is named no more, and removed.
-                    let covered = log.covered(version(last / 2));
+                    let covered = log.covered(version(last / 2), false);
                     log.dropped(covered);
                     first = log.first().0;
                     counts[3] += covered;

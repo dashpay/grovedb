@@ -542,6 +542,15 @@ impl Ledger {
         Ok(())
     }
 
+    /// The commit that the last write-back whose record is durable
+    /// covers, handed over or not.
+    pub(crate) fn recorded_covers(&self) -> CommitVersion {
+        match &self.pending {
+            Some(pending) => pending.prepared.head.covers,
+            None => self.latest.head().covers,
+        }
+    }
+
     /// Whether a write-back was recorded and not handed over yet.
     pub(crate) fn owes_hand_over(&self) -> bool {
         self.pending.is_some()

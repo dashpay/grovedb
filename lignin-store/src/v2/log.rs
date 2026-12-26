@@ -495,12 +495,21 @@ impl Log {
         (first.id, first.after)
     }
 
+    /// The bytes of the file that takes groups.
+    pub(crate) fn active_len(&self) -> u64 {
+        self.active.len
+    }
+
     /// The closed files whose every group is of a commit up to `covered`:
-    /// a manifest need not name them any more.
-    pub(crate) fn covered(&self, covered: CommitVersion) -> usize {
-        (self.closed.iter())
+    /// a manifest need not name them any more. With `turning` the file
+    /// that takes groups counts as closed, as it is once the log has
+    /// turned.
+    pub(crate) fn covered(&self, covered: CommitVersion, turning: bool) -> usize {
+        let closed = (self.closed.iter())
             .take_while(|file| file.last <= covered)
-            .count()
+            .count();
+        let all = turning && closed == self.closed.len() && self.active.last <= covered;
+        closed + usize::from(all)
     }
 
     /// A durable manifest names the first `count` closed files no more:

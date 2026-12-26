@@ -72,6 +72,9 @@ pub struct Options {
     /// The highest index a place of a page file may have: a file that has
     /// it is followed by the next.
     pub file_places: u32,
+    /// The bytes a file of the log holds before [`Store::cut_log`] turns
+    /// the log to the next.
+    pub log_file_bytes: u64,
     /// The rules the store keeps: all of them, but in a test that takes
     /// one out.
     pub rules: Rules,
@@ -82,6 +85,7 @@ impl Default for Options {
         Self {
             pool_bytes: 256 << 20,
             file_places: Place::MAX_INDEX,
+            log_file_bytes: 1 << 20,
             rules: Rules::ALL,
         }
     }
