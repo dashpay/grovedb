@@ -16,6 +16,12 @@
 //!    that it does not fit is measured in the same way.
 //! 4. **The same grove gives the same pages,** each at the same place.
 //! 5. **The walk alone counts what a feed counts,** and makes no page.
+//! 6. **A store of pages on a disk takes the same pages:** the grove is
+//!    fed to the making of a store (`lignin_store::v2::Store::make`),
+//!    the store is opened again, and what the open reads is measured in
+//!    the same way; the store verifies itself. It has the page numbers
+//!    of the store in memory, and under each the same bytes but for the
+//!    checksum, which covers the place of the image.
 //!
 //! Three more tests hold the refusals, on small groves made here: the
 //! measurement refuses pages that are not the grove, each by its name,
@@ -25,14 +31,22 @@
 // the golden corpus is pinned to does not have (`build.rs`).
 #![cfg(grovedb_engine_seam)]
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex,
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use grovedb::{Element, GroveDb, RocksDbEngine};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
-use lignin_store::v2::{Error as StoreError, Image, Load, PageNumber, Pages, Place, Places};
+use lignin_format::{v2::PAGE_SIZE, Checksum, CommitVersion};
+use lignin_io::StdVfs;
+use lignin_store::v2::{
+    Error as StoreError, First, Image, Load, Options, PageNumber, Pages, Place, Places, Store,
+    TOP_LEVELS,
+};
 use lignin_testkit::{
     golden::{
         plan,
@@ -44,7 +58,7 @@ use lignin_testkit::{
     },
     workload::Op,
 };
-use lignin_tree::maker::{mem::MemStore, BulkParams};
+use lignin_tree::maker::{check::top, mem::MemStore, BulkParams};
 
 /// One trace of the corpus: its grove version, its name and its
 /// operations.
@@ -111,6 +125,67 @@ fn fed(
     (store, fed, measured)
 }
 
+/// Feeds what `db` has committed to the making of a store of pages in
+/// `dir`, opens the store that results, and measures what the open reads
+/// against `db`, with the top kept as a store keeps it. A second making
+/// in the directory is refused. The pages that the open reads are held
+/// to those of `memory`, the same feed's in a store in memory: the same
+/// numbers, and under each the same bytes before the checksum.
+fn stored(
+    db: &GroveDb<RocksDbEngine>,
+    version: &GroveVersion,
+    dir: &Path,
+    memory: &MemStore,
+) -> (Fed, Measured) {
+    let disk = || Arc::new(StdVfs);
+    // A small pool: many stores are open at once here.
+    let options = Options {
+        pool_bytes: 4 << 20,
+        ..Options::default()
+    };
+    let mut making = Store::make(disk(), dir, options).expect("a making");
+    let params = BulkParams {
+        fill: 90,
+        budget: usize::MAX,
+    };
+    let fed = feed(db, version, &mut making, params, 90).expect("the grove is fed");
+    let first = First {
+        covers: CommitVersion::EMPTY,
+        counter: fed.counter,
+        flat_root: fed.flat_root,
+    };
+    drop(making.finish(first).expect("the store is made"));
+    assert!(matches!(
+        Store::make(disk(), dir, options),
+        Err(StoreError::Exists)
+    ));
+    let store = Store::open(disk(), dir, options).expect("the store opens");
+    let kept = match fed.root.root {
+        Some(root) => top(&store.view(), root, TOP_LEVELS).expect("the top reads"),
+        None => Vec::new(),
+    };
+    let view = store.keep_top(&kept).expect("the top is kept");
+    let measured = measure(&view, &fed, Some((db, version))).expect("the pages are the grove");
+    assert_eq!(measured.records, fed.counts.nodes);
+    assert_eq!(measured.held_to_the_source, measured.records);
+    assert!(measured.root_hash_held);
+    assert_eq!((measured.lost, measured.unnamed_values), (0, 0));
+    let numbers: Vec<PageNumber> = view.numbers().collect();
+    assert_eq!(measured.pages.values().sum::<u64>(), numbers.len() as u64);
+    assert_eq!(numbers, memory.numbers().collect::<Vec<_>>());
+    let sealed = PAGE_SIZE - Checksum::ENCODED_LEN;
+    for number in numbers {
+        let on_disk = view.page(number).expect("a page of the store");
+        let in_memory = memory.page(number).expect("a page of the store in memory");
+        assert!(
+            on_disk[..sealed] == in_memory[..sealed],
+            "page {number} differs"
+        );
+    }
+    store.verify().expect("the store verifies");
+    (fed, measured)
+}
+
 /// Applies the trace to a grove on RocksDB and holds every feed of it.
 fn built(trace: &Trace) -> Came {
     let dir = tempfile::tempdir().expect("a directory");
@@ -139,6 +214,15 @@ fn built(trace: &Trace) -> Came {
         assert_eq!(one.0, other.0);
         assert!(one.1[..] == other.1[..], "page {number} differs");
     }
+    // Into a store of pages on a disk: the same pages, read after an
+    // open, and so the same counts, pages by kind and ways.
+    let on_disk = tempfile::tempdir().expect("a directory");
+    let (kept, read) = stored(&db, version, on_disk.path(), &store);
+    assert_eq!(kept.counts, whole.counts);
+    assert_eq!(kept.report, whole.report);
+    assert_eq!(read.pages, measured.pages);
+    assert_eq!(read.ways_of_all, measured.ways_of_all);
+    assert_eq!(read.top, measured.top);
     // The walk alone: every count of the feed.
     let walked = walk_only(&db, version).expect("the grove is walked");
     assert_eq!(walked, whole.counts);

@@ -323,6 +323,27 @@ its entry in a value page has 481, with the identity and the key of its
 node, so a page with 4,078 bytes of room holds eight and is 94.36% full;
 today's value log keeps such a value in 459 bytes.
 
+### Into a store of pages on a disk
+
+The three feeds at 90% under a budget of 2 GiB once more, with their pages
+given to the making of a store of pages in a directory on a disk
+(`lignin_store::v2::Store::make`, by the example's `--store`). The store
+was then opened again, and what is said above of a run was held through
+what that open reads: the walk, every record against RocksDB, the root
+hash. The making refused nothing, and the store verified itself.
+
+| | mainnet | testnet | two-property |
+| --- | --- | --- | --- |
+| pages of the feed | 25,480 | 175,045 | 254,134 |
+| pages of the top, by level | 1, 25 and 293 | 1, 29 and 434 | 1, 26 and 561 |
+| bytes of the directory | 104,481,010 | 717,721,862 | 1,041,993,998 |
+| of them in pages of the store's own | 114,688 | 737,280 | 1,060,864 |
+
+The pages of the feed, their fill and the ways are those of the tables
+above, to the page. The pages of the store's own are its table and its
+free map, 28, 180 and 259 pages; beside the page file the directory holds a
+manifest, a journal and a log of 242 to 270 bytes together.
+
 ## 10. Code and tests
 
 The tests are in `lignin-tree/src/maker/tests` unless a file is named.
