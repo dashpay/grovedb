@@ -239,7 +239,7 @@ impl Txn<'_> {
             && let Some((host, _)) = host
             && asks_host
         {
-            self.session().of_pages(host, || pages.entry(host))?;
+            self.session().of_pages(host, |at| pages.entry(at))?;
         }
         if hint.is_none()
             && let Some((host, host_key)) = host

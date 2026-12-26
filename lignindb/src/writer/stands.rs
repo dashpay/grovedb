@@ -36,7 +36,8 @@ use crate::txn::{HostName, Subtree, Unit};
 /// The name of a Merk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Name {
-    /// A Merk of the pages: the id that its entry there has.
+    /// A Merk of the pages: the generation that the session gives its
+    /// prefix. It is one name whichever way the Merk is first seen.
     Pages(u64),
     /// A Merk that the session made.
     Made(u64),
@@ -58,9 +59,11 @@ impl Name {
 /// What the pages hold of a subtree that is entered there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagesEntry {
-    /// The id of the Merk.
+    /// The id of the Merk in the pages' directory.
     pub id: u64,
-    /// The ids of the Merks it is below, the outermost first.
+    /// The ids there of the Merks it is below, the outermost first. The
+    /// writer takes neither for a name: it names a Merk itself, and
+    /// knows the Merks above one by the Merk that its host is in.
     pub above: Vec<u64>,
     /// The tree type, as the bytes the subtree was entered with.
     pub tree_type: Vec<u8>,
@@ -144,11 +147,17 @@ pub(super) struct Standing {
 
 impl Standing {
     /// The Merk of the pages that `entry` is, entered under `subtree`,
-    /// with the generation the session gives it.
-    pub(super) fn of_pages(subtree: Subtree, generation: Generation, entry: PagesEntry) -> Self {
+    /// with the generation the session gives it, which names it, and
+    /// below the Merks `above`: those of the Merk that its host is in.
+    pub(super) fn of_pages(
+        subtree: Subtree,
+        generation: Generation,
+        entry: PagesEntry,
+        above: Box<[Name]>,
+    ) -> Self {
         Self {
-            name: Name::Pages(entry.id),
-            above: entry.above.into_iter().map(Name::Pages).collect(),
+            name: Name::Pages(generation.get()),
+            above,
             generation,
             pages: Some(subtree),
             flat: generation,

@@ -386,18 +386,45 @@ impl Session {
 
     /// What the pages hold of the subtree under `subtree`, as the Merk
     /// it is for every transaction of the session. The pages are asked
-    /// once, through `read`.
+    /// once for a prefix, through `read`, which answers for the prefix
+    /// it is given.
+    ///
+    /// The Merk is named by the session, and the Merks it is below are
+    /// those of the Merk that its host is in, with that Merk: so the
+    /// prefix of the host is asked too, where it was not.
     pub(super) fn of_pages<E: From<WriterError>>(
         &self,
         subtree: Subtree,
-        read: impl FnOnce() -> Result<Option<PagesEntry>, E>,
+        read: impl Fn(Subtree) -> Result<Option<PagesEntry>, E>,
+    ) -> Result<Option<Arc<Standing>>, E> {
+        self.first_ask(subtree, &read)
+    }
+
+    fn first_ask<E: From<WriterError>>(
+        &self,
+        subtree: Subtree,
+        read: &dyn Fn(Subtree) -> Result<Option<PagesEntry>, E>,
     ) -> Result<Option<Arc<Standing>>, E> {
         if let Some(pages) = self.cached(subtree) {
             return Ok(pages);
         }
-        let entry = read()?;
+        let entry = read(subtree)?;
         let generation = self.generation(subtree)?;
-        let entry = entry.map(|entry| Arc::new(Standing::of_pages(subtree, generation, entry)));
+        let entry = match entry {
+            Some(entry) => {
+                let hosting = match &entry.host {
+                    Some(host) => self.first_ask(host.subtree, read)?,
+                    None => None,
+                };
+                let above = hosting.map_or_else(Box::default, |hosting| hosting.below());
+                // The directory of the pages names the same Merks above.
+                debug_assert_eq!(above.len(), entry.above.len(), "{subtree:?}: {entry:?}");
+                Some(Arc::new(Standing::of_pages(
+                    subtree, generation, entry, above,
+                )))
+            }
+            None => None,
+        };
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let known = known.get_mut(&subtree);
         Ok(known.and_then(|known| known.pages.get_or_insert(entry).clone()))
