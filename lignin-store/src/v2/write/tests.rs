@@ -10,8 +10,8 @@ use std::{
 use lignin_format::{
     header::write_record,
     v2::{
-        flat::FlatLeafBuilder, log::GroupWriter, long_page, Adopted, Counter, EntryValue, Identity,
-        LongPage, PageNumber, Place,
+        file::FileKind, flat::FlatLeafBuilder, log::GroupWriter, long_page, Adopted, Counter,
+        EntryValue, Identity, LongPage, PageNumber, Place,
     },
     CommitVersion,
 };
@@ -22,7 +22,7 @@ use lignin_io::{
 
 use crate::v2::{
     error::{Error, Refusal},
-    files::{numbered_name, LOG_DIR},
+    files::{numbered_name, read_manifest, LOG_DIR},
     make::First,
     rules::{Rule, Rules},
     seam::{Load, Pages, Places, WriteBack},
@@ -927,6 +927,211 @@ fn a_crash_at_any_moment_of_write_backs_leaves_the_state_of_the_records_that_are
         }
     }
     eprintln!("write-backs: {states} states settled, as (write-backs, version): {met:?}");
+    let records: BTreeSet<u64> = met.iter().map(|(records, _)| *records).collect();
+    assert_eq!(records.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    assert!(met.contains(&(2, MADE_AT + 3)));
+}
+
+// The base.
+
+fn manifest_of(vfs: &SimVfs) -> lignin_format::v2::manifest::Manifest {
+    (read_manifest(vfs, &dir()).expect("a manifest")).expect("a manifest")
+}
+
+fn journal_files(vfs: &SimVfs) -> Vec<u32> {
+    (manifest_of(vfs).files.iter())
+        .filter(|file| file.kind() == FileKind::Journal)
+        .map(|file| file.number())
+        .collect()
+}
+
+#[test]
+fn a_base_is_the_table_as_its_last_record_left_it() {
+    let vfs = sim(15);
+    let store = made(&vfs, Options::default());
+    let first = store.view().epoch();
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let (made, _) = write_back(&store, MADE_AT + 1, &[2, 5], 1, &[7], 1).expect("a write-back");
+    // A base waits for the hand-over of a write-back that is in force.
+    assert!(matches!(store.base(), Err(Error::NotReady { .. })));
+    made.hand_over().expect("a hand-over");
+    let (load, adopted) = loaded(&store, 2, 5);
+    (store.commit(&group(MADE_AT + 2, &adopted), Some(&load))).expect("a commit");
+    drop(load);
+    let journal_before = journal_files(&vfs);
+    store.base().expect("a base");
+    store.verify().expect("a whole store");
+
+    // The manifest names the epoch and the commit of the last record. The
+    // pages that the commit after it adopted are not in the base.
+    let manifest = manifest_of(&vfs);
+    assert_eq!(manifest.base.epoch, first.next().expect("an epoch"));
+    assert_eq!(manifest.base.covers, version(MADE_AT + 1));
+    assert_eq!(manifest.base.pages, Some(page(PAGES + 1)));
+    // The journal goes on in a file of its own, and the one before is
+    // gone.
+    let journal_after = journal_files(&vfs);
+    assert_eq!(journal_after.len(), 1);
+    assert!(journal_after[0] > journal_before[0]);
+    assert_eq!(manifest.base.journal.file.get(), journal_after[0]);
+    let mut pages = made_pages();
+    pages.remove(&7);
+    pages.extend([(2, 1), (5, 1), (PAGES + 1, 1)]);
+    pages.extend(adopted.iter().map(|adopted| (adopted.page.get(), 5)));
+    assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+    store.sync_log().expect("a sync");
+    drop(store);
+
+    // An open reads the base and no record, and the group brings the
+    // adopted pages.
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(store.view().epoch(), first.next().expect("an epoch"));
+    assert_eq!(store.versions().0, version(MADE_AT + 2));
+    assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+    // Write-backs and bases go on, and the places of the bases before
+    // are used again.
+    for round in 0..4 {
+        let covers = MADE_AT + 2;
+        let (made, _) =
+            write_back(&store, covers, &[3, 4], 0, &[], 10 + round).expect("a write-back");
+        made.hand_over().expect("a hand-over");
+        store.base().expect("a base");
+        pages.extend([(3, 10 + round), (4, 10 + round)]);
+    }
+    assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+    let extent = (manifest_of(&vfs).files.iter())
+        .find(|file| file.kind() == FileKind::Pages)
+        .expect("a page file")
+        .valid_len();
+    assert!(
+        extent < 60 * 4_096,
+        "five bases and their pages lie in {extent} bytes: places are used again"
+    );
+    drop(store);
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+}
+
+#[test]
+fn a_record_whose_append_failed_waits_for_the_file_that_a_base_begins() {
+    let vfs = sim(16);
+    let store = made(&vfs, Options::default());
+    vfs.add_rule(
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false),
+    );
+    assert!(matches!(
+        write_back(&store, MADE_AT, &[2], 0, &[], 1),
+        Err(Error::Io { .. })
+    ));
+    // The write-back was not made, and the session goes on.
+    assert_eq!(store.ended(), None);
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+    // The journal takes no record in the file whose append failed.
+    assert!(matches!(
+        write_back(&store, MADE_AT, &[2], 0, &[], 1),
+        Err(Error::NotReady { .. })
+    ));
+    store.base().expect("a base");
+    let (made, _) = write_back(&store, MADE_AT, &[2], 0, &[], 1).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    let mut after = made_pages();
+    after.insert(2, 1);
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+    drop(store);
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+}
+
+#[test]
+fn a_base_that_was_not_installed_leaves_the_one_before_in_force() {
+    for op in [OpKind::Write, OpKind::Rename, OpKind::SyncAll] {
+        let vfs = sim(17);
+        let store = made(&vfs, Options::default());
+        let (made, _) = write_back(&store, MADE_AT, &[2], 0, &[], 1).expect("a write-back");
+        made.hand_over().expect("a hand-over");
+        let before = manifest_of(&vfs);
+        vfs.add_rule(FaultRule::new(Fault::Eio).on(op).times(1));
+        let refused = store.base();
+        assert!(
+            matches!(refused, Err(Error::Io { .. })),
+            "{op:?}: {refused:?}"
+        );
+        assert_eq!(manifest_of(&vfs), before, "{op:?}");
+        let mut after = made_pages();
+        after.insert(2, 1);
+        assert_eq!(reads(&store, &expected(&after)), Ok(()), "{op:?}");
+        if store.ended().is_none() {
+            // The session goes on, and the base is made at the next turn.
+            store.base().expect("a base");
+            assert_ne!(manifest_of(&vfs), before, "{op:?}");
+            store.verify().expect("a whole store");
+        }
+        drop(store);
+        let store = open(&vfs, Options::default()).expect("the store");
+        assert_eq!(reads(&store, &expected(&after)), Ok(()), "{op:?}");
+    }
+}
+
+fn life_with_bases(store: &Store, reached: &mut Reached) -> Result<(), Error> {
+    (reached.durable, reached.last) = (MADE_AT, MADE_AT);
+    store.commit(&group(MADE_AT + 1, &[]), None)?;
+    reached.last = MADE_AT + 1;
+    let (first, _) = write_back(store, MADE_AT + 1, &[2, 5], 1, &[7], 1)?;
+    (reached.in_force, reached.durable) = (1, MADE_AT + 1);
+    first.hand_over()?;
+    store.base()?;
+    let mut load = store.load()?;
+    let adopted = fill_or(&mut load, 2, 5)?;
+    reached.adopted = adopted.iter().map(|adopted| adopted.page.get()).collect();
+    let load = load.finish()?;
+    store.commit(&group(MADE_AT + 2, &adopted), Some(&load))?;
+    reached.last = MADE_AT + 2;
+    let (second, _) = write_back(
+        store,
+        MADE_AT + 2,
+        &[reached.adopted[0], PAGES + 1],
+        0,
+        &[],
+        2,
+    )?;
+    (reached.in_force, reached.durable) = (2, MADE_AT + 2);
+    second.hand_over()?;
+    store.base()?;
+    store.commit(&group(MADE_AT + 3, &[]), None)?;
+    reached.last = MADE_AT + 3;
+    Ok(())
+}
+
+#[test]
+fn a_crash_at_any_moment_of_bases_leaves_the_state_of_the_records_that_are_durable() {
+    let mut met = BTreeSet::new();
+    let mut states = 0;
+    for point in 1.. {
+        let vfs = sim(18);
+        let store = made(&vfs, Options::default());
+        let first = store.view().epoch().get();
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+        let mut reached = Reached::default();
+        let lived = life_with_bases(&store, &mut reached);
+        let ended = !vfs.is_powered_off();
+        drop(store);
+        for after in crash_states(&vfs) {
+            let found = settle_life(&after, &reached, first)
+                .unwrap_or_else(|error| panic!("after change {point}: {error}\n{reached:?}"));
+            met.insert(found);
+            states += 1;
+        }
+        if ended {
+            lived.expect("a life with no crash");
+            break;
+        }
+    }
+    eprintln!("bases: {states} states settled, as (write-backs, version): {met:?}");
     let records: BTreeSet<u64> = met.iter().map(|(records, _)| *records).collect();
     assert_eq!(records.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
     assert!(met.contains(&(2, MADE_AT + 3)));

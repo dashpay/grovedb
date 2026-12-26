@@ -36,6 +36,16 @@
 //!   ([`Made::hand_over`]): the newest state of the table has its pages
 //!   with those that commits adopted since, and a place it replaced is
 //!   free once no view that is held names it.
+//! - **W10. A base is the table as its last record left it,** without
+//!   the pages that commits adopted since, whose groups bring them
+//!   ([`Store::base`]). Its free map is made from what that table and the
+//!   base's own pages name, and from nothing else that the running store
+//!   holds. Its pages are durable before the manifest names them, and the
+//!   manifest is replaced whole. Until that manifest is durable the base
+//!   before is in force and loses nothing: its pages stay where they
+//!   are, and the journal's file behind it stays. Once it is, the journal
+//!   goes on in a file of its own, and the files of the log whose every
+//!   commit a record covers are named no more.
 //! - **W5. A sync that failed ends the session for every write.** After a
 //!   sync of the log or of a page file that failed, the store takes no
 //!   commit, no load and no write-back, and says why; reads go on.
@@ -49,23 +59,25 @@ use std::{cell::Cell, collections::BTreeSet, sync::Arc};
 use lignin_format::{
     v2::{
         file::FileKind,
-        manifest::{FileState, LiveFile, Manifest},
-        Image, PageKind, PageNumber, Place, PAGE_SIZE,
+        log::FIRST_ITEM_OFFSET,
+        manifest::{Base, FileState, LiveFile, Manifest, Position},
+        Counter, Image, PageKind, PageNumber, Place, PAGE_SIZE,
     },
-    CommitVersion,
+    CommitVersion, FileId,
 };
 use lignin_io::SyncItem;
 
 use super::{
+    base::extents_of,
     error::{Error, Refusal},
-    files::{install_manifest, io, Install, LOG_DIR, PAGES_DIR},
+    files::{install_manifest, io, Install, JOURNAL_DIR, LOG_DIR, PAGES_DIR},
     image::held,
     journal::{NotRecorded, Recorded},
     ledger::SessionId,
     log::{group_facts, NotAppended},
     pool::Frame,
     seam::{Load, Places, WriteBack},
-    store::{Store, View},
+    store::{State, Store, View},
 };
 
 /// How many images a load writes with one call at most.
@@ -93,6 +105,12 @@ impl Store {
     pub fn versions(&self) -> (CommitVersion, CommitVersion) {
         let log = self.log();
         (log.last(), log.durable())
+    }
+
+    /// The identity counter of the last commit: none that it or a commit
+    /// before it gave out is given out again.
+    pub fn counter(&self) -> Counter {
+        self.log().counter()
     }
 
     /// Ends the session for every write (W5).
@@ -495,6 +513,165 @@ impl Store {
             store: self,
             session: Some(session),
         })
+    }
+}
+
+impl Store {
+    /// Writes a base (W10): the table as the last record left it, as
+    /// pages, with its free map, and a manifest that names it. The
+    /// journal goes on in a file of its own behind it, and the files of
+    /// the log whose every commit a record covers are named no more.
+    pub fn base(&self) -> Result<(), Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::NotReady {
+                why: "the manifest is being replaced, or a write-back is under way",
+            });
+        };
+        let (table, lies, pages, before) = {
+            let mut state = self.state();
+            if state.ledger.owes_hand_over() {
+                return Err(Error::NotReady {
+                    why: "a write-back waits for its hand-over",
+                });
+            }
+            let State {
+                ledger,
+                base_table,
+                lies,
+                ..
+            } = &mut *state;
+            let table = ledger.recorded_table();
+            let (laid, pages) = ledger.lay_out_base(&table, (base_table, lies))?;
+            (table, laid, pages, lies.clone())
+        };
+        // What goes wrong before the manifest is replaced leaves the base
+        // before in force: the places of the new one are free again.
+        let not_made = |store: &Self, error: Error| {
+            let _ = store.state().ledger.base_replaced(&before, &lies);
+            error
+        };
+        let vfs = &*self.core.vfs;
+        let mut files = BTreeSet::new();
+        for page in &pages {
+            self.core.pool.forget(page.place);
+            let written = (self.core.own(page.place.file())).and_then(|file| {
+                (file.write(page.place, &page.image)).map_err(io("writing a base"))
+            });
+            if let Err(error) = written {
+                return Err(not_made(self, error));
+            }
+            files.insert(page.place.file());
+        }
+        if let Err(error) = self.name_page_files(&files, true) {
+            return Err(not_made(self, error));
+        }
+        for file in &files {
+            let synced = self.core.own(*file).and_then(|file| {
+                file.sync().map_err(|error| {
+                    self.end("a sync of a page file failed");
+                    io("syncing a page file")(error)
+                })
+            });
+            if let Err(error) = synced {
+                return Err(not_made(self, error));
+            }
+        }
+        // The file the journal goes on in, durable with its name before
+        // the manifest names it.
+        let next = match self.journal().next_file() {
+            Ok(next) => next,
+            Err(error) => return Err(not_made(self, error)),
+        };
+        let journal_dir = self.core.dir.join(JOURNAL_DIR);
+        let named = (vfs
+            .sync_together(&[SyncItem::Data(next.handle()), SyncItem::Dir(&journal_dir)]))
+        .map_err(io("syncing a file of the journal"));
+        let manifest = named.and_then(|()| {
+            let head = table.head();
+            let (covered, logs) = {
+                let log = self.log();
+                (log.covered(head.covers), log.live(None)?)
+            };
+            let logs = &logs[covered..];
+            let state = self.state();
+            let owners: Vec<(u8, bool)> = (state.manifest.files.iter())
+                .filter(|file| file.kind() == FileKind::Pages)
+                .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
+                .collect();
+            let extents = extents_of(&table, &lies, &owners, self.core.file_places())?;
+            let mut live = logs.to_vec();
+            for file in (state.manifest.files.iter()).filter(|file| file.kind() == FileKind::Pages)
+            {
+                let extent = (extents.iter())
+                    .find(|(number, _)| u32::from(*number) == file.number())
+                    .map_or(0, |(_, extent)| *extent);
+                let len = (u64::from(extent) + 1) * PAGE_SIZE as u64;
+                live.push(
+                    LiveFile::new(FileKind::Pages, file.state(), file.number(), len)
+                        .map_err(Error::File)?,
+                );
+            }
+            live.push(next.live()?);
+            let first = logs.first().ok_or(Error::Damaged {
+                what: "the log has no file",
+            })?;
+            let manifest = Manifest {
+                last_journal: Some(next.id()),
+                base: Base {
+                    epoch: head.epoch,
+                    covers: head.covers,
+                    counter: head.counter,
+                    flat_root: head.flat_root,
+                    pages: table.highest(),
+                    log: Position {
+                        file: FileId::new(first.number()).ok_or(Error::Damaged {
+                            what: "a file of the log has no id",
+                        })?,
+                        offset: FIRST_ITEM_OFFSET,
+                    },
+                    journal: next.position(),
+                    directory: lies.directory.clone(),
+                    free_map: lies.free_map.clone(),
+                    moved: table.moved_nodes().to_vec(),
+                },
+                files: live,
+                ..state.manifest.clone()
+            };
+            Ok((manifest, covered))
+        });
+        let (manifest, covered) = match manifest {
+            Ok(made) => made,
+            Err(error) => {
+                self.journal().not_begun(next);
+                return Err(not_made(self, error));
+            }
+        };
+        match install_manifest(vfs, &self.core.dir, &manifest) {
+            Ok(()) => {}
+            Err(Install::NotMade(error)) => {
+                self.journal().not_begun(next);
+                return Err(not_made(self, error));
+            }
+            // Either base may be in force: the pages of both stay, and so
+            // do the journal's files of both.
+            Err(Install::InDoubt(error)) => {
+                self.end("a replacement of the manifest is in doubt");
+                return Err(error);
+            }
+        }
+        // The base is in force. What only the base before named is free,
+        // the journal goes on behind it, and the log is cut.
+        self.journal().began(next);
+        self.log().dropped(covered);
+        let mut state = self.state();
+        state.ledger.base_replaced(&lies, &before)?;
+        state.manifest = manifest;
+        state.lies = lies;
+        state.base_table = Arc::new(table);
+        Ok(())
     }
 }
 

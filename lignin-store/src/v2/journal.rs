@@ -211,22 +211,26 @@ impl Journal {
     }
 
     /// The file that takes records.
+    #[cfg(test)]
     pub(crate) fn active(&self) -> &JournalFile {
         &self.active
     }
 
     /// The highest id a file of the journal was given.
+    #[cfg(test)]
     pub(crate) fn last_id(&self) -> FileId {
         self.last_id
     }
 
     /// Why the journal takes nothing more in this session, if it does not.
+    #[cfg(test)]
     pub(crate) fn ended(&self) -> Option<&'static str> {
         self.ended
     }
 
     /// Whether a base has to begin another file before the journal takes
     /// a record.
+    #[cfg(test)]
     pub(crate) fn needs_file(&self) -> bool {
         self.needs_file
     }

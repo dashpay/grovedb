@@ -123,6 +123,7 @@ pub(crate) struct LogFile {
     synced: u64,
     /// The version of the last group before the file, and of the last in
     /// it.
+    #[cfg(test)]
     after: CommitVersion,
     last: CommitVersion,
 }
@@ -157,6 +158,7 @@ impl LogFile {
             file: Arc::from(file),
             len: bytes.len() as u64,
             synced: 0,
+            #[cfg(test)]
             after: start.after,
             last,
         })
@@ -276,6 +278,7 @@ impl Log {
     }
 
     /// The highest id a file of the log was given.
+    #[cfg(test)]
     pub(crate) fn last_id(&self) -> FileId {
         self.last_id
     }
@@ -486,6 +489,7 @@ impl Log {
 
     /// The oldest file of the log, with the version of the last group
     /// before it: where an open begins to read.
+    #[cfg(test)]
     pub(crate) fn first(&self) -> (FileId, CommitVersion) {
         let first = self.closed.first().unwrap_or(&self.active);
         (first.id, first.after)

@@ -285,6 +285,7 @@ impl Pool {
 
     /// Says that the frame of `place` need not stay: the hand takes it the
     /// next time it comes by, unless it is asked for before.
+    #[cfg(test)]
     pub(crate) fn retire(&self, place: Place) {
         let key = key(place);
         if let Some(entry) = read(self.shard(key)).frames.get(&key) {

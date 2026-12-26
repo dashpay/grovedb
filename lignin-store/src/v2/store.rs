@@ -58,7 +58,7 @@ use super::{
     log::{Log, LogFile},
     make::Making,
     pool::{Frame, Pin, Pool, PoolStats, Top},
-    recover::recover,
+    recover::{recover, PageFiles},
     rules::Rules,
     seam::Pages,
     table::Table,
@@ -133,6 +133,11 @@ pub(super) struct Core {
 }
 
 impl Core {
+    /// The highest index a place of a page file may have.
+    pub(super) fn file_places(&self) -> u32 {
+        self.options.file_places
+    }
+
     /// The page file `file` of the store's own, which is made if the store
     /// does not have it yet. Neither a new file nor its name is durable.
     pub(super) fn own(&self, file: u8) -> Result<&Own, Error> {
@@ -448,16 +453,12 @@ impl Store {
             _lock: lock,
         });
         let vfs = &*core.vfs;
-        let recovered = recover(
-            vfs,
-            dir,
-            &manifest,
-            &*core,
-            &owners,
-            &extents,
-            options.file_places,
-            options.rules,
-        )?;
+        let pages = PageFiles {
+            files: &owners,
+            extents: &extents,
+            limit: options.file_places,
+        };
+        let recovered = recover(vfs, dir, &manifest, &*core, pages, options.rules)?;
         // Everything has read (RC5). What an open that did not end left
         // is removed, and this session makes the files it appends to
         // (L2, JL2): the groups of the commits above the covered one and

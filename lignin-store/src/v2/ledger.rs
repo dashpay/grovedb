@@ -28,6 +28,7 @@ use lignin_format::{
 };
 
 use super::{
+    base::{lay_out, Lies, OwnPage},
     error::{Error, Refusal},
     rules::{Rule, Rules},
     seam::WriteBack,
@@ -160,11 +161,13 @@ impl Ledger {
     }
 
     /// The account of the places.
+    #[cfg(test)]
     pub(crate) fn space(&self) -> &Space {
         &self.space
     }
 
     /// The pages that commits above the covered one adopted.
+    #[cfg(test)]
     pub(crate) fn adopted(&self) -> &[(CommitVersion, Adopted)] {
         &self.adopted
     }
@@ -523,8 +526,44 @@ impl Ledger {
         Ok(())
     }
 
+    /// The table as the last record left it: the newest state without the
+    /// pages that commits adopted since, whose groups bring them. It is
+    /// a state of its own, which nothing holds.
+    pub(crate) fn recorded_table(&self) -> Table {
+        let mut edit = Edit::of(&self.latest);
+        for (_, adopted) in &self.adopted {
+            edit.set(adopted.page, None);
+        }
+        edit.finish(self.latest.head(), self.latest.moved_list(), u64::MAX)
+    }
+
+    /// Lays the base of `table` out in the places of the store: its new
+    /// pages are taken from here on. `shared` is the base in force.
+    pub(crate) fn lay_out_base(
+        &mut self,
+        table: &Table,
+        shared: (&Table, &Lies),
+    ) -> Result<(Lies, Vec<OwnPage>), Error> {
+        lay_out(table, &mut self.space, Some(shared))
+    }
+
+    /// A base took the place of another: the pages of `gone` that `stays`
+    /// does not share are free. With the new base and the one before, the
+    /// base is in force; the other way round, it was not made.
+    pub(crate) fn base_replaced(&mut self, stays: &Lies, gone: &Lies) -> Result<(), Error> {
+        let kept: BTreeSet<Place> = stays.places().collect();
+        for place in gone.places().filter(|place| !kept.contains(place)) {
+            misplaced(
+                self.space
+                    .change(place, PlaceState::Taken, PlaceState::Free),
+            )?;
+        }
+        Ok(())
+    }
+
     /// How many places are held because a held state of the table still
     /// names them.
+    #[cfg(test)]
     pub(crate) fn blocked(&self) -> usize {
         self.blocked.values().map(Vec::len).sum()
     }

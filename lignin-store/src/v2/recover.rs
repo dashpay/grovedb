@@ -126,21 +126,33 @@ pub(crate) fn apply(table: &Table, record: &Recorded, order: u64) -> Result<Tabl
     Ok(edit.finish(head, Arc::from(record.moved.as_slice()), order))
 }
 
+/// The page files of a store, as its manifest names them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PageFiles<'a> {
+    /// The files by their numbers, with whether they are the store's own.
+    pub(crate) files: &'a [(u8, bool)],
+    /// The last place of each file of its own that the manifest says is
+    /// written.
+    pub(crate) extents: &'a [(u8, u32)],
+    /// The highest index a place may have.
+    pub(crate) limit: u32,
+}
+
 /// Reads the store at `dir` that `manifest` names (RC1, RC5): its base
-/// through `read`, its journal and its log. `files` are its page files
-/// with whether they are its own, `extents` the last place of each of its
-/// own that the manifest says is written, and `limit` the highest index of
-/// a place.
+/// through `read`, its journal and its log.
 pub(crate) fn recover(
     vfs: &dyn Vfs,
     dir: &Path,
     manifest: &Manifest,
     read: &dyn ReadPlace,
-    files: &[(u8, bool)],
-    extents: &[(u8, u32)],
-    limit: u32,
+    pages: PageFiles<'_>,
     rules: Rules,
 ) -> Result<Recovered, Error> {
+    let PageFiles {
+        files,
+        extents,
+        limit,
+    } = pages;
     let base = &manifest.base;
     let (base_table, lies) = read_table(base, read, Arc::default())?;
     // The base is what its table and its own pages say, and its free map
