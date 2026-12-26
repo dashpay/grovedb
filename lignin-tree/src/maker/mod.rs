@@ -7,6 +7,9 @@
 //! - [`Bulk`] builds the pages of Merks whose every node is at hand
 //!   before the first page is written: a load, a migration, a restore.
 //! - [`FlatBulk`] builds a flat tree from all its rows.
+//! - [`lay_out`] makes of the pages of an epoch and the changes of a
+//!   group of commits ([`group::Group`]) the pages of the next epoch:
+//!   each page that changes, once.
 //! - [`check`] walks the pages of one state of the table and holds them
 //!   to what a reader relies on, and names the pages of the top of the
 //!   spine.
