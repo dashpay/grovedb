@@ -281,6 +281,48 @@ So the default budget costs mainnet's state nothing and testnet's 0.004 of a
 page, and it costs the two-property state 0.42 of a page on a way in the
 mean.
 
+### The reference load beside today's loader
+
+The grove of the reference workload as GroveDB builds it on RocksDB, before
+any aging: a million documents in 2,020,007 nodes of 20,007 Merks, with
+1,000,001 values outside their records. It was given to today's bulk loader
+(`lignin_tree::bulk::Loader`, by `lignin-testkit`'s test
+`the_reference_workload_loads_within_the_time_and_fill`, into pages of
+32 KiB) and to the bulk builder (by the example `v2_bulk`), on one virtual
+machine, Linux on x86-64. The directory of the grove on RocksDB had 1,022.7
+to 1,024.1 MB over the runs, each of which opens it.
+
+| | today's loader | the bulk builder at 90% | at 100% |
+| --- | --- | --- | --- |
+| pages of nodes; their fill | 12,525; 95.69% | 86,063; 88.08% | 77,285; 98.09% |
+| pages of values | a value log | 125,000 and one shared | 125,000 and one shared |
+| bytes | 771.3 MB: 312.3 of segments, 459.0 of value log | 864.5 MB | 828.6 MB |
+| a way, mean and longest | | 5.228 and 10 | 5.095 and 10 |
+| instructions of the load, in 10⁹, of two turns | 42.96 and 42.94 | 12.45 and 12.46 | 12.34 and 12.35 |
+
+The builder's columns are in one piece, under a budget of 2 GiB: it held
+653.4 MiB at most by its account. Under the default budget it laid out early
+once, held 448.0 MiB at most, made 86,132 spine pages and 125,001 value
+pages, and took 13.46 × 10⁹ instructions in each of two turns. Its bytes
+are those of its pages; the page store's table, manifest and journal are
+not in them.
+
+The instructions are those of user space of the whole process
+(`perf stat -e instructions:u`), each as the difference of two runs on the
+same grove: for today's loader a run that reads the grove and loads it less
+a run that only reads it, for the builder a feed less the feeder's walk
+alone (`lignin_testkit::maker::feed::walk_only`). The second turn of a run
+gave the count of its first within 0.03%. The two differences are not of
+the same work: today's loader made 5,060,021 hashes and wrote and synced
+its files, and the builder was given every hash and wrote its pages to a
+store in memory.
+
+Of the 57.2 MB that the builder at 100% has above today's loader, 53.0 MB
+are value pages. A value of this workload has 441 bytes and its entry in a
+value page 481, with the identity and the key of its node, so a page with
+4,078 bytes of room holds eight and is 94.36% full; today's value log keeps
+a value in 459 bytes.
+
 ## 10. Code and tests
 
 The tests are in `lignin-tree/src/maker/tests` unless a file is named.
@@ -313,6 +355,6 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M34 | `check::Walk::flat` | `a_walk_refuses_a_tree_whose_pages_are_not_in_their_order_or_at_their_level` |
 | M35 | `check::Walk::{lost, unnamed_values}` | `a_page_that_nothing_names_is_lost`, `a_node_with_two_values_and_a_value_that_nothing_names_are_found` |
 | M36 | `check::top` | `the_top_of_the_spine_is_the_pages_from_the_root_level_by_level`, `the_top_names_the_pages_of_the_roots_that_records_host`, `the_walk_of_the_top_refuses_what_is_no_spine` |
-| The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them` (`lignin-testkit/tests/v2_bulk.rs`) |
+| The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it` (`lignin-testkit/tests/v2_bulk.rs`) |
 
 M22 and M26 state what the builder does not do; no test holds them.

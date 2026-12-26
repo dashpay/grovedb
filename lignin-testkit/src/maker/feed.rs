@@ -757,8 +757,10 @@ pub fn feed<L: Load>(
 /// builder. Each Merk is begun and ended with the bulk builder as one
 /// with no node, and no page is made.
 ///
-/// A feed's cost less this walk's is the cost of the feed's builders
-/// with their writes to the store.
+/// A feed's cost less this walk's is the cost of what the builders do
+/// with the nodes and the rows, their writes to the store with it, and
+/// of putting together what a node is given with. The calls that begin,
+/// end and place a Merk and that finish a builder are in both.
 pub fn walk_only(
     db: &GroveDb<RocksDbEngine>,
     grove_version: &GroveVersion,

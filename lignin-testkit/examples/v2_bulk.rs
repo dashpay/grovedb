@@ -20,7 +20,9 @@
 //! With `--only-walk` the grove is walked as a feed walks it and nothing
 //! is given to a builder (`lignin_testkit::maker::feed::walk_only`): the
 //! instructions of a run with `--no-check` less those of this run are
-//! the builders' with their writes to the store in memory.
+//! those of what the builders do with the nodes and the rows, their
+//! writes to the store in memory with it, and of putting together what a
+//! node is given with.
 
 use std::{path::PathBuf, time::Instant};
 
