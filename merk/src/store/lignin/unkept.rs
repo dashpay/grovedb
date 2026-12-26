@@ -171,6 +171,10 @@ impl Base for Pages<'_, '_> {
     fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
         let node = self.0.node(subtree.as_bytes(), key, None, false);
         let node = node.map_err(|error| error.to_string())?;
+        // A flat record under the key is no node. Under a tree that
+        // keeps flat records a key holds one record, and the writer
+        // reads the flat one as a flat record ([`Self::record`]).
+        let node = node.filter(|node| node.record.is_none());
         node.map(|node| record_of(key, &node)).transpose()
     }
 

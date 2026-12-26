@@ -1538,3 +1538,80 @@ fn a_transaction_that_reads_one_version_reads_it_whatever_is_committed_after() {
     assert_eq!(read(&reading), first);
     assert_eq!(session.begin().version(), 2);
 }
+
+/// The Merk under a tree that keeps flat records is that of the keyed
+/// children of the tree. Its handle is opened with no root, whatever
+/// the Merk holds, puts one node and states it as the root: the node
+/// that was the root is left where the tree does not reach it, and a
+/// second put of a key would make a second node under the key. A
+/// change set into such a Merk is not taken as tight, whatever its
+/// batch is told: its node is found by its key, so a key keeps one
+/// node, and a read by key that had a place of the key reads the node
+/// that was put last, also once a rewind took a put back. With the rule
+/// planted out the second put of a key makes a second node, and the
+/// read by key follows its place to the first.
+#[test]
+fn a_change_set_under_a_tree_that_keeps_flat_records_is_not_taken_as_tight() {
+    // One node that its handle made and states as the root, in a batch
+    // that is told tight.
+    fn alone(txn: &Txn<'_>, pages: &Pages, key: &'static [u8], value: &'static [u8]) {
+        let nodes = [put(key, &[3; 32], ValuePut::Value(value), None)];
+        let merk = MerkWrite {
+            subtree: X,
+            nodes: &nodes,
+            removed: &[],
+            root: RootPut::Set(Some(key)),
+            anchored: false,
+            whole: false,
+        };
+        let batch = Batch {
+            merks: &[merk],
+            ..Batch::default()
+        };
+        let staged = Staged {
+            made: &|_, _| true,
+            ..Staged::at(txn.stamp())
+        };
+        txn.apply(&batch, &staged, pages).expect("the node is put");
+    }
+    // The value that a read by key finds, with no place and no host
+    // given.
+    fn by_key(txn: &Txn<'_>, pages: &Pages, key: &[u8]) -> Option<Vec<u8>> {
+        match txn.read(&Asked(pages), X, None, key, None, false) {
+            Ok((_, super::Read::Entry(_, record))) => match &record.value {
+                Value::Bytes(bytes) => Some(bytes.to_vec()),
+                _ => panic!("a made node states its value"),
+            },
+            Ok((_, super::Read::None)) => None,
+            other => panic!("a read by key: {}", other.is_ok()),
+        }
+    }
+    // What the reads by key find: of `a` after its second put, and of
+    // `ac` after a rewind and its second put.
+    let history = |fault: Option<Fault>| {
+        let session = Session::over(2).unwrap().with_flat_kinds(keeps_flat);
+        let pages = Pages::default();
+        let txn = session.begin();
+        plant(fault);
+        alone(&txn, &pages, b"a", b"one");
+        alone(&txn, &pages, b"ac", b"two");
+        assert_eq!(by_key(&txn, &pages, b"a"), Some(b"one".to_vec()));
+        assert_eq!(by_key(&txn, &pages, b"ac"), Some(b"two".to_vec()));
+        txn.set_savepoint().unwrap();
+        alone(&txn, &pages, b"b", b"three");
+        alone(&txn, &pages, b"a", b"four");
+        let a = by_key(&txn, &pages, b"a");
+        txn.rollback_to_savepoint().unwrap();
+        assert_eq!(by_key(&txn, &pages, b"a"), Some(b"one".to_vec()));
+        assert_eq!(by_key(&txn, &pages, b"ac"), Some(b"two".to_vec()));
+        alone(&txn, &pages, b"c", b"five");
+        alone(&txn, &pages, b"ac", b"six");
+        let ac = by_key(&txn, &pages, b"ac");
+        plant(None);
+        (a, ac)
+    };
+    let (four, six) = (Some(b"four".to_vec()), Some(b"six".to_vec()));
+    assert_eq!(history(None), (four, six));
+    let (one, two) = (Some(b"one".to_vec()), Some(b"two".to_vec()));
+    assert_eq!(history(Some(Fault::TightUnderFlatRecords)), (one, two));
+}

@@ -123,6 +123,10 @@ pub(super) enum Fault {
     /// leaves the flat record under that key. The model writes no flat
     /// record into the data column: the tests of the kinds plant it.
     NodeLeavesFlatRecord,
+    /// A change set into the Merk under a tree that keeps flat records
+    /// is taken as tight where its batch is told so. The model enters
+    /// no such tree: the tests of the kinds plant it.
+    TightUnderFlatRecords,
     /// The namespaces of the pages are not asked: a subtree that no
     /// host's record answers for is found only where a host's record
     /// answers for it, which is nowhere.

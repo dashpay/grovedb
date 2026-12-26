@@ -5179,9 +5179,8 @@ impl<'s> Txn<'s> {
         let counts = self.session.counts();
         // Under a tree that keeps flat records a key holds one record:
         // a node that is put takes the flat record under its key.
-        let takes_flat = !merk.nodes.is_empty()
-            && !planted(Fault::NodeLeavesFlatRecord)
-            && self.keeps_flat(state, base, subtree)?;
+        let under_flat = !merk.nodes.is_empty() && self.keeps_flat(state, base, subtree)?;
+        let takes_flat = under_flat && !planted(Fault::NodeLeavesFlatRecord);
         // A batch that took a subtree out is applied as its handles
         // read into the Merks that stand as they stood before its
         // subtrees were applied, and into no other: a Merk that it
@@ -5209,6 +5208,25 @@ impl<'s> Txn<'s> {
                     ..*told
                 };
                 &by_key
+            }
+            false => told,
+        };
+        // The Merk under a tree that keeps flat records is that of the
+        // keyed children of the tree, and the element of such a tree
+        // names no root of it: a handle of the Merk is opened with no
+        // root, whatever the Merk holds. A node that such a handle made
+        // may be under a key that has one, and the root it states is no
+        // word on the node that was the root. Its change set is not
+        // tight, whatever the batch is told: its nodes are found by
+        // their keys, and its Merk is marked.
+        let blind;
+        let told = match told.tight && under_flat && !planted(Fault::TightUnderFlatRecords) {
+            true => {
+                blind = Told {
+                    tight: false,
+                    ..*told
+                };
+                &blind
             }
             false => told,
         };
