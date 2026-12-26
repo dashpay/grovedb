@@ -1,0 +1,1172 @@
+//! The ledger's rules one by one, and the places over whole lives of
+//! write-backs, loads and held states of the table, held against an
+//! account that the test keeps by itself.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use lignin_format::{
+    v2::{long_page, Adopted, Counter, Identity, Image, PageNumber, Place},
+    CommitVersion,
+};
+
+use super::{Ledger, SessionId};
+use crate::v2::{
+    error::{Error, Refusal},
+    rules::{Rule, Rules},
+    seam::WriteBack,
+    space::{PlaceState, Space},
+    table::Table,
+};
+
+fn page(number: u32) -> PageNumber {
+    PageNumber::new(number).expect("a page number")
+}
+
+fn place(index: u32) -> Place {
+    Place::new(1, index).expect("a place")
+}
+
+fn version(raw: u64) -> CommitVersion {
+    CommitVersion::new(raw).expect("a version")
+}
+
+/// A page the store does not look into.
+fn image(page: PageNumber, at: Place) -> Image {
+    long_page(page, &page.get().to_le_bytes(), at).expect("a long page")
+}
+
+fn ledger(rules: Rules) -> Ledger {
+    let space = Space::new(Place::MAX_INDEX);
+    Ledger::new(rules, space, Table::empty(Arc::default()), Vec::new()).expect("a ledger")
+}
+
+fn refusal(result: Result<impl std::fmt::Debug, Error>) -> Refusal {
+    match result {
+        Err(Error::Refused(refusal)) => refusal,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A load of `count` pages that the commit `at` adopts.
+fn load(ledger: &mut Ledger, count: usize, at: u64) -> Vec<Adopted> {
+    let session = ledger.begin().expect("a session");
+    for _ in 0..count {
+        let number = ledger.number(session).expect("a number");
+        let place = ledger.place(session).expect("a place");
+        ledger.wrote(session, number, place).expect("a write");
+    }
+    let staged = ledger.staged(session).expect("the load");
+    ledger.adopt(session, version(at)).expect("an adoption");
+    staged
+}
+
+/// A write-back that covers `covers`, writes `rewrite` again, writes
+/// `new` new pages and gives `give_up` up. It is recorded and not handed
+/// over.
+fn write_back(
+    ledger: &mut Ledger,
+    covers: u64,
+    rewrite: &[u32],
+    new: usize,
+    give_up: &[u32],
+) -> (SessionId, WriteBack) {
+    let session = ledger.begin().expect("a session");
+    let mut value = WriteBack::new(version(covers), Counter::NONE);
+    for &number in rewrite {
+        let at = ledger.place(session).expect("a place");
+        value.image(page(number), at, image(page(number), at));
+    }
+    for _ in 0..new {
+        let number = ledger.number(session).expect("a number");
+        let at = ledger.place(session).expect("a place");
+        value.image(number, at, image(number, at));
+    }
+    for &number in give_up {
+        value.give_up(page(number));
+    }
+    (session, value)
+}
+
+fn carried_out(ledger: &mut Ledger, covers: u64, rewrite: &[u32], new: usize, give_up: &[u32]) {
+    let (session, value) = write_back(ledger, covers, rewrite, new, give_up);
+    let prepared = ledger.prepare(session, &value).expect("a write-back");
+    ledger.recorded(session, prepared).expect("a record");
+}
+
+fn state(ledger: &Ledger, index: u32) -> PlaceState {
+    ledger.space().state(place(index))
+}
+
+#[test]
+fn a_session_is_given_the_lowest_places_and_gives_back_what_it_did_not_write() {
+    let mut ledger = ledger(Rules::ALL);
+    let session = ledger.begin().expect("a session");
+    assert_eq!(ledger.number(session).expect("a number"), page(1));
+    assert_eq!(ledger.number(session).expect("a number"), page(2));
+    assert_eq!(ledger.place(session).expect("a place"), place(1));
+    assert_eq!(ledger.place(session).expect("a place"), place(2));
+    assert_eq!(
+        (state(&ledger, 1), state(&ledger, 2)),
+        (PlaceState::Held, PlaceState::Held)
+    );
+
+    // A second session is given neither a number nor a place of the first.
+    let other = ledger.begin().expect("a session");
+    assert_eq!(ledger.number(other).expect("a number"), page(3));
+    assert_eq!(ledger.place(other).expect("a place"), place(3));
+
+    ledger.drop_session(session).expect("a drop");
+    assert_eq!(
+        (state(&ledger, 1), state(&ledger, 2)),
+        (PlaceState::Free, PlaceState::Free)
+    );
+    // The second goes on above its last place, and a third begins at the
+    // lowest free one.
+    assert_eq!(ledger.place(other).expect("a place"), place(4));
+    let third = ledger.begin().expect("a session");
+    assert_eq!(ledger.place(third).expect("a place"), place(1));
+    assert_eq!(ledger.number(third).expect("a number"), page(1));
+
+    // A session that has ended is none.
+    assert!(matches!(ledger.place(session), Err(Error::NoSession)));
+    assert!(matches!(ledger.number(session), Err(Error::NoSession)));
+    assert!(matches!(ledger.staged(session), Err(Error::NoSession)));
+    assert!(matches!(
+        ledger.wrote(session, page(1), place(1)),
+        Err(Error::NoSession)
+    ));
+    assert!(matches!(
+        ledger.adopt(session, version(1)),
+        Err(Error::NoSession)
+    ));
+    ledger
+        .drop_session(session)
+        .expect("dropping it again changes nothing");
+    assert!(matches!(ledger.hand_over(), Err(Error::NoSession)));
+}
+
+#[test]
+fn what_a_load_wrote_is_held_until_a_write_back_covers_its_commit() {
+    let mut ledger = ledger(Rules::ALL);
+    let before = ledger.latest();
+    let session = ledger.begin().expect("a session");
+    let numbers: Vec<_> = (0..3)
+        .map(|_| ledger.number(session).expect("a number"))
+        .collect();
+    let places: Vec<_> = (0..4)
+        .map(|_| ledger.place(session).expect("a place"))
+        .collect();
+    // Written in another order than that of the numbers; the fourth place
+    // is not written.
+    for index in [2, 0, 1] {
+        ledger
+            .wrote(session, numbers[index], places[index])
+            .expect("a write");
+    }
+    assert_eq!(ledger.latest().len(), 0, "a staged page is in no table");
+    let staged = ledger.staged(session).expect("the load");
+    assert_eq!(staged.len(), 3);
+    assert!(staged.windows(2).all(|pair| pair[0].page < pair[1].page));
+
+    let adopted = ledger.adopt(session, version(1)).expect("an adoption");
+    assert_eq!(adopted.len(), 3);
+    assert_eq!(
+        before.len(),
+        0,
+        "the state before the adoption is as it was"
+    );
+    assert_eq!(adopted.head(), before.head(), "an adoption makes no epoch");
+    assert_eq!(adopted.place(numbers[1]), Some(places[1]));
+    assert_eq!(ledger.adopted().len(), 3);
+    for index in 1..=3 {
+        assert_eq!(state(&ledger, index), PlaceState::Held, "place {index}");
+    }
+    assert_eq!(
+        state(&ledger, 4),
+        PlaceState::Free,
+        "what the load did not write"
+    );
+
+    // A write-back that covers the commit names the pages in its record,
+    // and with the record they are taken.
+    let (session, value) = write_back(&mut ledger, 1, &[], 0, &[]);
+    let prepared = ledger.prepare(session, &value).expect("a write-back");
+    assert_eq!(prepared.adopted, staged);
+    assert!(prepared.pages.is_empty() && prepared.freed.is_empty());
+    ledger.recorded(session, prepared).expect("a record");
+    for index in 1..=3 {
+        assert_eq!(state(&ledger, index), PlaceState::Taken, "place {index}");
+    }
+    assert!(ledger.adopted().is_empty());
+    assert!(ledger.owes_hand_over());
+    let table = ledger.hand_over().expect("a hand-over");
+    assert!(!ledger.owes_hand_over());
+    assert_eq!(table.epoch().get(), 1);
+    assert_eq!(table.head().covers, version(1));
+    assert_eq!(table.len(), 3);
+}
+
+#[test]
+fn a_load_writes_what_it_was_given_once() {
+    let mut ledger = ledger(Rules::ALL);
+    let session = ledger.begin().expect("a session");
+    let other = ledger.begin().expect("a session");
+    let number = ledger.number(session).expect("a number");
+    let second = ledger.number(session).expect("a number");
+    let at = ledger.place(session).expect("a place");
+    let next = ledger.place(session).expect("a place");
+    let foreign_number = ledger.number(other).expect("a number");
+    let foreign_place = ledger.place(other).expect("a place");
+
+    assert_eq!(
+        refusal(ledger.wrote(session, foreign_number, at)),
+        Refusal::ForeignPage {
+            page: foreign_number
+        }
+    );
+    assert_eq!(
+        refusal(ledger.wrote(session, number, foreign_place)),
+        Refusal::ForeignPlace {
+            place: foreign_place
+        }
+    );
+    ledger.wrote(session, number, at).expect("a write");
+    assert_eq!(
+        refusal(ledger.wrote(session, number, next)),
+        Refusal::PageTwice { page: number }
+    );
+    assert_eq!(
+        refusal(ledger.wrote(session, second, at)),
+        Refusal::PlaceTwice { place: at }
+    );
+    assert_eq!(ledger.staged(session).expect("the load").len(), 1);
+}
+
+#[test]
+fn a_replaced_place_is_free_after_the_hand_over_where_no_state_is_held() {
+    let mut ledger = ledger(Rules::ALL);
+    load(&mut ledger, 3, 1);
+    carried_out(&mut ledger, 1, &[], 0, &[]);
+    ledger.hand_over().expect("a hand-over");
+
+    // Page 2 is written again, page 3 is given up, one page is new.
+    let (session, value) = write_back(&mut ledger, 1, &[2], 1, &[3]);
+    let spare = ledger
+        .place(session)
+        .expect("a place the write-back does not use");
+    let prepared = ledger.prepare(session, &value).expect("a write-back");
+    assert_eq!(prepared.head.epoch.get(), 2);
+    let pages: Vec<_> = prepared
+        .pages
+        .iter()
+        .map(|page| (page.page, page.place))
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            (page(2), Some(place(4))),
+            (page(3), None),
+            (page(4), Some(place(5)))
+        ],
+        "the list of the record is by number"
+    );
+    assert_eq!(prepared.freed, [place(2), place(3)]);
+
+    // Before the record nothing has changed.
+    assert_eq!(
+        (state(&ledger, 2), state(&ledger, 4)),
+        (PlaceState::Taken, PlaceState::Held)
+    );
+    ledger.recorded(session, prepared).expect("a record");
+    // With it the new places are taken. The old ones are still named by
+    // the newest state, which was not handed over.
+    assert_eq!(
+        (state(&ledger, 4), state(&ledger, 5)),
+        (PlaceState::Taken, PlaceState::Taken)
+    );
+    assert_eq!(
+        (state(&ledger, 2), state(&ledger, 3)),
+        (PlaceState::Held, PlaceState::Held)
+    );
+    assert_eq!(ledger.space().state(spare), PlaceState::Free);
+    assert_eq!(ledger.latest().place(page(2)), Some(place(2)));
+
+    let table = ledger.hand_over().expect("a hand-over");
+    assert_eq!(table.place(page(2)), Some(place(4)));
+    assert_eq!(table.place(page(3)), None);
+    assert_eq!(table.place(page(4)), Some(place(5)));
+    assert_eq!(
+        (state(&ledger, 2), state(&ledger, 3)),
+        (PlaceState::Free, PlaceState::Free)
+    );
+    assert_eq!(ledger.blocked(), 0);
+
+    // The number that was given up is the next that is given out.
+    let session = ledger.begin().expect("a session");
+    assert_eq!(ledger.number(session).expect("a number"), page(3));
+    assert_eq!(ledger.place(session).expect("a place"), place(2));
+}
+
+#[test]
+fn a_replaced_place_is_held_while_a_held_state_names_it() {
+    let mut ledger = ledger(Rules::ALL);
+    load(&mut ledger, 2, 1);
+    carried_out(&mut ledger, 1, &[], 0, &[]);
+    let first = ledger.hand_over().expect("a hand-over");
+
+    // Two write-backs write page 1 again while the first state is held,
+    // and the state between them is held too.
+    carried_out(&mut ledger, 1, &[1], 0, &[]);
+    let second = ledger.hand_over().expect("a hand-over");
+    carried_out(&mut ledger, 1, &[1], 0, &[]);
+    ledger.hand_over().expect("a hand-over");
+    assert_eq!(first.place(page(1)), Some(place(1)));
+    assert_eq!(second.place(page(1)), Some(place(3)));
+    assert_eq!(ledger.latest().place(page(1)), Some(place(4)));
+    assert_eq!(
+        (state(&ledger, 1), state(&ledger, 3)),
+        (PlaceState::Held, PlaceState::Held)
+    );
+    assert_eq!(ledger.blocked(), 2);
+
+    // No session is given either place.
+    let session = ledger.begin().expect("a session");
+    assert_eq!(ledger.place(session).expect("a place"), place(5));
+    ledger.drop_session(session).expect("a drop");
+
+    // Letting go of the newer state frees the place that only it named.
+    drop(second);
+    ledger.released().expect("the list");
+    assert_eq!(
+        (state(&ledger, 1), state(&ledger, 3)),
+        (PlaceState::Held, PlaceState::Free)
+    );
+    drop(first);
+    ledger.released().expect("the list");
+    assert_eq!(state(&ledger, 1), PlaceState::Free);
+    assert_eq!(ledger.blocked(), 0);
+}
+
+#[test]
+fn a_place_that_two_held_states_name_is_free_when_both_are_let_go_of() {
+    let mut ledger = ledger(Rules::ALL);
+    load(&mut ledger, 1, 1);
+    carried_out(&mut ledger, 1, &[], 0, &[]);
+    let older = ledger.hand_over().expect("a hand-over");
+    // A commit adopts another page: a newer state that names page 1 at the
+    // same place.
+    load(&mut ledger, 1, 2);
+    let newer = ledger.latest();
+    assert_eq!(newer.place(page(1)), older.place(page(1)));
+    carried_out(&mut ledger, 2, &[1], 0, &[]);
+    ledger.hand_over().expect("a hand-over");
+    assert_eq!(state(&ledger, 1), PlaceState::Held);
+
+    // In either order of letting go, the place is free after the second.
+    drop(newer);
+    ledger.released().expect("the list");
+    assert_eq!(
+        state(&ledger, 1),
+        PlaceState::Held,
+        "the older state names it"
+    );
+    drop(older);
+    ledger.released().expect("the list");
+    assert_eq!(state(&ledger, 1), PlaceState::Free);
+}
+
+#[test]
+fn a_write_back_leaves_alone_what_a_commit_above_its_own_adopted() {
+    let mut ledger = ledger(Rules::ALL);
+    load(&mut ledger, 2, 1);
+    load(&mut ledger, 1, 3);
+    // It covers commit 2: page 3 was adopted above it.
+    let (session, value) = write_back(&mut ledger, 2, &[3], 0, &[]);
+    assert_eq!(
+        refusal(ledger.prepare(session, &value)),
+        Refusal::ForeignPage { page: page(3) }
+    );
+    ledger.drop_session(session).expect("a drop");
+    let (session, value) = write_back(&mut ledger, 2, &[], 0, &[3]);
+    assert_eq!(
+        refusal(ledger.prepare(session, &value)),
+        Refusal::ForeignPage { page: page(3) }
+    );
+    ledger.drop_session(session).expect("a drop");
+    for stays in [true, false] {
+        let (session, mut value) = write_back(&mut ledger, 2, &[], 0, &[]);
+        if stays {
+            value.top(page(3), 1);
+        } else {
+            value.set_flat_root(Some(page(3)));
+        }
+        assert_eq!(
+            refusal(ledger.prepare(session, &value)),
+            Refusal::NoSuchPage { page: page(3) }
+        );
+        ledger.drop_session(session).expect("a drop");
+    }
+
+    // The record names the pages of the commits it covers and no other,
+    // and the page of the later commit stays held.
+    let (session, mut value) = write_back(&mut ledger, 2, &[1], 0, &[]);
+    value.top(page(1), 1);
+    value.set_flat_root(Some(page(2)));
+    let prepared = ledger.prepare(session, &value).expect("a write-back");
+    let adopted: Vec<_> = prepared
+        .adopted
+        .iter()
+        .map(|adopted| adopted.page)
+        .collect();
+    assert_eq!(adopted, [page(1), page(2)]);
+    assert_eq!(
+        prepared.freed,
+        [place(1)],
+        "the place the covered commit adopted"
+    );
+    assert_eq!(prepared.head.flat_root, Some(page(2)));
+    ledger.recorded(session, prepared).expect("a record");
+    assert_eq!(
+        state(&ledger, 3),
+        PlaceState::Held,
+        "adopted above the covered commit"
+    );
+    assert_eq!(ledger.adopted().len(), 1);
+    let table = ledger.hand_over().expect("a hand-over");
+    assert_eq!(
+        table.place(page(3)),
+        Some(place(3)),
+        "the later adoption is in the new epoch's state"
+    );
+    assert_eq!(state(&ledger, 1), PlaceState::Free);
+}
+
+#[test]
+fn a_write_back_is_held_against_the_ledger_before_anything_changes() {
+    let mut ledger = ledger(Rules::ALL);
+    load(&mut ledger, 2, 1);
+    carried_out(&mut ledger, 1, &[], 0, &[]);
+    ledger.hand_over().expect("a hand-over");
+
+    // A place the session was not given.
+    let (session, mut value) = write_back(&mut ledger, 1, &[], 0, &[]);
+    value.image(page(1), place(9), image(page(1), place(9)));
+    assert_eq!(
+        refusal(ledger.prepare(session, &value)),
+        Refusal::ForeignPlace { place: place(9) }
+    );
+    ledger.drop_session(session).expect("a drop");
+
+    // A number that the table has no place for and the session was not
+    // given: written, and given up.
+    let (session, mut value) = write_back(&mut ledger, 1, &[], 0, &[]);
+    let at = ledger.place(session).expect("a place");
+    value.image(page(7), at, image(page(7), at));
+    assert_eq!(
+        refusal(ledger.prepare(session, &value)),
+        Refusal::ForeignPage { page: page(7) }
+    );
+    ledger.drop_session(session).expect("a drop");
+    let (session, value) = write_back(&mut ledger, 1, &[], 0, &[7]);
+    assert_eq!(
+        refusal(ledger.prepare(session, &value)),
+        Refusal::ForeignPage { page: page(7) }
+    );
+    ledger.drop_session(session).expect("a drop");
+
+    // A page of the top and a flat root that the new epoch has no place
+    // for.
+    let (session, mut value) = write_back(&mut ledger, 1, &[], 0, &[]);
+    value.top(page(7), 2);
+    assert_eq!(
+        refusal(ledger.prepare(session, &value)),
+        Refusal::NoSuchPage { page: page(7) }
+    );
+    ledger.drop_session(session).expect("a drop");
+
+    // What its own check refuses.
+    let (session, mut value) = write_back(&mut ledger, 1, &[1], 0, &[]);
+    value.give_up(page(1));
+    assert_eq!(
+        refusal(ledger.prepare(session, &value)),
+        Refusal::PageTwice { page: page(1) }
+    );
+    ledger.drop_session(session).expect("a drop");
+
+    // A covered commit and a counter that go back.
+    carried_out(&mut ledger, 5, &[], 0, &[]);
+    ledger.hand_over().expect("a hand-over");
+    let (session, value) = write_back(&mut ledger, 4, &[], 0, &[]);
+    assert_eq!(
+        refusal(ledger.prepare(session, &value)),
+        Refusal::Covers {
+            covers: version(4),
+            covered: version(5)
+        }
+    );
+    ledger.drop_session(session).expect("a drop");
+    // A write-back with no page that counts on is taken; one whose
+    // counter is below it is not.
+    let session = ledger.begin().expect("a session");
+    let ahead = Counter::at(Identity::new(9).expect("an identity"));
+    let prepared =
+        (ledger.prepare(session, &WriteBack::new(version(6), ahead))).expect("a write-back");
+    ledger.recorded(session, prepared).expect("a record");
+    ledger.hand_over().expect("a hand-over");
+    let (session, value) = write_back(&mut ledger, 7, &[], 0, &[]);
+    assert_eq!(refusal(ledger.prepare(session, &value)), Refusal::Counter);
+    ledger.drop_session(session).expect("a drop");
+
+    // Nothing of all that changed a place or the table.
+    assert_eq!(ledger.latest().len(), 2);
+    assert_eq!(ledger.space().count(PlaceState::Held), 0);
+    assert_eq!(ledger.space().count(PlaceState::Taken), 2);
+    let session = ledger.begin().expect("a session");
+    assert!(matches!(
+        ledger.prepare(
+            SessionId(u64::MAX),
+            &WriteBack::new(version(5), Counter::NONE)
+        ),
+        Err(Error::NoSession)
+    ));
+    assert!(ledger
+        .prepare(session, &WriteBack::new(version(6), ahead))
+        .is_ok());
+}
+
+#[test]
+fn a_ledger_that_is_opened_holds_what_the_log_adopted() {
+    // What a recovery finds: the table and the places as the journal left
+    // them, and two pages that commits above the covered one adopted.
+    let adoptions = vec![
+        (
+            version(4),
+            Adopted {
+                page: page(1),
+                place: place(1),
+            },
+        ),
+        (
+            version(5),
+            Adopted {
+                page: page(2),
+                place: place(2),
+            },
+        ),
+    ];
+    let space = Space::new(Place::MAX_INDEX);
+    let mut ledger =
+        Ledger::new(Rules::ALL, space, Table::empty(Arc::default()), adoptions).expect("a ledger");
+    assert_eq!(ledger.latest().len(), 2);
+    assert_eq!(ledger.latest().place(page(2)), Some(place(2)));
+    assert_eq!(
+        (state(&ledger, 1), state(&ledger, 2)),
+        (PlaceState::Held, PlaceState::Held)
+    );
+    let session = ledger.begin().expect("a session");
+    assert_eq!(ledger.place(session).expect("a place"), place(3));
+    assert_eq!(ledger.number(session).expect("a number"), page(3));
+
+    // A place that the journal has as taken cannot be adopted.
+    let mut space = Space::new(Place::MAX_INDEX);
+    space
+        .change(place(1), PlaceState::Free, PlaceState::Taken)
+        .expect("free");
+    let taken = vec![(
+        version(4),
+        Adopted {
+            page: page(1),
+            place: place(1),
+        },
+    )];
+    assert!(matches!(
+        Ledger::new(Rules::ALL, space, Table::empty(Arc::default()), taken),
+        Err(Error::Misplaced(_))
+    ));
+}
+
+// The account of whole lives.
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+/// One step of a life of the store. Each is meant by what the store holds
+/// when it is made, so that a sequence with steps taken out is a sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// A commit that adopts nothing.
+    Commit,
+    /// A write-back of the commits up to `lag` below the newest: `rewrite`
+    /// pages are written again, `new` are new, `give_up` are given up, and
+    /// `spare` places are taken and not written.
+    WriteBack {
+        lag: u8,
+        rewrite: u8,
+        new: u8,
+        give_up: u8,
+        spare: u8,
+        pick: u8,
+    },
+    /// The hand-over of a write-back that was recorded.
+    HandOver,
+    /// A load begins: it writes `pages` pages and takes `spare` places
+    /// more.
+    Load { pages: u8, spare: u8 },
+    /// A commit adopts the pages of the load that began `which` loads ago.
+    Adopt { which: u8 },
+    /// The load that began `which` loads ago is dropped.
+    DropLoad { which: u8 },
+    /// The newest state of the table is held.
+    Hold,
+    /// A held state is let go of.
+    Release { which: u8 },
+}
+
+fn steps(seed: u64, count: usize) -> Vec<Step> {
+    let mut rng = Rng(seed);
+    (0..count)
+        .map(|_| match rng.below(16) {
+            0 => Step::Commit,
+            1..=5 => Step::WriteBack {
+                lag: rng.below(3) as u8,
+                rewrite: rng.below(4) as u8,
+                new: rng.below(3) as u8,
+                give_up: rng.below(2) as u8,
+                spare: rng.below(2) as u8,
+                pick: rng.below(251) as u8,
+            },
+            6 | 7 => Step::HandOver,
+            8 | 9 => Step::Load {
+                pages: 1 + rng.below(3) as u8,
+                spare: rng.below(2) as u8,
+            },
+            10 | 11 => Step::Adopt {
+                which: rng.below(3) as u8,
+            },
+            12 => Step::DropLoad {
+                which: rng.below(3) as u8,
+            },
+            13 | 14 => Step::Hold,
+            _ => Step::Release {
+                which: rng.below(5) as u8,
+            },
+        })
+        .collect()
+}
+
+type Pages = BTreeMap<PageNumber, Place>;
+
+/// A load in flight, as the test made it: its session, the pages it wrote
+/// and the places it was given.
+struct Loading {
+    session: SessionId,
+    wrote: Vec<(PageNumber, Place)>,
+    given: Vec<Place>,
+}
+
+/// A write-back that was recorded and not handed over, as the test made
+/// it.
+struct Recorded {
+    covers: u64,
+    images: Vec<(PageNumber, Place)>,
+    given_up: Vec<PageNumber>,
+}
+
+/// The ledger beside an account that the test keeps by itself, from the
+/// numbers and the places it was given and from what it asked to be done
+/// with them, and never from the lists that the ledger makes for a
+/// record: the newest state of the table, the table as the records left
+/// it, which is what an open after a crash makes, the pages that commits
+/// adopted, the loads in flight and the states that are held.
+struct World {
+    ledger: Ledger,
+    version: u64,
+    covered: u64,
+    newest: Pages,
+    recorded: Pages,
+    adopted: Vec<(u64, PageNumber, Place)>,
+    pending: Option<Recorded>,
+    loads: Vec<Loading>,
+    held: Vec<(Arc<Table>, Pages)>,
+}
+
+fn told(error: Error) -> String {
+    error.to_string()
+}
+
+impl World {
+    fn new(rules: Rules) -> Self {
+        Self {
+            ledger: ledger(rules),
+            version: 0,
+            covered: 0,
+            newest: Pages::new(),
+            recorded: Pages::new(),
+            adopted: Vec::new(),
+            pending: None,
+            loads: Vec::new(),
+            held: Vec::new(),
+        }
+    }
+
+    /// Asks the ledger for a place for `session`, which was given `own`
+    /// before, and holds the place against the account: when a place is
+    /// given out, nothing names it.
+    fn place(&mut self, session: SessionId, own: &[Place]) -> Result<Place, String> {
+        let place = self.ledger.place(session).map_err(told)?;
+        let names = |pages: &Pages| pages.values().any(|at| *at == place);
+        let given = |loading: &Loading| loading.given.contains(&place);
+        let why = if names(&self.newest) {
+            "the newest state of the table names it"
+        } else if self.held.iter().any(|(_, then)| names(then)) {
+            "a held state of the table names it"
+        } else if names(&self.recorded) {
+            "a record names it"
+        } else if self.loads.iter().any(given) {
+            "a load in flight was given it"
+        } else if own.contains(&place) {
+            "its session was given it before"
+        } else {
+            return Ok(place);
+        };
+        Err(format!("{place:?} was given out and {why}"))
+    }
+
+    fn hand_over(&mut self) -> Result<(), String> {
+        let Some(recorded) = self.pending.take() else {
+            return Ok(());
+        };
+        self.ledger.hand_over().map_err(told)?;
+        for (page, place) in recorded.images {
+            self.newest.insert(page, place);
+        }
+        for page in recorded.given_up {
+            self.newest.remove(&page);
+        }
+        self.covered = recorded.covers;
+        Ok(())
+    }
+
+    fn apply(&mut self, step: Step) -> Result<(), String> {
+        match step {
+            Step::Commit => self.version += 1,
+            Step::WriteBack {
+                lag,
+                rewrite,
+                new,
+                give_up,
+                spare,
+                pick,
+            } => {
+                self.hand_over()?;
+                let covers = self
+                    .version
+                    .saturating_sub(u64::from(lag))
+                    .max(self.covered);
+                let later: BTreeSet<PageNumber> = (self.adopted.iter())
+                    .filter(|(at, ..)| *at > covers)
+                    .map(|(_, page, _)| *page)
+                    .collect();
+                let mut own: Vec<PageNumber> = (self.newest.keys().copied())
+                    .filter(|page| !later.contains(page))
+                    .collect();
+                if !own.is_empty() {
+                    let turn = usize::from(pick) % own.len();
+                    own.rotate_left(turn);
+                }
+                let rewrite = usize::from(rewrite).min(own.len());
+                let give_up = usize::from(give_up).min(own.len() - rewrite);
+                let session = self.ledger.begin().map_err(told)?;
+                let mut taken = Vec::new();
+                let mut value = WriteBack::new(version(covers), Counter::NONE);
+                let mut made = Recorded {
+                    covers,
+                    images: Vec::new(),
+                    given_up: own[rewrite..rewrite + give_up].to_vec(),
+                };
+                for &page in &own[..rewrite] {
+                    let at = self.place(session, &taken)?;
+                    taken.push(at);
+                    value.image(page, at, image(page, at));
+                    made.images.push((page, at));
+                }
+                for _ in 0..new {
+                    let page = self.ledger.number(session).map_err(told)?;
+                    let at = self.place(session, &taken)?;
+                    taken.push(at);
+                    value.image(page, at, image(page, at));
+                    made.images.push((page, at));
+                }
+                for &page in &made.given_up {
+                    value.give_up(page);
+                }
+                for _ in 0..spare {
+                    let at = self.place(session, &taken)?;
+                    taken.push(at);
+                }
+                // What the record has to say, from what was asked for.
+                let mut adopted: Vec<(PageNumber, Place)> = (self.adopted.iter())
+                    .filter(|(at, ..)| *at <= covers)
+                    .map(|(_, page, place)| (*page, *place))
+                    .collect();
+                adopted.sort_unstable();
+                let mut pages: Vec<(PageNumber, Option<Place>)> = (made.images.iter())
+                    .map(|(page, place)| (*page, Some(*place)))
+                    .chain(made.given_up.iter().map(|page| (*page, None)))
+                    .collect();
+                pages.sort_unstable();
+                let mut freed: Vec<Place> = (pages.iter())
+                    .filter_map(|(page, _)| self.newest.get(page).copied())
+                    .collect();
+                freed.sort_unstable();
+
+                let prepared = self.ledger.prepare(session, &value).map_err(told)?;
+                let said_adopted: Vec<_> = (prepared.adopted.iter())
+                    .map(|adopted| (adopted.page, adopted.place))
+                    .collect();
+                let said_pages: Vec<_> = (prepared.pages.iter())
+                    .map(|page| (page.page, page.place))
+                    .collect();
+                if said_adopted != adopted || said_pages != pages || prepared.freed != freed {
+                    return Err(format!(
+                        "the record of the write-back names {said_adopted:?}, {said_pages:?} and \
+                         {:?}; it was asked for {adopted:?}, {pages:?} and {freed:?}",
+                        prepared.freed
+                    ));
+                }
+                self.ledger.recorded(session, prepared).map_err(told)?;
+                self.recorded.extend(adopted);
+                for (page, place) in pages {
+                    match place {
+                        Some(place) => self.recorded.insert(page, place),
+                        None => self.recorded.remove(&page),
+                    };
+                }
+                self.adopted.retain(|(at, ..)| *at > covers);
+                self.pending = Some(made);
+            }
+            Step::HandOver => self.hand_over()?,
+            Step::Load { pages, spare } => {
+                let session = self.ledger.begin().map_err(told)?;
+                let mut loading = Loading {
+                    session,
+                    wrote: Vec::new(),
+                    given: Vec::new(),
+                };
+                for _ in 0..pages {
+                    let page = self.ledger.number(session).map_err(told)?;
+                    let at = self.place(session, &loading.given)?;
+                    loading.given.push(at);
+                    self.ledger.wrote(session, page, at).map_err(told)?;
+                    loading.wrote.push((page, at));
+                }
+                for _ in 0..spare {
+                    let at = self.place(session, &loading.given)?;
+                    loading.given.push(at);
+                }
+                self.loads.push(loading);
+            }
+            Step::Adopt { which } => {
+                if let Some(loading) = self.load(which) {
+                    self.version += 1;
+                    self.ledger
+                        .adopt(loading.session, version(self.version))
+                        .map_err(told)?;
+                    for (page, place) in loading.wrote {
+                        self.adopted.push((self.version, page, place));
+                        self.newest.insert(page, place);
+                    }
+                }
+            }
+            Step::DropLoad { which } => {
+                if let Some(loading) = self.load(which) {
+                    self.ledger.drop_session(loading.session).map_err(told)?;
+                }
+            }
+            Step::Hold => self.held.push((self.ledger.latest(), self.newest.clone())),
+            Step::Release { which } => {
+                if !self.held.is_empty() {
+                    let at = usize::from(which) % self.held.len();
+                    self.held.remove(at);
+                    self.ledger.released().map_err(told)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, which: u8) -> Option<Loading> {
+        let count = self.loads.len();
+        let at = count.checked_sub(1 + usize::from(which) % count.max(1))?;
+        Some(self.loads.remove(at))
+    }
+
+    /// What must hold after every step.
+    fn check(&self) -> Result<(), String> {
+        let space = self.ledger.space();
+        // The newest state of the table is the one that was asked for, and
+        // a state that is held is as it was when it was taken.
+        let latest: Pages = self.ledger.latest().pages().collect();
+        if latest != self.newest {
+            return Err(format!(
+                "the newest state of the table is {latest:?}; it was asked for {:?}",
+                self.newest
+            ));
+        }
+        for (table, then) in &self.held {
+            if table.pages().collect::<Pages>() != *then {
+                return Err("a held state of the table changed".to_owned());
+            }
+        }
+        // No two pages of a state lie at one place.
+        let places: BTreeSet<Place> = self.newest.values().copied().collect();
+        if places.len() != self.newest.len() {
+            return Err("two pages of the newest state lie at one place".to_owned());
+        }
+        // Every place that something names, and why.
+        let mut named: BTreeMap<Place, &str> = BTreeMap::new();
+        for pages in self.held.iter().map(|(_, then)| then).chain([&self.newest]) {
+            for &place in pages.values() {
+                named.insert(place, "a state of the table names it");
+            }
+        }
+        let mut given = BTreeSet::new();
+        for loading in &self.loads {
+            for &(_, place) in &loading.wrote {
+                named.insert(place, "a load wrote it");
+            }
+            given.extend(loading.given.iter().copied());
+        }
+        let taken: BTreeSet<Place> = self.recorded.values().copied().collect();
+        if taken.len() != self.recorded.len() {
+            return Err("the records name one place for two pages".to_owned());
+        }
+        for (&place, why) in &named {
+            if space.state(place) == PlaceState::Free {
+                return Err(format!("{place:?} is free and named: {why}"));
+            }
+        }
+        for &place in &given {
+            if space.state(place) == PlaceState::Free {
+                return Err(format!(
+                    "{place:?} is free and a load in flight was given it"
+                ));
+            }
+        }
+        let extent = space.extent(1);
+        for index in 1..=extent {
+            let place = place(index);
+            let state = space.state(place);
+            if (state == PlaceState::Taken) != taken.contains(&place) {
+                return Err(format!(
+                    "{place:?} is {state}; the records {} it",
+                    if taken.contains(&place) {
+                        "name"
+                    } else {
+                        "do not name"
+                    }
+                ));
+            }
+            if state == PlaceState::Held && !named.contains_key(&place) && !given.contains(&place) {
+                return Err(format!(
+                    "{place:?} is held and nothing names it: it is lost"
+                ));
+            }
+        }
+        if let Some(beyond) = taken.iter().find(|place| place.index() > extent) {
+            return Err(format!(
+                "the records name {beyond:?}, which the account has as free"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Runs `steps` and says after which step what did not hold.
+fn run(steps: &[Step], rules: Rules) -> Result<(), (usize, String)> {
+    let mut world = World::new(rules);
+    for (at, &step) in steps.iter().enumerate() {
+        world.apply(step).map_err(|error| (at, error))?;
+        world.check().map_err(|error| (at, error))?;
+    }
+    // At the end every load is dropped, every held state is let go of and
+    // the last write-back is handed over: then no place is held but those
+    // of the pages that were adopted and that no record covers.
+    let end = steps.len();
+    while let Some(loading) = world.loads.pop() {
+        (world.ledger.drop_session(loading.session)).map_err(|error| (end, told(error)))?;
+    }
+    world.held.clear();
+    world.hand_over().map_err(|error| (end, error))?;
+    world
+        .ledger
+        .released()
+        .map_err(|error| (end, told(error)))?;
+    world.check().map_err(|error| (end, error))?;
+    let adopted = world.adopted.len() as u64;
+    let held = world.ledger.space().count(PlaceState::Held);
+    if held != adopted || world.ledger.blocked() != 0 {
+        return Err((
+            end,
+            format!("at the end {held} places are held, and {adopted} pages are adopted and not covered"),
+        ));
+    }
+    Ok(())
+}
+
+/// The shortest sequence found that still fails, by taking steps out.
+fn shrink(mut steps: Vec<Step>, rules: Rules) -> Vec<Step> {
+    let mut chunk = steps.len().div_ceil(2).max(1);
+    loop {
+        let mut at = 0;
+        let mut shorter = false;
+        while at < steps.len() {
+            let mut without = steps.clone();
+            without.drain(at..(at + chunk).min(steps.len()));
+            if run(&without, rules).is_err() {
+                steps = without;
+                shorter = true;
+            } else {
+                at += chunk;
+            }
+        }
+        if chunk == 1 && !shorter {
+            return steps;
+        }
+        chunk = chunk.div_ceil(2).max(1);
+    }
+}
+
+const SEEDS: u64 = 400;
+const STEPS: usize = 80;
+
+#[test]
+fn no_place_is_both_free_and_named_and_none_is_lost() {
+    let mut write_backs = 0;
+    let mut blocked = 0;
+    for seed in 0..SEEDS {
+        let steps = steps(seed, STEPS);
+        if let Err((at, error)) = run(&steps, Rules::ALL) {
+            let short = shrink(steps, Rules::ALL);
+            let failure = run(&short, Rules::ALL).expect_err("the shrunk sequence fails");
+            panic!("seed {seed}, step {at}: {error}\nshrunk to {short:?}: {failure:?}");
+        }
+        // What the runs met, so that "nothing failed" is not said of runs
+        // in which the thing never happened.
+        let mut world = World::new(Rules::ALL);
+        for &step in &steps {
+            world.apply(step).expect("the run passed");
+            write_backs += usize::from(matches!(step, Step::WriteBack { .. }));
+            blocked += world.ledger.blocked();
+        }
+    }
+    eprintln!(
+        "{SEEDS} seeds of {STEPS} steps: {write_backs} write-backs, {blocked} times a held state \
+         kept a place"
+    );
+    assert!(write_backs > 5_000, "{write_backs} write-backs");
+    assert!(blocked > 5_000, "{blocked} times a held state kept a place");
+}
+
+#[test]
+fn a_ledger_that_does_not_keep_a_rule_is_found_out() {
+    // Which check a run without a rule fails first depends on the
+    // sequence. A place that is free too early is met where it is free and
+    // named, for one, or where it is given out again, or by the ledger's
+    // own account when a step finds it in another state than it left it
+    // in. That the rule is what a run fails for is held by the same
+    // sequence with the rule kept, which passes: every seed does in the
+    // test above, and the shrunk sequence does here. What the lack of each
+    // rule looks like is held by a sequence of its own, in the test below.
+    for rule in [Rule::HeldTables, Rule::Reserved, Rule::FreePlaces] {
+        let rules = Rules::ALL.without(rule);
+        let mut found = 0;
+        let mut shortest: Option<Vec<Step>> = None;
+        for seed in 0..SEEDS {
+            let steps = steps(seed, STEPS);
+            if run(&steps, rules).is_ok() {
+                continue;
+            }
+            found += 1;
+            if shortest.is_none() {
+                let short = shrink(steps, rules);
+                let (_, failure) = run(&short, rules).expect_err("the shrunk sequence fails");
+                assert_eq!(run(&short, Rules::ALL), Ok(()), "{rule}: {short:?}");
+                eprintln!("{rule} out: the first failing seed shrinks to {short:?}: {failure}");
+                shortest = Some(short);
+            }
+        }
+        let shortest = shortest.unwrap_or_else(|| panic!("{rule}: no seed found it"));
+        eprintln!("{rule} out: {found} of {SEEDS} seeds fail");
+        assert!(
+            found >= SEEDS / 4,
+            "{rule}: {found} of {SEEDS} seeds found it"
+        );
+        assert!(
+            shortest.len() <= 8,
+            "{rule}: shrunk to {} steps: {shortest:?}",
+            shortest.len()
+        );
+    }
+}
+
+#[test]
+fn the_lack_of_each_rule_fails_a_sequence_of_its_own() {
+    let write = |rewrite, new| Step::WriteBack {
+        lag: 0,
+        rewrite,
+        new,
+        give_up: 0,
+        spare: 0,
+        pick: 0,
+    };
+    let load = Step::Load { pages: 1, spare: 0 };
+    for (rule, steps, at, failure) in [
+        // A page is written again. The state that has it at its first
+        // place is held once that write-back is recorded and before it is
+        // handed over: the hand-over frees that place.
+        (
+            Rule::HeldTables,
+            vec![write(0, 1), write(1, 0), Step::Hold, Step::HandOver],
+            3,
+            "file#1@1 is free and named: a state of the table names it",
+        ),
+        // The place a load is given is not kept for it.
+        (
+            Rule::Reserved,
+            vec![load],
+            0,
+            "file#1@1 is free and named: a load wrote it",
+        ),
+        // A load is given the place of a page that a record names.
+        (
+            Rule::FreePlaces,
+            vec![write(0, 1), load],
+            1,
+            "file#1@1 was given out and a record names it",
+        ),
+    ] {
+        assert_eq!(run(&steps, Rules::ALL), Ok(()), "{rule}");
+        assert_eq!(
+            run(&steps, Rules::ALL.without(rule)),
+            Err((at, failure.to_owned())),
+            "{rule}"
+        );
+    }
+}

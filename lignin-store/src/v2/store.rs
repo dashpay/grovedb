@@ -1,0 +1,504 @@
+//! The store: its files, its table, its pool, and the views that read it.
+//!
+//! - [`Store::make`] begins the making of a store from pages alone
+//!   ([`make`](super::make)).
+//! - [`Store::open`] opens a store that was made.
+//! - [`Store::view`] gives the newest state of the store to read: a
+//!   [`View`] is one state of the table with the pages of the top of the
+//!   spine, and reads its own images for as long as it is held.
+//!
+//! # Rules
+//!
+//! - **O1. An open that refuses a directory leaves it as it was.** The
+//!   manifest is read and accepted before the lock is asked for: a store
+//!   of another version of the format, and a directory that holds no
+//!   store, is refused before that. The lock is taken in the lock file
+//!   that the directory lists, and an open makes none: a store that
+//!   lists none is refused by name. Under the lock the directory is
+//!   looked at again: it has to list the lock file as a file, the lock
+//!   has to be on that file, and the manifest has to be there. Only then
+//!   is anything written.
+//! - **O2. The base is what its table and its own pages say.** The account
+//!   of the places is made from the table and the pages the base lies in,
+//!   and the free map of the manifest is held against it: a store whose
+//!   free map says otherwise is damaged, and is not opened.
+//! - **O3. A view reads its own images.** A view holds one state of the
+//!   table, and the lock of the store is held for as long as a view is.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+    },
+};
+
+use lignin_format::v2::{
+    file::FileKind,
+    manifest::{FileState, Manifest},
+    Epoch, Identity, Image, NodePlace, PageNumber, Place, PAGE_SIZE,
+};
+use lignin_io::{OpenMode, Vfs, VfsLock};
+
+use super::{
+    base::{check_free_map, read_table, space_of, Lies, ReadPlace},
+    error::Error,
+    files::{
+        self, io, read_manifest, remove_if_present, survey, survey_locked, Found, LockName, Own,
+        Readable, CHANGED, MANIFEST_TMP, MARKER, NO_MANIFEST_FILE,
+    },
+    image::held,
+    make::Making,
+    pool::{Frame, Pin, Pool, PoolStats, Top},
+    rules::Rules,
+    seam::Pages,
+    table::Table,
+};
+
+/// How a store is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// The room of the pool, in bytes of images.
+    pub pool_bytes: usize,
+    /// The highest index a place of a page file may have: a file that has
+    /// it is followed by the next.
+    pub file_places: u32,
+    /// The rules the store keeps: all of them, but in a test that takes
+    /// one out.
+    pub rules: Rules,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            pool_bytes: 256 << 20,
+            file_places: Place::MAX_INDEX,
+            rules: Rules::ALL,
+        }
+    }
+}
+
+/// A page file of a store.
+#[derive(Debug)]
+enum FileSlot {
+    /// One the store writes.
+    Own(Own),
+    /// One the store inherited: it is read, and its type has no other
+    /// call.
+    Inherited(Readable),
+}
+
+impl FileSlot {
+    fn readable(&self) -> &Readable {
+        match self {
+            Self::Own(own) => own.readable(),
+            Self::Inherited(read) => read,
+        }
+    }
+}
+
+/// What the store counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreStats {
+    /// Images that were read from a file and held against their place and
+    /// their number.
+    pub brought_in: u64,
+    /// What the pool counted.
+    pub pool: PoolStats,
+}
+
+/// What a view reads through: the files and the pool. It lives for as
+/// long as the store or a view of it does, and so does the lock.
+struct Core {
+    vfs: Arc<dyn Vfs>,
+    dir: PathBuf,
+    options: Options,
+    /// The page files, by their numbers. A file is put here once and is
+    /// read with no lock.
+    files: [OnceLock<FileSlot>; Place::MAX_FILE as usize + 1],
+    pool: Pool,
+    brought_in: AtomicU64,
+    _lock: Box<dyn VfsLock>,
+}
+
+impl Core {
+    fn file(&self, place: Place) -> Result<&Readable, Error> {
+        (self.files[usize::from(place.file())].get())
+            .map(FileSlot::readable)
+            .ok_or(Error::Damaged {
+                what: "a place names a page file that the store does not have",
+            })
+    }
+
+    /// Reads the image of `page` at `place` from its file and holds it
+    /// against both. In the pool it is from then on, unless it was read
+    /// for the background.
+    #[cold]
+    fn bring_in(
+        &self,
+        page: PageNumber,
+        place: Place,
+        background: bool,
+    ) -> Result<Arc<Frame>, Error> {
+        let file = self.file(place)?;
+        let mut frame = Frame::blank(page, place);
+        let Some(image) = Frame::fill(&mut frame) else {
+            return Err(Error::Damaged {
+                what: "a frame that was just made is held by another",
+            });
+        };
+        file.read(place, image).map_err(io("reading a page"))?;
+        if let Err(fault) = held(image, page, place) {
+            return Err(Error::Image { page, place, fault });
+        }
+        self.brought_in.fetch_add(1, Ordering::Relaxed);
+        if background {
+            Ok(frame)
+        } else {
+            self.pool.insert(frame)
+        }
+    }
+}
+
+impl ReadPlace for Core {
+    fn read(&self, place: Place, image: &mut Image) -> Result<(), Error> {
+        (self.file(place)?.read(place, image)).map_err(io("reading a page of the base"))
+    }
+}
+
+struct ViewInner {
+    core: Arc<Core>,
+    table: Arc<Table>,
+    top: Top,
+    /// Whether what this view reads from a file stays out of the pool.
+    background: bool,
+}
+
+/// One state of the store to read: a state of the table, and the pages of
+/// the top of the spine, which it keeps in memory.
+///
+/// Whoever holds a view reads the images that its table names, whatever
+/// is written afterwards (O3). A view is cheap to clone, and every clone
+/// is the same state.
+#[derive(Clone)]
+pub struct View {
+    inner: Arc<ViewInner>,
+}
+
+impl View {
+    fn new(core: Arc<Core>, table: Arc<Table>, top: Top, background: bool) -> Self {
+        Self {
+            inner: Arc::new(ViewInner {
+                core,
+                table,
+                top,
+                background,
+            }),
+        }
+    }
+
+    /// The state of the table this view reads through.
+    pub fn table(&self) -> &Arc<Table> {
+        &self.inner.table
+    }
+
+    /// How many pages of the top of the spine the view keeps.
+    pub fn kept(&self) -> usize {
+        self.inner.top.len()
+    }
+
+    /// The same state for a reader of the background: what it reads from
+    /// a file is held for it alone and does not come into the pool, so
+    /// that it takes no frame from the readers of the foreground.
+    #[must_use]
+    pub fn for_background(&self) -> Self {
+        let inner = &self.inner;
+        let frames = inner.top.frames().cloned().collect();
+        Self::new(
+            Arc::clone(&inner.core),
+            Arc::clone(&inner.table),
+            Top::of(frames),
+            true,
+        )
+    }
+
+    /// The frame of `page`: from the top, from the pool or from its file.
+    fn frame(&self, page: PageNumber) -> Result<Arc<Frame>, Error> {
+        let inner = &*self.inner;
+        if let Some(frame) = inner.top.get(page) {
+            return Ok(Arc::clone(frame));
+        }
+        let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
+        match inner.core.pool.get(page, place)? {
+            Some(frame) => Ok(frame),
+            None => inner.core.bring_in(page, place, inner.background),
+        }
+    }
+}
+
+impl Pages for View {
+    type Pin<'a> = Pin<'a>;
+
+    fn epoch(&self) -> Epoch {
+        self.inner.table.epoch()
+    }
+
+    #[inline]
+    fn page(&self, page: PageNumber) -> Result<Pin<'_>, Error> {
+        let inner = &*self.inner;
+        if let Some(frame) = inner.top.get(page) {
+            return Ok(Pin::kept(frame.image()));
+        }
+        let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
+        match inner.core.pool.get(page, place)? {
+            Some(frame) => Ok(Pin::frame(frame)),
+            None => (inner.core.bring_in(page, place, inner.background)).map(Pin::frame),
+        }
+    }
+
+    fn moved(&self, identity: Identity) -> Option<NodePlace> {
+        self.inner.table.moved(identity)
+    }
+
+    fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {
+        self.inner.table.numbers()
+    }
+}
+
+impl std::fmt::Debug for View {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("View")
+            .field("table", &self.inner.table)
+            .field("top", &self.inner.top)
+            .field("background", &self.inner.background)
+            .finish()
+    }
+}
+
+struct State {
+    /// The base that is in force: the manifest, and the places its pages
+    /// lie at.
+    manifest: Manifest,
+    lies: Lies,
+    /// The newest view.
+    view: View,
+}
+
+/// A store of pages.
+pub struct Store {
+    core: Arc<Core>,
+    state: Mutex<State>,
+}
+
+impl Store {
+    /// Begins the making of a store in `dir`, which holds nothing or what
+    /// a making that did not end left.
+    pub fn make(vfs: Arc<dyn Vfs>, dir: &Path, options: Options) -> Result<Making, Error> {
+        Making::begin(vfs, dir, options)
+    }
+
+    /// Opens the store at `dir`.
+    ///
+    /// A directory with no manifest is no store, and one that a making
+    /// left unfinished is refused as that. A manifest that does not read
+    /// is a damaged store, and one of another version of the format is
+    /// refused by the name of that. A store that lists no lock file is
+    /// refused too, and none is made. Nothing is changed in a directory
+    /// that is refused (O1).
+    pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, options: Options) -> Result<Self, Error> {
+        let (found, listed) = survey(&*vfs, dir)?;
+        match found {
+            Found::Store { file: true, .. } => {}
+            Found::Store { file: false, .. } => {
+                return Err(Error::Damaged {
+                    what: NO_MANIFEST_FILE,
+                });
+            }
+            Found::Unfinished { .. } => return Err(Error::Unfinished),
+            Found::Nothing | Found::Empty | Found::Foreign(_) => return Err(Error::NoStore),
+        }
+        read_manifest(&*vfs, dir)?.ok_or(Error::NoStore)?;
+        if listed == LockName::Missing {
+            return Err(Error::NoLockFile);
+        }
+        let lock = files::lock(&*vfs, dir, listed)?;
+        match survey_locked(&*vfs, dir, &*lock)? {
+            Some(Found::Store { file: true, .. }) => {}
+            _ => return Err(Error::Damaged { what: CHANGED }),
+        }
+        Self::open_locked(vfs, dir, options, lock)
+    }
+
+    /// Opens the store at `dir`, whose lock is held.
+    pub(crate) fn open_locked(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        options: Options,
+        lock: Box<dyn VfsLock>,
+    ) -> Result<Self, Error> {
+        let manifest = read_manifest(&*vfs, dir)?.ok_or(Error::NoStore)?;
+        // The manifest's name is made durable before anything rests on it:
+        // a crash could still take back a name that was only given.
+        (vfs.sync_dir(dir)).map_err(io("syncing the name of the manifest"))?;
+        // The manifest counts, so the marker of its making and what a
+        // replacement left mean nothing.
+        let mut removed = false;
+        for name in [MARKER, MANIFEST_TMP] {
+            let path = dir.join(name);
+            if vfs.open(&path, OpenMode::Read).is_ok() {
+                (remove_if_present(&*vfs, &path)).map_err(io("removing what a making left"))?;
+                removed = true;
+            }
+        }
+        if removed {
+            (vfs.sync_dir(dir)).map_err(io("syncing the directory of a store"))?;
+        }
+
+        let slots = [const { OnceLock::new() }; Place::MAX_FILE as usize + 1];
+        let mut extents = Vec::new();
+        let mut owners = Vec::new();
+        for file in &manifest.files {
+            if file.kind() != FileKind::Pages {
+                continue;
+            }
+            let number = file.number() as u8;
+            let own = file.state() != FileState::Inherited;
+            let slot = if own {
+                extents.push((number, (file.valid_len() / PAGE_SIZE as u64) as u32 - 1));
+                FileSlot::Own(Own::open(&*vfs, dir, number)?)
+            } else {
+                FileSlot::Inherited(Readable::open(&*vfs, dir, number)?)
+            };
+            if slot.readable().len()? < file.valid_len() {
+                return Err(Error::Damaged {
+                    what: "a page file is shorter than the manifest says",
+                });
+            }
+            owners.push((number, own));
+            let _ = slots[usize::from(number)].set(slot);
+        }
+        let core = Arc::new(Core {
+            vfs,
+            dir: dir.to_path_buf(),
+            options,
+            files: slots,
+            pool: Pool::new(options.pool_bytes / PAGE_SIZE),
+            brought_in: AtomicU64::new(0),
+            _lock: lock,
+        });
+        let (table, lies) = read_table(&manifest.base, &*core, Arc::default())?;
+        let space = space_of(&table, &lies, &owners, options.file_places)?;
+        check_free_map(&space, &manifest.base.free_map, &extents, &*core)?;
+        let view = View::new(Arc::clone(&core), Arc::new(table), Top::default(), false);
+        Ok(Self {
+            core,
+            state: Mutex::new(State {
+                manifest,
+                lies,
+                view,
+            }),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        (self.state.lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The newest state of the store, to read.
+    pub fn view(&self) -> View {
+        self.state().view.clone()
+    }
+
+    /// Keeps `pages`, the pages of the top of the spine with their levels,
+    /// in memory for the newest view, and answers the view that keeps
+    /// them. Whoever walks the first levels of the spine of a store that
+    /// was opened says so which pages they are.
+    pub fn keep_top(&self, pages: &[(PageNumber, u8)]) -> Result<View, Error> {
+        let view = self.view();
+        let frames = (pages.iter())
+            .map(|(page, _)| view.frame(*page))
+            .collect::<Result<Vec<_>, _>>()?;
+        let kept = View::new(
+            Arc::clone(&self.core),
+            Arc::clone(view.table()),
+            Top::of(frames),
+            false,
+        );
+        let mut state = self.state();
+        // Where a newer state took the place of the one the pages were
+        // read through, that one stays the newest.
+        if Arc::ptr_eq(state.view.table(), view.table()) {
+            state.view = kept.clone();
+        }
+        Ok(kept)
+    }
+
+    /// The directory of the store.
+    pub fn dir(&self) -> &Path {
+        &self.core.dir
+    }
+
+    /// How the store was opened.
+    pub fn options(&self) -> Options {
+        self.core.options
+    }
+
+    /// What the store counted.
+    pub fn stats(&self) -> StoreStats {
+        StoreStats {
+            brought_in: self.core.brought_in.load(Ordering::Relaxed),
+            pool: self.core.pool.stats(),
+        }
+    }
+
+    /// Holds the store to what can be read of it: the free map of the
+    /// base is what its table and its own pages leave free (O2), and every
+    /// page of the newest state is the image of its number at its place.
+    pub fn verify(&self) -> Result<(), Error> {
+        let (view, extents) = {
+            let state = self.state();
+            let extents: Vec<(u8, u32)> = (state.manifest.files.iter())
+                .filter(|file| {
+                    file.kind() == FileKind::Pages && file.state() != FileState::Inherited
+                })
+                .map(|file| {
+                    (
+                        file.number() as u8,
+                        (file.valid_len() / PAGE_SIZE as u64) as u32 - 1,
+                    )
+                })
+                .collect();
+            let owners: Vec<(u8, bool)> = (state.manifest.files.iter())
+                .filter(|file| file.kind() == FileKind::Pages)
+                .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
+                .collect();
+            let (table, lies) = read_table(&state.manifest.base, &*self.core, Arc::default())?;
+            if lies != state.lies {
+                return Err(Error::Damaged {
+                    what: "the base lies at other places than it was opened at",
+                });
+            }
+            let space = space_of(&table, &lies, &owners, self.core.options.file_places)?;
+            check_free_map(&space, &state.manifest.base.free_map, &extents, &*self.core)?;
+            (state.view.for_background(), extents)
+        };
+        let _ = extents;
+        for page in view.numbers() {
+            view.page(page)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("dir", &self.core.dir)
+            .field("vfs", &self.core.vfs)
+            .field("pool", &self.core.pool)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests;

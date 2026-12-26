@@ -2,9 +2,12 @@
 
 use std::{fmt, io};
 
-use lignin_format::v2::{Identity, PageNumber, Place};
+use lignin_format::{
+    v2::{Identity, PageNumber, Place},
+    CommitVersion,
+};
 
-use super::image::ImageFault;
+use super::{image::ImageFault, space::Misplaced};
 
 /// Why a call of the store failed.
 #[derive(Debug)]
@@ -42,6 +45,48 @@ pub enum Error {
     NoPlace,
     /// The store does not carry out what it was given. Nothing was written.
     Refused(Refusal),
+    /// Another process, or another handle of this one, has the store open.
+    Locked,
+    /// The directory holds no store: there is no manifest in it.
+    NoStore,
+    /// The directory holds what a making left that did not end. It is no
+    /// store, and a making makes it again.
+    Unfinished,
+    /// A making was asked for where a store is: a manifest is there,
+    /// whether or not it reads.
+    Exists,
+    /// The directory holds a store and lists no lock file: it was left out
+    /// of a copy, or removed. An open makes none, so that a directory which
+    /// was put in the place of a store is given nothing; an empty file of
+    /// the lock file's name is all the store lacks.
+    NoLockFile,
+    /// A making was asked for in a directory that holds something which
+    /// no unfinished making wrote. Nothing in it was removed or written.
+    /// A directory that listed no lock file when the making looked at it,
+    /// and was filled before the making had its lock, has an empty lock
+    /// file now (MK6 of [`make`](super::make)).
+    NotAMaking {
+        /// The first name found that is not a making's.
+        name: String,
+    },
+    /// The manifest does not read: it is damaged, or it is of another
+    /// version of the format, which the error names.
+    Manifest(lignin_format::v2::Error),
+    /// A file or a page of the store's own does not read or cannot be
+    /// written in its format.
+    File(lignin_format::v2::Error),
+    /// The store is not what its manifest says.
+    Damaged {
+        /// What was found.
+        what: &'static str,
+    },
+    /// The session is none of the store's: it was carried out, adopted or
+    /// dropped before, or there is no write-back to hand over.
+    NoSession,
+    /// The store's own account of its places does not hold: a place is in
+    /// another state than the step that changes it requires. The step was
+    /// not made. This is a defect of the store and no answer to its caller.
+    Misplaced(Misplaced),
 }
 
 impl fmt::Display for Error {
@@ -59,6 +104,29 @@ impl fmt::Display for Error {
                 "no place is left above the last one the session was given"
             ),
             Self::Refused(refusal) => write!(f, "refused: {refusal}"),
+            Self::Locked => write!(f, "the store is open elsewhere"),
+            Self::NoStore => write!(f, "the directory holds no store"),
+            Self::Unfinished => write!(
+                f,
+                "the directory holds a store whose making did not end: it is to be made again"
+            ),
+            Self::Exists => write!(f, "a store is there already"),
+            Self::NoLockFile => write!(
+                f,
+                "the store has no lock file, and an open makes none: it was left out of a copy \
+                 or removed"
+            ),
+            Self::NotAMaking { name } => write!(
+                f,
+                "the directory holds {name:?}, which no unfinished making wrote: no store is made in it"
+            ),
+            Self::Manifest(error) => write!(f, "the manifest does not read: {error}"),
+            Self::File(error) => write!(f, "a file of the store is not in its format: {error}"),
+            Self::Damaged { what } => write!(f, "the store is damaged: {what}"),
+            Self::NoSession => write!(f, "the session has ended, or there is none"),
+            Self::Misplaced(misplaced) => {
+                write!(f, "the account of the places does not hold: {misplaced}")
+            }
         }
     }
 }
@@ -69,7 +137,19 @@ impl std::error::Error for Error {
             Self::Image { fault, .. } => Some(fault),
             Self::Io { error, .. } => Some(error),
             Self::Refused(refusal) => Some(refusal),
-            Self::NoPage { .. } | Self::NoNumber | Self::NoPlace => None,
+            Self::Misplaced(misplaced) => Some(misplaced),
+            Self::Manifest(error) | Self::File(error) => Some(error),
+            Self::NoPage { .. }
+            | Self::NoNumber
+            | Self::NoPlace
+            | Self::NoSession
+            | Self::Locked
+            | Self::NoStore
+            | Self::Unfinished
+            | Self::Exists
+            | Self::NoLockFile
+            | Self::NotAMaking { .. }
+            | Self::Damaged { .. } => None,
         }
     }
 }
@@ -149,6 +229,26 @@ pub enum Refusal {
         /// The page.
         page: PageNumber,
     },
+    /// A page of the top, or the root of the flat tree, is no page of the
+    /// epoch that the write-back makes: its table has no place for the
+    /// number, or a commit above the covered one adopted it.
+    NoSuchPage {
+        /// The page.
+        page: PageNumber,
+    },
+    /// The write-back covers a commit below the one that the newest epoch
+    /// covers.
+    Covers {
+        /// The commit the write-back covers.
+        covers: CommitVersion,
+        /// The commit the newest epoch covers.
+        covered: CommitVersion,
+    },
+    /// The identity counter of the write-back is below the one of the
+    /// newest epoch: a counter never goes back.
+    Counter,
+    /// The epochs are used up.
+    Epoch,
 }
 
 impl fmt::Display for Refusal {
@@ -180,6 +280,18 @@ impl fmt::Display for Refusal {
             Self::GivenUp { page } => {
                 write!(f, "page {page} is given up and named as a page that stays")
             }
+            Self::NoSuchPage { page } => {
+                write!(
+                    f,
+                    "page {page} is no page of the epoch the write-back makes"
+                )
+            }
+            Self::Covers { covers, covered } => write!(
+                f,
+                "the write-back covers commit {covers}, below commit {covered}, which is covered"
+            ),
+            Self::Counter => write!(f, "the identity counter of the write-back went back"),
+            Self::Epoch => write!(f, "no epoch is left"),
         }
     }
 }
@@ -199,8 +311,13 @@ mod tests {
 
     use lignin_format::v2::{Identity, PageNumber, Place};
 
+    use lignin_format::CommitVersion;
+
     use super::{Error, Refusal};
-    use crate::v2::image::ImageFault;
+    use crate::v2::{
+        image::ImageFault,
+        space::{Misplaced, PlaceState},
+    };
 
     fn page(number: u32) -> PageNumber {
         PageNumber::new(number).expect("a page number")
@@ -208,6 +325,18 @@ mod tests {
 
     fn place(index: u32) -> Place {
         Place::new(1, index).expect("a place")
+    }
+
+    fn version(raw: u64) -> CommitVersion {
+        CommitVersion::new(raw).expect("a version")
+    }
+
+    fn misplaced() -> Misplaced {
+        Misplaced {
+            place: place(40),
+            state: PlaceState::Free,
+            expected: PlaceState::Held,
+        }
     }
 
     fn no_page() -> ImageFault {
@@ -246,6 +375,36 @@ mod tests {
             (
                 Error::Refused(Refusal::PageTwice { page: page(7) }),
                 "refused: page 7 is in the write-back twice",
+            ),
+            (Error::NoSession, "the session has ended, or there is none"),
+            (Error::Locked, "the store is open elsewhere"),
+            (Error::NoStore, "the directory holds no store"),
+            (Error::Unfinished, "a store whose making did not end"),
+            (Error::Exists, "a store is there already"),
+            (Error::NoLockFile, "the store has no lock file"),
+            (
+                Error::NotAMaking {
+                    name: "notes.txt".to_owned(),
+                },
+                "the directory holds \"notes.txt\", which no unfinished making wrote",
+            ),
+            (
+                Error::Manifest(lignin_format::v2::Error::OldStore),
+                "the manifest does not read: ",
+            ),
+            (
+                Error::File(lignin_format::v2::Error::PageLength { len: 3 }),
+                "a file of the store is not in its format: ",
+            ),
+            (
+                Error::Damaged {
+                    what: "a page file is shorter than the manifest says",
+                },
+                "the store is damaged: a page file is shorter than the manifest says",
+            ),
+            (
+                Error::Misplaced(misplaced()),
+                "the account of the places does not hold: place 1@40 is free, not held",
             ),
         ];
         for (error, text) in errors {
@@ -301,6 +460,22 @@ mod tests {
                 "page 9 is in the top twice",
             ),
             (Refusal::GivenUp { page: page(9) }, "page 9 is given up"),
+            (
+                Refusal::NoSuchPage { page: page(9) },
+                "page 9 is no page of the epoch the write-back makes",
+            ),
+            (
+                Refusal::Covers {
+                    covers: version(3),
+                    covered: version(5),
+                },
+                "the write-back covers commit 3, below commit 5, which is covered",
+            ),
+            (
+                Refusal::Counter,
+                "the identity counter of the write-back went back",
+            ),
+            (Refusal::Epoch, "no epoch is left"),
         ];
         for (refusal, text) in refusals {
             let line = refusal.to_string();
@@ -332,9 +507,34 @@ mod tests {
             Error::NoPage { page: page(1) },
             Error::NoNumber,
             Error::NoPlace,
+            Error::NoSession,
+            Error::Locked,
+            Error::NoStore,
+            Error::Unfinished,
+            Error::Exists,
+            Error::NoLockFile,
+            Error::NotAMaking {
+                name: String::new(),
+            },
+            Error::Damaged { what: "" },
         ] {
             assert!(error.source().is_none(), "{error}");
         }
+        for error in [
+            Error::Manifest(lignin_format::v2::Error::OldStore),
+            Error::File(lignin_format::v2::Error::OldStore),
+        ] {
+            assert_eq!(
+                error.source().map(ToString::to_string),
+                Some(lignin_format::v2::Error::OldStore.to_string())
+            );
+        }
+        assert_eq!(
+            Error::Misplaced(misplaced())
+                .source()
+                .map(ToString::to_string),
+            Some(misplaced().to_string())
+        );
         // A refusal is the cause of the error that carries it, and what
         // the bytes failed is the cause of the refusal.
         let twice = Refusal::TopTwice { page: page(1) };

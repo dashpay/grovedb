@@ -1,0 +1,534 @@
+//! Why each place is in the state it is in: the sessions, the newest state
+//! of the table and those that are still held, and the pages that commits
+//! adopted.
+//!
+//! [`Space`] says which places are taken, held and free. The [`Ledger`] is
+//! what changes them, by the rules of [`seam`](super::seam):
+//!
+//! | What happens | Places |
+//! | --- | --- |
+//! | a session is given a place (S2, S3) | free to held |
+//! | a session is dropped, or a write-back is recorded | what it was given and did not write: held to free |
+//! | a commit adopts the pages of a load (S10) | stay held: only the log names them |
+//! | the record of a write-back is durable | its new places, and those of the adopted pages it covers: held to taken. The places it replaces: taken to held |
+//! | the write-back is handed over (S9) | each place it replaced that no held state of the table names: held to free |
+//! | the last holder of a state of the table lets go of it | each place that only it still named: held to free |
+//!
+//! The ledger reads no file and writes none. Whoever carries a step out on
+//! disk tells it when the step is durable.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
+};
+
+use lignin_format::{
+    v2::{list::PagePlace, Adopted, Moved, PageNumber, Place},
+    CommitVersion,
+};
+
+use super::{
+    error::{Error, Refusal},
+    rules::{Rule, Rules},
+    seam::WriteBack,
+    space::{PlaceState, Space},
+    table::{Edit, Head, Lineage, Table},
+};
+
+/// The name of a session in its ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SessionId(u64);
+
+/// What a session was given, and what a load wrote of it.
+#[derive(Debug, Default)]
+struct Given {
+    places: BTreeSet<Place>,
+    numbers: BTreeSet<PageNumber>,
+    /// The last place it was given (S3).
+    last: Option<Place>,
+    /// What a load wrote and no commit has adopted (S10).
+    staged: BTreeMap<PageNumber, Place>,
+}
+
+/// A place that left the newest state of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Retired {
+    page: PageNumber,
+    place: Place,
+    /// The order of the first state of the table that does not name it:
+    /// only states before that one can.
+    after: u64,
+}
+
+/// What a write-back is once it was held against the ledger: the lists of
+/// its record, in the order their format asks for (S11), and the head of
+/// the epoch it makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Prepared {
+    /// What the new epoch stands for.
+    pub(crate) head: Head,
+    /// Each page it wrote with its new place, and each number it gave up
+    /// with none, by number.
+    pub(crate) pages: Vec<PagePlace>,
+    /// The places that leave the table, ascending.
+    pub(crate) freed: Vec<Place>,
+    /// The pages that the commits it covers adopted, by number.
+    pub(crate) adopted: Vec<Adopted>,
+    /// The nodes it gave a place, by identity.
+    pub(crate) moved: Vec<Moved>,
+}
+
+/// A write-back whose record is durable and that was not handed over yet.
+#[derive(Debug)]
+struct Pending {
+    prepared: Prepared,
+    numbers: BTreeSet<PageNumber>,
+}
+
+/// The ledger of the places and page numbers of one open store.
+#[derive(Debug)]
+pub(crate) struct Ledger {
+    rules: Rules,
+    space: Space,
+    lineage: Arc<Lineage>,
+    latest: Arc<Table>,
+    next_order: u64,
+    /// Every state of the table that may still be held, by its order.
+    alive: BTreeMap<u64, Weak<Table>>,
+    /// The places that left the newest state and that a held state still
+    /// names, by the order of that state.
+    blocked: BTreeMap<u64, Vec<Retired>>,
+    /// The numbers that were given out and that the newest state has no
+    /// place for yet (S2).
+    numbers: BTreeSet<PageNumber>,
+    sessions: BTreeMap<SessionId, Given>,
+    next_session: u64,
+    /// The pages that commits above the covered one adopted, in the order
+    /// of their commits.
+    adopted: Vec<(CommitVersion, Adopted)>,
+    pending: Option<Pending>,
+}
+
+fn misplaced(result: Result<(), super::space::Misplaced>) -> Result<(), Error> {
+    result.map_err(Error::Misplaced)
+}
+
+impl Ledger {
+    /// The ledger of a store whose table is `table` as the records of its
+    /// journal left it and whose places are `space` as they left them,
+    /// after which the commits of `adoptions` adopted pages, in the order
+    /// of the commits.
+    pub(crate) fn new(
+        rules: Rules,
+        mut space: Space,
+        table: Table,
+        adoptions: Vec<(CommitVersion, Adopted)>,
+    ) -> Result<Self, Error> {
+        let lineage = table.lineage();
+        let mut next_order = table.order() + 1;
+        let mut latest = table;
+        if !adoptions.is_empty() {
+            let mut edit = Edit::of(&latest);
+            for (_, adopted) in &adoptions {
+                misplaced(space.change(adopted.place, PlaceState::Free, PlaceState::Held))?;
+                edit.set(adopted.page, Some(adopted.place));
+            }
+            latest = edit.finish(latest.head(), latest.moved_list(), next_order);
+            next_order += 1;
+        }
+        let latest = Arc::new(latest);
+        let alive = BTreeMap::from([(latest.order(), Arc::downgrade(&latest))]);
+        Ok(Self {
+            rules,
+            space,
+            lineage,
+            latest,
+            next_order,
+            alive,
+            blocked: BTreeMap::new(),
+            numbers: BTreeSet::new(),
+            sessions: BTreeMap::new(),
+            next_session: 0,
+            adopted: adoptions,
+            pending: None,
+        })
+    }
+
+    /// The newest state of the table.
+    pub(crate) fn latest(&self) -> Arc<Table> {
+        Arc::clone(&self.latest)
+    }
+
+    /// The account of the places.
+    pub(crate) fn space(&self) -> &Space {
+        &self.space
+    }
+
+    /// The pages that commits above the covered one adopted.
+    pub(crate) fn adopted(&self) -> &[(CommitVersion, Adopted)] {
+        &self.adopted
+    }
+
+    /// Begins a session: a write-back or a load.
+    pub(crate) fn begin(&mut self) -> Result<SessionId, Error> {
+        self.released()?;
+        let session = SessionId(self.next_session);
+        self.next_session += 1;
+        self.sessions.insert(session, Given::default());
+        Ok(session)
+    }
+
+    fn given(&mut self, session: SessionId) -> Result<&mut Given, Error> {
+        self.sessions.get_mut(&session).ok_or(Error::NoSession)
+    }
+
+    /// The lowest page number that the newest state of the table has no
+    /// place for and that is not reserved (S4), reserved for `session`.
+    pub(crate) fn number(&mut self, session: SessionId) -> Result<PageNumber, Error> {
+        self.given(session)?;
+        let mut from = PageNumber::MIN;
+        let number = loop {
+            let unused = self.latest.lowest_unused(from).ok_or(Error::NoNumber)?;
+            if !self.numbers.contains(&unused) {
+                break unused;
+            }
+            from = PageNumber::new(unused.get().checked_add(1).ok_or(Error::NoNumber)?)
+                .ok_or(Error::NoNumber)?;
+        };
+        self.numbers.insert(number);
+        self.given(session)?.numbers.insert(number);
+        Ok(number)
+    }
+
+    /// The lowest free place above the last that `session` was given (S3),
+    /// reserved for it (S2).
+    pub(crate) fn place(&mut self, session: SessionId) -> Result<Place, Error> {
+        let last = self.given(session)?.last;
+        let place = if self.rules.holds(Rule::FreePlaces) {
+            self.space.lowest_free(last).ok_or(Error::NoPlace)?
+        } else {
+            // The defect: the lowest place above the last, whatever names it.
+            let (file, index) = last.map_or((1, 1), |last| (last.file(), last.index() + 1));
+            Place::new(file, index).ok_or(Error::NoPlace)?
+        };
+        // Under the defect a place that something names is given out as
+        // it is.
+        let free = self.space.state(place) == PlaceState::Free;
+        if self.rules.holds(Rule::Reserved) && (free || self.rules.holds(Rule::FreePlaces)) {
+            misplaced(self.space.change(place, PlaceState::Free, PlaceState::Held))?;
+        }
+        let given = self.given(session)?;
+        given.places.insert(place);
+        given.last = Some(place);
+        Ok(place)
+    }
+
+    /// Ends a session that was neither recorded nor adopted: what it was
+    /// given is free again.
+    pub(crate) fn drop_session(&mut self, session: SessionId) -> Result<(), Error> {
+        let Some(given) = self.sessions.remove(&session) else {
+            return Ok(());
+        };
+        for place in &given.places {
+            misplaced(
+                self.space
+                    .change(*place, PlaceState::Held, PlaceState::Free),
+            )?;
+        }
+        for number in &given.numbers {
+            self.numbers.remove(number);
+        }
+        Ok(())
+    }
+
+    /// Holds a write of a load against what the load was given (S10), and
+    /// notes it once the image is written.
+    pub(crate) fn check_write(
+        &self,
+        session: SessionId,
+        page: PageNumber,
+        place: Place,
+    ) -> Result<(), Error> {
+        let given = self.sessions.get(&session).ok_or(Error::NoSession)?;
+        if !given.numbers.contains(&page) {
+            return Err(Refusal::ForeignPage { page }.into());
+        }
+        if !given.places.contains(&place) {
+            return Err(Refusal::ForeignPlace { place }.into());
+        }
+        if given.staged.contains_key(&page) {
+            return Err(Refusal::PageTwice { page }.into());
+        }
+        if given.staged.values().any(|written| *written == place) {
+            return Err(Refusal::PlaceTwice { place }.into());
+        }
+        Ok(())
+    }
+
+    /// Notes that the load `session` wrote the image of `page` at `place`.
+    pub(crate) fn wrote(
+        &mut self,
+        session: SessionId,
+        page: PageNumber,
+        place: Place,
+    ) -> Result<(), Error> {
+        self.check_write(session, page, place)?;
+        self.given(session)?.staged.insert(page, place);
+        Ok(())
+    }
+
+    /// What the load `session` wrote, by page number.
+    pub(crate) fn staged(&self, session: SessionId) -> Result<Vec<Adopted>, Error> {
+        let given = self.sessions.get(&session).ok_or(Error::NoSession)?;
+        Ok((given.staged.iter())
+            .map(|(&page, &place)| Adopted { page, place })
+            .collect())
+    }
+
+    /// The commit `version` adopts what the load `session` wrote: the
+    /// pages are in the newest state of the table from here on, and what
+    /// the load was given and did not write is free again.
+    pub(crate) fn adopt(
+        &mut self,
+        session: SessionId,
+        version: CommitVersion,
+    ) -> Result<Arc<Table>, Error> {
+        let given = self.sessions.remove(&session).ok_or(Error::NoSession)?;
+        let written: BTreeSet<Place> = given.staged.values().copied().collect();
+        for place in given.places.difference(&written) {
+            misplaced(
+                self.space
+                    .change(*place, PlaceState::Held, PlaceState::Free),
+            )?;
+        }
+        for number in &given.numbers {
+            self.numbers.remove(number);
+        }
+        let mut edit = Edit::of(&self.latest);
+        for (&page, &place) in &given.staged {
+            edit.set(page, Some(place));
+            self.adopted.push((version, Adopted { page, place }));
+        }
+        let table = edit.finish(
+            self.latest.head(),
+            self.latest.moved_list(),
+            self.next_order,
+        );
+        Ok(self.publish(table))
+    }
+
+    /// Makes `table` the newest state.
+    fn publish(&mut self, table: Table) -> Arc<Table> {
+        self.next_order = table.order() + 1;
+        let table = Arc::new(table);
+        self.alive.insert(table.order(), Arc::downgrade(&table));
+        self.latest = Arc::clone(&table);
+        table
+    }
+
+    /// Holds a write-back against the ledger, after its own check, and
+    /// makes the lists of its record. Nothing changes.
+    pub(crate) fn prepare(&self, session: SessionId, value: &WriteBack) -> Result<Prepared, Error> {
+        value.check()?;
+        let given = self.sessions.get(&session).ok_or(Error::NoSession)?;
+        let later = |page: PageNumber| {
+            (self.adopted.iter())
+                .any(|(version, adopted)| *version > value.covers() && adopted.page == page)
+        };
+        let mut pages = Vec::with_capacity(value.images().len() + value.given_up().len());
+        let mut freed = Vec::new();
+        let mut edit = Edit::of(&self.latest);
+        for ((page, place), _) in value.images() {
+            if !given.places.contains(&place) {
+                return Err(Refusal::ForeignPlace { place }.into());
+            }
+            let before = self.latest.place(page);
+            if later(page) || (before.is_none() && !given.numbers.contains(&page)) {
+                return Err(Refusal::ForeignPage { page }.into());
+            }
+            freed.extend(before);
+            edit.set(page, Some(place));
+            pages.push(PagePlace {
+                page,
+                place: Some(place),
+            });
+        }
+        for &page in value.given_up() {
+            let Some(before) = self.latest.place(page).filter(|_| !later(page)) else {
+                return Err(Refusal::ForeignPage { page }.into());
+            };
+            freed.push(before);
+            edit.set(page, None);
+            pages.push(PagePlace { page, place: None });
+        }
+        // The pages that stay are pages of the new epoch: as the covered
+        // commit has them, so none that a later commit adopted.
+        let stays = (value.top_pages().iter().map(|(page, _)| *page)).chain(value.flat_root());
+        for page in stays {
+            if edit.place(page).is_none() || later(page) {
+                return Err(Refusal::NoSuchPage { page }.into());
+            }
+        }
+        let head = self.latest.head();
+        if value.covers() < head.covers {
+            return Err(Refusal::Covers {
+                covers: value.covers(),
+                covered: head.covers,
+            }
+            .into());
+        }
+        if value.counter() < head.counter {
+            return Err(Refusal::Counter.into());
+        }
+        let Some(epoch) = head.epoch.next() else {
+            return Err(Refusal::Epoch.into());
+        };
+        let mut adopted: Vec<Adopted> = (self.adopted.iter())
+            .filter(|(version, _)| *version <= value.covers())
+            .map(|(_, adopted)| *adopted)
+            .collect();
+        let mut moved = value.moved_nodes().to_vec();
+        pages.sort_unstable_by_key(|page| page.page);
+        freed.sort_unstable();
+        adopted.sort_unstable_by_key(|adopted| adopted.page);
+        moved.sort_unstable_by_key(|moved| moved.identity);
+        Ok(Prepared {
+            head: Head {
+                epoch,
+                covers: value.covers(),
+                counter: value.counter(),
+                flat_root: value.flat_root(),
+            },
+            pages,
+            freed,
+            adopted,
+            moved,
+        })
+    }
+
+    /// The record of the write-back that `prepared` was made of is
+    /// durable: its places are taken, those it replaced are free on disk
+    /// and held until the hand-over, and what the session was given beside
+    /// is free.
+    pub(crate) fn recorded(&mut self, session: SessionId, prepared: Prepared) -> Result<(), Error> {
+        let given = self.sessions.remove(&session).ok_or(Error::NoSession)?;
+        let mut unwritten = given.places;
+        for adopted in &prepared.adopted {
+            misplaced(
+                self.space
+                    .change(adopted.place, PlaceState::Held, PlaceState::Taken),
+            )?;
+        }
+        (self.adopted).retain(|(version, _)| *version > prepared.head.covers);
+        for page in &prepared.pages {
+            if let Some(place) = page.place {
+                misplaced(
+                    self.space
+                        .change(place, PlaceState::Held, PlaceState::Taken),
+                )?;
+                unwritten.remove(&place);
+            }
+        }
+        for place in &prepared.freed {
+            misplaced(
+                self.space
+                    .change(*place, PlaceState::Taken, PlaceState::Held),
+            )?;
+        }
+        for place in unwritten {
+            misplaced(self.space.change(place, PlaceState::Held, PlaceState::Free))?;
+        }
+        self.pending = Some(Pending {
+            prepared,
+            numbers: given.numbers,
+        });
+        Ok(())
+    }
+
+    /// Whether a write-back was recorded and not handed over yet.
+    pub(crate) fn owes_hand_over(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Hands the recorded write-back over: the newest state of the table
+    /// is that of its epoch, with the pages that commits adopted since,
+    /// and each place it replaced is free once no held state names it
+    /// (S9).
+    pub(crate) fn hand_over(&mut self) -> Result<Arc<Table>, Error> {
+        let Some(pending) = self.pending.take() else {
+            return Err(Error::NoSession);
+        };
+        let Pending { prepared, numbers } = pending;
+        for number in &numbers {
+            self.numbers.remove(number);
+        }
+        let before = Arc::clone(&self.latest);
+        let mut edit = Edit::of(&before);
+        let mut retired = Vec::with_capacity(prepared.freed.len());
+        let after = self.next_order;
+        for page in &prepared.pages {
+            if let Some(place) = edit.set(page.page, page.place) {
+                retired.push(Retired {
+                    page: page.page,
+                    place,
+                    after,
+                });
+            }
+        }
+        let table = edit.finish(prepared.head, Arc::from(prepared.moved), after);
+        self.publish(table);
+        drop(before);
+        self.released()?;
+        for place in retired {
+            self.settle(place, None)?;
+        }
+        Ok(self.latest())
+    }
+
+    /// Frees a retired place, or notes the held state that still names it.
+    fn settle(&mut self, retired: Retired, not: Option<u64>) -> Result<(), Error> {
+        let alive = if self.rules.holds(Rule::HeldTables) {
+            self.alive.range(..retired.after)
+        } else {
+            // The defect: no held state of the table is asked.
+            self.alive.range(..0)
+        };
+        let blocker = (alive.rev())
+            .filter(|(order, _)| Some(**order) != not)
+            .find(|(_, table)| {
+                (table.upgrade())
+                    .is_some_and(|table| table.place(retired.page) == Some(retired.place))
+            })
+            .map(|(order, _)| *order);
+        match blocker {
+            Some(order) => self.blocked.entry(order).or_default().push(retired),
+            None => misplaced(self.space.change(
+                retired.place,
+                PlaceState::Held,
+                PlaceState::Free,
+            ))?,
+        }
+        Ok(())
+    }
+
+    /// Takes in the states of the table that nobody holds any more: each
+    /// place that only such a state still named is free (S9).
+    pub(crate) fn released(&mut self) -> Result<(), Error> {
+        for order in self.lineage.take_released() {
+            self.alive.remove(&order);
+            for retired in self.blocked.remove(&order).unwrap_or_default() {
+                self.settle(retired, Some(order))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many places are held because a held state of the table still
+    /// names them.
+    pub(crate) fn blocked(&self) -> usize {
+        self.blocked.values().map(Vec::len).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests;
