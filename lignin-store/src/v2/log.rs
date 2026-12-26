@@ -594,7 +594,7 @@ pub(crate) fn read_log(
         for (offset, group) in &mut groups {
             last = group.version();
             read.last = Some((group.version(), group.counter()));
-            if group.version() > covered {
+            if group.version() > covered || !rules.holds(Rule::AboveCovered) {
                 let end = offset as usize + group.encoded_len();
                 read.groups.extend_from_slice(&bytes[offset as usize..end]);
                 read.facts.push(GroupFacts {

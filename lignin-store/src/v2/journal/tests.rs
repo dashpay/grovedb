@@ -142,6 +142,15 @@ fn records_are_made_durable_one_by_one_and_read_back_from_a_position() {
             "{from}"
         );
     }
+    // Without the rule the records before the position are read as well:
+    // the planted defect. The store begins a file of the journal with
+    // each base, so no store of the campaign has a record before its
+    // position, and this is the test that finds it.
+    let planted = Rules::ALL.without(Rule::FromPosition);
+    assert_eq!(
+        read_journal(&vfs, &dir(), &files, positions[2], planted).expect("the journal"),
+        records
+    );
     // No record begins inside a record, or behind the end.
     for offset in [positions[1].offset + 1, positions[3].offset + 1] {
         let inside = Position {

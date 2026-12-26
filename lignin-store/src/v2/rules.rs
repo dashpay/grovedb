@@ -29,16 +29,62 @@ pub enum Rule {
     /// whose checksums hold, is no end of the journal: the store is
     /// refused, and nothing is cut.
     KnownKinds,
+    /// The log is durable up to the commit a write-back covers before the
+    /// record of the write-back is appended.
+    LogFirst,
+    /// The images of a write-back are durable before its record is
+    /// appended.
+    PagesFirst,
+    /// The images of a load are durable before a commit can adopt them.
+    LoadFirst,
+    /// A durable manifest names a page file before a record names a place
+    /// in it.
+    FileNamedFirst,
+    /// The table of a base is the one its last record left, without the
+    /// pages that commits adopted since.
+    BaseAsRecorded,
+    /// The free map of a base is made from what its table and its own
+    /// pages name, and not from the account of the running store.
+    CleanFreeMap,
+    /// The pages of a base are durable before the manifest names them.
+    BasePagesFirst,
+    /// No record that lies before the position of the base in the journal
+    /// is applied.
+    FromPosition,
+    /// Only the commits above the covered one bring the pages they
+    /// adopted: at and below it the table is the records'.
+    AboveCovered,
+    /// A file of the log is named no more only once a durable record
+    /// covers every commit in it.
+    LogCut,
+    /// The file of the journal before a base is removed only once the
+    /// manifest of the base is durable.
+    JournalCut,
+    /// The pages of the base in force keep their places until the
+    /// manifest of the next base is durable.
+    BaseKept,
 }
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 17] = [
         Self::Reserved,
         Self::FreePlaces,
         Self::HeldTables,
         Self::ManifestLast,
         Self::KnownKinds,
+        Self::LogFirst,
+        Self::PagesFirst,
+        Self::LoadFirst,
+        Self::FileNamedFirst,
+        Self::BaseAsRecorded,
+        Self::CleanFreeMap,
+        Self::BasePagesFirst,
+        Self::FromPosition,
+        Self::AboveCovered,
+        Self::LogCut,
+        Self::JournalCut,
+        Self::BaseKept,
     ];
 
     /// The rule's name, as a run of the campaign is told it.
@@ -49,6 +95,18 @@ impl Rule {
             Self::HeldTables => "held-tables",
             Self::ManifestLast => "manifest-last",
             Self::KnownKinds => "known-kinds",
+            Self::LogFirst => "log-first",
+            Self::PagesFirst => "pages-first",
+            Self::LoadFirst => "load-first",
+            Self::FileNamedFirst => "file-named-first",
+            Self::BaseAsRecorded => "base-as-recorded",
+            Self::CleanFreeMap => "clean-free-map",
+            Self::BasePagesFirst => "base-pages-first",
+            Self::FromPosition => "from-position",
+            Self::AboveCovered => "above-covered",
+            Self::LogCut => "log-cut",
+            Self::JournalCut => "journal-cut",
+            Self::BaseKept => "base-kept",
         }
     }
 

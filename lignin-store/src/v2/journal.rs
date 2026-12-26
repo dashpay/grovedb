@@ -324,6 +324,14 @@ impl Journal {
         let _ = self.vfs.remove_file(&path);
     }
 
+    /// The planted defect of `Rule::JournalCut`: the name of the file
+    /// that takes records is removed while the manifest in force still
+    /// names it.
+    pub(crate) fn cut_early(&mut self) {
+        let path = (self.dir.join(JOURNAL_DIR)).join(numbered_name(self.active.id, "jnl"));
+        let _ = self.vfs.remove_file(&path);
+    }
+
     /// The manifest that named `next` was not made: the file is removed,
     /// and the journal stays where it is.
     pub(crate) fn not_begun(&mut self, next: JournalFile) {
@@ -384,7 +392,10 @@ pub(crate) fn read_journal(
         // In the file the base's position lies in, the records before it
         // are of the base: one applied again could free a place that the
         // base itself uses.
-        let begin = if at == 0 { from.offset } else { 0 };
+        let begin = match at == 0 && rules.holds(Rule::FromPosition) {
+            true => from.offset,
+            false => 0,
+        };
         let mut met = begin <= FileHeader::ENCODED_LEN as u64;
         for (offset, framed) in &mut scan {
             met |= offset == begin;

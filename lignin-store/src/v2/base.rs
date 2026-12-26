@@ -92,6 +92,18 @@ pub(crate) fn lay_out(
     space: &mut Space,
     shared: Option<(&Table, &Lies)>,
 ) -> Result<(Lies, Vec<OwnPage>), Error> {
+    lay_out_with(table, space, shared, true)
+}
+
+/// As [`lay_out`]. With `clean` false it is the planted defect of
+/// `Rule::CleanFreeMap`: the free map says what `space` says, with every
+/// place that the running store holds or has given out.
+pub(crate) fn lay_out_with(
+    table: &Table,
+    space: &mut Space,
+    shared: Option<(&Table, &Lies)>,
+    clean_map: bool,
+) -> Result<(Lies, Vec<OwnPage>), Error> {
     let mut lies = Lies::default();
     let mut pages = Vec::new();
     for (index, part) in table.parts().iter().enumerate() {
@@ -154,7 +166,11 @@ pub(crate) fn lay_out(
                 .min(Place::MAX_INDEX);
             for index in first..=last {
                 let at = Place::new(file, index).ok_or(Error::NoPlace)?;
-                if clean.state(at) != PlaceState::Taken {
+                let free = match clean_map {
+                    true => clean.state(at) != PlaceState::Taken,
+                    false => space.state(at) == PlaceState::Free,
+                };
+                if free {
                     builder.free(at).map_err(format)?;
                 }
             }

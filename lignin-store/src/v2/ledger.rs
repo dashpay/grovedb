@@ -28,7 +28,7 @@ use lignin_format::{
 };
 
 use super::{
-    base::{lay_out, Lies, OwnPage},
+    base::{lay_out_with, Lies, OwnPage},
     error::{Error, Refusal},
     rules::{Rule, Rules},
     seam::WriteBack,
@@ -628,7 +628,9 @@ impl Ledger {
     /// a state of its own, which nothing holds.
     pub(crate) fn recorded_table(&self) -> Table {
         let mut edit = Edit::of(&self.latest);
-        for (_, adopted) in &self.adopted {
+        // Without the rule the defect: the adopted pages stay in it.
+        let adopted = (self.adopted.iter()).filter(|_| self.rules.holds(Rule::BaseAsRecorded));
+        for (_, adopted) in adopted {
             edit.set(adopted.page, None);
         }
         edit.finish(self.latest.head(), self.latest.moved_list(), u64::MAX)
@@ -641,7 +643,19 @@ impl Ledger {
         table: &Table,
         shared: (&Table, &Lies),
     ) -> Result<(Lies, Vec<OwnPage>), Error> {
-        lay_out(table, &mut self.space, Some(shared))
+        if !self.rules.holds(Rule::BaseKept) {
+            // The defect: the directory and the free map of the base in
+            // force are places like any other for the next one.
+            let (_, lies) = shared;
+            for place in (lies.directory.iter()).chain(&lies.free_map) {
+                misplaced(
+                    self.space
+                        .change(*place, PlaceState::Taken, PlaceState::Free),
+                )?;
+            }
+        }
+        let clean = self.rules.holds(Rule::CleanFreeMap);
+        lay_out_with(table, &mut self.space, Some(shared), clean)
     }
 
     /// A base took the place of another: the pages of `gone` that `stays`
@@ -650,6 +664,9 @@ impl Ledger {
     pub(crate) fn base_replaced(&mut self, stays: &Lies, gone: &Lies) -> Result<(), Error> {
         let kept: BTreeSet<Place> = stays.places().collect();
         for place in gone.places().filter(|place| !kept.contains(place)) {
+            if !self.rules.holds(Rule::BaseKept) && self.space.state(place) == PlaceState::Free {
+                continue;
+            }
             misplaced(
                 self.space
                     .change(place, PlaceState::Taken, PlaceState::Free),

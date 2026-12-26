@@ -87,6 +87,7 @@ use super::{
     ledger::SessionId,
     log::{group_facts, NotAppended},
     pool::Frame,
+    rules::Rule,
     seam::{Load, Places, WriteBack},
     store::{State, Store, View},
     table::filler,
@@ -415,7 +416,8 @@ impl<'s> LoadSession<'s> {
     pub fn finish(mut self) -> Result<Loaded<'s>, Error> {
         self.flush()?;
         self.store.name_page_files(&self.files, false)?;
-        for file in &self.files {
+        let durable = self.store.options().rules.holds(Rule::LoadFirst);
+        for file in self.files.iter().filter(|_| durable) {
             if let Err(error) = self.store.core.own(*file)?.sync() {
                 self.store.end("a sync of a page file failed");
                 return Err(io("syncing a page file")(error));
@@ -566,6 +568,7 @@ impl Store {
             error
         };
         let vfs = &*self.core.vfs;
+        let rules = self.options().rules;
         let mut files = BTreeSet::new();
         for page in &pages {
             self.core.pool.forget(page.place);
@@ -580,7 +583,7 @@ impl Store {
         if let Err(error) = self.name_page_files(&files, true) {
             return Err(not_made(self, error));
         }
-        for file in &files {
+        for file in (files.iter()).filter(|_| rules.holds(Rule::BasePagesFirst)) {
             let synced = self.core.own(*file).and_then(|file| {
                 file.sync().map_err(|error| {
                     self.end("a sync of a page file failed");
@@ -606,6 +609,12 @@ impl Store {
             let (covered, logs) = {
                 let log = self.log();
                 (log.covered(head.covers), log.live(None)?)
+            };
+            // The defect: every file of the log but the one that takes
+            // groups is named no more.
+            let covered = match rules.holds(Rule::LogCut) {
+                true => covered,
+                false => logs.len() - 1,
             };
             let logs = &logs[covered..];
             let state = self.state();
@@ -661,6 +670,11 @@ impl Store {
                 return Err(not_made(self, error));
             }
         };
+        if !rules.holds(Rule::JournalCut) {
+            // The defect: the file of the journal that the base in force
+            // names is removed before the next base is in force.
+            self.journal().cut_early();
+        }
         match install_manifest(vfs, &self.core.dir, &manifest) {
             Ok(()) => {}
             Err(Install::NotMade(error)) => {
@@ -737,7 +751,8 @@ impl<'s> WriteSession<'s> {
             }
             .into());
         }
-        if durable < value.covers() {
+        let rules = store.options().rules;
+        if durable < value.covers() && rules.holds(Rule::LogFirst) {
             store.sync_log()?;
         }
         // The fillers that the epoch needs and those it needs no more are
@@ -790,8 +805,10 @@ impl<'s> WriteSession<'s> {
             files.insert(first.file());
             at = next;
         }
-        store.name_page_files(&files, true)?;
-        for file in &files {
+        if rules.holds(Rule::FileNamedFirst) {
+            store.name_page_files(&files, true)?;
+        }
+        for file in (files.iter()).filter(|_| rules.holds(Rule::PagesFirst)) {
             if let Err(error) = store.core.own(*file)?.sync() {
                 store.end("a sync of a page file failed");
                 return Err(io("syncing a page file")(error));
@@ -831,6 +848,11 @@ impl<'s> WriteSession<'s> {
         }
         store.state().ledger.recorded(session, prepared)?;
         self.session = None;
+        if !rules.holds(Rule::FileNamedFirst) {
+            // The defect: the record is durable before the manifest names
+            // the files of its places.
+            store.name_page_files(&files, true)?;
+        }
 
         // The pages of the top that it wrote are kept from what it was
         // given, with no read.
