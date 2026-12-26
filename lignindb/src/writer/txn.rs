@@ -5158,6 +5158,32 @@ impl<'s> Txn<'s> {
         Ok(())
     }
 
+    /// In a build with debug assertions: `key` is the key of a node that
+    /// its handle says it made, in a change set that is taken as tight.
+    /// Such a node takes its identity with nothing looked up, on the
+    /// handle's word that the key had no node. A handle that was opened
+    /// with no root says so of every node it puts, whatever its Merk
+    /// holds, and a batch that believed it would make a second node
+    /// under a key. So the word is held to what a read of the key finds
+    /// outside the pages, in the Merk that stands under the prefix: the
+    /// transaction's own note of the key, else that of the committed
+    /// Merk. A key that has a node there fails the application by name.
+    /// The pages are not asked.
+    ///
+    /// A transaction that a commit has met is not held to it: it reads
+    /// its own writes before the commit's, so a handle of it can miss a
+    /// node that the commit made, and its commit is refused.
+    #[cfg(debug_assertions)]
+    fn made_under_no_node(state: &State, under: &Under, subtree: Subtree, key: &[u8]) {
+        let stands = matches!(Self::noted_in(state, under, key), Some(Some(_)));
+        assert!(
+            !stands,
+            "a node that its handle made is under a key that has a node: the key {key:02x?} of \
+             {subtree}, in a change set that is taken as tight. The handle did not read its Merk \
+             as it is"
+        );
+    }
+
     /// Reads what the change set `merk` does to the transaction, and
     /// changes nothing. `told` is what the application was told of the
     /// batch and, where the batch took a subtree out, what stood under
@@ -5304,6 +5330,10 @@ impl<'s> Txn<'s> {
                 None if made => {
                     if beside {
                         Counts::add(&counts.made_beside_unreached);
+                    }
+                    #[cfg(debug_assertions)]
+                    if told.tight && state.met == 0 && !state.may_hold_unreached(&under) {
+                        Self::made_under_no_node(state, &under, subtree, node.key);
                     }
                     let identity = self.session.source.take();
                     (identity.ok_or(WriterError::NoIdentityLeft)?, Old::None)

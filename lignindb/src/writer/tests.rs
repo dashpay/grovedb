@@ -1549,7 +1549,9 @@ fn a_transaction_that_reads_one_version_reads_it_whatever_is_committed_after() {
 /// node, and a read by key that had a place of the key reads the node
 /// that was put last, also once a rewind took a put back. With the rule
 /// planted out the second put of a key makes a second node, and the
-/// read by key follows its place to the first.
+/// read by key follows its place to the first: a build with debug
+/// assertions holds the handle's word to what the transaction wrote,
+/// and fails that put by name.
 #[test]
 fn a_change_set_under_a_tree_that_keeps_flat_records_is_not_taken_as_tight() {
     // One node that its handle made and states as the root, in a batch
@@ -1612,6 +1614,21 @@ fn a_change_set_under_a_tree_that_keeps_flat_records_is_not_taken_as_tight() {
     };
     let (four, six) = (Some(b"four".to_vec()), Some(b"six".to_vec()));
     assert_eq!(history(None), (four, six));
-    let (one, two) = (Some(b"one".to_vec()), Some(b"two".to_vec()));
-    assert_eq!(history(Some(Fault::TightUnderFlatRecords)), (one, two));
+    let planted = catch_unwind(AssertUnwindSafe(|| {
+        history(Some(Fault::TightUnderFlatRecords))
+    }));
+    plant(None);
+    // A build with debug assertions holds the handle's word to what the
+    // transaction wrote, and fails the second put of the key by name.
+    #[cfg(debug_assertions)]
+    {
+        let panic = planted.expect_err("the put is held to its key");
+        let said = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(said.contains("under a key that has a node"), "{said}");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let (one, two) = (Some(b"one".to_vec()), Some(b"two".to_vec()));
+        assert_eq!(planted.ok(), Some((one, two)));
+    }
 }
