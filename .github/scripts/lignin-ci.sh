@@ -50,6 +50,9 @@
 #                                         with the committed one; ARGS follow
 #                                         `lignin-golden record`
 #   lignin-ci.sh fuzz-decoders SECONDS    each fuzz target of lignin-format
+#                                         for SECONDS, LIGNIN_FUZZ_JOBS of
+#                                         them beside each other (half the
+#                                         processors where it is not set)
 #   lignin-ci.sh miri-schedules SEEDS     the pool's races under SEEDS of
 #                                         Miri's schedules
 #   lignin-ci.sh crash [ARGS]             the store crash campaign: the
@@ -574,18 +577,46 @@ fuzz-decoders)
         say "no lignin-format/fuzz/Cargo.toml: nothing to fuzz"
         exit 0
     fi
+    # The targets run beside each other, LIGNIN_FUZZ_JOBS at a time: half
+    # the processors where it is not set, so that each target has a core
+    # of its own where two processors share one. A target runs for SECONDS
+    # however many run beside it. What it prints is kept and shown when
+    # the targets that ran with it have ended.
+    processors=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)
+    jobs=${LIGNIN_FUZZ_JOBS:-$(((processors + 1) / 2))}
+    case $jobs in
+    '' | 0 | *[!0-9]*) fail "LIGNIN_FUZZ_JOBS is no count above 0: $jobs" ;;
+    esac
     seeds=$(mktemp -d)
-    trap 'rm -rf "$seeds"' EXIT
+    output=$(mktemp -d)
+    trap 'rm -rf "$seeds" "$output"' EXIT
     cd lignin-format/fuzz
     ./seed.sh "$seeds"
     cargo "+$nightly" fuzz build -s none --debug-assertions
     targets=$(listed cargo "+$nightly" fuzz list)
-    for target in $targets; do
-        say "cargo fuzz run $target for $seconds s"
-        mkdir -p "corpus/$target" "$seeds/$target"
-        cargo "+$nightly" fuzz run -s none --debug-assertions "$target" \
-            "corpus/$target" "$seeds/$target" -- -max_total_time="$seconds" -rss_limit_mb=2048
+    # shellcheck disable=SC2086
+    set -- $targets
+    failed=
+    while [ $# -gt 0 ]; do
+        together=("${@:1:$jobs}")
+        shift "${#together[@]}"
+        say "cargo fuzz run ${together[*]}, each for $seconds s"
+        pids=()
+        for target in "${together[@]}"; do
+            mkdir -p "corpus/$target" "$seeds/$target"
+            cargo "+$nightly" fuzz run -s none --debug-assertions "$target" \
+                "corpus/$target" "$seeds/$target" -- -max_total_time="$seconds" -rss_limit_mb=2048 \
+                >"$output/$target" 2>&1 &
+            pids+=("$!")
+        done
+        for at in "${!together[@]}"; do
+            target=${together[$at]}
+            wait "${pids[$at]}" || failed="$failed $target"
+            say "$target"
+            cat "$output/$target"
+        done
     done
+    [ -z "$failed" ] || fail "fuzz targets that failed:$failed"
     ;;
 
 crash)
