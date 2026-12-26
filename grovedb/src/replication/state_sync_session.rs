@@ -1761,46 +1761,36 @@ impl<'db> MultiStateSyncSession<'db> {
     /// Note this does not weaken the group-splitting guarantee: it makes
     /// groups *close sooner*, and the commit guard in
     /// [`Self::intermediate_commit_decision`] is untouched.
-    fn activation_order(
+    fn take_axis_secondaries(
         self: &mut Pin<Box<MultiStateSyncSession<'db>>>,
-        subtrees_metadata: SubtreesMetadata,
+        subtrees_metadata: &mut SubtreesMetadata,
     ) -> Vec<(SubtreePrefix, SubtreeMetadata)> {
-        fn is_secondary(metadata: &SubtreeMetadata) -> bool {
-            matches!(metadata, SubtreeMetadata::IndexedSecondary { .. })
+        if self.secondary_owner.is_empty() {
+            return Vec::new();
         }
-
-        // Secondaries parked in an earlier round outrank anything
-        // discovered since.
-        let mut ordered: Vec<(SubtreePrefix, SubtreeMetadata)> = Vec::new();
+        let parked_candidates: Vec<SubtreePrefix> = self.secondary_owner.keys().copied().collect();
+        let mut taken = Vec::new();
         let pending_slot = self.as_mut().pending_discovered_subtrees();
-        let mut pending_drained = false;
         if let Some(pending) = pending_slot.as_mut() {
-            let parked: Vec<SubtreePrefix> = pending
-                .data
-                .iter()
-                .filter(|(_, metadata)| is_secondary(metadata))
-                .map(|(prefix, _)| *prefix)
-                .collect();
-            for prefix in parked {
-                if let Some(metadata) = pending.data.remove(&prefix) {
-                    ordered.push((prefix, metadata));
-                }
+            for prefix in &parked_candidates {
+                taken.extend(pending.data.remove_entry(prefix));
             }
-            pending_drained = pending.data.is_empty();
+            if pending.data.is_empty() {
+                *pending_slot = None;
+            }
         }
-        if pending_drained {
-            // Never leave an empty-but-present pending batch behind:
-            // `is_sync_completed` reads it as "still work to do".
-            *pending_slot = None;
-        }
-
-        let (secondaries, rest): (Vec<_>, Vec<_>) = subtrees_metadata
+        let incoming_candidates: Vec<SubtreePrefix> = subtrees_metadata
             .data
-            .into_iter()
-            .partition(|(_, metadata)| is_secondary(metadata));
-        ordered.extend(secondaries);
-        ordered.extend(rest);
-        ordered
+            .iter()
+            .filter(|(_, metadata)| matches!(metadata, SubtreeMetadata::IndexedSecondary { .. }))
+            .map(|(prefix, _)| *prefix)
+            .collect();
+        for prefix in incoming_candidates {
+            if let Some(entry) = subtrees_metadata.data.remove_entry(&prefix) {
+                taken.push(entry);
+            }
+        }
+        taken
     }
 
     /// Prepares a synchronization session for the newly discovered subtrees and
@@ -1838,7 +1828,7 @@ impl<'db> MultiStateSyncSession<'db> {
     ///   ensure seamless state synchronization.
     fn prepare_sync_state_sessions(
         self: &mut Pin<Box<MultiStateSyncSession<'db>>>,
-        subtrees_metadata: SubtreesMetadata,
+        mut subtrees_metadata: SubtreesMetadata,
         grove_version: &GroveVersion,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let mut res = vec![];
@@ -1849,19 +1839,23 @@ impl<'db> MultiStateSyncSession<'db> {
         // discovered in one go, and this is the only place it is turned
         // into live restorers.
         let mut free_slots = self.free_in_flight_slots();
-        let mut deferred = SubtreesMetadata::new();
+        let mut secondaries = self
+            .take_axis_secondaries(&mut subtrees_metadata)
+            .into_iter();
 
-        for (prefix, prefix_metadata) in self.activation_order(subtrees_metadata) {
+        while free_slots != Some(0) {
+            let Some((prefix, prefix_metadata)) = secondaries
+                .next()
+                .or_else(|| subtrees_metadata.data.pop_first())
+            else {
+                break;
+            };
             if self.processed_prefixes.contains(&prefix)
                 || self.current_prefixes.contains_key(&prefix)
             {
                 continue;
             }
             if let Some(slots) = free_slots.as_mut() {
-                if *slots == 0 {
-                    deferred.data.insert(prefix, prefix_metadata);
-                    continue;
-                }
                 *slots -= 1;
             }
             let next_chunks_ids = match prefix_metadata {
@@ -1908,6 +1902,8 @@ impl<'db> MultiStateSyncSession<'db> {
             res.push(next_chunks_ids);
         }
 
+        subtrees_metadata.data.extend(secondaries);
+        let deferred = subtrees_metadata;
         if !deferred.data.is_empty() {
             match self.as_mut().pending_discovered_subtrees() {
                 None => *self.as_mut().pending_discovered_subtrees() = Some(deferred),
@@ -2022,6 +2018,7 @@ impl fmt::Debug for SubtreesMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn subtrees_metadata_debug_lists_every_variant() {
@@ -2058,5 +2055,79 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(rendered.lines().count(), 3, "{rendered}");
+    }
+
+    #[test]
+    fn take_axis_secondaries_keeps_parked_work_ahead_of_new_work() {
+        let dir = TempDir::new().expect("should create a temporary database directory");
+        let db = GroveDb::open(dir.path()).expect("should open the temporary database");
+        let mut session = MultiStateSyncSession::new(
+            &db,
+            [0; 32],
+            1,
+            CURRENT_STATE_SYNC_VERSION,
+            RestoreCommitMode::incremental(),
+        );
+
+        let parked_prefix = [4; 32];
+        let incoming_prefix = [1; 32];
+        let regular_prefix = [3; 32];
+        let primary_prefix = [9; 32];
+
+        session
+            .as_mut()
+            .secondary_owner()
+            .insert(parked_prefix, (primary_prefix, 0));
+        session
+            .as_mut()
+            .secondary_owner()
+            .insert(incoming_prefix, (primary_prefix, 1));
+
+        let mut pending = SubtreesMetadata::new();
+        pending.data.insert(
+            parked_prefix,
+            SubtreeMetadata::IndexedSecondary {
+                primary_prefix,
+                axis_tag: 0,
+            },
+        );
+        pending.data.insert(
+            regular_prefix,
+            SubtreeMetadata::Ordinary {
+                path: vec![b"parked".to_vec()],
+                actual_value_hash: [0; 32],
+                elem_value_hash: [0; 32],
+            },
+        );
+        *session.as_mut().pending_discovered_subtrees() = Some(pending);
+
+        let mut incoming = SubtreesMetadata::new();
+        incoming.data.insert(
+            incoming_prefix,
+            SubtreeMetadata::IndexedSecondary {
+                primary_prefix,
+                axis_tag: 1,
+            },
+        );
+        incoming.data.insert(
+            [5; 32],
+            SubtreeMetadata::Ordinary {
+                path: vec![b"incoming".to_vec()],
+                actual_value_hash: [0; 32],
+                elem_value_hash: [0; 32],
+            },
+        );
+
+        let taken = session.take_axis_secondaries(&mut incoming);
+        let taken_prefixes: Vec<_> = taken.iter().map(|(prefix, _)| *prefix).collect();
+        assert_eq!(taken_prefixes, vec![parked_prefix, incoming_prefix]);
+        assert!(session
+            .as_ref()
+            .pending_discovered_subtrees
+            .as_ref()
+            .expect("regular parked work should remain")
+            .data
+            .contains_key(&regular_prefix));
+        assert!(incoming.data.contains_key(&[5; 32]));
     }
 }
