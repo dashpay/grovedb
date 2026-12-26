@@ -862,13 +862,29 @@ impl Access for LigninUnkept<'_> {
 
     fn committed_node(&self, subtree: &Prefix, key: &[u8]) -> Result<Option<StoredNode>, Error> {
         let (pages, of) = (Under(&self.base), Subtree::new(*subtree));
-        match self.txn.committed_read(&pages, of, key, false)? {
-            Read::None => Ok(None),
-            Read::Page(node) => Ok(Some(node)),
+        let page = match self.txn.committed_read(&pages, of, key, false)? {
             Read::Entry(identity, record) => {
-                (self.stored(subtree, identity, &record, false)).map(Some)
+                return (self.stored(subtree, identity, &record, false)).map(Some);
             }
+            Read::Page(node) if node.record.is_none() => return Ok(Some(node)),
+            Read::Page(node) => Some(node),
+            Read::None => None,
+        };
+        // No node is committed under the key. Under a tree that keeps
+        // flat records the key can hold a flat record, and the
+        // committed read answers with its bytes as the read by key
+        // does ([`Self::read`]): the record as the commits left it.
+        if !self.txn.committed_keeps_flat_under(&pages, of)? {
+            return Ok(page);
         }
+        let held = match (self.txn).committed_flat_read(&pages, Unit::data(of), key)? {
+            Flat::Held(held) => held.map(|value| value.to_vec()),
+            Flat::Pages(prefix) if prefix == of => return Ok(page),
+            Flat::Pages(prefix) => {
+                Access::record(&*self.base, Keyspace::Data, prefix.as_bytes(), key)?
+            }
+        };
+        Ok(held.map(StoredParts::flat))
     }
 
     fn place(&self, subtree: &Prefix, key: &[u8], location: Location) {

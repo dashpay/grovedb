@@ -14,6 +14,7 @@ use grovedb::{
     GroveDb,
 };
 use grovedb_merk::store::{NodeCursor, NodeStore};
+use grovedb_storage::FlatStore;
 use grovedb_version::version::GroveVersion;
 use lignin_testkit::workload::{apply, drive::Documents, Op, Stream};
 use lignindb::Options;
@@ -423,6 +424,92 @@ fn walked(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
         cursor.next().unwrap();
     }
     shown
+}
+
+/// What the cursor of the flat records of the subtree at `path` shows
+/// from its first record to its last: each key with its bytes.
+fn flat_walked(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let engine = db.engine();
+    let transaction = engine.start_read_transaction();
+    let handle = engine.subtree(path.into(), None, &transaction).unwrap();
+    let mut cursor = FlatStore::cursor(&handle);
+    cursor.seek_to_first().unwrap();
+    let mut shown = Vec::new();
+    while cursor.valid().unwrap() {
+        let key = cursor.key().unwrap().expect("a key").to_vec();
+        let Some(value) = cursor.value().unwrap().map(<[u8]>::to_vec) else {
+            break;
+        };
+        shown.push((key, value));
+        cursor.next().unwrap();
+    }
+    shown
+}
+
+/// A keyed child under a tree that keeps flat records has its node in
+/// the keyspace of the tree's records, on the grove versions that take
+/// such a child. Both cursors of the subtree show the node and the
+/// records on the writer as on today's engine, after the child is made
+/// and after each value that is appended beside it, and the delete of
+/// the tree with what it holds is answered and charged the same.
+#[test]
+fn a_keyed_child_beside_flat_records_is_walked_and_deleted_as_on_todays_engine() {
+    use grovedb::batch::QualifiedGroveDbOp;
+
+    let version = &grovedb_version::version::GROVE_VERSIONS[0];
+    let nowhere: &[&[u8]] = &[];
+    let in_tree: &[&[u8]] = &[b"bulk"];
+    let scratch = tempfile::tempdir().expect("a directory");
+    let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
+    drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
+    copy_dir(&kept, &unkept);
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+    let kept: Grove = GroveDb::from_engine(kept);
+    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    let alike = |stage: &str| {
+        let (wanted, got) = (walked(&kept, in_tree), walked(&unkept, in_tree));
+        assert_eq!(got, wanted, "the cursor of the nodes, {stage}");
+        let (wanted, got) = (flat_walked(&kept, in_tree), flat_walked(&unkept, in_tree));
+        assert_eq!(got, wanted, "the cursor of the records, {stage}");
+        wanted.len()
+    };
+    for db in [&kept, &unkept] {
+        let tree = grovedb::Element::empty_bulk_append_tree(1).expect("a chunk power");
+        let child = grovedb::Element::new_item(b"a keyed child".to_vec());
+        let at_tree = vec![b"bulk".to_vec()];
+        let ops = vec![
+            QualifiedGroveDbOp::insert_or_replace_op(vec![], b"bulk".to_vec(), tree),
+            QualifiedGroveDbOp::insert_or_replace_op(at_tree, b"child".to_vec(), child),
+        ];
+        (db.apply_batch(ops, None, None, version))
+            .unwrap()
+            .expect("the tree and its keyed child");
+    }
+    let before = alike("a keyed child");
+    for value in [1, 2, 3] {
+        for db in [&kept, &unkept] {
+            (db.bulk_append(nowhere, b"bulk", vec![value; 24], None, version))
+                .unwrap()
+                .expect("an append");
+        }
+        alike("a value appended beside the child");
+    }
+    assert!(alike("three values") > before, "the appends wrote records");
+    let with_what_it_holds = || {
+        Some(DeleteOptions {
+            allow_deleting_non_empty_trees: true,
+            deleting_non_empty_trees_returns_error: false,
+            ..Default::default()
+        })
+    };
+    let wanted = kept.delete(nowhere, b"bulk", with_what_it_holds(), None, version);
+    let got = unkept.delete(nowhere, b"bulk", with_what_it_holds(), None, version);
+    assert_eq!(format!("{:?}", got.value), format!("{:?}", wanted.value));
+    wanted
+        .value
+        .expect("the tree is deleted with what it holds");
+    assert_eq!(got.cost, wanted.cost, "the cost of the delete");
 }
 
 /// Under a tree that keeps flat records, a read by key through Merk's

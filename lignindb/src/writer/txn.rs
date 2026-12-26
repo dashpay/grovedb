@@ -5028,6 +5028,29 @@ impl<'s> Txn<'s> {
         Ok(merk.is_some_and(|merk| kinds(merk.tree_type.as_slice())))
     }
 
+    /// [`Self::keeps_flat_under`], of the Merk that is committed under
+    /// the prefix, whatever the transaction did there: for the
+    /// committed read of a key (`transactions.md` RD10).
+    pub fn committed_keeps_flat_under<P: Pages>(
+        &self,
+        pages: &P,
+        subtree: Subtree,
+    ) -> Result<bool, P::Error> {
+        let Some(kinds) = self.session.flat_kinds else {
+            return Ok(false);
+        };
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let of_pages = (self.session).of_pages(subtree, &OfPages(pages, Asker::Read))?;
+        let committed = State::fresh(Arc::clone(&state.view), 0);
+        if committed.quiet() {
+            return Ok(of_pages.is_some_and(|merk| kinds(merk.tree_type.as_slice())));
+        }
+        let stood = committed.stood(self.session, subtree)?;
+        let merk = stood.committed.as_ref();
+        Ok(merk.is_some_and(|merk| kinds(merk.tree_type.as_slice())))
+    }
+
     /// Whether the Merk that stands under `subtree` is of a tree type
     /// that keeps its data as flat records, by what the session was
     /// told ([`Session::with_flat_kinds`]): the nodes of such a Merk are
