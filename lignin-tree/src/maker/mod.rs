@@ -35,5 +35,5 @@ pub use bulk::{
 };
 pub use error::{GroupFault, MakeError, ShapeError};
 pub use flat::{FlatBulk, FlatCounts};
-pub use make::{lay_out, Layout, Made, MakeReport};
+pub use make::{lay_out, Layout, Made, MakeReport, RootMade};
 pub use values::ValueCounts;

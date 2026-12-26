@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use lignin_format::v2::{Error as FormatError, Identity, NodePlace};
+use lignin_format::v2::{Error as FormatError, Generation, Identity, NodePlace};
 
 use lignin_store::v2::Error as StoreError;
 
@@ -101,6 +101,25 @@ pub enum GroupFault {
         /// The node.
         identity: Identity,
     },
+    /// An entry states another generation than the Merk it is reached in
+    /// has (G5).
+    Generation {
+        /// The node.
+        identity: Identity,
+    },
+    /// A removed node had its value outside its record, and the group
+    /// neither reaches nor names a Merk of the generation its entry
+    /// states (G5).
+    NoMerk {
+        /// The node.
+        identity: Identity,
+    },
+    /// Two records, or a record and a root, name a Merk of one
+    /// generation.
+    MerkTwice {
+        /// The generation.
+        generation: Generation,
+    },
 }
 
 impl fmt::Display for GroupFault {
@@ -129,6 +148,18 @@ impl fmt::Display for GroupFault {
             Self::NoLink { identity } => write!(
                 f,
                 "the entry of node {identity} states the hash of a child it does not link"
+            ),
+            Self::Generation { identity } => write!(
+                f,
+                "the entry of node {identity} states another generation than its Merk has"
+            ),
+            Self::MerkTwice { generation } => {
+                write!(f, "the Merk of generation {generation} is named twice")
+            }
+            Self::NoMerk { identity } => write!(
+                f,
+                "node {identity} is removed with a value outside its record, and the group \
+                 reaches no Merk of its generation"
             ),
         }
     }

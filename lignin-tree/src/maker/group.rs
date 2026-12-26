@@ -23,6 +23,11 @@
 //!   states no hash says so.
 //! - **G4. The entries come in the order of their identities,** so that
 //!   the same group gives the same pages.
+//! - **G5. An entry states the generation of its node's Merk,** which is
+//!   the generation of the Merk it is reached in. The Merk of a removed
+//!   node whose value lay outside its record is one that the group
+//!   reaches or names as a root, also where no node of it is left: what
+//!   shared a page with that value may have to be found.
 
 use lignin_format::{
     v2::{
@@ -140,6 +145,8 @@ pub enum Change<'a> {
 pub struct EntryBy<'a> {
     /// The node.
     pub identity: Identity,
+    /// The generation of the node's Merk (G5).
+    pub generation: Generation,
     /// The place of its record in the epoch below, or `None` for a node
     /// that has none there.
     pub at: Option<NodePlace>,
@@ -164,6 +171,12 @@ pub enum RootKind {
 pub struct RootBy {
     /// What names the root.
     pub kind: RootKind,
+    /// The generation of the Merk.
+    pub generation: Generation,
+    /// Whether every value of the Merk lay in value pages of its own, as
+    /// what names the root said in the epoch below: `false` where nothing
+    /// said it.
+    pub own_value_pages: bool,
     /// The root, or `None` for a Merk with no node.
     pub root: Option<Named>,
 }
@@ -183,6 +196,8 @@ pub trait Group {
     fn entries(&self) -> impl Iterator<Item = EntryBy<'_>> + '_;
 
     /// The roots that the group names, in an order that is the group's:
-    /// the maker answers with the new place of each in that order.
+    /// the maker answers with the new place of each in that order, and
+    /// with whether every value of its Merk lies in value pages of the
+    /// Merk's own.
     fn roots(&self) -> impl Iterator<Item = RootBy> + '_;
 }

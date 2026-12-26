@@ -9,8 +9,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lignin_format::{
     v2::{
-        spine::{Heights, Hosting, ValueKind, SHORT_FEATURE},
-        Counter, Generation, Hash, Identity, Image, NodePlace, PageNumber, Place,
+        long,
+        spine::{Heights, Hosting, Value, ValueKind, SHORT_FEATURE},
+        value, Counter, Generation, Hash, Identity, Image, NodePlace, PageNumber, Place, SpinePage,
+        ValuePage,
     },
     CommitVersion,
 };
@@ -25,11 +27,18 @@ use crate::maker::{
     },
     lay_out,
     mem::MemStore,
-    GroupFault, MakeError, MakeReport,
+    GroupFault, MakeError, MakeReport, RootMade,
 };
 
 fn id(raw: u64) -> Identity {
     Identity::new(raw).unwrap()
+}
+
+/// The generation of the root Merk: one that no hosted Merk is given.
+const BASE: u64 = 1 << 39;
+
+fn generation(raw: u64) -> Generation {
+    Generation::new(raw).unwrap()
 }
 
 /// A Merk that a node of the model hosts.
@@ -73,6 +82,12 @@ struct Model {
     root: Option<u64>,
     given: u64,
     places: HashMap<u64, NodePlace>,
+    /// Every value of the root Merk is long enough to lie outside its
+    /// record.
+    docs_base: bool,
+    /// Whether every value of the root Merk lies in value pages of its
+    /// own, as the last write-back said.
+    base_own: bool,
 }
 
 /// What a link says of a child, and the child.
@@ -85,7 +100,12 @@ struct MLink {
 }
 
 fn mix(state: &mut u64, bytes: &[u8]) {
-    for &byte in bytes {
+    // Of many bytes the first and the last: the values are random.
+    let (first, last) = match bytes.len() > 64 {
+        true => (&bytes[..32], &bytes[bytes.len() - 32..]),
+        false => (bytes, &bytes[..0]),
+    };
+    for &byte in first.iter().chain(last) {
         *state = (*state ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
     *state = state.rotate_left(17) ^ bytes.len() as u64;
@@ -108,11 +128,12 @@ impl Model {
         })
     }
 
-    /// The hash of a node's value: of a host, it follows from the roots
-    /// it hosts, and its record keeps it.
+    /// The hash of a node's value, where its record keeps it: of a host,
+    /// it follows from the roots it hosts; and a record whose value lies
+    /// outside it keeps the hash.
     fn value_hash(&self, node: u64, memo: &mut HashMap<u64, Hash>) -> Option<Hash> {
         let held = &self.nodes[&node];
-        if held.hosted.is_empty() {
+        if held.hosted.is_empty() && held.value.len() <= 128 {
             return None;
         }
         let mut state = 0x6a09_e667_f3bc_c908u64;
@@ -167,6 +188,30 @@ impl Model {
             MerkAt::Base => self.root,
             MerkAt::Hosted(host, position) => self.nodes[&host].hosted[position].root,
         }
+    }
+
+    /// The generation of a Merk, and whether every value of it is long
+    /// enough to lie outside its record.
+    fn kind_of(&self, merk: MerkAt) -> (u64, bool) {
+        match merk {
+            MerkAt::Base => (BASE, self.docs_base),
+            MerkAt::Hosted(host, position) => {
+                let hosted = &self.nodes[&host].hosted[position];
+                (hosted.generation, hosted.tree_type >= 6)
+            }
+        }
+    }
+
+    /// The generation of the Merk of every node.
+    fn generations(&self) -> HashMap<u64, u64> {
+        let mut generations = HashMap::new();
+        for merk in self.merks() {
+            let (generation, _) = self.kind_of(merk);
+            for node in self.nodes_of(merk) {
+                generations.insert(node, generation);
+            }
+        }
+        generations
     }
 
     /// Every Merk of the forest.
@@ -280,15 +325,24 @@ impl Model {
 
     /// One change of the forest.
     fn step(&mut self, rng: &mut Rng) {
-        let value = |rng: &mut Rng| {
-            let len = rng.below(129) as usize;
-            rng.bytes(len)
-        };
         let merks = self.merks();
         // The root Merk half of the time, so that it stays the largest.
         let merk = match rng.one_in(2) {
             true => MerkAt::Base,
             false => merks[rng.below(merks.len() as u64) as usize],
+        };
+        // A value of up to 128 bytes lies in its record, a longer one in
+        // a value page, and one that no page holds in pages of its own.
+        let (_, docs) = self.kind_of(merk);
+        let value = |rng: &mut Rng| {
+            let len = match (docs, rng.below(100)) {
+                (_, 0) => 4100 + rng.below(9000),
+                (true, _) => 129 + rng.below(700),
+                (false, 1..=12) => 129 + rng.below(900),
+                (false, 13..=14) => 1000 + rng.below(3100),
+                (false, _) => rng.below(129),
+            };
+            rng.bytes(len as usize)
         };
         match rng.below(20) {
             0..=9 => {
@@ -386,7 +440,13 @@ enum OwnedChange {
 #[derive(Debug, Clone, Default)]
 struct OwnedGroup {
     entries: BTreeMap<u64, (Option<NodePlace>, OwnedChange)>,
+    /// The generation of the Merk of each entry's node.
+    generations: HashMap<u64, u64>,
     root: Option<Named>,
+    /// What the epoch below said of the values of the root Merk.
+    base_own: bool,
+    /// The generations of the Merks that went with their hosts.
+    dropped: Vec<u64>,
     covers: u64,
     counter: u64,
 }
@@ -402,10 +462,25 @@ impl OwnedGroup {
         let (mut old, mut new) = (HashMap::new(), HashMap::new());
         let mut group = Self {
             root: after.root.map(named),
+            base_own: before.base_own,
             covers,
             counter: after.given,
             ..Self::default()
         };
+        // An entry states the generation of its node's Merk, a removed
+        // node's too; and a Merk that went with its host is named as one
+        // that was dropped, with no node.
+        group.generations = before.generations();
+        group.generations.extend(after.generations());
+        let hosted = |model: &Model| -> std::collections::BTreeSet<u64> {
+            (model.nodes.values())
+                .flat_map(|held| held.hosted.iter().map(|merk| merk.generation))
+                .collect()
+        };
+        let stay = hosted(after);
+        group.dropped = (hosted(before).into_iter())
+            .filter(|generation| !stay.contains(generation))
+            .collect();
         for (&node, held) in &after.nodes {
             let links = [
                 after.link(held.left, &mut new),
@@ -538,6 +613,7 @@ impl OwnedGroup {
         };
         EntryBy {
             identity: id(node),
+            generation: generation(self.generations[&node]),
             at,
             change: match change {
                 OwnedChange::Removed => Change::Removed,
@@ -597,23 +673,27 @@ impl Group for OwnedGroup {
     }
 
     fn roots(&self) -> impl Iterator<Item = RootBy> + '_ {
-        std::iter::once(RootBy {
+        let base = RootBy {
             kind: RootKind::Base,
+            generation: generation(BASE),
+            own_value_pages: self.base_own,
             root: self.root,
-        })
+        };
+        let dropped = self.dropped.iter().map(|&dropped| RootBy {
+            kind: RootKind::Dropped,
+            generation: generation(dropped),
+            own_value_pages: false,
+            root: None,
+        });
+        std::iter::once(base).chain(dropped)
     }
 }
 
 type Images = Vec<(PageNumber, Place, Box<Image>)>;
 
-/// What a write-back made: the place of the root, the nodes that were
-/// given a place, the images and the counts.
-type Written = (
-    Option<NodePlace>,
-    Vec<(Identity, NodePlace)>,
-    Images,
-    MakeReport,
-);
+/// What a write-back made: the root Merk's root after it, the nodes that
+/// were given a place, the images and the counts.
+type Written = (RootMade, Vec<(Identity, NodePlace)>, Images, MakeReport);
 
 /// What a walk saw of a record: its node, its place, its value, the keys
 /// of its children and their hashes, the hash of its value where the
@@ -642,26 +722,36 @@ fn write_back(store: &mut MemStore, group: &OwnedGroup) -> Result<Written, MakeE
         .map(|moved| (moved.identity, moved.place))
         .collect();
     store.carry_out(back)?;
-    let root = made.roots()[0].1;
-    Ok((root, moved, images, made.report()))
+    Ok((made.roots()[0], moved, images, made.report()))
 }
 
 /// Holds the pages of the store to the model: every record under its
 /// Merk and its key, at the place the model has, with the model's value,
 /// children, hashes and hosted Merks; no record more, and no page that
 /// nothing names.
-fn hold(store: &MemStore, model: &Model, root: Option<NodePlace>) {
+///
+/// It gives how many hosted Merks with a node have every value in value
+/// pages of their own, by what their hosts say: the walk holds each to
+/// it.
+fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
+    let root = base.root;
     assert_eq!(root.is_some(), model.root.is_some());
     assert_eq!(root, model.root.map(|root| model.places[&root]));
     let mut walk = Walk::new(store);
     let mut seen: BTreeMap<(MerkAt, Vec<u8>), Read> = BTreeMap::new();
+    let mut own = 0;
     if let Some(root) = root {
-        walk.merk(root, false, &mut |record| {
+        walk.merk(root, base.own_value_pages, &mut |record| {
             let node = &record.node;
             let merk = match record.host {
                 None => MerkAt::Base,
                 Some((host, position)) => MerkAt::Hosted(host.get(), position),
             };
+            if let Hosting::Merks(merks) = &node.hosting {
+                own += (merks.iter())
+                    .filter(|merk| merk.root.is_some() && merk.own_value_pages)
+                    .count() as u64;
+            }
             let hosted = match &node.hosting {
                 Hosting::Merks(merks) => (merks.iter())
                     .map(|merk| {
@@ -725,6 +815,7 @@ fn hold(store: &MemStore, model: &Model, root: Option<NodePlace>) {
     }
     assert_eq!(walk.lost(store.numbers()), Vec::new());
     assert_eq!(walk.unnamed_values(), 0);
+    own
 }
 
 /// What the groups of a run held, summed over its rounds.
@@ -744,6 +835,12 @@ struct Held {
     nothing: u64,
     kept_hosting: u64,
     removed: u64,
+    /// Hosted Merks with a node whose every value lay in value pages of
+    /// their own, the write-backs after which the root Merk's did, and
+    /// the Merks that went with their hosts.
+    own: u64,
+    base_own: u64,
+    dropped: u64,
 }
 
 impl Held {
@@ -758,6 +855,7 @@ impl Held {
                 self.deep += u64::from(!base.contains(node));
             }
         }
+        self.dropped += group.dropped.len() as u64;
         for (_, change) in group.entries.values() {
             match change {
                 OwnedChange::Removed => self.removed += 1,
@@ -781,6 +879,9 @@ impl Held {
 fn run(seed: u64, groups: u64, first: u64, steps: u64) -> (MakeReport, Held) {
     let mut rng = Rng::new(seed);
     let (mut store, mut model) = (MemStore::new(), Model::default());
+    // In one run of three every value of the root Merk lies outside its
+    // record.
+    model.docs_base = seed.is_multiple_of(3);
     let mut sum = MakeReport::default();
     let mut held = Held::default();
     for round in 0..groups {
@@ -801,20 +902,25 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64) -> (MakeReport, Held) {
             write_back(&mut twin, &group).unwrap_or_else(|error| panic!("round {round}: {error}"));
         let (root, moved, images, report) =
             write_back(&mut store, &group).unwrap_or_else(|error| panic!("round {round}: {error}"));
-        // Only what hangs from a record at hand is moved, so the pages
-        // that are made are no more than the pages that held a record of
-        // an entry, the subtrees that were shared, the pages that were
-        // joined and the new pages together.
-        let held: HashSet<PageNumber> = (group.entries.values())
+        // Only what hangs from a record at hand is moved, so the spine
+        // pages that are made are no more than the pages that held a
+        // record of an entry, the subtrees that were shared, the pages
+        // that were joined, the new pages, and the records whose value
+        // went to another page together.
+        let at_hand: HashSet<PageNumber> = (group.entries.values())
             .filter_map(|(at, _)| at.map(|place| place.page()))
             .collect();
-        let most = held.len() as u64 + report.shared + report.joined + report.new;
+        let most =
+            at_hand.len() as u64 + report.shared + report.joined + report.new + report.values_moved;
         assert!(
             report.made <= most,
             "round {round}: {report:?} over {}",
-            held.len()
+            at_hand.len()
         );
-        assert_eq!(images.len() as u64, report.made);
+        assert_eq!(
+            images.len() as u64,
+            report.made + report.value_made + report.long_made
+        );
         assert_eq!((root, &moved), (twin_root, &twin_moved));
         assert_eq!(images.len(), twin_images.len());
         for (one, other) in images.iter().zip(&twin_images) {
@@ -829,7 +935,21 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64) -> (MakeReport, Held) {
         model
             .places
             .retain(|node, _| model.nodes.contains_key(node));
-        hold(&store, &model, root);
+        model.base_own = root.own_value_pages;
+        held.own += hold(&store, &model, root);
+        held.base_own += u64::from(root.own_value_pages && root.root.is_some());
+        sum.value_read += report.value_read;
+        sum.value_made += report.value_made;
+        sum.value_new += report.value_new;
+        sum.value_given_up += report.value_given_up;
+        sum.value_shared += report.value_shared;
+        sum.value_split += report.value_split;
+        sum.value_joined += report.value_joined;
+        sum.promoted += report.promoted;
+        sum.before_by_spine += report.before_by_spine;
+        sum.values_moved += report.values_moved;
+        sum.long_made += report.long_made;
+        sum.long_given_up += report.long_given_up;
         sum.read += report.read;
         sum.made += report.made;
         sum.new += report.new;
@@ -857,6 +977,21 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         held.nothing += of_run.nothing;
         held.kept_hosting += of_run.kept_hosting;
         held.removed += of_run.removed;
+        held.own += of_run.own;
+        held.base_own += of_run.base_own;
+        held.dropped += of_run.dropped;
+        all.value_read += report.value_read;
+        all.value_made += report.value_made;
+        all.value_new += report.value_new;
+        all.value_given_up += report.value_given_up;
+        all.value_shared += report.value_shared;
+        all.value_split += report.value_split;
+        all.value_joined += report.value_joined;
+        all.promoted += report.promoted;
+        all.before_by_spine += report.before_by_spine;
+        all.values_moved += report.values_moved;
+        all.long_made += report.long_made;
+        all.long_given_up += report.long_given_up;
         all.made += report.made;
         all.new += report.new;
         all.given_up += report.given_up;
@@ -884,6 +1019,28 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         "{held:?}"
     );
     assert!(held.nothing > 0 && held.removed > 0, "{held:?}");
+    // Values lay in value pages: pages were made, begun and given up,
+    // Merks got pages of their own, such pages shared out what they held,
+    // values went to another page, and values longer than a page were
+    // made and given up.
+    assert!(
+        all.value_new > 0 && all.value_made > all.value_new,
+        "{all:?}"
+    );
+    assert!(all.value_given_up > 0 && all.promoted > 0, "{all:?}");
+    assert!(all.value_shared > 0 && all.value_split > 0, "{all:?}");
+    assert!(all.value_joined > 0 && all.values_moved > 0, "{all:?}");
+    assert!(all.long_made > 0 && all.long_given_up > 0, "{all:?}");
+    // And the page before a page was found through the spine, where its
+    // hint did not lead back.
+    assert!(all.before_by_spine > 0, "{all:?}");
+    // Hosts said of Merks, and write-backs of the root Merk, that every
+    // value lies in pages of the Merk's own; and Merks went with their
+    // hosts.
+    assert!(
+        held.own > 0 && held.base_own > 0 && held.dropped > 0,
+        "{held:?}"
+    );
 }
 
 #[test]
@@ -893,15 +1050,24 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
     for _ in 0..40 {
         model.step(&mut rng);
     }
+    // A node of the root Merk whose value lies outside its record, which
+    // the second group removes.
+    model.put(MerkAt::Base, b"outside", vec![7; 500]);
+    let (outside, _) = model.seek(MerkAt::Base, b"outside");
+    let outside = outside.expect("the node");
     let first = OwnedGroup::between(&Model::default(), &model, 1, &mut rng);
     let (root, moved, ..) = write_back(&mut store, &first).unwrap();
     for (identity, place) in moved {
         model.places.insert(identity.get(), place);
     }
+    model.base_own = root.own_value_pages;
     hold(&store, &model, root);
     let before = model.clone();
     for _ in 0..30 {
         model.step(&mut rng);
+    }
+    while model.nodes.contains_key(&outside) {
+        model.remove_or_turn(MerkAt::Base, b"outside");
     }
     let good = OwnedGroup::between(&before, &model, 2, &mut rng);
     let refused = |group: &OwnedGroup| match lay_out(&store, group) {
@@ -929,6 +1095,7 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
         hosted: None,
     };
     group.entries.insert(stray, (None, alone));
+    group.generations.insert(stray, BASE);
     assert_eq!(
         refused(&group),
         GroupFault::Unreached {
@@ -982,7 +1149,33 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
             }
         );
     }
-    let _ = made;
+    // An entry that states another generation than its Merk has.
+    let mut group = good.clone();
+    group.generations.insert(made, model.given + 2);
+    assert_eq!(
+        refused(&group),
+        GroupFault::Generation { identity: id(made) }
+    );
+    // A removed node with a value outside its record, of a Merk that
+    // the group does not reach.
+    let mut group = good.clone();
+    assert!(matches!(group.entries[&outside].1, OwnedChange::Removed));
+    group.generations.insert(outside, model.given + 2);
+    assert_eq!(
+        refused(&group),
+        GroupFault::NoMerk {
+            identity: id(outside)
+        }
+    );
+    // A Merk that is named twice.
+    let mut group = good.clone();
+    group.dropped.push(BASE);
+    assert_eq!(
+        refused(&group),
+        GroupFault::MerkTwice {
+            generation: generation(BASE)
+        }
+    );
     // The group as it was is taken.
     let (root, moved, ..) = write_back(&mut store, &good).unwrap();
     for (identity, place) in moved {
@@ -992,4 +1185,202 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
         .places
         .retain(|node, _| model.nodes.contains_key(node));
     hold(&store, &model, root);
+}
+
+/// A store and the model of it, on which groups are carried out one
+/// after the other.
+struct Bench {
+    store: MemStore,
+    model: Model,
+    rng: Rng,
+    round: u64,
+}
+
+impl Bench {
+    fn new() -> Self {
+        Self {
+            store: MemStore::new(),
+            model: Model::default(),
+            rng: Rng::new(11),
+            round: 0,
+        }
+    }
+
+    /// Carries out what `change` does to the model as one group, holds
+    /// the pages to the model, and gives what the maker counted.
+    fn group(&mut self, change: impl FnOnce(&mut Model)) -> MakeReport {
+        let before = self.model.clone();
+        change(&mut self.model);
+        self.round += 1;
+        let group = OwnedGroup::between(&before, &self.model, self.round, &mut self.rng);
+        let (root, moved, _, report) = write_back(&mut self.store, &group).unwrap();
+        for (identity, place) in moved {
+            self.model.places.insert(identity.get(), place);
+        }
+        let nodes = &self.model.nodes;
+        self.model.places.retain(|node, _| nodes.contains_key(node));
+        self.model.base_own = root.own_value_pages;
+        hold(&self.store, &self.model, root);
+        report
+    }
+
+    /// Takes the node under `key` out of the root Merk.
+    fn remove(model: &mut Model, key: &[u8]) {
+        while model.seek(MerkAt::Base, key).0.is_some() {
+            model.remove_or_turn(MerkAt::Base, key);
+        }
+    }
+
+    /// The value page of the node under `key` in the root Merk, and
+    /// whether it is a page of a Merk's own.
+    fn value_page(&self, key: &[u8]) -> (PageNumber, bool) {
+        let (node, _) = self.model.seek(MerkAt::Base, key);
+        let place = self.model.places[&node.expect("the node")];
+        let image = self.store.page(place.page()).unwrap();
+        let page = SpinePage::from_opened(image).unwrap();
+        let node = page.node(place.slot()).unwrap().expect("the record");
+        let Value::Outside { page, .. } = node.value else {
+            panic!("the value lies in its record");
+        };
+        let image = self.store.page(page).unwrap();
+        (page, ValuePage::from_opened(image).unwrap().is_own())
+    }
+
+    /// The next page of a Merk's own after `page`.
+    fn next(&self, page: PageNumber) -> Option<PageNumber> {
+        let image = self.store.page(page).unwrap();
+        ValuePage::from_opened(image).unwrap().next()
+    }
+}
+
+#[test]
+fn half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own() {
+    // An entry is its value and 16 bytes with a key of 8: two values of
+    // 1,003 bytes are a byte under half a page.
+    let entry = |value: usize| 2 + Identity::ENCODED_LEN + 1 + 8 + value;
+    assert_eq!(entry(1003) * 2 + 1, value::OWN_ROOM / 2);
+    for (second, own) in [(1003, false), (1004, true)] {
+        let mut bench = Bench::new();
+        let report = bench.group(|model| model.put(MerkAt::Base, b"value..1", vec![1; 1003]));
+        assert_eq!((report.promoted, report.value_new), (0, 1));
+        assert!(!bench.value_page(b"value..1").1);
+        let report = bench.group(|model| model.put(MerkAt::Base, b"value..2", vec![2; second]));
+        // With pages of the Merk's own the shared page is given up, and
+        // the record of the value that lay in it is written again.
+        assert_eq!(report.promoted, u64::from(own));
+        assert_eq!(report.value_given_up, u64::from(own));
+        assert_eq!(report.values_moved, u64::from(own));
+        let (one, other) = (bench.value_page(b"value..1"), bench.value_page(b"value..2"));
+        assert_eq!((one.0 == other.0, one.1, other.1), (true, own, own));
+        // Every value of the Merk then lies in pages of its own, and the
+        // write-back says so.
+        assert_eq!(bench.model.base_own, own);
+    }
+}
+
+#[test]
+fn a_page_that_loses_its_last_value_leaves_and_the_page_before_it_names_the_next() {
+    let mut bench = Bench::new();
+    let key = |at: u8| [b'k', at];
+    for at in 0..12u8 {
+        bench.group(|model| model.put(MerkAt::Base, &key(at), vec![at; 1300]));
+    }
+    let of: Vec<PageNumber> = (0..12u8)
+        .map(|at| {
+            let (page, own) = bench.value_page(&key(at));
+            assert!(own);
+            page
+        })
+        .collect();
+    let mut pages = of.clone();
+    pages.dedup();
+    assert!(pages.len() >= 4, "{pages:?}");
+    for pair in pages.windows(2) {
+        assert_eq!(bench.next(pair[0]), Some(pair[1]));
+    }
+    assert_eq!(bench.next(pages[pages.len() - 1]), None);
+    // The second page loses every value: it is given up, and the first
+    // names the third.
+    let lost =
+        |page: PageNumber| -> Vec<u8> { (0..12u8).filter(|&at| of[at as usize] == page).collect() };
+    let report = bench.group(|model| {
+        for at in lost(pages[1]) {
+            Bench::remove(model, &key(at));
+        }
+    });
+    assert_eq!((report.value_given_up, report.before_by_spine), (1, 0));
+    assert_eq!(bench.next(pages[0]), Some(pages[2]));
+    // The third page still names the second as the one before it, which
+    // is no page any more. When the third loses every value, the page
+    // before it is found through the spine.
+    let report = bench.group(|model| {
+        for at in lost(pages[2]) {
+            Bench::remove(model, &key(at));
+        }
+    });
+    assert_eq!((report.value_given_up, report.before_by_spine), (1, 1));
+    assert_eq!(bench.next(pages[0]), Some(pages[3]));
+}
+
+#[test]
+fn a_value_that_replaces_one_in_a_page_of_its_merks_own_takes_its_place() {
+    let mut bench = Bench::new();
+    let key = |at: u8| [b'k', at];
+    bench.group(|model| {
+        for at in 0..6u8 {
+            model.put(MerkAt::Base, &key(at), vec![at; 600]);
+        }
+    });
+    let before: Vec<(PageNumber, bool)> = (0..6u8).map(|at| bench.value_page(&key(at))).collect();
+    assert!(before.iter().all(|&(_, own)| own));
+    let report = bench.group(|model| model.put(MerkAt::Base, &key(3), vec![9; 600]));
+    assert_eq!((report.values_moved, report.value_new), (0, 0));
+    let after: Vec<(PageNumber, bool)> = (0..6u8).map(|at| bench.value_page(&key(at))).collect();
+    assert_eq!(before, after);
+    // A value of 128 bytes lies in its record: the entry leaves, and
+    // not every value of the Merk lies in pages of its own any more.
+    assert!(bench.model.base_own);
+    let report = bench.group(|model| model.put(MerkAt::Base, &key(3), vec![9; 128]));
+    assert_eq!(report.values_moved, 0);
+    assert!(!bench.model.base_own);
+}
+
+#[test]
+fn the_pages_of_a_value_longer_than_a_page_are_made_and_given_up_with_it() {
+    let mut bench = Bench::new();
+    // 10,000 bytes: two whole pages of their own, and the rest in the
+    // value's entry.
+    let pages = (10_000 / long::LONG_ROOM) as u64;
+    let report = bench.group(|model| model.put(MerkAt::Base, b"long", vec![1; 10_000]));
+    assert_eq!((report.long_made, report.long_given_up), (pages, 0));
+    let report = bench.group(|model| model.put(MerkAt::Base, b"long", vec![2; 10_001]));
+    assert_eq!((report.long_made, report.long_given_up), (pages, pages));
+    let report = bench.group(|model| model.put(MerkAt::Base, b"long", vec![3; 300]));
+    assert_eq!((report.long_made, report.long_given_up), (0, pages));
+    let report = bench.group(|model| model.put(MerkAt::Base, b"long", vec![4; 10_000]));
+    assert_eq!((report.long_made, report.long_given_up), (pages, 0));
+    let report = bench.group(|model| Bench::remove(model, b"long"));
+    assert_eq!((report.long_made, report.long_given_up), (0, pages));
+    assert_eq!(report.value_given_up, 1);
+}
+
+#[test]
+fn a_value_of_a_large_merk_between_values_in_their_records_goes_to_a_shared_page() {
+    let mut bench = Bench::new();
+    let key = |at: u16| at.to_be_bytes();
+    // More nodes than a Merk that is read whole has, every second key.
+    bench.group(|model| {
+        for at in 0..100u16 {
+            model.put(MerkAt::Base, &key(at * 2), vec![1; 20]);
+        }
+    });
+    // Half a page of values and more, each between two values that lie
+    // in their records: the Merk gets no page of its own.
+    for at in [21u16, 41, 61] {
+        let report = bench.group(|model| model.put(MerkAt::Base, &key(at), vec![2; 900]));
+        assert_eq!(report.promoted, 0);
+        assert!(!bench.value_page(&key(at)).1);
+    }
+    assert_eq!(bench.value_page(&key(21)).0, bench.value_page(&key(61)).0);
+    assert!(!bench.model.base_own);
 }

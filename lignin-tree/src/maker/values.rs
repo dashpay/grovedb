@@ -19,7 +19,7 @@ use super::{error::MakeError, held::allocated};
 const DIRECTORY_ENTRY: usize = 2;
 /// The bytes of an entry before its key: the identity and the key's
 /// length.
-const ENTRY_HEAD: usize = Identity::ENCODED_LEN + 1;
+pub(super) const ENTRY_HEAD: usize = Identity::ENCODED_LEN + 1;
 /// The bytes of a long value's entry between its key and its list.
 const LONG_HEAD: usize = 4 + 2;
 /// The entries a value page holds at most.
@@ -70,7 +70,7 @@ impl Entry {
         std::mem::size_of::<Self>() + allocated(self.key.len()) + body
     }
 
-    fn view(&self) -> Result<ValueEntry<'_>, MakeError> {
+    pub(super) fn view(&self) -> Result<ValueEntry<'_>, MakeError> {
         let value = match &self.body {
             Body::Whole(value) => EntryValue::Whole(value),
             Body::Long {
