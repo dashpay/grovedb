@@ -26,8 +26,8 @@
 //! for each subtree that is shared and each page that is joined; or
 //! into a new page. The spine pages that are made are therefore no more
 //! than the pages that held a record of an entry, the subtrees shared,
-//! the pages joined, the new pages and the values that went to another
-//! page together ([`MakeReport`]).
+//! the pages joined, the new pages and the pages that are made for a
+//! value that went to another page alone, together ([`MakeReport`]).
 //!
 //! # Values outside their records
 //!
@@ -270,6 +270,9 @@ pub struct MakeReport {
     /// The values whose entry went to another page: the record of each
     /// is written again.
     pub values_moved: u64,
+    /// The spine pages that are made for such a record alone: nothing
+    /// else of them changed.
+    pub spine_for_values: u64,
     /// The pages of values longer than a page that are made, with the
     /// index pages that list them, and those that are given up.
     pub long_made: u64,
@@ -310,6 +313,10 @@ pub struct MakeReport {
     /// names their top, though in memory, was not at hand: it lies in
     /// another page and the group did not change it.
     pub held_back: u64,
+    /// The spine pages that are made for nothing but a subtree that
+    /// moved from under a record of theirs. The rule of the record at
+    /// hand leaves none.
+    pub parents_outside: u64,
 }
 
 /// A root of the group.
@@ -654,6 +661,8 @@ impl Layout {
             self.put(to, member);
         }
         if let Some(above) = self.recs[top].above {
+            let upper = self.recs[above].page;
+            self.report.parents_outside += u64::from(!self.pages[upper].dirty);
             self.touch(above);
         }
     }

@@ -441,6 +441,8 @@ impl Layout {
             Val::Outside { page: at, .. } => *at = Vat::In(page),
             Val::Inline(_) => return Err(MakeError::Broken("a value in its record has a page")),
         }
+        let spine = self.recs[rec].page;
+        self.report.spine_for_values += u64::from(!self.pages[spine].dirty);
         self.touch(rec);
         Ok(())
     }
@@ -1009,6 +1011,7 @@ impl Layout {
             self.name_value(node, page)?;
         }
         self.vps[page].dirty = true;
+        self.merks[merk].own = false;
         Ok(())
     }
 
@@ -1144,14 +1147,23 @@ impl Layout {
                 }
             }
         }
-        // Whether every value of the Merk lies in pages of its own:
-        // known of a Merk that is read whole.
-        if !self.merks[merk].large
+        // Whether every value of the Merk lies in pages of its own. What
+        // was said of it stays set while no value that the group stated
+        // lies in its record or in a shared page. It is set anew of a
+        // Merk that is read whole and has a node: where no value lies in
+        // its record, the value pages are asked, up to the first that is
+        // shared.
+        if !self.merks[merk].own
+            && !self.merks[merk].large
             && let Some(nodes) = self.whole(pages, merk, SMALL_MERK)?
         {
-            let mut own = true;
+            let outside = |rec: &usize| matches!(self.recs[*rec].value, Val::Outside { .. });
+            let mut own = !nodes.is_empty() && nodes.iter().all(outside);
             for node in nodes {
-                own &= (self.vof(pages, node)?).is_some_and(|page| self.vps[page].own);
+                if !own {
+                    break;
+                }
+                own = (self.vof(pages, node)?).is_some_and(|page| self.vps[page].own);
             }
             self.merks[merk].own = own;
         }

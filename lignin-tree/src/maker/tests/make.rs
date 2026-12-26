@@ -1301,13 +1301,20 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
         // Only what hangs from a record at hand is moved, so the spine
         // pages that are made are no more than the pages that held a
         // record of an entry, the subtrees that were shared, the pages
-        // that were joined, the new pages, and the records whose value
-        // went to another page together.
+        // that were joined, the new pages, and the pages that are made
+        // for a value that went to another page alone, together.
         let at_hand: HashSet<PageNumber> = (group.entries.values())
             .filter_map(|(at, _)| at.map(|place| place.page()))
             .collect();
-        let most =
-            at_hand.len() as u64 + report.shared + report.joined + report.new + report.values_moved;
+        let most = at_hand.len() as u64
+            + report.shared
+            + report.joined
+            + report.new
+            + report.spine_for_values;
+        assert!(report.spine_for_values <= report.values_moved);
+        // And no page is made for nothing but a subtree that moved from
+        // under a record of it.
+        assert_eq!(report.parents_outside, 0, "round {round}: {report:?}");
         assert!(
             report.made <= most,
             "round {round}: {report:?} over {}",
@@ -1343,6 +1350,7 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
         sum.flat_split += report.flat_split;
         sum.flat_joined += report.flat_joined;
         sum.values_moved += report.values_moved;
+        sum.spine_for_values += report.spine_for_values;
         sum.long_made += report.long_made;
         sum.long_given_up += report.long_given_up;
         sum.read += report.read;
@@ -1395,6 +1403,7 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         all.flat_split += report.flat_split;
         all.flat_joined += report.flat_joined;
         all.values_moved += report.values_moved;
+        all.spine_for_values += report.spine_for_values;
         all.long_made += report.long_made;
         all.long_given_up += report.long_given_up;
         all.made += report.made;
@@ -1740,23 +1749,35 @@ fn a_page_that_loses_its_last_value_leaves_and_the_page_before_it_names_the_next
 fn a_value_that_replaces_one_in_a_page_of_its_merks_own_takes_its_place() {
     let mut bench = Bench::new();
     let key = |at: u8| [b'k', at];
-    bench.group(|model| {
-        for at in 0..6u8 {
-            model.put(MerkAt::Base, &key(at), vec![at; 600]);
-        }
-    });
-    let before: Vec<(PageNumber, bool)> = (0..6u8).map(|at| bench.value_page(&key(at))).collect();
+    for at in 0..12u8 {
+        bench.group(|model| model.put(MerkAt::Base, &key(at), vec![at; 1300]));
+    }
+    let pages = |bench: &Bench| -> Vec<(PageNumber, bool)> {
+        (0..12u8).map(|at| bench.value_page(&key(at))).collect()
+    };
+    let before = pages(&bench);
     assert!(before.iter().all(|&(_, own)| own));
-    let report = bench.group(|model| model.put(MerkAt::Base, &key(3), vec![9; 600]));
+    let mut distinct: Vec<PageNumber> = before.iter().map(|&(page, _)| page).collect();
+    distinct.dedup();
+    assert!(distinct.len() >= 4);
+    // A value of the same length in the middle of the Merk: its page is
+    // made again, no entry goes to another page, and no other value page
+    // is read, since the page holds no less than before.
+    let report = bench.group(|model| model.put(MerkAt::Base, &key(5), vec![99; 1300]));
+    assert_eq!((report.value_read, report.value_made), (1, 1));
     assert_eq!((report.values_moved, report.value_new), (0, 0));
-    let after: Vec<(PageNumber, bool)> = (0..6u8).map(|at| bench.value_page(&key(at))).collect();
-    assert_eq!(before, after);
+    assert_eq!(before, pages(&bench));
     // A value of 128 bytes lies in its record: the entry leaves, and
     // not every value of the Merk lies in pages of its own any more.
     assert!(bench.model.base_own);
-    let report = bench.group(|model| model.put(MerkAt::Base, &key(3), vec![9; 128]));
+    let report = bench.group(|model| model.put(MerkAt::Base, &key(5), vec![9; 128]));
     assert_eq!(report.values_moved, 0);
     assert!(!bench.model.base_own);
+    // A value in a page again, and the Merk is asked anew: every value
+    // lies in a page of its own.
+    bench.group(|model| model.put(MerkAt::Base, &key(5), vec![9; 1300]));
+    assert!(bench.model.base_own);
+    assert!(bench.value_page(&key(5)).1);
 }
 
 #[test]
@@ -1776,6 +1797,9 @@ fn the_pages_of_a_value_longer_than_a_page_are_made_and_given_up_with_it() {
     let report = bench.group(|model| Bench::remove(model, b"long"));
     assert_eq!((report.long_made, report.long_given_up), (0, pages));
     assert_eq!(report.value_given_up, 1);
+    // A Merk with no node is not said to have every value in pages of
+    // its own.
+    assert!(bench.model.root.is_none() && !bench.model.base_own);
 }
 
 #[test]
