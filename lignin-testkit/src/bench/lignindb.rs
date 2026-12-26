@@ -754,9 +754,11 @@ fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
 
 /// What the bench does beside the workload on the writer that keeps
 /// nothing, by `LIGNIN_BENCH_DROPS`: it measures what a subtree that was
-/// dropped costs the transitions that come after it.
+/// dropped costs the transitions that come after it. With `each` and
+/// with `item`, RocksDB's block makes the same calls, so that the two
+/// engines are measured over the same work.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Beside {
+pub(super) enum Beside {
     Nothing,
     /// `once`: before the first block, one commit enters a small tree
     /// under the root and a second drops it ([`write_beside`]).
@@ -770,7 +772,7 @@ enum Beside {
     ItemEach,
 }
 
-fn beside() -> Beside {
+pub(super) fn beside() -> Beside {
     let asked = std::env::var_os("LIGNIN_BENCH_DROPS");
     match asked.as_ref().and_then(|value| value.to_str()) {
         Some("once") => Beside::DropOnce,
@@ -787,8 +789,22 @@ const BESIDE_KEY: &[u8] = b"\xfe beside the workload";
 /// workload.
 static BESIDE_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// How often RocksDB's block made the calls beside the workload.
+pub(super) static BESIDE_MADE_ON_ROCKSDB: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Says how often RocksDB's block made the calls beside the workload,
+/// where it made them: the engines of a pair run in a process each, and
+/// this one tells it where a phase of it ends.
+pub(super) fn report_beside_on_rocksdb() {
+    let beside = BESIDE_MADE_ON_ROCKSDB.load(std::sync::atomic::Ordering::Relaxed);
+    if beside > 0 {
+        eprintln!("ROCKSDB beside the workload: {beside}");
+    }
+}
+
 /// How many calls [`write_beside`] makes.
-const BESIDE_CALLS: usize = 4;
+pub(super) const BESIDE_CALLS: usize = 4;
 
 /// Makes, through `transaction`, those of the calls beside the workload
 /// that `calls` names. With `tree` they enter a small tree under the root
@@ -799,9 +815,9 @@ const BESIDE_CALLS: usize = 4;
 /// deleted here: the delete of a tree asks for a cursor over the nodes of
 /// its Merk, which the writer that keeps nothing does not take. What the
 /// calls cost is not counted for the workload.
-fn write_beside(
-    db: &GroveDb<LigninEngine>,
-    transaction: &Transaction<'_, LigninEngine>,
+pub(super) fn write_beside<'db, E: grovedb::Engine>(
+    db: &'db GroveDb<E>,
+    transaction: &Transaction<'db, E>,
     tree: bool,
     calls: std::ops::Range<usize>,
     grove_version: &GroveVersion,

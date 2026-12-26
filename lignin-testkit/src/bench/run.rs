@@ -753,6 +753,8 @@ impl OpenPhase {
         apply_meter: Metered,
         commit_meter: Metered,
     ) -> Result<PhaseRun, BenchError> {
+        #[cfg(grovedb_engine_seam)]
+        super::lignindb::report_beside_on_rocksdb();
         let mut totals = self.totals;
         let idle = engine.wait_for_background()?;
         let other_threads_cpu_ns = idle.others_since(&self.cpu);
