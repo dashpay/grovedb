@@ -331,6 +331,12 @@ pub(super) struct State {
     resolved: RefCell<BTreeMap<Subtree, Option<Under>>>,
     /// The same of the prefix that was resolved last.
     resolved_last: Cell<Option<(Subtree, Option<Under>)>>,
+    /// What stands under each prefix, as the transaction last worked it
+    /// out ([`Self::stood`]). The answer holds until the transaction
+    /// leaves a name or takes a subtree out, rewinds, or takes a commit
+    /// in; under one prefix alone it holds until the transaction
+    /// enters a Merk there.
+    standing: RefCell<BTreeMap<Subtree, Stood>>,
     /// The Merks, by the generations the transaction writes them
     /// under, that may hold a record which their tree does not reach:
     /// the transaction applied a batch to each by key, or one that was
@@ -627,7 +633,50 @@ impl State {
     /// (`super::stands`): the Merk it entered there itself, and the one
     /// that is committed there. What the pages hold of the subtree was
     /// asked before, by the read or the write that this is for.
+    ///
+    /// The answer is kept ([`Self::standing`]) and given again until
+    /// something that decides it changes.
     fn stood(&self, session: &Session, subtree: Subtree) -> Result<Stood, WriterError> {
+        if let Some(kept) = self.standing.borrow().get(&subtree) {
+            #[cfg(test)]
+            self.hold_standing(session, subtree, kept);
+            return Ok(kept.clone());
+        }
+        let stood = self.stood_afresh(session, subtree)?;
+        (self.standing.borrow_mut()).insert(subtree, stood.clone());
+        Ok(stood)
+    }
+
+    /// In a test build: what is kept of what stands under `subtree` is
+    /// what is worked out afresh, wherever it is given, unless a
+    /// planted fault keeps it over a change.
+    #[cfg(test)]
+    fn hold_standing(&self, session: &Session, subtree: Subtree, kept: &Stood) {
+        if Fault::OF_STANDING.into_iter().any(planted) {
+            return;
+        }
+        let afresh = (self.stood_afresh(session, subtree)).expect("what stands is worked out");
+        assert!(
+            kept.own == afresh.own && kept.committed == afresh.committed,
+            "what stands under {subtree:?} is kept as {kept:?} and is {afresh:?}"
+        );
+    }
+
+    /// Whether what the transaction keeps of what stands under
+    /// `subtree` is what it works out afresh: so where it keeps
+    /// nothing of the prefix.
+    #[cfg(test)]
+    fn keeps_what_stands(&self, session: &Session, subtree: Subtree) -> bool {
+        let kept = self.standing.borrow().get(&subtree).cloned();
+        kept.is_none_or(|kept| {
+            let afresh = self.stood_afresh(session, subtree);
+            afresh.is_ok_and(|afresh| kept.own == afresh.own && kept.committed == afresh.committed)
+        })
+    }
+
+    /// What stands under `subtree` for the transaction, worked out
+    /// from what it holds of the subtrees and from its view.
+    fn stood_afresh(&self, session: &Session, subtree: Subtree) -> Result<Stood, WriterError> {
         let held = self.subtrees.stands.get(&subtree);
         let own = held.and_then(|held| held.merk.as_ref());
         // What a clear left of a subtree that the transaction did not
@@ -765,6 +814,29 @@ impl State {
         self.resolved_last.set(None);
     }
 
+    /// Lets go of what stands under every prefix, and of what was
+    /// resolved from it. `kept` is the planted fault that keeps it.
+    fn forget_standing(&mut self, kept: Option<Fault>) {
+        self.forget_resolved();
+        if !kept.is_some_and(planted) {
+            self.standing.get_mut().clear();
+        }
+    }
+
+    /// Lets go of what stands under `subtree` alone, and of what was
+    /// resolved from it: the transaction enters a Merk there and takes
+    /// nothing out, so what stands under every other prefix is as it
+    /// was.
+    fn forget_under(&mut self, subtree: Subtree) {
+        self.resolved.get_mut().remove(&subtree);
+        if (self.resolved_last.get()).is_some_and(|(last, _)| last == subtree) {
+            self.resolved_last.set(None);
+        }
+        if !planted(Fault::StandingKeptOverAnEnter) {
+            self.standing.get_mut().remove(&subtree);
+        }
+    }
+
     /// Runs `read` with the transaction as it is over the view `at`, in
     /// the place of the view of its last operation: what stands under
     /// a prefix and what the commits note are as `at` has them, and the
@@ -778,10 +850,12 @@ impl State {
         let newest = std::mem::replace(&mut self.view, Arc::clone(at));
         let resolved = std::mem::take(self.resolved.get_mut());
         let last = self.resolved_last.take();
+        let standing = std::mem::take(self.standing.get_mut());
         let answer = read(self);
         self.view = newest;
         *self.resolved.get_mut() = resolved;
         self.resolved_last.set(last);
+        *self.standing.get_mut() = standing;
         answer
     }
 
@@ -1242,7 +1316,7 @@ impl State {
     /// States the subtree under `subtree` anew, as `anew` says, or with
     /// `None` takes back what the transaction stated anew of it.
     fn state_anew(&mut self, subtree: Subtree, anew: Option<(Small, Option<u8>)>) {
-        self.forget_resolved();
+        self.forget_standing(None);
         let before = match anew {
             Some(anew) => self.subtrees.anew.insert(subtree, anew),
             None => self.subtrees.anew.remove(&subtree),
@@ -1256,7 +1330,7 @@ impl State {
     /// under the Merk `from`: its changed nodes in the order of their
     /// keys, and the root it stated.
     fn renote(&mut self, from: Generation, to: Generation) {
-        self.forget_resolved();
+        self.forget_standing(None);
         if self.unreached.contains(&from) {
             self.reach_no_more(to);
         }
@@ -1289,7 +1363,13 @@ impl State {
         takes: bool,
         first: Option<First>,
     ) {
-        self.forget_resolved();
+        // What the transaction took out under a prefix decides what
+        // stands below what is committed there, under other prefixes
+        // too. An enter decides what stands under its own prefix.
+        match takes {
+            true => self.forget_standing(Some(Fault::StandingKeptOverATake)),
+            false => self.forget_under(subtree),
+        }
         let first = first.map(Arc::new);
         let before = self.subtrees.stands.get(&subtree).cloned();
         let held = OwnUnder {
@@ -1309,7 +1389,7 @@ impl State {
     /// Leaves the name `name`: the Merk of that name, and what is
     /// entered below it, stands no more for the transaction.
     fn leave(&mut self, name: Name) {
-        self.forget_resolved();
+        self.forget_standing(Some(Fault::StandingKeptOverATake));
         if self.subtrees.gone.insert(name) && self.marked() {
             self.undo.push(Undo::Gone(name));
         }
@@ -1392,16 +1472,29 @@ impl State {
         let written: BTreeSet<Subtree> = self.keys.keys().map(|unit| unit.subtree).collect();
         let mut stood_before = Vec::new();
         for under in written {
-            if !self.stood(session, under)?.is_nothing() {
-                stood_before.push(under);
+            let before = self.stood(session, under)?;
+            if !before.is_nothing() {
+                stood_before.push((under, before));
             }
         }
+        // The names under which a Merk stands no more once the subtree
+        // is taken out: those that are left here, and that of what is
+        // committed now under the prefix, which the transaction reads
+        // nothing below from here on ([`Self::stands`]).
+        let mut left = Vec::new();
+        if let Some(now) = self.view.subtrees.stands.get(subtree.as_bytes()) {
+            left.extend(now.as_ref().map(|now| now.name));
+        } else if let Some(Some(now)) = session.cached(subtree) {
+            left.push(now.name);
+        }
         if let Some(own) = stood.own.as_ref().filter(|own| !keeps_its_name(own)) {
+            left.push(own.name);
             self.leave(own.name);
         }
         if let Some(committed) = &stood.committed
             && !keeps_its_name(committed)
         {
+            left.push(committed.name);
             self.leave(committed.name);
             took.names.push(committed.name);
             took.above.extend(committed.above.iter().copied());
@@ -1440,7 +1533,19 @@ impl State {
         // transaction reads its records there by prefix and key once
         // something is entered under the prefix again
         // (`transactions.md` WT7b).
-        for under in stood_before {
+        for (under, before) in stood_before {
+            // Only what hung below a name that is left can stand no
+            // more: nothing else is asked again.
+            let hung = |merk: &Arc<Standing>| {
+                left.contains(&merk.name) || merk.above.iter().any(|name| left.contains(name))
+            };
+            let below = [&before.own, &before.committed]
+                .into_iter()
+                .flatten()
+                .any(hung);
+            if under != subtree && !below {
+                continue;
+            }
             if self.stood(session, under)?.is_nothing() {
                 self.forget(under, false);
             } else if clear && under == subtree {
@@ -1714,7 +1819,7 @@ impl State {
     /// batch that was refused after its subtrees were applied.
     fn unwind(&mut self, to: usize, of_a_mark: bool) {
         if self.undo.len() > to {
-            self.forget_resolved();
+            self.forget_standing(Some(Fault::StandingKeptOverARewind));
         }
         let planted = |fault| of_a_mark && planted(fault);
         while self.undo.len() > to {
@@ -2553,7 +2658,7 @@ impl<'s> Txn<'s> {
         }
         state.through = state.through.max(newest);
         state.view = Arc::clone(&published.view);
-        state.forget_resolved();
+        state.forget_standing(Some(Fault::StandingKeptOverACommit));
         state.places.clear();
         if !state.found.is_empty() {
             self.lay_found(state);
@@ -6332,6 +6437,13 @@ impl<'s> Txn<'s> {
         let count = state.count + 1;
         *state = State::fresh(self.session.view(), count);
         Ok(())
+    }
+
+    /// In a test: whether what the transaction keeps of what stands
+    /// under `subtree` is what it works out afresh.
+    #[cfg(test)]
+    pub(super) fn keeps_what_stands(&self, subtree: Subtree) -> bool {
+        self.lock().keeps_what_stands(self.session, subtree)
     }
 
     /// The count that every applied write and every rewind of the

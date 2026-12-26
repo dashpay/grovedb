@@ -2202,6 +2202,13 @@ impl Case<'_> {
                         ));
                     }
                 }
+                // What the transaction keeps of what stands under the
+                // prefix is what it works out afresh.
+                if !txn.keeps_what_stands(subtree(p)) {
+                    return Err(format!(
+                        "{t:?} keeps of what stands under {p} another than it works out afresh"
+                    ));
+                }
             }
         }
         Ok(())

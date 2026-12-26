@@ -107,6 +107,18 @@ pub(super) enum Fault {
     /// applied by key in everything, as one whose stamp does not
     /// stand, and none of its Merks is tight afterwards.
     ByKeyBesideWhatWasTaken,
+    /// What stands under a prefix is kept as it was worked out over a
+    /// drop, a clear or a move of the transaction: over a name that is
+    /// left and a prefix that is taken.
+    StandingKeptOverATake,
+    /// What stands under a prefix is kept over a rewind.
+    StandingKeptOverARewind,
+    /// What stands under a prefix is kept over a commit that the
+    /// transaction takes in.
+    StandingKeptOverACommit,
+    /// What stands under a prefix is kept over an enter of the
+    /// transaction under that prefix.
+    StandingKeptOverAnEnter,
     /// A commit is taken while a pending mark stands. The model sets no
     /// mark: the tests of the marks plant it.
     MarkLeftAtCommit,
@@ -189,11 +201,25 @@ impl Fault {
 
     /// Every fault that takes out a rule of what stands under a prefix:
     /// the random histories of subtrees have to fail with each.
-    pub(super) const OF_SUBTREES: [Self; 5] = [
+    pub(super) const OF_SUBTREES: [Self; 9] = [
         Self::EntryWhateverItsGeneration,
         Self::EntryLeftOut,
         Self::DropRecordLeftOut,
         Self::FoundEnterForgotten,
         Self::AsReadWhateverWasTaken,
+        Self::StandingKeptOverATake,
+        Self::StandingKeptOverARewind,
+        Self::StandingKeptOverACommit,
+        Self::StandingKeptOverAnEnter,
+    ];
+
+    /// The faults that keep what stands under a prefix over a change
+    /// of it: with one planted, the kept answer is not held to the one
+    /// worked out afresh where it is given.
+    pub(super) const OF_STANDING: [Self; 4] = [
+        Self::StandingKeptOverATake,
+        Self::StandingKeptOverARewind,
+        Self::StandingKeptOverACommit,
+        Self::StandingKeptOverAnEnter,
     ];
 }
