@@ -1765,31 +1765,26 @@ impl<'db> MultiStateSyncSession<'db> {
         self: &mut Pin<Box<MultiStateSyncSession<'db>>>,
         subtrees_metadata: &mut SubtreesMetadata,
     ) -> Vec<(SubtreePrefix, SubtreeMetadata)> {
-        if self.secondary_owner.is_empty() {
-            return Vec::new();
-        }
-        let parked_candidates: Vec<SubtreePrefix> = self.secondary_owner.keys().copied().collect();
+        let mut parked = self.as_mut().pending_discovered_subtrees().take();
         let mut taken = Vec::new();
-        let pending_slot = self.as_mut().pending_discovered_subtrees();
-        if let Some(pending) = pending_slot.as_mut() {
-            for prefix in &parked_candidates {
-                taken.extend(pending.data.remove_entry(prefix));
+        let mut take_from = |metadata: &mut SubtreesMetadata| {
+            if self.secondary_owner.len() < metadata.data.len() {
+                for prefix in self.secondary_owner.keys() {
+                    taken.extend(metadata.data.remove_entry(prefix));
+                }
+            } else {
+                taken.extend(metadata.data.extract_if(.., |_, entry| {
+                    matches!(entry, SubtreeMetadata::IndexedSecondary { .. })
+                }));
             }
-            if pending.data.is_empty() {
-                *pending_slot = None;
-            }
+        };
+
+        if let Some(pending) = parked.as_mut() {
+            take_from(pending);
         }
-        let incoming_candidates: Vec<SubtreePrefix> = subtrees_metadata
-            .data
-            .iter()
-            .filter(|(_, metadata)| matches!(metadata, SubtreeMetadata::IndexedSecondary { .. }))
-            .map(|(prefix, _)| *prefix)
-            .collect();
-        for prefix in incoming_candidates {
-            if let Some(entry) = subtrees_metadata.data.remove_entry(&prefix) {
-                taken.push(entry);
-            }
-        }
+        take_from(subtrees_metadata);
+        *self.as_mut().pending_discovered_subtrees() =
+            parked.filter(|pending| !pending.data.is_empty());
         taken
     }
 
@@ -1843,6 +1838,8 @@ impl<'db> MultiStateSyncSession<'db> {
             .take_axis_secondaries(&mut subtrees_metadata)
             .into_iter();
 
+        // Each parent completes once and each indexed header registers once.
+        // Unvisited prefixes therefore cannot already be active or processed.
         while free_slots != Some(0) {
             let Some((prefix, prefix_metadata)) = secondaries
                 .next()
@@ -1903,11 +1900,10 @@ impl<'db> MultiStateSyncSession<'db> {
         }
 
         subtrees_metadata.data.extend(secondaries);
-        let deferred = subtrees_metadata;
-        if !deferred.data.is_empty() {
+        if !subtrees_metadata.data.is_empty() {
             match self.as_mut().pending_discovered_subtrees() {
-                None => *self.as_mut().pending_discovered_subtrees() = Some(deferred),
-                Some(pending) => pending.data.extend(deferred.data),
+                None => *self.as_mut().pending_discovered_subtrees() = Some(subtrees_metadata),
+                Some(pending) => pending.data.extend(subtrees_metadata.data),
             }
         }
 
@@ -2018,7 +2014,6 @@ impl fmt::Debug for SubtreesMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
     fn subtrees_metadata_debug_lists_every_variant() {
@@ -2059,8 +2054,7 @@ mod tests {
 
     #[test]
     fn take_axis_secondaries_keeps_parked_work_ahead_of_new_work() {
-        let dir = TempDir::new().expect("should create a temporary database directory");
-        let db = GroveDb::open(dir.path()).expect("should open the temporary database");
+        let db = crate::tests::make_empty_grovedb();
         let mut session = MultiStateSyncSession::new(
             &db,
             [0; 32],
@@ -2068,66 +2062,51 @@ mod tests {
             CURRENT_STATE_SYNC_VERSION,
             RestoreCommitMode::incremental(),
         );
-
+        let primary_prefix = [9; 32];
         let parked_prefix = [4; 32];
         let incoming_prefix = [1; 32];
-        let regular_prefix = [3; 32];
-        let primary_prefix = [9; 32];
+        session.as_mut().secondary_owner().extend([
+            (parked_prefix, (primary_prefix, 0)),
+            (incoming_prefix, (primary_prefix, 1)),
+        ]);
 
-        session
-            .as_mut()
-            .secondary_owner()
-            .insert(parked_prefix, (primary_prefix, 0));
-        session
-            .as_mut()
-            .secondary_owner()
-            .insert(incoming_prefix, (primary_prefix, 1));
-
-        let mut pending = SubtreesMetadata::new();
-        pending.data.insert(
-            parked_prefix,
-            SubtreeMetadata::IndexedSecondary {
-                primary_prefix,
-                axis_tag: 0,
-            },
-        );
-        pending.data.insert(
-            regular_prefix,
-            SubtreeMetadata::Ordinary {
-                path: vec![b"parked".to_vec()],
-                actual_value_hash: [0; 32],
-                elem_value_hash: [0; 32],
-            },
-        );
-        *session.as_mut().pending_discovered_subtrees() = Some(pending);
-
-        let mut incoming = SubtreesMetadata::new();
-        incoming.data.insert(
-            incoming_prefix,
-            SubtreeMetadata::IndexedSecondary {
-                primary_prefix,
-                axis_tag: 1,
-            },
-        );
-        incoming.data.insert(
-            [5; 32],
-            SubtreeMetadata::Ordinary {
-                path: vec![b"incoming".to_vec()],
-                actual_value_hash: [0; 32],
-                elem_value_hash: [0; 32],
-            },
-        );
-
-        let taken = session.take_axis_secondaries(&mut incoming);
-        let taken_prefixes: Vec<_> = taken.iter().map(|(prefix, _)| *prefix).collect();
-        assert_eq!(taken_prefixes, vec![parked_prefix, incoming_prefix]);
-        assert!(session
-            .as_ref()
-            .pending_discovered_subtrees
-            .as_ref()
-            .expect("regular parked work should remain")
-            .data
-            .contains_key(&regular_prefix));
-        assert!(incoming.data.contains_key(&[5; 32]));
+        for siblings in [0, 1, 64] {
+            let batch = |prefix, axis_tag| {
+                let mut metadata = SubtreesMetadata::new();
+                metadata.data.insert(
+                    prefix,
+                    SubtreeMetadata::IndexedSecondary {
+                        primary_prefix,
+                        axis_tag,
+                    },
+                );
+                for i in 0..siblings {
+                    let key = 10 + 2 * i + axis_tag;
+                    metadata.data.insert(
+                        [key; 32],
+                        SubtreeMetadata::Ordinary {
+                            path: vec![vec![key]],
+                            actual_value_hash: [0; 32],
+                            elem_value_hash: [0; 32],
+                        },
+                    );
+                }
+                metadata
+            };
+            *session.as_mut().pending_discovered_subtrees() = Some(batch(parked_prefix, 0));
+            let mut incoming = batch(incoming_prefix, 1);
+            let taken = session.take_axis_secondaries(&mut incoming);
+            assert_eq!(
+                taken
+                    .into_iter()
+                    .map(|(prefix, _)| prefix)
+                    .collect::<Vec<_>>(),
+                vec![parked_prefix, incoming_prefix]
+            );
+            let parked = session.pending_discovered_subtrees.as_ref();
+            assert_eq!(parked.is_none(), siblings == 0);
+            assert_eq!(parked.map_or(0, |p| p.data.len()), usize::from(siblings));
+            assert_eq!(incoming.data.len(), usize::from(siblings));
+        }
     }
 }
