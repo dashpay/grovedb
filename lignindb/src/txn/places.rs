@@ -63,11 +63,12 @@
 //! subtree alone.
 //!
 //! Nor does a cell say that the tree of its Merk reaches it. A change set
-//! can leave a cell in its page and out of its tree: one that the search
-//! by its key came to before the write and does not come to after it,
-//! and that the change set does not remove ([`MerkWrite`], "Only written
-//! nodes are looked at"). The lease ends with every write that may leave
-//! such a cell, as it does for one that drops or clears a Merk: with
+//! can leave a node with no link to it: one that the search by its key
+//! came to before the write and does not come to after it, and that the
+//! change set does not remove ([`MerkWrite`], "Unlinked records"). The
+//! write takes the cell of such a node out of its page and keeps the
+//! node as a record of its key. The lease ends with every write that may
+//! leave one, as it does for one that drops or clears a Merk: with
 //! every write in which a cell loses the link that led to it, and is not
 //! taken out by the write, is not the root after it, and is not linked
 //! again from the root by the nodes of the change set (`leaves_a_cell`
@@ -75,11 +76,11 @@
 //! after it, and neither does a handle that the write reports: it can be
 //! of a node that the write put into a branch it cut off. So a place
 //! that the transaction kept from a search or from a write is followed
-//! only to a cell that the search by its key comes to, and nothing that
-//! is read after such a write names a cell that is out of its tree: a
-//! later write that names the key of one finds no node under it. A
+//! only to a cell that the search by its key comes to, and no cell is
+//! out of its tree after such a write: a later write that names the key
+//! of a node that was left finds the record under it, and no node. A
 //! commit of a Merk that was made of the tree it is written to leaves no
-//! such cell, and no lease ends by this rule at its write.
+//! such node, and no lease ends by this rule at its write.
 //!
 //! That is said of a Merk whose links keep its keys in order, and that is
 //! no deeper than a search by key goes ([`find`](super::pages::find):
@@ -125,10 +126,9 @@
 //!   as records only, with no page of its own, gives no key a cell;
 //! - a write that gives a Merk another prefix, and one that drops or
 //!   clears a Merk, are made under a new lease
-//!   (`lignin_tree::node::Lease`); one that may leave a cell of a Merk
-//!   in its page and out of its tree, which a later write could
-//!   otherwise link again without putting it, ends the lease it was made
-//!   under;
+//!   (`lignin_tree::node::Lease`); one that may leave a node of a Merk
+//!   with no link to it, whose cell leaves its page, ends the lease it
+//!   was made under;
 //!   and everything that reads other pages than those the table was
 //!   filled from reads them under another lease.
 //!

@@ -527,6 +527,28 @@ pub enum BatchError {
         subtree: Subtree,
     },
     /// The transaction serves its records by key because a commit outside
+    /// it met one of its writes (WT7b), and a flat record of the data
+    /// column of a subtree is read where a node can have been left that
+    /// the read would show: a change set of the transaction names the
+    /// Merk of that subtree, and the committed tree of the Merk holds a
+    /// node under the key that is read, which the transaction wrote
+    /// nothing under, or any node where a cursor reads, in the tree of
+    /// the version that the read is of: a cursor's is the one it keeps
+    /// pinned. A node that a change set left with no link to it is a
+    /// flat record of its key (`MerkWrite`, "Unlinked records"): the
+    /// transaction's pages would say which nodes those are, and it has
+    /// none.
+    ///
+    /// **It is a conflict** ([`Self::is_conflict`]): the transaction's
+    /// commit fails with one unless a rollback to a savepoint takes the
+    /// met writes out, after which it has its pages again and the read
+    /// is answered. The read changed nothing, and the transaction is
+    /// still open.
+    RecordsByKey {
+        /// The subtree whose flat records were read.
+        subtree: Subtree,
+    },
+    /// The transaction serves its records by key because a commit outside
     /// it met one of its writes (WT7b), and the stale hashes of a Merk
     /// are asked to be made ([`Scope::evaluate`](super::Scope::evaluate)):
     /// the hashes are made in the cells of its pages, and it has none.
@@ -807,6 +829,13 @@ impl fmt::Display for BatchError {
                      in a transaction that a commit has met"
                 )
             }
+            Self::RecordsByKey { subtree } => {
+                write!(
+                    f,
+                    "the flat records of the subtree {subtree} are read beside a change set \
+                     of its Merk, in a transaction that a commit has met"
+                )
+            }
             Self::EvaluatedByKey { subtree } => {
                 write!(
                     f,
@@ -831,7 +860,8 @@ impl Error for BatchError {}
 
 impl BatchError {
     /// Whether the refusal is [`Self::ValueTaken`], [`Self::MovedByKey`],
-    /// [`Self::BothByKey`], [`Self::EvaluatedByKey`], [`Self::MerkTaken`],
+    /// [`Self::BothByKey`], [`Self::RecordsByKey`],
+    /// [`Self::EvaluatedByKey`], [`Self::MerkTaken`],
     /// [`Self::EnteredSince`] or [`Self::HostAbsent`]: those that a caller
     /// answers as it answers a commit that fails with a conflict.
     pub const fn is_conflict(&self) -> bool {
@@ -840,6 +870,7 @@ impl BatchError {
             Self::ValueTaken { .. }
                 | Self::MovedByKey { .. }
                 | Self::BothByKey { .. }
+                | Self::RecordsByKey { .. }
                 | Self::EvaluatedByKey { .. }
                 | Self::MerkTaken { .. }
                 | Self::EnteredSince { .. }

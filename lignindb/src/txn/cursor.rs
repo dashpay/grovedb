@@ -13,7 +13,7 @@ use lignin_tree::{
 
 use super::{
     error::TxnError,
-    frames::stored_key,
+    frames::{stored_key, LeftKeys},
     key::{Column, Subtree, Unit},
     opened::Opened,
     pages::{child_keys, find},
@@ -40,6 +40,10 @@ use crate::{
 /// made in (PN5). The version is the cursor's, which keeps it pinned from
 /// one call to the next.
 pub trait CommittedSide<'s> {
+    /// Whether the side shows the flat records of a unit, and not the
+    /// nodes of a Merk.
+    const RECORDS: bool;
+
     /// Goes to the first key at or after `key`.
     fn seek(&mut self, guard: &OperationGuard<'s>, key: &[u8]) -> Result<(), TxnError>;
 
@@ -152,6 +156,8 @@ impl<'s> FlatSide<'s> {
 }
 
 impl<'s> CommittedSide<'s> for FlatSide<'s> {
+    const RECORDS: bool = true;
+
     fn seek(&mut self, guard: &OperationGuard<'s>, key: &[u8]) -> Result<(), TxnError> {
         Ok(self.read(guard, |side, pages| side.cursor.seek(pages, key))?)
     }
@@ -455,6 +461,8 @@ impl<'s> MerkSide<'s> {
 }
 
 impl<'s> CommittedSide<'s> for MerkSide<'s> {
+    const RECORDS: bool = false;
+
     fn seek(&mut self, guard: &OperationGuard<'s>, key: &[u8]) -> Result<(), TxnError> {
         let reader = self.reader(guard);
         self.cursor.seek(&reader, &mut self.buffers, key)?;
@@ -1432,9 +1440,11 @@ impl<'t, 's, C: CommittedSide<'s>> Cursor<'t, 's, C> {
         let unit = self.unit;
         loop {
             let committed = self.side.key().filter(|_| reads);
-            // The next key the transaction wrote, and whether it is a
-            // record now.
-            let own = self.txn.with_set(self.who, self.unit, |set| {
+            // The next key the transaction wrote, or whose node one of
+            // its writes left as a record, and whether it is a record
+            // now.
+            let records = C::RECORDS.then_some((guard, self.at));
+            let own = (self.txn).with_set(self.who, unit, records, |set, left| {
                 let within = match (&bound, back) {
                     (Bound::Unbounded, _) => (Bound::Unbounded, Bound::Unbounded),
                     (Bound::Included(key), false) => (Bound::Included(&key[..]), Bound::Unbounded),
@@ -1443,8 +1453,14 @@ impl<'t, 's, C: CommittedSide<'s>> Cursor<'t, 's, C> {
                     (Bound::Excluded(key), true) => (Bound::Unbounded, Bound::Excluded(&key[..])),
                 };
                 let written = set.written_key(unit, within, back);
-                let first = first_of(written, committed, back);
-                first.map(|(key, written)| (key.to_vec(), visible(set, unit, key, written)))
+                let kept = left.first(&unit.subtree, within, back);
+                let own = match (written, kept) {
+                    (Some(written), Some(kept)) if back => Some(written.max(kept)),
+                    (Some(written), Some(kept)) => Some(written.min(kept)),
+                    (written, kept) => written.or(kept),
+                };
+                let first = first_of(own, committed, back);
+                first.map(|(key, own)| (key.to_vec(), visible(set, &left, unit, key, own)))
             })?;
             let Some((key, shown)) = own else {
                 return Ok(());
@@ -1491,11 +1507,18 @@ fn first_of<'a>(
     }
 }
 
-/// Whether `key` has a record in the transaction's view: its own put, or a
-/// committed record that none of its deletes covers (RD3).
-fn visible(set: &WriteSet, unit: Unit, key: &[u8], written: bool) -> bool {
-    match written {
-        true => matches!(set.own(unit, key), Own::Put(_) | Own::Node(_)),
+/// Whether `key` has a record in the transaction's view: its own put, a
+/// node that one of its writes left with no link to it, which its pages
+/// keep as a record of the key (`left`), or a committed record that none
+/// of its deletes covers (RD3). `own` says that the key is one the
+/// transaction wrote or left so.
+fn visible(set: &WriteSet, left: &LeftKeys<'_>, unit: Unit, key: &[u8], own: bool) -> bool {
+    match own {
+        true => match set.own(unit, key) {
+            Own::Put(_) | Own::Node(_) => true,
+            Own::Deleted => false,
+            Own::Unwritten => left.holds(&unit.subtree, key),
+        },
         false => !set.hides(unit, key),
     }
 }

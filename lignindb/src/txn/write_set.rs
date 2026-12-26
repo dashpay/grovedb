@@ -14,7 +14,7 @@ use super::{
     error::BatchError,
     key::{in_range, ranges_meet, Column, KeyRange, KeySet, Subtree, Unit, UnitKeys},
     load::StoredValue,
-    view::{FlatKinds, SubtreeView},
+    view::{Kinds, SubtreeView},
     write::{
         marked, Batch, Entering, HostNode, HostPut, Hosted, LinkPut, MerkWrite, Moving, NodePut,
         RecordWrite, RootPut, SubtreeWrite, ValuePut,
@@ -428,7 +428,7 @@ struct Op {
     arena: ArenaMark,
     /// The tree types that keep flat records, as the operation's batch
     /// was given them: it is judged by them wherever it is laid out.
-    kinds: Option<FlatKinds>,
+    kinds: Option<Kinds>,
     /// Whether the pages took the operation by the tree type of a
     /// subtree when it was added ([`Frames::both`](super::frames::Frames)):
     /// while the set holds such an operation, [`WriteSet::admits`] looks
@@ -2603,6 +2603,13 @@ impl WriteSet {
         ops.flat_map(|op| self.op_subtrees(op)).any(enters)
     }
 
+    /// Whether the transaction has written a node of the Merk of
+    /// `unit`'s subtree, or removed one, since it last dropped or cleared
+    /// the subtree ([`Self::held`]): a change set of it names that Merk.
+    pub(crate) fn wrote_nodes(&self, unit: Unit) -> bool {
+        self.held(unit, true).0
+    }
+
     /// Checks `batch` against what the transaction has written, as a
     /// batch that is given no tree types is held to it: no change set of
     /// a subtree in whose data column the transaction wrote a flat
@@ -2634,7 +2641,7 @@ impl WriteSet {
     }
 
     /// Says that the operation that was added last was given `kinds`.
-    pub(crate) fn tell_kinds(&mut self, kinds: Option<FlatKinds>) {
+    pub(crate) fn tell_kinds(&mut self, kinds: Option<Kinds>) {
         if let Some(op) = self.ops.last_mut() {
             op.kinds = kinds;
         }
@@ -2650,7 +2657,7 @@ impl WriteSet {
 
     /// The tree types that keep flat records, as the batch of the
     /// operation `op` was given them.
-    pub(crate) fn kinds(&self, op: usize) -> Option<FlatKinds> {
+    pub(crate) fn kinds(&self, op: usize) -> Option<Kinds> {
         self.ops[op].kinds
     }
 

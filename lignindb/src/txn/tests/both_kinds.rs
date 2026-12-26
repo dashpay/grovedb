@@ -235,6 +235,776 @@ fn a_tree_that_keeps_flat_records_takes_nodes_and_flat_records() {
     assert_eq!(shown(&tx, FLAT, b"n1"), a_node());
 }
 
+/// The record that the store of these tests makes of a node: bytes of
+/// its own, from the node's key and value.
+fn made_of(view: &NodeView<'_>) -> Option<Vec<u8>> {
+    let mut buf = lignin_tree::value::ValueBuf::new();
+    let value = view.value(&mut buf).ok()?;
+    Some(record_of(view.key(), value))
+}
+
+/// The bytes that [`made_of`] makes of the node `key` with `value`.
+fn record_of(key: &[u8], value: &[u8]) -> Vec<u8> {
+    [&b"the record of "[..], key, &b": "[..], value].concat()
+}
+
+/// What a read by kind shows of such a record ([`shown`]).
+fn kept(key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    Ok(Some(record_of(key, value)))
+}
+
+/// A batch that puts the node `key` into the Merk of `name` as the root
+/// of a tree with no other node, whatever the Merk holds: the change set
+/// of a writer that holds the Merk as one with no node.
+fn over_no_node(name: u8, key: &[u8], value: &[u8]) -> OwnedBatch {
+    let items = std::collections::BTreeMap::from([(key.to_vec(), value.to_vec())]);
+    let (_, mut nodes) = model::records(&items);
+    let node = nodes.remove(key).expect("the node");
+    let merk = model::OwnedMerk {
+        nodes: vec![(key.to_vec(), node, true)],
+        root: Some(Some(key.to_vec())),
+        ..model::OwnedMerk::change(
+            model::subtree(name),
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    OwnedBatch {
+        merks: vec![merk],
+        ..OwnedBatch::default()
+    }
+}
+
+/// Applies `batch` through a scope of `tx` that merges, with the tree
+/// types that keep flat records, and where `keeping` says so with the
+/// record that the caller's store makes of a node
+/// ([`Scope::apply_by_kind_keeping`]). The model is told nothing.
+fn apply_untold(tx: &Tx<'_>, batch: &OwnedBatch, keeping: bool) -> Result<Applied, TxnError> {
+    let scope = tx.txn.scope()?;
+    let read = batch.through(&scope);
+    let applied = read.with(|batch| match keeping {
+        true => scope.apply_by_kind_keeping(batch, kinds(), made_of),
+        false => scope.apply_by_kind(batch, kinds()),
+    });
+    scope.merge();
+    applied
+}
+
+fn apply_keeping(tx: &Tx<'_>, batch: &OwnedBatch) -> Result<Applied, TxnError> {
+    apply_untold(tx, batch, true)
+}
+
+/// What a cursor of flat records gives under a key: the bytes of a
+/// record, or that the key is of a node of the transaction.
+type UnderKey = Result<Option<Vec<u8>>, &'static str>;
+
+/// The keys that a cursor of the flat records of `name` shows, and what
+/// it gives under each.
+fn flat_records(tx: &Tx<'_>, name: u8) -> Vec<(Vec<u8>, UnderKey)> {
+    let mut cursor = tx.txn.cursor(data(name));
+    let mut shown = Vec::new();
+    cursor.seek_to_first().expect("a seek");
+    while let Some(key) = cursor.key().map(<[u8]>::to_vec) {
+        let mut value = Vec::new();
+        let read = match cursor.value(&mut value) {
+            Ok(found) => Ok(found.then_some(value)),
+            Err(TxnError::NodeAsRecord { .. }) => Err("a node"),
+            Err(error) => panic!("a read under a cursor of records: {error}"),
+        };
+        shown.push((key, read));
+        cursor.next().expect("a step");
+    }
+    shown
+}
+
+/// The keys that a cursor of the Merk of `name` shows by kind, flat
+/// records among the nodes, from its first key on, or as it comes to
+/// them from its last, each with whether a flat record is read under
+/// it and not a node.
+fn merk_keys(tx: &Tx<'_>, name: u8, back: bool) -> Vec<(Vec<u8>, bool)> {
+    let cursor = (tx.txn).merk_cursor_by_kind(model::subtree(name), kinds());
+    let mut cursor = cursor.expect("a cursor");
+    let mut keys = Vec::new();
+    match back {
+        false => cursor.seek_to_first(),
+        true => cursor.seek_to_last(),
+    }
+    .expect("a seek");
+    while let Some(key) = cursor.key().map(<[u8]>::to_vec) {
+        let record = cursor.node(|view| view.expect("a record").flat_record().is_some());
+        keys.push((key, record.expect("a read")));
+        match back {
+            false => cursor.next(),
+            true => cursor.prev(),
+        }
+        .expect("a step");
+    }
+    if back {
+        keys.reverse();
+    }
+    keys
+}
+
+/// What a read of a flat record of `name` is told by key where a change
+/// set of its transaction names the Merk of `name` and a commit has met
+/// the transaction ([`BatchError::RecordsByKey`]).
+fn records_by_key<T>(name: u8) -> Result<T, String> {
+    let subtree = model::subtree(name);
+    Err(TxnError::from(BatchError::RecordsByKey { subtree }).to_string())
+}
+
+/// The first move of a cursor of the flat records of `name`.
+fn first_move(tx: &Tx<'_>, name: u8) -> Result<(), String> {
+    let mut cursor = tx.txn.cursor(data(name));
+    cursor.seek_to_first().map_err(|error| error.to_string())
+}
+
+/// A batch that puts the record `met` into the aux column of `FLAT`: the
+/// write that a commit outside meets.
+fn met(value: &[u8]) -> OwnedBatch {
+    OwnedBatch {
+        records: vec![put(aux(FLAT), b"met", value)],
+        ..OwnedBatch::default()
+    }
+}
+
+/// Under a tree type that keeps flat records, a transaction that a
+/// commit outside has met serves its records by key. A node that its
+/// write left is read by key through the Merk as every reader reads a
+/// node of the committed tree. Which nodes its change sets left as flat
+/// records only its pages say, and it has none: a read of the flat
+/// record under the key of such a node, and a cursor of the subtree's
+/// flat records, are refused ([`BatchError::RecordsByKey`]), where its
+/// pages showed the record that the node is kept as. A key that the
+/// committed tree has no node under is answered by key, and so is a key
+/// that the transaction wrote. The refusal is of that read alone: the
+/// transaction reads on by key, and takes its next write.
+#[test]
+fn a_transaction_that_a_commit_met_is_refused_the_flat_records_beside_its_change_set() {
+    for first in 0..5 {
+        refused_beside_its_change_set(first);
+    }
+}
+
+/// The run of the test above in which the reader `first` is the first to
+/// read after the commit outside.
+fn refused_beside_its_change_set(first: usize) {
+    let (db, versions) = Db::new(128);
+    let world = store(&db, &versions);
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"a", b"one")).expect("the first node");
+    commit_untold(&db, &versions, tx);
+    let a_node_of_its_own = |read: Result<Option<Vec<u8>>, String>| {
+        let refused = read.expect_err("a node of the transaction");
+        assert!(
+            refused.contains("a Merk node is read as a flat record"),
+            "{refused}"
+        );
+    };
+    let tx = world.begin();
+    apply_keeping(&tx, &met(b"1")).expect("a record of the aux column");
+    apply_keeping(&tx, &over_no_node(FLAT, b"c", b"two")).expect("a second root");
+    // With its pages: the record of the node that was left.
+    assert_eq!(shown(&tx, FLAT, b"a"), kept(b"a", b"one"));
+    assert_eq!(shown(&tx, FLAT, b"c"), a_node());
+    assert_eq!(flat(&tx, FLAT, b"a"), kept(b"a", b"one"));
+    a_node_of_its_own(flat(&tx, FLAT, b"c"));
+    let both = vec![
+        (b"a".to_vec(), Ok(Some(record_of(b"a", b"one")))),
+        (b"c".to_vec(), Err("a node")),
+    ];
+    assert_eq!(flat_records(&tx, FLAT), both);
+    // A commit outside meets the record of the aux column.
+    let other = world.begin();
+    apply_keeping(&other, &met(b"other")).expect("the same record");
+    commit_untold(&db, &versions, other);
+    // By key: the node of the committed tree. Whether it was left only
+    // pages say: the flat record under its key is not answered for, and
+    // neither is a cursor of the subtree's flat records. A key that the
+    // committed tree has no node under is answered, and so is the key of
+    // a node that the transaction wrote. Each reader is the first to
+    // read after the commit outside, in a run of its own.
+    let nodes = vec![(b"a".to_vec(), false), (b"c".to_vec(), false)];
+    let readers: [&dyn Fn(); 5] = [
+        &|| assert_eq!(shown(&tx, FLAT, b"a"), a_node()),
+        &|| assert_eq!(flat(&tx, FLAT, b"a"), records_by_key(FLAT)),
+        &|| assert_eq!(first_move(&tx, FLAT), records_by_key(FLAT)),
+        &|| assert_eq!(merk_keys(&tx, FLAT, false), nodes),
+        &|| assert_eq!(merk_keys(&tx, FLAT, true), nodes),
+    ];
+    match first {
+        // A cursor of flat records begins no operation. No operation of
+        // the transaction has taken the commit in: it has its pages
+        // still, and the cursor shows what they hold.
+        2 => assert_eq!(flat_records(&tx, FLAT), both),
+        _ => readers[first](),
+    }
+    for read in readers {
+        read();
+    }
+    assert_eq!(shown(&tx, FLAT, b"c"), a_node());
+    assert_eq!(flat(&tx, FLAT, b"no record"), Ok(None));
+    a_node_of_its_own(flat(&tx, FLAT, b"c"));
+    // The read alone is refused: the transaction reads what it read by
+    // key, also in the other columns of the subtree, and writes.
+    assert_eq!(shown(&tx, FLAT, b"a"), a_node());
+    let mut value = Vec::new();
+    let found = tx.txn.get(aux(FLAT), b"met", &mut value);
+    assert_eq!(
+        (found.expect("a read of the aux column"), &value[..]),
+        (true, &b"1"[..])
+    );
+    apply_keeping(&tx, &met(b"2")).expect("a write by key");
+    let stats = tx.txn.stats();
+    assert_eq!(
+        (stats.overlapped, stats.rebuilds),
+        (1, 0),
+        "no pages were made again"
+    );
+    tx.txn.rollback().expect("no scope is open");
+    tx.forget();
+}
+
+/// A transaction that a commit has met commits only once a rollback has
+/// taken back every write that was met (CF4). That rollback leaves it no
+/// pages, and its next read makes them again of the writes that stand
+/// (WT7a): an operation as ever, and the read of a cursor of flat
+/// records where a change set of the transaction names the Merk of the
+/// cursor's subtree. A commit takes pages and nothing else. So no
+/// transaction commits a write that left a node without its pages, which
+/// show the record of that node, at every read from the rollback on.
+///
+/// Here the write that leaves the node stands before a savepoint and the
+/// write that is met after it, and the transaction reads in three spans.
+/// With its pages, before the commit outside: the record, by key, as a
+/// flat record and under the cursor of flat records. While it serves by
+/// key: the node of the committed tree through the Merk, and a refusal
+/// of the flat records of the subtree. After the rollback, with the
+/// cursor as its first reader: the record again. It commits, and a
+/// reader after it reads the record.
+#[test]
+fn a_met_transaction_that_takes_its_met_write_back_reads_the_left_record_again_and_commits() {
+    for first in 0..5 {
+        takes_its_met_write_back(first);
+    }
+}
+
+/// The run of the test above in which the reader `first` is the first to
+/// read after the rollback: by key through the Merk, by key as a flat
+/// record, under the cursor of flat records, or under a cursor of the
+/// Merk by kind from either end.
+fn takes_its_met_write_back(first: usize) {
+    let (db, versions) = Db::new(128);
+    let world = store(&db, &versions);
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"a", b"one")).expect("the first node");
+    commit_untold(&db, &versions, tx);
+    let the_record = (b"a".to_vec(), Ok(Some(record_of(b"a", b"one"))));
+    let both = vec![the_record.clone(), (b"c".to_vec(), Err("a node"))];
+    let with_its_pages = |tx: &Tx<'_>| {
+        assert_eq!(shown(tx, FLAT, b"a"), kept(b"a", b"one"));
+        assert_eq!(flat(tx, FLAT, b"a"), kept(b"a", b"one"));
+        assert_eq!(flat_records(tx, FLAT), both);
+    };
+
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"c", b"two")).expect("a second root");
+    tx.txn.set_savepoint().expect("no scope is open");
+    apply_keeping(&tx, &met(b"1")).expect("a record of the aux column");
+    with_its_pages(&tx);
+
+    // A commit outside meets the write that was made after the savepoint.
+    let other = world.begin();
+    apply_keeping(&other, &met(b"other")).expect("the same record");
+    commit_untold(&db, &versions, other);
+    assert_eq!(shown(&tx, FLAT, b"a"), a_node());
+    assert_eq!(flat(&tx, FLAT, b"a"), records_by_key(FLAT));
+    assert_eq!(first_move(&tx, FLAT), records_by_key(FLAT));
+    let stats = tx.txn.stats();
+    assert_eq!(
+        (stats.overlapped, stats.rebuilds),
+        (1, 0),
+        "it serves by key"
+    );
+
+    // The rollback takes the write that was met: the overlap set is
+    // empty. Whichever reader is the first to read makes the pages
+    // again, and shows the record.
+    tx.txn.rollback_to_savepoint().expect("a savepoint is set");
+    assert_eq!(tx.txn.stats().overlapped, 0);
+    let kinds_shown = vec![(b"a".to_vec(), true), (b"c".to_vec(), false)];
+    let readers: [&dyn Fn(); 5] = [
+        &|| assert_eq!(shown(&tx, FLAT, b"a"), kept(b"a", b"one")),
+        &|| assert_eq!(flat(&tx, FLAT, b"a"), kept(b"a", b"one")),
+        &|| assert_eq!(flat_records(&tx, FLAT), both),
+        &|| assert_eq!(merk_keys(&tx, FLAT, false), kinds_shown),
+        &|| assert_eq!(merk_keys(&tx, FLAT, true), kinds_shown),
+    ];
+    readers[first]();
+    assert_eq!(
+        tx.txn.stats().rebuilds,
+        1,
+        "reader {first} made the pages again"
+    );
+    for read in readers {
+        read();
+    }
+    with_its_pages(&tx);
+    assert_eq!(tx.txn.stats().rebuilds, 1);
+    let committer = db.committer(&versions);
+    let published = db.commit_as(&committer, &tx.txn, None);
+    assert!(
+        published.expect("no conflict").is_some(),
+        "a version is taken"
+    );
+    tx.forget();
+
+    let reader = world.begin();
+    assert_eq!(shown(&reader, FLAT, b"a"), kept(b"a", b"one"));
+    assert_eq!(shown(&reader, FLAT, b"c"), a_node());
+    assert_eq!(flat(&reader, FLAT, b"a"), kept(b"a", b"one"));
+    assert_eq!(flat_records(&reader, FLAT), vec![the_record]);
+}
+
+/// The refusal is asked only where a change set of the transaction
+/// names the Merk of the subtree whose flat records are read, and the
+/// committed tree of that Merk holds a node that the read would show. A
+/// transaction that a commit has met reads and writes the flat records
+/// of a tree that keeps flat records by key as ever, where it wrote no
+/// node under that tree: it reads its own records over the committed
+/// ones, by key and under a cursor, and takes the next one. So it is
+/// for a transaction that wrote no node at all, also under a tree that
+/// has a node in the committed state, and for one that wrote a node
+/// under another such tree. That one is refused, under the tree it
+/// wrote the node under, the key of the committed node and the cursor,
+/// and is answered a key that no committed node is under.
+#[test]
+fn a_met_transaction_reads_the_flat_records_of_a_tree_it_wrote_no_node_under() {
+    const OTHER: u8 = FLAT + 30;
+
+    let (db, versions) = Db::new(128);
+    let mut world = store(&db, &versions);
+    restate(&mut world, OTHER, FLAT_TYPE, &[]);
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"a", b"one")).expect("the first node");
+    for name in [FLAT, OTHER] {
+        apply_keeping(&tx, &record(name, b"r1", b"one")).expect("a flat record");
+    }
+    commit_untold(&db, &versions, tx);
+    let one = (b"r1".to_vec(), Ok(Some(b"one".to_vec())));
+    let two = (b"r2".to_vec(), Ok(Some(b"two".to_vec())));
+    let three = (b"r3".to_vec(), Ok(Some(b"three".to_vec())));
+
+    for keyed in [false, true] {
+        let tx = world.begin();
+        apply_keeping(&tx, &met(b"1")).expect("a record of the aux column");
+        if keyed {
+            apply_keeping(&tx, &over_no_node(FLAT, b"c", b"two")).expect("a second root");
+        }
+        apply_keeping(&tx, &record(OTHER, b"r2", b"two")).expect("an append");
+        let other = world.begin();
+        let theirs: &[u8] = if keyed { b"y" } else { b"x" };
+        apply_keeping(&other, &met(theirs)).expect("the same record");
+        commit_untold(&db, &versions, other);
+
+        // By key: its own records over the committed ones.
+        assert_eq!(flat(&tx, OTHER, b"r1"), Ok(Some(b"one".to_vec())));
+        assert_eq!(flat(&tx, OTHER, b"r2"), Ok(Some(b"two".to_vec())));
+        assert_eq!(flat(&tx, OTHER, b"r3"), Ok(None));
+        assert_eq!(flat_records(&tx, OTHER), vec![one.clone(), two.clone()]);
+        apply_keeping(&tx, &record(OTHER, b"r3", b"three")).expect("an append by key");
+        let all = vec![one.clone(), two.clone(), three.clone()];
+        assert_eq!(flat_records(&tx, OTHER), all, "keyed: {keyed}");
+        // Under the tree that has a node in the committed state: a key
+        // that no committed node is under is answered either way.
+        assert_eq!(flat(&tx, FLAT, b"r1"), Ok(Some(b"one".to_vec())));
+        match keyed {
+            // No change set of the transaction names the Merk: the node
+            // is a node of the committed tree, and no flat record.
+            false => {
+                assert_eq!(flat(&tx, FLAT, b"a"), Ok(None));
+                assert_eq!(flat_records(&tx, FLAT), vec![one.clone()]);
+            }
+            true => {
+                assert_eq!(flat(&tx, FLAT, b"a"), records_by_key(FLAT));
+                assert_eq!(first_move(&tx, FLAT), records_by_key(FLAT));
+            }
+        }
+        let stats = tx.txn.stats();
+        assert_eq!(
+            (stats.overlapped, stats.rebuilds),
+            (1, 0),
+            "it serves by key"
+        );
+        tx.txn.rollback().expect("no scope is open");
+        tx.forget();
+    }
+}
+
+/// A cursor of flat records keeps the version it was opened at, and is
+/// held to the tree of that version: a node of that tree is what its
+/// read would leave out. So a cursor that the transaction opened before
+/// the commit outside which met it is refused where the tree of its
+/// version holds a node, though that commit took every node of the
+/// Merk. A cursor that is opened after the commit is held to the tree
+/// as that commit left it, and is answered.
+#[test]
+fn a_cursor_of_flat_records_is_refused_by_a_node_of_the_version_it_reads() {
+    /// A batch that removes the node `key`, the only one, from the Merk
+    /// of `FLAT`.
+    fn none_left(key: &[u8]) -> OwnedBatch {
+        let merk = model::OwnedMerk {
+            removed: vec![key.to_vec()],
+            root: Some(None),
+            ..model::OwnedMerk::change(
+                model::subtree(FLAT),
+                &Default::default(),
+                &Default::default(),
+            )
+        };
+        OwnedBatch {
+            merks: vec![merk],
+            ..met(b"other")
+        }
+    }
+    let one = (b"r1".to_vec(), Ok(Some(b"one".to_vec())));
+
+    // The tree of the cursor's version holds a node, the latest none.
+    let (db, versions) = Db::new(128);
+    let world = store(&db, &versions);
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"a", b"one")).expect("the first node");
+    apply_keeping(&tx, &record(FLAT, b"r1", b"one")).expect("a flat record");
+    commit_untold(&db, &versions, tx);
+    let tx = world.begin();
+    apply_keeping(&tx, &met(b"1")).expect("a record of the aux column");
+    apply_keeping(&tx, &over_no_node(FLAT, b"c", b"two")).expect("a second root");
+    let mut opened_before = tx.txn.cursor(data(FLAT));
+    let other = world.begin();
+    apply_keeping(&other, &none_left(b"a")).expect("the node is removed, and the record met");
+    commit_untold(&db, &versions, other);
+    // An operation of the transaction takes the commit in: it is met.
+    assert_eq!(shown(&tx, FLAT, b"c"), a_node());
+    assert_eq!(tx.txn.stats().overlapped, 1);
+    let moved = opened_before
+        .seek_to_first()
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        moved,
+        records_by_key(FLAT),
+        "the tree of its version holds a node"
+    );
+    drop(opened_before);
+    // The latest tree holds no node: a cursor of it is answered, and
+    // so is the key by key.
+    let own = (b"c".to_vec(), Err("a node"));
+    assert_eq!(flat_records(&tx, FLAT), vec![own, one]);
+    assert_eq!(flat(&tx, FLAT, b"a"), Ok(None));
+    tx.txn.rollback().expect("no scope is open");
+    tx.forget();
+}
+
+/// The other way about: a cursor that the transaction opened before the
+/// commit outside which met it is answered where the tree of its version
+/// holds no node, though that commit put a node there: its moves, and
+/// its reads of the value under each key. A read by key is of the
+/// latest tree, and is refused under the key of that node; a cursor
+/// that is opened after the commit is refused by it.
+#[test]
+fn a_cursor_of_flat_records_is_answered_where_the_version_it_reads_holds_no_node() {
+    // The tree of the cursor's version holds no node, the latest one.
+    let (db, versions) = Db::new(128);
+    let world = store(&db, &versions);
+    let tx = world.begin();
+    apply_keeping(&tx, &record(FLAT, b"r1", b"one")).expect("a flat record");
+    commit_untold(&db, &versions, tx);
+    let tx = world.begin();
+    apply_keeping(&tx, &met(b"1")).expect("a record of the aux column");
+    apply_keeping(&tx, &over_no_node(FLAT, b"c", b"two")).expect("the first node");
+    let mut opened_before = tx.txn.cursor(data(FLAT));
+    let other = world.begin();
+    apply_keeping(&other, &met(b"other")).expect("the same record");
+    apply_keeping(&other, &over_no_node(FLAT, b"z", b"theirs")).expect("a node of the other");
+    commit_untold(&db, &versions, other);
+    assert_eq!(shown(&tx, FLAT, b"c"), a_node());
+    assert_eq!(tx.txn.stats().overlapped, 1);
+    opened_before
+        .seek_to_first()
+        .expect("the tree of its version holds no node");
+    let mut seen = Vec::new();
+    while let Some(key) = opened_before.key().map(<[u8]>::to_vec) {
+        let mut value = Vec::new();
+        let read = match opened_before.value(&mut value) {
+            Ok(found) => Ok(found.then_some(value)),
+            Err(TxnError::NodeAsRecord { .. }) => Err("a node"),
+            Err(error) => panic!("a read under the cursor opened before: {error}"),
+        };
+        seen.push((key, read));
+        opened_before.next().expect("a step");
+    }
+    let one = (b"r1".to_vec(), Ok(Some(b"one".to_vec())));
+    assert_eq!(seen, [(b"c".to_vec(), Err("a node")), one]);
+    drop(opened_before);
+    // A read by key is of the latest tree, which holds the other's
+    // node: it is refused under the key of that node, and answered
+    // under the key of the record, which no node of that tree is under.
+    assert_eq!(flat(&tx, FLAT, b"z"), records_by_key(FLAT));
+    assert_eq!(flat(&tx, FLAT, b"r1"), Ok(Some(b"one".to_vec())));
+    // A cursor that is opened now reads the tree with the other's node.
+    assert_eq!(first_move(&tx, FLAT), records_by_key(FLAT));
+    tx.txn.rollback().expect("no scope is open");
+    tx.forget();
+}
+
+/// A range delete of flat records is not taken in a subtree whose Merk
+/// the transaction wrote a node of or removed one from (ST1), so none
+/// reaches the record of a node that the transaction left: its pages
+/// keep every left key until a node or a flat record of that key takes
+/// it. Once the Merk has no node, the range delete of a later
+/// transaction takes the records, as it takes every flat record.
+#[test]
+fn a_range_delete_takes_the_record_of_a_left_node_in_a_later_transaction_alone() {
+    use crate::txn::frames::probe;
+
+    let (db, versions) = Db::new(128);
+    let world = store(&db, &versions);
+    let range = |start: &[u8], end: Option<&[u8]>| OwnedBatch {
+        records: vec![Write::Range(
+            data(FLAT),
+            start.to_vec(),
+            end.map(<[u8]>::to_vec),
+        )],
+        ..OwnedBatch::default()
+    };
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"a", b"one")).expect("the first node");
+    apply_keeping(&tx, &over_no_node(FLAT, b"c", b"two")).expect("a second root");
+    apply_keeping(&tx, &over_no_node(FLAT, b"e", b"three")).expect("a third root");
+    assert_eq!(probe::left_keys(), 2);
+    // While the Merk has a node.
+    let refused = apply_keeping(&tx, &range(b"a", Some(b"b")));
+    assert_eq!(refusal(refused), not_flat(FLAT));
+    // And once its root is gone: the transaction removed a node of it.
+    let root_gone = OwnedBatch {
+        merks: vec![model::OwnedMerk {
+            removed: vec![b"e".to_vec()],
+            root: Some(None),
+            ..model::OwnedMerk::change(
+                model::subtree(FLAT),
+                &Default::default(),
+                &Default::default(),
+            )
+        }],
+        ..OwnedBatch::default()
+    };
+    apply_keeping(&tx, &root_gone).expect("the root is removed");
+    assert_eq!(probe::left_keys(), 2);
+    for (start, end) in [(&b"a"[..], Some(&b"b"[..])), (b"a", None)] {
+        let refused = apply_keeping(&tx, &range(start, end));
+        assert_eq!(refusal(refused), not_flat(FLAT));
+        assert_eq!(probe::left_keys(), 2);
+        assert_eq!(shown(&tx, FLAT, b"a"), kept(b"a", b"one"));
+        assert_eq!(flat(&tx, FLAT, b"c"), kept(b"c", b"two"));
+    }
+    commit_untold(&db, &versions, tx);
+
+    // A transaction that wrote no node of the Merk, which has none.
+    let tx = world.begin();
+    assert_eq!(shown(&tx, FLAT, b"a"), kept(b"a", b"one"));
+    apply_keeping(&tx, &range(b"a", Some(b"b"))).expect("a range delete");
+    assert_eq!(probe::left_keys(), 0);
+    assert_eq!(shown(&tx, FLAT, b"a"), Ok(None));
+    assert_eq!(flat(&tx, FLAT, b"a"), Ok(None));
+    assert_eq!(shown(&tx, FLAT, b"c"), kept(b"c", b"two"));
+    assert_eq!(flat(&tx, FLAT, b"c"), kept(b"c", b"two"));
+    apply_keeping(&tx, &range(b"b", None)).expect("a range delete");
+    assert_eq!(flat(&tx, FLAT, b"c"), Ok(None));
+    let mut cursor = tx.txn.cursor(data(FLAT));
+    cursor.seek_to_first().expect("a seek");
+    assert_eq!(cursor.key(), None);
+    drop(cursor);
+    commit_untold(&db, &versions, tx);
+    let reader = world.begin();
+    for key in [&b"a"[..], b"c", b"e"] {
+        assert_eq!(shown(&reader, FLAT, key), Ok(None));
+    }
+    let mut cursor = reader.txn.cursor(data(FLAT));
+    cursor.seek_to_first().expect("a seek");
+    assert_eq!(cursor.key(), None);
+}
+
+/// Under a tree type that keeps flat records, a node that a change set
+/// leaves with no link to it is kept as a flat record of that tree, with
+/// the bytes that the caller's store makes of the node
+/// ([`Scope::apply_by_kind_keeping`]): the record that an engine with one
+/// record for a key holds there. The transaction that left it and every
+/// reader after its commit read it with those bytes, by key and under a
+/// cursor, also where the transaction wrote the node itself before. A
+/// node that is put under its key takes its place, and a delete of the
+/// key takes it. Under a tree type that keeps a Merk, and for a batch
+/// that is given no way to make the record, the node is kept as an
+/// unlinked record. The store is sound at every commit.
+#[test]
+fn under_a_tree_that_keeps_flat_records_a_node_that_is_left_is_kept_as_its_store_makes_it() {
+    let (db, versions) = Db::new(128);
+    let world = store(&db, &versions);
+    // A committed node is left by a change set of another transaction.
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"a", b"one")).expect("the first node");
+    assert_eq!(shown(&tx, FLAT, b"a"), a_node());
+    commit_untold(&db, &versions, tx);
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"c", b"two")).expect("a second root");
+    assert_eq!(shown(&tx, FLAT, b"a"), kept(b"a", b"one"));
+    assert_eq!(shown(&tx, FLAT, b"c"), a_node());
+    // And a node that the transaction wrote itself, by its next one.
+    apply_keeping(&tx, &over_no_node(FLAT, b"b", b"three")).expect("a third root");
+    assert_eq!(shown(&tx, FLAT, b"a"), kept(b"a", b"one"));
+    assert_eq!(shown(&tx, FLAT, b"c"), kept(b"c", b"two"));
+    assert_eq!(shown(&tx, FLAT, b"b"), a_node());
+    let at = model::subtree(FLAT);
+    let walked = |tx: &Tx<'_>| {
+        let mut cursor = (tx.txn.merk_cursor_by_kind(at, kinds())).expect("a cursor");
+        let mut shown = Vec::new();
+        cursor.seek_to_first().expect("a seek");
+        while let Some(key) = cursor.key().map(<[u8]>::to_vec) {
+            let read =
+                cursor.node(|view| view.and_then(|view| view.flat_record().map(<[u8]>::to_vec)));
+            shown.push((key, read.expect("a read")));
+            cursor.next().expect("a step");
+        }
+        shown
+    };
+    let three = vec![
+        (b"a".to_vec(), Some(record_of(b"a", b"one"))),
+        (b"b".to_vec(), None),
+        (b"c".to_vec(), Some(record_of(b"c", b"two"))),
+    ];
+    assert_eq!(walked(&tx), three);
+    // A read of flat records and a cursor of records show the two at
+    // once, as after the commit. The cursor stands on the node that the
+    // transaction wrote into the tree, and is refused its value.
+    let records = |tx: &Tx<'_>, back: bool| {
+        let mut cursor = tx.txn.cursor(data(FLAT));
+        let mut shown = Vec::new();
+        match back {
+            false => cursor.seek_to_first().expect("a seek"),
+            true => cursor.seek_to_last().expect("a seek"),
+        }
+        while let Some(key) = cursor.key().map(<[u8]>::to_vec) {
+            let mut value = Vec::new();
+            let read = match cursor.value(&mut value) {
+                Ok(found) => Ok(found.then_some(value)),
+                Err(TxnError::NodeAsRecord { .. }) => Err("a node"),
+                Err(error) => panic!("a read under a cursor of records: {error}"),
+            };
+            shown.push((key, read));
+            match back {
+                false => cursor.next().expect("a step"),
+                true => cursor.prev().expect("a step"),
+            }
+        }
+        if back {
+            shown.reverse();
+        }
+        shown
+    };
+    let record = |key: &[u8], value: &[u8]| (key.to_vec(), Ok(Some(record_of(key, value))));
+    let with_the_node = vec![
+        record(b"a", b"one"),
+        (b"b".to_vec(), Err("a node")),
+        record(b"c", b"two"),
+    ];
+    for back in [false, true] {
+        assert_eq!(records(&tx, back), with_the_node, "back: {back}");
+    }
+    let mut cursor = tx.txn.cursor(data(FLAT));
+    for (sought, found) in [(&b"a"[..], &b"a"[..]), (b"aa", b"b"), (b"bb", b"c")] {
+        cursor.seek(sought).expect("a seek");
+        assert_eq!(cursor.key(), Some(found));
+    }
+    for (sought, found) in [(&b"a"[..], &b"a"[..]), (b"bb", b"b"), (b"d", b"c")] {
+        cursor.seek_for_prev(sought).expect("a seek");
+        assert_eq!(cursor.key(), Some(found));
+    }
+    drop(cursor);
+    assert_eq!(flat(&tx, FLAT, b"a"), kept(b"a", b"one"));
+    assert_eq!(flat(&tx, FLAT, b"c"), kept(b"c", b"two"));
+    commit_untold(&db, &versions, tx);
+    let reader = world.begin();
+    assert_eq!(shown(&reader, FLAT, b"a"), kept(b"a", b"one"));
+    assert_eq!(shown(&reader, FLAT, b"c"), kept(b"c", b"two"));
+    assert_eq!(shown(&reader, FLAT, b"b"), a_node());
+    assert_eq!(walked(&reader), three);
+    assert_eq!(flat(&reader, FLAT, b"a"), kept(b"a", b"one"));
+    assert_eq!(flat(&reader, FLAT, b"c"), kept(b"c", b"two"));
+    let two = vec![record(b"a", b"one"), record(b"c", b"two")];
+    for back in [false, true] {
+        assert_eq!(records(&reader, back), two, "back: {back}");
+    }
+    drop(reader);
+
+    // A node under the key of such a record takes its place, and a
+    // delete of the key takes the record.
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(FLAT, b"a", b"four")).expect("the key again");
+    assert_eq!(shown(&tx, FLAT, b"a"), a_node());
+    assert_eq!(shown(&tx, FLAT, b"b"), kept(b"b", b"three"));
+    let gone = model::OwnedMerk {
+        removed: vec![b"c".to_vec()],
+        ..model::OwnedMerk::change(
+            model::subtree(FLAT),
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    let gone = OwnedBatch {
+        merks: vec![gone],
+        ..OwnedBatch::default()
+    };
+    apply_keeping(&tx, &gone).expect("a delete of the key");
+    assert_eq!(shown(&tx, FLAT, b"c"), Ok(None));
+    // The readers of flat records follow: the record that the node took
+    // the place of and the one that was deleted are shown no more, and
+    // the node that this transaction left is.
+    assert_eq!(flat(&tx, FLAT, b"b"), kept(b"b", b"three"));
+    assert_eq!(flat(&tx, FLAT, b"c"), Ok(None));
+    let now = vec![(b"a".to_vec(), Err("a node")), record(b"b", b"three")];
+    for back in [false, true] {
+        assert_eq!(records(&tx, back), now, "back: {back}");
+    }
+    commit_untold(&db, &versions, tx);
+    let reader = world.begin();
+    assert_eq!(shown(&reader, FLAT, b"a"), a_node());
+    assert_eq!(shown(&reader, FLAT, b"b"), kept(b"b", b"three"));
+    assert_eq!(shown(&reader, FLAT, b"c"), Ok(None));
+    drop(reader);
+
+    // Under a tree type that keeps a Merk, and for a batch that is given
+    // no way to make the record: an unlinked record.
+    let unlinked = |tx: &Tx<'_>, name: u8, key: &[u8]| {
+        let read = (tx.txn).node(model::subtree(name), key, |view| {
+            view.map(|view| view.is_unlinked())
+        });
+        read.expect("a read")
+    };
+    let tx = world.begin();
+    apply_keeping(&tx, &over_no_node(MERK, b"a", b"one")).expect("the first node");
+    apply_keeping(&tx, &over_no_node(MERK, b"c", b"two")).expect("a second root");
+    assert_eq!(unlinked(&tx, MERK, b"a"), Some(true));
+    assert_eq!(unlinked(&tx, MERK, b"c"), Some(false));
+    commit_untold(&db, &versions, tx);
+    let tx = world.begin();
+    assert_eq!(unlinked(&tx, MERK, b"a"), Some(true));
+    apply_untold(&tx, &over_no_node(FLAT, b"d", b"five"), false).expect("another root");
+    assert_eq!(unlinked(&tx, FLAT, b"a"), Some(true));
+    assert_eq!(unlinked(&tx, FLAT, b"d"), Some(false));
+    commit_untold(&db, &versions, tx);
+    let reader = world.begin();
+    assert_eq!(unlinked(&reader, MERK, b"a"), Some(true));
+    assert_eq!(unlinked(&reader, FLAT, b"a"), Some(true));
+}
+
 /// A key holds one record. Under the key of a node of the Merk a flat
 /// record is neither put nor deleted: of a node that is committed, of
 /// one the transaction wrote, and of one it wrote that no link reaches.

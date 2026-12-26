@@ -113,7 +113,31 @@ impl<'t, 's> Scope<'t, 's> {
     /// [`BatchError::NotMerk`] in a transaction that a commit has met,
     /// it is told [`BatchError::BothByKey`] in its place, a conflict.
     pub fn apply_by_kind(&self, batch: &Batch<'_>, flat: FlatKinds) -> Result<Applied, TxnError> {
-        self.txn.apply_scoped(self.id, batch, Some(flat))
+        self.txn.apply_scoped(self.id, batch, Some(Kinds::of(flat)))
+    }
+
+    /// As [`Self::apply_by_kind`], for a caller whose store keeps a
+    /// record of every node under the node's key: `record` makes that
+    /// record of a node.
+    ///
+    /// Where the batch is laid out on the transaction's pages and leaves
+    /// a node of a Merk with no link to it, under a tree type that keeps
+    /// flat records, the node is kept as a flat record with the bytes
+    /// `record` makes of it, beside the nodes of its subtree
+    /// ([`MerkWrite`](crate::txn::MerkWrite), "Unlinked records"). Under
+    /// every other tree type, and where `record` makes none, it is kept
+    /// as an unlinked record, as [`Self::apply_by_kind`] keeps it.
+    pub fn apply_by_kind_keeping(
+        &self,
+        batch: &Batch<'_>,
+        flat: FlatKinds,
+        record: NodeRecord,
+    ) -> Result<Applied, TxnError> {
+        let kinds = Kinds {
+            flat,
+            record: Some(record),
+        };
+        self.txn.apply_scoped(self.id, batch, Some(kinds))
     }
 
     /// A cursor over the nodes of the Merk `subtree`, as
@@ -824,7 +848,7 @@ impl<'s> WriteTxn<'s> {
         &self,
         id: ScopeId,
         batch: &Batch<'_>,
-        kinds: Option<FlatKinds>,
+        kinds: Option<Kinds>,
     ) -> Result<Applied, TxnError> {
         // A batch that is given the tree types that keep flat records is
         // checked below, once it is known whether it is laid out. One

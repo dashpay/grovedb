@@ -608,6 +608,722 @@ fn a_batch_that_states_no_root_leaves_every_node_it_writes_a_record() {
     assert_eq!(db.private_ids(), 0);
 }
 
+/// The record of the one node of a Merk that holds `value` under `key`.
+fn lone(key: &[u8], value: &[u8]) -> NodeRec {
+    let items = BTreeMap::from([(key.to_vec(), value.to_vec())]);
+    let (_, mut nodes) = records(&items);
+    nodes.remove(key).expect("the node")
+}
+
+/// The change set of a writer that holds the Merk as one with no node,
+/// over a store that holds nodes of it: it puts the node `key` with no
+/// child and states it as the root. It writes no other node and deletes
+/// none.
+fn over_no_node(world: &World<'_>, tx: &Tx<'_>, key: &[u8], value: &[u8]) -> OwnedMerk {
+    OwnedMerk {
+        nodes: vec![(key.to_vec(), lone(key, value), true)],
+        removed: Vec::new(),
+        root: Some(Some(key.to_vec())),
+        ..change(world, tx, &BTreeSet::new(), |_| ())
+    }
+}
+
+/// A writer that holds a Merk as one with no node, over a store that
+/// holds nodes of it, commits a change set that puts one node and states
+/// it as the root. It writes no other node and deletes none, so no link
+/// leads to the nodes that were the tree. Each of them is kept as a
+/// record of its key, the node as its cell held it: the transaction and
+/// every reader after its commit read each key as an engine with one
+/// record for a key does, by key and under a cursor, and the tree pages
+/// hold the new root and no cell that nothing reaches. The next such
+/// change set leaves the root of the one before. A node that is put
+/// under the key of such a record takes its place, a delete of the key
+/// takes the record, and a rollback leaves the nodes in their tree.
+#[test]
+fn a_node_that_a_change_set_leaves_with_no_link_is_a_record_of_its_key() {
+    let (db, versions) = Db::new(128);
+    let mut world = World::new(&db, &versions);
+    world.edit_outside(
+        MERK,
+        |items| {
+            for n in 0..14 {
+                items.insert(key(n), vec![n; 20 + usize::from(n) * 3]);
+            }
+        },
+        &[],
+    );
+    world.check_committed();
+    let was: BTreeSet<Vec<u8>> = (0..14).map(key).collect();
+    let names: Vec<&[u8]> = was.iter().map(Vec::as_slice).collect();
+    let committed = |outcome: Outcome| matches!(outcome, Outcome::Committed(_));
+
+    // In a transaction that is rolled back.
+    let tx = world.begin();
+    let first = over_no_node(&world, &tx, b"first", &[1; 30]);
+    let applied = (world.apply(&tx, &batch_of(first))).expect("the change set is applied");
+    assert_eq!((applied.nodes.len(), applied.unlinked.len()), (1, 0));
+    world.check(&tx);
+    assert_eq!(shown(&tx, &names), vec![Some(true); 14]);
+    assert_eq!(shown(&tx, &[b"first"]), [Some(false)]);
+    tx.txn.rollback().expect("no scope is open");
+    tx.forget();
+    world.check_committed();
+
+    // In one that commits.
+    let tx = world.begin();
+    let first = over_no_node(&world, &tx, b"first", &[1; 30]);
+    (world.apply(&tx, &batch_of(first))).expect("the change set is applied");
+    world.check(&tx);
+    assert!(committed(world.commit(tx, &[])));
+    let mut left = was.clone();
+    check_committed(&world, &left);
+    let reader = world.begin();
+    assert_eq!(shown(&reader, &names), vec![Some(true); 14]);
+    drop(reader);
+
+    // The next one leaves the root of the one before.
+    let tx = world.begin();
+    let second = over_no_node(&world, &tx, b"second", &[2; 40]);
+    (world.apply(&tx, &batch_of(second))).expect("the change set is applied");
+    world.check(&tx);
+    assert_eq!(
+        shown(&tx, &[b"first", b"second"]),
+        [Some(true), Some(false)]
+    );
+    assert!(committed(world.commit(tx, &[])));
+    left.insert(b"first".to_vec());
+    check_committed(&world, &left);
+
+    // A node under the key of a record takes its place.
+    let again = key(3);
+    let tx = world.begin();
+    let third = over_no_node(&world, &tx, &again, b"another value");
+    (world.apply(&tx, &batch_of(third))).expect("the change set is applied");
+    world.check(&tx);
+    assert_eq!(shown(&tx, &[&again, b"second"]), [Some(false), Some(true)]);
+    assert!(committed(world.commit(tx, &[])));
+    left.remove(&again);
+    left.insert(b"second".to_vec());
+    check_committed(&world, &left);
+
+    // A delete of a key takes the record that it holds, and a delete of
+    // the root leaves the Merk with no node and with its records.
+    let gone = key(5);
+    let tx = world.begin();
+    let deletes = OwnedMerk {
+        nodes: Vec::new(),
+        removed: vec![gone.clone(), again.clone()],
+        root: Some(None),
+        ..change(&world, &tx, &BTreeSet::new(), |_| ())
+    };
+    (world.apply(&tx, &batch_of(deletes))).expect("the deletes are applied");
+    world.check(&tx);
+    assert_eq!(shown(&tx, &[&gone, &again]), [None, None]);
+    assert!(committed(world.commit(tx, &[])));
+    left.remove(&gone);
+    let reader = world.begin();
+    world.check(&reader);
+    drop(reader);
+    let keys = world.db.check_trees(world.versions, world.latest());
+    assert_eq!(keys.get(&subtree()), None, "the tree has no node");
+    let beside: Vec<Vec<u8>> = left.iter().cloned().collect();
+    assert_eq!(records_beside_the_tree(&world), beside);
+    assert_eq!(db.private_ids(), 0);
+}
+
+/// A rollback to a savepoint, and of an undo scope, takes back a write
+/// that left nodes: the pages of the transaction are made again of the
+/// writes that stand. A node that only the write taken back left is a
+/// node of its tree again, and a node that a write which stands left is
+/// the record it was. The transaction reads each stage as an engine with
+/// one record for a key does, and so does every reader after its commit.
+#[test]
+fn a_rollback_takes_back_the_write_that_left_a_node_and_no_other() {
+    fn leave<'s>(world: &World<'s>, tx: &Tx<'s>, key: &[u8], value: &[u8]) {
+        let merk = over_no_node(world, tx, key, value);
+        (world.apply(tx, &batch_of(merk))).expect("the change set is applied");
+        world.check(tx);
+    }
+    let back = |tx: &Tx<'_>, writes: usize| tx.model.borrow_mut().writes.truncate(writes);
+
+    let (db, versions) = Db::new(128);
+    let mut world = World::new(&db, &versions);
+    world.edit_outside(
+        MERK,
+        |items| {
+            for n in 0..14 {
+                items.insert(key(n), vec![n; 20 + usize::from(n) * 3]);
+            }
+        },
+        &[],
+    );
+    world.check_committed();
+    let was: BTreeSet<Vec<u8>> = (0..14).map(key).collect();
+    let names: Vec<&[u8]> = was.iter().map(Vec::as_slice).collect();
+
+    let tx = world.begin();
+    // The only write is taken back: the nodes are in their tree again.
+    tx.txn.set_savepoint().expect("no scope is open");
+    leave(&world, &tx, b"first", &[1; 30]);
+    assert_eq!(shown(&tx, &names), vec![Some(true); 14]);
+    tx.txn.rollback_to_savepoint().expect("a savepoint is set");
+    back(&tx, 0);
+    world.check(&tx);
+    assert_eq!(shown(&tx, &names), vec![Some(false); 14]);
+    assert_eq!(shown(&tx, &[b"first"]), [None]);
+
+    // A write that left the tree stands, and one that left its root is
+    // taken back: by a savepoint, then by an undo scope.
+    leave(&world, &tx, b"first", &[1; 30]);
+    let stands = tx.model.borrow().writes.len();
+    for by_scope in [false, true] {
+        if by_scope {
+            tx.txn.begin_undo_scope().expect("a scope is opened");
+        } else {
+            tx.txn.set_savepoint().expect("no scope is open");
+        }
+        leave(&world, &tx, b"second", &[2; 40]);
+        assert_eq!(
+            shown(&tx, &[b"first", b"second"]),
+            [Some(true), Some(false)],
+            "by a scope: {by_scope}"
+        );
+        if by_scope {
+            tx.txn.rollback_undo_scope().expect("a scope is open");
+        } else {
+            tx.txn.rollback_to_savepoint().expect("a savepoint is set");
+        }
+        back(&tx, stands);
+        world.check(&tx);
+        assert_eq!(
+            shown(&tx, &[b"first", b"second"]),
+            [Some(false), None],
+            "by a scope: {by_scope}"
+        );
+        assert_eq!(
+            shown(&tx, &names),
+            vec![Some(true); 14],
+            "by a scope: {by_scope}"
+        );
+    }
+    assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
+    check_committed(&world, &was);
+    assert_eq!(db.private_ids(), 0);
+}
+
+/// A transaction that a commit outside has met serves its records by
+/// key, with no pages of its own, until it is rolled back: its commit is
+/// a conflict (CF2). What its trees reach is found where its writes are
+/// laid out, so it knows of no node that a write of it left. It reads
+/// each such node as the committed tree has it, by key and under the
+/// cursor of the Merk: a node of the tree, with the bytes that the
+/// record had while the pages stood.
+#[test]
+fn a_transaction_that_a_commit_met_reads_the_nodes_its_write_left_as_the_committed_tree_has_them() {
+    let (db, versions) = Db::new(128);
+    let mut world = World::new(&db, &versions);
+    world.edit_outside(
+        MERK,
+        |items| {
+            for n in 0..14 {
+                items.insert(key(n), vec![n; 20 + usize::from(n) * 3]);
+            }
+        },
+        &[],
+    );
+    world.check_committed();
+    let was: BTreeSet<Vec<u8>> = (0..14).map(key).collect();
+    let names: Vec<&[u8]> = was.iter().map(Vec::as_slice).collect();
+
+    let tx = world.begin();
+    world.write(&tx, vec![put(aux(), b"met", b"1")]);
+    let first = over_no_node(&world, &tx, b"first", &[1; 30]);
+    (world.apply(&tx, &batch_of(first))).expect("the change set is applied");
+    world.check(&tx);
+    assert_eq!(shown(&tx, &names), vec![Some(true); 14]);
+    assert_eq!(shown(&tx, &[b"first"]), [Some(false)]);
+    // A commit outside meets the write: no frames from here on.
+    let met = OwnedBatch {
+        records: vec![put(aux(), b"met", b"other")],
+        ..OwnedBatch::default()
+    };
+    world.write_outside(&met, &[&tx]);
+    // Whether the node is an unlinked record, and whether it has a cell.
+    let read = |key: &[u8]| {
+        let read = (tx.txn).node(subtree(), key, |view| {
+            view.map(|view| (view.is_unlinked(), view.handle().is_some()))
+        });
+        read.expect("the node is read")
+    };
+    for name in &names {
+        assert_eq!(read(name), Some((false, true)), "{name:?}");
+    }
+    // Its own node is of its write set, and has no cell.
+    assert_eq!(read(b"first"), Some((false, false)));
+    let mut cursor = tx.txn.merk_cursor(subtree()).expect("a cursor");
+    let mut walked = Vec::new();
+    cursor.seek_to_first().expect("a seek");
+    while let Some(key) = cursor.key().map(<[u8]>::to_vec) {
+        let unlinked = cursor.node(|view| view.map(|view| view.is_unlinked()));
+        walked.push((key, unlinked.expect("a read")));
+        cursor.next().expect("a step");
+    }
+    drop(cursor);
+    let mut all: Vec<(Vec<u8>, Option<bool>)> = vec![(b"first".to_vec(), Some(false))];
+    all.extend(was.iter().map(|key| (key.clone(), Some(false))));
+    assert_eq!(walked, all);
+    // Every read is the model's: one record for a key.
+    world.check(&tx);
+    assert_eq!(tx.txn.stats().rebuilds, 0, "no pages were made again");
+    assert_eq!(world.commit(tx, &[]), Outcome::Conflict);
+    world.check_committed();
+}
+
+/// A batch that hands a Merk over whole lays that load out before the
+/// change sets of its other Merks are resolved. A node that one of those
+/// leaves and that hosts a Merk is then refused after the load made its
+/// pages: the pages of the transaction are of no use and are made again
+/// of its writes, without the batch (WT3). The transaction reads what it
+/// read before, takes its next batch and commits, and nothing of the
+/// refused batch is read after the commit.
+#[test]
+fn a_left_host_in_a_batch_with_a_load_is_refused_and_the_pages_are_made_again() {
+    use super::{
+        load::{items, whole},
+        store::Rng,
+        subtrees::{planted, OUTER},
+    };
+    const LOADED: u8 = 2;
+
+    let committed = |outcome: Outcome| matches!(outcome, Outcome::Committed(_));
+    let (db, versions) = Db::new(256);
+    let mut world = World::new(&db, &versions);
+    let tx = world.begin();
+    planted(&world, &tx);
+    assert!(committed(world.commit(tx, &[])));
+
+    let tx = world.begin();
+    world.write(&tx, vec![put(aux(), b"before", b"1")]);
+    world.check(&tx);
+    let mut rng = Rng::new(31);
+    let loaded = items(&mut rng, b'w', 60, 3);
+    let lone_root = OwnedMerk {
+        nodes: vec![(b"new".to_vec(), lone(b"new", &[9; 30]), true)],
+        removed: Vec::new(),
+        root: Some(Some(b"new".to_vec())),
+        ..world.merk(&tx, OUTER, |_| ())
+    };
+    let batch = super::load::batch_of(vec![whole(LOADED, &loaded), lone_root]);
+    let rebuilds = tx.txn.stats().rebuilds;
+    let scope = tx.txn.scope().expect("a scope");
+    let refused = batch.loading(&[model::subtree(LOADED)], |batch| scope.apply(batch));
+    scope.merge();
+    let refused = refused.expect_err("a node that hosts a Merk is left");
+    let host = model::subtree(OUTER);
+    assert!(
+        matches!(
+            refused,
+            TxnError::Batch(BatchError::HostUnlinked { subtree }) if subtree == host
+        ),
+        "{refused}"
+    );
+    // The pages held the load: they are made again, and every read is as
+    // it was before the batch.
+    world.check(&tx);
+    assert_eq!(tx.txn.stats().rebuilds, rebuilds + 1);
+    let one = loaded.keys().next().expect("an item of the load");
+    let none = (tx.txn).node(model::subtree(LOADED), one, |view| view.is_some());
+    assert!(!none.expect("a read"), "no node of the load is read");
+    // The transaction goes on, and commits.
+    world.write(&tx, vec![put(aux(), b"after", b"2")]);
+    world.check(&tx);
+    assert!(committed(world.commit(tx, &[])));
+    world.check_committed();
+    let reader = world.begin();
+    let none = (reader.txn).node(model::subtree(LOADED), one, |view| view.is_some());
+    assert!(!none.expect("a read"));
+}
+
+/// A node that hosts a Merk is not left with no link to it: a record
+/// hosts nothing, so the change set is refused
+/// ([`BatchError::HostUnlinked`]), as one that writes such a node where
+/// its tree does not reach it. It is refused before anything of its
+/// batch is written, and the transaction goes on: what it wrote before
+/// stands, its next batch is taken, and it commits. So it is where the
+/// host and the Merk it hosts are committed, and where the transaction
+/// made them itself. A batch that also hands a Merk over whole is
+/// refused after that load
+/// (`a_left_host_in_a_batch_with_a_load_is_refused_and_the_pages_are_made_again`).
+#[test]
+fn a_change_set_that_leaves_a_node_which_hosts_a_merk_is_refused_and_writes_nothing() {
+    use super::subtrees::{inner_batch, planted, OUTER};
+
+    let committed = |outcome: Outcome| matches!(outcome, Outcome::Committed(_));
+    for in_one in [false, true] {
+        let (db, versions) = Db::new(128);
+        let mut world = World::new(&db, &versions);
+        let mut tx = world.begin();
+        planted(&world, &tx);
+        if !in_one {
+            assert!(committed(world.commit(tx, &[])), "in one: {in_one}");
+            tx = world.begin();
+        }
+        world.check(&tx);
+        // A root of its own over the Merk of the host: its three nodes
+        // are left, the host among them.
+        let lone_root = OwnedMerk {
+            nodes: vec![(b"new".to_vec(), lone(b"new", &[9; 30]), true)],
+            removed: Vec::new(),
+            root: Some(Some(b"new".to_vec())),
+            ..world.merk(&tx, OUTER, |_| ())
+        };
+        let refused = world.apply(&tx, &batch_of(lone_root));
+        let refused = refused.expect_err("a node that hosts a Merk is left");
+        let host = model::subtree(OUTER);
+        assert!(
+            matches!(
+                refused,
+                TxnError::Batch(BatchError::HostUnlinked { subtree }) if subtree == host
+            ),
+            "in one: {in_one}: {refused}"
+        );
+        // Nothing of the batch is written: every read is as it was.
+        world.check(&tx);
+        let nodes: Vec<Option<bool>> = [&b"host"[..], b"left", b"right", b"new"]
+            .iter()
+            .map(|key| {
+                let read = tx
+                    .txn
+                    .node(host, key, |view| view.map(|view| view.is_unlinked()));
+                read.expect("a read")
+            })
+            .collect();
+        assert_eq!(
+            nodes,
+            [Some(false), Some(false), Some(false), None],
+            "in one: {in_one}"
+        );
+        // And the transaction goes on.
+        let more = inner_batch(&world, &tx, |items| {
+            items.insert(b"three".to_vec(), vec![5; 20]);
+        });
+        world.apply(&tx, &more).expect("a batch after the refusal");
+        world.check(&tx);
+        assert!(committed(world.commit(tx, &[])), "in one: {in_one}");
+        world.check_committed();
+        assert_eq!(db.private_ids(), 0);
+    }
+}
+
+/// One batch leaves nodes of two Merks: the writer of each held its Merk
+/// as one with no node. The nodes that are left are records of their keys
+/// in their own Merk. A cursor over one of the Merks finds them among its
+/// nodes at every seek, from either end, and none of the other Merk, also
+/// where it is sent past the last key of its Merk or before the first. So
+/// it is in the transaction, with a node of its own before the records of
+/// one Merk and after those of the other, and for a reader after its
+/// commit.
+#[test]
+fn a_batch_that_leaves_nodes_of_two_merks_shows_each_merk_its_own() {
+    const OTHER: u8 = 2;
+
+    fn lone_root<'s>(world: &World<'s>, tx: &Tx<'s>, name: u8, key: &[u8]) -> OwnedMerk {
+        OwnedMerk {
+            nodes: vec![(key.to_vec(), lone(key, &[name; 30]), true)],
+            removed: Vec::new(),
+            root: Some(Some(key.to_vec())),
+            ..world.merk(tx, name, |_| ())
+        }
+    }
+
+    /// Every seek of a cursor over the Merk `name` against `keys`, the
+    /// keys it holds: at each key, behind each, before all and after all.
+    fn seeks(tx: &Tx<'_>, name: u8, keys: &BTreeSet<Vec<u8>>) {
+        let mut cursor = (tx.txn.merk_cursor(model::subtree(name))).expect("a cursor");
+        let mut sought: Vec<Vec<u8>> = keys.iter().cloned().collect();
+        for key in keys {
+            let mut behind = key.clone();
+            behind.push(0);
+            sought.push(behind);
+        }
+        sought.extend([b"0".to_vec(), b"b".to_vec(), b"kg".to_vec(), vec![0xff; 4]]);
+        for key in &sought {
+            cursor.seek(key).expect("a seek");
+            let at = keys.range::<Vec<u8>, _>(key..).next();
+            assert_eq!(
+                cursor.key(),
+                at.map(Vec::as_slice),
+                "from {key:?} in {name}"
+            );
+            cursor.seek_for_prev(key).expect("a seek");
+            let at = keys.range::<Vec<u8>, _>(..=key).next_back();
+            assert_eq!(
+                cursor.key(),
+                at.map(Vec::as_slice),
+                "back from {key:?} in {name}"
+            );
+        }
+        cursor.seek_to_first().expect("a seek");
+        assert_eq!(
+            cursor.key(),
+            keys.first().map(Vec::as_slice),
+            "the first of {name}"
+        );
+        cursor.seek_to_last().expect("a seek");
+        assert_eq!(
+            cursor.key(),
+            keys.last().map(Vec::as_slice),
+            "the last of {name}"
+        );
+    }
+
+    let (db, versions) = Db::new(128);
+    let mut world = World::new(&db, &versions);
+    for name in [MERK, OTHER] {
+        world.edit_outside(
+            name,
+            |items| {
+                for n in 0..6 {
+                    items.insert(key(n), vec![n; 30]);
+                }
+            },
+            &[],
+        );
+    }
+    let was: BTreeSet<Vec<u8>> = (0..6).map(key).collect();
+    // The stored keys of the first Merk stand before those of the other:
+    // the first gets its node behind its records, the other before them.
+    let roots: [(u8, &[u8]); 2] = [(MERK, b"kzz"), (OTHER, b"a")];
+    let keys_of = |root: &[u8]| {
+        let mut keys = was.clone();
+        keys.insert(root.to_vec());
+        keys
+    };
+
+    let tx = world.begin();
+    let merks = roots.map(|(name, root)| lone_root(&world, &tx, name, root));
+    let batch = OwnedBatch {
+        merks: merks.into(),
+        ..OwnedBatch::default()
+    };
+    let applied = world.apply(&tx, &batch).expect("the batch is applied");
+    assert_eq!((applied.nodes.len(), applied.unlinked.len()), (2, 0));
+    world.check(&tx);
+    for (name, root) in roots {
+        seeks(&tx, name, &keys_of(root));
+        for key in &was {
+            let left = (tx.txn).node(model::subtree(name), key, |view| {
+                view.map(|view| view.is_unlinked())
+            });
+            assert_eq!(left.expect("a read"), Some(true), "{key:?} of {name}");
+        }
+    }
+    assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
+
+    let reader = world.begin();
+    world.check(&reader);
+    let trees = world.db.check_trees(world.versions, world.latest());
+    for (name, root) in roots {
+        seeks(&reader, name, &keys_of(root));
+        let tree = vec![root.to_vec()];
+        assert_eq!(
+            trees.get(&model::subtree(name)),
+            Some(&tree),
+            "the tree of {name}"
+        );
+    }
+    drop(reader);
+    assert_eq!(db.private_ids(), 0);
+}
+
+/// What a reader of a transaction shows of the Merk under some keys,
+/// as text.
+type Reader = fn(&Tx<'_>, &[Vec<u8>]) -> String;
+
+/// The readers, each with its name: by key through the Merk, by key as
+/// a flat record, under the cursor of flat records, and under the
+/// Merk's cursor from its first key and from its last.
+const READERS: [(&str, Reader); 5] = [
+    ("by key through the Merk", |tx, keys| {
+        let names: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        format!("{:?}", shown(tx, &names))
+    }),
+    ("by key as a flat record", |tx, keys| {
+        let read = |key: &Vec<u8>| {
+            let mut out = Vec::new();
+            let found = tx.txn.get(unit(), key, &mut out);
+            found
+                .map(|found| found.then_some(out))
+                .map_err(|error| error.to_string())
+        };
+        format!("{:?}", keys.iter().map(read).collect::<Vec<_>>())
+    }),
+    ("under the cursor of flat records", |tx, _| {
+        let mut cursor = tx.txn.cursor(unit());
+        let mut records = Vec::new();
+        cursor.seek_to_first().expect("a seek");
+        while let Some(key) = cursor.key().map(<[u8]>::to_vec) {
+            let mut value = Vec::new();
+            let read = cursor.value(&mut value);
+            let read = read
+                .map(|found| found.then_some(value))
+                .map_err(|error| error.to_string());
+            records.push((key, read));
+            cursor.next().expect("a step");
+        }
+        format!("{records:?}")
+    }),
+    ("under the Merk's cursor", |tx, _| merk_walk(tx, false)),
+    ("under the Merk's cursor from its end", |tx, _| {
+        merk_walk(tx, true)
+    }),
+];
+
+/// The keys that a cursor of the Merk shows from one end to the other,
+/// each with whether its node is an unlinked record, as text.
+fn merk_walk(tx: &Tx<'_>, back: bool) -> String {
+    let mut cursor = tx.txn.merk_cursor(subtree()).expect("a cursor");
+    let mut nodes = Vec::new();
+    match back {
+        false => cursor.seek_to_first(),
+        true => cursor.seek_to_last(),
+    }
+    .expect("a seek");
+    while let Some(key) = cursor.key().map(<[u8]>::to_vec) {
+        let unlinked = cursor.node(|view| view.map(|view| view.is_unlinked()));
+        nodes.push((key, unlinked.expect("a read")));
+        match back {
+            false => cursor.next(),
+            true => cursor.prev(),
+        }
+        .expect("a step");
+    }
+    format!("{nodes:?}")
+}
+
+/// What takes the pages of a transaction away leaves it to its next read
+/// to make them again, whichever reader that is. A change set leaves the
+/// nodes of a Merk as records of their keys, and the pages go: with a
+/// rollback to a savepoint, with the rollback of an undo scope, and with
+/// the rollback of a scope that wrote. A refusal that stopped a batch on
+/// the pages makes them again itself, before it answers. Then each
+/// reader is the first to read, in a run of its own: by key through the
+/// Merk, by key as a flat record, under the cursor of flat records, and
+/// under the Merk's cursor from either end. Where the pages went it
+/// makes them again, and it shows what it showed before, as does every
+/// reader after it.
+#[test]
+fn each_reader_is_the_first_after_the_pages_of_its_transaction_went() {
+    use super::{
+        load::{items, whole},
+        store::Rng,
+        subtrees::{planted, OUTER},
+    };
+    const LOADED: u8 = 2;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Went {
+        Savepoint,
+        UndoScope,
+        Scope,
+        Refusal,
+    }
+
+    let committed = |outcome: Outcome| matches!(outcome, Outcome::Committed(_));
+    let (db, versions) = Db::new(256);
+    let mut world = World::new(&db, &versions);
+    let tx = world.begin();
+    planted(&world, &tx);
+    assert!(committed(world.commit(tx, &[])));
+    world.edit_outside(
+        MERK,
+        |items| {
+            for n in 0..6 {
+                items.insert(key(n), vec![n; 30]);
+            }
+        },
+        &[],
+    );
+    let mut keys: Vec<Vec<u8>> = (0..6).map(key).collect();
+    keys.push(b"new".to_vec());
+
+    for went in [Went::Savepoint, Went::UndoScope, Went::Scope, Went::Refusal] {
+        for (first, (first_name, _)) in READERS.iter().enumerate() {
+            let tx = world.begin();
+            let merk = over_no_node(&world, &tx, b"new", &[1; 30]);
+            (world.apply(&tx, &batch_of(merk))).expect("the change set is applied");
+            let with_pages: Vec<String> =
+                (READERS.iter()).map(|(_, read)| read(&tx, &keys)).collect();
+            let left = format!("{:?}", [vec![Some(true); 6], vec![Some(false)]].concat());
+            assert_eq!(with_pages[0], left, "the nodes that were left are records");
+            let rebuilds = tx.txn.stats().rebuilds;
+            let stands = tx.model.borrow().writes.len();
+            match went {
+                Went::Savepoint => {
+                    tx.txn.set_savepoint().expect("no scope is open");
+                    world.write(&tx, vec![put(aux(), b"later", b"1")]);
+                    tx.txn.rollback_to_savepoint().expect("a savepoint is set");
+                    tx.model.borrow_mut().writes.truncate(stands);
+                }
+                Went::UndoScope => {
+                    tx.txn.begin_undo_scope().expect("a scope is opened");
+                    world.write(&tx, vec![put(aux(), b"later", b"1")]);
+                    tx.txn.rollback_undo_scope().expect("a scope is open");
+                    tx.model.borrow_mut().writes.truncate(stands);
+                }
+                Went::Scope => {
+                    let scope = tx.txn.scope().expect("a scope");
+                    let batch = OwnedBatch {
+                        records: vec![put(aux(), b"later", b"1")],
+                        ..OwnedBatch::default()
+                    };
+                    let applied = batch.through(&scope).with(|batch| scope.apply(batch));
+                    applied.expect("the write of the scope");
+                    scope.rollback();
+                }
+                Went::Refusal => {
+                    let mut rng = Rng::new(31);
+                    let loaded = items(&mut rng, b'w', 60, 3);
+                    let lone_root = OwnedMerk {
+                        nodes: vec![(b"new".to_vec(), lone(b"new", &[9; 30]), true)],
+                        removed: Vec::new(),
+                        root: Some(Some(b"new".to_vec())),
+                        ..world.merk(&tx, OUTER, |_| ())
+                    };
+                    let batch = super::load::batch_of(vec![whole(LOADED, &loaded), lone_root]);
+                    let scope = tx.txn.scope().expect("a scope");
+                    let refused =
+                        batch.loading(&[model::subtree(LOADED)], |batch| scope.apply(batch));
+                    scope.merge();
+                    let refused = refused.expect_err("a node that hosts a Merk is left");
+                    assert!(
+                        matches!(refused, TxnError::Batch(BatchError::HostUnlinked { .. })),
+                        "{refused}"
+                    );
+                }
+            }
+            // The pages went, and nothing has made them again: but for
+            // the refusal, which made them again before it answered.
+            let made = u64::from(matches!(went, Went::Refusal));
+            assert_eq!(tx.txn.stats().rebuilds, rebuilds + made, "after {went:?}");
+            let order = std::iter::once(first).chain((0..READERS.len()).filter(|at| *at != first));
+            for (nth, at) in order.enumerate() {
+                let (name, read) = READERS[at];
+                let after = format!("after {went:?}, with the reader {first_name} first");
+                assert_eq!(read(&tx, &keys), with_pages[at], "{name}, {after}");
+                assert_eq!(
+                    tx.txn.stats().rebuilds,
+                    rebuilds + 1,
+                    "{name} as reader {nth}, {after}"
+                );
+            }
+            world.check(&tx);
+            tx.txn.rollback().expect("no scope is open");
+            tx.forget();
+        }
+    }
+}
+
 /// A cursor over the nodes of a Merk that is pointed at another Merk
 /// (`MerkCursor::retarget`) shows the unlinked records of the Merk it is
 /// pointed at, among its nodes, and none of the Merk it was opened on.
