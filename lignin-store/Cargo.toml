@@ -13,6 +13,11 @@ publish = false
 # and for the measurement of `examples/cold_read.rs`. Nothing of the store
 # itself is built differently with it.
 direct_io = ["lignin-io/direct_io"]
+# A check, and no API: lets a test take one rule of the new store out
+# (`v2::rules`), so that the crash campaign can show that it finds a store
+# that does not keep it. The test kit switches it on. Without it every rule
+# is kept and the question whether one holds is the constant `true`.
+planted = []
 
 [[example]]
 name = "cold_read"
