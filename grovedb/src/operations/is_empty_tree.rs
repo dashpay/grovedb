@@ -1,25 +1,30 @@
 //! Check if empty tree operations
 
-use grovedb_costs::{cost_return_on_error, CostResult, CostsExt, OperationCost};
+use grovedb_costs::{
+    cost_return_on_error, cost_return_on_error_no_add, CostResult, CostsExt, OperationCost,
+};
 use grovedb_path::SubtreePath;
 use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
 
 use crate::{
+    propagation,
     util::{compat, TxRef},
-    Error, GroveDb, TransactionArg,
+    Engine, Error, GroveDb, TransactionArg,
 };
 
-impl GroveDb {
+impl<E: Engine> GroveDb<E> {
     /// Check if it's an empty tree.
     ///
     /// For non-Merk data trees (CommitmentTree, MmrTree, BulkAppendTree,
     /// DenseAppendOnlyFixedSizeTree), this checks the element's entry count
     /// from the parent rather than iterating the Merk (which is always
-    /// empty for these types).
-    pub fn is_empty_tree<'b, B, P>(
-        &self,
+    /// empty for these types). While a write of the transaction stopped at
+    /// such a tree and no finalize carried it since, the count is the one
+    /// that write left.
+    pub fn is_empty_tree<'db, 'b, B, P>(
+        &'db self,
         path: P,
-        transaction: TransactionArg,
+        transaction: TransactionArg<'db, '_, E>,
         grove_version: &GroveVersion,
     ) -> CostResult<bool, Error>
     where
@@ -33,7 +38,7 @@ impl GroveDb {
         let mut cost = OperationCost::default();
         let path: SubtreePath<B> = path.into();
 
-        let tx = TxRef::new(&self.db, transaction);
+        let tx = TxRef::for_read(&self.db, transaction);
 
         cost_return_on_error!(
             &mut cost,
@@ -48,7 +53,17 @@ impl GroveDb {
                 &mut cost,
                 self.get_raw(parent_path, key, Some(tx.as_ref()), grove_version)
             );
-            if let Some(count) = element.non_merk_entry_count() {
+            let entries = cost_return_on_error_no_add!(
+                cost,
+                propagation::operations::flat_entry_count(
+                    &self.db,
+                    &path.to_vec(),
+                    &element,
+                    tx.as_ref(),
+                    grove_version,
+                )
+            );
+            if let Some(count) = entries {
                 return Ok(count == 0).wrap_with_cost(cost);
             }
         }

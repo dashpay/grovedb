@@ -1,0 +1,1552 @@
+//! The sequences of the protocol's model of generations: three prefixes,
+//! of which two have a Merk of two keys in the pages and the third has
+//! none; records with no path above them; every read of every
+//! transaction held against a map by prefix and key after each step.
+//!
+//! The map is the subtrees and the records as they are committed, with
+//! what the transaction did laid over them in the order it did it: a
+//! record that it wrote is read wherever a subtree is entered under its
+//! prefix then, a drop takes what is there then, and a move takes what
+//! is under its prefix then to the other (`transactions.md` RD3, WT7,
+//! WT7b).
+//!
+//! A take, which the model has as a drop that names a subtree above, is
+//! the drop of the Merk that hosts the subtree: the committed one under
+//! C is entered under a node of B there. The Merks of A and B hang under
+//! nodes of a fourth Merk, H, which hosts every subtree that a move
+//! brings anywhere.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use lignin_format::CellAddress;
+use lignin_tree::{
+    hash::Stale,
+    layer::{cell_of, Brought, Hosts, Key, Record, Small, Value},
+    node::NodeHandle,
+};
+
+use super::cell;
+use crate::{
+    txn::{
+        Batch, BatchError, HostName, HostPut, Hosted, MerkWrite, NodePut, RootPut, Subtree,
+        SubtreeWrite, ValuePut,
+    },
+    writer::{
+        fault::{plant, Fault},
+        Base, Committed, Pages, PagesEntry, Read, Session, Staged, Txn, WriterError,
+    },
+};
+
+const TXNS: usize = 3;
+const KEYS: [u8; 2] = [0, 1];
+/// The prefix of the Merk whose nodes host A, B and what a move brings
+/// anywhere.
+const H: usize = 3;
+
+/// The subtree under the prefix `p`: A, B and C of the model, and H.
+fn subtree(p: usize) -> Subtree {
+    Subtree::new([[0xA0; 32], [0xB0; 32], [0xC0; 32], [0x70; 32]][p])
+}
+
+/// The key of the node of H that hosts the subtree under the prefix `p`.
+fn host_key(p: usize) -> u8 {
+    10 + p as u8
+}
+
+/// The pages: A0 = 1, A1 = 2, B0 = 3, B1 = 4, nothing under C, and in H
+/// the nodes that host A and B, and the node that hosts what is entered
+/// under C.
+struct Under {
+    nodes: BTreeMap<(Subtree, u8), (Record, u8)>,
+}
+
+impl Under {
+    fn new() -> Self {
+        let mut nodes = BTreeMap::new();
+        let held = [
+            (0, 0, 1),
+            (0, 1, 2),
+            (1, 0, 3),
+            (1, 1, 4),
+            (H, host_key(0), 100),
+            (H, host_key(1), 101),
+            (H, host_key(2), 102),
+        ];
+        for (slot, (p, key, value)) in held.into_iter().enumerate() {
+            let record = Record {
+                key: Key::new(&[key]),
+                feature: Small::new(&[0]),
+                value_hash: [value; 32],
+                kv_hash: [value; 32],
+                left: None,
+                right: None,
+                value: Value::Cell,
+                value_len: 1,
+                cell: Some(cell(slot as u16 + 1)),
+                brought: Brought::default(),
+                hosts: Hosts::Cell,
+                changed: Default::default(),
+            };
+            nodes.insert((subtree(p), key), (record, value));
+        }
+        Self { nodes }
+    }
+
+    fn found(&self, subtree: Subtree, key: &[u8]) -> Option<&(Record, u8)> {
+        match key {
+            [key] => self.nodes.get(&(subtree, *key)),
+            _ => None,
+        }
+    }
+
+    /// What the pages hold of a subtree: H alone, A and B each under
+    /// its node of H, and nothing under C.
+    fn entered(of: Subtree) -> Option<PagesEntry> {
+        let p = (0..4).find(|p| subtree(*p) == of)?;
+        match p {
+            0 | 1 => Some(PagesEntry {
+                id: p as u64 + 1,
+                above: vec![9],
+                tree_type: vec![0],
+                host: Some(HostName {
+                    subtree: subtree(H),
+                    key: [host_key(p)][..].into(),
+                    position: 0,
+                }),
+                root_key: Some(vec![0]),
+            }),
+            H => Some(PagesEntry {
+                id: 9,
+                above: Vec::new(),
+                tree_type: vec![0],
+                host: None,
+                root_key: Some(vec![host_key(0)]),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Under {
+    /// The node whose cell has the address that `identity` is the
+    /// identity of.
+    fn page(&self, identity: lignin_tree::layer::Identity) -> Option<Record> {
+        let address = cell_of(identity)?;
+        let of_cell =
+            |(record, _): &&(Record, u8)| record.cell.is_some_and(|cell| cell.address() == address);
+        self.nodes
+            .values()
+            .find(of_cell)
+            .map(|(record, _)| record.clone())
+    }
+}
+
+impl Base for Under {
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
+        Ok(self.found(subtree, key).map(|(record, _)| record.clone()))
+    }
+
+    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
+        let found = self.found(subtree, key).map(|(record, _)| record.clone());
+        Ok(found.filter(|record| record.cell == Some(at)))
+    }
+
+    fn value(&self, subtree: Subtree, key: &[u8], _at: NodeHandle) -> Result<Vec<u8>, String> {
+        let found = self.found(subtree, key).map(|(_, value)| vec![*value]);
+        found.ok_or_else(|| "no cell".to_owned())
+    }
+
+    fn record(&self, _unit: crate::txn::Unit, _key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+
+    fn flat_keys(
+        &self,
+        _unit: crate::txn::Unit,
+        _start: &[u8],
+        _end: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        Ok(Vec::new())
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
+        Ok(Self::entered(subtree))
+    }
+
+    fn below(&self, of: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
+        let below = (0..2).filter(|_| of == subtree(H));
+        let below = below.filter_map(|p| Some((subtree(p), Self::entered(subtree(p))?)));
+        Ok(below.collect())
+    }
+}
+
+impl Pages for Under {
+    type Node = Record;
+    type Error = WriterError;
+
+    fn node(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+        _hint: Option<NodeHandle>,
+        with_value: bool,
+    ) -> Result<Option<Record>, WriterError> {
+        let found = self.found(subtree, key);
+        Ok(found.map(|(record, value)| {
+            let record = record.clone();
+            if with_value {
+                record.brought.keep(Arc::from(&[*value][..]));
+            }
+            record
+        }))
+    }
+
+    fn root_at(&self, _subtree: Subtree, _key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
+        Ok(None)
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
+        Ok(Self::entered(subtree))
+    }
+
+    fn handle(&self, node: &Record) -> Option<NodeHandle> {
+        node.cell
+    }
+
+    fn record(&self, _key: &[u8], node: &Record) -> Option<Record> {
+        Some(node.clone())
+    }
+}
+
+/// A step of a sequence, as the model names it.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// The transaction puts the key of the prefix.
+    Put(usize, usize, u8),
+    /// The transaction's commit is published, or has nothing to
+    /// publish.
+    Commit(usize),
+    /// The transaction's commit ends in a conflict.
+    Conflict(usize),
+    Rollback(usize),
+    /// The transaction enters the prefix if no subtree is entered there,
+    /// as a Merk that stands alone.
+    Enter(usize, usize),
+    /// The same, under the node 0 of the Merk of another prefix.
+    EnterUnder(usize, usize, usize),
+    /// The transaction enters the prefix as a subtree that is new.
+    Make(usize, usize),
+    /// The transaction drops the subtree under the prefix.
+    Drop(usize, usize),
+    /// The transaction drops the subtree and makes it again, in one
+    /// batch.
+    Remake(usize, usize),
+    /// The transaction clears the Merk of the subtree.
+    Clear(usize, usize),
+    /// The transaction moves the subtree under the first prefix to the
+    /// second.
+    Move(usize, usize, usize),
+    /// The transaction 0 stages a put that waits in its batch.
+    Stage(usize, u8),
+    /// The transaction 0 applies what waits.
+    Apply,
+    /// The transaction 0 applies what waits, and is refused: no subtree
+    /// is entered under the prefix.
+    ApplyRefused,
+    /// The transaction 0 sets a savepoint.
+    SpSet,
+    /// The transaction 0 rolls back to its savepoint.
+    SpBack,
+}
+
+/// A put that waits: the stamp its handle was opened under, the prefix,
+/// the key, the value, and where the handle read a node under the key.
+type Waiting = ((u64, u64), usize, u8, u8, Option<NodeHandle>);
+
+/// What a transaction did, as the map takes it.
+#[derive(Debug, Clone, Copy)]
+enum Did {
+    Put(usize, u8, u8),
+    Del(usize, u8),
+    /// Entered the prefix if nothing was entered there, under a node of
+    /// the Merk of another prefix or alone.
+    Enter(usize, Option<usize>),
+    /// Stated the same where a subtree was entered under the prefix,
+    /// with the host that one had: nothing then, and an enter of the
+    /// prefix where its writes are laid out again over a commit that
+    /// took the subtree out.
+    Found(usize, Option<usize>),
+    /// Entered the prefix as a subtree that is new, under a node of
+    /// the Merk of another prefix or alone.
+    Make(usize, Option<usize>),
+    Drop(usize),
+    /// Cleared the Merk under the prefix.
+    Clear(usize),
+    /// Moved the subtree under the first prefix to the second, under a
+    /// node of H.
+    Move(usize, usize),
+}
+
+impl Did {
+    /// Whether it states something of the subtree under `p` as a whole.
+    fn states(&self, p: usize) -> bool {
+        match *self {
+            Self::Enter(of, _)
+            | Self::Found(of, _)
+            | Self::Make(of, _)
+            | Self::Drop(of)
+            | Self::Clear(of) => of == p,
+            Self::Move(from, to) => from == p || to == p,
+            Self::Put(..) | Self::Del(..) => false,
+        }
+    }
+}
+
+/// What a transaction wrote since it last ended, as the conflict rule
+/// counts it: each key with the version that the operation of its first
+/// write read, and each subtree it took out, cleared or named in a move
+/// with the version of that operation (`transactions.md` WT5, CF5, MV6).
+#[derive(Debug, Clone, Default)]
+struct Entries {
+    keys: BTreeMap<(usize, u8), u64>,
+    taken: Vec<(usize, u64)>,
+    /// The prefixes that its moves name.
+    moved: BTreeSet<usize>,
+}
+
+/// What a commit wrote: its version, its keys, and the prefixes it took.
+type Wrote = (u64, BTreeSet<(usize, u8)>, BTreeSet<usize>);
+
+/// The subtrees and the records: as they are committed, or as a
+/// transaction has them.
+#[derive(Debug, Clone, Default)]
+struct Map {
+    records: BTreeMap<(usize, u8), u8>,
+    entered: [bool; 3],
+    /// The prefix of the Merk that hosts the subtree under each prefix.
+    host: [Option<usize>; 3],
+}
+
+impl Map {
+    /// Takes out the subtree under `p`, and every subtree that is
+    /// entered under a node of its Merk.
+    fn drop(&mut self, p: usize) {
+        self.entered[p] = false;
+        self.host[p] = None;
+        self.records.retain(|(of, _), _| *of != p);
+        self.below(p);
+    }
+
+    /// Takes out every subtree that is entered under a node of the Merk
+    /// under `p`.
+    fn below(&mut self, p: usize) {
+        for below in 0..3 {
+            if self.entered[below] && self.host[below] == Some(p) {
+                self.drop(below);
+            }
+        }
+    }
+
+    fn take(&mut self, did: Did) {
+        match did {
+            Did::Put(p, key, value) => {
+                self.records.insert((p, key), value);
+            }
+            Did::Del(p, key) => {
+                self.records.remove(&(p, key));
+            }
+            Did::Enter(p, host) | Did::Found(p, host) => {
+                if !self.entered[p] {
+                    self.entered[p] = true;
+                    self.host[p] = host;
+                }
+            }
+            Did::Make(p, host) => {
+                if !self.entered[p] {
+                    self.entered[p] = true;
+                    self.host[p] = host;
+                }
+            }
+            Did::Drop(p) => self.drop(p),
+            // The subtree stays, with no record, and what its Merk
+            // hosted goes.
+            Did::Clear(p) => {
+                self.records.retain(|(of, _), _| *of != p);
+                self.below(p);
+            }
+            // What is under the first prefix is under the second, and
+            // what hung under its Merk, which the move does not name,
+            // has left.
+            Did::Move(p, q) => {
+                if !self.entered[p] {
+                    return;
+                }
+                let of_p = self.records.iter().filter(|((of, _), _)| *of == p);
+                let moved: Vec<(u8, u8)> = of_p.map(|((_, key), value)| (*key, *value)).collect();
+                self.records.retain(|(of, _), _| *of != p && *of != q);
+                self.below(p);
+                (self.entered[p], self.host[p]) = (false, None);
+                (self.entered[q], self.host[q]) = (true, Some(H));
+                for (key, value) in moved {
+                    self.records.insert((q, key), value);
+                }
+            }
+        }
+    }
+}
+
+/// The writer and the map, side by side.
+struct Case<'s> {
+    under: &'s Under,
+    session: &'s Session,
+    txns: Vec<Txn<'s>>,
+    committed: Map,
+    /// What each transaction did, the newest last.
+    did: Vec<Vec<Did>>,
+    /// What each transaction wrote, for the conflict rule.
+    entries: Vec<Entries>,
+    /// What the commits wrote.
+    commits: Vec<Wrote>,
+    /// How many commits were published.
+    version: u64,
+    /// What the transaction 0 had done when it set its savepoint.
+    saved: Option<usize>,
+    /// How many records each transaction has put.
+    puts: Vec<u8>,
+    waiting: Option<Waiting>,
+    /// The steps of a random history, as they were drawn.
+    trace: Vec<String>,
+    /// Whether the random steps enter every subtree under its node of
+    /// H, and move subtrees.
+    hosted: bool,
+}
+
+impl<'s> Case<'s> {
+    fn new(under: &'s Under, session: &'s Session) -> Self {
+        let records = [((0, 0), 1), ((0, 1), 2), ((1, 0), 3), ((1, 1), 4)];
+        Self {
+            under,
+            session,
+            txns: (0..TXNS).map(|_| session.begin()).collect(),
+            committed: Map {
+                records: records.into_iter().collect(),
+                entered: [true, true, false],
+                host: [Some(H), Some(H), None],
+            },
+            did: vec![Vec::new(); TXNS],
+            entries: vec![Entries::default(); TXNS],
+            commits: Vec::new(),
+            version: 0,
+            saved: None,
+            puts: vec![0; TXNS],
+            waiting: None,
+            trace: Vec::new(),
+            hosted: false,
+        }
+    }
+
+    /// What `txn` reads under the key of the prefix: the value, and the
+    /// handle a write through that read names.
+    fn read(
+        &self,
+        txn: &Txn<'_>,
+        p: usize,
+        key: u8,
+    ) -> Result<(Option<u8>, Option<NodeHandle>), WriterError> {
+        let read = txn.read(self.under, subtree(p), None, &[key], None, true)?;
+        Ok(match read.1 {
+            Read::None => (None, None),
+            Read::Page(node) => {
+                let value = node.brought.get().expect("the value was asked for")[0];
+                (Some(value), node.cell)
+            }
+            Read::Entry(identity, record) => {
+                let value = txn.value_of(self.under, subtree(p), &record)?;
+                let no_cell = cell_of(identity).map(NodeHandle::of_no_cell);
+                (Some(value[0]), record.cell.or(no_cell))
+            }
+        })
+    }
+
+    /// The value that the next put of the transaction `t` writes.
+    fn next(&mut self, t: usize) -> u8 {
+        let value = (t as u8 + 1) * 16 + self.puts[t];
+        self.puts[t] += 1;
+        value
+    }
+
+    /// Applies a put of the transaction `t` under the stamp `stamp`.
+    fn put(
+        &mut self,
+        t: usize,
+        stamp: (u64, u64),
+        p: usize,
+        key: u8,
+        value: u8,
+        at: Option<NodeHandle>,
+    ) -> Result<(), WriterError> {
+        let (key_bytes, value_bytes, hash) = ([key], [value], [value; 32]);
+        let nodes = [NodePut {
+            key: &key_bytes,
+            feature: &[0],
+            value_hash: &hash,
+            kv_hash: &hash,
+            left: None,
+            right: None,
+            hosted: Hosted::Keep,
+            value: ValuePut::Value(&value_bytes),
+            stale: Stale::NONE,
+            at,
+        }];
+        // The Merk has a node from here on: its change set says so, as
+        // every change set of a Merk states its root.
+        let merks = [MerkWrite {
+            subtree: subtree(p),
+            nodes: &nodes,
+            removed: &[],
+            root: RootPut::Set(Some(&key_bytes)),
+            anchored: false,
+            whole: false,
+        }];
+        let batch = Batch {
+            merks: &merks,
+            ..Batch::default()
+        };
+        // A put through no handle is of a key that had no node as its
+        // handle read the Merk.
+        let made = |_: Subtree, _: &[u8]| at.is_none();
+        let staged = Staged {
+            stamp: Some(stamp),
+            kept: &|_, _| None,
+            made: &made,
+            tight: true,
+        };
+        self.txns[t].apply(&batch, &staged, self.under)?;
+        self.did[t].push(Did::Put(p, key, value));
+        (self.entries[t].keys.entry((p, key))).or_insert(self.version);
+        Ok(())
+    }
+
+    /// Applies the removal of the key of the prefix by the transaction
+    /// `t`.
+    fn remove(&mut self, t: usize, p: usize, key: u8) -> Result<(), WriterError> {
+        let key_bytes = [key];
+        let removed = [&key_bytes[..]];
+        let merks = [MerkWrite {
+            subtree: subtree(p),
+            nodes: &[],
+            removed: &removed,
+            root: RootPut::Keep,
+            anchored: false,
+            whole: false,
+        }];
+        let batch = Batch {
+            merks: &merks,
+            ..Batch::default()
+        };
+        let staged = Staged::at(self.txns[t].stamp());
+        self.txns[t].apply(&batch, &staged, self.under)?;
+        self.did[t].push(Did::Del(p, key));
+        (self.entries[t].keys.entry((p, key))).or_insert(self.version);
+        Ok(())
+    }
+
+    /// Applies what the transaction `t` does to subtrees as a whole.
+    fn subtrees(
+        &mut self,
+        t: usize,
+        writes: &[SubtreeWrite<'_>],
+        did: &[Did],
+    ) -> Result<(), WriterError> {
+        let batch = Batch {
+            subtrees: writes,
+            ..Batch::default()
+        };
+        let staged = Staged::at(self.txns[t].stamp());
+        self.txns[t].apply(&batch, &staged, self.under)?;
+        for did in did {
+            if let Did::Drop(p) | Did::Clear(p) = did {
+                self.entries[t].taken.push((*p, self.version));
+            }
+        }
+        self.did[t].extend_from_slice(did);
+        Ok(())
+    }
+
+    /// Moves the subtree under `p` to `q` in the transaction `t`: the
+    /// move, and the put of the node of H that hosts it from here on.
+    fn moved(&mut self, t: usize, p: usize, q: usize) -> Result<(), WriterError> {
+        let (key, value, hash) = ([host_key(q)], [q as u8], [200 + q as u8; 32]);
+        let hosted = [subtree(q)];
+        let (_, at) = self.read(&self.txns[t], H, key[0])?;
+        // The read of the node that hosts the subtree before.
+        let (_, read) = self.read(&self.txns[t], H, host_key(p))?;
+        let nodes = [NodePut {
+            key: &key,
+            feature: &[0],
+            value_hash: &hash,
+            kv_hash: &hash,
+            left: None,
+            right: None,
+            hosted: Hosted::Set(&hosted),
+            value: ValuePut::Value(&value),
+            stale: Stale::NONE,
+            at,
+        }];
+        let merks = [MerkWrite {
+            subtree: subtree(H),
+            nodes: &nodes,
+            removed: &[],
+            root: RootPut::Keep,
+            anchored: false,
+            whole: false,
+        }];
+        let moves = [SubtreeWrite::Move {
+            from: subtree(p),
+            to: subtree(q),
+            host: HostPut {
+                subtree: subtree(H),
+                key: &key,
+                position: 0,
+            },
+            read,
+            below: &[],
+        }];
+        let batch = Batch {
+            merks: &merks,
+            subtrees: &moves,
+            ..Batch::default()
+        };
+        let made = |_: Subtree, _: &[u8]| at.is_none();
+        let staged = Staged {
+            stamp: Some(self.txns[t].stamp()),
+            kept: &|_, _| None,
+            made: &made,
+            tight: true,
+        };
+        self.txns[t].apply(&batch, &staged, self.under)?;
+        self.did[t].push(Did::Move(p, q));
+        let entries = &mut self.entries[t];
+        entries.keys.entry((H, key[0])).or_insert(self.version);
+        entries.taken.extend([(p, self.version), (q, self.version)]);
+        entries.moved.extend([p, q]);
+        Ok(())
+    }
+
+    /// What the transaction `t` has done to the committed state once
+    /// its commit is published.
+    fn published(&mut self, t: usize) {
+        self.version += 1;
+        let entries = std::mem::take(&mut self.entries[t]);
+        let keys = entries.keys.into_keys().collect();
+        let taken = entries.taken.into_iter().map(|(p, _)| p).collect();
+        self.commits.push((self.version, keys, taken));
+        for did in std::mem::take(&mut self.did[t]) {
+            self.committed.take(did);
+        }
+    }
+
+    /// The transaction `t` has ended with nothing published.
+    fn ended(&mut self, t: usize) {
+        self.did[t].clear();
+        self.entries[t] = Entries::default();
+    }
+
+    fn step(&mut self, step: Step) {
+        let enter = |p: usize, host: Option<usize>| SubtreeWrite::EnterIfAbsent {
+            subtree: subtree(p),
+            tree_type: &[0],
+            host: host.map(|host| HostPut {
+                subtree: subtree(host),
+                key: &[0],
+                position: 0,
+            }),
+        };
+        let make = |p: usize| SubtreeWrite::Enter {
+            subtree: subtree(p),
+            tree_type: &[0],
+            host: None,
+        };
+        let drop = |p: usize| SubtreeWrite::Drop {
+            subtree: subtree(p),
+        };
+        match step {
+            Step::Put(t, p, key) => {
+                let stamp = self.txns[t].stamp();
+                let (_, at) = self.read(&self.txns[t], p, key).expect("a read");
+                let value = self.next(t);
+                (self.put(t, stamp, p, key, value, at)).expect("the put is applied");
+            }
+            Step::Stage(p, key) => {
+                let stamp = self.txns[0].stamp();
+                let (_, at) = self.read(&self.txns[0], p, key).expect("a read");
+                let value = self.next(0);
+                self.waiting = Some((stamp, p, key, value, at));
+            }
+            Step::Apply => {
+                let (stamp, p, key, value, at) = self.waiting.take().expect("a put waits");
+                (self.put(0, stamp, p, key, value, at)).expect("the put is applied");
+            }
+            Step::ApplyRefused => {
+                let (stamp, p, key, value, at) = self.waiting.take().expect("a put waits");
+                let refused = self.put(0, stamp, p, key, value, at);
+                let subtree = subtree(p);
+                // A commit outside that took the subtree is told as a
+                // conflict, and a subtree that the transaction has not
+                // as one that is not entered.
+                let owed = [
+                    WriterError::Batch(BatchError::NotEntered { subtree }),
+                    WriterError::Batch(BatchError::ValueTaken { subtree }),
+                ];
+                let refused = refused.expect_err("nothing is entered under the prefix");
+                assert!(owed.contains(&refused), "{refused:?}");
+            }
+            Step::Enter(t, p) => {
+                let did = [self.entering(t, p, None)];
+                (self.subtrees(t, &[enter(p, None)], &did)).expect("the enter is applied");
+            }
+            Step::EnterUnder(t, p, host) => {
+                let did = [self.entering(t, p, Some(host))];
+                (self.subtrees(t, &[enter(p, Some(host))], &did)).expect("the enter is applied");
+            }
+            Step::Make(t, p) => {
+                (self.subtrees(t, &[make(p)], &[Did::Make(p, None)])).expect("the subtree is made");
+            }
+            Step::Drop(t, p) => {
+                (self.subtrees(t, &[drop(p)], &[Did::Drop(p)])).expect("the drop is applied");
+            }
+            Step::Remake(t, p) => {
+                let did = [Did::Drop(p), Did::Make(p, None)];
+                (self.subtrees(t, &[drop(p), make(p)], &did)).expect("the subtree is made again");
+            }
+            Step::Clear(t, p) => {
+                let clear = SubtreeWrite::Clear {
+                    subtree: subtree(p),
+                };
+                (self.subtrees(t, &[clear], &[Did::Clear(p)])).expect("the Merk is cleared");
+            }
+            Step::Move(t, p, q) => self.moved(t, p, q).expect("the subtree is moved"),
+            Step::Commit(t) => {
+                let before = self.session.view();
+                let ended = self.txns[t].commit();
+                match self.nothing(t) {
+                    false => {
+                        assert_eq!(ended, Ok(Committed::Published(self.version + 1)));
+                        self.group_held(&before).expect("the group of the commit");
+                        self.published(t);
+                    }
+                    true => {
+                        assert_eq!(ended, Ok(Committed::Empty));
+                        self.ended(t);
+                    }
+                }
+            }
+            Step::Conflict(t) => {
+                assert_eq!(self.txns[t].commit(), Err(WriterError::Conflict));
+                self.ended(t);
+            }
+            Step::Rollback(t) => {
+                self.txns[t].rollback().expect("no scope is open");
+                self.ended(t);
+            }
+            Step::SpSet => {
+                self.txns[0].set_savepoint().expect("a savepoint");
+                self.saved = Some(self.did[0].len());
+            }
+            Step::SpBack => {
+                (self.txns[0].rollback_to_savepoint()).expect("a rollback to the savepoint");
+                let saved = self.saved.take().expect("a savepoint was set");
+                self.did[0].truncate(saved);
+            }
+        }
+    }
+
+    /// The subtrees and the records as the transaction `t` has them:
+    /// what it did, in its order, over what is committed now. With no
+    /// transaction, what is committed.
+    fn view(&self, t: Option<usize>) -> Map {
+        let mut map = self.committed.clone();
+        for did in t.map_or(&[][..], |t| &self.did[t]) {
+            map.take(*did);
+        }
+        map
+    }
+
+    /// What an enter if absent of the prefix by the transaction `t` is
+    /// among what it did: what it found, where a subtree is entered
+    /// there that is none of its own, and an enter otherwise.
+    fn entering(&self, t: usize, p: usize, host: Option<usize>) -> Did {
+        let view = self.view(Some(t));
+        match view.entered[p] && !self.stated(t, p) {
+            true => Did::Found(p, view.host[p]),
+            false => Did::Enter(p, host),
+        }
+    }
+
+    /// Whether the transaction `t` stated something itself of the
+    /// subtree under the prefix as a whole: what stands there for it is
+    /// what it made of it, and an enter if absent finds its own.
+    fn stated(&self, t: usize, p: usize) -> bool {
+        self.did[t].iter().any(|did| did.states(p))
+    }
+
+    /// Whether the transaction `t` has nothing to commit: it did
+    /// nothing but find subtrees entered that are committed now.
+    fn nothing(&self, t: usize) -> bool {
+        let found = |did: &Did| matches!(did, Did::Found(p, _) if self.committed.entered[*p]);
+        self.did[t].iter().all(found)
+    }
+
+    /// What the map has the transaction `t` read under the key of the
+    /// prefix.
+    fn owed(&self, t: Option<usize>, p: usize, key: u8) -> Option<u8> {
+        let map = self.view(t);
+        let record = map.records.get(&(p, key));
+        record.filter(|_| map.entered[p]).copied()
+    }
+
+    /// Whether the first thing the transaction `t` did to the subtree
+    /// under the prefix was to make it as new, or to move another
+    /// there: its commit is refused while a subtree is committed there,
+    /// which a commit beside it entered since.
+    fn made_first(&self, t: usize, p: usize) -> bool {
+        match self.did[t].iter().find(|did| did.states(p)) {
+            Some(Did::Make(..)) => true,
+            Some(Did::Move(from, to)) => *to == p && *from != p,
+            _ => false,
+        }
+    }
+
+    /// Whether a commit that was published after the transaction `t`
+    /// first wrote something wrote the same: a key of both, a prefix
+    /// that the commit took with a key of the transaction under it, or
+    /// a prefix that the transaction took and the commit wrote under or
+    /// took too (CF2, CF5, CF10).
+    fn conflicts(&self, t: usize) -> bool {
+        let mine = &self.entries[t];
+        self.commits.iter().any(|(version, keys, taken)| {
+            let key = |((p, key), first): (&(usize, u8), &u64)| {
+                version > first && (keys.contains(&(*p, *key)) || taken.contains(p))
+            };
+            let took = |(p, first): &(usize, u64)| {
+                let under = || keys.iter().any(|(of, _)| of == p);
+                version > first && (taken.contains(p) || under())
+            };
+            mine.keys.iter().any(key) || mine.taken.iter().any(took)
+        })
+    }
+
+    /// Whether a commit has met the transaction `t` and a move of it
+    /// names the prefix: it answers for nothing under the prefix then
+    /// (`transactions.md` MV7).
+    fn decided(&self, t: usize, p: usize) -> bool {
+        self.entries[t].moved.contains(&p) && self.conflicts(t)
+    }
+
+    /// Holds every read of every transaction, and of one that begins
+    /// now, against the map.
+    fn check(&self, after: &str) {
+        let present = self.session.begin();
+        let readers = (0..TXNS).map(|t| (Some(t), &self.txns[t]));
+        for (t, txn) in readers.chain([(None, &present)]) {
+            for p in 0..3 {
+                for key in KEYS {
+                    let (got, _) = self.read(txn, p, key).expect("a read");
+                    let owed = self.owed(t, p, key);
+                    assert_eq!(got, owed, "{after}: {t:?} reads {p}/{key}");
+                }
+            }
+        }
+    }
+}
+
+/// The sequences, by the model's numbers and titles.
+fn sequences() -> Vec<(&'static str, Vec<Step>)> {
+    use Step::{
+        Apply, ApplyRefused, Clear, Commit, Conflict, Drop, Enter, EnterUnder, Make, Move, Put,
+        Remake, Rollback, SpBack, SpSet, Stage,
+    };
+    vec![
+        (
+            "1 to 3: two first writers of one Merk of the base; the first commits, the second \
+             reads and commits",
+            vec![Put(0, 0, 0), Put(1, 0, 1), Commit(0), Commit(1)],
+        ),
+        (
+            "4: one transaction writes into two Merks of the base",
+            vec![Put(0, 0, 0), Put(0, 1, 1), Commit(0)],
+        ),
+        (
+            "5: a Merk written and committed, then dropped and made again",
+            vec![Put(0, 0, 0), Commit(0), Remake(1, 0), Commit(1)],
+        ),
+        (
+            "6: a transaction writes into a Merk, then drops it and makes it again",
+            vec![Put(0, 0, 0), Remake(0, 0), Commit(0)],
+        ),
+        (
+            "7: a Merk made again and committed; a later transaction writes into it",
+            vec![
+                Put(0, 0, 1),
+                Commit(0),
+                Remake(1, 0),
+                Commit(1),
+                Put(2, 0, 0),
+                Commit(2),
+            ],
+        ),
+        (
+            "8: a transaction wrote into a Merk that a foreign commit makes again: it reads \
+             its own record under the prefix, and its commit is refused",
+            vec![Put(0, 0, 0), Remake(1, 0), Commit(1), Conflict(0)],
+        ),
+        (
+            "9: a transaction wrote into a Merk that a foreign commit moves: the new prefix \
+             shows the committed records alone",
+            vec![Put(0, 0, 0), Move(1, 0, 2), Commit(1), Conflict(0)],
+        ),
+        (
+            "10: a transaction wrote into a Merk that a foreign commit drops: it reads \
+             nothing under the prefix",
+            vec![Put(0, 0, 0), Drop(1, 0), Commit(1), Conflict(0)],
+        ),
+        (
+            "11: a Merk written and committed, then moved: its records go with it",
+            vec![Put(0, 0, 0), Commit(0), Move(1, 0, 2), Commit(1)],
+        ),
+        (
+            "12: a Merk of the base moved before anything was written into it; a later \
+             transaction writes into it under its new prefix",
+            vec![Move(0, 0, 2), Commit(0), Put(1, 2, 0), Commit(1)],
+        ),
+        (
+            "13: a write waits and is applied with its stamp unchanged",
+            vec![Stage(0, 0), Apply, Commit(0)],
+        ),
+        (
+            "14: a write waits; another batch of the transaction drops the Merk; the \
+             application is refused",
+            vec![Stage(0, 0), Drop(0, 0), ApplyRefused, Commit(0)],
+        ),
+        (
+            "15: a write waits; a foreign commit drops the Merk; the application is refused",
+            vec![Stage(0, 0), Drop(1, 0), Commit(1), ApplyRefused],
+        ),
+        (
+            "16: a write waits; another batch of the transaction drops the Merk and makes it \
+             again; the application goes into the new one",
+            vec![Stage(0, 0), Remake(0, 0), Apply, Commit(0)],
+        ),
+        (
+            "17: a write waits; a foreign commit drops the Merk and makes it again; the \
+             application goes into the new one",
+            vec![Stage(0, 0), Remake(1, 0), Commit(1), Apply, Commit(0)],
+        ),
+        (
+            "18: a write waits; another batch of the transaction moves the Merk away; the \
+             application is refused",
+            vec![Stage(0, 0), Move(0, 0, 2), ApplyRefused, Commit(0)],
+        ),
+        (
+            "19: a write waits; a foreign commit moves the Merk away; the application is \
+             refused",
+            vec![Stage(0, 0), Move(1, 0, 2), Commit(1), ApplyRefused],
+        ),
+        (
+            "20: a write waits; the Merk is moved away and another is moved under its \
+             prefix; the application goes into that one",
+            vec![Stage(0, 0), Move(0, 0, 2), Move(0, 1, 0), Apply, Commit(0)],
+        ),
+        (
+            "21 and 22: a write waits for a Merk that the transaction made; a rollback takes \
+             the making back; the application is refused",
+            vec![SpSet, Make(0, 2), Stage(2, 0), SpBack, ApplyRefused],
+        ),
+        (
+            "23: a write waits for a prefix with no subtree; another batch of the \
+             transaction makes one; the application goes into it",
+            vec![Stage(2, 0), Make(0, 2), Apply, Commit(0)],
+        ),
+        (
+            "24: a write waits for a prefix with no subtree; a foreign commit enters one; \
+             the application goes into it",
+            vec![Stage(2, 0), Enter(1, 2), Commit(1), Apply, Commit(0)],
+        ),
+        (
+            "25: a write waits for a prefix with no subtree, and none is entered when it is \
+             applied: refused",
+            vec![Stage(2, 0), ApplyRefused, Put(0, 0, 0), Commit(0)],
+        ),
+        (
+            "26 and 27: two transactions enter one prefix that the base does not have; the \
+             first reads the other's committed record and its own",
+            vec![
+                Enter(0, 2),
+                Put(0, 2, 0),
+                Enter(1, 2),
+                Put(1, 2, 1),
+                Commit(1),
+                Commit(0),
+            ],
+        ),
+        (
+            "28 and 29: not entered at the first write, entered by a commit beside, taken by \
+             a later one with a subtree above; the commit after the take writes both \
+             records under its own Merk",
+            vec![
+                Enter(0, 2),
+                Put(0, 2, 0),
+                EnterUnder(1, 2, 1),
+                Commit(1),
+                Put(0, 2, 1),
+                Drop(2, 1),
+                Commit(2),
+                Commit(0),
+            ],
+        ),
+        // Not of the model: a move of a prefix to itself is a move, and
+        // two subtrees change places in two moves.
+        (
+            "a Merk moved to its own prefix keeps what it holds",
+            vec![Put(0, 0, 0), Move(0, 0, 0), Put(0, 0, 1), Commit(0)],
+        ),
+        (
+            "a Merk moved away and back by one transaction",
+            vec![Move(0, 0, 2), Put(0, 2, 0), Move(0, 2, 0), Commit(0)],
+        ),
+        // Not of the model: a clear, which keeps the subtree entered.
+        (
+            "a Merk written and committed, then cleared and written again",
+            vec![
+                Put(0, 0, 0),
+                Commit(0),
+                Clear(1, 0),
+                Put(1, 0, 1),
+                Commit(1),
+            ],
+        ),
+        (
+            "a transaction writes into a Merk, then clears it: it reads nothing of it",
+            vec![Put(0, 0, 0), Clear(0, 0), Commit(0)],
+        ),
+        (
+            "a transaction wrote into a Merk that a foreign commit clears: it reads its own \
+             record, and its commit is refused",
+            vec![Put(0, 0, 0), Clear(1, 0), Commit(1), Conflict(0)],
+        ),
+        (
+            "a transaction cleared a Merk that a foreign commit writes into: its commit is \
+             refused",
+            vec![Clear(0, 0), Put(1, 0, 1), Commit(1), Conflict(0)],
+        ),
+        (
+            "a clear of a Merk that a subtree hangs under takes that subtree",
+            vec![
+                EnterUnder(0, 2, 1),
+                Put(0, 2, 0),
+                Commit(0),
+                Clear(1, 1),
+                Commit(1),
+            ],
+        ),
+        // Not of the model: what a commit beside enters below a prefix
+        // that the transaction dropped, under the subtree that the
+        // commit made there again, is taken by the transaction's drop.
+        (
+            "a transaction dropped a subtree that a commit beside makes again with a \
+             subtree below it: it reads nothing under either prefix, and its commit is \
+             refused",
+            vec![
+                Drop(0, 1),
+                Remake(1, 1),
+                Put(1, 1, 0),
+                EnterUnder(1, 2, 1),
+                Put(1, 2, 0),
+                Commit(1),
+                Conflict(0),
+            ],
+        ),
+        (
+            "the same where a subtree was committed below the dropped one before, and the \
+             commit beside enters one there again",
+            vec![
+                EnterUnder(2, 2, 1),
+                Put(2, 2, 0),
+                Commit(2),
+                Drop(0, 1),
+                Remake(1, 1),
+                Put(1, 1, 0),
+                EnterUnder(1, 2, 1),
+                Put(1, 2, 1),
+                Commit(1),
+                Conflict(0),
+            ],
+        ),
+        (
+            "30: the transaction that asked first rolls back while another holds what it was \
+             given",
+            vec![
+                Put(0, 0, 0),
+                Put(1, 0, 1),
+                Rollback(0),
+                Put(2, 0, 0),
+                Commit(1),
+                Commit(2),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn the_sequences_of_generations_read_as_the_map_by_prefix_and_key_does() {
+    for (title, steps) in sequences() {
+        let under = Under::new();
+        // A put under a prefix leaves the node of H that hosts it.
+        let session = Session::over(2).unwrap().with_hosts_left_behind();
+        let mut case = Case::new(&under, &session);
+        case.check(title);
+        for (at, step) in steps.iter().enumerate() {
+            case.step(*step);
+            case.check(&format!(
+                "{title}: after step {} of {}, {step:?}",
+                at + 1,
+                steps.len()
+            ));
+        }
+    }
+}
+
+/// A generator of numbers from a seed.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, count: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (mixed ^ (mixed >> 31)) % count
+    }
+}
+
+/// How the steps of the random histories ended, counted.
+#[derive(Debug, Default)]
+struct Tally {
+    published: usize,
+    conflicts: usize,
+    /// Commits that were refused because a commit outside entered the
+    /// subtree that the transaction had entered as new.
+    entered_since: usize,
+    /// Writes into a prefix with nothing entered, drops of nothing,
+    /// enters of what is entered and moves that cannot be made, each
+    /// refused.
+    refused: usize,
+    drops: usize,
+    remakes: usize,
+    clears: usize,
+    moves: usize,
+    /// Reads and writes that a transaction which a commit had met was
+    /// refused under a prefix that a move of it names.
+    by_key: usize,
+    /// Reads of a transaction's own record by one that a commit had met.
+    own_once_met: usize,
+    /// Commits whose group was held in everything it states, to the
+    /// view before the commit and to the published one.
+    groups_whole: usize,
+    /// Commits with a move or a clear, whose group leaves the rows of
+    /// it out and was held in its nodes and its flat records.
+    groups_in_part: usize,
+}
+
+impl Case<'_> {
+    /// One step of a random history: what the map and the conflict rule
+    /// owe is worked out first, and the writer is held to it.
+    fn random(&mut self, rng: &mut Rng, tally: &mut Tally) -> Result<(), String> {
+        let t = rng.below(TXNS as u64) as usize;
+        let drawn = rng.below(100);
+        let mut p = rng.below(3) as usize;
+        let key = rng.below(2) as u8;
+        let q = rng.below(3) as usize;
+        let view = self.view(Some(t));
+        // Three writes of four go under a prefix where the transaction
+        // has a subtree, where it has one.
+        let with_a_subtree: Vec<usize> = (0..3).filter(|p| view.entered[*p]).collect();
+        if drawn >= 62 && !with_a_subtree.is_empty() && rng.below(4) != 0 {
+            p = with_a_subtree[rng.below(with_a_subtree.len() as u64) as usize];
+        }
+        let entered = view.entered[p];
+        let subtree_of = subtree(p);
+        let refusal = |refused: BatchError| Err(WriterError::Batch(refused));
+        let not_entered = || {
+            refusal(BatchError::NotEntered {
+                subtree: subtree_of,
+            })
+        };
+        let by_key = || {
+            refusal(BatchError::MovedByKey {
+                subtree: subtree_of,
+            })
+        };
+        // A transaction that a commit has met takes no move, no drop
+        // and no clear beside a move, and nothing under a prefix that a
+        // move of it names.
+        let met = self.conflicts(t);
+        let decided = self.decided(t, p);
+        let holds_a_move = !self.entries[t].moved.is_empty();
+        let held =
+            |what: &str, got: Result<(), WriterError>, owed: Result<(), WriterError>| match got
+                == owed
+            {
+                true => Ok(()),
+                false => Err(format!("{what} of {t} at {p}: {got:?}, owed {owed:?}")),
+            };
+        // In a history whose subtrees hang under H, every enter states
+        // the node of H that hosts its prefix, so that a subtree has one
+        // host whoever entered it. In the others an enter if absent
+        // states the host that the subtree has where it is entered, and
+        // none where it is not, and an enter as new states none.
+        let host_of = [host_key(p)];
+        let under = |host: usize| HostPut {
+            subtree: subtree(host),
+            key: &host_of,
+            position: 0,
+        };
+        let hosted = self.hosted;
+        let new_host = hosted.then_some(H);
+        let enter = SubtreeWrite::EnterIfAbsent {
+            subtree: subtree_of,
+            tree_type: &[0],
+            host: match hosted {
+                true => Some(under(H)),
+                false => view.host[p].filter(|_| entered).map(under),
+            },
+        };
+        let make = SubtreeWrite::Enter {
+            subtree: subtree_of,
+            tree_type: &[0],
+            host: new_host.map(under),
+        };
+        let drop = SubtreeWrite::Drop {
+            subtree: subtree_of,
+        };
+        let clear = SubtreeWrite::Clear {
+            subtree: subtree_of,
+        };
+        let step = match drawn {
+            0..=13 => "commit",
+            14..=16 => "rollback",
+            17..=23 => "enter",
+            24..=30 => "make",
+            31..=36 if entered => "drop",
+            37..=45 if entered => "remake",
+            46..=49 if entered => "clear",
+            50..=52 if !entered => "drop of nothing",
+            53..=61 if hosted => "move",
+            62..=69 => "removal",
+            _ => "put",
+        };
+        self.trace.push(format!("{t} {step} {p}/{key} (to {q})"));
+        let leaves = met && holds_a_move;
+        match drawn {
+            0..=13 => return self.random_commit(t, tally),
+            14..=16 => {
+                self.txns[t].rollback().expect("no scope is open");
+                self.ended(t);
+            }
+            17..=23 => {
+                // Entered where it is absent, and left as it is where it
+                // is entered. It is one of what the transaction did
+                // either way: where a commit beside it takes the
+                // subtree it found, the enter is laid out again and
+                // enters it.
+                let entering = [match entered {
+                    true => Did::Found(p, view.host[p]),
+                    false => Did::Enter(p, new_host),
+                }];
+                // What it finds of its own is nothing.
+                let did: &[Did] = match decided || (entered && self.stated(t, p)) {
+                    true => &[],
+                    false => &entering,
+                };
+                let owed = match decided {
+                    true => by_key(),
+                    false => Ok(()),
+                };
+                tally.by_key += usize::from(decided);
+                held("an enter", self.subtrees(t, &[enter], did), owed)?;
+            }
+            24..=30 => {
+                let owed = match (decided, entered) {
+                    (true, _) => by_key(),
+                    (false, true) => refusal(BatchError::Entered {
+                        subtree: subtree_of,
+                    }),
+                    (false, false) => Ok(()),
+                };
+                tally.refused += usize::from(owed.is_err());
+                let did = [Did::Make(p, new_host)];
+                held("a make", self.subtrees(t, &[make], &did), owed)?;
+            }
+            31..=36 if entered => {
+                tally.drops += usize::from(!leaves);
+                let owed = if leaves { by_key() } else { Ok(()) };
+                held("a drop", self.subtrees(t, &[drop], &[Did::Drop(p)]), owed)?;
+            }
+            37..=45 if entered => {
+                tally.remakes += usize::from(!leaves);
+                let owed = if leaves { by_key() } else { Ok(()) };
+                let did = [Did::Drop(p), Did::Make(p, new_host)];
+                held("a remake", self.subtrees(t, &[drop, make], &did), owed)?;
+            }
+            46..=49 if entered => {
+                tally.clears += usize::from(!leaves);
+                let owed = if leaves { by_key() } else { Ok(()) };
+                held(
+                    "a clear",
+                    self.subtrees(t, &[clear], &[Did::Clear(p)]),
+                    owed,
+                )?;
+            }
+            50..=52 if !entered => {
+                tally.refused += 1;
+                let owed = if leaves { by_key() } else { not_entered() };
+                held("a drop of nothing", self.subtrees(t, &[drop], &[]), owed)?;
+            }
+            53..=61 if hosted => {
+                // A subtree goes to a prefix with no subtree, under a
+                // node of H: one that hangs under a node of H itself.
+                let owed = match () {
+                    () if met => by_key(),
+                    () if !entered => not_entered(),
+                    () if view.host[p] != Some(H) => refusal(BatchError::MoveHost {
+                        subtree: subtree_of,
+                    }),
+                    () if q != p && view.entered[q] => refusal(BatchError::Entered {
+                        subtree: subtree(q),
+                    }),
+                    () => Ok(()),
+                };
+                tally.moves += usize::from(owed.is_ok());
+                tally.refused += usize::from(owed.is_err());
+                held("a move", self.moved(t, p, q), owed)?;
+            }
+            62..=69 => {
+                let owed = match (decided, entered) {
+                    (true, _) => by_key(),
+                    (false, true) => Ok(()),
+                    (false, false) => not_entered(),
+                };
+                tally.by_key += usize::from(decided);
+                tally.refused += usize::from(!decided && !entered);
+                held("a removal", self.remove(t, p, key), owed)?;
+            }
+            _ => {
+                let owed = match (decided, entered) {
+                    (true, _) => by_key(),
+                    (false, true) => Ok(()),
+                    (false, false) => not_entered(),
+                };
+                tally.by_key += usize::from(decided);
+                tally.refused += usize::from(!decided && !entered);
+                let stamp = self.txns[t].stamp();
+                let at = match decided {
+                    true => None,
+                    false => {
+                        let read = self.read(&self.txns[t], p, key);
+                        read.map_err(|error| format!("a read: {error}"))?.1
+                    }
+                };
+                let value = self.next(t);
+                held("a put", self.put(t, stamp, p, key, value, at), owed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Holds the group of the commit that was just published to the
+    /// view `before` it and to the published one (`super::group`).
+    fn group_held(&self, before: &crate::writer::View) -> Result<super::group::Held, String> {
+        let after = self.session.view();
+        let page = |identity| self.under.page(identity);
+        super::group::holds(self.session, before, &after, &page)
+            .map_err(|error| format!("the group of the version {}: {error}", after.version()))
+    }
+
+    /// A commit of the transaction `t` in a random history.
+    fn random_commit(&mut self, t: usize, tally: &mut Tally) -> Result<(), String> {
+        let before = self.session.view();
+        let ended = self.txns[t].commit();
+        // A subtree that the transaction first made as new, where a
+        // commit has entered one since.
+        let entered_since = (0..3).find(|p| self.made_first(t, *p) && self.committed.entered[*p]);
+        let nothing = self.nothing(t);
+        let owed = match (self.conflicts(t), entered_since) {
+            (true, _) => Err(WriterError::Conflict),
+            (false, Some(p)) => Err(WriterError::Batch(BatchError::Entered {
+                subtree: subtree(p),
+            })),
+            (false, None) if nothing => Ok(Committed::Empty),
+            (false, None) => Ok(Committed::Published(self.version + 1)),
+        };
+        if ended != owed {
+            return Err(format!("the commit of {t}: {ended:?}, owed {owed:?}"));
+        }
+        match ended {
+            Ok(Committed::Published(_)) => {
+                tally.published += 1;
+                match self.group_held(&before)? {
+                    super::group::Held::Whole => tally.groups_whole += 1,
+                    super::group::Held::InPart => tally.groups_in_part += 1,
+                }
+                self.published(t);
+            }
+            // What it found is forgotten with it.
+            Ok(Committed::Empty) => self.ended(t),
+            Err(WriterError::Conflict) => {
+                tally.conflicts += 1;
+                self.ended(t);
+            }
+            // The transaction is as it was: it is rolled back.
+            Err(_) => {
+                tally.entered_since += 1;
+                self.txns[t].rollback().expect("no scope is open");
+                self.ended(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// Holds every read of every transaction, and of one that begins
+    /// now, against the map.
+    fn held(&self, tally: &mut Tally) -> Result<(), String> {
+        let present = self.session.begin();
+        let readers = (0..TXNS).map(|t| (Some(t), &self.txns[t]));
+        for (t, txn) in readers.chain([(None, &present)]) {
+            let met = t.is_some_and(|t| self.conflicts(t));
+            for p in 0..3 {
+                let decided = t.is_some_and(|t| self.decided(t, p));
+                for key in KEYS {
+                    let got = match (self.read(txn, p, key), decided) {
+                        // A read that a move decides is refused once a
+                        // commit has met the transaction.
+                        (Err(WriterError::Batch(BatchError::MovedByKey { .. })), true) => {
+                            tally.by_key += 1;
+                            continue;
+                        }
+                        (read, _) => read.map_err(|error| format!("a read: {error}"))?.0,
+                    };
+                    if decided {
+                        return Err(format!("{t:?} reads {p}/{key}, which a move decides"));
+                    }
+                    let owed = self.owed(t, p, key);
+                    if got != owed {
+                        return Err(format!("{t:?} reads {p}/{key}: {got:?}, owed {owed:?}"));
+                    }
+                    // Its own record, read by a transaction that a
+                    // commit has met.
+                    let own = t.is_some_and(|t| {
+                        let wrote = |did: &Did| {
+                            matches!(did, Did::Put(of, at, _) if (*of, *at) == (p, key))
+                        };
+                        self.did[t].iter().any(wrote)
+                    });
+                    tally.own_once_met += usize::from(met && own && got.is_some());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs the random history of `seed`, with `fault` planted.
+fn history(seed: u64, steps: usize, fault: Option<Fault>, tally: &mut Tally) -> Result<(), String> {
+    plant(fault);
+    let ran = (|| {
+        let under = Under::new();
+        let session = Session::over(2).map_err(|error| error.to_string())?;
+        let session = session.with_hosts_left_behind();
+        let mut case = Case::new(&under, &session);
+        let mut rng = Rng(seed);
+        // One history in eight begins with a subtree that a transaction
+        // makes as new, and that a commit beside it enters: its commit
+        // is refused for as long as it holds the subtree so. Those two
+        // enters state no host, and no subtree is moved in such a
+        // history: a move brings a subtree under a node of H, and an
+        // enter if absent of a transaction would find the subtree
+        // entered otherwise than it stated.
+        case.hosted = seed % 8 != 0;
+        if seed % 8 == 0 {
+            for step in [Step::Make(0, 2), Step::Enter(1, 2)] {
+                case.trace.push(format!("{step:?}"));
+                case.step(step);
+            }
+            // The commit is held as every commit of the history is: a
+            // planted fault that it finds fails the history.
+            case.trace.push(format!("{:?}", Step::Commit(1)));
+            case.random_commit(1, tally)
+                .and_then(|()| case.held(tally))
+                .map_err(|error| format!("in its first steps: {error}: {:?}", case.trace))?;
+        }
+        for at in 0..steps {
+            case.random(&mut rng, tally)
+                .and_then(|()| case.held(tally))
+                .map_err(|error| format!("after step {}: {error}: {:?}", at + 1, case.trace))?;
+        }
+        Ok(())
+    })();
+    plant(None);
+    ran
+}
+
+fn setting(name: &str, default: u64) -> u64 {
+    let set = std::env::var(name).ok();
+    set.and_then(|set| set.parse().ok()).unwrap_or(default)
+}
+
+/// Random histories of three transactions that write, enter, make, drop,
+/// make again, clear and move under three prefixes: after every step
+/// every read of every transaction is the map's, and every commit ends
+/// as the conflict rule by prefix has it. With a rule of what stands
+/// under a prefix taken out, enough of them fail.
+#[test]
+fn random_histories_of_subtrees_read_as_the_map_and_end_as_the_conflict_rule_has_them() {
+    let cases = setting("LIGNIN_WRITER_GENS_CASES", 600);
+    const STEPS: usize = 40;
+    let mut tally = Tally::default();
+    for seed in 0..cases {
+        if let Err(error) = history(seed, STEPS, None, &mut tally) {
+            panic!("the history {seed}: {error}");
+        }
+    }
+    println!("{cases} histories of {STEPS} steps: {tally:?}");
+    // Every counted outcome comes often enough to mean something.
+    let floor = (cases / 30) as usize;
+    let counted = [
+        tally.published,
+        tally.conflicts,
+        tally.entered_since,
+        tally.refused,
+        tally.drops,
+        tally.remakes,
+        tally.clears,
+        tally.moves,
+        tally.by_key,
+        tally.own_once_met,
+        tally.groups_whole,
+        tally.groups_in_part,
+    ];
+    assert!(counted.iter().all(|count| *count >= floor), "{tally:?}");
+    for fault in Fault::OF_SUBTREES {
+        let mut unused = Tally::default();
+        let fails = |seed: &u64| history(*seed, STEPS, Some(fault), &mut unused).is_err();
+        let failing = (0..cases).filter(fails).count();
+        println!("{fault:?}: {failing} of {cases} histories fail");
+        assert!(
+            failing as u64 >= (cases / 60).max(1),
+            "{failing} of {cases} histories fail with {fault:?}"
+        );
+    }
+}

@@ -1,0 +1,590 @@
+//! The store's view of the writer that keeps nothing (`lignindb::writer`):
+//! a transaction of it, over the snapshot whose pages lie under its
+//! layer.
+//!
+//! A node is read by its identity where the handle has a location of it:
+//! from the transaction's entry of that identity, and from the snapshot's
+//! page where it has none. A location names a cell of the snapshot, or a
+//! node that has no cell by the address its identity reads as
+//! (`lignin_tree::layer::cell_of`). With no location a node is found by
+//! its key: where the transaction notes the key, by what it notes, and
+//! otherwise in the snapshot, whose answer the transaction's entry of
+//! that node then stands before.
+//!
+//! A write scope of such a transaction is read and written through a
+//! view of its own ([`LigninUnkept::scope`]), over the same pages: what
+//! it claims and how it ends is the writer's (`lignindb::writer::Scope`).
+//!
+//! **Nothing that is written through it is kept** (`lignindb::writer`).
+
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+use grovedb_storage::{error::WriteScopeError, Error as StorageError};
+use lignin_tree::{
+    hash::Stale,
+    layer::{cell_of, of_cell, Brought, Hosts, Identity, Key, Link, Record, Side, Small, Value},
+    node::NodeHandle,
+};
+use lignindb::{
+    txn::{Batch, Subtree, SubtreeWrite, TxnError, Unit},
+    writer::{
+        Base, Entered, Flat, Kept, Pages as WriterPages, PagesEntry, Read, Scope, Staged, Txn,
+        WriterError,
+    },
+};
+
+use super::{
+    access::{
+        column, entry_refused, fault as engine_fault, subtree_write, with_enters, Access,
+        BatchPart, Child, HeldBeside, LigninEntryRefused, Location, Prefix, StoredLink, StoredNode,
+        StoredParts, SubtreeChange, Walk, Write, Written,
+    },
+    feature::{decode_aggregate, decode_feature, encode_aggregate, encode_feature},
+    flat::{FlatAccess, FlatWalk},
+    refused, LigninEntry, LigninHost, LigninHosted, LigninSnapshot,
+};
+use crate::{cost_model::Keyspace, Error};
+
+fn not_yet(what: &str) -> Error {
+    Error::StorageError(StorageError::NotSupported(format!(
+        "lignindb: the writer that keeps nothing does not take {what}"
+    )))
+}
+
+fn fault(error: WriterError) -> Error {
+    match error {
+        WriterError::NotYet(what) => not_yet(what),
+        // A batch that is refused as the engine's transaction refuses
+        // it is told as that refusal is, a conflict among them.
+        WriterError::Batch(error) => engine_fault(TxnError::Batch(error)),
+        // A claim of another open scope is what stood in the way, and
+        // is named so through every seam, as an open scope is.
+        WriterError::ScopeOverlap(_) => {
+            Error::StorageError(StorageError::WriteScope(WriteScopeError::Overlap))
+        }
+        WriterError::ScopesOpen => {
+            Error::StorageError(StorageError::WriteScope(WriteScopeError::ScopesOpen))
+        }
+        error => refused(&error.to_string()),
+    }
+}
+
+/// The handle that names the node `identity`, which has no cell.
+fn no_cell(identity: Identity) -> Result<NodeHandle, Error> {
+    let address = cell_of(identity).ok_or_else(|| refused("an identity reads as no address"))?;
+    Ok(NodeHandle::of_no_cell(address))
+}
+
+/// The record that the snapshot's read `node` of the node under `key` is.
+fn record_of(key: &[u8], node: &StoredParts) -> Result<Record, String> {
+    let link = |link: &Option<StoredLink>| -> Result<Option<Link>, String> {
+        let Some(link) = link else {
+            return Ok(None);
+        };
+        let hint = link.location.map(Location::handle);
+        let child = hint.and_then(|hint| of_cell(hint.address()));
+        let key = link.key.as_deref();
+        Ok(Some(Link {
+            child: Some(child.ok_or("a link of a page was read with no place of its child")?),
+            hint,
+            key: Key::new(key.ok_or("a link of a page was read with no key of its child")?),
+            side: Side {
+                hash: link.hash,
+                heights: link.heights,
+                aggregate: Small::new(encode_aggregate(&link.aggregate).as_slice()),
+            },
+        }))
+    };
+    if node.record.is_some() || node.unlinked {
+        return Err("a record that is no cell lies under the layer".to_owned());
+    }
+    Ok(Record {
+        key: Key::new(key),
+        feature: Small::new(encode_feature(&node.feature).as_slice()),
+        value_hash: node.value_hash,
+        kv_hash: node.kv_hash,
+        left: link(&node.left)?,
+        right: link(&node.right)?,
+        value: Value::Cell,
+        value_len: node.value_len,
+        cell: node.location.map(Location::handle),
+        brought: Brought::default(),
+        hosts: Hosts::Cell,
+        changed: Default::default(),
+    })
+}
+
+/// The pages of a snapshot as the writer reads them.
+struct Pages<'a, 's>(&'a LigninSnapshot<'s>);
+
+impl Base for Pages<'_, '_> {
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
+        let node = self.0.node(subtree.as_bytes(), key, None, false);
+        let node = node.map_err(|error| error.to_string())?;
+        node.map(|node| record_of(key, &node)).transpose()
+    }
+
+    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
+        let hint = Some(Location::at(at));
+        let node = self.0.node(subtree.as_bytes(), key, hint, false);
+        let node = node.map_err(|error| error.to_string())?;
+        node.map(|node| record_of(key, &node)).transpose()
+    }
+
+    fn value(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Vec<u8>, String> {
+        let hint = Some(Location::at(at));
+        let node = self.0.node(subtree.as_bytes(), key, hint, true);
+        let node = node.map_err(|error| error.to_string())?;
+        let value = node.and_then(|node| node.value);
+        value.ok_or_else(|| "a cell under the layer has no value to read".to_owned())
+    }
+
+    fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let keyspace = match unit.column {
+            lignindb::txn::Column::Data => Keyspace::Data,
+            lignindb::txn::Column::Aux => Keyspace::Aux,
+            lignindb::txn::Column::Roots => Keyspace::Roots,
+            lignindb::txn::Column::Meta => Keyspace::Meta,
+        };
+        let record = Access::record(self.0, keyspace, unit.subtree.as_bytes(), key);
+        record.map_err(|error| error.to_string())
+    }
+
+    fn flat_keys(
+        &self,
+        unit: Unit,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let keyspace = match unit.column {
+            lignindb::txn::Column::Data => Keyspace::Data,
+            lignindb::txn::Column::Aux => Keyspace::Aux,
+            lignindb::txn::Column::Roots => Keyspace::Roots,
+            lignindb::txn::Column::Meta => Keyspace::Meta,
+        };
+        let walk = FlatAccess::records(self.0, keyspace, unit.subtree.as_bytes());
+        let mut walk = walk.map_err(|error| error.to_string())?;
+        let (mut keys, mut key) = (Vec::new(), Vec::new());
+        let mut to = super::access::Seek::From(start);
+        while walk.go(to, &mut key).map_err(|error| error.to_string())? {
+            if end.is_some_and(|end| key.as_slice() >= end) {
+                break;
+            }
+            keys.push(key.clone());
+            to = super::access::Seek::Next;
+        }
+        Ok(keys)
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String> {
+        let entry = self.0.entered(subtree.as_bytes());
+        entry.map_err(|error| error.to_string())
+    }
+
+    fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
+        let below = self.0.entered_below(subtree.as_bytes());
+        let below = below.map_err(|error| error.to_string())?;
+        Ok(below
+            .into_iter()
+            .map(|(prefix, entry)| (Subtree::new(prefix), entry))
+            .collect())
+    }
+}
+
+/// A transaction of the writer that keeps nothing, over the snapshot
+/// whose pages lie under its layer, as the store reads and writes
+/// through it.
+pub struct LigninUnkept<'s> {
+    base: Arc<LigninSnapshot<'s>>,
+    txn: Through<'s>,
+    /// The version the last read through this view was made at.
+    version: AtomicU64,
+}
+
+/// What a view of the writer reads and writes through: a transaction,
+/// or a write scope of one.
+enum Through<'s> {
+    Txn(Txn<'s>),
+    Scope(Scope<'s>),
+}
+
+impl<'s> std::ops::Deref for Through<'s> {
+    type Target = Txn<'s>;
+
+    fn deref(&self) -> &Txn<'s> {
+        match self {
+            Self::Txn(txn) => txn,
+            Self::Scope(scope) => scope.txn(),
+        }
+    }
+}
+
+impl std::fmt::Debug for LigninUnkept<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LigninUnkept").finish_non_exhaustive()
+    }
+}
+
+impl<'s> LigninUnkept<'s> {
+    /// The store's view of `txn`, over the snapshot `base`.
+    pub fn new(base: LigninSnapshot<'s>, txn: Txn<'s>) -> Self {
+        Self {
+            base: Arc::new(base),
+            txn: Through::Txn(txn),
+            version: AtomicU64::new(0),
+        }
+    }
+
+    /// The transaction, or for the view of a write scope the handle
+    /// that reads and writes through the scope.
+    pub fn txn(&self) -> &Txn<'s> {
+        &self.txn
+    }
+
+    /// The view of a write scope of the transaction, opened for it:
+    /// over the same pages. It is refused through the view of a scope.
+    pub fn scope(&self) -> Result<Self, Error> {
+        let scope = self.txn.scope()?;
+        Ok(Self {
+            base: Arc::clone(&self.base),
+            txn: Through::Scope(scope),
+            version: AtomicU64::new(0),
+        })
+    }
+
+    /// Ends the write scope that this is the view of with its merge,
+    /// or with `merge` false with its rollback. The view of a
+    /// transaction ends as one that is dropped.
+    pub fn end_scope(self, merge: bool) {
+        match (self.txn, merge) {
+            (Through::Scope(scope), true) => scope.merge(),
+            (Through::Scope(scope), false) => scope.rollback(),
+            (Through::Txn(_), _) => {}
+        }
+    }
+
+    /// What a read shows of the node of `record`, whose value is read
+    /// where `with_value` asks for it.
+    fn stored(
+        &self,
+        subtree: &Prefix,
+        identity: Identity,
+        record: &Record,
+        with_value: bool,
+    ) -> Result<StoredNode, Error> {
+        let link = |link: &Option<Link>| -> Result<Option<StoredLink>, Error> {
+            let Some(link) = link else {
+                return Ok(None);
+            };
+            // A link that names its child by the key alone has no place
+            // of it: the child is looked for by its key.
+            let location = match (link.hint, link.child) {
+                (Some(hint), _) => Some(hint),
+                (None, Some(child)) => Some(no_cell(child)?),
+                (None, None) => None,
+            };
+            Ok(Some(StoredLink {
+                hash: link.side.hash,
+                heights: link.side.heights,
+                key_len: link.key.len() as u8,
+                key: Some(link.key.to_vec()),
+                aggregate: decode_aggregate(&link.side.aggregate)?,
+                location: location.map(Location::at),
+            }))
+        };
+        let value = match with_value {
+            true => {
+                let of = Subtree::new(*subtree);
+                let value = self.txn.value_of(&Under(&self.base), of, record)?;
+                Some(value.to_vec())
+            }
+            false => None,
+        };
+        let location = match record.cell {
+            Some(cell) => cell,
+            None => no_cell(identity)?,
+        };
+        Ok(Box::new(StoredParts {
+            feature: decode_feature(&record.feature)?,
+            value_hash: record.value_hash,
+            kv_hash: record.kv_hash,
+            value_len: record.value_len,
+            value,
+            left: link(&record.left)?,
+            right: link(&record.right)?,
+            stale: Stale::NONE,
+            location: Some(Location::at(location)),
+            unlinked: false,
+            record: None,
+        }))
+    }
+
+    /// The node under `key` in `subtree`, as the transaction reads it
+    /// (`lignindb::writer::Txn::read`).
+    fn read(
+        &self,
+        subtree: &Prefix,
+        host: Option<&LigninHost>,
+        key: &[u8],
+        hint: Option<Location>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        let of = Subtree::new(*subtree);
+        let host = host.map(|host| (Subtree::new(host.subtree), host.key.as_slice()));
+        let hint = hint.map(Location::handle);
+        let pages = Under(&self.base);
+        let (version, read) = (self.txn).read(&pages, of, host, key, hint, with_value)?;
+        self.version.store(version, Ordering::Relaxed);
+        match read {
+            Read::None => Ok(None),
+            Read::Page(node) => Ok(Some(node)),
+            Read::Entry(identity, record) => self
+                .stored(subtree, identity, &record, with_value)
+                .map(Some),
+        }
+    }
+}
+
+/// The pages of a snapshot as a read of the writer goes to them.
+struct Under<'a, 's>(&'a LigninSnapshot<'s>);
+
+impl WriterPages for Under<'_, '_> {
+    type Node = StoredNode;
+    type Error = Error;
+
+    fn node(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+        hint: Option<NodeHandle>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        let hint = hint.map(Location::at);
+        self.0.node(subtree.as_bytes(), key, hint, with_value)
+    }
+
+    fn root_at(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<Option<lignin_format::CellAddress>, Error> {
+        self.0.root_at(subtree.as_bytes(), key)
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, Error> {
+        self.0.entered(subtree.as_bytes())
+    }
+
+    fn handle(&self, node: &StoredNode) -> Option<NodeHandle> {
+        node.location.map(Location::handle)
+    }
+
+    fn record(&self, key: &[u8], node: &StoredNode) -> Option<Record> {
+        let record = record_of(key, node).ok()?;
+        if let Some(value) = node.value.as_deref() {
+            record.brought.keep(Arc::from(value));
+        }
+        Some(record)
+    }
+}
+
+impl From<WriterError> for Error {
+    fn from(error: WriterError) -> Self {
+        fault(error)
+    }
+}
+
+impl<'a> From<&'a LigninUnkept<'_>> for super::LigninView<'a> {
+    fn from(unkept: &'a LigninUnkept<'_>) -> Self {
+        Self(unkept)
+    }
+}
+
+impl FlatAccess for LigninUnkept<'_> {
+    fn records<'b>(
+        &'b self,
+        _keyspace: Keyspace,
+        _subtree: &Prefix,
+    ) -> Result<Box<dyn FlatWalk + 'b>, Error> {
+        Err(not_yet("a cursor over flat records"))
+    }
+}
+
+impl Access for LigninUnkept<'_> {
+    fn cursor<'b>(&'b self, _subtree: &Prefix) -> Result<Box<dyn Walk + 'b>, Error> {
+        Err(not_yet("a cursor over the nodes of a Merk"))
+    }
+
+    fn node(
+        &self,
+        subtree: &Prefix,
+        key: &[u8],
+        hint: Option<Location>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        self.read(subtree, None, key, hint, with_value)
+    }
+
+    fn node_under(
+        &self,
+        subtree: &Prefix,
+        host: Option<&LigninHost>,
+        key: &[u8],
+        hint: Option<Location>,
+        with_value: bool,
+    ) -> Result<Option<StoredNode>, Error> {
+        self.read(subtree, host, key, hint, with_value)
+    }
+
+    fn committed_node(&self, _subtree: &Prefix, _key: &[u8]) -> Result<Option<StoredNode>, Error> {
+        Err(not_yet(
+            "a read of the committed state under its own writes",
+        ))
+    }
+
+    fn place(&self, subtree: &Prefix, key: &[u8], location: Location) {
+        self.txn
+            .place(Subtree::new(*subtree), key, location.handle());
+    }
+
+    fn stamp(&self) -> Option<(u64, u64)> {
+        Some(self.txn.stamp())
+    }
+
+    fn names_children(&self) -> bool {
+        true
+    }
+
+    fn version(&self) -> Option<u64> {
+        Some(self.version.load(Ordering::Relaxed))
+    }
+
+    fn child(&self, _subtree: &Prefix, _parent: Location, _left: bool) -> Result<Child, Error> {
+        Err(refused(
+            "a child is not read apart from its parent over the layer",
+        ))
+    }
+
+    fn subtree(&self, subtree: &Prefix) -> Result<Option<LigninEntry>, Error> {
+        let entered = (self.txn).entry(&Under(&self.base), Subtree::new(*subtree))?;
+        Ok(match entered {
+            Entered::Pages => return Access::subtree(&*self.base, subtree),
+            Entered::Nothing => None,
+            Entered::This {
+                tree_type,
+                host,
+                root_key,
+            } => Some(LigninEntry {
+                root_key,
+                tree_type,
+                host: host.map(|host| LigninHosted {
+                    subtree: *host.subtree.as_bytes(),
+                    key: host.key.into_vec(),
+                    position: host.position,
+                }),
+            }),
+        })
+    }
+
+    fn record(
+        &self,
+        keyspace: Keyspace,
+        subtree: &Prefix,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let unit = Unit::new(column(keyspace), Subtree::new(*subtree));
+        match self.txn.flat(&Under(&self.base), unit, key)? {
+            Flat::Held(held) => Ok(held.map(|value| value.to_vec())),
+            Flat::Pages(prefix) => Access::record(&*self.base, keyspace, prefix.as_bytes(), key),
+        }
+    }
+
+    fn committed_record(
+        &self,
+        _keyspace: Keyspace,
+        _subtree: &Prefix,
+        _key: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Err(not_yet(
+            "a read of the committed state under its own writes",
+        ))
+    }
+
+    fn apply(&self, _write: &Write) -> Result<Written, Error> {
+        Err(not_yet("a write that is made at once"))
+    }
+
+    fn apply_parts(
+        &self,
+        parts: &[&dyn BatchPart],
+        enters: &[(usize, SubtreeChange)],
+        entry: &mut Option<LigninEntryRefused>,
+    ) -> Result<Vec<Written>, Error> {
+        if enters.iter().any(|(part, _)| *part >= parts.len()) {
+            return Err(refused("subtrees were to be entered with no batch"));
+        }
+        let pages = Pages(&self.base);
+        let mut written = Vec::with_capacity(parts.len());
+        for (at, part) in parts.iter().enumerate() {
+            // The subtrees that are entered or stated anew with this
+            // batch, besides those it enters itself.
+            let beside: Vec<SubtreeWrite<'_>> = (enters.iter())
+                .filter(|(part, _)| *part == at)
+                .map(|(_, change)| subtree_write(change))
+                .collect();
+            let held = part.held();
+            let kept = |subtree: Subtree, key: &[u8]| {
+                let (bytes, read, stamp) = part.kept(subtree.as_bytes(), key)?;
+                Some(Kept { bytes, read, stamp })
+            };
+            let made = |subtree: Subtree, key: &[u8]| part.made(subtree.as_bytes(), key);
+            let staged = Staged {
+                stamp: held.and_then(HeldBeside::stamp),
+                kept: &kept,
+                made: &made,
+                tight: part.tight(),
+            };
+            written.push(part.with_batch(&mut |batch| {
+                let subtrees;
+                let with_them;
+                let batch = match beside.is_empty() {
+                    true => batch,
+                    false => {
+                        subtrees = with_enters(batch.subtrees, &beside);
+                        with_them = Batch {
+                            subtrees: &subtrees,
+                            ..*batch
+                        };
+                        &with_them
+                    }
+                };
+                let applied = self.txn.apply(batch, &staged, &pages).map_err(|error| {
+                    if let WriterError::Batch(error) = &error {
+                        *entry = entry_refused(&TxnError::Batch(error.clone()));
+                    }
+                    fault(error)
+                })?;
+                let mut handles = applied.nodes.into_iter().map(|at| Some(Location::at(at)));
+                let locations = (batch.merks.iter())
+                    .map(|merk| handles.by_ref().take(merk.nodes.len()).collect())
+                    .collect();
+                Ok(Written {
+                    locations,
+                    ..Written::default()
+                })
+            })?);
+        }
+        Ok(written)
+    }
+
+    fn name_hosted(&self, _hosts: &[LigninHost]) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn set_pending(&self, _subtree: &Prefix, _key: &[u8], _pending: bool) -> Result<(), Error> {
+        Err(not_yet("a pending mark"))
+    }
+}

@@ -1,0 +1,5480 @@
+//! A transaction of the writer.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{btree_map, BTreeMap, BTreeSet, HashMap},
+    sync::{atomic::Ordering, Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use lignin_tree::{
+    layer::{
+        cell_of, Brought, Changed, Entry, Generation, HostedMerk, HostedRoot, Hosts, IdMap,
+        Identity, Key, Link, Part, Record, Root, Side, Small, Value,
+    },
+    node::NodeHandle,
+};
+
+use super::{
+    base::Base,
+    error::WriterError,
+    fault::{fail_where_planted, planted, Fault},
+    group,
+    read::{Flat, Pages},
+    session::{flat_key, Counts, FlatPart, Session, View},
+    set::{self, Dated, Held, Keys, Wrote, WroteUnder},
+    stands::{Dropped, Entered, First, Name, Own, OwnUnder, PagesEntry, Standing, Stood, Took},
+};
+use crate::savepoint::SavepointError;
+use crate::scope::table::{Lineage, Refused, ScopeId, Scopes, Who};
+use crate::txn::{
+    Batch, BatchError, Column, Differs, HostName, HostPut, Hosted, LinkPut, MerkWrite, NodePut,
+    RecordWrite, RootPut, Subtree, SubtreeWrite, Unit, ValuePut,
+};
+
+/// What the application of a batch reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// For each written node, in the order of the batch, the handle that
+    /// names it from here on: its cell's, or one of a node with no cell.
+    pub nodes: Vec<NodeHandle>,
+}
+
+/// What the handles that staged a batch held beside it, for the
+/// transaction that the batch waited for.
+///
+/// A handle makes its change set from what it read. The stamp says
+/// whether the transaction is still as the handle read it
+/// ([`Txn::stamp`]): where it is, each written node is the one its handle
+/// named, and nothing is looked for. Where it is not, or no stamp is
+/// told, the batch is applied by key in everything: each node and each
+/// child a link names is found again by its key, and a node that keeps
+/// its value takes the bytes its handle held.
+#[derive(Clone, Copy)]
+pub struct Staged<'a> {
+    /// The stamp that every handle which staged into the batch saw when
+    /// it was opened, or `None` where two of them saw different ones or
+    /// none was told. A batch with none is applied by key, and a value
+    /// that it keeps is dated by the stamp of the handle that held it
+    /// ([`Kept::stamp`]); a keep of a committed value whose handle told
+    /// no stamp is refused, as one that names no read
+    /// (`BatchError::NoRead`).
+    pub stamp: Option<(u64, u64)>,
+    /// What the handle of a staged put that keeps the value of the node
+    /// under a key of a Merk held of that value.
+    pub kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
+    /// Whether the handle that staged the put of the node under a key of
+    /// a Merk made the node: its Merk had no node under the key as the
+    /// handle read it. Such a put takes a new identity and nothing is
+    /// looked up for it, where the transaction is as the handle read it,
+    /// the batch is tight, and every application of the session before
+    /// it was made as its handles read and tight: only then is a key
+    /// that a handle does not find in its Merk a key with no node.
+    pub made: &'a dyn Fn(Subtree, &[u8]) -> bool,
+    /// Whether the nodes of each Merk of the batch are one change set of
+    /// one handle, as that handle's Merk made it. A batch that is not,
+    /// or that is applied by key, can leave a record under a key that
+    /// the tree of its Merk does not reach.
+    pub tight: bool,
+}
+
+/// The value of a node as the handle held it that staged a put which
+/// keeps it.
+#[derive(Debug, Clone, Copy)]
+pub struct Kept<'a> {
+    /// The value's bytes.
+    pub bytes: &'a [u8],
+    /// The version the handle read the value at, where that is not the
+    /// version of its stamp.
+    pub read: Option<u64>,
+    /// The stamp the handle was opened under, where the batch tells none
+    /// for all its handles: two of them saw different ones.
+    pub stamp: Option<(u64, u64)>,
+}
+
+impl std::fmt::Debug for Staged<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Staged")
+            .field("stamp", &self.stamp)
+            .finish_non_exhaustive()
+    }
+}
+
+fn no_value(_: Subtree, _: &[u8]) -> Option<Kept<'static>> {
+    None
+}
+
+const fn not_made(_: Subtree, _: &[u8]) -> bool {
+    false
+}
+
+impl Staged<'static> {
+    /// A batch of which nothing is told: it is applied by key.
+    pub const UNTOLD: Self = Self {
+        stamp: None,
+        kept: &no_value,
+        made: &not_made,
+        tight: false,
+    };
+
+    /// A batch whose handles all saw `stamp` and held no value: each of
+    /// its Merks one change set of one handle.
+    pub const fn at(stamp: (u64, u64)) -> Self {
+        Self {
+            stamp: Some(stamp),
+            kept: &no_value,
+            made: &not_made,
+            tight: true,
+        }
+    }
+}
+
+/// How a commit ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Committed {
+    /// The transaction had written nothing: no version was taken.
+    Empty,
+    /// The writes are the version with this number.
+    Published(u64),
+}
+
+/// What a write changed, for the rewind that takes it back.
+enum Undo {
+    /// What the transaction held of a node before.
+    Node(Identity, Option<Entry>),
+    /// What it noted of a key before.
+    Note(Generation, Key, Option<Option<Identity>>),
+    /// A record key that it had not written before.
+    Date(Unit, Key),
+    /// What its newest write of a record key was before.
+    Held(Unit, Key, Held),
+    /// A record key whose kept value it had not taken to be met before
+    /// (`transactions.md` CF2a).
+    Taken(Unit, Key),
+    /// What it held of a flat record before.
+    Flat((Unit, Box<[u8]>), Option<Option<Arc<[u8]>>>),
+    /// What it held of a prefix before.
+    Stands(Subtree, Option<OwnUnder>),
+    /// A name that it had not left before.
+    Gone(Name),
+    /// One of what it took out as a whole, by its number.
+    Took(u64),
+    /// What it held as the root of a Merk before.
+    Root(Generation, Option<Option<Key>>),
+    /// A subtree that it found not entered under a node. It is kept
+    /// outside the entry, which stays as small as the others make it.
+    Look(Box<Look>),
+    /// A subtree that an enter if absent of it had not found before.
+    Found(Subtree),
+    /// It kept under the second Merk what it kept under the first.
+    Renoted(Generation, Generation),
+    /// What it had stated anew of a subtree before.
+    Anew(Subtree, Option<(Small, Option<u8>)>),
+    /// A Merk that it had not taken to hold a record which its tree
+    /// does not reach before.
+    Unreached(Generation),
+}
+
+/// How a transaction reads and writes the nodes under a prefix
+/// (`super::stands`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Under {
+    /// The generation that its own changed nodes there are kept under:
+    /// that of the Merk it entered there itself, else that of the
+    /// committed one.
+    pub(super) own: Generation,
+    /// The generation of the Merk that is committed there, where one
+    /// stands for the transaction.
+    pub(super) committed: Option<Generation>,
+    /// The prefix under which the pages have the nodes of that Merk,
+    /// where they have them.
+    pub(super) pages: Option<Subtree>,
+    /// Whether the Merk is the first that its prefix has had
+    /// (`Standing::first`), and the only one that stands there for the
+    /// transaction: a place that was kept for a key under the prefix
+    /// names a node of it.
+    pub(super) first: bool,
+}
+
+/// What a read of a node begins with.
+pub(super) struct Reading {
+    /// The version the read is made at.
+    pub(super) version: u64,
+    /// For a transaction that a commit has met, its own newest write of
+    /// the key: the identity of its node, or `Some(None)` where it
+    /// removed the key.
+    pub(super) wrote: Option<Option<Identity>>,
+    /// Whether a subtree is entered under the prefix for the
+    /// transaction.
+    pub(super) entered: bool,
+    /// The prefix under which the pages have the nodes of the Merk that
+    /// stands there, where they have them.
+    pub(super) pages: Option<Subtree>,
+    /// Whether a place that a caller kept names a node of the Merk that
+    /// stands: no Merk was left, as this transaction has them, or the
+    /// Merk is the first that its prefix has had.
+    pub(super) places: bool,
+    /// Whether the pages are to be asked what they hold of the subtree
+    /// that the host is in, before the record of the host is read: the
+    /// transaction or its view holds something of the subtrees.
+    pub(super) asks_host: bool,
+    /// Whether a commit has met the transaction and a move of it
+    /// decides what is under the prefix: the read is refused.
+    pub(super) moved: bool,
+}
+
+/// What a transaction holds.
+#[derive(Default)]
+pub(super) struct State {
+    /// The view of the transaction's last operation.
+    view: Arc<View>,
+    /// The version through which the commits outside the transaction
+    /// were compared with what it wrote: by the commits themselves as
+    /// they were published, or by an operation of the transaction that
+    /// came before such a comparison.
+    through: u64,
+    /// What the count was when the transaction last ended: a batch
+    /// whose handles were opened before that names reads that cannot be
+    /// dated.
+    since: u64,
+    own: Part,
+    flat: FlatPart,
+    /// What the transaction entered, took out and left itself.
+    subtrees: Own,
+    /// What it took out as a whole, each a write of every key under it
+    /// (`transactions.md` CF5).
+    took: Vec<Took>,
+    /// The subtrees that a batch of the transaction found not entered
+    /// under a node, each with the subtree and the key of that node: a
+    /// drop if entered that took nothing, and a statement that the
+    /// subtree is not under the node. The commit is refused where one is
+    /// entered under its node then (`transactions.md` CV9a).
+    looks: Vec<Look>,
+    /// The subtrees that an enter if absent of the transaction found
+    /// committed as it states them, each with the Merk it found. Such
+    /// an enter is a statement of the transaction all the same: once a
+    /// commit beside it has taken the subtree out, the transaction has
+    /// the subtree entered itself, as the enter states it
+    /// ([`Txn::lay_found`]), and its commit holds the enter against what
+    /// is committed under the prefix then (`transactions.md` CV9a).
+    found: Vec<(Subtree, Arc<Standing>)>,
+    /// Whether the subtrees of a batch are being applied: each change
+    /// says what it was, so that a batch that is refused after them
+    /// leaves nothing of them.
+    applying: bool,
+    /// The record keys the transaction wrote, with their dates and its
+    /// newest write of each.
+    keys: Keys,
+    /// The records that reads of this transaction found in the pages, by
+    /// the identity of each node. The pages do not change while the
+    /// session lives, so each stands for the page's until the transaction
+    /// ends, and the application of a write asks it where it would read
+    /// the page.
+    seen: IdMap<Arc<Record>>,
+    /// How many marks its record keys have that fail its commit: of a
+    /// commit outside the transaction that met a key, and of a kept
+    /// value that is taken to be met.
+    met: usize,
+    /// Where a node was last found by its key.
+    places: HashMap<(Subtree, Key), NodeHandle>,
+    /// What each write under a mark changed, the newest last. Empty
+    /// while no mark is open.
+    undo: Vec<Undo>,
+    /// The savepoints, each the length the undo list had when it was
+    /// set (`transactions.md` WT8).
+    savepoints: Vec<usize>,
+    /// The open undo scopes, each such a length too (WT8a). Every one
+    /// is newer than every savepoint.
+    undo_scopes: Vec<usize>,
+    /// Whether a savepoint was asked for inside an undo scope.
+    poisoned: bool,
+    /// A count that every applied write and every rewind raises, and
+    /// nothing lowers.
+    count: u64,
+    /// How many entries `took` has had.
+    taken: u64,
+    /// What the session says of the Merk that the pages have under a
+    /// prefix, as far as this transaction asked: its generation, and
+    /// whether the pages hold a subtree there, once that was asked.
+    /// Both are the session's for good, so a read and a write under a
+    /// prefix that was asked before take no lock of the session and
+    /// hash nothing.
+    known: RefCell<BTreeMap<Subtree, (Generation, Option<bool>)>>,
+    /// The same of the prefix that was asked last.
+    last: Cell<Option<(Subtree, Generation, Option<bool>)>>,
+    /// How the transaction reads and writes under each prefix that it
+    /// resolved since what it holds of the subtrees, or its view, last
+    /// changed ([`Self::under`]): the answer holds until one of them
+    /// changes again.
+    resolved: RefCell<BTreeMap<Subtree, Option<Under>>>,
+    /// The same of the prefix that was resolved last.
+    resolved_last: Cell<Option<(Subtree, Option<Under>)>>,
+    /// The Merks, by the generations the transaction writes them
+    /// under, that may hold a record which their tree does not reach:
+    /// the transaction applied a batch to each by key, or one that was
+    /// not tight.
+    unreached: BTreeSet<Generation>,
+    /// The nodes that the transaction holds an entry of, each with the
+    /// generation of the Merk it was written into, in the order of
+    /// their first writes: what its commit states, Merk by Merk
+    /// (`super::group`).
+    laid: Vec<(Generation, Identity)>,
+    /// The write scopes of the transaction: which are open, and what
+    /// each claims (`transactions.md` section 9).
+    scopes: Scopes,
+    /// What the writes of each open write scope changed, the newest
+    /// last: an undo list of its own, which stands in `undo` for each
+    /// call that is made through the scope.
+    scoped: Vec<(ScopeId, Vec<Undo>)>,
+    /// The write scope that the call which holds the state is made
+    /// through.
+    within: Option<ScopeId>,
+}
+
+impl State {
+    /// A transaction that has written nothing and reads `view`, with the
+    /// count `count`.
+    fn fresh(view: Arc<View>, count: u64) -> Self {
+        Self {
+            through: view.version,
+            since: count,
+            count,
+            view,
+            ..Self::default()
+        }
+    }
+
+    /// Takes in what the commit `version` wrote, as that commit is
+    /// published: the keys of it that the transaction first wrote before
+    /// are met (`transactions.md` CF2, CF3), and so is what either took
+    /// out as a whole where the other wrote under it (CF5). A commit that
+    /// an operation of the transaction compared already, and one that
+    /// is not the next, is left to that operation.
+    pub(super) fn meet(&mut self, session: &Session, version: u64, theirs: &Wrote) {
+        if version == self.through + 1 {
+            if !planted(Fault::CommitsNotCompared) {
+                self.met += self.compare(session, version, theirs);
+            }
+            self.through = version;
+        }
+    }
+
+    /// Compares what the commit `version` wrote with what the
+    /// transaction wrote, and gives back how many marks that makes: a
+    /// key of both (CF2), and what either took out as a whole against
+    /// what the other wrote under it (CF5).
+    fn compare(&mut self, session: &Session, version: u64, theirs: &Wrote) -> usize {
+        let mut met = set::meet(&mut self.keys, version, &theirs.keys);
+        if !theirs.took.is_empty() {
+            // What they took out meets every entry that the transaction
+            // made before under one of those prefixes, and under a
+            // subtree that it found below one of those Merks at its
+            // last look at the committed state.
+            let written: BTreeSet<Subtree> = self.keys.keys().map(|unit| unit.subtree).collect();
+            for subtree in written {
+                let above = self.above(session, subtree);
+                for column in Column::ALL {
+                    let data = column == Column::Data;
+                    if !(theirs.took.iter()).any(|took| took.covers(&subtree, data, &above)) {
+                        continue;
+                    }
+                    let dated = self.keys.get_mut(&Unit::new(column, subtree));
+                    for dated in dated.into_iter().flat_map(BTreeMap::values_mut) {
+                        if !dated.met && dated.first < version {
+                            dated.met = true;
+                            met += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // A range of flat records that they removed meets every entry
+        // that the transaction made before under a key in it.
+        for (unit, start, end) in theirs.took.iter().filter_map(|took| took.range.as_ref()) {
+            let Some(dated) = self.keys.get_mut(unit) else {
+                continue;
+            };
+            let from = Key::new(start);
+            let in_range = dated
+                .range_mut(from..)
+                .take_while(|(key, _)| end.as_deref().is_none_or(|end| key.as_slice() < end));
+            for (_, dated) in in_range {
+                if !dated.met && dated.first < version {
+                    dated.met = true;
+                    met += 1;
+                }
+            }
+        }
+        // What the transaction took out is a write of every key under
+        // it: a commit that wrote one of them, or took out a subtree
+        // among them, meets it.
+        for mine in &mut self.took {
+            if mine.met || mine.first >= version {
+                continue;
+            }
+            // A range of flat records that it removed, against a key in
+            // it that they wrote.
+            let in_range = mine.range.as_ref().is_some_and(|(unit, start, end)| {
+                theirs.keys.get(unit).is_some_and(|keys| {
+                    let mut from = keys.range(Key::new(start)..);
+                    let first = from.next();
+                    first.is_some_and(|(key, _)| {
+                        end.as_deref().is_none_or(|end| key.as_slice() < end)
+                    })
+                })
+            });
+            if in_range {
+                mine.met = true;
+                met += 1;
+                continue;
+            }
+            let wrote = theirs.under.iter().any(|under| {
+                (under.data && mine.covers(&under.subtree, true, &under.above))
+                    || (under.other && mine.covers(&under.subtree, false, &under.above))
+            });
+            let took = theirs.took.iter().any(|took| mine.meets(took));
+            if wrote || took {
+                mine.met = true;
+                met += 1;
+            }
+        }
+        met
+    }
+
+    /// The names of the Merks that the transaction found `subtree`
+    /// below at its last look at the committed state: what a commit
+    /// that takes one of them out meets the transaction's entries under
+    /// the subtree by (CF5). A subtree that the transaction entered if
+    /// it was absent is held to the names its enter recorded, which are
+    /// those of the Merk its stated host is in and of the Merks above
+    /// that; one that it entered as new records none.
+    fn above(&self, session: &Session, subtree: Subtree) -> Box<[Name]> {
+        let held = self.subtrees.stands.get(&subtree);
+        match held.and_then(|held| held.merk.as_ref()) {
+            Some(own) if own.if_absent => own.above.clone(),
+            Some(_) => Box::default(),
+            None => self.committed_above(session, subtree),
+        }
+    }
+
+    /// The names that what is committed under `subtree` is below, as
+    /// the transaction last saw it.
+    fn committed_above(&self, session: &Session, subtree: Subtree) -> Box<[Name]> {
+        let committed = match self.view.subtrees.stands.get(subtree.as_bytes()) {
+            Some(entry) => entry.clone(),
+            None => session.cached(subtree).flatten(),
+        };
+        committed.map_or_else(Box::default, |entry| entry.above.clone())
+    }
+
+    /// The names that the Merk which the transaction writes into under
+    /// `subtree` is below: what a commit of the transaction says of
+    /// each subtree it wrote a key under.
+    fn lineage(&self, session: &Session, subtree: Subtree) -> Box<[Name]> {
+        let held = self.subtrees.stands.get(&subtree);
+        match held.and_then(|held| held.merk.as_ref()) {
+            Some(own) => own.above.clone(),
+            None => self.committed_above(session, subtree),
+        }
+    }
+
+    /// The generation that the session gives the Merk of the pages
+    /// under `subtree`.
+    fn generation(&self, session: &Session, subtree: Subtree) -> Result<Generation, WriterError> {
+        if let Some((last, generation, _)) = self.last.get()
+            && last == subtree
+        {
+            return Ok(generation);
+        }
+        let mut known = self.known.borrow_mut();
+        let held = match known.get(&subtree) {
+            Some(held) => *held,
+            None => {
+                let held = (session.generation(subtree)?, None);
+                known.insert(subtree, held);
+                held
+            }
+        };
+        self.last.set(Some((subtree, held.0, held.1)));
+        Ok(held.0)
+    }
+
+    /// The generation that the session gives the Merk of the pages
+    /// under `subtree`, and whether the pages hold a subtree there:
+    /// asked through `read` once in a session.
+    fn in_pages(
+        &self,
+        session: &Session,
+        subtree: Subtree,
+        read: impl FnOnce() -> Result<Option<PagesEntry>, WriterError>,
+    ) -> Result<(Generation, bool), WriterError> {
+        if let Some((last, generation, Some(entered))) = self.last.get()
+            && last == subtree
+        {
+            return Ok((generation, entered));
+        }
+        let mut known = self.known.borrow_mut();
+        if let Some((generation, Some(entered))) = known.get(&subtree).copied() {
+            self.last.set(Some((subtree, generation, Some(entered))));
+            return Ok((generation, entered));
+        }
+        let pages = session.of_pages(subtree, read)?;
+        let generation = match &pages {
+            Some(pages) => pages.generation,
+            None => session.generation(subtree)?,
+        };
+        let entered = pages.is_some();
+        known.insert(subtree, (generation, Some(entered)));
+        self.last.set(Some((subtree, generation, Some(entered))));
+        Ok((generation, entered))
+    }
+
+    /// Whether the transaction and its view hold nothing of the
+    /// subtrees: every prefix then has the Merk that the pages have
+    /// there, and nothing is asked.
+    fn quiet(&self) -> bool {
+        self.subtrees.is_empty() && self.view.subtrees.is_empty()
+    }
+
+    /// Whether `entry` stands for the transaction: neither its name nor
+    /// a name it is below was left, by the transaction itself or, for a
+    /// Merk that is `committed`, by a commit of its view.
+    ///
+    /// A committed Merk stands no more for it either where it is below
+    /// what is committed now under a prefix that the transaction
+    /// dropped: a commit outside may have made the subtree there again
+    /// since, and the transaction's drop is of every record under the
+    /// prefix and below it, whoever wrote it (`transactions.md` CV9,
+    /// RD3).
+    fn stands(&self, entry: &Standing, committed: bool) -> bool {
+        let theirs = match committed {
+            true => Some(&self.view.subtrees.gone).filter(|gone| !gone.is_empty()),
+            false => None,
+        };
+        if self.subtrees.gone.is_empty() && theirs.is_none() {
+            return true;
+        }
+        let left = |name: &Name| {
+            self.subtrees.gone.contains(name)
+                || theirs.is_some_and(|gone| gone.get(&name.bytes()).is_some())
+        };
+        if left(&entry.name) || entry.above.iter().any(left) {
+            return false;
+        }
+        if !committed || entry.above.is_empty() {
+            return true;
+        }
+        // The names of what is committed now under the prefixes that
+        // the transaction dropped, where a commit entered it since the
+        // drop: its own drop left the name of what stood then.
+        let dropped = self.subtrees.stands.iter().filter(|(_, held)| held.taken);
+        let mut since = dropped.filter_map(|(subtree, _)| {
+            let committed = self.view.subtrees.stands.get(subtree.as_bytes())?;
+            committed.as_ref().map(|committed| committed.name)
+        });
+        !since.any(|name| entry.above.contains(&name))
+    }
+
+    /// Whether a subtree is committed under `subtree` in the view of
+    /// the transaction, whatever the transaction did under the prefix
+    /// itself.
+    fn committed_stands(&self, session: &Session, subtree: Subtree) -> bool {
+        self.committed_under(session, subtree).is_some()
+    }
+
+    /// The subtree that is committed under `subtree` in the view of
+    /// the transaction, whatever the transaction did under the prefix
+    /// itself.
+    fn committed_under(&self, session: &Session, subtree: Subtree) -> Option<Arc<Standing>> {
+        let committed = match self.view.subtrees.stands.get(subtree.as_bytes()) {
+            Some(entry) => entry.clone(),
+            None => session.cached(subtree).flatten(),
+        };
+        committed.filter(|entry| {
+            let gone = &self.view.subtrees.gone;
+            let left = |name: &Name| gone.get(&name.bytes()).is_some();
+            !left(&entry.name) && !entry.above.iter().any(left)
+        })
+    }
+
+    /// What stands under `subtree` for the transaction
+    /// (`super::stands`): the Merk it entered there itself, and the one
+    /// that is committed there. What the pages hold of the subtree was
+    /// asked before, by the read or the write that this is for.
+    fn stood(&self, session: &Session, subtree: Subtree) -> Result<Stood, WriterError> {
+        let held = self.subtrees.stands.get(&subtree);
+        let own = held.and_then(|held| held.merk.as_ref());
+        // What a clear left of a subtree that the transaction did not
+        // enter itself is that subtree with no node: it stands while a
+        // subtree is committed under the prefix, and has the host, the
+        // tree type and the Merks above of the one that is committed
+        // there now, which a commit may have made again since.
+        let own = own.filter(|entry| self.stands(entry, false));
+        let own = match own {
+            Some(own) if own.cleared => self.committed_under(session, subtree).map(|now| {
+                let same = now.host == own.host
+                    && now.tree_type == own.tree_type
+                    && now.above == own.above;
+                match same {
+                    true => Arc::clone(own),
+                    false => Arc::new(Standing {
+                        host: now.host.clone(),
+                        tree_type: now.tree_type.clone(),
+                        above: now.above.clone(),
+                        ..Standing::clone(own)
+                    }),
+                }
+            }),
+            own => own.cloned(),
+        };
+        let of_pages = || {
+            let asked = session.cached(subtree);
+            asked.ok_or_else(|| {
+                WriterError::Base("what the pages hold of a subtree was not asked".to_owned())
+            })
+        };
+        let committed = match self.view.subtrees.stands.get(subtree.as_bytes()) {
+            Some(entry) => entry.clone(),
+            None => of_pages()?,
+        };
+        // What the transaction took out itself is not there for it,
+        // whatever is committed under the prefix.
+        let taken = held.is_some_and(|held| held.taken);
+        let committed = committed.filter(|entry| !taken && self.stands(entry, true));
+        // What the transaction stated anew of the subtree is said of
+        // whatever stands under the prefix.
+        let (own, committed) = match self.subtrees.anew.get(&subtree) {
+            Some((tree_type, position)) => {
+                let anew = |merk: Arc<Standing>| {
+                    let host = merk.host.clone().map(|host| HostName {
+                        position: position.unwrap_or(host.position),
+                        ..host
+                    });
+                    Arc::new(Standing {
+                        tree_type: tree_type.clone(),
+                        host,
+                        ..Standing::clone(&merk)
+                    })
+                };
+                (own.map(anew), committed.map(anew))
+            }
+            None => (own, committed),
+        };
+        if planted(Fault::EntryWhateverItsGeneration)
+            && let Some(pages) = of_pages()?
+        {
+            let committed = match committed {
+                Some(made) if made.pages.is_none() => Arc::new(Standing {
+                    pages: Some(subtree),
+                    ..Standing::clone(&made)
+                }),
+                Some(committed) => committed,
+                None => pages,
+            };
+            return Ok(Stood {
+                own,
+                committed: Some(committed),
+            });
+        }
+        Ok(Stood { own, committed })
+    }
+
+    /// How the transaction reads and writes the nodes under `subtree`,
+    /// or `None` where nothing is entered there. Nothing is asked while
+    /// the transaction and its view hold nothing of the subtrees.
+    fn under(&self, session: &Session, subtree: Subtree) -> Result<Option<Under>, WriterError> {
+        if self.quiet() {
+            let generation = self.generation(session, subtree)?;
+            return Ok(Some(Under {
+                own: generation,
+                committed: Some(generation),
+                pages: Some(subtree),
+                first: true,
+            }));
+        }
+        if let Some(under) = self.resolved(subtree) {
+            return Ok(under);
+        }
+        let stood = self.stood(session, subtree)?;
+        // A Merk of its own that the transaction moved here is a
+        // committed Merk under the generation and the pages' prefix
+        // that it brought along; one that it made has neither.
+        let committed = stood.committed.as_ref();
+        let first = match (&stood.own, committed) {
+            (Some(own), None) => own.first,
+            (None, Some(committed)) => committed.first,
+            (Some(_), Some(_)) | (None, None) => false,
+        };
+        let under = stood.merk().map(|merk| Under {
+            own: merk.generation,
+            committed: Some(committed.map_or(merk.generation, |committed| committed.generation)),
+            pages: match committed {
+                Some(committed) => committed.pages,
+                None => merk.pages,
+            },
+            first,
+        });
+        self.resolved.borrow_mut().insert(subtree, under);
+        self.resolved_last.set(Some((subtree, under)));
+        Ok(under)
+    }
+
+    /// How the transaction reads and writes under `subtree`, where it
+    /// resolved that since its subtrees and its view last changed.
+    fn resolved(&self, subtree: Subtree) -> Option<Option<Under>> {
+        if let Some((last, under)) = self.resolved_last.get()
+            && last == subtree
+        {
+            return Some(under);
+        }
+        let under = *self.resolved.borrow().get(&subtree)?;
+        self.resolved_last.set(Some((subtree, under)));
+        Some(under)
+    }
+
+    /// Lets go of what was resolved: what the transaction holds of the
+    /// subtrees, or its view, changes.
+    fn forget_resolved(&mut self) {
+        self.resolved.get_mut().clear();
+        self.resolved_last.set(None);
+    }
+
+    /// Whether no subtree was ever entered under `subtree`: the pages
+    /// hold none, no commit of the view left anything there, and the
+    /// transaction holds nothing of the prefix. The pages were asked.
+    fn never_entered(&self, session: &Session, subtree: Subtree) -> bool {
+        session.cached(subtree).is_some_and(|pages| pages.is_none())
+            && self.view.subtrees.stands.get(subtree.as_bytes()).is_none()
+            && !self.subtrees.stands.contains_key(&subtree)
+    }
+
+    /// Whether the transaction holds a move.
+    fn holds_a_move(&self) -> bool {
+        self.took.iter().any(|took| took.moved)
+    }
+
+    /// Whether a move of the transaction decides what is under
+    /// `subtree` (`transactions.md` MV7): a move names it, on either
+    /// side; the committed state has it below a Merk that a move took;
+    /// or the transaction entered it under a host in a subtree that a
+    /// move names.
+    fn decided_by_a_move(&self, session: &Session, subtree: Subtree) -> bool {
+        let mut moves = self.took.iter().filter(|took| took.moved).peekable();
+        if moves.peek().is_none() {
+            return false;
+        }
+        let above = self.committed_above(session, subtree);
+        let held = self.subtrees.stands.get(&subtree);
+        let host = held.and_then(|held| held.merk.as_ref());
+        let host = host.and_then(|merk| merk.host.as_ref());
+        moves.any(|took| {
+            took.prefixes.contains(&subtree)
+                || above.iter().any(|name| took.names.contains(name))
+                || host.is_some_and(|host| took.prefixes.contains(&host.subtree))
+        })
+    }
+
+    /// Every subtree that stands for the transaction below the Merk
+    /// `name`, at any depth, with the Merk it has there. `of_pages` are
+    /// the subtrees that the pages have below that Merk, as the session
+    /// has them.
+    fn all_below(
+        &self,
+        session: &Session,
+        name: Name,
+        of_pages: Vec<(Subtree, Arc<Standing>)>,
+    ) -> Vec<(Subtree, Arc<Standing>, bool)> {
+        let mut found: BTreeMap<Subtree, (Arc<Standing>, bool)> = BTreeMap::new();
+        // What the pages have, where no commit of the view left
+        // something else under the prefix.
+        for (subtree, merk) in of_pages {
+            if self.view.subtrees.stands.get(subtree.as_bytes()).is_none() {
+                found.insert(subtree, (merk, true));
+            }
+        }
+        let committed = self
+            .view
+            .subtrees
+            .stands
+            .range(std::ops::Bound::Unbounded, false);
+        for (prefix, merk) in committed {
+            let (Ok(prefix), Some(merk)) = (<[u8; 32]>::try_from(prefix), merk) else {
+                continue;
+            };
+            found.insert(Subtree::new(prefix), (Arc::clone(merk), true));
+        }
+        // What the transaction did under a prefix itself stands before
+        // what is committed there.
+        for (subtree, held) in &self.subtrees.stands {
+            if held.taken {
+                found.remove(subtree);
+            }
+            if let Some(merk) = &held.merk {
+                found.insert(*subtree, (Arc::clone(merk), false));
+            }
+        }
+        let below = found.into_iter().filter(|(subtree, (merk, committed))| {
+            let stands = self.stands(merk, *committed)
+                && (!merk.cleared || self.committed_stands(session, *subtree));
+            stands && merk.above.contains(&name)
+        });
+        below
+            .map(|(subtree, (merk, committed))| (subtree, merk, committed))
+            .collect()
+    }
+
+    /// The Merk under `subtree` as the record of its host states it:
+    /// its generation, its tree type where an entry entered it, and
+    /// whether the pages have its nodes. Where the transaction entered
+    /// a Merk under the prefix and a commit has entered one since, it
+    /// is the committed one, which the transaction's commit writes
+    /// into. `None` where nothing is entered there.
+    fn hosted(
+        &self,
+        session: &Session,
+        subtree: Subtree,
+    ) -> Result<Option<(Generation, Option<Small>, bool)>, WriterError> {
+        if self.quiet() {
+            return Ok(Some((session.generation(subtree)?, None, true)));
+        }
+        let stood = self.stood(session, subtree)?;
+        let merk = stood.committed.as_ref().or(stood.own.as_ref());
+        Ok(merk.map(|merk| {
+            let tree_type = merk.pages.is_none().then(|| merk.tree_type.clone());
+            (merk.generation, tree_type, merk.pages.is_some())
+        }))
+    }
+
+    /// The key of the root of the Merk `merk`, which was entered with
+    /// the root `entered`: what the transaction stated last, else what
+    /// a commit of its view did where the Merk is a committed one, else
+    /// what it was entered with.
+    fn root_of(&self, merk: &Standing, committed: bool) -> Option<Key> {
+        if let Some(own) = self.subtrees.roots.get(&merk.generation) {
+            return own.clone();
+        }
+        let theirs = match committed && !self.view.subtrees.roots.is_empty() {
+            true => (self.view.subtrees.roots).get(&merk.generation.get().to_be_bytes()),
+            false => None,
+        };
+        theirs.map_or_else(|| merk.root.clone(), Clone::clone)
+    }
+
+    /// Holds `root` as the key of the root of the Merk `merk`.
+    fn set_root(&mut self, merk: Generation, root: Option<Key>) {
+        let before = self.subtrees.roots.insert(merk, root);
+        if self.marked() {
+            self.undo.push(Undo::Root(merk, before));
+        }
+    }
+
+    /// States the subtree under `subtree` anew, as `anew` says, or with
+    /// `None` takes back what the transaction stated anew of it.
+    fn state_anew(&mut self, subtree: Subtree, anew: Option<(Small, Option<u8>)>) {
+        self.forget_resolved();
+        let before = match anew {
+            Some(anew) => self.subtrees.anew.insert(subtree, anew),
+            None => self.subtrees.anew.remove(&subtree),
+        };
+        if self.marked() {
+            self.undo.push(Undo::Anew(subtree, before));
+        }
+    }
+
+    /// Keeps under the Merk `to` everything that the transaction keeps
+    /// under the Merk `from`: its changed nodes in the order of their
+    /// keys, and the root it stated.
+    fn renote(&mut self, from: Generation, to: Generation) {
+        self.forget_resolved();
+        if self.unreached.contains(&from) {
+            self.reach_no_more(to);
+        }
+        self.own.renote(from, to);
+        for (merk, _) in &mut self.laid {
+            if *merk == from {
+                *merk = to;
+            }
+        }
+        if let Some(root) = self.subtrees.roots.remove(&from) {
+            self.subtrees.roots.insert(to, root);
+        }
+        if self.marked() {
+            self.undo.push(Undo::Renoted(from, to));
+        }
+    }
+
+    /// Holds `merk` as the Merk that the transaction has under
+    /// `subtree`, or with `None` that it has none there. `takes` says
+    /// that the transaction took out what was under the prefix: it
+    /// dropped the subtree, or cleared its Merk. What it took out under
+    /// a prefix stays taken for it, whatever it enters there afterwards.
+    /// `first` is the enter that this is, where it is one of a subtree
+    /// under a prefix that has none committed: it is kept where it is
+    /// the first thing the transaction states of the prefix.
+    fn stand(
+        &mut self,
+        subtree: Subtree,
+        merk: Option<Arc<Standing>>,
+        takes: bool,
+        first: Option<First>,
+    ) {
+        self.forget_resolved();
+        let first = first.map(Arc::new);
+        let before = self.subtrees.stands.get(&subtree).cloned();
+        let held = OwnUnder {
+            merk,
+            taken: takes || before.as_ref().is_some_and(|before| before.taken),
+            first: match &before {
+                Some(before) => before.first.clone(),
+                None => first,
+            },
+        };
+        self.subtrees.stands.insert(subtree, held);
+        if self.marked() {
+            self.undo.push(Undo::Stands(subtree, before));
+        }
+    }
+
+    /// Leaves the name `name`: the Merk of that name, and what is
+    /// entered below it, stands no more for the transaction.
+    fn leave(&mut self, name: Name) {
+        self.forget_resolved();
+        if self.subtrees.gone.insert(name) && self.marked() {
+            self.undo.push(Undo::Gone(name));
+        }
+    }
+
+    /// Takes out what stands under `subtree` (`transactions.md` CV9).
+    /// No record of the Merk is read or written for it.
+    ///
+    /// - A drop: the Merk leaves its name, nothing is entered under the
+    ///   prefix, and what the transaction wrote under it, and under
+    ///   every subtree that was entered below it, goes with it.
+    ///
+    /// `root` is the root of the committed Merk under the prefix, as
+    /// the drop record of the commit names it ([`Txn::committed_root`]).
+    ///
+    /// - A clear, with `clear`: the subtree stays entered, with a Merk
+    ///   that has no node and another name, and keeps its host and its
+    ///   flat records but for those of the data column. What was
+    ///   entered below the Merk before goes as with a drop. A Merk with
+    ///   no node has nothing to clear and keeps its name: what is
+    ///   entered below it stays.
+    fn take_out(
+        &mut self,
+        session: &Session,
+        subtree: Subtree,
+        stood: &Stood,
+        version: u64,
+        clear: bool,
+        root: Option<Identity>,
+    ) -> Result<(), WriterError> {
+        Counts::add(&session.counts().taken_out);
+        let mut took = Took {
+            serial: 0,
+            first: version,
+            met: false,
+            prefixes: Vec::new(),
+            cleared: Vec::new(),
+            names: Vec::new(),
+            above: Vec::new(),
+            moved: false,
+            range: None,
+            dropped: Vec::new(),
+        };
+        match clear {
+            true => took.cleared.push(subtree),
+            false => took.prefixes.push(subtree),
+        }
+        // The Merk that a clear leaves under the prefix: one with no
+        // node, whose nodes are kept under a generation of its own. It
+        // has another name where the Merk before had a node, and the
+        // name of that Merk where it had none: what is entered below a
+        // Merk with no node stays.
+        let cleared = match (clear, stood.merk()) {
+            (true, Some(merk)) => {
+                let committed = stood.own.is_none();
+                let generation = session.new_generation()?;
+                let name = match self.root_of(merk, committed) {
+                    Some(_) => Name::Made(generation.get()),
+                    None => merk.name,
+                };
+                Some(Arc::new(Standing {
+                    name,
+                    generation,
+                    pages: None,
+                    root: None,
+                    cleared: merk.cleared || committed,
+                    first: false,
+                    ..Standing::clone(merk)
+                }))
+            }
+            (true, None) | (false, _) => None,
+        };
+        let keeps_its_name = |merk: &Arc<Standing>| {
+            cleared
+                .as_ref()
+                .is_some_and(|cleared| cleared.name == merk.name)
+        };
+        // The subtrees that the transaction wrote under, and that
+        // stand for it before.
+        let written: BTreeSet<Subtree> = self.keys.keys().map(|unit| unit.subtree).collect();
+        let mut stood_before = Vec::new();
+        for under in written {
+            if !self.stood(session, under)?.is_nothing() {
+                stood_before.push(under);
+            }
+        }
+        if let Some(own) = stood.own.as_ref().filter(|own| !keeps_its_name(own)) {
+            self.leave(own.name);
+        }
+        if let Some(committed) = &stood.committed
+            && !keeps_its_name(committed)
+        {
+            self.leave(committed.name);
+            took.names.push(committed.name);
+            took.above.extend(committed.above.iter().copied());
+            let generation = committed.generation;
+            let marked = &self.view.subtrees.unreached;
+            took.dropped.push(Dropped {
+                subtree,
+                generation,
+                tree_type: committed.tree_type.first().copied().unwrap_or(0),
+                root,
+                unreached: self.unreached.contains(&generation)
+                    || marked.get(&generation.get().to_be_bytes()).is_some(),
+                hosted: committed.host.is_some(),
+                cleared: clear,
+            });
+        }
+        // The root that the transaction stated for a Merk goes with the
+        // Merk: nothing is read under its generation again.
+        for merk in [&stood.own, &stood.committed].into_iter().flatten() {
+            if let Some(before) = self.subtrees.roots.remove(&merk.generation)
+                && self.marked()
+            {
+                self.undo.push(Undo::Root(merk.generation, Some(before)));
+            }
+        }
+        self.stand(subtree, cleared, true, None);
+        // What it stated anew of the subtree is in what a clear left,
+        // and went with a drop.
+        if self.subtrees.anew.contains_key(&subtree) {
+            self.state_anew(subtree, None);
+        }
+        // What it wrote under one that stands no more went with it, and
+        // so did the nodes it wrote into a Merk that it cleared. What
+        // it wrote under a prefix where nothing stood for it before is
+        // left as it is: a commit outside took that subtree, and the
+        // transaction reads its records there by prefix and key once
+        // something is entered under the prefix again
+        // (`transactions.md` WT7b).
+        for under in stood_before {
+            if self.stood(session, under)?.is_nothing() {
+                self.forget(under, false);
+            } else if clear && under == subtree {
+                self.forget(under, true);
+            }
+        }
+        self.take_whole(took);
+        Ok(())
+    }
+
+    /// Makes every record that the transaction wrote under `subtree`
+    /// one that it removed: its Merk was taken out. With `data_alone`
+    /// those of the data column alone: its Merk was cleared.
+    fn forget(&mut self, subtree: Subtree, data_alone: bool) {
+        let marked = self.marked();
+        for column in Column::ALL {
+            if data_alone && column != Column::Data {
+                continue;
+            }
+            let unit = Unit::new(column, subtree);
+            let Some(dated) = self.keys.get_mut(&unit) else {
+                continue;
+            };
+            let mut flat = Vec::new();
+            for (key, dated) in dated.iter_mut() {
+                match dated.newest {
+                    Held::Node { .. } => {
+                        let before = std::mem::replace(&mut dated.newest, Held::Removed);
+                        if marked {
+                            self.undo.push(Undo::Held(unit, key.clone(), before));
+                        }
+                    }
+                    Held::Flat => flat.push(key.clone()),
+                    Held::Removed => {}
+                }
+            }
+            for key in flat {
+                self.put_flat(unit, &key, None);
+            }
+        }
+    }
+
+    /// The node that hosts the Merk which stands under `subtree` for
+    /// the transaction. What the pages hold of the subtree was asked
+    /// before.
+    fn host_of(
+        &self,
+        session: &Session,
+        subtree: Subtree,
+    ) -> Result<Option<HostName>, WriterError> {
+        if self.quiet() {
+            let pages = session.cached(subtree).flatten();
+            return Ok(pages.and_then(|pages| pages.host.clone()));
+        }
+        let stood = self.stood(session, subtree)?;
+        Ok(stood.merk().and_then(|merk| merk.host.clone()))
+    }
+
+    /// Notes that an enter if absent found `merk` committed under
+    /// `subtree`, as the enter states the subtree.
+    fn find(&mut self, session: &Session, subtree: Subtree, merk: &Arc<Standing>) {
+        let known = self.found.iter().any(|(found, _)| *found == subtree);
+        if known || planted(Fault::FoundEnterForgotten) {
+            return;
+        }
+        Counts::add(&session.counts().found);
+        self.found.push((subtree, Arc::clone(merk)));
+        if self.marked() {
+            self.undo.push(Undo::Found(subtree));
+        }
+    }
+
+    /// Notes that a batch found `subtree` not entered under the node
+    /// `key` of `host`. What the pages hold of the subtree was asked
+    /// before.
+    fn look(&mut self, session: &Session, subtree: Subtree, host: Subtree, key: &[u8]) {
+        // A subtree that is committed under the node, and that the
+        // transaction took before this batch, is out of the way
+        // wherever its writes are laid out in their order.
+        let committed = self.committed_under(session, subtree);
+        let taken = committed.filter(|committed| {
+            let under = committed.host.as_ref();
+            let hangs = under.is_some_and(|under| under.subtree == host && *under.key == *key);
+            hangs && !self.stands(committed, true)
+        });
+        let found = Look {
+            subtree,
+            host,
+            key: Key::new(key),
+            over: taken.map(|taken| taken.name),
+        };
+        if self.marked() {
+            self.undo.push(Undo::Look(Box::new(found.clone())));
+        }
+        self.looks.push(found);
+    }
+
+    /// Whether the Merk that the transaction reads and writes as
+    /// `under` may hold a record which its tree does not reach: by an
+    /// application of the transaction itself, or of a commit. While
+    /// no Merk may, nothing is looked up.
+    fn may_hold_unreached(&self, under: &Under) -> bool {
+        let merks = [Some(under.own), under.committed];
+        let theirs = &self.view.subtrees.unreached;
+        if self.unreached.is_empty() && theirs.is_empty() {
+            return false;
+        }
+        merks.into_iter().flatten().any(|merk| {
+            self.unreached.contains(&merk) || theirs.get(&merk.get().to_be_bytes()).is_some()
+        })
+    }
+
+    /// Takes the Merk `merk` to hold a record that its tree may not
+    /// reach.
+    fn reach_no_more(&mut self, merk: Generation) {
+        if self.unreached.insert(merk) && self.marked() {
+            self.undo.push(Undo::Unreached(merk));
+        }
+    }
+
+    /// Adds `took` to what the transaction took out as a whole.
+    fn take_whole(&mut self, mut took: Took) {
+        took.serial = self.taken;
+        self.taken += 1;
+        if self.marked() {
+            self.undo.push(Undo::Took(took.serial));
+        }
+        self.took.push(took);
+    }
+
+    /// Puts the undo list of the open write scope `id` where the list
+    /// in `undo` is, and that one in its place.
+    fn swap_undo(&mut self, id: ScopeId) {
+        let Self { scoped, undo, .. } = self;
+        if let Some((_, list)) = scoped.iter_mut().find(|(of, _)| *of == id) {
+            std::mem::swap(undo, list);
+        }
+    }
+
+    /// Takes the kept value of `key` in `unit`, which the transaction
+    /// wrote, to be met (CF2a).
+    fn take(&mut self, unit: Unit, key: &Key) {
+        let keys = self.keys.get_mut(&unit);
+        let Some(dated) = keys.and_then(|keys| keys.get_mut(key.as_slice())) else {
+            return;
+        };
+        if !dated.taken {
+            dated.taken = true;
+            self.met += 1;
+            if self.marked() {
+                self.undo.push(Undo::Taken(unit, key.clone()));
+            }
+        }
+    }
+
+    /// Whether a mark is open: a write then says what it changed. A
+    /// write through a write scope always does, into the scope's own
+    /// list.
+    fn marked(&self) -> bool {
+        self.applying
+            || self.within.is_some()
+            || !self.savepoints.is_empty()
+            || !self.undo_scopes.is_empty()
+    }
+
+    fn put(&mut self, merk: Generation, identity: Identity, entry: Entry) {
+        let before = self.own.put(identity, entry);
+        if before.is_none() {
+            self.laid.push((merk, identity));
+        }
+        if self.marked() {
+            self.undo.push(Undo::Node(identity, before));
+        }
+    }
+
+    /// Puts back what the transaction held of the node `identity`
+    /// before a write that is taken back.
+    fn put_back(&mut self, identity: Identity, before: Option<Entry>) {
+        // The writes of two write scopes come in any order: each takes
+        // back its own.
+        if before.is_none()
+            && let Some(at) = self.laid.iter().rposition(|(_, laid)| *laid == identity)
+        {
+            self.laid.remove(at);
+        }
+        self.own.put_back(identity, before);
+    }
+
+    fn note(&mut self, merk: Generation, key: &[u8], identity: Option<Identity>) {
+        let before = self.own.note(merk, key, identity);
+        if self.marked() {
+            self.undo.push(Undo::Note(merk, Key::new(key), before));
+        }
+    }
+
+    /// Notes that the transaction wrote each of `keys` in an operation
+    /// that read the version `version`, each with the write that is its
+    /// newest of the key from here on. The keys of one unit come
+    /// together, so a unit is looked for once.
+    fn date(&mut self, keys: &[(Unit, Key, Held, bool)], version: u64) {
+        let marked = self.marked();
+        let mut at = 0;
+        while at < keys.len() {
+            let unit = keys[at].0;
+            let same = |(other, ..): &&(Unit, Key, Held, bool)| *other == unit;
+            let run = keys[at..].iter().take_while(same).count();
+            let dated = self.keys.entry(unit).or_default();
+            for (_, key, newest, as_before) in &keys[at..at + run] {
+                match dated.entry(key.clone()) {
+                    btree_map::Entry::Vacant(vacant) => {
+                        vacant.insert(Dated {
+                            first: version,
+                            met: false,
+                            taken: false,
+                            newest: *newest,
+                        });
+                        if marked {
+                            self.undo.push(Undo::Date(unit, key.clone()));
+                        }
+                    }
+                    // A key that was written before keeps its first
+                    // date (`transactions.md` WT5).
+                    btree_map::Entry::Occupied(mut held) => {
+                        let mut newest = *newest;
+                        // A value that is kept is the transaction's own
+                        // where the write before stated it.
+                        if let (true, Held::Node { stated, .. }) = (*as_before, &mut newest) {
+                            let before = held.get().newest;
+                            *stated = matches!(before, Held::Node { stated: true, .. });
+                        }
+                        let newest = &newest;
+                        let before = std::mem::replace(&mut held.get_mut().newest, *newest);
+                        if marked && before != *newest {
+                            self.undo.push(Undo::Held(unit, key.clone(), before));
+                        }
+                    }
+                }
+            }
+            at += run;
+        }
+    }
+
+    /// The transaction's newest write of `key` in `unit`, if it wrote
+    /// the key.
+    fn newest(&self, unit: Unit, key: &[u8]) -> Option<Held> {
+        Some(self.keys.get(&unit)?.get(key)?.newest)
+    }
+
+    fn put_flat(&mut self, unit: Unit, key: &[u8], value: Option<Arc<[u8]>>) {
+        let at = (unit, Box::<[u8]>::from(key));
+        let before = self.flat.insert(at.clone(), value);
+        if self.marked() {
+            self.undo.push(Undo::Flat(at, before));
+        }
+    }
+
+    /// Takes back every write since the undo list had the length `to`
+    /// ([`Self::unwind`]), as the rewind of a mark does: the stamp
+    /// changes, and no place holds.
+    fn rewind(&mut self, to: usize) {
+        self.unwind(to, true);
+        if !planted(Fault::RewindKeepsStamp) {
+            self.count += 1;
+        }
+        self.places.clear();
+    }
+
+    /// Takes back every write since the undo list had the length `to`:
+    /// the newest first, each node, note, date, flat record and subtree
+    /// as it was. `of_a_mark` says that a mark is rewound, and not a
+    /// batch that was refused after its subtrees were applied.
+    fn unwind(&mut self, to: usize, of_a_mark: bool) {
+        if self.undo.len() > to {
+            self.forget_resolved();
+        }
+        let planted = |fault| of_a_mark && planted(fault);
+        while self.undo.len() > to {
+            match self.undo.pop() {
+                Some(Undo::Node(..)) if planted(Fault::RewindKeepsNodes) => {}
+                Some(Undo::Note(..)) if planted(Fault::RewindKeepsNotes) => {}
+                Some(Undo::Date(..) | Undo::Held(..)) if planted(Fault::RewindKeepsDates) => {}
+                Some(Undo::Flat(..)) if planted(Fault::RewindKeepsFlat) => {}
+                Some(Undo::Node(identity, before)) => {
+                    let before = match before {
+                        Some(Entry::Record(mut record))
+                            if planted(Fault::RewindForgetsWhatChanged) =>
+                        {
+                            Arc::make_mut(&mut record).changed = Changed::NOTHING;
+                            Some(Entry::Record(record))
+                        }
+                        Some(Entry::Hashes(mut record))
+                            if planted(Fault::RewindForgetsWhatChanged) =>
+                        {
+                            Arc::make_mut(&mut record).changed = Changed::NOTHING;
+                            Some(Entry::Hashes(record))
+                        }
+                        before => before,
+                    };
+                    self.put_back(identity, before)
+                }
+                Some(Undo::Note(merk, key, before)) => self.own.note_back(merk, &key, before),
+                Some(Undo::Date(unit, key)) => {
+                    let keys = self.keys.get_mut(&unit);
+                    let dated = keys.and_then(|keys| keys.remove(key.as_slice()));
+                    self.met -= dated.map_or(0, |dated| dated.marks());
+                    if self.keys.get(&unit).is_some_and(BTreeMap::is_empty) {
+                        self.keys.remove(&unit);
+                    }
+                }
+                // The key was written before the mark: it keeps its
+                // date, and whether a commit met it (WT8, CF4).
+                Some(Undo::Held(unit, key, before)) => {
+                    let keys = self.keys.get_mut(&unit);
+                    if let Some(dated) = keys.and_then(|keys| keys.get_mut(key.as_slice())) {
+                        dated.newest = before;
+                    }
+                }
+                // A rollback that takes the write back forgets its mark
+                // (CF2a, CF4).
+                Some(Undo::Taken(unit, key)) => {
+                    let keys = self.keys.get_mut(&unit);
+                    if let Some(dated) = keys.and_then(|keys| keys.get_mut(key.as_slice()))
+                        && dated.taken
+                    {
+                        dated.taken = false;
+                        self.met -= 1;
+                    }
+                }
+                Some(Undo::Flat(at, before)) => {
+                    match before {
+                        Some(before) => self.flat.insert(at, before),
+                        None => self.flat.remove(&at),
+                    };
+                }
+                Some(Undo::Stands(subtree, before)) => {
+                    match before {
+                        Some(before) => self.subtrees.stands.insert(subtree, before),
+                        None => self.subtrees.stands.remove(&subtree),
+                    };
+                }
+                Some(Undo::Gone(name)) => {
+                    self.subtrees.gone.remove(&name);
+                }
+                Some(Undo::Root(merk, before)) => {
+                    match before {
+                        Some(before) => self.subtrees.roots.insert(merk, before),
+                        None => self.subtrees.roots.remove(&merk),
+                    };
+                }
+                // The writes of two write scopes come in any order:
+                // each takes back its own.
+                Some(Undo::Look(found)) => {
+                    if let Some(at) = self.looks.iter().rposition(|look| *look == *found) {
+                        self.looks.remove(at);
+                    }
+                }
+                Some(Undo::Found(subtree)) => {
+                    self.found.retain(|(found, _)| *found != subtree);
+                }
+                Some(Undo::Anew(subtree, before)) => {
+                    match before {
+                        Some(before) => self.subtrees.anew.insert(subtree, before),
+                        None => self.subtrees.anew.remove(&subtree),
+                    };
+                }
+                // The records that the tree did not reach went with
+                // the writes before this.
+                Some(Undo::Unreached(merk)) => {
+                    self.unreached.remove(&merk);
+                }
+                // Every write under the second Merk since was taken
+                // back before this: what is under it is what was under
+                // the first.
+                Some(Undo::Renoted(from, to)) => {
+                    self.own.renote(to, from);
+                    for (merk, _) in &mut self.laid {
+                        if *merk == to {
+                            *merk = from;
+                        }
+                    }
+                    if let Some(root) = self.subtrees.roots.remove(&to) {
+                        self.subtrees.roots.insert(from, root);
+                    }
+                }
+                // What was taken out goes with its mark, as an entry
+                // does (CF4).
+                Some(Undo::Took(serial)) => {
+                    let at = self.took.iter().rposition(|took| took.serial == serial);
+                    if at
+                        .map(|at| self.took.remove(at))
+                        .is_some_and(|took| took.met)
+                    {
+                        self.met -= 1;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// What the application of one change set does, read before anything of
+/// it is written.
+#[derive(Default)]
+struct Planned<'a> {
+    /// The nodes that go: each with its key and its cell.
+    removed: Vec<(Generation, Identity, Key, Option<NodeHandle>)>,
+    /// The nodes that are put: each with whether it is noted.
+    put: Vec<(Generation, Identity, Entry, bool)>,
+    /// The record keys that are written, each with the write, and with
+    /// whether the write keeps a value as the key's newest write had
+    /// it: stated by the transaction, or not.
+    dated: Vec<(Unit, Key, Held, bool)>,
+    /// The record keys whose kept value is taken to be met.
+    taken: Vec<(Unit, Key)>,
+    /// The Merks whose root the batch states as another than it was.
+    roots: Vec<(Generation, Option<Key>)>,
+    /// Of those that nothing hosts, the roots that are nodes of the
+    /// pages which no write named (`Own::page_roots`).
+    page_roots: Vec<(Generation, Key, Identity)>,
+    /// The subtrees of those Merks, and of the Merks that the batch is
+    /// the first to mark as ones that may hold a record which their
+    /// tree does not reach: the record of the host of each states it.
+    rooted: Vec<Subtree>,
+    /// Of those, the subtrees of the Merks that the batch is the first
+    /// to mark.
+    marked: Vec<Subtree>,
+    /// The places that no longer hold.
+    unplaced: Vec<(Subtree, Key)>,
+    /// The Merks that the batch writes by key, or as one that is not
+    /// tight: each may hold a record that its tree does not reach from
+    /// here on.
+    unreached: Vec<Generation>,
+    /// The nodes whose record states the Merks their element hosts:
+    /// where each is among the puts, the Merks by position where the
+    /// batch names them, and what the node's record said of them
+    /// before.
+    hosts: Vec<(usize, Option<&'a [Subtree]>, Hosts)>,
+    /// The nodes whose put says nothing of what their element hosts,
+    /// and that host a Merk which the batch enters or whose root it
+    /// moves: where each is among the puts, the Merks by position, and
+    /// what the node's record said of them before.
+    owed: Vec<(usize, Vec<Subtree>, Hosts)>,
+}
+
+/// What an application was told of its batch.
+struct Told<'a, 'b> {
+    /// Whether the transaction is as the handles of the batch read it.
+    as_read: bool,
+    kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
+    made: &'a dyn Fn(Subtree, &[u8]) -> bool,
+    /// Whether the batch is tight and applied as its handles read: a
+    /// node that its handle made is then one that no key has, in a
+    /// Merk whose tree reaches every record.
+    tight: bool,
+    /// The stamp the batch tells for all its handles.
+    stamp: Option<(u64, u64)>,
+    /// The count of the transaction when it last ended: a stamp from
+    /// before it is of an earlier life, and dates no read.
+    since: u64,
+    /// The version the application reads.
+    now: u64,
+    /// Whether the batch entered a Merk under a subtree: one that has
+    /// no node but those the batch puts.
+    entered: &'b dyn Fn(Subtree) -> bool,
+    /// Whether a move of the batch brought a Merk to a subtree: the
+    /// node that hosts it from here on states its generation.
+    brought: &'b dyn Fn(Subtree) -> bool,
+    /// The root that a change set of the batch states for the Merk of
+    /// a subtree: the key of the root node, or `Some(None)` for a Merk
+    /// that it leaves with no node. `None` where no change set of the
+    /// batch states one.
+    root_of: &'b dyn Fn(Subtree) -> Option<Option<Key>>,
+}
+
+/// A written node as the application lays it.
+struct Laid {
+    record: Record,
+    /// Whether the node's value is one the transaction stated itself:
+    /// `None` for a value that is kept as the key's newest write had it.
+    stated: Option<bool>,
+    /// Whether the node keeps a value of the committed state that a
+    /// commit wrote since its read, or whose read cannot be dated: the
+    /// write is taken to be met (CF2a).
+    taken: bool,
+}
+
+/// Why a written node is not laid.
+enum Stop {
+    /// It keeps its value, and no node is under its key. `by_others`
+    /// says that commits outside the transaction are the cause: the read
+    /// can be dated, a commit since wrote the key, and nothing the
+    /// transaction wrote took the node away.
+    NoValue {
+        by_others: bool,
+    },
+    Error(WriterError),
+}
+
+impl From<WriterError> for Stop {
+    fn from(error: WriterError) -> Self {
+        Self::Error(error)
+    }
+}
+
+/// The change set a written node is of, as far as the application has
+/// read it.
+#[derive(Clone, Copy)]
+struct Shape<'a, 'b> {
+    merk: &'a MerkWrite<'b>,
+    /// How the transaction reads and writes under the Merk's prefix.
+    under: Under,
+    /// The identity of each written node and what it replaces.
+    nodes: &'a [(Identity, Old)],
+    /// Whether the nodes come in the order of their keys.
+    in_order: bool,
+    /// Whether the removed keys come in their order.
+    removed_in_order: bool,
+}
+
+/// A transaction of a [`Session`]: it reads its own writes and otherwise
+/// the newest view at each operation, and its commit publishes its writes
+/// as one group.
+///
+/// A [`Scope`] of it is written through such a handle too
+/// ([`Scope::txn`]): it reads and writes what the transaction holds,
+/// under the claims of its scope.
+pub struct Txn<'s> {
+    session: &'s Session,
+    /// What the transaction holds. The session knows it too, to compare
+    /// each commit with it (`Session::meet_others`).
+    state: Arc<Mutex<State>>,
+    /// Who reads and writes through this handle: the transaction
+    /// itself, or one of its write scopes.
+    who: Who,
+}
+
+/// The state of a transaction, held for one call. Through a write scope
+/// the scope's own undo list stands in the place of the transaction's
+/// for the call: every write then says what it changed, and says it to
+/// the scope.
+struct Locked<'a> {
+    state: MutexGuard<'a, State>,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.state.within.take() {
+            self.state.swap_undo(id);
+        }
+    }
+}
+
+/// Which subtree hangs below which, for the claims of write scopes
+/// (`transactions.md` SC3): by every place a subtree hangs for the
+/// transaction, or hung before a write of a scope that is open took it
+/// out. That is where the batch that asks enters it, where the
+/// transaction entered it, where a commit entered it, and where the
+/// pages have it, whether or not the subtree still stands there: a
+/// claim of another scope is on the subtree as it was before, so what
+/// is below a subtree that an open scope took out is refused, and not
+/// read as nothing.
+struct Hung<'a, F> {
+    state: &'a State,
+    /// The subtrees that the batch which asks enters, each with the
+    /// subtree of its host.
+    entering: &'a [(Subtree, Subtree)],
+    /// What the pages hold of a subtree.
+    pages: F,
+}
+
+impl<E, F> Lineage for Hung<'_, F>
+where
+    F: FnMut(Subtree) -> Result<Option<Arc<Standing>>, E>,
+{
+    type Error = E;
+
+    fn below(&mut self, subtree: &Subtree, above: &Subtree) -> Result<bool, E> {
+        let host = |merk: &Standing| merk.host.as_ref().map(|host| host.subtree);
+        let mut seen = BTreeSet::from([*subtree]);
+        let mut reached = vec![*subtree];
+        while let Some(at) = reached.pop() {
+            let stated = self.entering.iter().filter(|(entered, _)| *entered == at);
+            let mut hosts: Vec<Subtree> = stated.map(|(_, host)| *host).collect();
+            let own = self.state.subtrees.stands.get(&at);
+            hosts.extend(own.and_then(|held| held.merk.as_deref()).and_then(host));
+            // What a write of an open scope replaced is in that scope's
+            // list, and in the list of the call that asks.
+            let lists = self.state.scoped.iter().map(|(_, list)| list);
+            for undone in lists.chain([&self.state.undo]).flatten() {
+                if let Undo::Stands(
+                    of,
+                    Some(OwnUnder {
+                        merk: Some(merk), ..
+                    }),
+                ) = undone
+                    && *of == at
+                {
+                    hosts.extend(host(merk));
+                }
+            }
+            if let Some(Some(committed)) = self.state.view.subtrees.stands.get(at.as_bytes()) {
+                hosts.extend(host(committed));
+            }
+            hosts.extend((self.pages)(at)?.as_deref().and_then(host));
+            for host in hosts {
+                if host == *above {
+                    return Ok(true);
+                }
+                if seen.insert(host) {
+                    reached.push(host);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// What a claim that was not granted is to the caller.
+fn overlap<E: From<WriterError>>(refused: Refused<E>) -> E {
+    match refused {
+        Refused::Overlap(unit) => WriterError::ScopeOverlap(unit).into(),
+        Refused::Lineage(error) => error,
+    }
+}
+
+/// A write scope of a transaction (`transactions.md` section 9): what
+/// one thread writes the transaction through, beside the scopes of
+/// other threads.
+///
+/// - **It claims the units it touches**, a column of a subtree each: a
+///   unit that it read is read by any number of scopes and written by
+///   none, and a unit that it wrote is its own until it ends (SC3). A
+///   call that a claim of another open scope stands against is refused
+///   at once ([`WriterError::ScopeOverlap`]) and has no effect. A
+///   batch claims as the engine's scope has it (`crate::scope`): what
+///   it writes, the Merks that a node it puts names as hosted, and
+///   everything below a subtree that it drops, clears or moves.
+/// - **It reads its own writes, then the transaction's, then what is
+///   committed** (SC4). The writes of all scopes are in the one part
+///   of the layer that the transaction has: the claims keep a scope
+///   from every unit that another open scope wrote.
+/// - **It ends by its merge or its rollback** (SC6). What each of its
+///   writes changed is in an undo list of its own. A merge puts that
+///   list onto the transaction's where a savepoint or an undo scope of
+///   the transaction is open, so that a rewind of that mark takes the
+///   scope's writes with what came before them; with no mark open the
+///   list is let go. A rollback takes the list back, the newest first,
+///   and what the other scopes wrote stays: their units are others. A
+///   scope that is dropped is rolled back.
+/// - **The transaction's savepoints, its undo scopes, its commit and
+///   its rollback need every scope closed** (SC8).
+pub struct Scope<'s> {
+    txn: Txn<'s>,
+}
+
+impl std::fmt::Debug for Scope<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scope").finish_non_exhaustive()
+    }
+}
+
+impl<'s> Scope<'s> {
+    /// The handle that reads and writes through the scope.
+    pub const fn txn(&self) -> &Txn<'s> {
+        &self.txn
+    }
+
+    /// Ends the scope: its writes are the transaction's from here on.
+    pub fn merge(self) {
+        self.txn.end_scope(true);
+    }
+
+    /// Ends the scope and takes back what was written through it.
+    pub fn rollback(self) {
+        self.txn.end_scope(false);
+    }
+}
+
+impl Drop for Scope<'_> {
+    fn drop(&mut self) {
+        self.txn.end_scope(false);
+    }
+}
+
+impl std::fmt::Debug for Txn<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Txn").finish_non_exhaustive()
+    }
+}
+
+/// What a written node replaces.
+enum Old {
+    /// Nothing: the node is new.
+    None,
+    /// A record of the layer.
+    Record(Arc<Record>),
+    /// A record that differs from the page's in its hashes alone, or the
+    /// page's own.
+    Page(Arc<Record>),
+}
+
+impl Old {
+    fn record(&self) -> Option<&Arc<Record>> {
+        match self {
+            Self::None => None,
+            Self::Record(record) | Self::Page(record) => Some(record),
+        }
+    }
+}
+
+/// A move of a batch ([`SubtreeWrite::Move`]).
+#[derive(Clone, Copy)]
+struct Moving<'a> {
+    /// The prefix the subtree is entered under before the batch.
+    from: Subtree,
+    /// The prefix it has afterwards.
+    to: Subtree,
+    /// The element that hosts it afterwards.
+    host: HostPut<'a>,
+    /// Whether the move names a read of the node that hosts it before.
+    read: bool,
+    /// The prefixes of the subtrees below it, before and afterwards.
+    below: &'a [(Subtree, Subtree)],
+}
+
+/// The move that `write` is, where it is one.
+fn moving<'a>(write: &SubtreeWrite<'a>) -> Option<Moving<'a>> {
+    match *write {
+        SubtreeWrite::Move {
+            from,
+            to,
+            host,
+            read,
+            below,
+        } => Some(Moving {
+            from,
+            to,
+            host,
+            read: read.is_some(),
+            below,
+        }),
+        _ => None,
+    }
+}
+
+/// The generation that the flat records of `column` of `merk` are kept
+/// under, and the prefix under which the pages have them, where they
+/// have them. Those of the data column go with the Merk's nodes: a
+/// clear takes them, and leaves those of the other columns.
+fn flat_of(merk: &Standing, column: Column) -> (Generation, Option<Subtree>) {
+    match column {
+        Column::Data => (merk.generation, merk.pages),
+        Column::Aux | Column::Roots | Column::Meta => (merk.flat, merk.flat_pages),
+    }
+}
+
+/// A subtree that a batch found not entered under a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Look {
+    subtree: Subtree,
+    /// The subtree and the key of the node.
+    host: Subtree,
+    key: Key,
+    /// The name of the subtree that was committed under the node when
+    /// the batch looked, where the transaction had taken it by then.
+    over: Option<Name>,
+}
+
+/// What a batch is refused as that is the first to mark a Merk under
+/// an element as one that may hold a record which its tree does not
+/// reach, and does not put the node of the element: the mark is said by
+/// the record of that node (`Txn::plan_owed`).
+const MARK_WITH_NO_PUT_OF_THE_HOST: &str = "a batch that is not tight, or that is applied by                                             key, into a Merk under an element whose node it                                             does not put";
+
+/// Checks that `entered`, the Merk that stands under `subtree`, has the
+/// tree type and the host that an enter of the subtree if it is absent
+/// states.
+fn same(
+    subtree: Subtree,
+    entered: &Standing,
+    tree_type: &[u8],
+    stated: Option<HostName>,
+) -> Result<(), WriterError> {
+    let differs = |differs| {
+        let differs = Box::new(differs);
+        Err(WriterError::Batch(BatchError::EnteredOtherwise {
+            subtree,
+            differs,
+        }))
+    };
+    if *entered.tree_type != *tree_type {
+        return differs(Differs::TreeType {
+            entered: entered.tree_type.as_slice().into(),
+            stated: tree_type.into(),
+        });
+    }
+    if entered.host == stated {
+        return Ok(());
+    }
+    let entered = entered.host.clone();
+    differs(Differs::Host { entered, stated })
+}
+
+impl<'s> Txn<'s> {
+    pub(super) fn new(session: &'s Session) -> Self {
+        let state = Arc::new(Mutex::new(State::fresh(session.view(), 0)));
+        session.register(&state);
+        Self {
+            session,
+            state,
+            who: Who::OUTSIDE,
+        }
+    }
+
+    /// The session.
+    pub const fn session(&self) -> &'s Session {
+        self.session
+    }
+
+    fn lock(&self) -> Locked<'_> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = self.who.id() {
+            state.swap_undo(id);
+            state.within = Some(id);
+        }
+        Locked { state }
+    }
+
+    /// Holds the transaction for a call on its savepoints or its undo
+    /// scopes, which none takes while a write scope is open, nor
+    /// through one (`transactions.md` SC8).
+    fn unscoped(&self) -> Result<Locked<'_>, SavepointError> {
+        let state = self.lock();
+        match self.who.id().is_some() || state.scopes.any_open() {
+            true => Err(SavepointError::ScopesOpen),
+            false => Ok(state),
+        }
+    }
+
+    /// Opens a write scope of the transaction ([`Scope`]). Any number
+    /// may be open. None is opened on a transaction that is poisoned,
+    /// nor through a scope.
+    pub fn scope(&self) -> Result<Scope<'s>, WriterError> {
+        if self.who.id().is_some() {
+            return Err(WriterError::ScopesOpen);
+        }
+        let mut state = self.lock();
+        if state.poisoned {
+            return Err(WriterError::Poisoned);
+        }
+        let id = state.scopes.open();
+        state.scoped.push((id, Vec::new()));
+        let txn = Self {
+            session: self.session,
+            state: Arc::clone(&self.state),
+            who: Who::scope(id),
+        };
+        Ok(Scope { txn })
+    }
+
+    /// Whether a write scope of the transaction is open.
+    pub fn scopes_open(&self) -> bool {
+        self.lock().scopes.any_open()
+    }
+
+    /// Ends the write scope that this handle is of, where it is open:
+    /// with its merge, or with its rollback.
+    fn end_scope(&self, merge: bool) {
+        let Some(id) = self.who.id() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = state.scoped.iter().position(|(of, _)| *of == id) else {
+            return;
+        };
+        let (_, mut list) = state.scoped.remove(at);
+        state.scopes.close(id);
+        match merge {
+            // What a merged scope wrote is the transaction's: a mark of
+            // the transaction that was set before takes it back with
+            // what was written before the scope (WT8).
+            true => {
+                if state.marked() && !planted(Fault::MergeForgetsItsWrites) {
+                    state.undo.append(&mut list);
+                }
+            }
+            false => {
+                std::mem::swap(&mut state.undo, &mut list);
+                state.rewind(0);
+                std::mem::swap(&mut state.undo, &mut list);
+            }
+        }
+    }
+
+    /// Takes the read claim of this handle on `unit`
+    /// (`transactions.md` SC3): kept for a write scope until it ends,
+    /// and checked alone for the transaction itself, which reads as a
+    /// scope that ends with the call. `pages` says what the pages hold
+    /// of a subtree.
+    fn claim_read<E: From<WriterError>>(
+        &self,
+        state: &mut State,
+        unit: Unit,
+        pages: impl FnMut(Subtree) -> Result<Option<Arc<Standing>>, E>,
+    ) -> Result<(), E> {
+        if !state.scopes.any_open() {
+            return Ok(());
+        }
+        let mut scopes = std::mem::take(&mut state.scopes);
+        let mut hung = Hung {
+            state,
+            entering: &[],
+            pages,
+        };
+        let claimed = scopes.read(self.who, unit, &mut hung);
+        state.scopes = scopes;
+        claimed.map_err(overlap)
+    }
+
+    /// Takes the claims of `batch` for this handle (SC3), all of them
+    /// or none: as the engine's scope takes them
+    /// (`crate::scope`, "Claims"). The transaction itself writes as a
+    /// scope that is opened for the batch and merged with it: that
+    /// scope is given back, to be closed after the application.
+    fn claim_batch(
+        &self,
+        state: &mut State,
+        batch: &Batch<'_>,
+        base: &dyn Base,
+    ) -> Result<Option<ScopeId>, WriterError> {
+        if !state.scopes.any_open() {
+            return Ok(None);
+        }
+        let mut units: Vec<Unit> = (batch.merks.iter())
+            .map(|merk| Unit::data(merk.subtree))
+            .collect();
+        units.extend(batch.records.iter().map(RecordWrite::unit));
+        let mut whole = batch.leaving();
+        let mut entering = Vec::new();
+        let every = |subtree| Column::ALL.map(|column| Unit::new(column, subtree));
+        for write in batch.subtrees {
+            let subtree = write.subtree();
+            match write {
+                SubtreeWrite::Enter { host, .. } | SubtreeWrite::EnterIfAbsent { host, .. } => {
+                    units.push(Unit::data(subtree));
+                    entering.extend(host.map(|host| (subtree, host.subtree)));
+                }
+                SubtreeWrite::Clear { .. } | SubtreeWrite::Convert { .. } => {
+                    units.push(Unit::data(subtree));
+                }
+                SubtreeWrite::Drop { .. }
+                | SubtreeWrite::DropUnder { .. }
+                | SubtreeWrite::DropIfEntered { .. } => units.extend(every(subtree)),
+                SubtreeWrite::Move { .. }
+                | SubtreeWrite::RemoveIfEntered { .. }
+                | SubtreeWrite::NotUnder { .. } => {}
+            }
+        }
+        // A move claims every prefix it names, on either side, whole
+        // and in every column, with what is below each (MV8).
+        for named in batch
+            .moves()
+            .flat_map(|moving| moving.named().collect::<Vec<_>>())
+        {
+            units.extend(every(named));
+            whole.push(named);
+        }
+        units.sort_unstable();
+        units.dedup();
+        // What is written is no read beside: the Merks that a node
+        // names as hosted, the Merk of a node that a drop is dated by,
+        // and a subtree that is said not to be under a node.
+        let nodes = batch.merks.iter().flat_map(|merk| merk.nodes);
+        let hosted = nodes.filter_map(|node| match node.hosted {
+            Hosted::Set(hosted) => Some(hosted),
+            Hosted::Keep => None,
+        });
+        let mut reads: Vec<Unit> = (hosted.flatten())
+            .map(|hosted| Unit::data(*hosted))
+            .collect();
+        reads.extend(batch.subtrees.iter().filter_map(|write| match write {
+            SubtreeWrite::DropUnder {
+                host,
+                read: Some(_),
+                ..
+            } => Some(Unit::data(host.subtree)),
+            _ => None,
+        }));
+        reads.extend(batch.not_under().map(|(subtree, _)| Unit::data(subtree)));
+        reads.retain(|unit| units.binary_search(unit).is_err());
+        reads.sort_unstable();
+        reads.dedup();
+        let mut scopes = std::mem::take(&mut state.scopes);
+        let (id, alone) = match self.who.id() {
+            Some(id) => (id, None),
+            None => {
+                let id = scopes.open();
+                (id, Some(id))
+            }
+        };
+        let session = self.session;
+        let mut hung = Hung {
+            state,
+            entering: &entering,
+            pages: |at| session.of_pages(at, || base.entry(at).map_err(WriterError::Base)),
+        };
+        let claimed = scopes.write(id, &units, &reads, &whole, &mut hung);
+        if let (Err(_), Some(id)) = (&claimed, alone) {
+            scopes.close(id);
+        }
+        state.scopes = scopes;
+        claimed.map_err(overlap)?;
+        Ok(alone)
+    }
+
+    /// Begins an operation: it reads the newest view (`transactions.md`
+    /// RD4), and the commits since the view of the operation before are
+    /// compared with what the transaction wrote (CF3).
+    fn begin(&self, state: &mut State) {
+        if self.session.latest.load(Ordering::Acquire) == state.view.version {
+            return;
+        }
+        let published = self.session.published();
+        let newest = published.view.version;
+        // The commits are compared with the transaction as they are
+        // published. One that was published and has not come to that
+        // yet is compared here, from the key sets the session keeps.
+        let kept_from = (published.commits.front()).map_or(u64::MAX, |(version, _)| *version);
+        if newest > state.through && kept_from > state.through + 1 {
+            // The key set of such a commit is no longer kept: every
+            // write is taken to be met.
+            for dated in state.keys.values_mut().flat_map(BTreeMap::values_mut) {
+                if !dated.met && dated.first < newest {
+                    dated.met = true;
+                    state.met += 1;
+                }
+            }
+            let mut met = 0;
+            for took in state.took.iter_mut() {
+                if !took.met && took.first < newest {
+                    took.met = true;
+                    met += 1;
+                }
+            }
+            state.met += met;
+        }
+        let through = state.through;
+        for (version, theirs) in (published.commits.iter()).filter(|(at, _)| *at > through) {
+            if !planted(Fault::CommitsNotCompared) {
+                state.met += state.compare(self.session, *version, theirs);
+            }
+        }
+        state.through = state.through.max(newest);
+        state.view = Arc::clone(&published.view);
+        state.forget_resolved();
+        state.places.clear();
+        if !state.found.is_empty() {
+            self.lay_found(state);
+        }
+    }
+
+    /// Lays out again the enters if absent that found a committed
+    /// subtree, over the commits that the view has taken in since: the
+    /// engine applies such an enter again where the transaction's
+    /// writes are laid out over a commit, and so the subtree is
+    /// entered, with no record, where that commit took it out.
+    ///
+    /// Where the Merk that an enter found stands no more, nothing is
+    /// committed under its prefix, and the transaction states nothing
+    /// of the prefix itself but a clear of that Merk, the transaction
+    /// enters the subtree: with
+    /// the tree type, the host and the Merks above of the one it found,
+    /// as an enter if absent of a subtree that is absent does. Its
+    /// commit then holds that Merk as it holds any that an enter if
+    /// absent made (`Self::settle`). Where a commit has entered a
+    /// subtree there again, the commit holds the enter against that
+    /// one, and nothing is done here. A subtree that went with a Merk
+    /// above it is not entered: its host is in no Merk that stands.
+    ///
+    /// It is made where an operation takes in a newer view, and again
+    /// at the commit: a rewind can have taken the enter back.
+    fn lay_found(&self, state: &mut State) {
+        for at in 0..state.found.len() {
+            let (subtree, was) = (state.found[at].0, Arc::clone(&state.found[at].1));
+            if state.stands(&was, true) || state.committed_under(self.session, subtree).is_some() {
+                continue;
+            }
+            // What the transaction made of the prefix itself stands in
+            // the enter's place, but for what its clear left of the
+            // Merk it found: that stood while the Merk was committed.
+            let held = state.subtrees.stands.get(&subtree);
+            let cleared = match held.map(|held| held.merk.as_ref()) {
+                None => None,
+                Some(Some(own)) if own.cleared => Some(Arc::clone(own)),
+                Some(_) => continue,
+            };
+            let theirs = &state.view.subtrees.gone;
+            let left = |name: &Name| {
+                state.subtrees.gone.contains(name) || theirs.get(&name.bytes()).is_some()
+            };
+            if was.above.iter().any(left) {
+                continue;
+            }
+            if let Some(cleared) = cleared {
+                // Laid out again, the enter makes the subtree and the
+                // clear leaves it with no node: the Merk that the
+                // clear left stands by itself from here on.
+                // It has a name of its own: a Merk with no node
+                // kept its name when it was cleared, and the view has
+                // left that name with the Merk that was found.
+                let merk = Standing {
+                    name: Name::Made(cleared.generation.get()),
+                    if_absent: true,
+                    cleared: false,
+                    host_in_pages: was.host.as_ref().map(|_| true),
+                    ..Standing::clone(&cleared)
+                };
+                state.stand(subtree, Some(Arc::new(merk)), false, None);
+                continue;
+            }
+            let Ok(generation) = self.session.new_generation() else {
+                state.poisoned = true;
+                return;
+            };
+            let merk = Standing {
+                name: Name::Made(generation.get()),
+                above: was.above.clone(),
+                generation,
+                pages: None,
+                flat: generation,
+                flat_pages: None,
+                tree_type: was.tree_type.clone(),
+                host: was.host.clone(),
+                root: None,
+                if_absent: true,
+                cleared: false,
+                // The Merk it found hung under the node: a commit that
+                // removed the node since has noted its key.
+                host_in_pages: was.host.as_ref().map(|_| true),
+                first: false,
+            };
+            let first = First::IfAbsent {
+                tree_type: merk.tree_type.clone(),
+                host: merk.host.clone(),
+            };
+            state.stand(subtree, Some(Arc::new(merk)), false, Some(first));
+            Counts::add(&self.session.counts().entered);
+        }
+    }
+
+    /// The version of the newest view.
+    pub fn version(&self) -> u64 {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        state.view.version
+    }
+
+    /// Whether the transaction has written nothing.
+    pub fn is_empty(&self) -> bool {
+        let state = self.lock();
+        state.own.is_empty()
+            && state.flat.is_empty()
+            && state.keys.is_empty()
+            && state.subtrees.is_empty()
+            && state.subtrees.roots.is_empty()
+            && state.took.is_empty()
+    }
+
+    /// What the transaction reads of the node `identity` outside the
+    /// pages: its own newest entry, else the newest of the view.
+    pub fn node(&self, identity: Identity) -> Option<Entry> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let own = state.own.get(identity);
+        own.or_else(|| state.view.nodes.get(identity)).cloned()
+    }
+
+    /// What the transaction reads of the node `identity` outside the
+    /// pages, where the node is not one that it found as its own write
+    /// of the key it reads: its own entry, else that of the view. A
+    /// transaction that a commit has met reads the view's alone. Its
+    /// own entries are found by prefix and key then (`transactions.md`
+    /// WT7b): an identity names the committed side only, which can have
+    /// the node under another prefix than the transaction wrote it
+    /// under, once a commit moved its Merk.
+    pub(super) fn committed_node(&self, identity: Identity) -> Option<Entry> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let own = match state.met {
+            0 => state.own.get(identity),
+            _ => None,
+        };
+        own.or_else(|| state.view.nodes.get(identity)).cloned()
+    }
+
+    /// What the transaction reads of `key` in the Merk of `subtree`
+    /// outside the pages, where its node there is not the pages': the
+    /// node's identity, or `Some(None)` where the key has no node, and
+    /// where nothing is entered under the prefix. What the pages hold
+    /// of the subtree is not asked here: a read or a write of the
+    /// transaction under the prefix asked it, or nothing was entered,
+    /// taken out or left in the session.
+    pub fn noted(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<Option<Option<Identity>>, WriterError> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let asked = |at| Ok(self.session.cached(at).flatten());
+        self.claim_read::<WriterError>(&mut state, Unit::data(subtree), asked)?;
+        let Some(under) = state.under(self.session, subtree)? else {
+            return Ok(Some(None));
+        };
+        // A transaction that a commit has met finds its own writes by
+        // prefix and key.
+        let wrote = match state.met {
+            0 => None,
+            _ => state.newest(Unit::data(subtree), key),
+        };
+        Ok(match wrote {
+            Some(Held::Node { identity, .. }) => Some(Some(identity)),
+            Some(Held::Removed) => Some(None),
+            Some(Held::Flat) | None => Self::noted_in(&state, &under, key),
+        })
+    }
+
+    /// The prefix under which the pages have the Merk that stands under
+    /// `subtree` for the transaction, where they have it: another than
+    /// `subtree` for a Merk that was moved.
+    pub(super) fn pages_prefix<P: Pages>(
+        &self,
+        pages: &P,
+        subtree: Subtree,
+    ) -> Result<Option<Subtree>, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        if state.quiet() {
+            return Ok(Some(subtree));
+        }
+        (self.session).of_pages(subtree, || pages.entry(subtree))?;
+        let under = state.under(self.session, subtree)?;
+        Ok(under.and_then(|under| under.pages))
+    }
+
+    /// What `state` reads of `key` outside the pages, under the prefix
+    /// that it reads and writes as `under` says: its own note first,
+    /// then that of the Merk that is committed there. A transaction
+    /// that a commit has met is asked for its own write of the key by
+    /// prefix and key before this, and its own notes are not asked: a
+    /// generation names the committed side only then.
+    fn noted_in(state: &State, under: &Under, key: &[u8]) -> Option<Option<Identity>> {
+        let own = match state.met {
+            0 => state.own.noted(under.own, key),
+            _ => None,
+        };
+        own.or_else(|| {
+            let committed = under.committed?;
+            state.view.nodes.noted(committed, key)
+        })
+    }
+
+    /// What the transaction reads of `key` outside the pages, in the
+    /// Merk that stands under `subtree` for it ([`Self::noted`]). A
+    /// read asks for the generations of that Merk here, and nowhere
+    /// before: a node that a handle or a place names is read by its
+    /// identity.
+    pub(super) fn noted_under(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<Option<Option<Identity>>, WriterError> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        Ok(match state.under(self.session, subtree)? {
+            Some(under) => Self::noted_in(&state, &under, key),
+            None => Some(None),
+        })
+    }
+
+    /// Keeps `record` as what the pages have of the node `identity`, which
+    /// a read of this transaction found there.
+    pub fn saw(&self, identity: Identity, record: Arc<Record>) {
+        self.lock().seen.insert(identity, record);
+    }
+
+    /// What a read of this transaction found in the pages of the node
+    /// `identity`, if one did.
+    pub fn seen(&self, identity: Identity) -> Option<Arc<Record>> {
+        self.lock().seen.get(&identity).cloned()
+    }
+
+    /// What a read of the node under `key` in the Merk of `subtree`
+    /// begins with: the version the read is made at (`transactions.md`
+    /// RD4), and how the transaction reads under the prefix.
+    ///
+    /// With it comes what a transaction that a commit has met holds of
+    /// the key as its own newest write: the identity of its node, or
+    /// `Some(None)` where it removed the key. Such a transaction reads
+    /// by record key, its own write first (RD3, RD5, WT7b). `None` where
+    /// it did not write the key, and for a transaction that no commit
+    /// has met: the node it holds under a key is then the committed
+    /// node of that key, or one it made, and it reads by identity.
+    ///
+    /// What the pages hold of the subtree, and of the subtree `host`
+    /// that the element which hosts it is in, is asked here where it is
+    /// needed: once in a session for each, and not at all while nothing
+    /// was entered, taken out or left.
+    pub(super) fn reading<P: Pages>(
+        &self,
+        pages: &P,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<Reading, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        let unit = Unit::data(subtree);
+        self.claim_read(&mut state, unit, |at| {
+            session.of_pages(at, || pages.entry(at))
+        })?;
+        let version = state.view.version;
+        // While nothing was entered, taken out or left, the Merk under
+        // the prefix is the one the pages have there. Otherwise the
+        // prefix is resolved, once while the transaction's subtrees and
+        // its view stay: the pages are asked what they hold of the
+        // subtree where it is resolved first.
+        let quiet = state.quiet();
+        let (entered, prefix, first) = match quiet {
+            true => (true, Some(subtree), true),
+            false => {
+                let under = match state.resolved(subtree) {
+                    Some(under) => under,
+                    None => {
+                        session.of_pages(subtree, || pages.entry(subtree))?;
+                        state.under(session, subtree)?
+                    }
+                };
+                match under {
+                    Some(under) => (true, under.pages, under.first),
+                    None => (false, None, false),
+                }
+            }
+        };
+        // A place names a node of the Merk that stood where the place
+        // was given. That is the Merk that stands now where no name was
+        // left, and where the Merk is the first its prefix has had:
+        // whatever was dropped, cleared or moved under other prefixes.
+        let unleft = state.subtrees.gone.is_empty() && state.view.subtrees.gone.is_empty();
+        let places = unleft || first;
+        let wrote = match state.met == 0 || planted(Fault::MetReadsByIdentity) {
+            true => None,
+            false => match state.newest(Unit::data(subtree), key) {
+                Some(Held::Node { identity, .. }) => Some(Some(identity)),
+                Some(Held::Removed) => Some(None),
+                Some(Held::Flat) | None => None,
+            },
+        };
+        let moved = state.met > 0 && state.decided_by_a_move(self.session, subtree);
+        Ok(Reading {
+            version,
+            wrote,
+            entered,
+            pages: prefix,
+            places,
+            asks_host: !quiet,
+            moved,
+        })
+    }
+
+    /// What the record of the node under `host_key` in the Merk of
+    /// `host` states of the root of the Merk of `subtree`, which the
+    /// element of that node hosts. `None` where the transaction reads no
+    /// record of that node outside the pages, or the record states
+    /// nothing of the Merk that stands under the prefix: its root is
+    /// then the one the pages have, or is found by its key. What a
+    /// record states of a Merk that was entered under the prefix before
+    /// the one that stands is not taken: a host that was not written
+    /// since still names that one.
+    ///
+    /// The node is found by its key: the transaction's own newest write
+    /// of it, else the node that the layer notes under the key.
+    pub fn hosted_root(
+        &self,
+        host: Subtree,
+        host_key: &[u8],
+        subtree: Subtree,
+    ) -> Result<Option<HostedRoot>, WriterError> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        Self::hosted_root_in(&state, self.session, host, host_key, subtree)
+    }
+
+    /// Whether the record of the node `host_key` of `host` says that the
+    /// Merk under `subtree` may hold a record which its tree does not
+    /// reach, or `None` where it does not name that Merk
+    /// ([`Self::hosted_root`]).
+    #[cfg(test)]
+    pub(super) fn hosted_mark(
+        &self,
+        host: Subtree,
+        host_key: &[u8],
+        subtree: Subtree,
+    ) -> Result<Option<bool>, WriterError> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let named = Self::hosted_in(&state, self.session, host, host_key, subtree)?;
+        Ok(named.map(|merk| merk.unreached))
+    }
+
+    /// The name of the Merk that the transaction has entered under
+    /// `subtree` itself, where it has one.
+    #[cfg(test)]
+    pub(super) fn own_name(&self, subtree: Subtree) -> Option<Name> {
+        let state = self.lock();
+        let held = state.subtrees.stands.get(&subtree)?;
+        held.merk.as_ref().map(|merk| merk.name)
+    }
+
+    /// [`Self::hosted_root`], of a transaction that is held.
+    fn hosted_root_in(
+        state: &State,
+        session: &Session,
+        host: Subtree,
+        host_key: &[u8],
+        subtree: Subtree,
+    ) -> Result<Option<HostedRoot>, WriterError> {
+        let named = Self::hosted_in(state, session, host, host_key, subtree)?;
+        Ok(named.map(|merk| merk.root))
+    }
+
+    /// What the record of the node `host_key` of `host` states of the
+    /// Merk that stands under `subtree` ([`Self::hosted_root`]).
+    fn hosted_in(
+        state: &State,
+        session: &Session,
+        host: Subtree,
+        host_key: &[u8],
+        subtree: Subtree,
+    ) -> Result<Option<HostedMerk>, WriterError> {
+        let Some((generation, ..)) = state.hosted(session, subtree)? else {
+            return Ok(None);
+        };
+        let identity = match state.newest(Unit::data(host), host_key) {
+            Some(Held::Node { identity, .. }) => identity,
+            Some(Held::Removed) => return Ok(None),
+            Some(Held::Flat) | None => {
+                let Some(under) = state.under(session, host)? else {
+                    return Ok(None);
+                };
+                match Self::noted_in(state, &under, host_key) {
+                    Some(Some(identity)) => identity,
+                    Some(None) | None => return Ok(None),
+                }
+            }
+        };
+        let entry = state.own.get(identity);
+        let entry = entry.or_else(|| state.view.nodes.get(identity));
+        let Some(Entry::Record(record) | Entry::Hashes(record)) = entry else {
+            return Ok(None);
+        };
+        let Hosts::These(hosted) = &record.hosts else {
+            return Ok(None);
+        };
+        let named = (hosted.iter())
+            .find(|merk| merk.subtree == *subtree.as_bytes() && merk.generation == generation);
+        Ok(named.cloned())
+    }
+
+    /// Where the node under `key` of `subtree` was last found by its key
+    /// in this view, if it was.
+    pub fn placed(&self, subtree: Subtree, key: &[u8]) -> Option<NodeHandle> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        state.places.get(&(subtree, Key::new(key))).copied()
+    }
+
+    /// Keeps where the node under `key` of `subtree` was found.
+    pub fn place(&self, subtree: Subtree, key: &[u8], at: NodeHandle) {
+        self.lock().places.insert((subtree, Key::new(key)), at);
+    }
+
+    /// What the transaction reads of the flat record under `key` in
+    /// `unit` outside the pages: its own write of the key, else what
+    /// the commits wrote into the Merk that stands under the prefix.
+    pub fn flat<P: Pages>(&self, pages: &P, unit: Unit, key: &[u8]) -> Result<Flat, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        self.claim_read(&mut state, unit, |at| {
+            session.of_pages(at, || pages.entry(at))
+        })?;
+        if let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key))) {
+            return Ok(Flat::Held(own.clone()));
+        }
+        if !state.quiet() {
+            (self.session).of_pages(unit.subtree, || pages.entry(unit.subtree))?;
+        }
+        Ok(Self::committed_flat(&state, self.session, unit, key)?)
+    }
+
+    /// What `state` reads of the flat record under `key` in `unit`
+    /// where it did not write the key itself: what the commits wrote
+    /// into the Merk that stands under the prefix, the committed one
+    /// where one stands and else its own, and nothing where none does.
+    fn committed_flat(
+        state: &State,
+        session: &Session,
+        unit: Unit,
+        key: &[u8],
+    ) -> Result<Flat, WriterError> {
+        let (merk, prefix) = match state.quiet() {
+            true if state.view.flat.is_empty() => return Ok(Flat::Pages(unit.subtree)),
+            true => (session.generation(unit.subtree)?, Some(unit.subtree)),
+            false => {
+                let stood = state.stood(session, unit.subtree)?;
+                match stood.committed.as_ref().or(stood.own.as_ref()) {
+                    Some(merk) => flat_of(merk, unit.column),
+                    None => return Ok(Flat::Held(None)),
+                }
+            }
+        };
+        if let Some(committed) = state.view.flat(unit.column, merk, key) {
+            return Ok(Flat::Held(committed.cloned()));
+        }
+        Ok(prefix.map_or(Flat::Held(None), Flat::Pages))
+    }
+
+    /// Applies `batch` as one operation: all of it or nothing. `staged`
+    /// is what the handles that staged it held, and `base` the pages
+    /// under the layer.
+    ///
+    /// Where the stamp of `staged` is the transaction's now, each written
+    /// node is the one its handle named, and the transaction reads no
+    /// page for it that one of its reads found already. Otherwise the
+    /// batch is applied by key in everything.
+    ///
+    /// The parts of a batch are applied in this order, wherever they
+    /// stand in it: what it says a subtree is not under, the drops and
+    /// the clears, the moves, the subtrees it states anew, the enters of
+    /// both kinds in the order they are given, the change sets, and the
+    /// records in the order they are given.
+    pub fn apply(
+        &self,
+        batch: &Batch<'_>,
+        staged: &Staged<'_>,
+        base: &dyn Base,
+    ) -> Result<Applied, WriterError> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        if state.poisoned {
+            return Err(WriterError::Poisoned);
+        }
+        let alone = self.claim_batch(&mut state, batch, base)?;
+        let applied = self.apply_claimed(&mut state, batch, staged, base);
+        if let Some(id) = alone {
+            state.scopes.close(id);
+        }
+        applied
+    }
+
+    /// Applies `batch`, whose claims are taken ([`Self::apply`]).
+    fn apply_claimed(
+        &self,
+        state: &mut State,
+        batch: &Batch<'_>,
+        staged: &Staged<'_>,
+        base: &dyn Base,
+    ) -> Result<Applied, WriterError> {
+        if batch.subtrees.is_empty() {
+            return self.apply_rest(state, batch, staged, base, (&[], &[], false));
+        }
+        // A batch that states something of a subtree is held to the
+        // engine's own check of a batch before anything of it is
+        // taken, so what it may state of a subtree, and beside what, is
+        // the engine's rule and refusal. A flat record among the nodes
+        // of a Merk is not refused there: this writer does not hold
+        // the data column of a subtree to one or the other. A batch
+        // that states nothing of a subtree is taken as its caller made
+        // it.
+        crate::txn::check_form(batch, true).map_err(WriterError::Batch)?;
+        // The subtrees of a batch come before its change sets and its
+        // records, which are read as the subtrees stand afterwards. Each
+        // change of them says what it was, so a batch that is refused
+        // after them leaves nothing (`transactions.md` WT10).
+        let mark = state.undo.len();
+        state.applying = true;
+        let taken = state.took.len();
+        let entered = self.apply_subtrees(state, batch, staged, base);
+        state.applying = false;
+        let applied = entered.and_then(|(entered, brought)| {
+            // What a drop, a clear or a move of the batch took out: a
+            // drop of a subtree if it is entered that found nothing
+            // took nothing.
+            let took = state.took.len() != taken;
+            let named = (entered.as_slice(), brought.as_slice(), took);
+            self.apply_rest(state, batch, staged, base, named)
+        });
+        if applied.is_err() {
+            state.unwind(mark, false);
+        }
+        if !state.marked() {
+            state.undo.clear();
+        }
+        // A place names a node of the Merk that stood where it was
+        // given.
+        state.places.clear();
+        applied
+    }
+
+    /// Applies what `batch` does to subtrees as a whole: what it says
+    /// a subtree is not under, then the drops and the clears, then the
+    /// moves, then the enters in the order they are given. Gives back
+    /// the subtrees that it entered a Merk under, and those that a move
+    /// of it brought a Merk to.
+    fn apply_subtrees(
+        &self,
+        state: &mut State,
+        batch: &Batch<'_>,
+        staged: &Staged<'_>,
+        base: &dyn Base,
+    ) -> Result<(Vec<Subtree>, Vec<Subtree>), WriterError> {
+        let version = state.view.version;
+        // A transaction that a commit has met does not answer for a
+        // move (`transactions.md` MV7): it takes none, and while it
+        // holds one it takes no drop and no clear.
+        let moves: Vec<Moving<'_>> = batch.subtrees.iter().filter_map(moving).collect();
+        if state.met > 0 {
+            let leaving = batch.subtrees.iter().find(|write| write.leaves());
+            let refused = match (moves.first(), leaving) {
+                (Some(moving), _) => Some(moving.from),
+                (None, Some(leaving)) if state.holds_a_move() => Some(leaving.subtree()),
+                (None, _) => None,
+            };
+            let stated = batch.subtrees.iter().map(SubtreeWrite::subtree);
+            let refused = refused.or_else(|| {
+                let mut stated = stated.filter(|_| state.holds_a_move());
+                stated.find(|subtree| state.decided_by_a_move(self.session, *subtree))
+            });
+            if let Some(subtree) = refused {
+                return Err(WriterError::Batch(BatchError::MovedByKey { subtree }));
+            }
+        }
+        let moving = self.plan_moves(state, batch, &moves, base)?;
+        let asked = |subtree: Subtree| {
+            (self.session).of_pages(subtree, || base.entry(subtree).map_err(WriterError::Base))
+        };
+        // Whether the subtree that stands as `stood` is entered under
+        // the node `key` of `host`, at any position.
+        let hangs = |stood: &Stood, host: Subtree, key: &[u8]| {
+            let under = stood.merk().and_then(|merk| merk.host.as_ref());
+            under.is_some_and(|under| under.subtree == host && *under.key == *key)
+        };
+        // What the batch says a subtree is not under is held first,
+        // whatever the batch writes (`transactions.md` CV9a).
+        for write in batch.subtrees {
+            let SubtreeWrite::NotUnder { subtree, host } = *write else {
+                continue;
+            };
+            asked(subtree)?;
+            let stood = state.stood(self.session, subtree)?;
+            if hangs(&stood, host.subtree, host.key) {
+                return Err(WriterError::Batch(BatchError::EnteredSince { subtree }));
+            }
+            state.look(self.session, subtree, host.subtree, host.key);
+        }
+        // A move is dated at the read of the node that hosts its
+        // subtree before the batch.
+        for moving in &moves {
+            asked(moving.from)?;
+            let stood = state.stood(self.session, moving.from)?;
+            let Some(host) = stood.merk().and_then(|merk| merk.host.clone()) else {
+                continue;
+            };
+            asked(host.subtree)?;
+            self.date_move(state, base, staged, moving.read, &host)?;
+        }
+        for write in batch.subtrees {
+            match *write {
+                SubtreeWrite::Drop { subtree } | SubtreeWrite::Clear { subtree } => {
+                    asked(subtree)?;
+                    let stood = state.stood(self.session, subtree)?;
+                    if stood.is_nothing() {
+                        return Err(WriterError::Batch(BatchError::NotEntered { subtree }));
+                    }
+                    let clear = matches!(write, SubtreeWrite::Clear { .. });
+                    let root = self.committed_root(state, base, &stood)?;
+                    state.take_out(self.session, subtree, &stood, version, clear, root)?;
+                }
+                // The drop of a subtree under the node its writer found
+                // it under.
+                SubtreeWrite::DropUnder {
+                    subtree,
+                    host,
+                    read,
+                } => {
+                    asked(subtree)?;
+                    let stood = state.stood(self.session, subtree)?;
+                    if stood.is_nothing() {
+                        return Err(WriterError::Batch(BatchError::NotEntered { subtree }));
+                    }
+                    if !hangs(&stood, host.subtree, host.key) {
+                        return Err(WriterError::Batch(BatchError::HungOtherwise { subtree }));
+                    }
+                    // A drop that names the read of its node is dated
+                    // at it: a commit that wrote the node since took
+                    // what the drop was made for. The read is the one
+                    // the handles of the batch were opened at; one that
+                    // cannot be dated is taken as written since.
+                    if read.is_some() {
+                        let dated = staged.stamp.filter(|(count, _)| *count >= state.since);
+                        let unit = Unit::data(host.subtree);
+                        let untouched = dated.is_some_and(|(_, read)| {
+                            let since = self.session.written_since(unit, host.key, read, version);
+                            since == Some(false)
+                        });
+                        // No date is needed where the transaction gave
+                        // the node its value itself: a commit that wrote
+                        // its key since meets that write.
+                        let own = matches!(
+                            state.newest(unit, host.key),
+                            Some(Held::Node { stated: true, .. } | Held::Removed | Held::Flat)
+                        );
+                        if !untouched && !own {
+                            return Err(WriterError::Batch(BatchError::ValueTaken { subtree }));
+                        }
+                    }
+                    let root = self.committed_root(state, base, &stood)?;
+                    state.take_out(self.session, subtree, &stood, version, false, root)?;
+                }
+                // The drop of a subtree where it is entered under the
+                // node its writer names, and nothing where it is not:
+                // also where a drop or a clear of this batch took it
+                // already, with a Merk it was below.
+                SubtreeWrite::DropIfEntered { subtree, host } => {
+                    asked(subtree)?;
+                    let stood = state.stood(self.session, subtree)?;
+                    match hangs(&stood, host.subtree, host.key) {
+                        true => {
+                            let root = self.committed_root(state, base, &stood)?;
+                            state.take_out(self.session, subtree, &stood, version, false, root)?;
+                        }
+                        false => state.look(self.session, subtree, host.subtree, host.key),
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The moves are made together, from the state that the drops
+        // and the clears leave: every Merk is taken from its prefix
+        // before one is entered under its new prefix (MV4).
+        let brought = self.make_moves(state, &moves, moving, base, version)?;
+        // The subtrees that are stated anew: each stays entered and
+        // keeps its Merk, its host and what is below it.
+        for write in batch.subtrees {
+            let SubtreeWrite::Convert {
+                subtree,
+                tree_type,
+                position,
+            } = *write
+            else {
+                continue;
+            };
+            asked(subtree)?;
+            if state.stood(self.session, subtree)?.is_nothing() {
+                return Err(WriterError::Batch(BatchError::NotEntered { subtree }));
+            }
+            state.state_anew(subtree, Some((Small::new(tree_type), position)));
+        }
+        let mut entered = Vec::new();
+        for write in batch.subtrees {
+            let (subtree, tree_type, host, if_absent) = match *write {
+                SubtreeWrite::Enter {
+                    subtree,
+                    tree_type,
+                    host,
+                } => (subtree, tree_type, host, false),
+                SubtreeWrite::EnterIfAbsent {
+                    subtree,
+                    tree_type,
+                    host,
+                } => (subtree, tree_type, host, true),
+                _ => continue,
+            };
+            asked(subtree)?;
+            let stood = state.stood(self.session, subtree)?;
+            let stated = host.map(|host| HostName {
+                subtree: host.subtree,
+                key: host.key.into(),
+                position: host.position,
+            });
+            if let Some(merk) = stood.merk() {
+                match if_absent {
+                    true => same(subtree, merk, tree_type, stated)?,
+                    false => return Err(WriterError::Batch(BatchError::Entered { subtree })),
+                }
+                // The enter stands among what the transaction states,
+                // where the subtree it found is a committed one.
+                if stood.own.is_none() {
+                    state.find(self.session, subtree, merk);
+                }
+                continue;
+            }
+            // The Merk that the host is in is entered, and the new Merk
+            // is below it and below what that one is below.
+            let above = match host {
+                Some(host) => {
+                    asked(host.subtree)?;
+                    let stood = state.stood(self.session, host.subtree)?;
+                    let Some(merk) = stood.merk() else {
+                        let subtree = host.subtree;
+                        return Err(WriterError::Batch(BatchError::NotEntered { subtree }));
+                    };
+                    merk.below()
+                }
+                None => Box::default(),
+            };
+            let host_in_pages = match host {
+                Some(host) if if_absent => self.host_in_pages(state, batch, base, &host)?,
+                Some(_) | None => None,
+            };
+            // The enter itself states the generation and the tree type
+            // of the Merk, whether or not a put of the batch names what
+            // the host hosts: here, among what stands under the
+            // prefixes. The record of the host states the same where
+            // it states what it hosts.
+            let generation = self.session.new_generation()?;
+            let merk = Standing {
+                name: Name::Made(generation.get()),
+                above,
+                generation,
+                pages: None,
+                flat: generation,
+                flat_pages: None,
+                tree_type: Small::new(tree_type),
+                host: stated,
+                root: None,
+                if_absent,
+                cleared: false,
+                host_in_pages,
+                first: state.never_entered(self.session, subtree),
+            };
+            // An enter of a prefix that has a committed subtree, which
+            // the transaction took out with a Merk above it, is no
+            // enter that a commit beside it could have met.
+            let first = match (state.committed_stands(self.session, subtree), if_absent) {
+                (true, _) => None,
+                (false, false) => Some(First::New),
+                (false, true) => Some(First::IfAbsent {
+                    tree_type: merk.tree_type.clone(),
+                    host: merk.host.clone(),
+                }),
+            };
+            state.stand(subtree, Some(Arc::new(merk)), false, first);
+            Counts::add(&self.session.counts().entered);
+            entered.push(subtree);
+        }
+        Ok((entered, brought))
+    }
+
+    /// Dates a move at the read of the node `host` that hosts its
+    /// subtree before the batch, as a kept value is dated at its read
+    /// (`transactions.md` MV2, CF2a). `read` says whether the move
+    /// names one: it is the read that the handles of the batch were
+    /// opened at.
+    ///
+    /// The batch is refused where a commit outside the transaction
+    /// wrote that node's key since the read, or may have
+    /// (`ValueTaken`), and where the node is one that the transaction
+    /// did not write and the move names no read (`NoRead`). A node
+    /// that the transaction wrote itself with its value stated needs
+    /// no date: a commit that wrote its key since meets that write.
+    fn date_move(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        staged: &Staged<'_>,
+        read: bool,
+        host: &HostName,
+    ) -> Result<(), WriterError> {
+        let subtree = host.subtree;
+        let unit = Unit::data(subtree);
+        let version = state.view.version;
+        // A read that was made of the transaction as it is now has
+        // nothing written since.
+        if read && staged.stamp == Some((state.count, version)) {
+            return Ok(());
+        }
+        let untouched = read.then(|| {
+            let dated = staged.stamp.filter(|(count, _)| *count >= state.since);
+            dated.is_some_and(|(_, at)| {
+                self.session.written_since(unit, &host.key, at, version) == Some(false)
+            })
+        });
+        let refused = match (state.newest(unit, &host.key), untouched) {
+            (_, Some(true)) => None,
+            (None, None) => {
+                let there = match state.under(self.session, subtree)? {
+                    Some(under) => {
+                        (self.by_key(state, base, &under, subtree, &host.key)?).is_some()
+                    }
+                    None => false,
+                };
+                there.then_some(BatchError::NoRead { subtree })
+            }
+            (None | Some(Held::Node { stated: false, .. }), Some(false)) => {
+                Some(BatchError::ValueTaken { subtree })
+            }
+            _ => None,
+        };
+        refused.map_or(Ok(()), |refused| Err(WriterError::Batch(refused)))
+    }
+
+    /// Holds the moves of `batch` against what the batch states
+    /// besides, before anything of the batch is applied
+    /// (`transactions.md` MV3). Gives back the prefixes that the moves
+    /// name: those a subtree is taken from, and those one is brought to.
+    fn plan_moves(
+        &self,
+        state: &State,
+        batch: &Batch<'_>,
+        moves: &[Moving<'_>],
+        base: &dyn Base,
+    ) -> Result<(Vec<Subtree>, Vec<Subtree>), WriterError> {
+        let (mut from, mut to): (Vec<Subtree>, Vec<Subtree>) = (Vec::new(), Vec::new());
+        if moves.is_empty() {
+            return Ok((from, to));
+        }
+        let refuse = |refused: BatchError| Err(WriterError::Batch(refused));
+        for moving in moves {
+            let pairs = [(moving.from, moving.to)].into_iter();
+            for (taken, brought) in pairs.chain(moving.below.iter().copied()) {
+                if from.contains(&taken) {
+                    return refuse(BatchError::SubtreeTwice { subtree: taken });
+                }
+                if to.contains(&brought) {
+                    return refuse(BatchError::SubtreeTwice { subtree: brought });
+                }
+                from.push(taken);
+                to.push(brought);
+            }
+        }
+        let named = |subtree: &Subtree| from.contains(subtree) || to.contains(subtree);
+        // What else the batch states of a prefix that a move names. The
+        // one statement it may hold there is the drop of a subtree under
+        // a prefix that a subtree goes to and none is taken from.
+        for write in batch.subtrees {
+            let subtree = write.subtree();
+            if matches!(write, SubtreeWrite::Convert { .. }) && named(&subtree) {
+                return refuse(BatchError::ConvertMoved { subtree });
+            }
+            let refused = match write {
+                SubtreeWrite::Move { .. } => false,
+                SubtreeWrite::Drop { .. }
+                | SubtreeWrite::DropUnder { .. }
+                | SubtreeWrite::DropIfEntered { .. } => from.contains(&subtree),
+                _ => named(&subtree),
+            };
+            if refused {
+                return refuse(BatchError::Moved { subtree });
+            }
+        }
+        if let Some(merk) = batch.merks.iter().find(|merk| named(&merk.subtree)) {
+            let subtree = merk.subtree;
+            return refuse(BatchError::Moved { subtree });
+        }
+        let under = |record: &&RecordWrite<'_>| named(&record.unit().subtree);
+        if let Some(record) = batch.records.iter().find(under) {
+            let subtree = record.unit().subtree;
+            return refuse(BatchError::Moved { subtree });
+        }
+        let asked = |subtree: Subtree| {
+            (self.session).of_pages(subtree, || base.entry(subtree).map_err(WriterError::Base))
+        };
+        for moving in moves {
+            // The host that the move states is in no Merk that a move
+            // of the batch names.
+            if named(&moving.host.subtree) {
+                let subtree = moving.host.subtree;
+                return refuse(BatchError::Moved { subtree });
+            }
+            // The batch puts the node that the move states as the
+            // host, and that node names the moved subtree at no other
+            // position than the stated one.
+            let of_host = (batch.merks.iter()).filter(|merk| merk.subtree == moving.host.subtree);
+            let put = of_host
+                .flat_map(|merk| merk.nodes)
+                .find(|node| node.key == moving.host.key);
+            let at = usize::from(moving.host.position);
+            let misplaced = |hosted: &[Subtree]| {
+                let mut places = hosted.iter().enumerate();
+                places.any(|(place, hosted)| *hosted == moving.to && place != at)
+            };
+            let hosts = match put.map(|put| put.hosted) {
+                None => false,
+                Some(Hosted::Keep) => true,
+                Some(Hosted::Set(hosted)) => !misplaced(hosted),
+            };
+            if !hosts {
+                let subtree = moving.from;
+                return refuse(BatchError::MoveHost { subtree });
+            }
+            asked(moving.from)?;
+            let Some(moved) = state.stood(self.session, moving.from)?.merk().cloned() else {
+                continue;
+            };
+            // The batch drops or clears no subtree that the moved one is
+            // below, and none that is below the moved one.
+            for write in batch.subtrees.iter().filter(|write| write.leaves()) {
+                asked(write.subtree())?;
+                let stood = state.stood(self.session, write.subtree())?;
+                let names = [stood.own.as_ref(), stood.committed.as_ref()];
+                for leaving in names.into_iter().flatten() {
+                    if moved.above.contains(&leaving.name) || leaving.above.contains(&moved.name) {
+                        let subtree = moving.from;
+                        return refuse(BatchError::Moved { subtree });
+                    }
+                }
+            }
+        }
+        Ok((from, to))
+    }
+
+    /// Makes the moves of a batch, which name the prefixes `named`
+    /// ([`Self::plan_moves`]), from the state that the drops and the
+    /// clears of the batch left (`transactions.md` MV1, MV2, MV4).
+    /// Gives back the prefixes that a Merk was brought to.
+    ///
+    /// No node and no flat record is copied. A moved Merk goes to its
+    /// new prefix with the generation its nodes are kept under, the
+    /// generation of its flat records, and the prefix under which the
+    /// pages have both. It takes another name there and leaves the one
+    /// it had: what is entered below it, and that the move does not
+    /// name, stands no more, as below a Merk that is dropped. A subtree
+    /// that the move names goes to its new prefix with the new name in
+    /// place of the old among the Merks it is below, and its host in
+    /// the Merk above it under that Merk's new prefix.
+    fn make_moves(
+        &self,
+        state: &mut State,
+        moves: &[Moving<'_>],
+        named: (Vec<Subtree>, Vec<Subtree>),
+        base: &dyn Base,
+        version: u64,
+    ) -> Result<Vec<Subtree>, WriterError> {
+        if moves.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (from, to) = named;
+        let refuse = |refused: BatchError| Err(WriterError::Batch(refused));
+        let asked = |subtree: Subtree| {
+            (self.session).of_pages(subtree, || base.entry(subtree).map_err(WriterError::Base))
+        };
+        let mut entry = Took {
+            serial: 0,
+            first: version,
+            met: false,
+            prefixes: from.iter().chain(&to).copied().collect(),
+            cleared: Vec::new(),
+            names: Vec::new(),
+            above: Vec::new(),
+            moved: true,
+            range: None,
+            dropped: Vec::new(),
+        };
+        // Each Merk that goes: the prefix it is taken from, the prefix
+        // it is brought to, and the Merk as it stands there.
+        let mut going: Vec<(Subtree, Subtree, Arc<Standing>)> = Vec::new();
+        let mut left = Vec::new();
+        // The Merks of its own that the transaction entered where a
+        // commit has entered one since, and that a move takes: the
+        // generation of its own, and that of the committed one.
+        let mut merged = Vec::new();
+        for moving in moves {
+            asked(moving.from)?;
+            let stood = state.stood(self.session, moving.from)?;
+            let merk = match (&stood.own, &stood.committed) {
+                // Both stand under the prefix: the transaction's records
+                // go into the committed Merk, as they do at its commit
+                // ([`Self::settle`]), and that Merk is moved.
+                (Some(own), Some(committed)) => {
+                    let subtree = moving.from;
+                    match own.if_absent {
+                        true => same(subtree, committed, &own.tree_type, own.host.clone())?,
+                        false => return refuse(BatchError::Entered { subtree }),
+                    }
+                    merged.push((own.generation, committed.generation));
+                    left.push(own.name);
+                    Arc::clone(committed)
+                }
+                (Some(merk), None) | (None, Some(merk)) => Arc::clone(merk),
+                (None, None) => {
+                    let subtree = moving.from;
+                    return refuse(BatchError::NotEntered { subtree });
+                }
+            };
+            // The host that the move states is in the Merk of the host
+            // the subtree has, at its position, and the batch puts it.
+            let subtree = moving.from;
+            let hangs = (merk.host.as_ref()).is_some_and(|host| {
+                host.subtree == moving.host.subtree && host.position == moving.host.position
+            });
+            if !hangs {
+                return refuse(BatchError::MoveHost { subtree });
+            }
+            // What the move names below: each a subtree below the moved
+            // one, or no subtree.
+            let mut pairs = Vec::new();
+            for (old, new) in moving.below {
+                asked(*old)?;
+                let Some(below) = state.stood(self.session, *old)?.merk().cloned() else {
+                    continue;
+                };
+                if !below.above.contains(&merk.name) {
+                    return refuse(BatchError::Moved { subtree: *old });
+                }
+                pairs.push((*old, *new, below));
+            }
+            // What it does not name: a subtree with a node, and one that
+            // is named below one that leaves, refuse the batch.
+            let of_pages = match (merk.name, merk.pages) {
+                (Name::Pages(_), Some(prefix)) => {
+                    let below = base.below(prefix).map_err(WriterError::Base)?;
+                    let mut entries = Vec::with_capacity(below.len());
+                    for (subtree, entry) in below {
+                        let cached = (self.session)
+                            .of_pages(subtree, || Ok::<_, WriterError>(Some(entry)))?;
+                        entries.extend(cached.map(|merk| (subtree, merk)));
+                    }
+                    entries
+                }
+                _ => Vec::new(),
+            };
+            let goes = |name: &Name| pairs.iter().any(|(_, _, below)| below.name == *name);
+            for (subtree, below, committed) in state.all_below(self.session, merk.name, of_pages) {
+                let is_named = pairs.iter().any(|(old, ..)| *old == subtree);
+                let has_node = state.root_of(&below, committed).is_some();
+                // The Merks between it and the moved one all go.
+                let at = below.above.iter().position(|name| *name == merk.name);
+                let between = at.map_or(&[][..], |at| &below.above[at + 1..]);
+                let carried = between.iter().all(goes);
+                if (!is_named && has_node) || (is_named && !carried) {
+                    return refuse(BatchError::MoveUnnamed { subtree });
+                }
+            }
+            // A new name: the generation stays.
+            let name = Name::Made(self.session.new_generation()?.get());
+            let stated = HostName {
+                subtree: moving.host.subtree,
+                key: moving.host.key.into(),
+                position: moving.host.position,
+            };
+            if let Some(committed) = &stood.committed {
+                entry.names.push(committed.name);
+                entry.above.extend(committed.above.iter().copied());
+            }
+            left.push(merk.name);
+            let prefix_of = |subtree: Subtree| {
+                let moved = [(moving.from, moving.to)].into_iter();
+                let mut pairs = moved.chain(moving.below.iter().copied());
+                pairs.find(|(old, _)| *old == subtree).map(|(_, new)| new)
+            };
+            for (old, new, below) in pairs {
+                let renamed = |above: &Name| match *above == merk.name {
+                    true => name,
+                    false => *above,
+                };
+                let host = below.host.clone().map(|host| HostName {
+                    subtree: prefix_of(host.subtree).unwrap_or(host.subtree),
+                    ..host
+                });
+                let below = Standing {
+                    above: below.above.iter().map(renamed).collect(),
+                    host,
+                    cleared: false,
+                    first: false,
+                    ..Standing::clone(&below)
+                };
+                going.push((old, new, Arc::new(below)));
+            }
+            let moved = Standing {
+                name,
+                host: Some(stated),
+                if_absent: false,
+                cleared: false,
+                host_in_pages: None,
+                first: false,
+                ..Standing::clone(&merk)
+            };
+            going.push((moving.from, moving.to, Arc::new(moved)));
+        }
+        // A prefix that a subtree is brought to has no subtree that no
+        // move of the batch takes from there.
+        for brought in to.iter().filter(|brought| !from.contains(brought)) {
+            asked(*brought)?;
+            if !state.stood(self.session, *brought)?.is_nothing() {
+                let subtree = *brought;
+                return refuse(BatchError::Entered { subtree });
+            }
+        }
+        // Every Merk is taken from its prefix, with the flat records
+        // that the transaction wrote under it, before one is entered.
+        let mut carried = Vec::new();
+        for (old, new, _) in &going {
+            let first = (Unit::new(Column::Data, *old), Box::<[u8]>::default());
+            let of_old =
+                (state.flat.range(first..)).take_while(|((unit, _), _)| unit.subtree == *old);
+            let of_old: Vec<_> = of_old
+                .map(|(at, value)| (at.clone(), value.clone()))
+                .collect();
+            for ((unit, key), value) in of_old {
+                state.flat.remove(&(unit, key.clone()));
+                if state.marked() {
+                    let before = Some(value.clone());
+                    state.undo.push(Undo::Flat((unit, key.clone()), before));
+                }
+                carried.push((Unit::new(unit.column, *new), key, value));
+            }
+        }
+        for (own, committed) in merged {
+            state.renote(own, committed);
+        }
+        for name in left {
+            state.leave(name);
+        }
+        for (old, ..) in &going {
+            state.stand(*old, None, true, None);
+            if state.subtrees.anew.contains_key(old) {
+                state.state_anew(*old, None);
+            }
+        }
+        // A prefix that a subtree is brought to is taken by the move:
+        // what a commit enters there afterwards is not read through the
+        // moved Merk, and where the prefix had no committed subtree the
+        // move is the transaction's enter of one that is new there,
+        // which its commit is held to (`transactions.md` MV3, MV6).
+        for (_, new, merk) in going {
+            let first = (!state.committed_stands(self.session, new)).then_some(First::New);
+            state.stand(new, Some(merk), true, first);
+        }
+        for (unit, key, value) in carried {
+            state.put_flat(unit, &key, value);
+        }
+        state.take_whole(entry);
+        Ok(to)
+    }
+
+    /// The key of the root of the Merk that the transaction writes
+    /// into under `subtree`, which it reads and writes as `under` says.
+    fn root_under(
+        &self,
+        state: &State,
+        subtree: Subtree,
+        under: &Under,
+    ) -> Result<Option<Key>, WriterError> {
+        if let Some(own) = state.subtrees.roots.get(&under.own) {
+            return Ok(own.clone());
+        }
+        if state.quiet() {
+            let pages = self.session.cached(subtree).flatten();
+            let entered = pages.as_ref().and_then(|pages| pages.root.clone());
+            return Ok(match state.view.subtrees.roots.is_empty() {
+                true => entered,
+                false => {
+                    let theirs = (state.view.subtrees.roots).get(&under.own.get().to_be_bytes());
+                    theirs.map_or(entered, Clone::clone)
+                }
+            });
+        }
+        let stood = state.stood(self.session, subtree)?;
+        Ok(match (&stood.own, &stood.committed) {
+            (Some(own), _) => state.root_of(own, false),
+            (None, Some(committed)) => state.root_of(committed, true),
+            (None, None) => None,
+        })
+    }
+
+    /// What the transaction has entered under `subtree`: the tree type
+    /// and the host of the subtree that stands there for it, and the
+    /// key of the root of its Merk. While the session holds nothing of
+    /// any subtree and no root that a change set stated, the answer is
+    /// the pages' and nothing is asked.
+    pub fn entry<P: Pages>(&self, pages: &P, subtree: Subtree) -> Result<Entered, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        let unit = Unit::data(subtree);
+        self.claim_read(&mut state, unit, |at| {
+            session.of_pages(at, || pages.entry(at))
+        })?;
+        let rooted = state.subtrees.roots.is_empty() && state.view.subtrees.roots.is_empty();
+        if state.quiet() && rooted {
+            return Ok(Entered::Pages);
+        }
+        (self.session).of_pages(subtree, || pages.entry(subtree))?;
+        let stood = state.stood(self.session, subtree)?;
+        let (merk, committed) = match (&stood.own, &stood.committed) {
+            (Some(own), _) => (own, false),
+            (None, Some(committed)) => (committed, true),
+            (None, None) => return Ok(Entered::Nothing),
+        };
+        Ok(Entered::This {
+            tree_type: merk.tree_type.to_vec(),
+            host: merk.host.clone(),
+            root_key: state.root_of(merk, committed).map(|root| root.to_vec()),
+        })
+    }
+
+    /// For a subtree that is entered if it is absent under `host`:
+    /// whether the pages have a node under the host's key, which the
+    /// commit of the transaction holds the subtree to
+    /// (`transactions.md` CV9a). `None` where that is not asked: the
+    /// transaction's newest write under the host's key is a node, of
+    /// this batch or of one before.
+    fn host_in_pages(
+        &self,
+        state: &State,
+        batch: &Batch<'_>,
+        base: &dyn Base,
+        host: &HostPut<'_>,
+    ) -> Result<Option<bool>, WriterError> {
+        let puts = |merk: &MerkWrite<'_>| {
+            merk.subtree == host.subtree && merk.nodes.iter().any(|node| node.key == host.key)
+        };
+        let wrote = state.newest(Unit::data(host.subtree), host.key);
+        if batch.merks.iter().any(puts) || matches!(wrote, Some(Held::Node { .. })) {
+            return Ok(None);
+        }
+        let under = state.under(self.session, host.subtree)?;
+        let Some(prefix) = under.and_then(|under| under.pages) else {
+            return Ok(Some(false));
+        };
+        Counts::add(&self.session.counts().base_reads_at_writes);
+        let found = base.find(prefix, host.key).map_err(WriterError::Base)?;
+        Ok(Some(found.is_some()))
+    }
+
+    /// How the transaction writes under `subtree`, where a subtree is
+    /// entered there. Where none is, the write is refused: as a
+    /// conflict where a commit took the subtree out since the batch was
+    /// staged, which its caller answers by making its reads and writes
+    /// again, and as a write into a subtree that is not entered
+    /// otherwise.
+    fn written_under(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        subtree: Subtree,
+        told: &Told<'_, '_>,
+    ) -> Result<Under, WriterError> {
+        let asked = || base.entry(subtree).map_err(WriterError::Base);
+        let under = match state.quiet() {
+            true => {
+                let (generation, entered) = state.in_pages(self.session, subtree, asked)?;
+                entered.then_some(Under {
+                    own: generation,
+                    committed: Some(generation),
+                    pages: Some(subtree),
+                    first: true,
+                })
+            }
+            false => match state.resolved(subtree) {
+                Some(under) => under,
+                None => {
+                    self.session.of_pages(subtree, asked)?;
+                    state.under(self.session, subtree)?
+                }
+            },
+        };
+        under.ok_or_else(|| {
+            let staged = told.stamp.filter(|(count, _)| *count >= told.since);
+            let names = state.committed_above(self.session, subtree);
+            let taken = staged.is_some_and(|(_, version)| {
+                (self.session).took_since(subtree, &names, version, told.now)
+            });
+            WriterError::Batch(match taken {
+                true => BatchError::ValueTaken { subtree },
+                false => BatchError::NotEntered { subtree },
+            })
+        })
+    }
+
+    /// Applies the change sets and the records of `batch`, whose
+    /// subtrees are applied: `named` are the subtrees that it entered
+    /// a Merk under, those that a move of it brought a Merk to, and
+    /// whether it took a subtree out.
+    fn apply_rest(
+        &self,
+        state: &mut State,
+        batch: &Batch<'_>,
+        staged: &Staged<'_>,
+        base: &dyn Base,
+        named: (&[Subtree], &[Subtree], bool),
+    ) -> Result<Applied, WriterError> {
+        let (entered, brought, took) = named;
+        // A transaction that a commit has met writes under no subtree
+        // that a move of it decides (`transactions.md` MV7).
+        if state.met > 0 && state.holds_a_move() {
+            let merks = batch.merks.iter().map(|merk| merk.subtree);
+            let records = batch.records.iter().map(|record| record.unit().subtree);
+            let mut written = merks.chain(records);
+            let decided = written.find(|subtree| state.decided_by_a_move(self.session, *subtree));
+            if let Some(subtree) = decided {
+                return Err(WriterError::Batch(BatchError::MovedByKey { subtree }));
+            }
+        }
+        // A drop, a clear and a move end every place that was read
+        // before (PN8): no place of a batch that took a subtree out is
+        // followed. A drop of a subtree if it is entered that found
+        // none changed nothing, and ends no place.
+        let as_read = (!took && staged.stamp == Some((state.count, state.view.version)))
+            || planted(Fault::StampIgnored);
+        Counts::add(&self.session.counts().applications);
+        if !as_read {
+            Counts::add(&self.session.counts().by_key_applications);
+        }
+        let since = state.since;
+        // An application by key, or of a batch that is not tight, can
+        // leave a record that the tree of its Merk does not reach: from
+        // then on a key that a handle does not find in that Merk may
+        // have a node.
+        let tight = as_read && staged.tight;
+        let entered = |subtree: Subtree| entered.contains(&subtree);
+        let brought = |subtree: Subtree| brought.contains(&subtree);
+        let root_of = |subtree: Subtree| {
+            let stated = |merk: &MerkWrite<'_>| match merk.root {
+                RootPut::Set(root) if merk.subtree == subtree => Some(root.map(Key::new)),
+                RootPut::Set(_) | RootPut::Keep => None,
+            };
+            batch.merks.iter().find_map(stated)
+        };
+        let told = Told {
+            as_read,
+            kept: staged.kept,
+            made: staged.made,
+            tight,
+            stamp: staged.stamp,
+            since,
+            now: state.view.version,
+            entered: &entered,
+            brought: &brought,
+            root_of: &root_of,
+        };
+        let version = state.view.version;
+        let mut applied = Applied::default();
+        let mut planned = Planned::default();
+        // The subtrees that the batch removes under if they are entered
+        // (`transactions.md` CV9a), and that are not: each removal is a
+        // write of its key all the same, and nothing else.
+        let mut not_entered = Vec::new();
+        for write in batch.subtrees {
+            let SubtreeWrite::RemoveIfEntered { subtree } = *write else {
+                continue;
+            };
+            let asked = || base.entry(subtree).map_err(WriterError::Base);
+            let pages = self.session.of_pages(subtree, asked)?;
+            let nothing = match state.quiet() {
+                true => pages.is_none(),
+                false => state.stood(self.session, subtree)?.is_nothing(),
+            };
+            if nothing {
+                not_entered.push(subtree);
+            }
+        }
+        for merk in batch.merks {
+            if not_entered.contains(&merk.subtree) {
+                let puts = !merk.nodes.is_empty() || matches!(merk.root, RootPut::Set(Some(_)));
+                if puts {
+                    let subtree = merk.subtree;
+                    return Err(WriterError::Batch(BatchError::IfEntered { subtree }));
+                }
+                let unit = Unit::data(merk.subtree);
+                for key in merk.removed {
+                    planned
+                        .dated
+                        .push((unit, Key::new(key), Held::Removed, false));
+                }
+                continue;
+            }
+            self.plan_merk(state, merk, base, &told, &mut planned, &mut applied)?;
+        }
+        if !batch.subtrees.is_empty() || !planned.rooted.is_empty() {
+            self.plan_owed(state, batch, base, &told, &mut planned)?;
+        }
+        // A host that the batch puts states the root of each Merk it
+        // hosts as the whole batch leaves it, wherever the host stands
+        // in the batch: so after every change set is planned.
+        for (at, hosted, before) in std::mem::take(&mut planned.hosts) {
+            let hosts = self.state_hosts(state, base, hosted, &before, &planned, &told)?;
+            if let (_, _, Entry::Record(record) | Entry::Hashes(record), _) = &mut planned.put[at] {
+                let record = Arc::make_mut(record);
+                // What a node hosts is stated by its whole record.
+                if hosts != before {
+                    record.changed = record.changed.with(Changed::WHOLE);
+                }
+                record.hosts = hosts;
+            }
+        }
+        for (at, hosted, before) in std::mem::take(&mut planned.owed) {
+            let hosted = Some(hosted.as_slice());
+            let hosts = self.state_hosts(state, base, hosted, &before, &planned, &told)?;
+            let (_, _, entry, noted) = &mut planned.put[at];
+            // A record that states what its element hosts is a record,
+            // and is noted under its key.
+            if let Entry::Hashes(record) = entry {
+                *entry = Entry::Record(Arc::clone(record));
+            }
+            if let Entry::Record(record) = entry {
+                let record = Arc::make_mut(record);
+                if hosts != before {
+                    record.changed = record.changed.with(Changed::WHOLE);
+                }
+                record.hosts = hosts;
+            }
+            *noted = true;
+        }
+        // A flat record is written under a subtree that is entered.
+        for record in batch.records {
+            let subtree = record.unit().subtree;
+            if not_entered.contains(&subtree) {
+                if matches!(record, RecordWrite::Put { .. }) {
+                    return Err(WriterError::Batch(BatchError::IfEntered { subtree }));
+                }
+                continue;
+            }
+            self.written_under(state, base, subtree, &told)?;
+        }
+        // The keys that each removal of a range removes of what is
+        // committed: those of the view, and those of the pages.
+        let mut ranged = Vec::new();
+        for record in batch.records {
+            if let RecordWrite::DeleteRange { unit, start, end } = *record {
+                ranged.push(self.committed_in(state, base, unit, start, end)?);
+            }
+        }
+        let mut ranged = ranged.into_iter();
+        // Everything was read: from here nothing fails.
+        for (generation, identity, key, cell) in planned.removed {
+            state.put(
+                generation,
+                identity,
+                Entry::Removed(Arc::new((key.clone(), cell))),
+            );
+            state.note(generation, &key, None);
+        }
+        for (generation, identity, entry, noted) in planned.put {
+            if noted {
+                let key = Key::new(entry.key());
+                state.note(generation, &key, Some(identity));
+            }
+            state.put(generation, identity, entry);
+        }
+        for place in planned.unplaced {
+            state.places.remove(&place);
+        }
+        for (merk, root) in planned.roots {
+            state.set_root(merk, root);
+        }
+        state.subtrees.page_roots.extend(planned.page_roots);
+        for merk in planned.unreached {
+            state.reach_no_more(merk);
+        }
+        state.date(&planned.dated, version);
+        for (unit, key) in &planned.taken {
+            state.take(*unit, key);
+        }
+        for record in batch.records {
+            let (unit, key, value) = match *record {
+                RecordWrite::Put { unit, key, value } => {
+                    (unit, key, Some(Arc::<[u8]>::from(value)))
+                }
+                RecordWrite::Delete { unit, key } => (unit, key, None),
+                // The records are applied in their order: the range
+                // takes what the transaction holds in it now, an earlier
+                // put of the batch among it, and what is committed in
+                // it. It is one entry of the write set, and each record
+                // it removes is a write of its key.
+                RecordWrite::DeleteRange { unit, start, end } => {
+                    let mut keys: BTreeSet<Vec<u8>> = ranged.next().unwrap_or_default();
+                    let first = (unit, Box::<[u8]>::from(start));
+                    let own = (state.flat.range(first..)).take_while(|((of, key), _)| {
+                        *of == unit && end.is_none_or(|end| &**key < end)
+                    });
+                    keys.extend(own.map(|((_, key), _)| key.to_vec()));
+                    for key in keys {
+                        state.put_flat(unit, &key, None);
+                        state.date(&[(unit, Key::new(&key), Held::Flat, false)], version);
+                    }
+                    state.take_whole(Took {
+                        serial: 0,
+                        first: version,
+                        met: false,
+                        prefixes: Vec::new(),
+                        cleared: Vec::new(),
+                        names: Vec::new(),
+                        above: Vec::new(),
+                        moved: false,
+                        range: Some((unit, start.into(), end.map(Into::into))),
+                        dropped: Vec::new(),
+                    });
+                    continue;
+                }
+            };
+            // The removal of a record that is not there is a write of
+            // its key all the same (ST5).
+            let undated = value.is_none()
+                && planted(Fault::RemovalOfNothingUndated)
+                && !self.has_flat(state, base, unit, key)?;
+            state.put_flat(unit, key, value);
+            if !undated {
+                state.date(&[(unit, Key::new(key), Held::Flat, false)], version);
+            }
+        }
+        if !planted(Fault::ApplicationKeepsStamp) {
+            state.count += 1;
+        }
+        Ok(applied)
+    }
+
+    /// The keys of the flat records of `unit` from `start` to before
+    /// `end` that are committed, as the transaction reads them: those
+    /// that the commits of its view wrote, and those of the pages.
+    fn committed_in(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        unit: Unit,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<BTreeSet<Vec<u8>>, WriterError> {
+        let (merk, prefix) = match state.quiet() {
+            true => (self.session.generation(unit.subtree)?, Some(unit.subtree)),
+            false => {
+                let stood = state.stood(self.session, unit.subtree)?;
+                match stood.committed.as_ref().or(stood.own.as_ref()) {
+                    Some(merk) => flat_of(merk, unit.column),
+                    None => return Ok(BTreeSet::new()),
+                }
+            }
+        };
+        let mut keys = BTreeSet::new();
+        // The records of one column of a Merk lie together in the view,
+        // in the order of their keys.
+        let before = flat_key(unit.column, merk, &[]).len();
+        let first = flat_key(unit.column, merk, start);
+        let held = state
+            .view
+            .flat
+            .range(std::ops::Bound::Included(&first), false);
+        for (at, value) in held {
+            let of_merk = at.len() >= before && at[..before] == first[..before];
+            let key = at.get(before..).unwrap_or_default();
+            if !of_merk || end.is_some_and(|end| key >= end) {
+                break;
+            }
+            if value.is_some() {
+                keys.insert(key.to_vec());
+            }
+        }
+        if let Some(prefix) = prefix {
+            let unit = Unit::new(unit.column, prefix);
+            let of_pages = base
+                .flat_keys(unit, start, end)
+                .map_err(WriterError::Base)?;
+            keys.extend(of_pages);
+        }
+        Ok(keys)
+    }
+
+    /// Whether the transaction reads a flat record under `key` of `unit`.
+    fn has_flat(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        unit: Unit,
+        key: &[u8],
+    ) -> Result<bool, WriterError> {
+        if let Some(own) = state.flat.get(&(unit, Box::<[u8]>::from(key))) {
+            return Ok(own.is_some());
+        }
+        match Self::committed_flat(state, self.session, unit, key)? {
+            Flat::Held(held) => Ok(held.is_some()),
+            Flat::Pages(prefix) => {
+                let under = base.record(Unit::new(unit.column, prefix), key);
+                Ok(under.map_err(WriterError::Base)?.is_some())
+            }
+        }
+    }
+
+    /// The node under `key` as the transaction holds it by its key
+    /// (`transactions.md` RD3): the node of its own newest write of the
+    /// key, else the committed node under the key, in the Merk that
+    /// stands under the prefix as `under` says. Its identity and, where
+    /// the pages were asked, their record.
+    fn by_key(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        under: &Under,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<Option<(Identity, Option<Record>)>, WriterError> {
+        let own = match planted(Fault::OwnWriteNotAskedByKey) {
+            true => None,
+            false => state.newest(Unit::data(subtree), key),
+        };
+        match own {
+            Some(Held::Node { identity, .. }) => return Ok(Some((identity, None))),
+            Some(Held::Removed) => return Ok(None),
+            Some(Held::Flat) | None => {}
+        }
+        if let Some(noted) = Self::noted_in(state, under, key) {
+            return Ok(noted.map(|identity| (identity, None)));
+        }
+        // The pages are asked only for a Merk of theirs that stands.
+        let Some(prefix) = under.pages else {
+            return Ok(None);
+        };
+        Counts::add(&self.session.counts().base_reads_at_writes);
+        let Some(record) = base.find(prefix, key).map_err(WriterError::Base)? else {
+            return Ok(None);
+        };
+        let identity = match record.cell {
+            Some(cell) => self.session.identity_at(cell)?,
+            None => None,
+        };
+        let identity = identity.ok_or(WriterError::BaseTooLarge)?;
+        Ok(Some((identity, Some(record))))
+    }
+
+    /// Whether the newest write of `key` under `subtree` by the
+    /// transaction is the node `identity`. It is asked of a transaction
+    /// that a commit has met: any other holds a node under one key.
+    fn wrote_as(state: &State, subtree: Subtree, key: &[u8], identity: Identity) -> bool {
+        let newest = state.newest(Unit::data(subtree), key);
+        matches!(newest, Some(Held::Node { identity: own, .. }) if own == identity)
+    }
+
+    /// What the transaction holds of the node `identity`, which the pages
+    /// have as `page` where they were asked already. `pages` is the
+    /// prefix under which the pages have the node's Merk, where they
+    /// have it.
+    #[allow(clippy::too_many_arguments)]
+    fn old(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        pages: Option<Subtree>,
+        key: &[u8],
+        identity: Identity,
+        at: Option<NodeHandle>,
+        page: Option<Record>,
+        own: bool,
+    ) -> Result<Option<Old>, WriterError> {
+        // A transaction that a commit has met holds an entry of its own
+        // for a node only where its newest write of the key names that
+        // node: the identity alone names the committed side.
+        let held = match own || state.met == 0 {
+            true => state.own.get(identity),
+            false => None,
+        };
+        let entry = held.or_else(|| state.view.nodes.get(identity));
+        match entry {
+            Some(Entry::Record(record)) => return Ok(Some(Old::Record(Arc::clone(record)))),
+            Some(Entry::Hashes(record)) => return Ok(Some(Old::Page(Arc::clone(record)))),
+            Some(Entry::Removed(_)) => return Ok(None),
+            None => {}
+        }
+        if let Some(page) = page {
+            return Ok(Some(Old::Page(Arc::new(page))));
+        }
+        if let Some(seen) = state.seen.get(&identity) {
+            return Ok((*seen.key == *key).then(|| Old::Page(Arc::clone(seen))));
+        }
+        match (at.filter(|at| !at.has_no_cell()), pages) {
+            (Some(at), Some(prefix)) => {
+                Counts::add(&self.session.counts().base_reads_at_writes);
+                let page = base.node(prefix, key, at).map_err(WriterError::Base)?;
+                Ok(page.map(|page| Old::Page(Arc::new(page))))
+            }
+            (None, _) | (_, None) => Ok(None),
+        }
+    }
+
+    /// Reads the node under `root`, the key that the Merk of the change
+    /// set `merk` has as its root once the batch is applied, where the
+    /// entry of that Merk will name it and the commit cannot: a Merk
+    /// that nothing hosts states its entry with the root by its node
+    /// where a transaction moves the root or is the first to mark the
+    /// Merk. The commit has the node from a write of it or from the
+    /// layer's note of its key, and reads no page: a root that is
+    /// neither is read here, once, and kept (`Own::page_roots`).
+    fn plan_page_root(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        under: &Under,
+        merk: &MerkWrite<'_>,
+        root: &[u8],
+        planned: &mut Planned<'_>,
+    ) -> Result<(), WriterError> {
+        let subtree = merk.subtree;
+        let written = merk.nodes.iter().any(|node| node.key == root);
+        if written || merk.removed.contains(&root) {
+            return Ok(());
+        }
+        if state.host_of(self.session, subtree)?.is_some() {
+            return Ok(());
+        }
+        if let Some((identity, Some(_))) = self.by_key(state, base, under, subtree, root)? {
+            (planned.page_roots).push((under.own, Key::new(root), identity));
+        }
+        Ok(())
+    }
+
+    /// Reads what the change set `merk` does to the transaction, and
+    /// changes nothing.
+    fn plan_merk<'a>(
+        &self,
+        state: &State,
+        merk: &MerkWrite<'a>,
+        base: &dyn Base,
+        told: &Told<'_, '_>,
+        planned: &mut Planned<'a>,
+        applied: &mut Applied,
+    ) -> Result<(), WriterError> {
+        let subtree = merk.subtree;
+        let unit = Unit::data(subtree);
+        let under = self.written_under(state, base, subtree, told)?;
+        let generation = under.own;
+        let counts = self.session.counts();
+        // A node that its handle made is one that no key has where the
+        // batch is tight and applied as its handles read, in a Merk
+        // whose tree reaches every record: no application before left
+        // one there that it does not.
+        let reached = !state.may_hold_unreached(&under) || planted(Fault::MadeWhateverCameBefore);
+        let made_is_new = (told.tight && reached) || planted(Fault::MadeWhateverTheStamp);
+        let beside = !state.unreached.is_empty() || !state.view.subtrees.unreached.is_empty();
+        // The first batch that marks the Merk: the record of its host
+        // says so from here on, and so does the entry of a Merk that
+        // nothing hosts.
+        let marks = !told.tight && !state.may_hold_unreached(&under);
+        if !told.tight {
+            planned.unreached.push(generation);
+            if marks {
+                planned.rooted.push(subtree);
+                planned.marked.push(subtree);
+            }
+        }
+        // The root that the change set states is kept where it is
+        // another than the Merk has: a commit of a Merk states its
+        // root whether it changed or not.
+        let mut moved = false;
+        if let RootPut::Set(root) = merk.root {
+            let known = self.root_under(state, subtree, &under)?;
+            if known.as_deref() != root {
+                planned.roots.push((generation, root.map(Key::new)));
+                planned.rooted.push(subtree);
+                moved = true;
+                if let Some(root) = root {
+                    self.plan_page_root(state, base, &under, merk, root, planned)?;
+                }
+            }
+        }
+        if marks
+            && !moved
+            && let Some(root) = self.root_under(state, subtree, &under)?
+        {
+            self.plan_page_root(state, base, &under, merk, &root, planned)?;
+        }
+        // A change set has its nodes in the order of their keys, each
+        // once. One that has not is searched node by node.
+        let in_order = merk.nodes.windows(2).all(|pair| pair[0].key < pair[1].key);
+        let removed_in_order = merk.removed.windows(2).all(|pair| pair[0] < pair[1]);
+        // The identity of each written node, as its key has it now, and
+        // what the node replaces.
+        let mut nodes: Vec<(Identity, Old)> = Vec::with_capacity(merk.nodes.len());
+        for node in merk.nodes {
+            // The handle's place of the node names it only while the
+            // transaction is as the handle read it.
+            let named = node.at.filter(|_| told.as_read);
+            let named = named.map(|at| self.session.identity_at(at));
+            let hinted = match named.transpose()?.flatten() {
+                Some(identity) => {
+                    let pages = under.pages;
+                    let own = state.met > 0 && Self::wrote_as(state, subtree, node.key, identity);
+                    let old =
+                        self.old(state, base, pages, node.key, identity, node.at, None, own)?;
+                    old.map(|old| (identity, old))
+                }
+                None => None,
+            };
+            // A node that its handle made is under a key that had no
+            // node as the handle read its Merk. While the transaction
+            // is as the handle read it the key has none now, and the
+            // node takes its identity with nothing looked up.
+            let made = node.at.is_none() && made_is_new && (told.made)(subtree, node.key);
+            let found = match hinted {
+                Some(found) => found,
+                None if made => {
+                    if beside {
+                        Counts::add(&counts.made_beside_unreached);
+                    }
+                    let identity = self.session.source.take();
+                    (identity.ok_or(WriterError::NoIdentityLeft)?, Old::None)
+                }
+                None => match self.by_key(state, base, &under, subtree, node.key)? {
+                    Some((identity, page)) => {
+                        let pages = under.pages;
+                        let own =
+                            state.met > 0 && Self::wrote_as(state, subtree, node.key, identity);
+                        let old =
+                            self.old(state, base, pages, node.key, identity, None, page, own)?;
+                        (identity, old.unwrap_or(Old::None))
+                    }
+                    None => {
+                        let identity = self.session.source.take();
+                        (identity.ok_or(WriterError::NoIdentityLeft)?, Old::None)
+                    }
+                },
+            };
+            // A transaction that a commit has met finds its entries by
+            // prefix and key. A commit that moved a Merk has its nodes
+            // under another prefix, so the node of this key can be one
+            // that the transaction holds as its write of another key:
+            // this write then takes an identity of its own, and leaves
+            // that entry as it is. Such a transaction does not commit.
+            let (identity, old) = found;
+            let elsewhere = state.met > 0
+                && state.own.get(identity).is_some()
+                && !Self::wrote_as(state, subtree, node.key, identity);
+            let identity = match elsewhere {
+                true => (self.session.source.take()).ok_or(WriterError::NoIdentityLeft)?,
+                false => identity,
+            };
+            nodes.push((identity, old));
+        }
+        for key in merk.removed {
+            // A node that goes is named by its key alone. Where the
+            // transaction is as its handle read it, the place the handle
+            // told of the node names it.
+            let placed = (state.places.get(&(subtree, Key::new(key)))).filter(|_| told.as_read);
+            let placed = placed.copied();
+            let named = placed.map(|at| self.session.identity_at(at));
+            let placed = match named.transpose()?.flatten() {
+                Some(identity) => {
+                    let own = state.met > 0 && Self::wrote_as(state, subtree, key, identity);
+                    let old =
+                        self.old(state, base, under.pages, key, identity, placed, None, own)?;
+                    old.map(|_| (identity, None))
+                }
+                None => None,
+            };
+            let found = match placed {
+                Some(found) => Some(found),
+                None => self.by_key(state, base, &under, subtree, key)?,
+            };
+            let has_node = found.is_some();
+            // What a transaction that a commit has met holds under the
+            // node's identity as its write of another key stays: the
+            // removal is its newest write of this key, by which it is
+            // found.
+            let found = found.filter(|(identity, _)| {
+                let held = state.own.get(*identity).is_some();
+                !(state.met > 0 && held && !Self::wrote_as(state, subtree, key, *identity))
+            });
+            if let Some((identity, page)) = found {
+                let cell = match page {
+                    Some(page) => page.cell,
+                    None => {
+                        let entry = state
+                            .own
+                            .get(identity)
+                            .or_else(|| state.view.nodes.get(identity));
+                        entry.and_then(Entry::record).and_then(|record| record.cell)
+                    }
+                };
+                planned
+                    .removed
+                    .push((generation, identity, Key::new(key), cell));
+                planned.unplaced.push((subtree, Key::new(key)));
+                Counts::add(&counts.removed);
+            }
+            // A removal of a key that has no node is a write of the key
+            // all the same (ST5).
+            if has_node || !planted(Fault::RemovalOfNothingUndated) {
+                planned
+                    .dated
+                    .push((unit, Key::new(key), Held::Removed, false));
+            }
+        }
+        let mut no_value: Option<bool> = None;
+        for (at, node) in merk.nodes.iter().enumerate() {
+            let (identity, old) = &nodes[at];
+            let shape = Shape {
+                merk,
+                under,
+                nodes: &nodes,
+                in_order,
+                removed_in_order,
+            };
+            let laid = match self.record(state, base, told, &shape, node, old) {
+                Ok(laid) => laid,
+                Err(Stop::Error(error)) => return Err(error),
+                // The other nodes of the Merk are asked too: the refusal
+                // names commits outside as the cause only where they are
+                // the cause for every node with no value to keep.
+                Err(Stop::NoValue { by_others }) => {
+                    no_value = Some(no_value.unwrap_or(true) && by_others);
+                    continue;
+                }
+            };
+            let Laid {
+                mut record,
+                stated,
+                taken,
+            } = laid;
+            if taken {
+                planned.taken.push((unit, Key::new(node.key)));
+            }
+            // What the node's record said of the Merks its element
+            // hosts stays, and is stated again from the batch
+            // (`Self::state_hosts`): a root that a change set of the
+            // batch states for one of them is the root from here on,
+            // whether or not the put names the Merks. A record that
+            // said nothing of them states them where the batch names
+            // them and enters one, or where the entry is a record
+            // whatever is said of them and a change set states the root
+            // of one. A node whose hashes alone change stays an entry
+            // among the hashes: every commit of a Merk states the
+            // Merk's root, changed or not, so a host that stated them
+            // at each would be a record at each. The root of its Merk
+            // is then the one the pages have, or is found by its key.
+            let carried = match old.record().map(|old| &old.hosts) {
+                Some(Hosts::These(carried)) => {
+                    record.hosts = Hosts::These(Arc::clone(carried));
+                    true
+                }
+                Some(Hosts::Cell) | None => false,
+            };
+            // What the transaction changed of the node since the record
+            // that its commit is laid over: what this write changes of
+            // the record it replaces, and where that is the
+            // transaction's own, what its writes before changed.
+            let (now, before) = match old {
+                Old::None => (Changed::VALUE, Changed::NOTHING),
+                Old::Record(was) | Old::Page(was) => {
+                    let before = match state.own.get(*identity) {
+                        _ if planted(Fault::ChangeOfTheNewestWriteAlone) => Changed::NOTHING,
+                        Some(Entry::Record(own) | Entry::Hashes(own)) if Arc::ptr_eq(own, was) => {
+                            own.changed
+                        }
+                        _ => Changed::NOTHING,
+                    };
+                    (record.changed_since(was), before)
+                }
+            };
+            record.changed = now.with(before);
+            let hashes_alone = matches!(old, Old::Page(_)) && now.is_hashes_alone();
+            let states = match node.hosted {
+                Hosted::Keep => carried.then_some(None),
+                Hosted::Set(hosted) => {
+                    let entered =
+                        |subtree: &Subtree| (told.entered)(*subtree) || (told.brought)(*subtree);
+                    let rooted = |subtree: &Subtree| (told.root_of)(*subtree).is_some();
+                    let mut says = carried
+                        || hosted.iter().any(entered)
+                        || (!hashes_alone && hosted.iter().any(rooted));
+                    // A root that an earlier write moved, with no write
+                    // of this node, is stated by the write that comes
+                    // after it.
+                    if !says && !hashes_alone {
+                        for subtree in hosted {
+                            says |= self.root_before(state, base, *subtree)?.is_some();
+                        }
+                    }
+                    says.then_some(Some(hosted))
+                }
+            };
+            if let Some(hosted) = states {
+                let before = record.hosts.clone();
+                planned.hosts.push((planned.put.len(), hosted, before));
+            }
+            let made = matches!(old, Old::None);
+            // A record that states what its element hosts is noted under
+            // its key, as one that states its value is: a read of a Merk
+            // it hosts finds it by the host's key.
+            let noted = made || states.is_some() || !matches!(record.value, Value::Cell);
+            let cell = record.cell;
+            let entry = match old {
+                Old::Page(_) if states.is_none() && hashes_alone => {
+                    Counts::add(&counts.hashes);
+                    Entry::Hashes(Arc::new(record))
+                }
+                _ => {
+                    Counts::add(if made { &counts.made } else { &counts.records });
+                    Entry::Record(Arc::new(record))
+                }
+            };
+            planned.put.push((generation, *identity, entry, noted));
+            planned.dated.push((
+                unit,
+                Key::new(node.key),
+                Held::Node {
+                    identity: *identity,
+                    stated: stated.unwrap_or(false),
+                },
+                stated.is_none(),
+            ));
+            let handle = match cell {
+                Some(cell) => cell,
+                None => {
+                    let address = cell_of(*identity).ok_or(WriterError::NoIdentityLeft)?;
+                    NodeHandle::of_no_cell(address)
+                }
+            };
+            applied.nodes.push(handle);
+        }
+        match no_value {
+            None => Ok(()),
+            Some(true) => Err(WriterError::Batch(BatchError::ValueTaken { subtree })),
+            Some(false) => Err(WriterError::Batch(BatchError::NoValue { subtree })),
+        }
+    }
+
+    /// The record that `node` is from here on.
+    fn record(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        told: &Told<'_, '_>,
+        shape: &Shape<'_, '_>,
+        node: &NodePut<'_>,
+        old: &Old,
+    ) -> Result<Laid, Stop> {
+        let Shape {
+            merk,
+            under,
+            nodes,
+            in_order,
+            removed_in_order,
+        } = *shape;
+        let subtree = merk.subtree;
+        let counts = self.session.counts();
+        let link = |put: Option<LinkPut<'_>>| -> Result<Option<Link>, WriterError> {
+            let Some(put) = put else {
+                return Ok(None);
+            };
+            let side = Side {
+                hash: *put.hash,
+                heights: put.heights,
+                aggregate: Small::new(put.aggregate),
+            };
+            let key = Key::new(put.key);
+            // A child that the change set removes is no node from here
+            // on, whatever the node linked before. A batch of several
+            // operations can hold both: the put of a node with the link
+            // that one of its handles read, and the removal of the
+            // child by another. A transaction that a commit has met
+            // lays such a link by its key, as it lays every link to no
+            // node; any other is refused.
+            let goes = !merk.removed.is_empty()
+                && match removed_in_order {
+                    true => merk.removed.binary_search(&put.key).is_ok(),
+                    false => merk.removed.contains(&put.key),
+                };
+            if goes && !planted(Fault::RemovedChildLinked) {
+                return match state.met > 0 || planted(Fault::NoChildLaid) {
+                    true => Ok(Some(Link {
+                        child: None,
+                        hint: None,
+                        key,
+                        side,
+                    })),
+                    false => Err(WriterError::Batch(BatchError::NoChild { subtree })),
+                };
+            }
+            // A child that the node had under the same key before is the
+            // same node, whether the change set writes it or not, while
+            // the transaction is as the handle read it: a key is put or
+            // removed by a change set, never both.
+            if told.as_read
+                && let Some(old) = old.record()
+                && let Some(had) = [old.left.as_ref(), old.right.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find(|link| *link.key == *put.key && link.child.is_some())
+            {
+                return Ok(Some(Link {
+                    child: had.child,
+                    hint: had.hint,
+                    key,
+                    side,
+                }));
+            }
+            // A child that the same change set writes.
+            let written = match in_order {
+                true => (merk.nodes.binary_search_by(|node| node.key.cmp(put.key))).ok(),
+                false => merk.nodes.iter().position(|node| node.key == put.key),
+            };
+            if let Some(at) = written {
+                let (child, old) = &nodes[at];
+                let hint = old.record().and_then(|record| record.cell);
+                return Ok(Some(Link {
+                    child: Some(*child),
+                    hint,
+                    key,
+                    side,
+                }));
+            }
+            // A child that the node had before, or that another node of
+            // the change set had: a rotation hands a child that is not
+            // written from one written node to another. What a record
+            // linked names the child only while the transaction is as
+            // the handle read it.
+            let linked = |old: &Old| {
+                let links = old
+                    .record()
+                    .map(|old| [old.left.as_ref(), old.right.as_ref()]);
+                let mut links = links.into_iter().flatten().flatten();
+                let names = |link: &&Link| *link.key == *put.key && link.child.is_some();
+                links.find(names).cloned()
+            };
+            let had = match told.as_read {
+                true => linked(old).or_else(|| nodes.iter().find_map(|(_, old)| linked(old))),
+                false => None,
+            };
+            if let Some(had) = had {
+                return Ok(Some(Link {
+                    child: had.child,
+                    hint: had.hint,
+                    key,
+                    side,
+                }));
+            }
+            match self.by_key(state, base, &under, subtree, put.key)? {
+                Some((child, page)) => {
+                    let hint = match page {
+                        Some(page) => page.cell,
+                        None => {
+                            let entry =
+                                state.own.get(child).or_else(|| state.view.nodes.get(child));
+                            entry.and_then(Entry::record).and_then(|record| record.cell)
+                        }
+                    };
+                    Ok(Some(Link {
+                        child: Some(child),
+                        hint,
+                        key,
+                        side,
+                    }))
+                }
+                // No node is under the key. A transaction that a commit
+                // has met lays the record as it was staged, the link by
+                // its key (`transactions.md` WT7b): whoever follows it
+                // finds no node. Any other is refused.
+                None if state.met > 0 || planted(Fault::NoChildLaid) => Ok(Some(Link {
+                    child: None,
+                    hint: None,
+                    key,
+                    side,
+                })),
+                None => Err(WriterError::Batch(BatchError::NoChild { subtree })),
+            }
+        };
+        // Whether the node holds `bytes` as its value now.
+        let holds = |old: &Record, bytes: &[u8]| -> Result<bool, WriterError> {
+            if old.value_len as usize != bytes.len() {
+                return Ok(false);
+            }
+            match (&old.value, old.brought.get(), old.cell) {
+                (Value::Bytes(held), ..) | (Value::Cell, Some(held), _) => Ok(**held == *bytes),
+                (Value::Cell, None, Some(cell)) => {
+                    // The cell is of the Merk as the pages have it.
+                    let Some(prefix) = under.pages else {
+                        return Ok(false);
+                    };
+                    Counts::add(&counts.base_reads_at_writes);
+                    let held = base.value(prefix, node.key, cell);
+                    let held = held.map_err(WriterError::Base)?;
+                    old.brought.keep(Arc::from(held.as_slice()));
+                    Ok(held == bytes)
+                }
+                (Value::Cell, None, None) => Ok(false),
+            }
+        };
+        let keeps = |old: &Record| {
+            let brought = match old.value {
+                Value::Cell => old.brought.clone(),
+                Value::Bytes(_) => Brought::default(),
+            };
+            (old.value.clone(), old.value_len, old.cell, brought)
+        };
+        let states = |bytes: &[u8], old: Option<&Arc<Record>>| {
+            let cell = old.and_then(|old| old.cell);
+            let value = Value::Bytes(bytes.into());
+            (value, bytes.len() as u32, cell, Brought::default())
+        };
+        let unit = Unit::data(subtree);
+        // The value the key has is one the transaction stated where its
+        // newest write of the key says so.
+        let own = || state.newest(unit, node.key);
+        let stated_by = |own: Option<Held>| matches!(own, Some(Held::Node { stated: true, .. }));
+        let mut taken = false;
+        let ((value, value_len, cell, brought), stated) = match (node.value, old.record()) {
+            // The batch is applied as its handle read: the node keeps
+            // the value it has, which the handle read at this version.
+            (ValuePut::Keep, old) if told.as_read => {
+                let Some(old) = old else {
+                    return Err(Stop::NoValue { by_others: false });
+                };
+                // A keep of a value of the committed state names the
+                // read it is of.
+                if node.at.is_none() && !stated_by(own()) {
+                    return Err(WriterError::Batch(BatchError::NoRead { subtree }).into());
+                }
+                (keeps(old), None)
+            }
+            (ValuePut::Keep, old) => {
+                let own = own();
+                let was_stated = stated_by(own);
+                // The batch is applied by key: the value is the one its
+                // handle held, whatever the key has now.
+                let held = match planted(Fault::KeepTakesWhatIsThere) {
+                    true => None,
+                    false => (told.kept)(subtree, node.key),
+                };
+                // The stamp that the value's handle was opened under:
+                // its own where the batch tells none for all, else the
+                // batch's. The read is dated by it (CF2a): at the
+                // version the handle said, else at the stamp's. A stamp
+                // of an earlier life of the transaction dates nothing.
+                let stamp = held.and_then(|held| held.stamp).or(told.stamp);
+                let read = stamp
+                    .filter(|(count, _)| *count >= told.since)
+                    .map(|(_, version)| held.and_then(|held| held.read).unwrap_or(version));
+                let written_since =
+                    |read: u64| (self.session).written_since(unit, node.key, read, told.now);
+                let Some(old) = old else {
+                    // No node is under the key: nothing is there to keep
+                    // (CF2a). Commits outside are the cause where the
+                    // read can be dated, one of them wrote the key
+                    // since, the transaction wrote the key not at all,
+                    // and no commit has met it, so that it holds its
+                    // writes as they were made.
+                    let by_others = own.is_none()
+                        && state.met == 0
+                        && read.is_some_and(|read| written_since(read) == Some(true));
+                    return Err(Stop::NoValue { by_others });
+                };
+                // A keep of a value of the committed state names the
+                // read it is of: the handle of the node, which was
+                // opened under a stamp. One that names none is refused
+                // here and not at the commit, where its caller would
+                // take the refusal for a conflict and try again for
+                // ever.
+                if !was_stated && (node.at.is_none() || stamp.is_none()) {
+                    return Err(WriterError::Batch(BatchError::NoRead { subtree }).into());
+                }
+                if !was_stated && !planted(Fault::KeptValueUndated) {
+                    taken = match read {
+                        Some(read) => written_since(read) != Some(false),
+                        None => true,
+                    };
+                }
+                let value = match held {
+                    Some(held) if !holds(old, held.bytes)? => states(held.bytes, Some(old)),
+                    Some(_) | None => keeps(old),
+                };
+                (value, Some(was_stated))
+            }
+            (ValuePut::Value(bytes), Some(old)) if holds(old, bytes)? => {
+                Counts::add(&counts.same);
+                (keeps(old), Some(true))
+            }
+            (ValuePut::Value(bytes), old) => {
+                Counts::add(&counts.stated);
+                (states(bytes, old), Some(true))
+            }
+        };
+        let record = Record {
+            key: Key::new(node.key),
+            feature: Small::new(node.feature),
+            value_hash: *node.value_hash,
+            kv_hash: *node.kv_hash,
+            left: link(node.left)?,
+            right: link(node.right)?,
+            value,
+            value_len,
+            cell,
+            brought,
+            hosts: Hosts::Cell,
+            changed: Default::default(),
+        };
+        Ok(Laid {
+            record,
+            stated,
+            taken,
+        })
+    }
+
+    /// The root of the Merk that is committed under a prefix, of what
+    /// stands there as `stood`: the node under the key that a commit of
+    /// the view stated last, else under the one the Merk was entered
+    /// with. It is what the drop record of a commit names, and is read
+    /// where a batch takes the Merk out: by the layer's note of the
+    /// key, else by one read of the pages under the Merk's prefix.
+    /// `None` for a Merk with no node, and where neither names a node.
+    fn committed_root(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        stood: &Stood,
+    ) -> Result<Option<Identity>, WriterError> {
+        let Some(committed) = &stood.committed else {
+            return Ok(None);
+        };
+        let stated = &state.view.subtrees.roots;
+        let key = match stated.get(&committed.generation.get().to_be_bytes()) {
+            Some(stated) => stated.clone(),
+            None => committed.root.clone(),
+        };
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        if let Some(noted) = state.view.nodes.noted(committed.generation, &key) {
+            return Ok(noted);
+        }
+        let Some(prefix) = committed.pages else {
+            return Ok(None);
+        };
+        Counts::add(&self.session.counts().base_reads_at_writes);
+        let found = base.find(prefix, &key).map_err(WriterError::Base)?;
+        match found.and_then(|record| record.cell) {
+            Some(cell) => self.session.identity_at(cell),
+            None => Ok(None),
+        }
+    }
+
+    /// Finds the puts that owe a statement of what their node hosts: a
+    /// Merk that the batch enters under a node, one whose root a change
+    /// set of the batch moves, and one that the batch is the first to
+    /// mark as holding a record which its tree may not reach, is stated
+    /// by the put of the node that hosts it, also where that put says
+    /// nothing of what its node hosts. A handle that stages its change set as it is says
+    /// nothing, and nothing else writes the record of the host: this
+    /// writer has no directory that names the root of a Merk.
+    ///
+    /// What the batch says itself of a node stands. Where the batch
+    /// does not put the node, nothing is stated: its record is behind
+    /// until a write of the node, which a caller makes before it
+    /// commits. The Merk takes its position among those that the
+    /// record named before; a position beyond the next free one is not
+    /// stated.
+    fn plan_owed<'a>(
+        &self,
+        state: &State,
+        batch: &Batch<'a>,
+        base: &dyn Base,
+        told: &Told<'_, '_>,
+        planned: &mut Planned<'a>,
+    ) -> Result<(), WriterError> {
+        let mut under: Vec<(Subtree, HostName)> = Vec::new();
+        for write in batch.subtrees {
+            let (subtree, host) = match *write {
+                SubtreeWrite::Enter {
+                    subtree,
+                    host: Some(host),
+                    ..
+                }
+                | SubtreeWrite::EnterIfAbsent {
+                    subtree,
+                    host: Some(host),
+                    ..
+                } => (subtree, host),
+                _ => continue,
+            };
+            let host = HostName {
+                subtree: host.subtree,
+                key: host.key.into(),
+                position: host.position,
+            };
+            under.push((subtree, host));
+        }
+        for subtree in std::mem::take(&mut planned.rooted) {
+            if under.iter().any(|(known, _)| *known == subtree) {
+                continue;
+            }
+            if let Some(host) = state.host_of(self.session, subtree)? {
+                under.push((subtree, host));
+            }
+        }
+        for (subtree, host) in under {
+            // The mark of a Merk under an element is said by the record
+            // of the element's node, and by nothing else: a batch that
+            // is the first to mark the Merk and leaves that record
+            // unsaid is not taken, unless the session's caller leaves
+            // hosts behind.
+            let marks = planned.marked.contains(&subtree) && self.session.hosts_held;
+            let unsaid = || match marks {
+                true => Err(WriterError::NotYet(MARK_WITH_NO_PUT_OF_THE_HOST)),
+                false => Ok(()),
+            };
+            let puts = |merk: &MerkWrite<'_>| {
+                merk.subtree == host.subtree && merk.nodes.iter().any(|node| *node.key == *host.key)
+            };
+            if !batch.merks.iter().any(puts) {
+                unsaid()?;
+                continue;
+            }
+            let above = self.written_under(state, base, host.subtree, told)?.own;
+            let of_host = |(merk, _, entry, _): &(Generation, Identity, Entry, bool)| {
+                *merk == above && *entry.key() == *host.key
+            };
+            let Some(at) = planned.put.iter().position(of_host) else {
+                unsaid()?;
+                continue;
+            };
+            let position = usize::from(host.position);
+            if let Some((_, hosted, _)) = planned.owed.iter_mut().find(|(put, ..)| *put == at) {
+                match position.cmp(&hosted.len()) {
+                    std::cmp::Ordering::Less => hosted[position] = subtree,
+                    std::cmp::Ordering::Equal => hosted.push(subtree),
+                    std::cmp::Ordering::Greater => {}
+                }
+                continue;
+            }
+            let said = planned.hosts.iter().position(|(put, ..)| *put == at);
+            if said.is_some_and(|said| planned.hosts[said].1.is_some()) {
+                continue;
+            }
+            let before = match said {
+                Some(said) => planned.hosts.remove(said).2,
+                None => match planned.put[at].2.record() {
+                    Some(record) => record.hosts.clone(),
+                    None => {
+                        unsaid()?;
+                        continue;
+                    }
+                },
+            };
+            let mut hosted: Vec<Subtree> = match &before {
+                Hosts::These(named) => (named.iter())
+                    .map(|merk| Subtree::new(merk.subtree))
+                    .collect(),
+                Hosts::Cell => Vec::new(),
+            };
+            match position.cmp(&hosted.len()) {
+                std::cmp::Ordering::Less => hosted[position] = subtree,
+                std::cmp::Ordering::Equal => hosted.push(subtree),
+                // What was carried is stated again as it was.
+                std::cmp::Ordering::Greater if said.is_some() => {}
+                std::cmp::Ordering::Greater => {
+                    unsaid()?;
+                    continue;
+                }
+            }
+            planned.owed.push((at, hosted, before));
+        }
+        Ok(())
+    }
+
+    /// What the record of a host states of the Merks that its element
+    /// hosts, by position: `hosted` where the batch names them, and
+    /// those that `before` named where it does not. Of each it states
+    /// what `before` said, with the root that a change set of the batch
+    /// states for it. What it said of a Merk that was entered under
+    /// the prefix before the one that stands there is said no more. A
+    /// Merk that the record did not name takes the generation and the
+    /// tree type of the Merk that stands under its prefix; its root is
+    /// not stated, unless the batch states one or entered the Merk,
+    /// which has no node then.
+    fn state_hosts(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        hosted: Option<&[Subtree]>,
+        before: &Hosts,
+        planned: &Planned<'_>,
+        told: &Told<'_, '_>,
+    ) -> Result<Hosts, WriterError> {
+        let named: &[HostedMerk] = match before {
+            Hosts::These(before) => before,
+            Hosts::Cell => &[],
+        };
+        let own: Vec<Subtree>;
+        let hosted = match hosted {
+            Some(hosted) => hosted,
+            None => {
+                own = (named.iter().map(|merk| Subtree::new(merk.subtree))).collect();
+                &own
+            }
+        };
+        // Whether a Merk may hold a record that its tree does not
+        // reach is said by the record of its host: asked only while
+        // some Merk is marked so.
+        let any_marked = !planned.unreached.is_empty()
+            || !state.unreached.is_empty()
+            || !state.view.subtrees.unreached.is_empty();
+        let marked = |merk: Generation| {
+            any_marked
+                && (planned.unreached.contains(&merk)
+                    || state.unreached.contains(&merk)
+                    || (state.view.subtrees.unreached)
+                        .get(&merk.get().to_be_bytes())
+                        .is_some())
+        };
+        let mut stated = Vec::with_capacity(hosted.len());
+        for subtree in hosted {
+            let rooted = self.stated_root(state, base, *subtree, planned, told)?;
+            let asked = || base.entry(*subtree).map_err(WriterError::Base);
+            self.session.of_pages(*subtree, asked)?;
+            let (generation, tree_type) = match state.hosted(self.session, *subtree)? {
+                Some((generation, tree_type, _)) => (generation, tree_type),
+                // The put names a subtree that is not entered.
+                None => (self.session.generation(*subtree)?, None),
+            };
+            let named = (named.iter())
+                .find(|merk| merk.subtree == *subtree.as_bytes() && merk.generation == generation);
+            stated.push(match named {
+                Some(named) => HostedMerk {
+                    root: rooted.unwrap_or_else(|| named.root.clone()),
+                    unreached: named.unreached || marked(generation),
+                    ..named.clone()
+                },
+                None => {
+                    let unstated = match (told.entered)(*subtree) {
+                        true => HostedRoot::Empty,
+                        false => HostedRoot::Pages,
+                    };
+                    HostedMerk {
+                        subtree: *subtree.as_bytes(),
+                        generation,
+                        tree_type,
+                        root: rooted.unwrap_or(unstated),
+                        unreached: marked(generation),
+                    }
+                }
+            });
+        }
+        // What is stated again as it was shares what was stated.
+        match before {
+            Hosts::These(before) if before[..] == stated[..] => {
+                Ok(Hosts::These(Arc::clone(before)))
+            }
+            _ => Ok(Hosts::these(stated)),
+        }
+    }
+
+    /// The key of the root that a write before this batch stated for
+    /// the Merk that stands under `subtree`, where one stated another
+    /// than the Merk was entered with: a write of the transaction, else
+    /// a commit. `Some(None)` for a Merk that was left with no node.
+    /// Nothing is asked while no write stated any.
+    fn root_before(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        subtree: Subtree,
+    ) -> Result<Option<Option<Key>>, WriterError> {
+        if state.subtrees.roots.is_empty() && state.view.subtrees.roots.is_empty() {
+            return Ok(None);
+        }
+        let asked = || base.entry(subtree).map_err(WriterError::Base);
+        self.session.of_pages(subtree, asked)?;
+        let Some(under) = state.under(self.session, subtree)? else {
+            return Ok(None);
+        };
+        if let Some(own) = state.subtrees.roots.get(&under.own) {
+            return Ok(Some(own.clone()));
+        }
+        let theirs = under.committed.and_then(|merk| {
+            let roots = &state.view.subtrees.roots;
+            roots.get(&merk.get().to_be_bytes()).cloned()
+        });
+        Ok(theirs)
+    }
+
+    /// In a debug build: holds the record of each host to the root of
+    /// the Merk that its element hosts, for every such Merk whose root
+    /// the transaction changed. The record names that root, or says
+    /// that the Merk has no node; where it states nothing of the Merk,
+    /// the root is the one that the pages have for it. And it holds the
+    /// record to the mark of each Merk that the transaction marked as
+    /// one that may hold a record which its tree does not reach.
+    ///
+    /// A Merk is opened at the root that the layer keeps for it, and
+    /// the node under that key is read by its key, so a host whose
+    /// record is behind is read past inside a transaction. A caller
+    /// writes the element before it commits. One that does not leaves a
+    /// version that a store which finds a root through its host alone
+    /// cannot open.
+    #[cfg(debug_assertions)]
+    fn hosts_name_roots(&self, state: &State) {
+        let nothing = state.subtrees.roots.is_empty() && state.unreached.is_empty();
+        if nothing || !self.session.hosts_held {
+            return;
+        }
+        let written = state.keys.keys().filter(|unit| unit.column == Column::Data);
+        for subtree in written.map(|unit| unit.subtree) {
+            let Ok(stood) = state.stood(self.session, subtree) else {
+                continue;
+            };
+            let Some(merk) = stood.own.as_ref().or(stood.committed.as_ref()) else {
+                continue;
+            };
+            let Some(host) = &merk.host else {
+                continue;
+            };
+            // A Merk that the transaction marked as one that may hold a
+            // record which its tree does not reach: the record of its
+            // host says so, which is where a store that was opened
+            // again reads it.
+            if state.unreached.contains(&merk.generation) {
+                let named = Self::hosted_in(state, self.session, host.subtree, &host.key, subtree);
+                assert!(
+                    named.ok().flatten().is_some_and(|named| named.unreached),
+                    "the record of the host {host} does not carry the mark of the Merk under \
+                     {subtree}: a write may have left a record there that its tree does not \
+                     reach, and no write of the host came after it"
+                );
+            }
+            let Some(root) = state.subtrees.roots.get(&merk.generation) else {
+                continue;
+            };
+            let named = Self::hosted_root_in(state, self.session, host.subtree, &host.key, subtree);
+            let names = match named.ok().flatten() {
+                Some(HostedRoot::Node(named)) => root.as_ref() == Some(&named.key),
+                Some(HostedRoot::Empty) => root.is_none(),
+                Some(HostedRoot::Pages) | None => merk.pages.is_some() && *root == merk.root,
+            };
+            assert!(
+                names,
+                "the record of the host {host} does not name the root of the Merk under \
+                 {subtree}: a write moved that root, and no write of the host came after it"
+            );
+        }
+    }
+
+    /// The root that a change set of the batch states for the Merk of
+    /// `subtree`, as the Merk has it once the batch is applied: the node
+    /// under the key it names, which the batch puts or leaves as it is.
+    /// `None` where no change set states one, and where the key it
+    /// names has no node then: nothing is said of the root.
+    fn stated_root(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        subtree: Subtree,
+        planned: &Planned<'_>,
+        told: &Told<'_, '_>,
+    ) -> Result<Option<HostedRoot>, WriterError> {
+        // Where no change set of the batch states it: the root that an
+        // earlier write stated for the Merk, where one did.
+        let stated = match (told.root_of)(subtree) {
+            Some(stated) => Some(stated),
+            None => self.root_before(state, base, subtree)?,
+        };
+        let key = match stated {
+            None => return Ok(None),
+            Some(None) => return Ok(Some(HostedRoot::Empty)),
+            Some(Some(key)) => key,
+        };
+        let asked = || base.entry(subtree).map_err(WriterError::Base);
+        self.session.of_pages(subtree, asked)?;
+        let Some(under) = state.under(self.session, subtree)? else {
+            return Ok(None);
+        };
+        let generation = under.own;
+        let of_merk = |merk: &Generation, named: &[u8]| *merk == generation && *named == *key;
+        let put = (planned.put.iter()).find(|(merk, _, entry, _)| of_merk(merk, entry.key()));
+        let found = match put {
+            Some((_, identity, entry, _)) => {
+                Some((*identity, entry.record().and_then(|record| record.cell)))
+            }
+            None if (planned.removed.iter()).any(|(merk, _, gone, _)| of_merk(merk, gone)) => None,
+            None => (self.by_key(state, base, &under, subtree, &key)?)
+                .map(|(identity, page)| (identity, page.and_then(|page| page.cell))),
+        };
+        Ok(found.map(|(identity, hint)| {
+            HostedRoot::Node(Root {
+                identity,
+                hint,
+                key,
+            })
+        }))
+    }
+
+    /// Commits the transaction: its writes become the newest view, as one
+    /// group, unless a commit outside it wrote one of its keys after it
+    /// first did (`transactions.md` CF2). The transaction is empty
+    /// afterwards, however the commit ended, but for a commit that is
+    /// refused for what the transaction entered: that leaves it as it
+    /// was (CV9a).
+    pub fn commit(&self) -> Result<Committed, WriterError> {
+        let _one_at_a_time = (self.session.commit.lock()).unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.lock();
+        if self.who.id().is_some() || state.scopes.any_open() {
+            return Err(WriterError::ScopesOpen);
+        }
+        if state.poisoned {
+            return Err(WriterError::Poisoned);
+        }
+        if !state.undo_scopes.is_empty() {
+            return Err(WriterError::UndoScopeOpen);
+        }
+        self.begin(&mut state);
+        let count = state.count + 1;
+        if state.met > 0 {
+            let before = Arc::clone(&state.view);
+            *state = State::fresh(before, count);
+            return Err(WriterError::Conflict);
+        }
+        // A transaction that wrote nothing commits nothing, whatever
+        // its batches found: a drop if entered that took nothing, and
+        // what was said a subtree is not under, are no writes.
+        let nothing = state.own.is_empty()
+            && state.flat.is_empty()
+            && state.keys.is_empty()
+            && state.subtrees.is_empty()
+            && state.subtrees.roots.is_empty()
+            && state.took.is_empty();
+        if nothing {
+            let before = Arc::clone(&state.view);
+            *state = State::fresh(before, count);
+            return Ok(Committed::Empty);
+        }
+        if !state.found.is_empty() {
+            self.lay_found(&mut state);
+        }
+        // What the transaction entered itself is held against what is
+        // committed under the same prefix now, and to its host: after
+        // the conflict rule, and before anything is written.
+        let merged = self.settle(&state)?;
+        #[cfg(debug_assertions)]
+        self.hosts_name_roots(&state);
+        // The flat records of a subtree are committed under the
+        // generation that the Merk which stands there keeps them by.
+        // A subtree that the transaction stated anew is entered so from
+        // here on: where nothing stands under its prefix any more, the
+        // commit is refused.
+        let mut anew = Vec::with_capacity(state.subtrees.anew.len());
+        for subtree in state.subtrees.anew.keys() {
+            let stood = state.stood(self.session, *subtree)?;
+            let Some(merk) = stood.committed.or(stood.own) else {
+                let subtree = *subtree;
+                return Err(WriterError::Batch(BatchError::NotEntered { subtree }));
+            };
+            anew.push((*subtree, merk));
+        }
+        let mut flat_under: BTreeMap<Unit, Option<Generation>> = BTreeMap::new();
+        for (unit, _) in state.flat.keys() {
+            if flat_under.contains_key(unit) {
+                continue;
+            }
+            let merk = match state.quiet() {
+                true => Some(self.session.generation(unit.subtree)?),
+                false => {
+                    let stood = state.stood(self.session, unit.subtree)?;
+                    let merk = stood.committed.as_ref().or(stood.own.as_ref());
+                    merk.map(|merk| flat_of(merk, unit.column).0)
+                }
+            };
+            flat_under.insert(*unit, merk);
+        }
+        let mut under: Vec<WroteUnder> = Vec::new();
+        for unit in state.keys.keys() {
+            let data = unit.column == Column::Data;
+            match under.last_mut().filter(|last| last.subtree == unit.subtree) {
+                Some(last) => {
+                    last.data |= data;
+                    last.other |= !data;
+                }
+                None => under.push(WroteUnder {
+                    subtree: unit.subtree,
+                    data,
+                    other: !data,
+                    above: state.lineage(self.session, unit.subtree),
+                }),
+            }
+        }
+        under.sort_by_key(|under| under.subtree);
+        under.dedup_by(|later, first| {
+            let same = later.subtree == first.subtree;
+            if same {
+                first.data |= later.data;
+                first.other |= later.other;
+            }
+            same
+        });
+        // The Merks that stand under the prefixes whose nodes the
+        // transaction wrote, each as the log names it.
+        let mut merks: Vec<(Generation, group::Kind)> = Vec::with_capacity(under.len());
+        for wrote in under.iter().filter(|wrote| wrote.data) {
+            let subtree = wrote.subtree;
+            let stand = match state.quiet() {
+                true => [self.session.cached(subtree).flatten(), None],
+                false => {
+                    let stood = state.stood(self.session, subtree)?;
+                    [stood.committed, stood.own]
+                }
+            };
+            for merk in stand.into_iter().flatten() {
+                let kind = match (&merk.host, self.session.base == Some(subtree)) {
+                    (Some(_), _) => group::Kind::Hosted,
+                    (None, true) => group::Kind::Base,
+                    (None, false) => group::Kind::Unhosted(subtree),
+                };
+                merks.push((merk.generation, kind));
+            }
+        }
+        // A Merk that the transaction moved stands under another
+        // prefix than its nodes were written under.
+        for took in state.took.iter().filter(|took| took.moved) {
+            for subtree in &took.prefixes {
+                let stood = state.stood(self.session, *subtree)?;
+                for merk in [stood.committed, stood.own].into_iter().flatten() {
+                    if merks.iter().any(|(known, _)| *known == merk.generation) {
+                        continue;
+                    }
+                    let kind = match (&merk.host, self.session.base == Some(*subtree)) {
+                        (Some(_), _) => group::Kind::Hosted,
+                        (None, true) => group::Kind::Base,
+                        (None, false) => group::Kind::Unhosted(*subtree),
+                    };
+                    merks.push((merk.generation, kind));
+                }
+            }
+        }
+        // A Merk that nothing hosts is stated by an entry of its own:
+        // where the transaction entered it, where it moved its root,
+        // and where it is the first to mark it as one that may hold a
+        // record which its tree does not reach. One that the
+        // transaction entered beside a committed one is that one, and
+        // states nothing.
+        let mut unhosted: Vec<group::Unhosted> = Vec::new();
+        {
+            let entered = (state.subtrees.stands.iter())
+                .filter(|(subtree, _)| !merged.iter().any(|(merged, ..)| merged == *subtree))
+                .filter_map(|(subtree, held)| Some((*subtree, held.merk.clone()?, true)));
+            let written = merks.iter().filter_map(|(generation, kind)| {
+                let subtree = match kind {
+                    group::Kind::Hosted => return None,
+                    group::Kind::Base => self.session.base?,
+                    group::Kind::Unhosted(subtree) => *subtree,
+                };
+                let pages = self.session.cached(subtree).flatten();
+                let stands = state.view.subtrees.stands.get(subtree.as_bytes());
+                let merk = stands.cloned().flatten().or(pages)?;
+                (merk.generation == *generation).then_some((subtree, merk, false))
+            });
+            for (subtree, merk, entered) in entered.chain(written).collect::<Vec<_>>() {
+                let generation = merk.generation;
+                // A Merk of its own that the transaction entered beside
+                // this one, whose records the commit writes into it:
+                // what it stated of that one is said of this one.
+                let own = (merged.iter())
+                    .find(|(under, _, to)| *under == subtree && *to == generation)
+                    .map(|(_, from, _)| *from);
+                let of_own = own.and_then(|own| state.subtrees.roots.get(&own));
+                let moved = of_own.or_else(|| state.subtrees.roots.get(&generation));
+                let stands = merk.host.is_none() && (!entered || state.stands(&merk, false));
+                let known = unhosted.iter().any(|known| known.generation == generation);
+                let marked = &state.view.subtrees.unreached;
+                let marked = marked.get(&generation.get().to_be_bytes()).is_some();
+                let marking = state.unreached.contains(&generation)
+                    || own.is_some_and(|own| state.unreached.contains(&own));
+                if !stands || known || !(entered || moved.is_some() || (marking && !marked)) {
+                    continue;
+                }
+                // The root as the transaction has it: what it stated
+                // last, else what a commit of its view did, else what
+                // the Merk was entered with.
+                let root = match moved {
+                    Some(root) => root.clone(),
+                    None => state.root_of(&merk, !entered),
+                };
+                // The node of the root: as the transaction wrote it,
+                // else as the layer notes its key, else as the pages
+                // had it where the root was stated. A key that the
+                // transaction or a commit left with no node names none.
+                let root = match root {
+                    None => None,
+                    Some(key) => {
+                        let found = match state.newest(Unit::data(subtree), &key) {
+                            Some(Held::Node { identity, .. }) => Some(Some(identity)),
+                            Some(Held::Removed) => Some(None),
+                            Some(Held::Flat) | None => {
+                                match state.view.nodes.noted(generation, &key) {
+                                    Some(noted) => Some(noted),
+                                    None => (state.subtrees.page_roots.iter().rev())
+                                        .find(|(merk, named, _)| {
+                                            *merk == generation && *named == key
+                                        })
+                                        .map(|(.., identity)| Some(*identity)),
+                                }
+                            }
+                        };
+                        let Some(found) = found else {
+                            let why = "the root of a Merk that nothing hosts is no node that \
+                                       the transaction wrote, the layer notes or the pages had";
+                            return Err(WriterError::Group(why.to_owned()));
+                        };
+                        found
+                    }
+                };
+                unhosted.push(group::Unhosted {
+                    subtree,
+                    generation,
+                    tree_type: merk.tree_type.first().copied().unwrap_or(0),
+                    root,
+                    unreached: marked || marking,
+                });
+            }
+        }
+        let State {
+            view: before,
+            mut own,
+            flat,
+            keys,
+            subtrees,
+            took,
+            unreached,
+            mut laid,
+            ..
+        } = std::mem::take(&mut *state);
+        // The records of a Merk that the transaction entered where a
+        // commit has entered one since are written into that one: under
+        // the generation that stands, and not the one they were made
+        // under.
+        let mut roots = subtrees.roots;
+        for (_, from, to) in &merged {
+            own.renote(*from, *to);
+            if let Some(root) = roots.remove(from) {
+                roots.insert(*to, root);
+            }
+        }
+        let now = |merk: Generation| {
+            let merged = merged.iter().find(|(_, from, _)| *from == merk);
+            merged.map_or(merk, |(.., to)| *to)
+        };
+        let unreached: Vec<Generation> = unreached.into_iter().map(now).collect();
+        for (merk, _) in &mut laid {
+            *merk = now(*merk);
+        }
+        // What the transaction wrote into a Merk that stands no more is
+        // nothing that a reader reaches, and the group states none of
+        // it: the view is not given it either.
+        if !took.is_empty() {
+            laid.retain(|(merk, identity)| {
+                let stands = merks.iter().any(|(stood, _)| stood == merk);
+                if !stands {
+                    own.put_back(*identity, None);
+                }
+                stands
+            });
+        }
+        // The commit is stated as its group before anything of it is
+        // published: one that cannot be stated publishes nothing.
+        {
+            let mut stated = (self.session.group.lock()).unwrap_or_else(PoisonError::into_inner);
+            let (out, rows_left_out) = &mut *stated;
+            out.clear();
+            // A move and a clear write rows of the flat tree that the
+            // group does not state.
+            *rows_left_out = took
+                .iter()
+                .any(|took| took.moved || !took.cleared.is_empty());
+            let dropped: Vec<&Dropped> = took.iter().flat_map(|took| &took.dropped).collect();
+            let stated = group::Commit {
+                version: before.version + 1,
+                counter: self.session.source.given(),
+                before: &before.nodes,
+                pages: self.session.pages(),
+                own: &own,
+                laid: &laid,
+                merks: &merks,
+                flat: &flat,
+                flat_under: &flat_under,
+                unhosted: &unhosted,
+                dropped: &dropped,
+            };
+            let len = group::encode(&stated, out)?;
+            let counts = self.session.counts();
+            Counts::add(&counts.groups);
+            if *rows_left_out {
+                Counts::add(&counts.groups_without_rows);
+            }
+            (counts.group_bytes).fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The record keys the transaction wrote are the key set of its
+        // commit (CF1), as they are, with what it took out as a whole
+        // (CF5).
+        let wrote = Arc::new(Wrote { keys, took, under });
+        let view = self.session.publish(Arc::clone(&wrote), |view| {
+            view.nodes.lay(own);
+            fail_where_planted(Fault::CommitFailsInItsLay);
+            for ((unit, key), value) in flat {
+                if let Some(Some(merk)) = flat_under.get(&unit) {
+                    view.flat.insert(&flat_key(unit.column, *merk, &key), value);
+                }
+            }
+            // What the transaction entered under a prefix, or that it
+            // dropped what was there, is what stands there from here
+            // on. A Merk of its own that a commit entered beside it is
+            // left as that commit entered it.
+            for (subtree, held) in subtrees.stands {
+                if merged.iter().any(|(merged, ..)| *merged == subtree) {
+                    continue;
+                }
+                // What a clear left is the subtree's Merk from here on.
+                let merk = held.merk.map(|merk| match merk.cleared {
+                    true => Arc::new(Standing {
+                        cleared: false,
+                        ..Standing::clone(&merk)
+                    }),
+                    false => merk,
+                });
+                view.subtrees.stands.insert(subtree.as_bytes(), merk);
+            }
+            for (subtree, merk) in anew {
+                let merk = Standing {
+                    cleared: false,
+                    ..Standing::clone(&merk)
+                };
+                (view.subtrees.stands).insert(subtree.as_bytes(), Some(Arc::new(merk)));
+            }
+            for name in subtrees.gone {
+                view.subtrees.gone.insert(&name.bytes(), ());
+            }
+            for (merk, root) in roots {
+                (view.subtrees.roots).insert(&merk.get().to_be_bytes(), root);
+            }
+            for merk in unreached {
+                (view.subtrees.unreached).insert(&merk.get().to_be_bytes(), ());
+            }
+        });
+        // The view the transaction read is let go of once the new one is
+        // published: no commit and no reader waits for what that frees.
+        drop(before);
+        let version = view.version;
+        *state = State::fresh(view, count);
+        self.session.meet_others(&self.state, version, &wrote);
+        Ok(Committed::Published(version))
+    }
+
+    /// Holds what the transaction did to subtrees against the
+    /// committed state as it is now (`transactions.md` CV9a). Gives
+    /// back, for each prefix under which a commit has entered a Merk
+    /// beside an enter if absent of the transaction, the generation of
+    /// the transaction's own Merk and that of the committed one, which
+    /// takes the transaction's records.
+    ///
+    /// - Where a commit entered a subtree since the transaction entered
+    ///   it as new, the commit is refused, as the enter is where the
+    ///   subtree is entered when its batch is applied. An enter if
+    ///   absent leaves the committed Merk as it is, where that has the
+    ///   tree type and the host it stated, and is refused where it has
+    ///   another. Both whatever the transaction did under the prefix
+    ///   afterwards: a subtree that it entered and then dropped, or
+    ///   whose Merk it cleared, is held to its enter all the same. The
+    ///   enter is the first of its writes under the prefix, and each is
+    ///   judged against the committed state as it is at the commit.
+    /// - A Merk that an enter if absent made is held to its host: the
+    ///   commit is refused where the Merk of the host has no node under
+    ///   the host's key.
+    /// - A subtree that a batch found not entered under a node, and
+    ///   that a commit has entered under that node since, refuses the
+    ///   commit. One that the transaction entered there itself after
+    ///   it looked does not, and neither does one that it had taken
+    ///   before it looked.
+    fn settle(&self, state: &State) -> Result<Vec<(Subtree, Generation, Generation)>, WriterError> {
+        let mut merged = Vec::new();
+        for (subtree, held) in &state.subtrees.stands {
+            let subtree = *subtree;
+            match held.first.as_deref() {
+                Some(First::New) if state.committed_stands(self.session, subtree) => {
+                    return Err(WriterError::Batch(BatchError::Entered { subtree }));
+                }
+                Some(First::IfAbsent { tree_type, host }) => {
+                    if let Some(committed) = state.committed_under(self.session, subtree) {
+                        same(subtree, &committed, tree_type, host.clone())?;
+                    }
+                }
+                Some(First::New) | None => {}
+            }
+            let Some(own) = held.merk.as_ref().filter(|own| state.stands(own, false)) else {
+                continue;
+            };
+            let stood = state.stood(self.session, subtree)?;
+            if let Some(committed) = &stood.committed {
+                match own.if_absent {
+                    true => same(subtree, committed, &own.tree_type, own.host.clone())?,
+                    false => return Err(WriterError::Batch(BatchError::Entered { subtree })),
+                }
+                merged.push((subtree, own.generation, committed.generation));
+            } else if own.if_absent
+                && let Some(host) = &own.host
+                && !self.host_stands(state, own, host)?
+            {
+                return Err(WriterError::Batch(BatchError::HostAbsent { subtree }));
+            }
+        }
+        // A look is held against what is committed under its prefix,
+        // and not against what the transaction entered there itself
+        // after it looked: where its writes are laid out in their
+        // order, the batch that looked comes before that enter.
+        for look in &state.looks {
+            let subtree = look.subtree;
+            let Some(now) = state.committed_under(self.session, subtree) else {
+                continue;
+            };
+            let under = now.host.as_ref();
+            let hangs = under.is_some_and(|at| at.subtree == look.host && *at.key == *look.key);
+            if hangs && look.over != Some(now.name) {
+                return Err(WriterError::Batch(BatchError::EnteredSince { subtree }));
+            }
+        }
+        // An enter if absent that found a committed subtree is held
+        // against what is committed under the prefix now, as the enter
+        // of a subtree that was absent is: where the Merk it found
+        // stands no more and the transaction did not enter the subtree
+        // itself in its place ([`Self::lay_found`]).
+        for (subtree, was) in &state.found {
+            let subtree = *subtree;
+            if state.stands(was, true) || state.subtrees.stands.contains_key(&subtree) {
+                continue;
+            }
+            match state.committed_under(self.session, subtree) {
+                Some(now) => same(subtree, &now, &was.tree_type, was.host.clone())?,
+                // It went with a Merk above it.
+                None => return Err(WriterError::Batch(BatchError::HostAbsent { subtree })),
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Whether the Merk that `host` is in has a node under the host's
+    /// key, for the transaction: its own newest write of the key, else
+    /// what the layer notes under it, else the pages, which were asked
+    /// when the subtree `entered` was entered.
+    fn host_stands(
+        &self,
+        state: &State,
+        entered: &Standing,
+        host: &HostName,
+    ) -> Result<bool, WriterError> {
+        match state.newest(Unit::data(host.subtree), &host.key) {
+            Some(Held::Node { .. }) => return Ok(true),
+            Some(Held::Removed) => return Ok(false),
+            Some(Held::Flat) | None => {}
+        }
+        let Some(under) = state.under(self.session, host.subtree)? else {
+            return Ok(false);
+        };
+        Ok(match Self::noted_in(state, &under, &host.key) {
+            Some(noted) => noted.is_some(),
+            None => under.pages.is_some() && entered.host_in_pages == Some(true),
+        })
+    }
+
+    /// Takes every write of the transaction back, with its savepoints,
+    /// its undo scopes and its poison (`transactions.md` WT9). It is
+    /// refused while a write scope is open, and through one (SC8).
+    pub fn rollback(&self) -> Result<(), WriterError> {
+        let mut state = self.lock();
+        if self.who.id().is_some() || state.scopes.any_open() {
+            return Err(WriterError::ScopesOpen);
+        }
+        let count = state.count + 1;
+        *state = State::fresh(self.session.view(), count);
+        Ok(())
+    }
+
+    /// The count that every applied write and every rewind of the
+    /// transaction raises, with the version of its last operation: what
+    /// a batch that waits is held to where it is applied.
+    pub fn stamp(&self) -> (u64, u64) {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        (state.count, state.view.version)
+    }
+
+    /// Sets a savepoint (`transactions.md` WT8). Inside an undo scope it
+    /// sets none and poisons the transaction (WT8a).
+    pub fn set_savepoint(&self) -> Result<(), SavepointError> {
+        let mut state = self.unscoped()?;
+        if state.poisoned {
+            return Err(SavepointError::Poisoned);
+        }
+        if !state.undo_scopes.is_empty() {
+            state.poisoned = true;
+            return Err(SavepointError::Poisoned);
+        }
+        let at = state.undo.len();
+        state.savepoints.push(at);
+        Ok(())
+    }
+
+    /// Rolls back to the newest savepoint, which ends.
+    pub fn rollback_to_savepoint(&self) -> Result<(), SavepointError> {
+        let mut state = self.unscoped()?;
+        if state.poisoned {
+            return Err(SavepointError::Poisoned);
+        }
+        if !state.undo_scopes.is_empty() {
+            return Err(SavepointError::UndoScopeOpen);
+        }
+        let at = state.savepoints.pop().ok_or(SavepointError::NoSavepoint)?;
+        state.rewind(at);
+        Ok(())
+    }
+
+    /// Ends the newest savepoint and undoes nothing.
+    pub fn pop_savepoint(&self) -> Result<(), SavepointError> {
+        let mut state = self.unscoped()?;
+        if state.poisoned {
+            return Err(SavepointError::Poisoned);
+        }
+        if !state.undo_scopes.is_empty() {
+            return Err(SavepointError::UndoScopeOpen);
+        }
+        state.savepoints.pop().ok_or(SavepointError::NoSavepoint)?;
+        if !state.marked() {
+            state.undo.clear();
+        }
+        Ok(())
+    }
+
+    /// Opens an undo scope (WT8a).
+    pub fn begin_undo_scope(&self) -> Result<(), SavepointError> {
+        let mut state = self.unscoped()?;
+        if state.poisoned {
+            return Err(SavepointError::Poisoned);
+        }
+        let at = state.undo.len();
+        state.undo_scopes.push(at);
+        Ok(())
+    }
+
+    /// Ends the newest undo scope and undoes nothing.
+    pub fn finish_undo_scope(&self) -> Result<(), SavepointError> {
+        let mut state = self.unscoped()?;
+        if state.poisoned {
+            return Err(SavepointError::Poisoned);
+        }
+        state.undo_scopes.pop().ok_or(SavepointError::NoUndoScope)?;
+        if !state.marked() {
+            state.undo.clear();
+        }
+        Ok(())
+    }
+
+    /// Ends the newest undo scope and takes back what was written in it.
+    pub fn rollback_undo_scope(&self) -> Result<(), SavepointError> {
+        let mut state = self.unscoped()?;
+        if state.poisoned {
+            return Err(SavepointError::Poisoned);
+        }
+        let at = state.undo_scopes.pop().ok_or(SavepointError::NoUndoScope)?;
+        state.rewind(at);
+        if !state.marked() {
+            state.undo.clear();
+        }
+        Ok(())
+    }
+
+    /// How many undo scopes are open.
+    pub fn undo_scope_depth(&self) -> usize {
+        self.lock().undo_scopes.len()
+    }
+
+    /// Whether a savepoint was asked for inside an undo scope: the
+    /// transaction then takes no write and no commit until it is rolled
+    /// back.
+    pub fn is_poisoned(&self) -> bool {
+        self.lock().poisoned
+    }
+}
+
+#[cfg(test)]
+mod sizes {
+    use super::Undo;
+
+    /// Every write of a transaction with a mark open pushes an entry of
+    /// its undo list: an entry that grows moves the list into another
+    /// size class of the allocator, which a transition pays for.
+    #[test]
+    fn an_entry_of_an_undo_list_is_no_larger_than_its_largest_common_variant() {
+        let size = std::mem::size_of::<Undo>();
+        println!("an entry of an undo list: {size} bytes");
+        assert!(size <= 96, "{size} bytes");
+    }
+}
