@@ -609,8 +609,9 @@ impl RocksDbStorage {
         let mut cost = OperationCost::default();
         let (records, pending_costs) =
             cost_return_on_error!(&mut cost, self.price_operations(storage_batch));
+        let handles = undo::families(&self.db);
         for (family, key, value) in records {
-            let cf = undo::families(&self.db)[family];
+            let cf = handles[family];
             match value {
                 Some(value) if family == DEFAULT_FAMILY => db_batch.put(&key, &value),
                 Some(value) => db_batch.put_cf(cf, &key, &value),

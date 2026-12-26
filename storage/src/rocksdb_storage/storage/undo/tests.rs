@@ -848,3 +848,24 @@ fn applied_records_survive_eviction_and_foreign_commits_until_undone() {
     tx.rollback_undo_scope().unwrap();
     assert_eq!(dump(&tx), before);
 }
+
+#[test]
+fn failed_capture_leaves_the_transaction_untouched() {
+    let store = TempStorage::new();
+    let tx = store.start_transaction();
+    tx.put(b"first", b"before").unwrap();
+    let before = dump(&tx);
+    tx.begin_undo_scope().unwrap();
+    let pending = tx.tx.get_writebatch().len();
+    tx.undo.borrow_mut().fail_on_key = Some(b"second".to_vec());
+    let batch = StorageBatch::new();
+    batch.put(b"first".to_vec(), b"after".to_vec(), None, None);
+    batch.put(b"second".to_vec(), b"after".to_vec(), None, None);
+    let refused = store.commit_multi_context_batch(batch, Some(&tx));
+    assert!(refused.unwrap().is_err());
+    assert_eq!(tx.tx.get_writebatch().len(), pending);
+    assert_eq!(dump(&tx), before);
+    tx.finish_undo_scope().unwrap();
+    tx.commit().unwrap();
+    assert_eq!(dump(&store.start_transaction()), before);
+}

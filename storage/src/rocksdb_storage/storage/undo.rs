@@ -68,12 +68,25 @@ impl Written {
         WRITTEN_ENTRY_OVERHEAD + key.len() + value.map_or(0, <[u8]>::len)
     }
 
+    /// [`Written::set`] that copies only what is retained.
+    fn set_copied(&mut self, key: &[u8], value: Option<&[u8]>) {
+        if Self::size(key, value) > WRITTEN_ENTRY_OVERHEAD + MAX_SAMPLE_BYTES {
+            self.forget(key);
+        } else {
+            self.set(key.to_vec(), value.map(<[u8]>::to_vec));
+        }
+    }
+
+    fn forget(&mut self, key: &[u8]) {
+        if let Some(old) = self.values.remove(key) {
+            self.bytes -= Self::size(key, old.as_deref());
+        }
+    }
+
     fn set(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
         let size = Self::size(&key, value.as_deref());
         if size > WRITTEN_ENTRY_OVERHEAD + MAX_SAMPLE_BYTES {
-            if let Some(old) = self.values.remove(&key) {
-                self.bytes -= Self::size(&key, old.as_deref());
-            }
+            self.forget(&key);
             return;
         }
         let replaced = self
@@ -453,7 +466,7 @@ impl Tx<'_> {
             self.capture(scope, written, slot, cf, key)?;
         }
         if slot == 0 {
-            written.set(key.to_vec(), value.map(<[u8]>::to_vec));
+            written.set_copied(key, value);
         }
         Ok(())
     }
@@ -463,12 +476,24 @@ impl Tx<'_> {
         state.check()?;
         let handles = families(&self.storage.db);
         let State {
-            scopes, written, ..
+            scopes,
+            written,
+            #[cfg(test)]
+            fail_on_key,
+            ..
         } = &mut *state;
-        for (family, key, value) in records {
-            if let (Some(scope), Some(written)) = (scopes.last_mut(), written.as_ref()) {
-                self.capture(scope, written, family, Some(handles[family]), &key)?;
+        // Capture everything before the first write: a read that fails here
+        // must leave the transaction untouched.
+        if let (Some(scope), Some(written)) = (scopes.last_mut(), written.as_ref()) {
+            for (family, key, _) in &records {
+                #[cfg(test)]
+                if fail_on_key.as_ref() == Some(key) {
+                    return Err(StorageError("injected capture error".into()));
+                }
+                self.capture(scope, written, *family, Some(handles[*family]), key)?;
             }
+        }
+        for (family, key, value) in records {
             let outcome = match &value {
                 Some(value) => self.tx.put_cf(handles[family], &key, value),
                 None => self.tx.delete_cf(handles[family], &key),
@@ -516,7 +541,7 @@ impl Tx<'_> {
             // cannot account for is still accepted.
             let noted = visit(batch, |id, key, value| {
                 if slot_for(id)? == 0 {
-                    written.set(key.to_vec(), value.map(<[u8]>::to_vec));
+                    written.set_copied(key, value);
                 }
                 Ok(())
             });
@@ -536,7 +561,7 @@ impl Tx<'_> {
             }
             self.capture(scope, written, slot, Some(handles[slot]), key)?;
             if slot == 0 {
-                written.set(key.to_vec(), value.map(<[u8]>::to_vec));
+                written.set_copied(key, value);
             }
             Ok(())
         });
