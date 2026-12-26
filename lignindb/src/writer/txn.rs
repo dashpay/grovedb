@@ -178,6 +178,13 @@ enum Undo {
     Pending(Box<(bool, Subtree, Key)>),
 }
 
+/// What the application of a batch is told of its subtrees, which are
+/// applied before the rest of it: the subtrees that it entered a Merk
+/// under, those that a move of it brought a Merk to, and, where it took
+/// a subtree out, what stood under the prefix of each of its change
+/// sets before, in their order.
+type Named<'a> = (&'a [Subtree], &'a [Subtree], Option<&'a [Option<Under>]>);
+
 /// How a transaction reads and writes the nodes under a prefix
 /// (`super::stands`).
 #[derive(Debug, Clone, Copy)]
@@ -1889,11 +1896,17 @@ struct Planned<'a> {
     /// moves: where each is among the puts, the Merks by position, and
     /// what the node's record said of them before.
     owed: Vec<(usize, Vec<Subtree>, Hosts)>,
+    /// Whether a change set of a batch whose stamp stands is applied
+    /// by key: its Merk is not the one that its handle read.
+    by_key: bool,
 }
 
 /// What an application was told of its batch.
+#[derive(Clone, Copy)]
 struct Told<'a, 'b> {
     /// Whether the transaction is as the handles of the batch read it.
+    /// For one change set it is so only where the Merk under its prefix
+    /// is the one its handle read ([`Txn::plan_merk`]).
     as_read: bool,
     kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
     made: &'a dyn Fn(Subtree, &[u8]) -> bool,
@@ -3534,7 +3547,7 @@ impl<'s> Txn<'s> {
         base: &dyn Base,
     ) -> Result<Applied, WriterError> {
         if batch.subtrees.is_empty() {
-            return self.apply_rest(state, batch, staged, base, (&[], &[], false));
+            return self.apply_rest(state, batch, staged, base, (&[], &[], None));
         }
         // A batch that states something of a subtree is held to the
         // engine's own check of a batch before anything of it is
@@ -3549,6 +3562,18 @@ impl<'s> Txn<'s> {
         // records, which are read as the subtrees stand afterwards. Each
         // change of them says what it was, so a batch that is refused
         // after them leaves nothing (`transactions.md` WT10).
+        // What stands under the prefix of each change set before the
+        // subtrees of the batch are applied, where the batch can take
+        // one out and the transaction is as its handles read it: a
+        // handle read the Merk that stood under its prefix then.
+        let takes = batch.has_leaves() || batch.moves().next().is_some();
+        let mut stood = Vec::new();
+        if takes && Self::stamp_stands(state, staged) {
+            stood.reserve(batch.merks.len());
+            for merk in batch.merks {
+                stood.push(self.stands_under(state, base, merk.subtree)?);
+            }
+        }
         let mark = state.undo.len();
         state.applying = true;
         let taken = state.took.len();
@@ -3558,7 +3583,7 @@ impl<'s> Txn<'s> {
             // What a drop, a clear or a move of the batch took out: a
             // drop of a subtree if it is entered that found nothing
             // took nothing.
-            let took = state.took.len() != taken;
+            let took = (state.took.len() != taken).then_some(stood.as_slice());
             let named = (entered.as_slice(), brought.as_slice(), took);
             self.apply_rest(state, batch, staged, base, named)
         });
@@ -4314,8 +4339,31 @@ impl<'s> Txn<'s> {
         subtree: Subtree,
         told: &Told<'_, '_>,
     ) -> Result<Under, WriterError> {
+        let under = self.stands_under(state, base, subtree)?;
+        under.ok_or_else(|| {
+            let staged = told.stamp.filter(|(count, _)| *count >= told.since);
+            let names = state.committed_above(self.session, subtree);
+            let taken = staged.is_some_and(|(_, version)| {
+                (self.session).took_since(subtree, &names, version, told.now)
+            });
+            WriterError::Batch(match taken {
+                true => BatchError::ValueTaken { subtree },
+                false => BatchError::NotEntered { subtree },
+            })
+        })
+    }
+
+    /// How the transaction reads and writes under `subtree` as it is
+    /// now, or `None` where nothing is entered there. What the pages
+    /// hold of the subtree is asked where it was not.
+    fn stands_under(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        subtree: Subtree,
+    ) -> Result<Option<Under>, WriterError> {
         let asked = || base.entry(subtree).map_err(WriterError::Base);
-        let under = match state.quiet() {
+        Ok(match state.quiet() {
             true => {
                 let (generation, entered) = state.in_pages(self.session, subtree, asked)?;
                 entered.then_some(Under {
@@ -4332,31 +4380,28 @@ impl<'s> Txn<'s> {
                     state.under(self.session, subtree)?
                 }
             },
-        };
-        under.ok_or_else(|| {
-            let staged = told.stamp.filter(|(count, _)| *count >= told.since);
-            let names = state.committed_above(self.session, subtree);
-            let taken = staged.is_some_and(|(_, version)| {
-                (self.session).took_since(subtree, &names, version, told.now)
-            });
-            WriterError::Batch(match taken {
-                true => BatchError::ValueTaken { subtree },
-                false => BatchError::NotEntered { subtree },
-            })
         })
+    }
+
+    /// Whether the transaction is as the handles that staged a batch
+    /// read it: the stamp they saw is its own.
+    fn stamp_stands(state: &State, staged: &Staged<'_>) -> bool {
+        staged.stamp == Some((state.count, state.view.version))
     }
 
     /// Applies the change sets and the records of `batch`, whose
     /// subtrees are applied: `named` are the subtrees that it entered
-    /// a Merk under, those that a move of it brought a Merk to, and
-    /// whether it took a subtree out.
+    /// a Merk under, those that a move of it brought a Merk to, and,
+    /// where it took a subtree out, what stood under the prefix of each
+    /// of its change sets before, in their order
+    /// ([`Self::apply_claimed`]).
     fn apply_rest(
         &self,
         state: &mut State,
         batch: &Batch<'_>,
         staged: &Staged<'_>,
         base: &dyn Base,
-        named: (&[Subtree], &[Subtree], bool),
+        named: Named<'_>,
     ) -> Result<Applied, WriterError> {
         let (entered, brought, took) = named;
         // A transaction that a commit has met writes under no subtree
@@ -4370,12 +4415,16 @@ impl<'s> Txn<'s> {
                 return Err(WriterError::Batch(BatchError::MovedByKey { subtree }));
             }
         }
-        // A drop, a clear and a move end every place that was read
-        // before (PN8): no place of a batch that took a subtree out is
-        // followed. A drop of a subtree if it is entered that found
+        // A drop, a clear and a move end the places that were read
+        // before of the Merks they take out or bring (PN8): the change
+        // set of each Merk of such a batch is judged where it is
+        // planned. A drop of a subtree if it is entered that found
         // none changed nothing, and ends no place.
-        let as_read = (!took && staged.stamp == Some((state.count, state.view.version)))
-            || planted(Fault::StampIgnored);
+        let as_read = Self::stamp_stands(state, staged) || planted(Fault::StampIgnored);
+        let took = match planted(Fault::ByKeyBesideWhatWasTaken) {
+            true => took.map(|_| &[][..]),
+            false => took.filter(|_| !planted(Fault::StampIgnored)),
+        };
         Counts::add(&self.session.counts().applications);
         if !as_read {
             Counts::add(&self.session.counts().by_key_applications);
@@ -4428,7 +4477,7 @@ impl<'s> Txn<'s> {
                 not_entered.push(subtree);
             }
         }
-        for merk in batch.merks {
+        for (at, merk) in batch.merks.iter().enumerate() {
             if not_entered.contains(&merk.subtree) {
                 let puts = !merk.nodes.is_empty() || matches!(merk.root, RootPut::Set(Some(_)));
                 if puts {
@@ -4443,7 +4492,18 @@ impl<'s> Txn<'s> {
                 }
                 continue;
             }
-            self.plan_merk(state, merk, base, &told, &mut planned, &mut applied)?;
+            let stood = took.map(|stood| stood.get(at).copied().flatten());
+            self.plan_merk(
+                state,
+                merk,
+                base,
+                (&told, stood),
+                &mut planned,
+                &mut applied,
+            )?;
+        }
+        if as_read && planned.by_key {
+            Counts::add(&self.session.counts().by_key_applications);
         }
         if !batch.subtrees.is_empty() || !planned.rooted.is_empty() {
             self.plan_owed(state, batch, base, &told, &mut planned)?;
@@ -4780,21 +4840,54 @@ impl<'s> Txn<'s> {
     }
 
     /// Reads what the change set `merk` does to the transaction, and
-    /// changes nothing.
+    /// changes nothing. `told` is what the application was told of the
+    /// batch and, where the batch took a subtree out, what stood under
+    /// the prefix of the change set before its subtrees were applied.
     fn plan_merk<'a>(
         &self,
         state: &State,
         merk: &MerkWrite<'a>,
         base: &dyn Base,
-        told: &Told<'_, '_>,
+        told: (&Told<'_, '_>, Option<Option<Under>>),
         planned: &mut Planned<'a>,
         applied: &mut Applied,
     ) -> Result<(), WriterError> {
+        let (told, stood) = told;
         let subtree = merk.subtree;
         let unit = Unit::data(subtree);
         let under = self.written_under(state, base, subtree, told)?;
         let generation = under.own;
         let counts = self.session.counts();
+        // A batch that took a subtree out is applied as its handles
+        // read into the Merks that stand as they stood before its
+        // subtrees were applied, and into no other: a Merk that it
+        // took out and made again, cleared, or brought with a move has
+        // no node that a handle named under its prefix, and neither
+        // has one that stood below a Merk it took out. The change set
+        // of such a Merk is applied by key, and is not tight (PN8). A
+        // Merk that a move brought keeps its generation and has
+        // another prefix: it is held by what stood under the prefix
+        // that the change set names.
+        let same = |stood: Under| {
+            stood.own == under.own
+                && stood.committed == under.committed
+                && stood.pages == under.pages
+        };
+        let read_here = stood.is_none_or(|stood| stood.is_some_and(same))
+            || planted(Fault::AsReadWhateverWasTaken);
+        let by_key;
+        let told = match told.as_read && !read_here {
+            true => {
+                planned.by_key = true;
+                by_key = Told {
+                    as_read: false,
+                    tight: false,
+                    ..*told
+                };
+                &by_key
+            }
+            false => told,
+        };
         // A node that its handle made is one that no key has where the
         // batch is tight and applied as its handles read, in a Merk
         // whose tree reaches every record: no application before left

@@ -126,8 +126,10 @@ pub struct Counts {
     pub same: AtomicU64,
     /// Batches applied.
     pub applications: AtomicU64,
-    /// Batches applied by key in everything: the stamp their handles saw
-    /// was not the transaction's any more, or none was told.
+    /// Batches with a change set applied by key. In everything: the
+    /// stamp their handles saw was not the transaction's any more, or
+    /// none was told. In one Merk or more: the subtrees of the batch
+    /// took the Merk out, made it again or brought it.
     pub by_key_applications: AtomicU64,
     /// Nodes that their handles made and that took their identities
     /// with nothing looked up, while another Merk than theirs may hold

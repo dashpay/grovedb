@@ -873,8 +873,9 @@ fn the_record_of_a_host_carries_the_mark_of_the_merk_under_its_node() {
 }
 
 /// A drop of a subtree if it is entered that takes nothing ends no
-/// place: its batch is applied as its handles read. One that takes its
-/// subtree is applied by key.
+/// place: its batch is applied as its handles read. So is one that
+/// takes its subtree, where it writes the Merk of the host: that Merk
+/// stands as its handle read it.
 #[test]
 fn a_drop_if_entered_that_takes_nothing_leaves_its_batch_applied_as_read() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -908,7 +909,7 @@ fn a_drop_if_entered_that_takes_nothing_leaves_its_batch_applied_as_read() {
     )
     .expect("the subtree leaves");
     assert!(!entered(&txn, &pages, Z));
-    assert_eq!(by_key(), 1);
+    assert_eq!(by_key(), 0);
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
 }
 

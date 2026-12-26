@@ -19,7 +19,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
-    sync::Arc,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{atomic::Ordering::Relaxed, Arc},
 };
 
 use lignin_format::CellAddress;
@@ -37,7 +38,7 @@ use crate::{
     },
     writer::{
         fault::{plant, Fault},
-        Base, Committed, Pages, PagesEntry, Read, Session, Staged, Txn, WriterError,
+        Base, Committed, Kept, Pages, PagesEntry, Read, Session, Staged, Txn, WriterError,
     },
 };
 
@@ -295,6 +296,46 @@ enum Step {
     SpSet,
     /// The transaction 0 rolls back to its savepoint.
     SpBack,
+    /// The transaction takes a subtree out and puts the key of a prefix
+    /// in one batch, through the handle that read the key before the
+    /// batch: a put of a new value, or with `true` one that keeps the
+    /// value the handle read. The batch ends as the last says.
+    TakeAndPut(usize, Taking, usize, u8, bool, Took),
+}
+
+/// What a batch states of subtrees beside the put that it carries
+/// ([`Case::take_and_put`]).
+#[derive(Debug, Clone, Copy)]
+enum Taking {
+    /// The subtree under the prefix is dropped.
+    Drop(usize),
+    /// It is dropped and made again.
+    Remake(usize),
+    /// Its Merk is cleared.
+    Clear(usize),
+    /// The subtree under the second prefix is dropped, and the one
+    /// under the first is moved there.
+    MoveOnto(usize, usize),
+    /// The subtree under the first prefix is dropped and made again,
+    /// and one is entered under the second again, under the node 0 of
+    /// the first, which the batch puts.
+    RemakeAbove(usize, usize),
+}
+
+/// How a batch that takes a subtree out and puts a key ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Took {
+    /// It is applied.
+    Applied,
+    /// It is refused: its put is under a prefix that its move names
+    /// (`BatchError::Moved`, the rule of a batch's form).
+    Moved,
+    /// It is refused: nothing is entered under the prefix of its put
+    /// once its subtrees are applied.
+    NotEntered,
+    /// It is refused: its put keeps a value, and no node is under its
+    /// key once its subtrees are applied.
+    NoValue,
 }
 
 /// A put that waits: the stamp its handle was opened under, the prefix,
@@ -671,6 +712,328 @@ impl<'s> Case<'s> {
         Ok(())
     }
 
+    /// Applies one batch of the transaction `t` that states of subtrees
+    /// what `taking` says and puts `key` under `w`, through the handle
+    /// that read the key under `w` before the batch: a put of a new
+    /// value, or with `keeps` one that keeps the value which the handle
+    /// read, where it read one. `w` is a prefix of the map, or H with
+    /// the key of a node that hosts a subtree.
+    ///
+    /// What the map owes is worked out first, and the writer is held to
+    /// it: how the batch ends, and which node the put is of. A put
+    /// under a key that has a node once the subtrees of the batch are
+    /// applied is of that node, whatever its handle named: of the Merk
+    /// that a move brought, the node it had under the prefix it came
+    /// from. A put under a key that has none is of a new node. Gives
+    /// back how the batch ended, and whether the Merk under `w` is
+    /// another than the handle read.
+    fn take_and_put(
+        &mut self,
+        t: usize,
+        taking: Taking,
+        (w, key, keeps): (usize, u8, bool),
+    ) -> Result<(Took, bool), String> {
+        let hosted = self.hosted;
+        let new_host = hosted.then_some(H);
+        let before = self.view(Some(t));
+        let did: Vec<Did> = match taking {
+            Taking::Drop(p) => vec![Did::Drop(p)],
+            Taking::Remake(p) => vec![Did::Drop(p), Did::Make(p, new_host)],
+            Taking::Clear(p) => vec![Did::Clear(p)],
+            Taking::MoveOnto(p, q) => vec![Did::Drop(q), Did::Move(p, q)],
+            Taking::RemakeAbove(a, p) => {
+                vec![Did::Drop(a), Did::Make(a, new_host), Did::Enter(p, Some(a))]
+            }
+        };
+        let mut after = before.clone();
+        for did in &did {
+            after.take(*did);
+        }
+        let read = |p: usize, key: u8| {
+            let read = self.read(&self.txns[t], p, key);
+            read.map_err(|error| format!("a read of {p}/{key}: {error}"))
+        };
+        let (held, at) = read(w, key)?;
+        let keeps = keeps && held.is_some();
+        // H is no prefix of the map: its Merk stands whatever the batch
+        // takes, with the nodes that the pages have.
+        let entered = w == H || after.entered[w];
+        // The node that stands under the key once the subtrees of the
+        // batch are applied: of the Merk that the move brought, the
+        // node it had under its prefix before.
+        let from = match taking {
+            Taking::MoveOnto(p, q) if q == w => p,
+            _ => w,
+        };
+        let stands = match w == H || (entered && after.records.contains_key(&(w, key))) {
+            true => read(from, key)?.1,
+            false => None,
+        };
+        let another = match taking {
+            Taking::Drop(p) | Taking::Remake(p) | Taking::Clear(p) => {
+                w == p || (w != H && before.host[w] == Some(p))
+            }
+            Taking::MoveOnto(p, q) => w == p || w == q,
+            Taking::RemakeAbove(a, p) => w == a || w == p,
+        };
+        let named = matches!(taking, Taking::MoveOnto(p, q) if w == p || w == q);
+        let owed = match () {
+            () if named => Took::Moved,
+            () if !entered => Took::NotEntered,
+            () if keeps && stands.is_none() => Took::NoValue,
+            () => Took::Applied,
+        };
+        // What the move states: the read of the node that hosts its
+        // subtree before, and the put of the node of H that hosts it
+        // from here on.
+        let moving = match taking {
+            Taking::MoveOnto(p, q) => {
+                let (_, read_host) = read(H, host_key(p))?;
+                let (_, at_host) = read(H, host_key(q))?;
+                Some((p, q, read_host, at_host))
+            }
+            _ => None,
+        };
+        // The node 0 of the Merk that is made again hosts the subtree
+        // that the batch enters below it: the batch puts it, through
+        // the handle that read the key before.
+        let above = match taking {
+            Taking::RemakeAbove(a, p) => {
+                assert!(w != a, "the put of the batch is under another prefix");
+                let (_, at_above) = read(a, 0)?;
+                Some((a, p, at_above))
+            }
+            _ => None,
+        };
+        let value = match (keeps, held) {
+            (true, Some(held)) => held,
+            _ => self.next(t),
+        };
+        let above_value = above.map(|_| self.next(t));
+        let (key_bytes, value_bytes, hash) = ([key], [value], [value; 32]);
+        let held_bytes = [held.unwrap_or_default()];
+        let type_of = [0u8];
+        let node_0 = [0u8];
+        let host_keys = [[host_key(0)], [host_key(1)], [host_key(2)]];
+        let under_h = |p: usize| HostPut {
+            subtree: subtree(H),
+            key: &host_keys[p],
+            position: 0,
+        };
+        let drop = |p: usize| SubtreeWrite::Drop {
+            subtree: subtree(p),
+        };
+        let make = |p: usize| SubtreeWrite::Enter {
+            subtree: subtree(p),
+            tree_type: &type_of,
+            host: hosted.then(|| under_h(p)),
+        };
+        let writes: Vec<SubtreeWrite<'_>> = match taking {
+            Taking::Drop(p) => vec![drop(p)],
+            Taking::Remake(p) => vec![drop(p), make(p)],
+            Taking::Clear(p) => vec![SubtreeWrite::Clear {
+                subtree: subtree(p),
+            }],
+            Taking::MoveOnto(p, q) => vec![
+                drop(q),
+                SubtreeWrite::Move {
+                    from: subtree(p),
+                    to: subtree(q),
+                    host: under_h(q),
+                    read: moving.and_then(|(_, _, read_host, _)| read_host),
+                    below: &[],
+                },
+            ],
+            Taking::RemakeAbove(a, p) => vec![
+                drop(a),
+                make(a),
+                SubtreeWrite::EnterIfAbsent {
+                    subtree: subtree(p),
+                    tree_type: &type_of,
+                    host: Some(HostPut {
+                        subtree: subtree(a),
+                        key: &node_0,
+                        position: 0,
+                    }),
+                },
+            ],
+        };
+        // A node of H that hosted the subtree which the batch dropped
+        // hosts none from here on.
+        let nodes = [NodePut {
+            key: &key_bytes,
+            feature: &[0],
+            value_hash: &hash,
+            kv_hash: &hash,
+            left: None,
+            right: None,
+            hosted: match w == H {
+                true => Hosted::Set(&[]),
+                false => Hosted::Keep,
+            },
+            value: match keeps {
+                true => ValuePut::Keep,
+                false => ValuePut::Value(&value_bytes),
+            },
+            stale: Stale::NONE,
+            at,
+        }];
+        let moved_to = moving.map(|(_, q, ..)| q);
+        let (host_value, host_hash, host_hosts) = match moved_to {
+            Some(q) => ([q as u8], [200 + q as u8; 32], [subtree(q)]),
+            None => ([0], [0; 32], [subtree(H)]),
+        };
+        let host_nodes = [NodePut {
+            key: &host_keys[moved_to.unwrap_or(0)],
+            feature: &[0],
+            value_hash: &host_hash,
+            kv_hash: &host_hash,
+            left: None,
+            right: None,
+            hosted: Hosted::Set(&host_hosts),
+            value: ValuePut::Value(&host_value),
+            stale: Stale::NONE,
+            at: moving.and_then(|(.., at_host)| at_host),
+        }];
+        let above_hosts = [subtree(above.map_or(H, |(_, p, _)| p))];
+        let above_bytes = [above_value.unwrap_or_default()];
+        let above_hash = [above_bytes[0]; 32];
+        let above_nodes = [NodePut {
+            key: &node_0,
+            feature: &[0],
+            value_hash: &above_hash,
+            kv_hash: &above_hash,
+            left: None,
+            right: None,
+            hosted: Hosted::Set(&above_hosts),
+            value: ValuePut::Value(&above_bytes),
+            stale: Stale::NONE,
+            at: above.and_then(|(.., at_above)| at_above),
+        }];
+        let mut merks = Vec::new();
+        if let Some((a, ..)) = above {
+            merks.push(MerkWrite {
+                subtree: subtree(a),
+                nodes: &above_nodes,
+                removed: &[],
+                root: RootPut::Set(Some(&node_0)),
+                anchored: false,
+                whole: false,
+            });
+        }
+        if moving.is_some() {
+            merks.push(MerkWrite {
+                subtree: subtree(H),
+                nodes: &host_nodes,
+                removed: &[],
+                root: RootPut::Keep,
+                anchored: false,
+                whole: false,
+            });
+        }
+        merks.push(MerkWrite {
+            subtree: subtree(w),
+            nodes: &nodes,
+            removed: &[],
+            root: match w == H {
+                true => RootPut::Keep,
+                false => RootPut::Set(Some(&key_bytes)),
+            },
+            anchored: false,
+            whole: false,
+        });
+        let batch = Batch {
+            merks: &merks,
+            subtrees: &writes,
+            ..Batch::default()
+        };
+        // What each handle of the batch read: no node under its key, or
+        // the value that the put keeps.
+        let at_host = moving.and_then(|(.., at_host)| at_host);
+        let made = |of: Subtree, _: &[u8]| match (above, of == subtree(H) && w != H) {
+            (Some((a, _, at_above)), _) if of == subtree(a) => at_above.is_none(),
+            (_, true) => at_host.is_none(),
+            (_, false) => at.is_none(),
+        };
+        let kept = |of: Subtree, _: &[u8]| {
+            (keeps && of == subtree(w)).then_some(Kept {
+                bytes: &held_bytes,
+                read: None,
+                stamp: None,
+            })
+        };
+        let staged = Staged {
+            stamp: Some(self.txns[t].stamp()),
+            kept: &kept,
+            made: &made,
+            tight: true,
+        };
+        let ended = self.txns[t].apply(&batch, &staged, self.under);
+        let refused = |refused: BatchError| Err(WriterError::Batch(refused));
+        let subtree_of = subtree(w);
+        let owed_of = match owed {
+            Took::Applied => Ok(()),
+            Took::Moved => refused(BatchError::Moved {
+                subtree: subtree_of,
+            }),
+            Took::NotEntered => refused(BatchError::NotEntered {
+                subtree: subtree_of,
+            }),
+            Took::NoValue => refused(BatchError::NoValue {
+                subtree: subtree_of,
+            }),
+        };
+        let ended = ended.map(|_| ());
+        if ended != owed_of {
+            return Err(format!(
+                "{taking:?} with a put of {w}/{key} (keeps: {keeps}) by {t}: {ended:?}, owed \
+                 {owed_of:?}"
+            ));
+        }
+        if owed != Took::Applied {
+            return Ok((owed, another));
+        }
+        let version = self.version;
+        let entries = &mut self.entries[t];
+        for did in &did {
+            if let Did::Drop(p) | Did::Clear(p) = did {
+                entries.taken.push((*p, version));
+            }
+        }
+        if let Some((p, q, ..)) = moving {
+            entries.keys.entry((H, host_key(q))).or_insert(version);
+            entries.taken.extend([(p, version), (q, version)]);
+            entries.moved.extend([p, q]);
+        }
+        entries.keys.entry((w, key)).or_insert(version);
+        self.did[t].extend_from_slice(&did);
+        if let (Some((a, ..)), Some(above_value)) = (above, above_value) {
+            self.entries[t].keys.entry((a, 0)).or_insert(version);
+            self.did[t].push(Did::Put(a, 0, above_value));
+        }
+        self.did[t].push(Did::Put(w, key, value));
+        // The node that the put is of.
+        let (got, now) = self
+            .read(&self.txns[t], w, key)
+            .map_err(|error| format!("a read of {w}/{key} after the batch: {error}"))?;
+        if got != Some(value) {
+            return Err(format!(
+                "{taking:?} with a put of {w}/{key} by {t}: the key reads {got:?}, owed {value}"
+            ));
+        }
+        let of_its_node = match stands {
+            Some(stands) => now == Some(stands),
+            None => now.is_some() && now != at,
+        };
+        if !of_its_node {
+            return Err(format!(
+                "{taking:?} with a put of {w}/{key} by {t}: the put is of the node {now:?}, where \
+                 {stands:?} stood under the key and its handle had read {at:?}"
+            ));
+        }
+        Ok((owed, another))
+    }
+
     /// What the transaction `t` has done to the committed state once
     /// its commit is published.
     fn published(&mut self, t: usize) {
@@ -795,6 +1158,11 @@ impl<'s> Case<'s> {
                 (self.txns[0].rollback_to_savepoint()).expect("a rollback to the savepoint");
                 let saved = self.saved.take().expect("a savepoint was set");
                 self.did[0].truncate(saved);
+            }
+            Step::TakeAndPut(t, taking, w, key, keeps, owed) => {
+                let ended = self.take_and_put(t, taking, (w, key, keeps));
+                let (ended, _) = ended.expect("the batch ends as the map has it");
+                assert_eq!(ended, owed, "{step:?}");
             }
         }
     }
@@ -1184,6 +1552,195 @@ fn the_sequences_of_generations_read_as_the_map_by_prefix_and_key_does() {
     }
 }
 
+/// Runs `steps` with `fault` planted, every read held to the map after
+/// each step. `hosted` says that every subtree hangs under its node of
+/// H, as a move needs it.
+fn taking_runs(hosted: bool, steps: &[Step], fault: Option<Fault>) -> Result<(), String> {
+    plant(fault);
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        let under = Under::new();
+        let session = Session::over(2).unwrap().with_hosts_left_behind();
+        let mut case = Case::new(&under, &session);
+        case.hosted = hosted;
+        for step in steps {
+            case.step(*step);
+            case.check(&format!("after {step:?}"));
+        }
+    }));
+    plant(None);
+    ran.map_err(|panic| {
+        let told = panic.downcast_ref::<String>().cloned();
+        told.or_else(|| panic.downcast_ref::<&str>().map(|told| (*told).to_owned()))
+            .unwrap_or_else(|| "a panic".to_owned())
+    })
+}
+
+/// The cases of a batch that takes a subtree out and writes a change
+/// set beside it: whether every subtree hangs under H, the steps, and
+/// the planted faults that each has to fail with.
+fn taking_cases() -> Vec<(&'static str, bool, Vec<Step>, Vec<Fault>)> {
+    use Step::{Commit, Enter, EnterUnder, Put, SpBack, SpSet, TakeAndPut};
+    use Taking::{Clear, Drop, MoveOnto, Remake, RemakeAbove};
+    let as_read = Fault::AsReadWhateverWasTaken;
+    vec![
+        (
+            "a Merk that a move of the batch brings keeps its generation and has another \
+             prefix: the batch carries no change set under a prefix that its move names, and \
+             is refused whole; a Merk beside the move is written through its handle",
+            true,
+            vec![
+                Enter(0, 2),
+                Put(0, 2, 0),
+                TakeAndPut(0, MoveOnto(0, 1), 1, 0, false, Took::Moved),
+                TakeAndPut(0, MoveOnto(0, 1), 1, 1, true, Took::Moved),
+                TakeAndPut(0, MoveOnto(0, 1), 0, 0, false, Took::Moved),
+                TakeAndPut(0, MoveOnto(0, 1), 2, 0, true, Took::Applied),
+                Commit(0),
+            ],
+            vec![],
+        ),
+        (
+            "a prefix that is dropped and made again in one batch has a Merk with no node: a \
+             put through the handle that read the Merk before is of a new node",
+            false,
+            vec![
+                TakeAndPut(0, Remake(0), 0, 0, false, Took::Applied),
+                Commit(0),
+            ],
+            vec![as_read],
+        ),
+        (
+            "the same, with a put that keeps a value: no node is under its key, and the batch \
+             is refused and leaves nothing",
+            false,
+            vec![
+                TakeAndPut(0, Remake(0), 0, 1, true, Took::NoValue),
+                Put(0, 0, 1),
+                Commit(0),
+            ],
+            vec![as_read],
+        ),
+        (
+            "a Merk that the batch clears has no node either",
+            false,
+            vec![
+                TakeAndPut(0, Clear(1), 1, 0, true, Took::NoValue),
+                TakeAndPut(0, Clear(1), 1, 0, false, Took::Applied),
+                Commit(0),
+            ],
+            vec![as_read],
+        ),
+        (
+            "a Merk that is hosted below one that the batch takes out goes with it: a change \
+             set under its prefix finds nothing entered there",
+            false,
+            vec![
+                EnterUnder(0, 2, 0),
+                Put(0, 2, 0),
+                Commit(0),
+                TakeAndPut(1, Drop(0), 2, 0, false, Took::NotEntered),
+                TakeAndPut(1, Drop(0), 2, 0, true, Took::NotEntered),
+                Commit(1),
+            ],
+            vec![],
+        ),
+        (
+            "and where the batch enters one there again, under the Merk that it made again, \
+             that Merk has no node: a put through the handle that read the Merk before is of \
+             a new node, and one that keeps a value is refused",
+            false,
+            vec![
+                EnterUnder(0, 2, 0),
+                Put(0, 2, 0),
+                Commit(0),
+                TakeAndPut(1, RemakeAbove(0, 2), 2, 0, true, Took::NoValue),
+                TakeAndPut(1, RemakeAbove(0, 2), 2, 0, false, Took::Applied),
+                Commit(1),
+            ],
+            vec![as_read],
+        ),
+        (
+            "the record of a host that is written in the batch which drops its Merk is \
+             written through its handle, and so is a Merk beside it",
+            false,
+            vec![
+                TakeAndPut(0, Drop(1), H, host_key(1), false, Took::Applied),
+                TakeAndPut(0, Drop(0), H, host_key(0), true, Took::Applied),
+                Commit(0),
+            ],
+            vec![],
+        ),
+        (
+            "a rewind over such batches leaves each Merk as it was: the same batches are \
+             applied again afterwards, each put of the node it was of before",
+            false,
+            vec![
+                Put(0, 0, 0),
+                SpSet,
+                TakeAndPut(0, Drop(1), 0, 0, false, Took::Applied),
+                TakeAndPut(0, Remake(0), 0, 1, false, Took::Applied),
+                TakeAndPut(0, Drop(0), H, host_key(0), false, Took::Applied),
+                SpBack,
+                TakeAndPut(0, Drop(1), 0, 0, true, Took::Applied),
+                TakeAndPut(0, Remake(0), 0, 1, false, Took::Applied),
+                Commit(0),
+            ],
+            vec![Fault::RewindKeepsNodes],
+        ),
+    ]
+}
+
+#[test]
+fn a_batch_that_takes_a_subtree_out_is_applied_by_handle_into_the_merks_that_stand() {
+    for (title, hosted, steps, faults) in taking_cases() {
+        if let Err(error) = taking_runs(hosted, &steps, None) {
+            panic!("{title}: {error}");
+        }
+        for fault in faults {
+            let ran = taking_runs(hosted, &steps, Some(fault));
+            assert!(ran.is_err(), "{title}: it holds with {fault:?} planted");
+        }
+    }
+}
+
+/// What the session counted over one batch that drops a subtree and
+/// writes a host's record through its handle, and over a put of a node
+/// that its handle made in the same Merk afterwards: the applications by
+/// key of the first, and the reads of the pages at the write of the
+/// second.
+fn counted_beside_a_drop(fault: Option<Fault>) -> (u64, u64) {
+    plant(fault);
+    let under = Under::new();
+    let session = Session::over(2).unwrap().with_hosts_left_behind();
+    let mut case = Case::new(&under, &session);
+    let counts = session.counts();
+    let by_key = counts.by_key_applications.load(Relaxed);
+    let ended = case.take_and_put(0, Taking::Drop(1), (H, host_key(1), false));
+    let by_key = counts.by_key_applications.load(Relaxed) - by_key;
+    let reads = counts.base_reads_at_writes.load(Relaxed);
+    // A key of H that no node is under.
+    let stamp = case.txns[0].stamp();
+    let made = case.put(0, stamp, H, 50, 9, None);
+    let reads = counts.base_reads_at_writes.load(Relaxed) - reads;
+    plant(None);
+    assert_eq!(ended, Ok((Took::Applied, false)));
+    assert_eq!(made, Ok(()));
+    (by_key, reads)
+}
+
+#[test]
+fn a_merk_that_is_written_by_handle_beside_a_drop_keeps_its_tight_state() {
+    // No change set of the batch goes by key, and a node that a handle
+    // makes in the Merk afterwards takes its identity with nothing
+    // looked up: the Merk holds no record that its tree does not reach.
+    assert_eq!(counted_beside_a_drop(None), (0, 0));
+    // With the whole batch applied by key, the Merk may hold one from
+    // then on, and the key of the made node is looked up.
+    let (by_key, reads) = counted_beside_a_drop(Some(Fault::ByKeyBesideWhatWasTaken));
+    assert_eq!(by_key, 1);
+    assert!(reads > 0, "{reads} reads of the pages at the write");
+}
+
 /// A generator of numbers from a seed.
 struct Rng(u64);
 
@@ -1224,9 +1781,51 @@ struct Tally {
     /// Commits with a move or a clear, whose group leaves the rows of
     /// it out and was held in its nodes and its flat records.
     groups_in_part: usize,
+    /// Batches that took a subtree out and put a key into the Merk
+    /// which their handle had read, applied.
+    put_beside_what_was_taken: usize,
+    /// Batches that took a subtree out and put a key under a prefix
+    /// whose Merk they took out, made again, cleared or brought,
+    /// applied.
+    put_into_what_was_taken: usize,
+    /// Of those of both kinds, the batches whose put kept a value.
+    kept_with_a_taking: usize,
+    /// Such batches that were refused: nothing was entered under the
+    /// prefix of the put, or it kept a value and no node was under its
+    /// key.
+    taking_refused: usize,
 }
 
 impl Case<'_> {
+    /// With one chance in two, and for a transaction that no commit has
+    /// met, makes a step that takes a subtree out one batch with a put
+    /// of a key through its handle ([`Self::take_and_put`]). Says
+    /// whether it did.
+    fn random_with_a_put(
+        &mut self,
+        rng: &mut Rng,
+        t: usize,
+        taking: Taking,
+        tally: &mut Tally,
+    ) -> Result<bool, String> {
+        if self.conflicts(t) || rng.below(2) == 0 {
+            return Ok(false);
+        }
+        let w = rng.below(3) as usize;
+        let key = rng.below(2) as u8;
+        let keeps = rng.below(2) == 0;
+        self.trace
+            .push(format!("{taking:?} with a put {w}/{key} (keeps: {keeps})"));
+        let (ended, another) = self.take_and_put(t, taking, (w, key, keeps))?;
+        match (ended, another) {
+            (Took::Applied, false) => tally.put_beside_what_was_taken += 1,
+            (Took::Applied, true) => tally.put_into_what_was_taken += 1,
+            (Took::Moved | Took::NotEntered | Took::NoValue, _) => tally.taking_refused += 1,
+        }
+        tally.kept_with_a_taking += usize::from(keeps && ended == Took::Applied);
+        Ok(true)
+    }
+
     /// One step of a random history: what the map and the conflict rule
     /// owe is worked out first, and the writer is held to it.
     fn random(&mut self, rng: &mut Rng, tally: &mut Tally) -> Result<(), String> {
@@ -1356,17 +1955,29 @@ impl Case<'_> {
                 held("a make", self.subtrees(t, &[make], &did), owed)?;
             }
             31..=36 if entered => {
+                if !leaves && self.random_with_a_put(rng, t, Taking::Drop(p), tally)? {
+                    tally.drops += 1;
+                    return Ok(());
+                }
                 tally.drops += usize::from(!leaves);
                 let owed = if leaves { by_key() } else { Ok(()) };
                 held("a drop", self.subtrees(t, &[drop], &[Did::Drop(p)]), owed)?;
             }
             37..=45 if entered => {
+                if !leaves && self.random_with_a_put(rng, t, Taking::Remake(p), tally)? {
+                    tally.remakes += 1;
+                    return Ok(());
+                }
                 tally.remakes += usize::from(!leaves);
                 let owed = if leaves { by_key() } else { Ok(()) };
                 let did = [Did::Drop(p), Did::Make(p, new_host)];
                 held("a remake", self.subtrees(t, &[drop, make], &did), owed)?;
             }
             46..=49 if entered => {
+                if !leaves && self.random_with_a_put(rng, t, Taking::Clear(p), tally)? {
+                    tally.clears += 1;
+                    return Ok(());
+                }
                 tally.clears += usize::from(!leaves);
                 let owed = if leaves { by_key() } else { Ok(()) };
                 held(
@@ -1381,12 +1992,41 @@ impl Case<'_> {
                 held("a drop of nothing", self.subtrees(t, &[drop], &[]), owed)?;
             }
             53..=61 if hosted => {
+                // Onto a prefix that has a subtree, the move is one
+                // batch with the drop of that subtree and a put.
+                // A subtree that its transaction made as new is not
+                // moved where a commit has entered one under its prefix
+                // since: the two are not one subtree. What the
+                // transaction took out under the prefix itself is not
+                // there for it, whatever was committed since.
+                let took = |did: &Did| match did {
+                    Did::Drop(of) | Did::Clear(of) => *of == p,
+                    Did::Move(from, to) => *from == p || *to == p,
+                    _ => false,
+                };
+                let made = |did: &Did| matches!(did, Did::Make(of, _) if *of == p);
+                let mine = &self.did[t];
+                let entered_since =
+                    mine.iter().any(made) && !mine.iter().any(took) && self.committed.entered[p];
+                let onto = !met
+                    && entered
+                    && !entered_since
+                    && view.host[p] == Some(H)
+                    && q != p
+                    && view.entered[q];
+                if onto && self.random_with_a_put(rng, t, Taking::MoveOnto(p, q), tally)? {
+                    tally.moves += 1;
+                    return Ok(());
+                }
                 // A subtree goes to a prefix with no subtree, under a
                 // node of H: one that hangs under a node of H itself.
                 let owed = match () {
                     () if met => by_key(),
                     () if !entered => not_entered(),
                     () if view.host[p] != Some(H) => refusal(BatchError::MoveHost {
+                        subtree: subtree_of,
+                    }),
+                    () if entered_since => refusal(BatchError::Entered {
                         subtree: subtree_of,
                     }),
                     () if q != p && view.entered[q] => refusal(BatchError::Entered {
@@ -1644,6 +2284,10 @@ fn random_histories_of_subtrees_read_as_the_map_and_end_as_the_conflict_rule_has
         tally.own_once_met,
         tally.groups_whole,
         tally.groups_in_part,
+        tally.put_beside_what_was_taken,
+        tally.put_into_what_was_taken,
+        tally.kept_with_a_taking,
+        tally.taking_refused,
     ];
     assert!(counted.iter().all(|count| *count >= floor), "{tally:?}");
     for fault in Fault::OF_SUBTREES {

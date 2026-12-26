@@ -98,6 +98,15 @@ pub(super) enum Fault {
     /// The committed read of a key shows what the transaction wrote
     /// under it.
     CommittedReadShowsItsWrites,
+    /// A change set of a batch whose stamp stands is applied as its
+    /// handle read whatever the subtrees of the batch did under its
+    /// prefix: into a Merk that the batch made again, cleared or
+    /// brought with a move too.
+    AsReadWhateverWasTaken,
+    /// No rule of what is read: a batch that took a subtree out is
+    /// applied by key in everything, as one whose stamp does not
+    /// stand, and none of its Merks is tight afterwards.
+    ByKeyBesideWhatWasTaken,
     /// A commit is taken while a pending mark stands. The model sets no
     /// mark: the tests of the marks plant it.
     MarkLeftAtCommit,
@@ -180,10 +189,11 @@ impl Fault {
 
     /// Every fault that takes out a rule of what stands under a prefix:
     /// the random histories of subtrees have to fail with each.
-    pub(super) const OF_SUBTREES: [Self; 4] = [
+    pub(super) const OF_SUBTREES: [Self; 5] = [
         Self::EntryWhateverItsGeneration,
         Self::EntryLeftOut,
         Self::DropRecordLeftOut,
         Self::FoundEnterForgotten,
+        Self::AsReadWhateverWasTaken,
     ];
 }
