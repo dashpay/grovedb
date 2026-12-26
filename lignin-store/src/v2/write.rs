@@ -21,6 +21,21 @@
 //!   them:** [`LoadSession::finish`] syncs the page files they lie in,
 //!   and a page file that the store did not have is named by a durable
 //!   manifest first.
+//! - **W7. A write-back is made in one order** ([`WriteSession::carry_out`]):
+//!   the log is durable up to the commit it covers; its images are
+//!   written; the page files they lie in are durable, and named by a
+//!   durable manifest; its record is appended to the journal; the journal
+//!   is durable. Before the record is durable nothing names the images: a
+//!   crash leaves them in places that are free.
+//! - **W8. A write-back whose images or whose record could not be written
+//!   is not made:** its places are free again, nothing names its images,
+//!   and it is made again at a later turn. Where a sync was refused, or
+//!   whether the record is in force is not known, the session has ended
+//!   (W5).
+//! - **W9. The hand-over publishes the write-back's epoch**
+//!   ([`Made::hand_over`]): the newest state of the table has its pages
+//!   with those that commits adopted since, and a place it replaced is
+//!   free once no view that is held names it.
 //! - **W5. A sync that failed ends the session for every write.** After a
 //!   sync of the log or of a page file that failed, the store takes no
 //!   commit, no load and no write-back, and says why; reads go on.
@@ -29,7 +44,7 @@
 //!   the log over an append and no more, and what replaces the manifest
 //!   has a turn that is taken only by trying.
 
-use std::{cell::Cell, collections::BTreeSet};
+use std::{cell::Cell, collections::BTreeSet, sync::Arc};
 
 use lignin_format::{
     v2::{
@@ -45,9 +60,11 @@ use super::{
     error::{Error, Refusal},
     files::{install_manifest, io, Install, LOG_DIR, PAGES_DIR},
     image::held,
+    journal::{NotRecorded, Recorded},
     ledger::SessionId,
     log::{group_facts, NotAppended},
-    seam::{Load, Places},
+    pool::Frame,
+    seam::{Load, Places, WriteBack},
     store::{Store, View},
 };
 
@@ -208,7 +225,12 @@ impl Store {
     }
 
     /// Has a durable manifest name every page file of `files` (W4).
-    pub(super) fn name_page_files(&self, files: &BTreeSet<u8>) -> Result<(), Error> {
+    /// `have_turn` says that the caller has the turn.
+    pub(super) fn name_page_files(
+        &self,
+        files: &BTreeSet<u8>,
+        have_turn: bool,
+    ) -> Result<(), Error> {
         let names = |manifest: &Manifest, file: u8| {
             (manifest.files.iter())
                 .any(|live| live.kind() == FileKind::Pages && live.number() == u32::from(file))
@@ -225,9 +247,10 @@ impl Store {
         let not_ready = Error::NotReady {
             why: "a page file could not be named by the manifest yet",
         };
-        let Ok(_turn) = self.turn.try_lock() else {
+        let turn = (!have_turn).then(|| self.turn.try_lock());
+        if matches!(turn, Some(Err(_))) {
             return Err(not_ready);
-        };
+        }
         // The files and their names are durable before the manifest names
         // them.
         let vfs = &*self.core.vfs;
@@ -338,6 +361,11 @@ impl LoadSession<'_> {
             return Ok(());
         };
         let session = self.session()?;
+        // What the pool has of the places is of images that lay there
+        // before.
+        for (_, place) in &self.waiting {
+            self.store.core.pool.forget(*place);
+        }
         let written = self.store.core.own(at.file())?.write(at, &self.run);
         self.run.clear();
         let waiting = std::mem::take(&mut self.waiting);
@@ -356,7 +384,7 @@ impl<'s> LoadSession<'s> {
     /// commit can adopt them.
     pub fn finish(mut self) -> Result<Loaded<'s>, Error> {
         self.flush()?;
-        self.store.name_page_files(&self.files)?;
+        self.store.name_page_files(&self.files, false)?;
         for file in &self.files {
             if let Err(error) = self.store.core.own(*file)?.sync() {
                 self.store.end("a sync of a page file failed");
@@ -448,6 +476,198 @@ impl Drop for Loaded<'_> {
         if let Some(session) = self.session.take() {
             let _ = self.store.state().ledger.drop_session(session);
         }
+    }
+}
+
+impl Store {
+    /// Begins a write-back: a session that is given page numbers and
+    /// places, and carries out one write-back with them.
+    pub fn write_back(&self) -> Result<WriteSession<'_>, Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let mut state = self.state();
+        // The places that only views named which are held no more are
+        // free for it.
+        state.ledger.released()?;
+        let session = state.ledger.begin()?;
+        Ok(WriteSession {
+            store: self,
+            session: Some(session),
+        })
+    }
+}
+
+/// A write-back that is being made: it is given page numbers and places
+/// for the images of its pages, and is carried out as one call. Dropped
+/// before that, it leaves nothing.
+#[derive(Debug)]
+pub struct WriteSession<'s> {
+    store: &'s Store,
+    session: Option<SessionId>,
+}
+
+impl Places for WriteSession<'_> {
+    fn number(&mut self) -> Result<PageNumber, Error> {
+        let session = self.session.ok_or(Error::NoSession)?;
+        self.store.state().ledger.number(session)
+    }
+
+    fn place(&mut self) -> Result<Place, Error> {
+        let session = self.session.ok_or(Error::NoSession)?;
+        self.store.state().ledger.place(session)
+    }
+}
+
+impl<'s> WriteSession<'s> {
+    /// Carries the write-back `value` out (W7, W8). `Ok` says that it is
+    /// in force: its record is durable. It is not published before
+    /// [`Made::hand_over`].
+    pub fn carry_out(mut self, value: &WriteBack) -> Result<Made<'s>, Error> {
+        let store = self.store;
+        let session = self.session.ok_or(Error::NoSession)?;
+        if let Some(why) = store.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = store.turn.try_lock() else {
+            return Err(Error::NotReady {
+                why: "the manifest is being replaced, or another write-back is under way",
+            });
+        };
+        if store.state().ledger.owes_hand_over() {
+            return Err(Error::NotReady {
+                why: "the write-back before waits for its hand-over",
+            });
+        }
+        // The log is durable up to the commit that is covered.
+        let (last, durable) = store.versions();
+        if value.covers() > last {
+            return Err(Refusal::Ahead {
+                covers: value.covers(),
+                last,
+            }
+            .into());
+        }
+        if durable < value.covers() {
+            store.sync_log()?;
+        }
+        let prepared = store.state().ledger.prepare(session, value)?;
+
+        // The images, in the order of their places: those that lie one
+        // behind the other are one write.
+        let mut images: Vec<(Place, PageNumber, &Image)> = (value.images())
+            .map(|((page, place), image)| (place, page, image))
+            .collect();
+        images.sort_unstable_by_key(|(place, ..)| *place);
+        let mut files = BTreeSet::new();
+        let mut run: Vec<u8> = Vec::new();
+        let mut at = 0;
+        while at < images.len() {
+            let first = images[at].0;
+            run.clear();
+            let mut next = at;
+            while next < images.len()
+                && next - at < RUN
+                && images[next].0.file() == first.file()
+                && u64::from(images[next].0.index())
+                    == u64::from(first.index()) + (next - at) as u64
+            {
+                // What the pool has of the place is of an image that lay
+                // there before.
+                store.core.pool.forget(images[next].0);
+                run.extend_from_slice(images[next].2);
+                next += 1;
+            }
+            // A write that is refused involved no sync: the write-back is
+            // not made, and its places are free again when it is dropped.
+            (store.core.own(first.file())?.write(first, &run))
+                .map_err(io("writing the pages of a write-back"))?;
+            files.insert(first.file());
+            at = next;
+        }
+        store.name_page_files(&files, true)?;
+        for file in &files {
+            if let Err(error) = store.core.own(*file)?.sync() {
+                store.end("a sync of a page file failed");
+                return Err(io("syncing a page file")(error));
+            }
+        }
+
+        // The record. Once it is durable the write-back is in force.
+        let record = Recorded {
+            epoch: prepared.head.epoch,
+            covers: prepared.head.covers,
+            counter: prepared.head.counter,
+            flat_root: prepared.head.flat_root,
+            pages: prepared.pages.clone(),
+            freed: prepared.freed.clone(),
+            adopted: prepared.adopted.clone(),
+            moved: prepared.moved.clone(),
+        };
+        let bytes = record.encode()?;
+        match store.journal().record(&bytes) {
+            Ok(()) => {}
+            Err(NotRecorded::Failed(error)) => {
+                return Err(io("appending a record to the journal")(error));
+            }
+            Err(NotRecorded::NeedsFile) => {
+                return Err(Error::NotReady {
+                    why: "the journal needs another file, which the next base begins",
+                });
+            }
+            Err(NotRecorded::Unsettled(error)) => {
+                store.end("whether a record of the journal is in force is not known");
+                return Err(Error::Unsettled { error });
+            }
+            Err(NotRecorded::Ended(why)) => {
+                store.end(why);
+                return Err(Error::Ended { why });
+            }
+        }
+        store.state().ledger.recorded(session, prepared)?;
+        self.session = None;
+
+        // The pages of the top that it wrote are kept from what it was
+        // given, with no read.
+        let top = value.top_pages().to_vec();
+        let frames = (images.iter())
+            .filter(|(_, page, _)| top.iter().any(|(kept, _)| kept == page))
+            .map(|(place, page, image)| Frame::of(image, *page, *place))
+            .collect();
+        Ok(Made { store, top, frames })
+    }
+}
+
+impl Drop for WriteSession<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = self.store.state().ledger.drop_session(session);
+        }
+    }
+}
+
+/// A write-back that is in force and waits for its hand-over.
+#[derive(Debug)]
+pub struct Made<'s> {
+    store: &'s Store,
+    top: Vec<(PageNumber, u8)>,
+    frames: Vec<Arc<Frame>>,
+}
+
+impl Made<'_> {
+    /// Publishes the write-back (W9), and answers the view of its epoch,
+    /// which keeps the pages of the top that the write-back named.
+    pub fn hand_over(self) -> Result<View, Error> {
+        let store = self.store;
+        for frame in self.frames {
+            store.core.pool.replace(frame);
+        }
+        {
+            let mut state = store.state();
+            let table = state.ledger.hand_over()?;
+            state.view = store.view_of(table);
+        }
+        store.keep_top(&self.top)
     }
 }
 

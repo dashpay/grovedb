@@ -92,7 +92,6 @@ pub(crate) struct Lineage {
 impl Lineage {
     /// Takes the numbers of the states that were let go of since the last
     /// call.
-    #[cfg(test)]
     pub(crate) fn take_released(&self) -> Vec<u64> {
         std::mem::take(
             &mut *self

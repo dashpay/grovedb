@@ -125,7 +125,7 @@ pub(super) struct Core {
     /// The page files, by their numbers. A file is put here once and is
     /// read with no lock.
     files: [OnceLock<FileSlot>; Place::MAX_FILE as usize + 1],
-    pool: Pool,
+    pub(super) pool: Pool,
     brought_in: AtomicU64,
     /// One maker of a page file at a time.
     making: Mutex<()>,
@@ -592,6 +592,15 @@ impl Store {
         (self.log.lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(super) fn journal(&self) -> MutexGuard<'_, Journal> {
+        (self.journal.lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A view of `table` that keeps no page yet.
+    pub(super) fn view_of(&self, table: Arc<Table>) -> View {
+        View::new(Arc::clone(&self.core), table, Top::default(), false)
+    }
+
     /// The newest state of the store, to read.
     pub fn view(&self) -> View {
         self.state().view.clone()
@@ -613,11 +622,16 @@ impl Store {
             false,
         );
         let mut state = self.state();
-        // Where a newer state took the place of the one the pages were
-        // read through, that one stays the newest.
         if Arc::ptr_eq(state.view.table(), view.table()) {
             state.view = kept.clone();
+        } else if state.view.table().epoch() == view.table().epoch() {
+            // Commits adopted pages since: every page that is kept lies
+            // where it lay.
+            let newest = Arc::clone(state.view.table());
+            state.view = kept.over(newest);
         }
+        // Where a write-back was handed over since, its view stays the
+        // newest.
         Ok(kept)
     }
 

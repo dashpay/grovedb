@@ -44,7 +44,6 @@ impl Frame {
     }
 
     /// A frame of the image `image` of `page` at `place`.
-    #[cfg(test)]
     pub(crate) fn of(image: &Image, page: PageNumber, place: Place) -> Arc<Self> {
         Arc::new(Self {
             image: *image,
@@ -260,7 +259,6 @@ impl Pool {
 
     /// Puts `frame` into the pool in the place of what the pool had for
     /// its place: the image of a place that was written again.
-    #[cfg(test)]
     pub(crate) fn replace(&self, frame: Arc<Frame>) {
         let key = key(frame.place);
         let mut shard = write(self.shard(key));
@@ -275,7 +273,6 @@ impl Pool {
 
     /// Takes the frame of `place` out of the pool, if it has one: the
     /// place holds no image any more. Whoever holds the frame keeps it.
-    #[cfg(test)]
     pub(crate) fn forget(&self, place: Place) {
         let key = key(place);
         let mut shard = write(self.shard(key));
@@ -288,7 +285,6 @@ impl Pool {
 
     /// Says that the frame of `place` need not stay: the hand takes it the
     /// next time it comes by, unless it is asked for before.
-    #[cfg(test)]
     pub(crate) fn retire(&self, place: Place) {
         let key = key(place);
         if let Some(entry) = read(self.shard(key)).frames.get(&key) {

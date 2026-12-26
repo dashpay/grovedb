@@ -317,6 +317,13 @@ pub enum Refusal {
     Counter,
     /// The epochs are used up.
     Epoch,
+    /// The write-back covers a commit that has not happened.
+    Ahead {
+        /// The commit the write-back covers.
+        covers: CommitVersion,
+        /// The last commit.
+        last: CommitVersion,
+    },
     /// The group of a commit adopts other pages than the load that was
     /// given with it wrote, or adopts pages and no load was given.
     Adopted,
@@ -369,6 +376,10 @@ impl fmt::Display for Refusal {
             ),
             Self::Counter => write!(f, "the identity counter of the write-back went back"),
             Self::Epoch => write!(f, "no epoch is left"),
+            Self::Ahead { covers, last } => write!(
+                f,
+                "the write-back covers commit {covers}, and the last commit is {last}"
+            ),
             Self::Adopted => write!(
                 f,
                 "the group adopts other pages than the load that was given with it wrote"
@@ -598,6 +609,13 @@ mod tests {
                 "the identity counter of the write-back went back",
             ),
             (Refusal::Epoch, "no epoch is left"),
+            (
+                Refusal::Ahead {
+                    covers: version(9),
+                    last: version(7),
+                },
+                "the write-back covers commit 9, and the last commit is 7",
+            ),
             (
                 Refusal::Adopted,
                 "the group adopts other pages than the load that was given with it wrote",

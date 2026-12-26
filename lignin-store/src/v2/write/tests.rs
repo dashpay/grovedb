@@ -25,9 +25,9 @@ use crate::v2::{
     files::{numbered_name, LOG_DIR},
     make::First,
     rules::{Rule, Rules},
-    seam::{Load, Pages, Places},
+    seam::{Load, Pages, Places, WriteBack},
     store::{Options, Store},
-    write::{LoadSession, Loaded},
+    write::{LoadSession, Loaded, Made},
 };
 
 /// The version a store of these tests is made at, and its counter.
@@ -631,4 +631,303 @@ fn a_log_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_
     assert_ne!(vfs.fingerprint(), before);
     let store = open(&vfs, Options::default()).expect("the store");
     assert_eq!(store.versions().0, version(MADE_AT + 1));
+}
+
+// The write-back.
+
+/// A write-back of `store` that covers the commit `covers`: it writes the
+/// pages `rewrite` again and `new` new pages, all with `salt` in their
+/// bytes, and gives `give_up` up. Page 1 is its top. Answers the
+/// write-back in force and the numbers of its new pages.
+fn write_back<'s>(
+    store: &'s Store,
+    covers: u64,
+    rewrite: &[u32],
+    new: u32,
+    give_up: &[u32],
+    salt: u8,
+) -> Result<(Made<'s>, Vec<u32>), Error> {
+    let mut session = store.write_back()?;
+    let counter = Counter::at(Identity::new(COUNTER + covers).expect("an identity"));
+    let mut value = WriteBack::new(version(covers), counter);
+    for &number in rewrite {
+        let place = session.place()?;
+        let image = long_page(page(number), &payload(number, salt), place).expect("a page");
+        value.image(page(number), place, image);
+    }
+    let mut numbers = Vec::new();
+    for _ in 0..new {
+        let number = session.number()?;
+        let place = session.place()?;
+        let image = long_page(number, &payload(number.get(), salt), place).expect("a page");
+        value.image(number, place, image);
+        numbers.push(number.get());
+    }
+    for &number in give_up {
+        value.give_up(page(number));
+    }
+    value.top(page(1), 1);
+    Ok((session.carry_out(&value)?, numbers))
+}
+
+/// The pages of a store, by number, with the salt of their bytes.
+type Expected = std::collections::BTreeMap<u32, u8>;
+
+fn expected(pages: &Expected) -> Vec<(u32, u8)> {
+    pages
+        .iter()
+        .map(|(number, salt)| (*number, *salt))
+        .collect()
+}
+
+fn made_pages() -> Expected {
+    (1..=PAGES).map(|number| (number, 0)).collect()
+}
+
+#[test]
+fn a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it() {
+    let vfs = sim(11);
+    let store = made(&vfs, Options::default());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let older = store.view();
+    let epoch = older.epoch();
+    let (made, new) = write_back(&store, MADE_AT + 1, &[2, 5], 1, &[7], 1).expect("a write-back");
+    assert_eq!(new, [PAGES + 1]);
+    // The log was made durable up to the commit it covers.
+    assert_eq!(store.versions().1, version(MADE_AT + 1));
+    // Until the hand-over the newest state is the one before.
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+    let view = made.hand_over().expect("a hand-over");
+    let mut after = made_pages();
+    after.remove(&7);
+    after.extend([(2, 1), (5, 1), (PAGES + 1, 1)]);
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+    assert_eq!(view.epoch(), epoch.next().expect("an epoch"));
+    assert_eq!(view.kept(), 1, "the page of the top");
+    // A view that was taken before reads the state it was taken of.
+    assert_eq!(older.numbers().count(), PAGES as usize);
+    let old = older.page(page(2)).expect("page 2 as it was");
+    assert_eq!(
+        LongPage::from_opened(&old).map(|long| long.bytes().to_vec()),
+        Ok(payload(2, 0))
+    );
+    drop(old);
+    drop((older, view));
+    drop(store);
+
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+    assert_eq!(store.view().epoch(), epoch.next().expect("an epoch"));
+    // The number that was given up is given out again, and the places
+    // that the write-back replaced are free for the next one.
+    let mut session = store.write_back().expect("a write-back");
+    assert_eq!(session.number().expect("a number"), page(7));
+}
+
+#[test]
+fn a_write_back_covers_no_commit_that_has_not_happened_and_one_at_a_time_waits() {
+    let vfs = sim(12);
+    let store = made(&vfs, Options::default());
+    match write_back(&store, MADE_AT + 1, &[2], 0, &[], 1) {
+        Err(Error::Refused(Refusal::Ahead { covers, last })) => {
+            assert_eq!((covers, last), (version(MADE_AT + 1), version(MADE_AT)));
+        }
+        other => panic!("{:?}", other.map(|(_, new)| new)),
+    }
+    // Its places are free again: the next is given the same.
+    let (first, _) = write_back(&store, MADE_AT, &[2], 0, &[], 1).expect("a write-back");
+    // The next write-back waits for the hand-over of the one before.
+    assert!(matches!(
+        write_back(&store, MADE_AT, &[3], 0, &[], 2),
+        Err(Error::NotReady { .. })
+    ));
+    first.hand_over().expect("a hand-over");
+    let (second, _) = write_back(&store, MADE_AT, &[3], 0, &[], 2).expect("a write-back");
+    second.hand_over().expect("a hand-over");
+    let mut after = made_pages();
+    after.extend([(2, 1), (3, 2)]);
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+}
+
+#[test]
+fn a_write_back_that_could_not_be_written_is_not_made_and_is_made_again() {
+    let vfs = sim(13);
+    let store = made(&vfs, Options::default());
+    // The write of its images is refused: nothing names them, the session
+    // goes on, and the same write-back is then made.
+    vfs.add_rule(FaultRule::new(Fault::Enospc).on(OpKind::Write).times(1));
+    assert!(matches!(
+        write_back(&store, MADE_AT, &[2, 3], 1, &[], 1),
+        Err(Error::Io { .. })
+    ));
+    assert_eq!(store.ended(), None);
+    assert_eq!(reads(&store, &pages(&[])), Ok(()));
+    let (made, new) = write_back(&store, MADE_AT, &[2, 3], 1, &[], 1).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    let mut after = made_pages();
+    after.extend([(2, 1), (3, 1), (new[0], 1)]);
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+    drop(store);
+    let store = open(&vfs, Options::default()).expect("the store");
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+
+    // A sync of its page file that is refused ends the session.
+    vfs.add_rule(FaultRule::new(Fault::Eio).on(OpKind::SyncData).times(1));
+    assert!(matches!(
+        write_back(&store, MADE_AT, &[4], 0, &[], 2),
+        Err(Error::Io { .. })
+    ));
+    assert_eq!(store.ended(), Some("a sync of a page file failed"));
+    assert!(matches!(store.write_back(), Err(Error::Ended { .. })));
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+    drop(store);
+
+    // A sync of the journal that is refused: whether the write-back is in
+    // force is not known, and the session has ended. The open settles it.
+    let store = open(&vfs, Options::default()).expect("the store");
+    vfs.add_rule(
+        FaultRule::new(Fault::Eio)
+            .on(OpKind::SyncData)
+            .skip(1)
+            .times(1),
+    );
+    assert!(matches!(
+        write_back(&store, MADE_AT, &[4], 0, &[], 2),
+        Err(Error::Unsettled { .. })
+    ));
+    assert!(store.ended().is_some());
+    drop(store);
+    let store = open(&vfs, Options::default()).expect("the store");
+    let mut settled = after.clone();
+    settled.insert(4, 2);
+    assert_eq!(reads(&store, &expected(&settled)), Ok(()));
+}
+
+/// A life of a store with two write-backs: a commit, a write-back of it, a
+/// commit that adopts a load, a write-back that covers it and writes one
+/// of the adopted pages again, and a commit. What it reached is in `at`.
+#[derive(Debug, Default)]
+struct Reached {
+    /// The version that was known to be durable, and the last commit.
+    durable: u64,
+    last: u64,
+    /// The write-backs that were answered as in force.
+    in_force: u32,
+    /// The pages the load wrote, once it had them.
+    adopted: Vec<u32>,
+}
+
+fn life_with_write_backs(store: &Store, reached: &mut Reached) -> Result<(), Error> {
+    (reached.durable, reached.last) = (MADE_AT, MADE_AT);
+    store.commit(&group(MADE_AT + 1, &[]), None)?;
+    reached.last = MADE_AT + 1;
+    let (first, _) = write_back(store, MADE_AT + 1, &[2, 5], 1, &[7], 1)?;
+    (reached.in_force, reached.durable) = (1, MADE_AT + 1);
+    first.hand_over()?;
+    let mut load = store.load()?;
+    let adopted = fill_or(&mut load, 2, 5)?;
+    reached.adopted = adopted.iter().map(|adopted| adopted.page.get()).collect();
+    let load = load.finish()?;
+    store.commit(&group(MADE_AT + 2, &adopted), Some(&load))?;
+    reached.last = MADE_AT + 2;
+    let (second, _) = write_back(
+        store,
+        MADE_AT + 2,
+        &[reached.adopted[0], PAGES + 1],
+        0,
+        &[],
+        2,
+    )?;
+    (reached.in_force, reached.durable) = (2, MADE_AT + 2);
+    second.hand_over()?;
+    store.commit(&group(MADE_AT + 3, &[]), None)?;
+    reached.last = MADE_AT + 3;
+    Ok(())
+}
+
+/// The pages of the store after `records` write-backs of the life, at
+/// the version `at`.
+fn pages_of_the_life(records: u64, at: u64, adopted: &[u32]) -> Expected {
+    let mut pages = made_pages();
+    if records >= 1 {
+        pages.remove(&7);
+        pages.extend([(2, 1), (5, 1), (PAGES + 1, 1)]);
+    }
+    if at >= MADE_AT + 2 {
+        pages.extend(adopted.iter().map(|number| (*number, 5)));
+    }
+    if records >= 2 {
+        pages.extend([(adopted[0], 2), (PAGES + 1, 2)]);
+    }
+    pages
+}
+
+/// Opens what a crash left of the life and holds it to what the life
+/// reached. Answers the write-backs that the open found and its version.
+fn settle_life(after: &SimVfs, reached: &Reached, first: u64) -> Result<(u64, u64), String> {
+    let store = open(after, Options::default()).map_err(|error| format!("an open: {error}"))?;
+    let at = store.versions().0.get();
+    let records = store.view().epoch().get() - first;
+    if !(reached.durable..=reached.last).contains(&at) {
+        return Err(format!(
+            "the store is at {at}, not from {} to {}",
+            reached.durable, reached.last
+        ));
+    }
+    if records < u64::from(reached.in_force) || records > 2 {
+        return Err(format!(
+            "{records} write-backs are there, and {} were in force",
+            reached.in_force
+        ));
+    }
+    // A record covers no commit that the log does not have.
+    if at < MADE_AT + records {
+        return Err(format!("{records} write-backs at the version {at}"));
+    }
+    let pages = pages_of_the_life(records, at, &reached.adopted);
+    reads(&store, &expected(&pages))?;
+    // It goes on: a commit, a write-back of it, and an open finds both.
+    (store.commit(&group(at + 1, &[]), None)).map_err(|error| format!("a commit: {error}"))?;
+    let (made, _) = write_back(&store, at + 1, &[1], 0, &[], 9)
+        .map_err(|error| format!("a write-back: {error}"))?;
+    made.hand_over()
+        .map_err(|error| format!("a hand-over: {error}"))?;
+    drop(store);
+    let store = open(after, Options::default()).map_err(|error| format!("an open: {error}"))?;
+    let mut pages = pages;
+    pages.insert(1, 9);
+    reads(&store, &expected(&pages))?;
+    Ok((records, at))
+}
+
+#[test]
+fn a_crash_at_any_moment_of_write_backs_leaves_the_state_of_the_records_that_are_durable() {
+    let mut met = BTreeSet::new();
+    let mut states = 0;
+    for point in 1.. {
+        let vfs = sim(14);
+        let store = made(&vfs, Options::default());
+        let first = store.view().epoch().get();
+        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+        let mut reached = Reached::default();
+        let lived = life_with_write_backs(&store, &mut reached);
+        let ended = !vfs.is_powered_off();
+        drop(store);
+        for after in crash_states(&vfs) {
+            let found = settle_life(&after, &reached, first)
+                .unwrap_or_else(|error| panic!("after change {point}: {error}\n{reached:?}"));
+            met.insert(found);
+            states += 1;
+        }
+        if ended {
+            lived.expect("a life with no crash");
+            break;
+        }
+    }
+    eprintln!("write-backs: {states} states settled, as (write-backs, version): {met:?}");
+    let records: BTreeSet<u64> = met.iter().map(|(records, _)| *records).collect();
+    assert_eq!(records.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    assert!(met.contains(&(2, MADE_AT + 3)));
 }
