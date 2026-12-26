@@ -20,6 +20,10 @@ use lignin_io::{
     Create, OpenMode, SimVfs, Vfs,
 };
 
+mod held;
+
+use held::{Gate, Holding};
+
 use crate::v2::{
     error::{Error, Refusal},
     files::{numbered_name, read_manifest, JOURNAL_DIR, LOG_DIR},
@@ -62,7 +66,12 @@ fn payload(number: u32, salt: u8) -> Vec<u8> {
 /// A store of `PAGES` long pages, made in `vfs`. Its directory's name is
 /// durable.
 fn made(vfs: &SimVfs, options: Options) -> Store {
-    let mut making = Store::make(Arc::new(vfs.clone()), &dir(), options).expect("a making");
+    made_through(Arc::new(vfs.clone()), vfs, options)
+}
+
+/// As `made`, through a file layer over `sim`.
+fn made_through(vfs: Arc<dyn Vfs>, sim: &SimVfs, options: Options) -> Store {
+    let mut making = Store::make(vfs, &dir(), options).expect("a making");
     for _ in 0..PAGES {
         let number = making.number().expect("a number");
         let place = making.place().expect("a place");
@@ -75,7 +84,7 @@ fn made(vfs: &SimVfs, options: Options) -> Store {
         flat_root: None,
     }))
     .expect("a store");
-    vfs.sync_dir(Path::new("/")).expect("a sync");
+    sim.sync_dir(Path::new("/")).expect("a sync");
     store
 }
 
@@ -1519,4 +1528,120 @@ fn a_commit_that_adopts_what_the_table_has_otherwise_is_damage() {
         Err(Error::Damaged { what }) => assert!(what.contains("two commits adopt"), "{what}"),
         other => panic!("{other:?}"),
     }
+}
+
+// No lock is held over a sync.
+
+/// A store of these tests, made through a file layer whose syncs can be
+/// held.
+fn made_holding(seed: u64) -> (Store, Arc<Gate>) {
+    let sim = sim(seed);
+    let gate = Arc::new(Gate::default());
+    let store = made_through(Holding::new(&sim, &gate), &sim, Options::default());
+    (store, gate)
+}
+
+/// Runs `work` on a thread of its own and holds each of its syncs; at
+/// each, `look` is run on this thread with the count of the syncs that
+/// were held before. Answers what `work` answered and how many syncs
+/// were held.
+fn at_each_sync<T: Send>(
+    gate: &Gate,
+    work: impl FnOnce() -> T + Send,
+    mut look: impl FnMut(usize),
+) -> (T, usize) {
+    std::thread::scope(|scope| {
+        gate.arm();
+        let working = scope.spawn(|| {
+            let answer = work();
+            gate.done();
+            answer
+        });
+        let mut held = 0;
+        while gate.held() {
+            look(held);
+            held += 1;
+            gate.arm();
+            gate.go();
+        }
+        let answer = working.join().expect("no panic in the work");
+        // The syncs of this thread come by from here on.
+        gate.open();
+        (answer, held)
+    })
+}
+
+#[test]
+fn no_lock_of_the_store_is_held_over_a_sync_of_the_log() {
+    let (store, gate) = made_holding(25);
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let (synced, held) = at_each_sync(
+        &gate,
+        || store.sync_log(),
+        |_| {
+            // The sync is under way: neither lock is held, a commit is
+            // taken, and a view reads.
+            assert!(store.log.try_lock().is_ok());
+            assert!(store.state.try_lock().is_ok());
+            store
+                .commit(&group(MADE_AT + 2, &[]), None)
+                .expect("a commit");
+            assert!(store.view().page(page(2)).is_ok());
+        },
+    );
+    assert_eq!(held, 1);
+    // The sync covers what was in the log when it began.
+    assert_eq!(synced.expect("a sync"), version(MADE_AT + 1));
+    assert_eq!(
+        store.versions(),
+        (version(MADE_AT + 2), version(MADE_AT + 1))
+    );
+    assert_eq!(store.sync_log().expect("a sync"), version(MADE_AT + 2));
+}
+
+#[test]
+fn no_lock_that_a_commit_or_a_reader_takes_is_held_over_the_syncs_of_a_write_back_and_of_a_base() {
+    let (store, gate) = made_holding(26);
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let mut next = MADE_AT + 2;
+    let mut look = |store: &Store| {
+        assert!(store.log.try_lock().is_ok());
+        assert!(store.state.try_lock().is_ok());
+        // The turn is taken: whoever asks for it is told so, and does not
+        // wait for it.
+        assert!(store.turn.try_lock().is_err());
+        assert!(matches!(store.base(), Err(Error::NotReady { .. })));
+        assert!(matches!(
+            write_back(store, MADE_AT, &[3], 0, &[], 7),
+            Err(Error::NotReady { .. })
+        ));
+        // Commits are taken and views read.
+        store.commit(&group(next, &[]), None).expect("a commit");
+        next += 1;
+        assert!(store.view().page(page(2)).is_ok());
+    };
+    // A write-back: the log up to the covered commit, the page file, the
+    // journal.
+    let (made, held) = at_each_sync(
+        &gate,
+        || write_back(&store, MADE_AT + 1, &[2], 0, &[], 1).map(|(made, _)| made),
+        |_| look(&store),
+    );
+    assert_eq!(held, 3);
+    made.expect("a write-back")
+        .hand_over()
+        .expect("a hand-over");
+    // A base: the page file, the journal's next file, the manifest and
+    // its directory.
+    let (based, held) = at_each_sync(&gate, || store.base(), |_| look(&store));
+    based.expect("a base");
+    assert!(held >= 4, "{held} syncs of a base were held");
+    let mut after = made_pages();
+    after.insert(2, 1);
+    assert_eq!(reads(&store, &expected(&after)), Ok(()));
+    assert_eq!(store.versions().0, version(next - 1));
 }
