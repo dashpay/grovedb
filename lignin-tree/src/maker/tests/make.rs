@@ -5,7 +5,7 @@
 //! four a host, to any depth. Each Merk is a search tree by key, of any
 //! shape: the maker knows no rule of balance.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lignin_format::{
     v2::{
@@ -801,6 +801,20 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64) -> (MakeReport, Held) {
             write_back(&mut twin, &group).unwrap_or_else(|error| panic!("round {round}: {error}"));
         let (root, moved, images, report) =
             write_back(&mut store, &group).unwrap_or_else(|error| panic!("round {round}: {error}"));
+        // Only what hangs from a record at hand is moved, so the pages
+        // that are made are no more than the pages that held a record of
+        // an entry, the subtrees that were shared, the pages that were
+        // joined and the new pages together.
+        let held: HashSet<PageNumber> = (group.entries.values())
+            .filter_map(|(at, _)| at.map(|place| place.page()))
+            .collect();
+        let most = held.len() as u64 + report.shared + report.joined + report.new;
+        assert!(
+            report.made <= most,
+            "round {round}: {report:?} over {}",
+            held.len()
+        );
+        assert_eq!(images.len() as u64, report.made);
         assert_eq!((root, &moved), (twin_root, &twin_moved));
         assert_eq!(images.len(), twin_images.len());
         for (one, other) in images.iter().zip(&twin_images) {
@@ -824,6 +838,7 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64) -> (MakeReport, Held) {
         sum.split += report.split;
         sum.joined += report.joined;
         sum.moved += report.moved;
+        sum.held_back += report.held_back;
     }
     (sum, held)
 }
@@ -848,11 +863,15 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         all.shared += report.shared;
         all.split += report.split;
         all.joined += report.joined;
+        all.held_back += report.held_back;
     }
     // The runs split pages, share between pages, join pages and give
     // pages up.
     assert!(all.split > 0 && all.shared > 0, "{all:?}");
     assert!(all.joined > 0 && all.given_up > 0, "{all:?}");
+    // And subtrees stayed because the record that names them was not
+    // at hand, though it was in memory.
+    assert!(all.held_back > 0, "{all:?}");
     // The forests held hosts of Merks with nodes and with none, Merks
     // under hosted Merks, and the groups every kind of entry.
     println!("{all:?} {held:?}");

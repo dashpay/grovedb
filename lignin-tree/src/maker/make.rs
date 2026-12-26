@@ -16,6 +16,17 @@
 //! from a record at hand is moved: a subtree whose top is named by a
 //! record of the same page, or by a record that the group changed, or
 //! that the group changed itself, or that a root of the group names.
+//!
+//! # Which pages are written
+//!
+//! So a page is made again only where the group changed a record of it,
+//! or a record came into it. A record comes into the page of the
+//! record that names it, which the group changed; into a page near its
+//! own, once for each subtree that is shared and each page that is
+//! joined; or into a new page. The pages that are made are therefore
+//! no more than the pages that held a record of an entry, the subtrees
+//! shared, the pages joined and the new pages together
+//! ([`MakeReport`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -219,6 +230,10 @@ pub struct MakeReport {
     pub joined: u64,
     /// The records that were given another place than they had.
     pub moved: u64,
+    /// The subtrees that stayed in their page because the record that
+    /// names their top, though in memory, was not at hand: it lies in
+    /// another page and the group did not change it.
+    pub held_back: u64,
 }
 
 /// Where every record of the pages that a group changed lies: what
@@ -453,6 +468,15 @@ impl Layout {
         rec.at_hand || above.page == rec.page || above.at_hand
     }
 
+    /// Whether the subtree under `top` stays for the rule of the record
+    /// at hand alone: the record that names it is in memory, in another
+    /// page, and the group changed neither.
+    fn held_back(&self, top: usize) -> bool {
+        let rec = &self.recs[top];
+        let above = rec.above.filter(|&above| !self.recs[above].gone);
+        !self.movable(top) && !rec.rooted && above.is_some()
+    }
+
     /// The numbers of the pages that the subtree under `top`, whose
     /// records in its page are `members`, may go to and stay beside its
     /// relatives: the page of the record that names it, the pages of the
@@ -542,6 +566,8 @@ impl Layout {
             let bytes = self.in_page(top, page, &mut members);
             if members.len() < count && self.movable(top) {
                 subtrees.push((bytes, members.len(), top));
+            } else if members.len() < count && self.held_back(top) {
+                self.report.held_back += 1;
             }
         }
         if subtrees.is_empty() {
@@ -594,6 +620,8 @@ impl Layout {
             })
             .collect();
         if !tops.iter().all(|&top| self.movable(top)) {
+            let held_back = tops.iter().filter(|&&top| self.held_back(top)).count();
+            self.report.held_back += held_back as u64;
             return Ok(());
         }
         let count = held.recs.len();
