@@ -68,9 +68,12 @@ impl std::fmt::Debug for Frame {
     }
 }
 
-/// An image, held in memory for as long as this is.
+/// An image, held in memory for as long as this is. A clone holds it as
+/// long as the pin it was made from does.
+#[derive(Clone)]
 pub struct Pin<'a>(Held<'a>);
 
+#[derive(Clone)]
 enum Held<'a> {
     /// A page of the top of the spine: the view keeps it, and the pin
     /// borrows it from the view.
