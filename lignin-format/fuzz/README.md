@@ -81,6 +81,37 @@ test again without the variable to check them. Once a version is released its
 files never change, and a new version adds its own directory next to them
 (U9).
 
+`golden/v2/` holds one page of each kind of the new store, a journal, a
+manifest and a log, written by `lignin-format/tests/v2_golden_files.rs` from
+the fixed contents of `tests/v2_pages`, and held by that test to their
+contents, to the bytes the writers write and to checksums computed bit by
+bit. Format version 2 is frozen (`docs/lignindb/v2-format.md`, section 7):
+these files never change, and the test writes no file that is there.
+`LIGNIN_WRITE_GOLDEN=1 cargo test -p lignin-format --test v2_golden_files`
+writes a file of the test's fixtures that is not there, and with every file
+committed it writes nothing. It is how the file of a kind comes to be that
+a later version adds to the fixtures.
+
+## Found inputs
+
+`found/<target>/` holds inputs that fuzzing found and that reach what the
+seeds made of the golden files do not reach. For each target of the new
+store they are chosen from the corpus of one hour of libFuzzer: again and
+again the input that adds the most, for its size, to what the seeds and the
+inputs chosen before it reach, until 64 KiB a target are spent or no input
+adds anything. What an input reaches is the features that libFuzzer writes
+for it into the control file of a merge
+(`-set_cover_merge=1 -merge_control_file=<file>`); an input counts with 256
+bytes more than it has, so that a few bytes that add one feature do not
+crowd out an input that adds many.
+
+`seed.sh` puts them beside the seeds of their target, and the test
+`every_target_takes_what_fuzzing_found` of this crate runs each target on
+its own without a fuzzer.
+
+They are inputs and no golden files: a byte of them says nothing of the
+format, and a later run may add to them or replace them.
+
 ## What the fuzzer cannot reach
 
 A value of the value log or of the log is cut into records of at most

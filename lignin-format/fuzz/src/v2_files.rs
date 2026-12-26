@@ -531,4 +531,33 @@ mod tests {
             }
         }
     }
+
+    /// Without a fuzzer: each target of the new store takes every input
+    /// that fuzzing found for it and that is kept in `found/`, beside the
+    /// seeds made of the golden files, and panics on none.
+    #[test]
+    fn every_target_takes_what_fuzzing_found() {
+        use crate::v2::{long, spine, table, value};
+        let targets: [(&str, fn(&[u8])); 8] = [
+            ("v2_spine", spine),
+            ("v2_value", value),
+            ("v2_long", long),
+            ("v2_table", table),
+            ("v2_flat", super::flat),
+            ("v2_journal", journal),
+            ("v2_manifest", manifest),
+            ("v2_log", log),
+        ];
+        let found = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("found");
+        for (name, target) in targets {
+            let kept = std::fs::read_dir(found.join(name)).expect("the inputs of a target");
+            let mut inputs = 0;
+            for input in kept {
+                let path = input.expect("an input").path();
+                target(&std::fs::read(&path).expect("an input"));
+                inputs += 1;
+            }
+            assert!(inputs > 0, "{name} has no input");
+        }
+    }
 }
