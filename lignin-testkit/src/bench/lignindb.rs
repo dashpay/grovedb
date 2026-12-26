@@ -12,10 +12,18 @@
 //!
 //! The background work counts as idle once a turn of write-back that
 //! began after the wait did has ended, no value waits for its place, and
-//! fifty readings in a row, each a fiftieth of the quiet time after the one
-//! before, found no turn of write-back under way and the same counts of
-//! what write-back, the cleaner and the reclaimer have written, moved
-//! and given back. The quiet time is a second, or three idle times of
+//! fifty readings, each at least a fiftieth of the quiet time after the one
+//! before, found no turn of write-back under way from its beginning to its
+//! end, while no reading since the
+//! first of them found another count of what write-back, the cleaner and the
+//! reclaimer have written, moved and given back. Write-back takes a turn
+//! every idle time also where nothing is left to do, so a reading that meets
+//! one is not of the fifty and does not begin them anew: only what the turn
+//! has done says whether it was work (`Quiet`). How often a reading meets
+//! one is not the share of the time that turns take: macOS wakes threads
+//! whose sleeps end at about the same time together, and 38 in 1,000 readings
+//! met a turn there, where 2 in 1,000 did that were made 3 ms after waking.
+//! The quiet time is a second, or three idle times of
 //! the engine's loops where that is longer. That is a sample of those
 //! counts and no more: the one turn the harness witnesses is
 //! write-back's, and it cannot tell whether the cleaner or the reclaimer
@@ -216,8 +224,8 @@ pub const GAUGE_IDS: [&str; 4] = [
 
 /// How long [`Engine::wait_for_background`] and a paced commit wait at most.
 const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(1800);
-/// Readings of the stats, evenly spaced over the quiet time, that must all
-/// find nothing waiting and nothing done since the reading before.
+/// Readings of the stats between two turns of write-back, a fiftieth of the
+/// quiet time apart or more, before which nothing may have been done.
 const IDLE_POLLS: u32 = 50;
 /// The shortest quiet time.
 const QUIET: Duration = Duration::from_secs(1);
@@ -393,15 +401,15 @@ impl Tuning {
 }
 
 /// What of the stats moves while the background work has something to
-/// do: whether a turn of write-back is under way, the values that wait
-/// for their place, and everything that write-back, the cleaner and the
-/// reclaimer have written, moved and given back. How often the reclaimer
+/// do: the values that wait for their place, and everything that write-back,
+/// the cleaner and the reclaimer have written, moved and given back. How
+/// often the reclaimer
 /// found a page that the latest commit wrote is not in it: it frees such a
 /// page after the next commit, and until then it looks again and again and
 /// does nothing. What else held a page back passes without a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Background {
-    waiting: (bool, usize),
+    pending_value_bytes: usize,
     written: [u64; 4],
     cleaned: [u64; 9],
     reclaimed: (lignindb::db::ReclaimStats, u64),
@@ -411,10 +419,7 @@ impl Background {
     fn of(stats: &DbStats) -> Self {
         let (store, cleaner) = (&stats.store, &stats.cleaner);
         Background {
-            waiting: (
-                store.watch.turns_begun != store.watch.turns_ended,
-                store.watch.pending_value_bytes,
-            ),
+            pending_value_bytes: store.watch.pending_value_bytes,
             written: [
                 store.log_bytes,
                 store.flush_bytes,
@@ -435,9 +440,66 @@ impl Background {
             reclaimed: (work_of(stats.reclaimed), stats.ids_released),
         }
     }
+}
 
-    fn waits(&self) -> bool {
-        self.waiting != (false, 0)
+/// The numbers of the turns of write-back that began and ended last.
+fn turns(stats: &DbStats) -> (u64, u64) {
+    (stats.store.watch.turns_begun, stats.store.watch.turns_ended)
+}
+
+/// Whether a turn of write-back was under way at some time from the reading
+/// that found the turns `before` to the end of the one that found those
+/// `after`. One reading does not tell: it takes the counts first and the
+/// turns last, so a turn that it shows as ended may have written behind the
+/// counts. Where no turn was met, the counts of the second reading have
+/// everything that turns have written up to its end.
+fn met_a_turn(before: (u64, u64), after: (u64, u64)) -> bool {
+    before.0 != before.1 || after != before
+}
+
+/// What the readings of a wait for the background work have found, one
+/// after another. It has no clock, so what it says of a row of readings
+/// depends on nothing else.
+#[derive(Debug)]
+struct Quiet {
+    last: Background,
+    /// The readings with no turn under way since something moved.
+    readings: u32,
+    /// The two readings between which something moved last.
+    moved: Option<(Background, Background)>,
+}
+
+impl Quiet {
+    fn since(first: Background) -> Quiet {
+        Quiet {
+            last: first,
+            readings: 0,
+            moved: None,
+        }
+    }
+
+    /// Takes the next reading, and returns whether it found work.
+    ///
+    /// Counts that changed, or a value that waits, are work, also while a
+    /// turn is `under_way` ([`met_a_turn`]). Such a turn by itself is neither
+    /// work nor rest: it may be one that finds nothing to do, and it may
+    /// write at its end. So its reading counts for nothing where nothing
+    /// changed, and what it writes later is found by a later one.
+    fn read(&mut self, under_way: bool, now: Background) -> bool {
+        let work = now != self.last || now.pending_value_bytes > 0;
+        if work {
+            self.moved = Some((self.last, now));
+            self.readings = 0;
+        } else if !under_way {
+            self.readings += 1;
+        }
+        self.last = now;
+        work
+    }
+
+    /// Whether the background work is idle.
+    fn is_idle(&self) -> bool {
+        self.readings >= IDLE_POLLS
     }
 }
 
@@ -751,31 +813,25 @@ impl Engine for LigninDbEngine {
         let mut ended = CpuClocks::now();
         let first = self.stats();
         no_failure(&first)?;
-        let mut last = Background::of(&first);
-        let mut moved = None;
-        let mut idle_polls = 0;
+        let mut quiet = Quiet::since(Background::of(&first));
         // A reading counts for the quiet time only after a whole interval,
         // so the wait ends where the bound leaves no room for one.
         let interval = self.quiet / IDLE_POLLS;
-        while idle_polls < IDLE_POLLS {
+        while !quiet.is_idle() {
             if deadline.saturating_duration_since(Instant::now()) < interval {
                 return Err(BenchError::Check(format!(
-                    "LigninDB's background work did not go idle in {BACKGROUND_TIMEOUT:?}; what \
-                     moved last: {moved:?}"
+                    "LigninDB's background work did not go idle in {BACKGROUND_TIMEOUT:?}: \
+                     {quiet:?}"
                 )));
             }
             std::thread::sleep(interval);
+            let before = turns(&self.stats());
             let stats = self.stats();
             no_failure(&stats)?;
-            let now = Background::of(&stats);
-            idle_polls = if !now.waits() && now == last {
-                idle_polls + 1
-            } else {
+            let under_way = met_a_turn(before, turns(&stats));
+            if quiet.read(under_way, Background::of(&stats)) {
                 ended = CpuClocks::now();
-                moved = Some((last, now));
-                0
-            };
-            last = now;
+            }
         }
         Ok(ended)
     }
@@ -899,6 +955,96 @@ mod tests {
         assert!(!stands_still(|stats| stats.blocked_by_contention += 1));
         assert!(!stands_still(|stats| stats.merks += 1));
         assert!(!stands_still(|stats| stats.waiting += 1));
+    }
+
+    fn written(log_bytes: u64) -> Background {
+        Background {
+            pending_value_bytes: 0,
+            written: [log_bytes, 0, 0, 0],
+            cleaned: [0; 9],
+            reclaimed: Default::default(),
+        }
+    }
+
+    /// Readings until the background work is idle, each `(under way, now)`.
+    fn readings_until_idle(
+        quiet: &mut Quiet,
+        readings: impl Iterator<Item = (bool, Background)>,
+    ) -> usize {
+        let mut taken = 0;
+        for (under_way, now) in readings {
+            assert!(!quiet.read(under_way, now), "nothing moved");
+            taken += 1;
+            if quiet.is_idle() {
+                assert!(!under_way, "it ended with a turn under way");
+                return taken;
+            }
+        }
+        panic!("not idle after {taken} readings: {quiet:?}");
+    }
+
+    /// However much of the time turns that do nothing are under way, the
+    /// wait ends, with the fiftieth reading between two of them.
+    #[test]
+    fn turns_that_do_nothing_do_not_keep_the_background_from_being_idle() {
+        let of_a_period = |met: usize, period: usize| {
+            (0..).map(move |reading| (reading % period < met, written(7)))
+        };
+        let polls = IDLE_POLLS as usize;
+        for (met, period) in [(0, 1), (1, 50), (1, 10), (1, 2), (9, 10), (999, 1_000)] {
+            let mut quiet = Quiet::since(written(7));
+            let taken = readings_until_idle(&mut quiet, of_a_period(met, period));
+            let clear = period - met;
+            assert_eq!(
+                taken,
+                (polls - 1) / clear * period + met + (polls - 1) % clear + 1,
+                "{met} of {period}"
+            );
+            assert_eq!(quiet.moved, None);
+        }
+    }
+
+    /// A turn that is under way for long and writes at its end is waited
+    /// for, also where all but one of the readings had been taken, and the
+    /// quiet time begins anew behind it.
+    #[test]
+    fn a_long_turn_that_writes_at_its_end_is_waited_for() {
+        let mut quiet = Quiet::since(written(7));
+        for _ in 1..IDLE_POLLS {
+            assert!(!quiet.read(false, written(7)));
+        }
+        for _ in 0..10 * IDLE_POLLS {
+            assert!(!quiet.read(true, written(7)));
+            assert!(!quiet.is_idle());
+        }
+        assert!(quiet.read(false, written(8)));
+        assert_eq!(quiet.moved, Some((written(7), written(8))));
+        let rest = std::iter::repeat((false, written(8)));
+        assert_eq!(readings_until_idle(&mut quiet, rest), IDLE_POLLS as usize);
+        // Work is work where the turn that did it is still under way, and a
+        // value that waits for its place is work to come.
+        assert!(quiet.read(true, written(9)) && !quiet.is_idle());
+        let waits = Background {
+            pending_value_bytes: 1,
+            ..written(9)
+        };
+        assert!(quiet.read(false, waits) && quiet.read(false, waits));
+        assert_eq!(quiet.readings, 0);
+    }
+
+    /// A reading is between two turns only where none was under way at its
+    /// beginning and none began before its end, whether it ended or not.
+    #[test]
+    fn a_turn_that_begins_within_a_reading_is_met() {
+        assert!(!met_a_turn((7, 7), (7, 7)));
+        for (before, after) in [
+            ((8, 7), (8, 7)),
+            ((8, 7), (8, 8)),
+            ((7, 7), (8, 7)),
+            ((7, 7), (8, 8)),
+        ] {
+            assert!(met_a_turn(before, after), "{before:?} {after:?}");
+        }
     }
 
     #[test]
