@@ -2563,3 +2563,65 @@ fn a_crash_while_a_base_is_in_doubt_or_is_settled_leaves_a_base_that_reads() {
     assert!(met.contains(&(true, MADE_AT + 3)) && met.contains(&(false, MADE_AT + 3)));
     assert!(states > 100);
 }
+
+// How many syncs a call makes.
+
+#[test]
+fn a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for() {
+    let vfs = sim(60);
+    let store = made(&vfs, turning());
+    let syncs = |vfs: &SimVfs| vfs.stats().syncs;
+    let mut before = syncs(&vfs);
+    let mut made_since = |vfs: &SimVfs| {
+        let now = syncs(vfs);
+        let made = now - before;
+        before = now;
+        made
+    };
+
+    // A commit, with a load or without, and a hand-over: none.
+    for raw in [MADE_AT + 1, MADE_AT + 2] {
+        store.commit(&group(raw, &[]), None).expect("a commit");
+    }
+    assert_eq!(made_since(&vfs), 0);
+    // The end of a load: the page file its images lie in.
+    let (load, adopted) = loaded(&store, 3, 5);
+    assert_eq!(made_since(&vfs), 1);
+    (store.commit(&group(MADE_AT + 3, &adopted), Some(&load))).expect("a commit");
+    assert_eq!(made_since(&vfs), 0);
+    // The sync of the log: one, and none where nothing is to be made
+    // durable.
+    store.sync_log().expect("a sync");
+    assert_eq!(made_since(&vfs), 1);
+    store.sync_log().expect("a sync");
+    assert_eq!(made_since(&vfs), 0);
+    // A write-back of commits that are durable: the page file and the
+    // journal. One more where the log is not durable up to its commit.
+    let (made, _) = write_back(&store, MADE_AT + 3, &[2], 0, &[], 1).expect("a write-back");
+    assert_eq!(made_since(&vfs), 2);
+    made.hand_over().expect("a hand-over");
+    assert_eq!(made_since(&vfs), 0);
+    (store.commit(&group(MADE_AT + 4, &[]), None)).expect("a commit");
+    let (made, _) = write_back(&store, MADE_AT + 4, &[3], 0, &[], 1).expect("a write-back");
+    assert_eq!(made_since(&vfs), 3);
+    made.hand_over().expect("a hand-over");
+    // A cut that turns the log: the file that the turn begins and its
+    // name, the new manifest and its name. The log was durable.
+    store.cut_log().expect("a cut");
+    assert_eq!(made_since(&vfs), 4);
+    // A base: its pages, the file its journal goes on in and that file's
+    // name, the new manifest and its name.
+    store.base().expect("a base");
+    assert_eq!(made_since(&vfs), 5);
+    // A view, a read and the store's check of itself: none.
+    let mut pages = made_pages();
+    pages.extend([
+        (2, 1),
+        (3, 1),
+        (PAGES + 1, 5),
+        (PAGES + 2, 5),
+        (PAGES + 3, 5),
+    ]);
+    assert_eq!(reads(&store, &expected(&pages)), Ok(()));
+    assert_eq!(made_since(&vfs), 0);
+}

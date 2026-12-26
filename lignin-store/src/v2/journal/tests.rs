@@ -230,10 +230,11 @@ fn a_record_whose_append_failed_is_not_in_the_journal_and_never_will_be() {
         let files = [journal.active().live().expect("the file")];
         match journal.record(&bytes) {
             // The whole record is in the file as it was given, and was
-            // made durable: the write-back is in force.
+            // made durable: the write-back is in force. The file takes no
+            // record behind it: its handle may append no more.
             Ok(()) => {
                 all += 1;
-                assert!(!journal.needs_file());
+                assert!(journal.needs_file());
                 for after in crash_states(&vfs) {
                     assert_eq!(
                         read(&after, &files, start(1)).expect("the journal"),

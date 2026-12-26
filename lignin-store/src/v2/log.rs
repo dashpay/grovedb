@@ -22,8 +22,10 @@
 //!   more: the log turns to another file first, which closes this one at
 //!   the length of its groups. Where the append left the whole group as
 //!   it was given, the group is in the log and the commit has happened,
-//!   whatever the file layer answered. Where the log cannot tell, it says
-//!   that it does not know, and takes nothing more in this session.
+//!   whatever the file layer answered; the file takes no group behind it
+//!   either, and the log turns before the next. Where the log cannot
+//!   tell, it says that it does not know, and takes nothing more in this
+//!   session.
 //! - **L5. A sync that failed cannot be made good:** from then on the log
 //!   makes nothing durable in this session, and says so.
 //! - **L6. A log ends at the first group that is not whole.** What a scan
@@ -359,7 +361,13 @@ impl Log {
             Ok(len) if len == whole => {
                 let mut back = vec![0; group.len()];
                 match self.active.file.read_exact_at(&mut back, before) {
-                    Ok(()) if back == group => Ok(()),
+                    // The handle that answered an error for an append may
+                    // append no more: the file takes no group behind this
+                    // one.
+                    Ok(()) if back == group => {
+                        self.needs_turn = true;
+                        Ok(())
+                    }
                     // Bytes of its length that are not its bytes: no
                     // recovery takes a group from them.
                     Ok(()) => {

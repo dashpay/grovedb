@@ -23,9 +23,9 @@
 //!   that are not the record's, nothing completes them. The file takes no
 //!   record any more: a base begins another file first. Where the append
 //!   left the whole record as it was given, the record is in the file and
-//!   goes on to its sync, whatever the file layer answered. Where the
-//!   journal cannot tell, it says that it does not know, and takes
-//!   nothing more in this session.
+//!   goes on to its sync, whatever the file layer answered; the file
+//!   takes no record behind it either. Where the journal cannot tell, it
+//!   says that it does not know, and takes nothing more in this session.
 //! - **JL5. A sync that failed cannot be made good:** whether the record
 //!   is in force is not known, and the journal takes nothing more in this
 //!   session.
@@ -289,10 +289,10 @@ impl Journal {
             Ok(len) if len == whole => {
                 let mut back = vec![0; record.len()];
                 match self.active.file.read_exact_at(&mut back, before) {
-                    Ok(()) if back == record => {
-                        self.needs_file = false;
-                        Ok(())
-                    }
+                    // The handle that answered an error for an append may
+                    // append no more: the file takes no record behind this
+                    // one.
+                    Ok(()) if back == record => Ok(()),
                     Ok(()) => Err(NotRecorded::Failed(error)),
                     Err(read) => unsettled(self, read),
                 }

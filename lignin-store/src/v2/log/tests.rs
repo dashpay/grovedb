@@ -320,10 +320,17 @@ fn a_group_whose_append_failed_is_not_in_the_log_and_never_will_be() {
         vfs.add_rule(FaultRule::new(fault).on(OpKind::Append).times(1));
         match log.append(&third, &facts) {
             // The whole group is in the file as it was given: the commit
-            // has happened, whatever the file layer answered.
+            // has happened, whatever the file layer answered. The file
+            // takes no group behind it: its handle may append no more.
             Ok(()) => {
                 all += 1;
-                assert!(!log.needs_turn());
+                assert!(log.needs_turn());
+                let next = group(4, &[]);
+                let facts = group_facts(&next, log.last()).expect("a group");
+                assert!(matches!(
+                    log.append(&next, &facts),
+                    Err(NotAppended::NeedsTurn)
+                ));
                 assert_eq!(log.last(), version(3), "{seed}");
                 log.sync().expect("a sync");
                 let files = log.live(None).expect("the files");
