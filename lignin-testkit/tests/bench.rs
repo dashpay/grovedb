@@ -1235,8 +1235,14 @@ fn an_aged_state_is_read_at_every_count_of_files(index: &str, phase: &str) {
     let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
     let args =
         |line: String| -> Vec<String> { line.split_whitespace().map(str::to_string).collect() };
+    // The macOS runner of CI is the slowest machine this runs on. A smaller
+    // state with as many documents an owner takes the same steps.
+    let (documents, owners) = match cfg!(target_os = "macos") {
+        true => (400, 2),
+        false => (1_000, 5),
+    };
     let state = format!(
-        "--seed 3 --documents 1000 --owners 5 --index {index} --scratch {}",
+        "--seed 3 --documents {documents} --owners {owners} --index {index} --scratch {}",
         scratch.display()
     );
     cli::main_with(&args(format!(
@@ -1259,10 +1265,8 @@ fn an_aged_state_is_read_at_every_count_of_files(index: &str, phase: &str) {
     };
     age(150);
     let said = age(250);
-    assert!(
-        said.contains("rocksdb: 400 steps since the load, 1000 documents live"),
-        "{said}"
-    );
+    let live = format!("rocksdb: 400 steps since the load, {documents} documents live");
+    assert!(said.contains(&live), "{said}");
     assert!(said.contains("files by level ["), "{said}");
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"))
         .args(args(format!(
