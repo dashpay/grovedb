@@ -46,6 +46,9 @@ type MemoryTree = ShardTree<MemoryStore, DEPTH, SHARD_HEIGHT>;
 
 struct Roots {
     tip: Position,
+    /// Whether this is committed state. Roots of a wallet's open transaction
+    /// are not saved, even if it has ended when they are known.
+    committed: bool,
     /// One checkpoint at `tip`, and the shards whose root is not cached or that
     /// the query looks inside.
     store: MemoryStore,
@@ -117,7 +120,7 @@ impl SqliteShardStore {
             let uncached = query(&ShardTree::new(roots.uncached, 1));
             assert_eq!(result, uncached, "cached roots changed the answer");
         }
-        if !fresh.is_empty() {
+        if roots.committed && !fresh.is_empty() {
             let _ = self.with_conn(|conn| publish(conn, &fresh));
         }
         result
@@ -311,8 +314,8 @@ fn load(
     checkpoint_depth: Option<usize>,
     position: Option<Position>,
 ) -> Result<Option<Roots>, SqliteShardStoreError> {
-    let _snapshot = conn
-        .is_autocommit()
+    let committed = conn.is_autocommit();
+    let _snapshot = committed
         .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Deferred))
         .transpose()?;
     let tip = match checkpoint_depth {
@@ -330,6 +333,7 @@ fn load(
     let target = shard_index(position.unwrap_or(tip));
     let mut roots = Roots {
         tip,
+        committed,
         store: store_at(tip),
         digests: HashMap::new(),
         cached: read_cache(conn, 2 * last).unwrap_or_default(),
@@ -377,8 +381,9 @@ fn read_cache(
 ) -> rusqlite::Result<HashMap<i64, (Digest, Option<MerkleHashOrchard>)>> {
     conn.prepare("SELECT node, digest, root FROM commitment_tree_root_cache WHERE node <= ?1")?
         .query_map([last_node], |row| {
-            let root = merkle_hash_from_bytes(&row.get(2)?);
-            Ok((row.get(0)?, (row.get(1)?, root)))
+            // A damaged row must not hide the others.
+            let root = row.get(2).ok().and_then(|r| merkle_hash_from_bytes(&r));
+            Ok((row.get(0)?, (row.get(1).unwrap_or_default(), root)))
         })?
         .collect()
 }
@@ -433,6 +438,7 @@ mod tests {
     fn split_shares_budget_by_cold_shards_and_skips_warm_cache() {
         let mut roots = Roots {
             tip: Position::from((2048 + 14) * 16 - 1),
+            committed: true,
             store: store_at(Position::from(0)),
             digests: HashMap::new(),
             cached: HashMap::new(),
@@ -475,5 +481,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(loaded.cold.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use std::sync::Mutex;
+
+    use incrementalmerkletree::Retention;
+
+    use super::*;
+    use crate::{test_utils::test_leaf, ClientPersistentCommitmentTree};
+
+    #[test]
+    fn a_rollback_during_a_query_leaves_no_cache() {
+        let conn = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        let mut tree =
+            ClientPersistentCommitmentTree::open_on_shared_connection(conn.clone(), 10).unwrap();
+        let sql = |sql: &str| conn.lock().unwrap().execute_batch(sql).unwrap();
+        sql("BEGIN");
+        for i in 0..40 {
+            tree.append(test_leaf(i), Retention::Marked).unwrap();
+        }
+        let store = SqliteShardStore::new_shared(conn.clone()).unwrap();
+        let ended = std::cell::Cell::new(false);
+        let root = store.query_roots(None, None, 1, |tree| {
+            if !ended.replace(true) {
+                sql("ROLLBACK");
+            }
+            tree.root_at_checkpoint_depth(Some(0)).ok()?
+        });
+        assert!(root.is_some());
+        let conn = conn.lock().unwrap();
+        assert!(conn.is_autocommit());
+        assert!(
+            read_cache(&conn, i64::MAX).is_err(),
+            "the table was created"
+        );
     }
 }

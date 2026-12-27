@@ -49,7 +49,8 @@ use crate::commitment_frontier::{merkle_hash_from_bytes, CommitmentTreeError};
 ///
 /// [`witness`](Self::witness) and [`anchor`](Self::anchor) keep the subtree
 /// roots they compute in a separate table, unless they run inside a wallet
-/// transaction. A failure to write that table does not fail the query.
+/// transaction. A failure to write that table does not fail the query. The
+/// write counts in SQLite's `changes()` and `total_changes()`.
 pub struct ClientPersistentCommitmentTree {
     inner: ShardTree<SqliteShardStore, { NOTE_COMMITMENT_TREE_DEPTH as u8 }, SHARD_HEIGHT>,
 }
@@ -71,7 +72,8 @@ impl ClientPersistentCommitmentTree {
     /// Use this when your application already holds an `Arc<Mutex<Connection>>`
     /// (e.g., a wallet database). The commitment tree tables are created if
     /// missing, and the mutex is locked only for the duration of each SQL
-    /// operation.
+    /// operation. [`witness`](Self::witness) and [`anchor`](Self::anchor) hold
+    /// it while they read every shard, but not while they hash.
     ///
     /// Mutating tree operations ([`append`](Self::append),
     /// [`checkpoint`](Self::checkpoint)) wrap their statements in a SQLite
