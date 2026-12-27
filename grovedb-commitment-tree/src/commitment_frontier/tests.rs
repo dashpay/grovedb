@@ -444,7 +444,6 @@ fn test_memoized_root_concurrent_threads() {
                     assert_eq!(f.root_hash(), expected.to_bytes());
                     assert_eq!(f.anchor(), Anchor::from(*expected));
                 }
-                barrier.wait();
                 // Different frontiers (> 8) in per-thread rotated order.
                 for round in 0..2 {
                     for j in 0..cases.len() {
