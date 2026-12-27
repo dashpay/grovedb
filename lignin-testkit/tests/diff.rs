@@ -4522,7 +4522,13 @@ fn a_case_that_keeps_the_contract_of_a_put_leaves_out_a_put_over_a_tree_that_hol
 /// of a read past the last key: the run passes it over, counts it and
 /// ends at nothing. With the tree left where it is, with the band read
 /// in ascending order, and with a band that ends below a second entry,
-/// the engines answer alike under every key.
+/// the engines answer alike under every key. A band above the one entry
+/// holds no row on either engine: under a key whose prefix comes after
+/// the subtree of the axis RocksDB steps back onto the record of the
+/// entry and LigninDB onto none, so the engines differ in the bytes
+/// loaded alone, LigninDB the larger by no more than a cursor on no
+/// record is charged; that read is of the family too, and under a key
+/// whose prefix comes before the subtree the engines answer alike.
 #[test]
 fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_differs_by_what_follows()
 {
@@ -4555,6 +4561,8 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
     ];
     const LO: i128 = -660_793;
     const HI: i128 = 739_396;
+    // A band above the sum of the one entry.
+    const ABOVE_THE_ENTRY: (i128, i128) = (59_018, 95_267);
 
     let flags = || Some(vec![0, 0, 4]);
     let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
@@ -4581,8 +4589,8 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
         })
     };
     // The read of a band, after a commit or inside the transaction.
-    let band = |committed: bool, descending: bool| {
-        let band = AxisQuery::bounded(IndexAxis::Sum, LO, HI, 5, descending);
+    let band_of = |committed: bool, descending: bool, (lo, hi): (i128, i128)| {
+        let band = AxisQuery::bounded(IndexAxis::Sum, lo, hi, 5, descending);
         let read = Op::Read(Read::PathQuery {
             query: Box::new(PathQuery::new_axis(path(&[RANKED, BOTH]), band)),
             proven: true,
@@ -4592,6 +4600,7 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
             false => vec![read],
         }
     };
+    let band = |committed: bool, descending: bool| band_of(committed, descending, (LO, HI));
     // The operations before the read: with `removed`, the seven of the
     // case but for its read; without, the tree stays.
     let before_the_read = |key: &[u8], removed: bool| {
@@ -4690,6 +4699,40 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
             ]);
             ops.extend(band(committed, true));
             alike(ops, "the band ends below an entry");
+
+            // A band above the entry: no row on either engine. Where a
+            // record follows on RocksDB alone, the bytes loaded alone
+            // differ, and the read is passed over.
+            let mut ops = before_the_read(key, true);
+            ops.extend(band_of(committed, true, ABOVE_THE_ENTRY));
+            if follows {
+                let case = Case::of(59, grove_version, ops);
+                let run = ran(&case);
+                let ended = run
+                    .divergence
+                    .as_ref()
+                    .map(|divergence| &divergence.candidate);
+                assert_eq!(ended, None, "{what}, a band above the entry");
+                assert_eq!(run.ended_at, None, "{what}");
+                assert!(run.failed_steps.is_empty(), "{what}");
+                let [passed] = run.passed_past_the_last_key.as_slice() else {
+                    panic!("{what}: {:?}", run.passed_past_the_last_key);
+                };
+                assert_eq!(passed.step, case.ops.len() - 1, "{what}");
+                assert_eq!(passed.family, Some(Family::PastTheLastKey), "{what}");
+                assert_eq!(passed.parts, [Part::Cost], "{what}");
+                for lines in [&passed.reference, &passed.candidate] {
+                    assert_eq!(entries(lines).as_deref(), Some("entries 0"), "{what}");
+                }
+                let apart = fields_apart(cost_of(&passed.reference), cost_of(&passed.candidate));
+                let [(field, above)] = apart.as_slice() else {
+                    panic!("{what}: {apart:?}");
+                };
+                assert_eq!(field, "loaded", "{what}");
+                assert!(0 < *above && *above <= 288, "{what}: {above}");
+            } else {
+                alike(ops, "a band above the entry");
+            }
 
             // The seven operations.
             let mut ops = before_the_read(key, true);

@@ -530,7 +530,9 @@ fn past_the_last_key<'db, A: StreamEngine, B: StreamEngine>(
     candidate: (&'db GroveDb<B>, &Runner<'db, B>),
     grove_version: &grovedb_version::version::GroveVersion,
 ) -> Option<Family> {
-    if !Known::loses_every_row(parts, answers.0, answers.1) {
+    if !Known::loses_every_row(parts, answers.0, answers.1)
+        && !Known::stands_on_no_record(parts, answers.0, answers.1)
+    {
         return None;
     }
     let (reference_db, reference_runner) = reference;

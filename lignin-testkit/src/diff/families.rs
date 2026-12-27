@@ -306,7 +306,13 @@
 //!   has nothing there, no mark of a flat drop either, all as the block
 //!   sees it; and the reference's rows are those of the same read from
 //!   left to right, whole, in reverse and then cut to the limit. The
-//!   read is counted and passed over, and the case goes on. Any other
+//!   read is counted and passed over, and the case goes on. Where the
+//!   range holds no row, the reference's step back comes onto a key
+//!   before the range and both engines answer no row: such a read is
+//!   of the family under the same conditions where the engines differ
+//!   in the bytes loaded alone, the candidate the larger by no more
+//!   than a cursor on no record is charged for its key
+//!   ([`Known::stands_on_no_record`]). Any other
 //!   difference at such a read that no other family takes ends the run.
 //!
 //! A case keeps the paths it made so ([`Known`]), from the operations both
@@ -3290,6 +3296,11 @@ fn rows_in(value: &Value) -> Option<usize> {
 /// is refused so while it applies.
 const MODIFIES_A_TREE_IT_DELETES: &str = "modification of tree when it will be deleted";
 
+/// What a cursor is charged for its key where it stands on no record of
+/// its subtree: the longest stored key, 32 bytes of prefix and 256 of
+/// key (`grovedb_costs::cost_model`).
+const NO_RECORD_BYTES: u64 = 32 + 256;
+
 /// Whether `cost` is no more than `most` in the seeks, the bytes loaded
 /// and the hash calls.
 fn charged_no_more(cost: &OperationCost, most: &OperationCost) -> bool {
@@ -3331,6 +3342,35 @@ impl Known {
             && less.sinsemilla_hash_calls == more.sinsemilla_hash_calls
     }
 
+    /// Whether the engines differ at a read as they do where the step
+    /// back from past the last key comes onto a key that is none of the
+    /// read's on the reference, and onto no record on the candidate: in
+    /// the cost and in no other part; both returned the same value,
+    /// with no row; and the costs differ in the bytes loaded alone, the
+    /// candidate's the larger by no more than a cursor is charged for
+    /// its key where it stands on no record ([`NO_RECORD_BYTES`]),
+    /// which the candidate was charged in the place of the key that
+    /// the reference read. A read with no row for which the reference
+    /// was charged the more is none.
+    pub fn stands_on_no_record(parts: &[Part], reference: &Step, candidate: &Step) -> bool {
+        let (Outcome::Returned(was), Outcome::Returned(is)) =
+            (&reference.outcome, &candidate.outcome)
+        else {
+            return false;
+        };
+        let (less, more) = (&reference.cost, &candidate.cost);
+        let loaded_alone = OperationCost {
+            storage_loaded_bytes: more.storage_loaded_bytes,
+            ..less.clone()
+        } == *more;
+        let above = (more.storage_loaded_bytes).checked_sub(less.storage_loaded_bytes);
+        parts == [Part::Cost]
+            && was == is
+            && rows_in(was) == Some(0)
+            && loaded_alone
+            && above.is_some_and(|bytes| 0 < bytes && bytes <= NO_RECORD_BYTES)
+    }
+
     /// The family of an answer to a read of one subtree from right to
     /// left ([`ReadBack`]) that differs in `parts`: that of a read past
     /// the last key, only where the case shows the cause, never by the
@@ -3339,7 +3379,10 @@ impl Known {
     /// - The engines differ as where the candidate loses every row
     ///   ([`Known::loses_every_row`]): no error is among the parts, no
     ///   root hash and no proof, and the blocks of the two engines have
-    ///   the same root hash.
+    ///   the same root hash. Or they differ as where the range holds no
+    ///   row, the reference steps back onto a key before the range and
+    ///   the candidate stands on no record
+    ///   ([`Known::stands_on_no_record`]): in the bytes loaded alone.
     /// - The end of the range is past the last key of the subtree: the
     ///   reference holds nothing at and past it.
     /// - A batch's plain delete of a tree that held something came
@@ -3368,7 +3411,9 @@ impl Known {
         candidate: &Step,
         shown: &Behind<'_>,
     ) -> Option<Family> {
-        if !Self::loses_every_row(parts, reference, candidate) {
+        if !Self::loses_every_row(parts, reference, candidate)
+            && !Self::stands_on_no_record(parts, reference, candidate)
+        {
             return None;
         }
         let Outcome::Returned(was) = &reference.outcome else {
@@ -7584,6 +7629,76 @@ mod tests {
             assert_eq!(family(&parts, &was, &is, &shown), None, "{other:?}");
         }
         assert_eq!(family(&[Part::Cost], &was, &is, &shown), None);
+        // No row on either engine, and the bytes loaded alone differ,
+        // the candidate's the larger by no more than a cursor on no
+        // record is charged: the reference stepped back onto a key
+        // before the range. The reference's read from left to right
+        // has no row either.
+        let none_from_the_left = read_step(rows_of(&[]), 5);
+        let no_row = Behind {
+            ascending: &none_from_the_left,
+            ..shown
+        };
+        let loaded = |bytes: u64| {
+            let cost = OperationCost {
+                seek_count: 3,
+                storage_loaded_bytes: bytes,
+                hash_node_calls: 2,
+                ..Default::default()
+            };
+            charged(rows_of(&[]), cost)
+        };
+        let cost_alone =
+            |was: u64, is: u64| family(&[Part::Cost], &loaded(was), &loaded(is), &no_row);
+        assert_eq!(cost_alone(90, 288), of_the_family);
+        assert_eq!(cost_alone(90, 91), of_the_family);
+        assert_eq!(cost_alone(90, 90 + NO_RECORD_BYTES), of_the_family);
+        // The candidate is the larger by more than that, or the
+        // reference is the larger.
+        assert_eq!(cost_alone(90, 91 + NO_RECORD_BYTES), None);
+        assert_eq!(cost_alone(288, 90), None);
+        assert_eq!(cost_alone(91, 90), None);
+        // With a row on both, with the result among the parts, with a
+        // seek more, or where the read from left to right has a row.
+        let with_a_row = |bytes: u64| {
+            let cost = OperationCost {
+                seek_count: 3,
+                storage_loaded_bytes: bytes,
+                hash_node_calls: 2,
+                ..Default::default()
+            };
+            charged(rows_of(&[3]), cost)
+        };
+        assert_eq!(
+            family(&[Part::Cost], &with_a_row(90), &with_a_row(288), &no_row),
+            None
+        );
+        assert_eq!(
+            family(
+                &[Part::Cost, Part::Result],
+                &loaded(90),
+                &loaded(288),
+                &no_row
+            ),
+            None
+        );
+        let one_seek_more = charged(
+            rows_of(&[]),
+            OperationCost {
+                seek_count: 4,
+                storage_loaded_bytes: 288,
+                hash_node_calls: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            family(&[Part::Cost], &loaded(90), &one_seek_more, &no_row),
+            None
+        );
+        assert_eq!(
+            family(&[Part::Cost], &loaded(90), &loaded(288), &shown),
+            None
+        );
         // The candidate has a row.
         let with_a_row = read_step(rows_of(&[3]), 3);
         assert_eq!(family(&parts, &was, &with_a_row, &shown), None);
