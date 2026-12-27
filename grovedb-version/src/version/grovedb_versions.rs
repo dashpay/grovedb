@@ -608,6 +608,20 @@ pub struct GroveDBOperationsProofVersions {
     pub verify_subset_query_with_absence_proof: FeatureVersion,
     pub verify_query_with_chained_path_queries: FeatureVersion,
     pub verify_query_get_parent_tree_info_with_options: FeatureVersion,
+    /// Whether the verifiers refuse a `GroveDBProof::V0` envelope. The V0/V1
+    /// tag is read from the proof bytes, so the grove version has to say which
+    /// envelopes it serves.
+    ///
+    /// - `0` (V1..V2): the provers emit V0 envelopes and the verifiers accept
+    ///   them.
+    /// - `1` (V3+): the provers emit only V1 envelopes, and the key-selection
+    ///   and trunk chunk verifiers refuse V0 with `NotSupported`.
+    ///
+    /// This is set on the live V3 and V4 tables, unlike slots that change
+    /// state, costs or prover output. Every release that has V3 proves with V1
+    /// under it, so no honest proof is lost, and no state write, root hash or
+    /// tracked cost reads this slot.
+    pub reject_v0_envelope: FeatureVersion,
     /// Whether a V1 proof binds the element bytes of a **terminally-reported
     /// non-Merk tree** — `CommitmentTree`, `MmrTree`, `BulkAppendTree`,
     /// `DenseAppendOnlyFixedSizeTree`, `PrivateDocumentStore` — to the

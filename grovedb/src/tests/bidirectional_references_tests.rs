@@ -2181,6 +2181,7 @@ fn direct_inserts_reject_a_bidirectional_reference() {
 fn verifier_rejects_family_items_in_carried_hash_nodes() {
     use bincode::config;
     use grovedb_merk::{proofs::Node, TreeFeatureType};
+    use grovedb_version::version::v2::GROVE_V2;
 
     use crate::operations::proof::{
         GroveDBProof, GroveDBProofV0, GroveDBProofV1, LayerProof, MerkOnlyLayerProof, ProofBytes,
@@ -2265,7 +2266,7 @@ fn verifier_rejects_family_items_in_carried_hash_nodes() {
     });
     let v0_bytes =
         bincode::encode_to_vec(v0, config::standard().with_big_endian().with_no_limit()).unwrap();
-    let (root, rows) = GroveDb::verify_query(&v0_bytes, &path_query, grove_version)
+    let (root, rows) = GroveDb::verify_query(&v0_bytes, &path_query, &GROVE_V2)
         .expect("a V0 envelope carries the row in a hash-checked KV node");
     assert_eq!(root, db.root_hash(None, grove_version).unwrap().unwrap());
     assert_eq!(

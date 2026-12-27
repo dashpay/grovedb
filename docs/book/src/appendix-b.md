@@ -19,8 +19,8 @@ Verify:
 
 ## V1 Proofs (Mixed Merk + Non-Merk)
 
-When any layer involves a CommitmentTree, MmrTree, BulkAppendTree, or
-DenseAppendOnlyFixedSizeTree, a V1 proof is generated:
+Only a V1 proof can descend into a CommitmentTree, MmrTree, BulkAppendTree, or
+DenseAppendOnlyFixedSizeTree:
 
 ```text
 Generate:
@@ -47,7 +47,7 @@ Verify:
   6. Type-specific root flows as Merk child hash (not NULL_HASH)
 ```
 
-**V0/V1 selection**: If all layers are Merk, produce V0 (backward compatible).
-If any layer is a non-Merk tree, produce V1.
+**V0/V1 selection**: `GROVE_V1` and `GROVE_V2` produce V0. `GROVE_V3` and later
+produce V1 and refuse V0.
 
 ---
