@@ -35,7 +35,10 @@ options:
   --jobs N            how many traces run at once (default: one per
                       processor, eight at most)
   --engine NAME       replay and dump: the engine to run on, rocksdb (the
-                      default) or lignindb; the corpus is recorded from
+                      default), lignindb, or lignindb-keeping-nothing,
+                      which is LigninDB written through the writer that
+                      keeps nothing of what a trace writes once its
+                      database is closed; the corpus is recorded from
                       rocksdb
   --out DIR           dump: the directory to write into
   --steps FROM..TO    dump: only these steps in full, the rest as the corpus
@@ -349,7 +352,7 @@ mod tests {
             ),
             (
                 "replay --engine abc",
-                "`abc` is not an engine: rocksdb or lignindb",
+                "`abc` is not an engine: rocksdb, lignindb or lignindb-keeping-nothing",
             ),
             ("replay --engine", "`--engine` needs a value"),
             (

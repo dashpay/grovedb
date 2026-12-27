@@ -4,6 +4,7 @@ mod cursors;
 mod gens;
 mod group;
 mod hosts;
+mod left_out;
 mod looks;
 mod model;
 mod pending;
@@ -86,6 +87,7 @@ impl Pages {
             brought: Brought::default(),
             hosts: Hosts::Cell,
             changed: Default::default(),
+            other_length: false,
         };
         self.nodes
             .insert((X, key.to_vec()), (record, value.to_vec()));

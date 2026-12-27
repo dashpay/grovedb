@@ -207,6 +207,11 @@ enum Source<'a> {
 /// with, where it would read it as an unlinked record otherwise.
 pub type FlatKinds = fn(&[u8]) -> bool;
 
+/// Says of the bytes of a node's value how many Merks the element they
+/// are of hosts by its kind, counted from its first place: none for
+/// what is no tree.
+pub type Places = fn(&[u8]) -> usize;
+
 /// The hashes of what has none.
 static NO_HASH: Hash = [0; 32];
 

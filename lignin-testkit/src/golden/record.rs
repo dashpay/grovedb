@@ -44,18 +44,31 @@ pub enum Engine {
     /// LigninDB, GroveDB's `LigninEngine`.
     #[cfg(grovedb_engine_seam)]
     LigninDb,
+    /// LigninDB written through the writer that keeps nothing
+    /// (`LigninEngine::open_keeping_nothing`). What a trace writes is gone
+    /// when its database is closed; a trace runs on a database of its own
+    /// that it opens once, and reads everything it wrote before then.
+    #[cfg(grovedb_engine_seam)]
+    KeepingNothing,
 }
 
 impl Engine {
-    /// The engine a command line names: `rocksdb` or `lignindb`.
+    /// The engine a command line names: `rocksdb`, `lignindb` or
+    /// `lignindb-keeping-nothing`.
     pub fn named(name: &str) -> Result<Self, String> {
         match name {
             "rocksdb" => Ok(Engine::RocksDb),
             #[cfg(grovedb_engine_seam)]
             "lignindb" => Ok(Engine::LigninDb),
+            #[cfg(grovedb_engine_seam)]
+            "lignindb-keeping-nothing" => Ok(Engine::KeepingNothing),
             #[cfg(not(grovedb_engine_seam))]
-            "lignindb" => Err("this GroveDB has no LigninDB engine".to_string()),
-            other => Err(format!("`{other}` is not an engine: rocksdb or lignindb")),
+            "lignindb" | "lignindb-keeping-nothing" => {
+                Err("this GroveDB has no LigninDB engine".to_string())
+            }
+            other => Err(format!(
+                "`{other}` is not an engine: rocksdb, lignindb or lignindb-keeping-nothing"
+            )),
         }
     }
 
@@ -65,6 +78,8 @@ impl Engine {
             Engine::RocksDb => "rocksdb",
             #[cfg(grovedb_engine_seam)]
             Engine::LigninDb => "lignindb",
+            #[cfg(grovedb_engine_seam)]
+            Engine::KeepingNothing => "lignindb-keeping-nothing",
         }
     }
 }
@@ -76,6 +91,8 @@ impl fmt::Display for Engine {
             Engine::RocksDb => "RocksDB",
             #[cfg(grovedb_engine_seam)]
             Engine::LigninDb => "LigninDB",
+            #[cfg(grovedb_engine_seam)]
+            Engine::KeepingNothing => "LigninDB keeping nothing",
         })
     }
 }
@@ -230,6 +247,18 @@ pub fn record(
             let db = GroveDb::<grovedb::LigninEngine>::open_with_engine(dir.path())
                 .map_err(|error| Error::engine("opening a database of LigninDB", &error))?;
             traced(&db, spec, engine, detailing)
+        }
+        #[cfg(grovedb_engine_seam)]
+        Engine::KeepingNothing => {
+            let options = lignindb::Options::default();
+            let opened = grovedb::LigninEngine::open_keeping_nothing(dir.path(), &options);
+            let opened = opened.map_err(|error| {
+                Error::engine(
+                    "opening LigninDB with the writer that keeps nothing",
+                    &error,
+                )
+            })?;
+            traced(&GroveDb::from_engine(opened), spec, engine, detailing)
         }
     }
 }
@@ -555,7 +584,10 @@ mod tests {
         );
         assert_eq!(
             Engine::named("rocks"),
-            Err("`rocks` is not an engine: rocksdb or lignindb".to_string())
+            Err(
+                "`rocks` is not an engine: rocksdb, lignindb or lignindb-keeping-nothing"
+                    .to_string()
+            )
         );
         #[cfg(grovedb_engine_seam)]
         {
@@ -566,6 +598,15 @@ mod tests {
                     Engine::LigninDb.to_string()
                 ),
                 ("lignindb", "LigninDB".to_string())
+            );
+            let unkept = Engine::KeepingNothing;
+            assert_eq!(Engine::named("lignindb-keeping-nothing"), Ok(unkept));
+            assert_eq!(
+                (unkept.command_name(), unkept.to_string()),
+                (
+                    "lignindb-keeping-nothing",
+                    "LigninDB keeping nothing".to_string()
+                )
             );
         }
     }
@@ -588,6 +629,7 @@ mod tests {
         let rocksdb = on(Engine::RocksDb);
         assert_eq!(rocksdb.steps, 100);
         assert_eq!(on(Engine::LigninDb), rocksdb);
+        assert_eq!(on(Engine::KeepingNothing), rocksdb);
     }
 
     #[test]

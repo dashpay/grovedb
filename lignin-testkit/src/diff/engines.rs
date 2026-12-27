@@ -58,6 +58,19 @@ pub type Reference = RocksDbEngine;
 /// closed it.
 pub type Candidate = LigninEngine;
 
+/// The candidate written through the writer that keeps nothing
+/// (`LigninEngine::open_keeping_nothing`), as one of the two engines of a
+/// comparison: every database of a case is opened so. What a case writes
+/// is read through its transactions, and none of it is in the files of
+/// the store when the case has ended.
+pub fn keeping_nothing() -> Side<Candidate> {
+    Side::opened_by("LigninEngine keeping nothing", |dir| {
+        let options = lignindb::Options::default();
+        let opened = LigninEngine::open_keeping_nothing(dir, &options)?;
+        Ok(GroveDb::from_engine(opened))
+    })
+}
+
 /// A defect planted in a [`StandIn`].
 ///
 /// The byte faults change a single cost by a single byte, and only for one

@@ -11,7 +11,7 @@ use std::path::Path;
 use grovedb::{
     engine::{lignin::LigninEngine, Engine},
     operations::delete::DeleteOptions,
-    GroveDb,
+    GroveDb, RocksDbEngine,
 };
 use grovedb_merk::store::{NodeCursor, NodeStore};
 use grovedb_storage::FlatStore;
@@ -643,4 +643,739 @@ fn the_flat_records_of_a_tree_are_read_by_key_and_by_cursor_as_on_todays_engine(
     append(&kept, 4);
     append(&unkept, 4);
     alike("a value in the tree that was made again");
+}
+
+/// A transaction of an engine, where one is given.
+type In<'db, 'a, E = LigninEngine> = grovedb::TransactionArg<'db, 'a, E>;
+
+/// What a cursor shows every way: each key with its bytes from the
+/// first on, the keys from the last back, and for each key of a list
+/// the key that a seek comes to with the one after it, then the key
+/// that a seek back comes to with the one before it.
+type EveryWay = (
+    Vec<(Vec<u8>, Vec<u8>)>,
+    Vec<Vec<u8>>,
+    Vec<[Option<Vec<u8>>; 4]>,
+);
+
+macro_rules! every_way {
+    ($cursor:expr, $sought:expr) => {{
+        let mut cursor = $cursor;
+        let mut forward = Vec::new();
+        cursor.seek_to_first().unwrap();
+        while cursor.valid().unwrap() {
+            let key = cursor.key().unwrap().expect("a key").to_vec();
+            let Some(value) = cursor.value().unwrap().map(<[u8]>::to_vec) else {
+                break;
+            };
+            forward.push((key, value));
+            cursor.next().unwrap();
+        }
+        let mut back = Vec::new();
+        cursor.seek_to_last().unwrap();
+        while cursor.valid().unwrap() {
+            back.push(cursor.key().unwrap().expect("a key").to_vec());
+            cursor.prev().unwrap();
+        }
+        let mut seeks = Vec::new();
+        for sought in $sought {
+            let mut at = [None, None, None, None];
+            cursor.seek(sought).unwrap();
+            if cursor.valid().unwrap() {
+                at[0] = cursor.key().unwrap().map(<[u8]>::to_vec);
+                cursor.next().unwrap();
+                if cursor.valid().unwrap() {
+                    at[1] = cursor.key().unwrap().map(<[u8]>::to_vec);
+                }
+            }
+            cursor.seek_for_prev(sought).unwrap();
+            if cursor.valid().unwrap() {
+                at[2] = cursor.key().unwrap().map(<[u8]>::to_vec);
+                cursor.prev().unwrap();
+                if cursor.valid().unwrap() {
+                    at[3] = cursor.key().unwrap().map(<[u8]>::to_vec);
+                }
+            }
+            seeks.push(at);
+        }
+        let shown: EveryWay = (forward, back, seeks);
+        shown
+    }};
+}
+
+/// The node cursor and the cursor of the flat records of the subtree at
+/// `path` as `transaction` reads them, each every way.
+fn cursors_in<E: Engine>(
+    engine: &E,
+    transaction: &E::Transaction<'_>,
+    path: &[&[u8]],
+    sought: &[Vec<u8>],
+) -> [EveryWay; 2] {
+    let handle = engine.subtree(path.into(), None, transaction).unwrap();
+    let nodes = every_way!(NodeStore::cursor(&handle), sought);
+    let records = every_way!(FlatStore::cursor(&handle), sought);
+    [nodes, records]
+}
+
+/// [`cursors_in`] the transaction that is given, or one that reads the
+/// committed state of the moment.
+fn cursors_every_way<E: Engine>(
+    db: &GroveDb<E>,
+    transaction: In<'_, '_, E>,
+    path: &[&[u8]],
+    sought: &[Vec<u8>],
+) -> [EveryWay; 2] {
+    let engine = db.engine();
+    match transaction {
+        Some(transaction) => cursors_in(engine, transaction, path, sought),
+        None => cursors_in(engine, &engine.start_read_transaction(), path, sought),
+    }
+}
+
+/// Keys to seek: each of `keys`, the key before it and the key after
+/// it, the empty key and one behind every key.
+fn sought_around(keys: impl Iterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut sought = vec![Vec::new(), vec![0xff; 40]];
+    for key in keys {
+        let mut before = key.clone();
+        match before.last_mut() {
+            Some(last) if *last > 0 => *last -= 1,
+            _ => drop(before.pop()),
+        }
+        let mut after = key.clone();
+        after.push(0);
+        sought.extend([before, key, after]);
+    }
+    sought.sort();
+    sought.dedup();
+    sought
+}
+
+/// Holds what a cursor showed every way to its own order: its keys
+/// ascend, the keys from the last back are those from the first on
+/// reversed, a seek comes to the first key that is not before the
+/// sought one and a seek back to the last that is not behind it, and
+/// the step after each comes to the neighbour.
+fn in_its_own_order(shown: &EveryWay, sought: &[Vec<u8>], named: &str) {
+    let keys: Vec<&Vec<u8>> = shown.0.iter().map(|(key, _)| key).collect();
+    assert!(
+        keys.windows(2).all(|pair| pair[0] < pair[1]),
+        "{named}: the keys ascend"
+    );
+    let reversed: Vec<Vec<u8>> = keys.iter().rev().map(|key| (*key).clone()).collect();
+    assert_eq!(shown.1, reversed, "{named}: from the last back");
+    assert_eq!(shown.2.len(), sought.len(), "{named}: a seek for each key");
+    for (sought, at) in sought.iter().zip(&shown.2) {
+        let ahead = keys.partition_point(|key| *key < sought);
+        let behind = keys.partition_point(|key| *key <= sought);
+        let at_place = |place: Option<usize>| {
+            let key = place.and_then(|place| keys.get(place));
+            key.map(|key| (*key).clone())
+        };
+        let wanted = [
+            at_place(Some(ahead)),
+            at_place(Some(ahead + 1)),
+            at_place(behind.checked_sub(1)),
+            at_place(behind.checked_sub(2)),
+        ];
+        assert_eq!(
+            at, &wanted,
+            "{named}: a seek to {sought:02x?} with the step after it, and a seek back to it with \
+             the step before it"
+        );
+    }
+}
+
+/// Holds both cursors of the subtree at `path` on the writer to
+/// RocksDB's. RocksDB has one keyspace and one cursor for the nodes and
+/// the flat records of a subtree: the writer's node cursor shows every
+/// key of it with its bytes, and the writer's cursor of the records
+/// shows those that are no node, which are the keys not among
+/// `children`. Each of the writer's cursors is held to its own order
+/// every way, with seeks at and beside every key that RocksDB shows.
+/// Gives the keys of the writer's node cursor and of its cursor of the
+/// records.
+fn as_on_rocksdb(
+    (rocks, rocks_in): (&Rocks, In<'_, '_, RocksDbEngine>),
+    (unkept, unkept_in): (&Grove, In<'_, '_>),
+    path: &[&[u8]],
+    children: &[Vec<u8>],
+    stage: &str,
+) -> [Vec<Vec<u8>>; 2] {
+    let [wanted, raw] = cursors_every_way(rocks, rocks_in, path, &[]);
+    assert_eq!(raw.0, wanted.0, "RocksDB's two cursors are one, {stage}");
+    let sought = sought_around(wanted.0.iter().map(|(key, _)| key.clone()));
+    let [nodes, records] = cursors_every_way(unkept, unkept_in, path, &sought);
+    assert_eq!(nodes.0, wanted.0, "the cursor of the nodes, {stage}");
+    let no_node = |(key, _): &&(Vec<u8>, Vec<u8>)| !children.contains(key);
+    let flat: Vec<_> = wanted.0.iter().filter(no_node).cloned().collect();
+    assert_eq!(records.0, flat, "the cursor of the records, {stage}");
+    in_its_own_order(
+        &nodes,
+        &sought,
+        &format!("the cursor of the nodes, {stage}"),
+    );
+    in_its_own_order(
+        &records,
+        &sought,
+        &format!("the cursor of the records, {stage}"),
+    );
+    let keys =
+        |shown: &EveryWay| -> Vec<Vec<u8>> { shown.0.iter().map(|(key, _)| key.clone()).collect() };
+    [keys(&nodes), keys(&records)]
+}
+
+type Rocks = GroveDb<RocksDbEngine>;
+
+/// The kinds of tree that keep flat records.
+#[derive(Debug, Clone, Copy)]
+enum FlatKind {
+    Mmr,
+    Bulk,
+    Dense,
+}
+
+impl FlatKind {
+    const ALL: [Self; 3] = [Self::Mmr, Self::Bulk, Self::Dense];
+
+    fn key(self) -> &'static [u8] {
+        match self {
+            Self::Mmr => b"mmr",
+            Self::Bulk => b"bulk",
+            Self::Dense => b"dense",
+        }
+    }
+
+    fn empty(self) -> grovedb::Element {
+        match self {
+            Self::Mmr => grovedb::Element::empty_mmr_tree(),
+            Self::Bulk => grovedb::Element::empty_bulk_append_tree(1).expect("a chunk power"),
+            Self::Dense => grovedb::Element::empty_dense_tree(5),
+        }
+    }
+
+    /// Appends `value` to the tree of this kind at the end of `at`.
+    fn append<'db, E: Engine>(
+        self,
+        db: &'db GroveDb<E>,
+        at: &[&[u8]],
+        value: u8,
+        transaction: In<'db, '_, E>,
+        version: &GroveVersion,
+    ) {
+        let (key, parent) = at.split_last().expect("a tree under a key");
+        let value = vec![value; 24];
+        let appended = match self {
+            Self::Mmr => (db.mmr_tree_append(parent, key, value, transaction, version))
+                .unwrap()
+                .map(drop),
+            Self::Bulk => (db.bulk_append(parent, key, value, transaction, version))
+                .unwrap()
+                .map(drop),
+            Self::Dense => (db.dense_tree_insert(parent, key, value, transaction, version))
+                .unwrap()
+                .map(drop),
+        };
+        appended.expect("an append");
+    }
+}
+
+/// Makes an item under `key` of the tree at `at`, by a batch.
+fn keyed_child<'db, E: Engine>(
+    db: &'db GroveDb<E>,
+    at: &[&[u8]],
+    key: &[u8],
+    transaction: In<'db, '_, E>,
+    version: &GroveVersion,
+) {
+    use grovedb::batch::QualifiedGroveDbOp;
+
+    let element = grovedb::Element::new_item(b"a keyed child".to_vec());
+    let at = at.iter().map(|segment| segment.to_vec()).collect();
+    let op = QualifiedGroveDbOp::insert_or_replace_op(at, key.to_vec(), element);
+    (db.apply_batch(vec![op], None, transaction, version))
+        .unwrap()
+        .expect("a keyed child");
+}
+
+/// Moves the tree under `from` of the root to `to`, by a batch.
+fn move_tree<'db, E: Engine>(
+    db: &'db GroveDb<E>,
+    from: &[u8],
+    to: &[u8],
+    transaction: In<'db, '_, E>,
+    version: &GroveVersion,
+) {
+    use grovedb::batch::QualifiedGroveDbOp;
+
+    let op = QualifiedGroveDbOp::move_op(Vec::new(), from.to_vec(), to.to_vec());
+    (db.apply_batch(vec![op], None, transaction, version))
+        .unwrap()
+        .expect("a move");
+}
+
+/// A database on RocksDB that `fill` wrote, and a database that `fill`
+/// wrote on today's engine, opened on the writer that keeps nothing:
+/// what `fill` wrote is in the writer's pages.
+fn rocksdb_and_unkept(scratch: &Path, fill: impl Fn(&dyn Filled)) -> (Rocks, Grove) {
+    let (rocks, unkept) = (scratch.join("rocksdb"), scratch.join("unkept"));
+    let rocks = Rocks::open_with_engine(&rocks).expect("a new database");
+    fill(&rocks);
+    {
+        let engine = LigninEngine::open_with(&unkept, &Options::default()).expect("a new database");
+        fill(&Grove::from_engine(engine));
+    }
+    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
+    (rocks, GroveDb::from_engine(unkept.expect("the database")))
+}
+
+/// What a database is filled through, on either engine: a tree made
+/// under a key of the tree at a path, an item put there, and a value
+/// appended to a tree that keeps flat records.
+trait Filled {
+    fn tree(&self, at: &[&[u8]], key: &[u8], tree: grovedb::Element, version: &GroveVersion);
+    fn item(&self, at: &[&[u8]], key: &[u8], version: &GroveVersion);
+    fn appended(&self, kind: FlatKind, at: &[&[u8]], value: u8, version: &GroveVersion);
+}
+
+impl<E: Engine> Filled for GroveDb<E> {
+    fn tree(&self, at: &[&[u8]], key: &[u8], tree: grovedb::Element, version: &GroveVersion) {
+        (self.insert(at, key, tree, None, None, version))
+            .unwrap()
+            .expect("a tree");
+    }
+
+    fn item(&self, at: &[&[u8]], key: &[u8], version: &GroveVersion) {
+        let item = grovedb::Element::new_item(vec![8; 18]);
+        (self.insert(at, key, item, None, None, version))
+            .unwrap()
+            .expect("an item");
+    }
+
+    fn appended(&self, kind: FlatKind, at: &[&[u8]], value: u8, version: &GroveVersion) {
+        kind.append(self, at, value, None, version);
+    }
+}
+
+/// Under each kind of tree that keeps flat records, the writer's node
+/// cursor and its cursor of the records show what RocksDB's cursor
+/// shows, and each is in its own order every way: from the first key on
+/// and from the last back, and by a seek ahead and a seek back to every
+/// key, to the key before it and to the key after it, each with the
+/// step that follows. With the records in the pages, with values
+/// appended over them, with a keyed child beside the records, inside a
+/// transaction that appended a value and made a second child, beside
+/// that transaction and after its commit, and with a keyed child under
+/// the key of a record, so that a node stands where a flat record
+/// stood. The grove version is one that takes such a child.
+#[test]
+fn the_cursors_under_flat_records_seek_and_step_every_way_as_on_rocksdb() {
+    let version = &grovedb_version::version::GROVE_VERSIONS[0];
+    let nowhere: &[&[u8]] = &[];
+    let scratch = tempfile::tempdir().expect("a directory");
+    let (rocks, unkept) = rocksdb_and_unkept(scratch.path(), |db| {
+        for kind in FlatKind::ALL {
+            db.tree(nowhere, kind.key(), kind.empty(), version);
+            for value in 1..=3 {
+                db.appended(kind, &[kind.key()], value, version);
+            }
+        }
+    });
+    for kind in FlatKind::ALL {
+        let in_tree: &[&[u8]] = &[kind.key()];
+        let mut children: Vec<Vec<u8>> = Vec::new();
+        let alike = |rocks_in: In<'_, '_, RocksDbEngine>,
+                     unkept_in: In<'_, '_>,
+                     children: &[Vec<u8>],
+                     stage: &str| {
+            let stage = format!("{kind:?}, {stage}");
+            as_on_rocksdb(
+                (&rocks, rocks_in),
+                (&unkept, unkept_in),
+                in_tree,
+                children,
+                &stage,
+            )
+        };
+        let [_, in_the_pages] = alike(None, None, &children, "the records in the pages");
+        assert!(!in_the_pages.is_empty(), "{kind:?}: records in the pages");
+        for value in 4..=5 {
+            kind.append(&rocks, in_tree, value, None, version);
+            kind.append(&unkept, in_tree, value, None, version);
+        }
+        let [nodes, records] = alike(None, None, &children, "values appended over the pages");
+        assert_ne!(
+            records, in_the_pages,
+            "{kind:?}: the appends change the records"
+        );
+        assert_eq!(nodes, records, "{kind:?}: no node yet");
+        keyed_child(&rocks, in_tree, b"child", None, version);
+        keyed_child(&unkept, in_tree, b"child", None, version);
+        children.push(b"child".to_vec());
+        let [with_a_child, flat] = alike(None, None, &children, "a keyed child beside the records");
+        assert_eq!(
+            with_a_child.len(),
+            nodes.len() + 1,
+            "{kind:?}: the child is a node"
+        );
+        assert_eq!(flat, records, "{kind:?}: the records beside the child");
+        // Its own writes in a transaction, and a reader beside it.
+        let (rocks_in, unkept_in) = (rocks.start_transaction(), unkept.start_transaction());
+        kind.append(&rocks, in_tree, 6, Some(&rocks_in), version);
+        kind.append(&unkept, in_tree, 6, Some(&unkept_in), version);
+        keyed_child(&rocks, in_tree, b"late", Some(&rocks_in), version);
+        keyed_child(&unkept, in_tree, b"late", Some(&unkept_in), version);
+        let both = [b"child".to_vec(), b"late".to_vec()];
+        let stage = "inside a transaction that appended and made a child";
+        let [inside, inside_flat] = alike(Some(&rocks_in), Some(&unkept_in), &both, stage);
+        assert!(
+            inside.contains(&b"late".to_vec()),
+            "{kind:?}: its own child"
+        );
+        assert_ne!(inside_flat, flat, "{kind:?}: its own append");
+        let [beside, _] = alike(None, None, &children, "beside the transaction");
+        assert_eq!(beside, with_a_child, "{kind:?}: nothing of it is committed");
+        (rocks.commit_transaction(rocks_in).unwrap()).expect("a commit");
+        (unkept.commit_transaction(unkept_in).unwrap()).expect("a commit");
+        children.push(b"late".to_vec());
+        let [after, records] = alike(None, None, &children, "after the commit");
+        assert_eq!(
+            after, inside,
+            "{kind:?}: the commit is what the transaction read"
+        );
+        // A node where a flat record stood.
+        let under = records.first().expect("a record").clone();
+        keyed_child(&rocks, in_tree, &under, None, version);
+        keyed_child(&unkept, in_tree, &under, None, version);
+        children.push(under.clone());
+        let stage = "a keyed child under the key of a record";
+        let [nodes, records] = alike(None, None, &children, stage);
+        assert!(
+            nodes.contains(&under),
+            "{kind:?}: the child's node under the record's key"
+        );
+        assert!(
+            !records.contains(&under),
+            "{kind:?}: no flat record under the child's key"
+        );
+    }
+}
+
+/// A tree that holds a tree of flat records is moved, and with it the
+/// tree of flat records, whose records the pages hold under the prefix
+/// of its first path. Both of the writer's cursors at the new path show
+/// what RocksDB's cursor shows, each in its own order every way: after
+/// a move that is committed, after a value appended there, inside a
+/// transaction that moves the tree again and appends, and after its
+/// commit. On the grove versions that take a move.
+#[test]
+fn the_cursors_under_flat_records_follow_a_moved_tree_as_on_rocksdb() {
+    let nowhere: &[&[u8]] = &[];
+    let takes_moves =
+        |version: &GroveVersion| version.grovedb_versions.apply_batch.move_element >= 1;
+    let mut ran = 0;
+    for version in grovedb_version::version::GROVE_VERSIONS.iter() {
+        if !takes_moves(version) {
+            continue;
+        }
+        let scratch = tempfile::tempdir().expect("a directory");
+        let (rocks, unkept) = rocksdb_and_unkept(scratch.path(), |db| {
+            db.tree(nowhere, b"first", grovedb::Element::empty_tree(), version);
+            for kind in FlatKind::ALL {
+                db.tree(&[b"first"], kind.key(), kind.empty(), version);
+                for value in 1..=3 {
+                    db.appended(kind, &[b"first", kind.key()], value, version);
+                }
+            }
+        });
+        let alike = |kind: FlatKind,
+                     under: &[u8],
+                     rocks_in: In<'_, '_, RocksDbEngine>,
+                     unkept_in: In<'_, '_>,
+                     stage: &str| {
+            let at: &[&[u8]] = &[under, kind.key()];
+            let stage = format!("{kind:?}, {stage}");
+            let [_, records] =
+                as_on_rocksdb((&rocks, rocks_in), (&unkept, unkept_in), at, &[], &stage);
+            records
+        };
+        let mut in_the_pages = Vec::new();
+        for kind in FlatKind::ALL {
+            let records = alike(kind, b"first", None, None, "in the pages");
+            assert!(!records.is_empty(), "{kind:?}: records in the pages");
+            in_the_pages.push(records);
+        }
+        move_tree(&rocks, b"first", b"second", None, version);
+        move_tree(&unkept, b"first", b"second", None, version);
+        for (kind, in_the_pages) in FlatKind::ALL.into_iter().zip(&in_the_pages) {
+            let records = alike(kind, b"second", None, None, "after a move");
+            assert_eq!(
+                &records, in_the_pages,
+                "{kind:?}: the records went with the move"
+            );
+            let second: &[&[u8]] = &[b"second", kind.key()];
+            kind.append(&rocks, second, 4, None, version);
+            kind.append(&unkept, second, 4, None, version);
+            let appended = alike(
+                kind,
+                b"second",
+                None,
+                None,
+                "a value appended after the move",
+            );
+            assert_ne!(
+                &appended, in_the_pages,
+                "{kind:?}: the append changes the records"
+            );
+        }
+        let (rocks_in, unkept_in) = (rocks.start_transaction(), unkept.start_transaction());
+        move_tree(&rocks, b"second", b"third", Some(&rocks_in), version);
+        move_tree(&unkept, b"second", b"third", Some(&unkept_in), version);
+        let mut inside = Vec::new();
+        for kind in FlatKind::ALL {
+            let third: &[&[u8]] = &[b"third", kind.key()];
+            kind.append(&rocks, third, 5, Some(&rocks_in), version);
+            kind.append(&unkept, third, 5, Some(&unkept_in), version);
+            let stage = "inside a transaction that moved the tree again";
+            let records = alike(kind, b"third", Some(&rocks_in), Some(&unkept_in), stage);
+            assert!(!records.is_empty(), "{kind:?}: records at the third path");
+            inside.push(records);
+        }
+        (rocks.commit_transaction(rocks_in).unwrap()).expect("a commit");
+        (unkept.commit_transaction(unkept_in).unwrap()).expect("a commit");
+        for (kind, inside) in FlatKind::ALL.into_iter().zip(&inside) {
+            let records = alike(kind, b"third", None, None, "after the second move's commit");
+            assert_eq!(
+                &records, inside,
+                "{kind:?}: the commit is what the transaction read"
+            );
+        }
+        ran += 1;
+    }
+    assert!(ran >= 2, "the grove versions that take a move: {ran}");
+}
+
+/// A database on RocksDB, one on today's engine and one on the writer
+/// that keeps nothing, each with what `fill` wrote. The writer's was
+/// written on today's engine: it is in the writer's pages.
+fn on_three_engines(scratch: &Path, fill: impl Fn(&dyn Filled)) -> (Rocks, Grove, Grove) {
+    let (rocks, unkept) = rocksdb_and_unkept(scratch, &fill);
+    let kept = LigninEngine::open_with(scratch.join("kept"), &Options::default());
+    let kept = Grove::from_engine(kept.expect("a new database"));
+    fill(&kept);
+    (rocks, kept, unkept)
+}
+
+/// How a transaction takes its writes back to a mark.
+#[derive(Debug, Clone, Copy)]
+enum Rewind {
+    Savepoint,
+    UndoScope,
+}
+
+impl Rewind {
+    fn mark<E: Engine>(self, db: &GroveDb<E>, transaction: &grovedb::Transaction<'_, E>) {
+        let marked = match self {
+            Self::Savepoint => db.engine().set_savepoint(transaction),
+            Self::UndoScope => db.engine().begin_undo_scope(transaction),
+        };
+        marked.expect("a mark");
+    }
+
+    fn back<E: Engine>(self, db: &GroveDb<E>, transaction: &grovedb::Transaction<'_, E>) {
+        let rewound = match self {
+            Self::Savepoint => db.engine().rollback_to_savepoint(transaction),
+            Self::UndoScope => db.engine().rollback_undo_scope(transaction),
+        };
+        rewound.expect("a rewind");
+    }
+}
+
+/// Whether a call was taken, and whether its error is the conflict of
+/// the seam.
+type Answered = (bool, bool);
+
+/// What a mover is answered that a commit beside it met and that takes
+/// its writes back to a mark: the clear of a tree that its move does not
+/// name, the same clear after the rewind, and the commit. The mark is
+/// set before the move, or after the move and before the commit beside.
+/// Between the rewind and the second clear the mover reads the item of
+/// that tree: the rewind took the first clear back where it was taken.
+fn a_met_mover_rewinds<E: Engine>(
+    db: &GroveDb<E>,
+    rewind: Rewind,
+    marked_before_the_move: bool,
+    version: &GroveVersion,
+) -> [Answered; 3] {
+    use grovedb::batch::QualifiedGroveDbOp;
+
+    let answered = |answer: Result<(), grovedb::Error>| {
+        let conflict = (answer.as_ref()).is_err_and(grovedb::Error::is_commit_conflict);
+        (answer.is_ok(), conflict)
+    };
+    let mover = db.start_transaction();
+    if marked_before_the_move {
+        rewind.mark(db, &mover);
+    }
+    let moved = QualifiedGroveDbOp::move_op(vec![b"met".to_vec()], b"t".to_vec(), b"u".to_vec());
+    (db.apply_batch(vec![moved], None, Some(&mover), version))
+        .unwrap()
+        .expect("the move");
+    if !marked_before_the_move {
+        rewind.mark(db, &mover);
+    }
+    let late = grovedb::Element::new_item(vec![9; 18]);
+    let tree: &[&[u8]] = &[b"met", b"t"];
+    (db.insert(tree, b"late", late, None, None, version))
+        .unwrap()
+        .expect("a commit beside the mover");
+    let beside: &[&[u8]] = &[b"met", b"d"];
+    let clear = || {
+        let cleared = db.clear_subtree(beside, None, Some(&mover), version);
+        answered(cleared.map(|cleared| assert!(cleared, "the tree holds no tree")))
+    };
+    let met = clear();
+    rewind.back(db, &mover);
+    let back = db.get(beside, b"x", Some(&mover), version).unwrap();
+    assert!(
+        back.is_ok(),
+        "the item of the tree after the rewind: {back:?}"
+    );
+    let rewound = clear();
+    let commit = answered(db.commit_transaction(mover).unwrap());
+    [met, rewound, commit]
+}
+
+/// What a database holds of the trees of the met mover: its root hash,
+/// and whether the moved tree's item is read under its first key, the
+/// item of the commit beside under that key, the tree's item under the
+/// key of the move, the item of the tree that the mover cleared, and
+/// that tree itself.
+fn held_of_a_met_mover<E: Engine>(
+    db: &GroveDb<E>,
+    version: &GroveVersion,
+) -> ([u8; 32], [bool; 5]) {
+    let read = |at: &[&[u8]], key: &[u8]| db.get(at, key, None, version).unwrap().is_ok();
+    let root = db.root_hash(None, version).unwrap().expect("a root hash");
+    let read = [
+        read(&[b"met", b"t"], b"x"),
+        read(&[b"met", b"t"], b"late"),
+        read(&[b"met", b"u"], b"x"),
+        read(&[b"met", b"d"], b"x"),
+        read(&[b"met"], b"d"),
+    ];
+    (root, read)
+}
+
+/// A mover that a commit beside it met clears a tree that its move does
+/// not name, takes its writes back to a mark, clears the tree again and
+/// commits: on RocksDB, on today's engine and on the writer that keeps
+/// nothing. RocksDB and today's engine take the first clear, which
+/// removes the tree's nodes by their keys. The writer is stated a clear,
+/// and refuses it as a conflict while its transaction holds a move and a
+/// commit has met a write of it (`transactions.md`, MV7). That answer is
+/// what the writer gives differently from today's engine, for as long
+/// as its transaction holds the met move: once a rewind has taken the
+/// move back, the two answer alike and hold the same.
+///
+/// With the mark before the move, the rewind takes the move back, and
+/// the clear where it was taken. On today's engine and on the writer no
+/// commit has met what the transaction holds then: both take the second
+/// clear and the commit, with the tree cleared and the other tree as
+/// the commit beside left it. With the mark after the move the move
+/// stays met: the writer refuses the second clear as it did the first,
+/// the commit is a conflict on every engine, and each holds nothing of
+/// the mover.
+///
+/// The mark is a savepoint and an undo scope, on the grove versions
+/// that take a move. RocksDB answers as today's engine does but for the
+/// commit after an undo scope that was opened before the move: it writes
+/// back what a scope found and keeps the keys among the writes of its
+/// transaction, so that commit is a conflict where today's engine takes
+/// it (`transactions.md` 14.5, D15).
+#[test]
+fn a_met_movers_clear_is_answered_alike_once_a_rewind_took_the_move_back() {
+    const TAKEN: Answered = (true, false);
+    const CONFLICT: Answered = (false, true);
+    let nowhere: &[&[u8]] = &[];
+    let takes_moves =
+        |version: &GroveVersion| version.grovedb_versions.apply_batch.move_element >= 1;
+    let mut ran = 0;
+    for version in grovedb_version::version::GROVE_VERSIONS.iter() {
+        if !takes_moves(version) {
+            continue;
+        }
+        for rewind in [Rewind::Savepoint, Rewind::UndoScope] {
+            for marked_before_the_move in [true, false] {
+                let case = format!(
+                    "grove version {}, {rewind:?}, marked before the move: {marked_before_the_move}",
+                    version.protocol_version
+                );
+                let scratch = tempfile::tempdir().expect("a directory");
+                let (rocks, kept, unkept) = on_three_engines(scratch.path(), |db| {
+                    db.tree(nowhere, b"met", grovedb::Element::empty_tree(), version);
+                    for tree in [b"t", b"d"] {
+                        db.tree(&[b"met"], tree, grovedb::Element::empty_tree(), version);
+                        db.item(&[b"met", tree], b"x", version);
+                    }
+                });
+                let on_rocksdb =
+                    a_met_mover_rewinds(&rocks, rewind, marked_before_the_move, version);
+                let on_todays_engine =
+                    a_met_mover_rewinds(&kept, rewind, marked_before_the_move, version);
+                let on_the_writer =
+                    a_met_mover_rewinds(&unkept, rewind, marked_before_the_move, version);
+                let after = match marked_before_the_move {
+                    true => TAKEN,
+                    false => CONFLICT,
+                };
+                let after_on_rocksdb = match (rewind, marked_before_the_move) {
+                    (Rewind::UndoScope, true) => CONFLICT,
+                    _ => after,
+                };
+                assert_eq!(
+                    on_rocksdb,
+                    [TAKEN, TAKEN, after_on_rocksdb],
+                    "RocksDB, {case}"
+                );
+                assert_eq!(
+                    on_todays_engine,
+                    [TAKEN, TAKEN, after],
+                    "today's engine, {case}"
+                );
+                assert_eq!(
+                    on_the_writer,
+                    [CONFLICT, after, after],
+                    "the writer, {case}"
+                );
+                let held = held_of_a_met_mover(&kept, version);
+                assert_eq!(
+                    held.1,
+                    [true, true, false, after == CONFLICT, true],
+                    "what today's engine holds, {case}"
+                );
+                assert_eq!(
+                    held_of_a_met_mover(&unkept, version),
+                    held,
+                    "what the writer holds, {case}"
+                );
+                let on_rocksdb = held_of_a_met_mover(&rocks, version);
+                assert_eq!(
+                    on_rocksdb.1,
+                    [true, true, false, after_on_rocksdb == CONFLICT, true],
+                    "what RocksDB holds, {case}"
+                );
+                assert_eq!(
+                    on_rocksdb.0 == held.0,
+                    after_on_rocksdb == after,
+                    "the root hash on RocksDB and on today's engine, {case}"
+                );
+                ran += 1;
+            }
+        }
+    }
+    assert!(
+        ran >= 8,
+        "the cases on the grove versions that take a move: {ran}"
+    );
 }

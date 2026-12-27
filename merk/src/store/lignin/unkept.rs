@@ -161,6 +161,7 @@ fn record_of(key: &[u8], node: &StoredParts) -> Result<Record, String> {
         brought: Brought::default(),
         hosts: Hosts::Cell,
         changed: Default::default(),
+        other_length: false,
     })
 }
 
@@ -329,6 +330,15 @@ impl<'s> LigninUnkept<'s> {
     /// that reads and writes through the scope.
     pub fn txn(&self) -> &Txn<'s> {
         &self.txn
+    }
+
+    /// Whether a reader of rows has the node under `key` of the Merk
+    /// under `subtree` from the layer and not from a page
+    /// (`lignindb::writer::Txn::listed`), as the transaction reads now.
+    #[cfg(test)]
+    pub(super) fn lists(&self, subtree: &Prefix, key: &[u8]) -> Result<bool, Error> {
+        let (pages, of) = (Under(&self.base), Subtree::new(*subtree));
+        self.txn.listed(&pages, &self.txn.pin(), of, key)
     }
 
     /// The view of a write scope of the transaction, opened for it:

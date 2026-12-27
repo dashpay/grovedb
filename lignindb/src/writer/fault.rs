@@ -98,6 +98,20 @@ pub(super) enum Fault {
     /// The committed read of a key shows what the transaction wrote
     /// under it.
     CommittedReadShowsItsWrites,
+    /// A put that keeps a node's value and changes the length of Merk's
+    /// record of it is not noted under its key.
+    LengthUnnoted,
+    /// A put over a record that says its length is not its page's does
+    /// not say so of its own: a put is noted for its length only where
+    /// it changes the length itself.
+    LengthOfThisWriteAlone,
+    /// A put that says what its node hosts and leaves out a Merk which
+    /// hangs under the node does not name that Merk.
+    LeftOutUnnamed,
+    /// The check of the hosts at a commit and the rule of the unsaid
+    /// mark pass over every Merk, as they pass over one at a place that
+    /// the element of its host has not.
+    PlaceUnasked,
     /// A change set of a batch whose stamp stands is applied as its
     /// handle read whatever the subtrees of the batch did under its
     /// prefix: into a Merk that the batch made again, cleared or
@@ -182,7 +196,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 26] = [
+    pub(super) const ALL: [Self; 28] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -209,6 +223,8 @@ impl Fault {
         Self::CursorReadsTheNewestView,
         Self::BesideAsksThePagesAlone,
         Self::CommittedReadShowsItsWrites,
+        Self::LengthUnnoted,
+        Self::LengthOfThisWriteAlone,
     ];
 
     /// Every fault that takes out a rule of what stands under a prefix:
