@@ -1308,6 +1308,41 @@ impl State {
         })
     }
 
+    /// A hole is a write of zeros over what the file has of the range:
+    /// until a sync a crash keeps it, loses it or keeps a part of it, as
+    /// it does with any write. A fault that fails it leaves a part of the
+    /// range as zeros, and it needs no space.
+    pub(super) fn punch_hole(&mut self, handle: u64, offset: u64, len: u64) -> io::Result<()> {
+        let (file, access, paths) = self.handle(handle);
+        self.run_on(file, OpKind::Write, paths, (offset, len), |state, op| {
+            if access != Access::Write {
+                return Err(refuse(
+                    ErrorKind::InvalidInput,
+                    &op.path,
+                    "was not opened with OpenMode::Write, which punch_hole needs",
+                ));
+            }
+            let held = state.files[&file].content.len() as u64;
+            let end = offset.saturating_add(len).min(held);
+            if end <= offset {
+                return Ok(());
+            }
+            let zeros = vec![0; (end - offset) as usize];
+            let Some(mut injection) = state.fault(op, false) else {
+                state.write(handle, offset, &zeros, op);
+                return Ok(());
+            };
+            let sector = state.config.sector_size;
+            let mut written = 0;
+            for part in crash::failed_write(&mut injection.rng, offset, end - offset, sector) {
+                let within = (part.start - offset) as usize..(part.end - offset) as usize;
+                state.write(handle, part.start, &zeros[within], op);
+                written += part.end - part.start;
+            }
+            Err(op.failure_with(injection.fault, Effect::Wrote(written)))
+        })
+    }
+
     pub(super) fn append(&mut self, handle: u64, buf: &[u8]) -> io::Result<u64> {
         let (file, access, paths) = self.handle(handle);
         let extent = (0, buf.len() as u64);

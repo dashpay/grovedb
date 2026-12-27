@@ -29,7 +29,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, OnceLock,
     },
 };
@@ -78,8 +78,19 @@ pub struct Options {
     /// [`Store::cut_log`] does otherwise.
     pub log_file_bytes: u64,
     /// How many writes of the images of a write-back are in flight at
-    /// once, at most. With 1 they are made one behind the other, in the
-    /// order of their places.
+    /// once, at most. With 1, the default, they are made one behind the
+    /// other, in the order of their places, by the thread that makes the
+    /// write-back.
+    ///
+    /// The default is 1 because more bought nothing where it was
+    /// measured: on a disk, over six rounds, a write-back with 4 in
+    /// flight was not shorter by more than the rounds differ, and the
+    /// process took 1.08 to 1.35 times the processor time, all of the
+    /// difference kernel time of the threads that write. The writes of
+    /// that sitting were buffered, so only the sync waited, which is one
+    /// call whatever is in flight. Not measured is a disk on which the
+    /// writes themselves wait; there a higher count can pay, and the
+    /// setting is for that.
     pub writes_in_flight: usize,
     /// The rules the store keeps: all of them, but in a test that takes
     /// one out.
@@ -92,7 +103,7 @@ impl Default for Options {
             pool_bytes: 256 << 20,
             file_places: Place::MAX_INDEX,
             log_file_bytes: 1 << 20,
-            writes_in_flight: 4,
+            writes_in_flight: 1,
             rules: Rules::ALL,
         }
     }
@@ -132,6 +143,9 @@ pub struct StoreStats {
     /// Turns of the log to another file in this session: those that a
     /// commit made and those that a cut made.
     pub log_turns: u64,
+    /// Places that were given back to the file system as holes in this
+    /// session.
+    pub holes: u64,
     /// What the pool counted.
     pub pool: PoolStats,
 }
@@ -168,6 +182,10 @@ pub(super) struct Core {
     /// Commits that found the log in need of a turn and no file ready.
     pub(super) no_file_ready: AtomicU64,
     brought_in_kinds: [AtomicU64; PageKind::ALL.len()],
+    /// Places that were made holes.
+    pub(super) holes: AtomicU64,
+    /// The file layer has answered that it makes no holes.
+    pub(super) no_holes: AtomicBool,
     /// One maker of a page file at a time.
     making: Mutex<()>,
     _lock: Box<dyn VfsLock>,
@@ -207,6 +225,14 @@ impl Core {
             _ => Err(Error::Damaged {
                 what: "a place names a page file that the store does not write",
             }),
+        }
+    }
+
+    /// The page file `file` of the store's own, where the store has it.
+    pub(super) fn own_there(&self, file: u8) -> Option<&Own> {
+        match self.files[usize::from(file)].get() {
+            Some(FileSlot::Own(own)) => Some(own),
+            _ => None,
         }
     }
 
@@ -591,6 +617,8 @@ impl Store {
             brought_in: AtomicU64::new(0),
             no_file_ready: AtomicU64::new(0),
             brought_in_kinds: std::array::from_fn(|_| AtomicU64::new(0)),
+            holes: AtomicU64::new(0),
+            no_holes: AtomicBool::new(false),
             making: Mutex::new(()),
             _lock: lock,
         });
@@ -707,6 +735,7 @@ impl Store {
             recovered.space,
             recovered.table,
             recovered.adoptions,
+            recovered.pins,
         ))
         .map_err(|_| Error::Damaged {
             what: "a commit of the log adopts a page at a place that is not free",
@@ -798,6 +827,7 @@ impl Store {
             brought_in_kinds: std::array::from_fn(|kind| kinds[kind].load(Ordering::Relaxed)),
             no_file_ready: self.core.no_file_ready.load(Ordering::Relaxed),
             log_turns: self.log().turns(),
+            holes: self.core.holes.load(Ordering::Relaxed),
             pool: self.core.pool.stats(),
         }
     }
@@ -842,8 +872,25 @@ impl Store {
                     what: "the base lies at other places than it was opened at",
                 });
             }
-            let space = space_of(&table, &lies, &owners, self.core.options.file_places)?;
-            check_free_map(&space, &manifest.base.free_map, &extents, &*self.core)?;
+            // What the pins of the base hold is not free in its map. A
+            // pin of the base that was released since cannot be read any
+            // more: the map is then held only to leave nothing free that
+            // is named.
+            let standing = self.state().ledger.standing();
+            let of_base: Vec<_> = (standing.iter())
+                .filter(|(id, ..)| manifest.pins.iter().any(|pin| pin.id == *id))
+                .map(|(_, pinned, lay)| (&**pinned, lay))
+                .collect();
+            let exact = of_base.len() == manifest.pins.len();
+            let limit = self.core.options.file_places;
+            let space = space_of(&table, &lies, &of_base, &owners, limit)?;
+            check_free_map(
+                &space,
+                &manifest.base.free_map,
+                &extents,
+                &*self.core,
+                exact,
+            )?;
         }
         for page in view.numbers() {
             view.page(page)?;

@@ -70,8 +70,9 @@
 //!   sync or a read that is refused leaves the doubt for the next call;
 //!   a manifest that does not read, or is neither of the two, is damage
 //!   and ends the session.
-//! - **W12. Several writes of a write-back are in flight at once,** at
-//!   most [`Options::writes_in_flight`](super::Options) of them. Each is
+//! - **W12. Several writes of a write-back can be in flight at once,** at
+//!   most [`Options::writes_in_flight`](super::Options) of them, which is
+//!   one where the options do not say. Each is
 //!   of images that lie one behind the other in a page file, no two are
 //!   of one place, and the page files they go to are there before the
 //!   first begins. The first write that is refused is the answer of the
@@ -133,10 +134,64 @@
 //!   whoever replaces the manifest or records a write-back, which is
 //!   taken only by trying, and whose holder alone takes the journal's
 //!   lock.
+//! - **P1. A pin holds one state of the table whole until it is
+//!   released, also across a crash** ([`Store::pin_epoch`]). No place
+//!   that the state names is written, punched or free while the pin
+//!   stands. Its table is written as pages of the pin's own, which share
+//!   nothing with a base or another pin, so that a release frees all of
+//!   them.
+//! - **P2. The pages of a pin's table are durable before its record is
+//!   appended, and the pin stands once the record is durable.** What
+//!   goes wrong before the record is appended leaves no pin and the
+//!   places as they were. A sync of the record that is refused leaves it
+//!   to the next open whether the pin stands ([`Error::Unsettled`]).
+//! - **P3. A pin takes back, by name, the places that its state names and
+//!   that a record has freed:** its record lists them, and they are taken
+//!   from then on.
+//! - **P4. A write-back frees no place that the table of a pin names:**
+//!   its record leaves the place out, and the release of the pin settles
+//!   it.
+//! - **P5. A release frees only what the pin alone held:** the pages of
+//!   its table, and each place of its state that neither the records nor
+//!   the table of another pin name ([`Store::release_pin`]).
+//! - **P6. What a release frees is free only once the record of the
+//!   release is durable.** What goes wrong before the record is appended
+//!   leaves the pin standing. A sync of the record that is refused
+//!   leaves it to the next open whether the pin stands
+//!   ([`Error::Unsettled`]).
+//! - **P7. Whoever reads the pages of a pin holds a state like any
+//!   other** ([`Store::pinned_pages`]): the places stay as they are for
+//!   that reader also behind the release, until it lets go.
+//! - **H1. A hole is made of a place only while the place is free, and
+//!   the place is given to nobody while the punch works on it**
+//!   ([`Store::give_back`]). So to punch is to use: a place is punched
+//!   exactly where it may be written (S9).
+//! - **H2. A hole is a free place like any other.** Nothing is made
+//!   durable for it and nothing durable knows of it: what a crash leaves
+//!   of a punch is a free place that holds what it held, zeros, or a part
+//!   of each. An open knows of no hole.
+//! - **H3. A file layer that makes no holes is asked once,** and nothing
+//!   is changed.
+//! - **CK1. The store of a checkpoint stands on a pin of the store it is
+//!   made of, and its manifest names the pin** ([`Store::checkpoint`];
+//!   `make`, MK7). It is made of a state that the records cover whole,
+//!   by the session that made the pin. An error of the call does not
+//!   say that there is no checkpoint: from the rename of its manifest on
+//!   the directory may be a store, and the call made again answers
+//!   [`Error::Exists`] where it is one. Any other error of that call says
+//!   no more than the first.
+//! - **CK2. A page file that a store inherited is read and nothing
+//!   else.** Its type has no call that writes, truncates or punches; no
+//!   place of it is given out, and none is made a hole.
+//! - **CK3. A file keeps its number in every store that inherits it, and
+//!   a store's own page files have the numbers that are left.** Where
+//!   all 63 are taken, the place that is asked for is refused by name
+//!   ([`Error::NoPlace`]) and nothing is written.
 
 use std::{
     cell::Cell,
     collections::BTreeSet,
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
@@ -147,24 +202,25 @@ use lignin_format::{
     v2::{
         file::FileKind,
         log::FIRST_ITEM_OFFSET,
-        manifest::{Base, FileState, LiveFile, Manifest, Position},
-        Counter, Image, PageKind, PageNumber, Place, PAGE_SIZE,
+        manifest::{Base, FileState, LiveFile, Manifest, ManifestPin, Position},
+        Counter, Epoch, Image, PageKind, PageNumber, Place, PAGE_SIZE,
     },
     CommitVersion, FileId,
 };
 use lignin_io::SyncItem;
 
 use super::{
-    base::extents_of,
+    base::{extents_of, Lies},
     error::{Error, Refusal},
     files::{install_manifest, io, read_manifest, Install, JOURNAL_DIR, LOG_DIR, PAGES_DIR},
     image::held,
-    journal::{NotRecorded, Recorded},
+    journal::{Entry, NotRecorded, PinRecorded, Recorded},
     ledger::SessionId,
     log::{group_facts, LogFile, NotAppended},
-    pool::Frame,
+    make::{Making, StandsOn},
+    pool::{Frame, Pin},
     rules::Rule,
-    seam::{Load, Places, WriteBack},
+    seam::{Load, Pages, Places, WriteBack},
     store::{Doubt, Follows, NewBase, State, Store, View},
     table::filler,
 };
@@ -1044,7 +1100,11 @@ impl Store {
                 .filter(|file| file.kind() == FileKind::Pages)
                 .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
                 .collect();
-            let extents = extents_of(&table, &lies, &owners, self.core.file_places())?;
+            let standing = state.ledger.standing();
+            let pins: Vec<_> = (standing.iter())
+                .map(|(_, table, lies)| (&**table, lies))
+                .collect();
+            let extents = extents_of(&table, &lies, &pins, &owners, self.core.file_places())?;
             let mut live = logs.to_vec();
             for file in (state.manifest.files.iter()).filter(|file| file.kind() == FileKind::Pages)
             {
@@ -1080,6 +1140,14 @@ impl Store {
                     free_map: lies.free_map.clone(),
                     moved: table.moved_nodes().to_vec(),
                 },
+                // The pins that stand where the journal goes on.
+                pins: (standing.iter())
+                    .map(|(id, pinned, lay)| ManifestPin {
+                        id: *id,
+                        epoch: pinned.epoch(),
+                        directory: lay.directory.clone(),
+                    })
+                    .collect(),
                 files: live,
                 ..state.manifest.clone()
             };
@@ -1111,6 +1179,417 @@ impl Store {
             None => Ok(()),
             Some(error) => Err(error),
         }
+    }
+}
+
+/// A pin: a state of the table that the store keeps whole across a crash
+/// until the pin is released.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochPin {
+    /// The pin's id, which no other pin of the store ever has.
+    pub id: u64,
+    /// The epoch of the state it holds.
+    pub epoch: Epoch,
+    /// The places of the directory pages of that state's table.
+    pub directory: Vec<Place>,
+}
+
+/// What a call of [`Store::give_back`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GivenBack {
+    /// The places that it made holes: those that a call of the file
+    /// layer was made for.
+    pub places: u64,
+    /// The calls of the file layer that made them: one for the places
+    /// that follow one another in a file.
+    pub calls: u64,
+    /// The free places that a hole can still be made of.
+    pub left: u64,
+    /// Whether the file layer makes holes. Once it has answered that it
+    /// makes none, it is not asked again in this session.
+    pub holes: bool,
+}
+
+impl Store {
+    /// Gives free places back to the file system: up to `most` places of
+    /// the store's own files that are free, were given out once and are
+    /// no holes yet are punched out of their files. The lowest are taken
+    /// first. A place that was given out may have been written, and the
+    /// store does not know whether it was: such a place is punched
+    /// whether or not its file reaches it. What is counted as punched is
+    /// what a call of the file layer was made for. A place of a file that
+    /// was never made needs no hole: the account has it as one from here
+    /// on, so that it is not asked for again, and no call is made for it
+    /// and no number here counts it.
+    ///
+    /// A place is punched exactly where it may be written (S9): it is
+    /// free, so nothing that a crash keeps names it, no held state of
+    /// the table does, and it is given to nobody; and for as long as the
+    /// call works on it, it is given to nobody else. So a crash at any
+    /// moment of the call leaves what it would leave without the call.
+    /// Nothing is synced. A place that was punched is free like any
+    /// other, and is punched again only once it was given out and freed
+    /// again; an open knows of no hole, so the first calls behind it
+    /// punch what was punched before.
+    ///
+    /// Where the file layer answers that it makes no holes, or the file
+    /// system keeps none, nothing is changed, `holes` says so, and the
+    /// file layer is not asked again. Any other failure of a punch is
+    /// answered as it is: the places that were not punched are free as
+    /// they were.
+    pub fn give_back(&self, most: usize) -> Result<GivenBack, Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::NotReady {
+                why: "the manifest is being replaced, or a write-back is under way",
+            });
+        };
+        self.settle(true)?;
+        if self.core.no_holes.load(Ordering::Relaxed) {
+            return Ok(GivenBack {
+                left: self.state().ledger.unpunched()?,
+                ..GivenBack::default()
+            });
+        }
+        let (reserved, others) = self.state().ledger.reserve_holes(most)?;
+        let mut given = GivenBack {
+            holes: true,
+            ..GivenBack::default()
+        };
+        // The places that follow one another in a file are one call.
+        let mut failed = None;
+        let mut made = 0;
+        let mut at = 0;
+        while at < reserved.len() && failed.is_none() {
+            let first = reserved[at];
+            let mut count = 1;
+            while (reserved.get(at + count as usize)).is_some_and(|next| {
+                next.file() == first.file() && next.index() == first.index() + count
+            }) {
+                count += 1;
+            }
+            // A file that the store does not have was never written: its
+            // places need no hole, and no call is made for them.
+            let punched = match self.core.own_there(first.file()) {
+                Some(file) => file.punch(first, count).map(|()| true),
+                None => Ok(false),
+            };
+            match punched {
+                Ok(called) => {
+                    made += count as usize;
+                    given.calls += u64::from(called);
+                    given.places += u64::from(called) * u64::from(count);
+                }
+                Err(error) => failed = Some(error),
+            }
+            at += count as usize;
+        }
+        // The planted defect: places that are held for another.
+        for place in &others {
+            if let Some(file) = self.core.own_there(place.file()) {
+                let _ = file.punch(*place, 1);
+                self.core.pool.forget(*place);
+            }
+        }
+        let left = {
+            let mut state = self.state();
+            state.ledger.holes_made(&reserved, made)?;
+            state.ledger.unpunched()?
+        };
+        given.left = left;
+        self.core.holes.fetch_add(given.places, Ordering::Relaxed);
+        match failed {
+            None => Ok(given),
+            Some(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                self.core.no_holes.store(true, Ordering::Relaxed);
+                given.holes = false;
+                Ok(given)
+            }
+            Some(error) => Err(io("making holes of free places")(error)),
+        }
+    }
+}
+
+/// The pages of the state that a pin holds, to read.
+///
+/// Whoever holds this reads the images that the state names, whatever is
+/// written afterwards, also once the pin is released (O3). Of what the
+/// state stood for, a pin keeps the epoch alone across an open, so
+/// nothing else of it is shown here.
+#[derive(Clone, Debug)]
+pub struct PinnedPages {
+    view: View,
+}
+
+impl PinnedPages {
+    /// The epoch of the state.
+    pub fn epoch(&self) -> Epoch {
+        self.view.epoch()
+    }
+
+    /// The page numbers that the state has, ascending.
+    pub fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {
+        self.view.numbers()
+    }
+
+    /// The place that the state names for `page`.
+    pub fn place(&self, page: PageNumber) -> Option<Place> {
+        self.view.table().place(page)
+    }
+
+    /// The image of `page` as the state has it.
+    pub fn page(&self, page: PageNumber) -> Result<Pin<'_>, Error> {
+        self.view.page(page)
+    }
+}
+
+impl Store {
+    /// Appends `entry` to the journal and makes it durable, which is left
+    /// out with `durable` false, a planted defect. With an error, `true`
+    /// says that the record is not in the journal and never will be, and
+    /// `false` that the session has ended over it.
+    fn record_entry(&self, entry: &Entry, durable: bool) -> Result<(), (Error, bool)> {
+        let bytes = entry.encode().map_err(|error| (error, true))?;
+        match self.journal().record_with(&bytes, durable) {
+            Ok(()) => Ok(()),
+            Err(NotRecorded::Failed(error)) => {
+                Err((io("appending a record to the journal")(error), true))
+            }
+            Err(NotRecorded::NeedsFile) => Err((
+                Error::NotReady {
+                    why: "the journal needs another file, which the next base begins",
+                },
+                true,
+            )),
+            Err(NotRecorded::Unsettled(error)) => {
+                self.end("whether a record of the journal is in force is not known");
+                Err((Error::Unsettled { error }, false))
+            }
+            Err(NotRecorded::Ended(why)) => {
+                self.end(why);
+                Err((Error::Ended { why }, false))
+            }
+        }
+    }
+
+    /// Makes a pin of the state that `view` reads: until the pin is
+    /// released, no place that the state names is written, punched or
+    /// free, also after a crash.
+    ///
+    /// The table of the state is written as pages of the pin's own, in
+    /// places that are taken from their layout on, and the page files
+    /// are made durable; then the record of the pin is appended to the
+    /// journal and made durable. The pin stands once this has answered.
+    ///
+    /// What goes wrong before the record is appended leaves no pin, now
+    /// or after a crash, and the places of its table are free again;
+    /// where a sync of a page file failed, the session has ended as
+    /// well. Where the sync of the record is refused, the answer is
+    /// [`Error::Unsettled`]: the record is in the journal, and a crash
+    /// keeps it or loses it. The session has ended with the places as
+    /// they are, and the next open says whether the pin stands
+    /// ([`Self::epoch_pins`]).
+    pub fn pin_epoch(&self, view: &View) -> Result<EpochPin, Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::NotReady {
+                why: "the manifest is being replaced, or a write-back is under way",
+            });
+        };
+        self.settle(true)?;
+        let table = Arc::clone(view.table());
+        let plan = self.state().ledger.lay_out_pin(&table)?;
+        let not_made = |store: &Self, error: Error| {
+            let _ = store.state().ledger.pin_not_made(&plan);
+            error
+        };
+        let rules = self.options().rules;
+        let mut files = BTreeSet::new();
+        for page in &plan.pages {
+            self.core.pool.forget(page.place);
+            let written = (self.core.own(page.place.file())).and_then(|file| {
+                (file.write(page.place, &page.image)).map_err(io("writing the table of a pin"))
+            });
+            if let Err(error) = written {
+                return Err(not_made(self, error));
+            }
+            files.insert(page.place.file());
+        }
+        if let Err(error) = self.name_page_files(&files, true) {
+            return Err(not_made(self, error));
+        }
+        for file in (files.iter()).filter(|_| rules.holds(Rule::PinPagesFirst)) {
+            let synced = self.core.own(*file).and_then(|file| {
+                file.sync().map_err(|error| {
+                    self.end("a sync of a page file failed");
+                    io("syncing a page file")(error)
+                })
+            });
+            if let Err(error) = synced {
+                return Err(not_made(self, error));
+            }
+        }
+        // The record. Once it is durable the pin stands.
+        let pin = EpochPin {
+            id: self.journal().next_pin(),
+            epoch: table.epoch(),
+            directory: plan.lies.directory.clone(),
+        };
+        let entry = Entry::PinMade(PinRecorded {
+            id: pin.id,
+            epoch: pin.epoch,
+            directory: pin.directory.clone(),
+            taken_back: plan.taken_back.clone(),
+        });
+        match self.record_entry(&entry, true) {
+            Ok(()) => {}
+            Err((error, true)) => return Err(not_made(self, error)),
+            // Whether the pin stands is not known: its places stay as
+            // they are, and the session takes no write any more.
+            Err((error, false)) => return Err(error),
+        }
+        self.state().ledger.pin_made(pin.id, table, &plan)?;
+        Ok(pin)
+    }
+
+    /// Releases the pin `id`: the record of the release is appended to
+    /// the journal and made durable, and only then is what the pin alone
+    /// held free. What goes wrong before the record is appended leaves
+    /// the pin standing. Where the sync of the record is refused, the
+    /// answer is [`Error::Unsettled`]: the record is in the journal, and
+    /// a crash keeps it or loses it. The session has ended with what the
+    /// pin held as it was, and the next open says whether the pin stands.
+    pub fn release_pin(&self, id: u64) -> Result<(), Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::NotReady {
+                why: "the manifest is being replaced, or a write-back is under way",
+            });
+        };
+        self.settle(true)?;
+        let freed = self.state().ledger.release_plan(id)?;
+        let entry = Entry::PinReleased {
+            id,
+            freed: freed.clone(),
+        };
+        // Without the rule the defect: the record is appended and not
+        // made durable, and the places are free all the same.
+        let durable = self.options().rules.holds(Rule::ReleaseDurable);
+        (self.record_entry(&entry, durable)).map_err(|(error, _)| error)?;
+        self.state().ledger.pin_released(id, &freed)
+    }
+
+    /// Makes the store of a checkpoint in `dir`, which holds nothing or
+    /// is not there: a store of the state that `view` reads, which stands
+    /// on `pin`, the pin of that state. It is answered open.
+    ///
+    /// Every page file of this store is linked into it under its number
+    /// (`Vfs::hard_link`) and is inherited there: the checkpoint reads
+    /// it and never writes, truncates or punches it, and what it writes
+    /// goes to page files of its own, which have the numbers that are
+    /// left. The table of the pin is the table of its base, and its
+    /// manifest names the pin, so that it is told from a store of copied
+    /// files. It is made as a store is (MK7): until its manifest is
+    /// durable the directory is no store.
+    ///
+    /// The state has to be one that the records cover whole: the view
+    /// that a hand-over answered or that an open found, with no page
+    /// that a commit above the covered one adopted. The checkpoint is at
+    /// the commit that the state covers; the groups of the commits above
+    /// it are the log's, and are no part of it. The pin has to be the
+    /// one that this session made of that state: of what a state stands
+    /// for, a pin keeps the epoch alone across an open.
+    ///
+    /// The pin is this store's to keep: while the checkpoint is there,
+    /// this store neither writes nor punches a place that the state
+    /// names. Whoever releases the pin says that the checkpoint is gone.
+    ///
+    /// An error does not say that there is no checkpoint. What goes
+    /// wrong before the manifest of the checkpoint is given its name
+    /// leaves a directory that is no store, which a making clears. From
+    /// there on `dir` may be a store whatever is answered: the rename of
+    /// the manifest or the sync of its name was refused, or the open of
+    /// the store that was made failed. So the pin is not released behind
+    /// an error before `dir` is known to hold no store, or was removed.
+    /// The call made again asks: where the store is there it answers
+    /// [`Error::Exists`], and an open then reads it. Where it is not, it
+    /// makes the checkpoint, and can fail as any making can: with the
+    /// file layer's error, or with a refusal of the directory, which is
+    /// [`Error::Locked`] while another holds its lock and
+    /// [`Error::NotAMaking`] where it holds what no making wrote. Such
+    /// an answer says no more of the directory than the first, and the
+    /// pin stays.
+    pub fn checkpoint(&self, view: &View, pin: &EpochPin, dir: &Path) -> Result<Store, Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let (table, lies, owners) = {
+            let state = self.state();
+            let standing = state.ledger.standing();
+            let Some((_, table, lies)) = standing.into_iter().find(|(id, ..)| *id == pin.id) else {
+                return Err(Error::NoPin { id: pin.id });
+            };
+            if !Arc::ptr_eq(&table, view.table()) {
+                return Err(Error::NotReady {
+                    why: "the pin is not one that this session made of the state the view reads",
+                });
+            }
+            if !state.ledger.covered_whole(&table) {
+                return Err(Error::NotReady {
+                    why: "a commit above the covered one adopted a page of the state: a \
+                          write-back has to cover it first",
+                });
+            }
+            let owners: Vec<(u8, bool)> = (state.manifest.files.iter())
+                .filter(|file| file.kind() == FileKind::Pages)
+                .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
+                .collect();
+            (table, lies, owners)
+        };
+        // Of each file, what the state and the pages of its table need:
+        // that much is durable.
+        let own = Lies {
+            free_map: Vec::new(),
+            ..lies
+        };
+        let extents = extents_of(&table, &own, &[], &owners, self.core.file_places())?;
+        let files: Vec<(u8, u64)> = (extents.iter())
+            .map(|(file, extent)| (*file, (u64::from(*extent) + 1) * PAGE_SIZE as u64))
+            .collect();
+        let making = Making::begin(Arc::clone(&self.core.vfs), dir, self.options())?;
+        making.finish_on(&StandsOn {
+            from: &self.core.dir,
+            pin: pin.id,
+            table: &table,
+            directory: &own.directory,
+            files: &files,
+        })
+    }
+
+    /// The pages of the state that the pin `id` holds.
+    pub fn pinned_pages(&self, id: u64) -> Result<PinnedPages, Error> {
+        let table = self.state().ledger.pin_table(id);
+        let table = table.ok_or(Error::NoPin { id })?;
+        Ok(PinnedPages {
+            view: self.view_of(table),
+        })
+    }
+
+    /// The pins that stand, by their ids.
+    pub fn epoch_pins(&self) -> Vec<EpochPin> {
+        (self.state().ledger.standing().into_iter())
+            .map(|(id, table, lies)| EpochPin {
+                id,
+                epoch: table.epoch(),
+                directory: lies.directory,
+            })
+            .collect()
     }
 }
 

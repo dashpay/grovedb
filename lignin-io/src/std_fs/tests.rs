@@ -32,6 +32,49 @@ fn system(errno: rustix::io::Errno) -> io::Error {
     io::Error::from_raw_os_error(errno.raw_os_error())
 }
 
+/// On Linux a hole gives back the blocks that lie whole in it, where the
+/// file system of the test directory has holes.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn a_hole_frees_the_blocks_that_lie_whole_in_it() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (vfs, root, _dir) = setup();
+    let path = root.join("file");
+    let file = vfs.open(&path, OpenMode::Write(Create::New)).unwrap();
+    file.write_at(&vec![0xA5; 1 << 20], 0).unwrap();
+    file.sync_all().unwrap();
+    let before = std::fs::metadata(&path).unwrap().blocks();
+    match file.punch_hole(1 << 18, 1 << 19) {
+        Ok(()) => {
+            file.sync_all().unwrap();
+            let after = std::fs::metadata(&path).unwrap();
+            eprintln!(
+                "a hole of 512 KiB in a file of 1 MiB: {before} blocks of 512 bytes before, {} \
+                 after",
+                after.blocks()
+            );
+            // The hole is 1,024 such blocks.
+            assert!(
+                after.blocks() + 1_000 <= before,
+                "{before} {}",
+                after.blocks()
+            );
+            assert_eq!(after.len(), 1 << 20);
+            let mut read = vec![0xFF; 1 << 20];
+            file.read_exact_at(&mut read, 0).unwrap();
+            let hole = (1 << 18)..(1 << 18) + (1 << 19);
+            assert!(read[hole.clone()].iter().all(|byte| *byte == 0));
+            assert!(read[..hole.start].iter().all(|byte| *byte == 0xA5));
+            assert!(read[hole.end..].iter().all(|byte| *byte == 0xA5));
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            eprintln!("the file system of the test directory has no holes");
+        }
+    }
+}
+
 #[test]
 fn a_directory_with_entries_has_the_contracts_kind_whichever_error_the_system_has() {
     use rustix::io::Errno;

@@ -46,6 +46,7 @@ macro_rules! conformance_tests {
             create_if_missing_keeps_an_existing_file,
             write_at_round_trips_and_overwrites,
             write_at_past_the_end_leaves_zeros,
+            a_hole_reads_as_zeros_and_the_file_keeps_its_length,
             read_at_stops_at_the_end_of_the_file,
             #[cfg_attr(
                 $host_files_under_miri,
@@ -273,6 +274,58 @@ pub(crate) fn write_at_past_the_end_leaves_zeros(vfs: &dyn Vfs, root: &Path) {
     assert_eq!(&content[..4], b"head");
     assert!(content[4..5_000].iter().all(|&byte| byte == 0));
     assert_eq!(&content[5_000..], b"tail");
+}
+
+pub(crate) fn a_hole_reads_as_zeros_and_the_file_keeps_its_length(vfs: &dyn Vfs, root: &Path) {
+    const LEN: u64 = 40_000;
+    let path = root.join("file");
+    let mut content = bytes(LEN as usize, 9);
+    write_new(vfs, &path, &content);
+
+    // A handle that does not write makes no hole.
+    let append = open(vfs, &path, OpenMode::Append(Create::Never));
+    assert_fails(append.punch_hole(4_096, 4_096), ErrorKind::InvalidInput);
+    drop(append);
+    let read = open(vfs, &path, OpenMode::Read);
+    assert_fails(read.punch_hole(4_096, 4_096), ErrorKind::InvalidInput);
+    assert_eq!(read_all(&*read), content);
+
+    // Whole blocks, a range that begins and ends inside a block, one that
+    // crosses the end of the file, one behind it, and one of no bytes.
+    let file = open(vfs, &path, OpenMode::Write(Create::Never));
+    let mut holes = 0;
+    for (offset, len) in [
+        (8_192, 16_384),
+        (100, 5_000),
+        (36_000, 10_000),
+        (50_000, 4_096),
+        (1_000, 0),
+    ] {
+        match file.punch_hole(offset, len) {
+            Ok(()) => {
+                holes += u32::from(len > 0);
+                let end = (offset + len).min(LEN);
+                if offset < end {
+                    content[offset as usize..end as usize].fill(0);
+                }
+            }
+            // A file layer or a file system that has no holes says so, and
+            // changes nothing.
+            Err(error) => assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}"),
+        }
+        assert_eq!(file.len().unwrap(), LEN);
+        assert_eq!(read_all(&*file), content);
+        assert_eq!(read_all(&*read), content);
+    }
+    // It has holes or it has none.
+    assert!(holes == 4 || holes == 0, "{holes}");
+
+    // What is written into a hole is there, and a sync keeps the rest.
+    let patch = bytes(3_000, 2);
+    file.write_at(&patch, 9_000).unwrap();
+    content[9_000..12_000].copy_from_slice(&patch);
+    file.sync_data().unwrap();
+    assert_eq!(read_path(vfs, &path), content);
 }
 
 pub(crate) fn read_at_stops_at_the_end_of_the_file(vfs: &dyn Vfs, root: &Path) {

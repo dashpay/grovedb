@@ -198,6 +198,13 @@ impl Own {
         self.read.file.write_at(images, offset(place))
     }
 
+    /// Makes holes of the `count` places from `place` on: they read as
+    /// zeros from then on, and the file keeps its length.
+    pub(crate) fn punch(&self, place: Place, count: u32) -> io::Result<()> {
+        debug_assert_eq!(place.file(), self.read.number);
+        (self.read.file).punch_hole(offset(place), u64::from(count) * PAGE)
+    }
+
     /// Makes what was written durable, through the handle that wrote it.
     pub(crate) fn sync(&self) -> io::Result<()> {
         self.read.file.sync_data()

@@ -22,6 +22,9 @@ use lignin_io::{
 
 mod flight;
 mod held;
+mod holes;
+mod inherit;
+mod pins;
 
 use flight::{Flight, Meeting};
 use held::{Gate, Holding};
@@ -3097,6 +3100,17 @@ fn a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for() {
     ]);
     assert_eq!(reads(&store, &expected(&pages)), Ok(()));
     assert_eq!(made_since(&vfs), 0);
+    // A pin: the page file that the pages of its table lie in, and the
+    // journal. Its release: the journal. Holes: none.
+    let pin = store.pin_epoch(&store.view()).expect("a pin");
+    assert_eq!(made_since(&vfs), 2);
+    let (made, _) = write_back(&store, MADE_AT + 4, &[4], 0, &[], 2).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    assert_eq!(made_since(&vfs), 2);
+    store.release_pin(pin.id).expect("a release");
+    assert_eq!(made_since(&vfs), 1);
+    assert!(store.give_back(usize::MAX).expect("holes").places > 0);
+    assert_eq!(made_since(&vfs), 0);
 }
 
 #[test]
@@ -3203,6 +3217,118 @@ fn a_commit_that_comes_while_the_log_is_rolled_is_taken_and_none_is_lost() {
     drop(store);
     let store = open(&sim, turning()).expect("the store");
     assert_eq!(store.versions().0, version(last));
+}
+
+#[test]
+fn a_cut_that_one_commit_meets_in_each_round_ends_with_a_file_ready_and_a_turn_due() {
+    let (sim, store, gate) = made_holding_with(71, turning());
+    let mut last = MADE_AT + 1;
+    store.commit(&group(last, &[]), None).expect("a commit");
+    // A file is full at its first group. In each round that turns the
+    // log, one commit comes behind the turn and before the manifest that
+    // names the next file is durable: it fills the file that the log
+    // turned to and finds none to turn to. So every round ends with a
+    // file ready and a turn due, and the cut ends its four rounds so.
+    let mut met = 0;
+    let (cut, held) = at_each_sync(
+        &gate,
+        || store.cut_log(),
+        |_| {
+            let turned = !store.log().is_due();
+            if turned {
+                last += 1;
+                (store.commit(&group(last, &[]), None)).expect("a commit");
+                met += 1;
+            }
+        },
+    );
+    // It says `Ok`: the log takes groups and has a file to turn to. The
+    // first round had no file to turn to and made one; the other three
+    // turned.
+    cut.expect("a cut");
+    assert_eq!(met, 3, "{held} syncs");
+    {
+        let log = store.log();
+        assert!(log.has_ready() && log.is_due() && !log.needs_turn());
+    }
+    let counted = store.stats();
+    assert_eq!((counted.log_turns, counted.no_file_ready), (3, 0));
+    // The next commit turns the log itself, behind its group.
+    last += 1;
+    (store.commit(&group(last, &[]), None)).expect("a commit");
+    assert_eq!(store.stats().log_turns, 4);
+    assert_eq!(store.versions().0, version(last));
+    // An open finds every commit.
+    store.sync_log().expect("a sync");
+    drop(store);
+    let store = open(&sim, turning()).expect("the store");
+    assert_eq!(store.versions().0, version(last));
+}
+
+#[test]
+fn a_cut_whose_turn_is_refused_in_each_round_says_that_the_log_has_to_turn_first() {
+    let vfs = sim(78);
+    let store = made(&vfs, in_order());
+    let last = MADE_AT + 1;
+    store.commit(&group(last, &[]), None).expect("a commit");
+    store.sync_log().expect("a sync");
+    // The append of a group is refused and leaves nothing: the file
+    // takes no group any more, and no file is ready to turn to.
+    let refused = || {
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false)
+    };
+    vfs.add_rule(refused());
+    assert!(matches!(
+        store.commit(&group(last + 1, &[]), None),
+        Err(Error::CommitFailed { .. })
+    ));
+    assert!(store.log().needs_turn() && !store.log().has_ready());
+
+    // The first round of a cut makes the file to turn to. Each round
+    // behind it turns to the file that the round before made, by one
+    // append, and makes the next. The file layer takes the header of
+    // each file and refuses the append of the turn, in the fourth round
+    // as in the two before.
+    let first = log_files(&vfs).last().expect("a file of the log") + 1;
+    let file = |number: u32| {
+        let id = lignin_format::FileId::new(number).expect("an id");
+        dir().join(LOG_DIR).join(numbered_name(id, "log"))
+    };
+    for number in first..first + 3 {
+        vfs.add_rule(refused().at(file(number)).skip(1));
+    }
+    // The cut ends its four rounds with the log still to be turned, and
+    // says so: nothing is lost, and the session goes on.
+    assert_eq!(not_ready(store.cut_log()), super::NOT_TURNED);
+    {
+        let log = store.log();
+        assert!(log.needs_turn() && log.has_ready());
+    }
+    let counted = store.stats();
+    assert_eq!((counted.log_turns, counted.no_file_ready), (0, 0));
+    assert_eq!(store.ended(), None);
+    assert_eq!(store.versions().0, version(last));
+    // Each file whose turn was refused is named no more and is gone, and
+    // the file that the fourth round made is there to turn to.
+    assert_eq!(log_files(&vfs).last(), Some(&(first + 3)));
+    for number in first..first + 3 {
+        assert!(vfs.open(&file(number), OpenMode::Read).is_err(), "{number}");
+    }
+
+    // The commit that was refused is made again: it turns the log itself,
+    // by one append, and is taken. An open finds it, in every state that
+    // a crash leaves.
+    (store.commit(&group(last + 1, &[]), None)).expect("a commit");
+    assert_eq!(store.stats().log_turns, 1);
+    store.sync_log().expect("a sync");
+    for after in crash_states(&vfs) {
+        let store = open(&after, in_order()).expect("the store");
+        assert_eq!(store.versions().0, version(last + 1));
+    }
+    store.cut_log().expect("a cut");
 }
 
 #[test]

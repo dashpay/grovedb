@@ -667,6 +667,10 @@ impl VfsFile for SimFile {
         self.shared.state().write_at(self.handle, buf, offset)
     }
 
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.shared.state().punch_hole(self.handle, offset, len)
+    }
+
     fn append(&self, buf: &[u8]) -> io::Result<u64> {
         self.shared.state().append(self.handle, buf)
     }

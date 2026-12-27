@@ -16,8 +16,9 @@ shows each rule. The bytes are in [`v2-format.md`](v2-format.md),
 The code is `lignin_store::v2`. It stands beside today's store, and
 nothing uses it but its tests, the test kit and the benchmarks. It knows
 no tree, no key and no hash: a page is an image that its maker sealed.
-Held epochs across a crash (pins), files that a checkpoint shares, and
-the punching of holes are not in it yet.
+It holds a state of the table across a crash (a pin), makes the store of
+a checkpoint, which shares its page files, and gives free places back to
+the file system as holes.
 
 ## 1. Terms
 
@@ -33,6 +34,15 @@ the punching of holes are not in it yet.
   commit **adopts**: its group names each with its place.
 - **Base.** The epoch that the manifest names, as pages: the table, its
   directory and the free map.
+- **Pin.** A hold on one state of the table that a crash keeps: the
+  places that the state names are neither written nor free until the pin
+  is **released**. A pin of the pool (S8) is another thing: the hold of a
+  reader on one image in memory.
+- **Hole.** A free place that was punched out of its file: it reads as
+  zeros and takes no room on the device.
+- **Checkpoint.** A store in another directory that **stands on** a pin
+  of this one: it is the state of that pin, and the page files of this
+  store are its **inherited** files, which it reads and never writes.
 - **Session.** One open store, from its open to its end.
 - **Ended.** A session that takes no commit, no load and no write-back
   any more and says why. Reads go on. The store is opened again.
@@ -51,7 +61,11 @@ the punching of holes are not in it yet.
 | `Store::write_back`, `WriteSession::carry_out`, `Made::hand_over` | Numbers and places for a write-back; the write-back as one call, in the order of W7; its publication. |
 | `Store::base` | Writes the table as its last record left it, with its free map, and replaces the manifest. |
 | `Store::cut_log` | Cuts the log: turns it where a turn is due, makes the file that it turns to next where none is ready, and names no file of it that a durable record covers. `Ok` says that the log takes groups and has a file to turn to. A call that finds a file ready, no turn due, no file covered and no replacement of the manifest in doubt makes no call of the file layer. Whoever makes the write-backs calls it behind each, and so does a caller whose commit was answered `Error::NoFileReady`. |
-| `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), and what the pool counted. |
+| `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered; its release; the pins that stand. |
+| `Store::pinned_pages`, `PinnedPages` | The pages of the state that a pin holds, to read: the numbers, the place of each and its image. |
+| `Store::give_back`, `GivenBack` | Makes holes of free places, the lowest first and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
+| `Store::checkpoint` | Makes, in another directory, the store of a checkpoint that stands on a pin of this store, and answers it open. An error does not say that there is none: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). |
+| `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), the places it made holes (`holes`), and what the pool counted. |
 | `Store::verify` | The store's check of itself: the base is read again and its free map held to what its table and its own pages leave free, and every page of the newest state is read at its place and held to its number. |
 
 ## 3. The rules, with their code and their tests
@@ -92,6 +106,7 @@ exists only once the record is durable.
 | MK3 | The manifest is the last thing a making makes durable. | `store`: `a_manifest_that_is_not_the_last_thing_made_durable_is_found_by_a_crash`; the campaign: `manifest-last` |
 | MK4 | A making clears only what a making left, and refuses everything else with nothing changed. | `store`: `a_making_makes_again_what_a_making_left_that_did_not_end`, `a_making_refuses_a_store_and_changes_nothing`, `a_store_whose_manifest_was_taken_away_is_not_made_again`, `a_making_refuses_a_directory_that_holds_what_no_making_wrote`, `a_crash_at_any_moment_of_the_clearing_leaves_what_a_making_makes_again`; `files`: `a_directory_holds_nothing_a_store_what_a_making_left_or_something_else`, `what_no_making_writes_is_named` |
 | MK5 | Once the manifest is durable it counts, and the open removes the marker. | `store`: `an_open_removes_the_marker_that_a_crash_left_beside_the_manifest` |
+| MK7 | The store of a checkpoint is made by the same steps, with links in place of pages, and its manifest is the last thing made durable. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_no_store_there_or_the_whole_one` |
 | MK6 | A making locks the directory before it makes or clears anything else, and looks again under the lock. | `store`: `a_directory_that_is_filled_between_the_look_and_the_lock_is_refused`, `a_lock_file_that_goes_between_the_look_and_the_lock_is_not_made_again`, `a_lock_that_is_not_the_lock_of_what_the_directory_lists_is_refused`, `what_has_the_name_of_the_manifest_or_of_the_lock_file_and_is_no_file_is_refused`; `files`: `the_lock_of_a_store_is_held_once`, `a_lock_file_that_was_listed_and_went_is_not_made_again`, `what_has_the_name_of_the_lock_file_and_is_no_file_is_not_locked` |
 
 ### 3.3 The open and the reads (`store`, `pool`, `base`)
@@ -148,6 +163,9 @@ to its Merk and to what names it is the walk of the maker
 | RC4 | An adoption is nothing new only where number and place both agree with the table; the same number at another place, or the same place under another number, is damage. | `an_adoption_is_nothing_new_only_where_number_and_place_agree_with_the_table`; `write`: `a_commit_that_adopts_what_the_table_has_otherwise_is_damage` |
 | RC5 | An open changes nothing before all of this has read; what a session left that no manifest names is removed then. | `write`: `a_log_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_cut`, `a_page_file_that_no_manifest_names_is_removed_by_the_open_and_made_again`; the campaign: a store that is refused has the fingerprint it had |
 
+| RC6 | The pins that stand are those of the base and those made behind it, less those released, and only their tables are read. A place that a write-back left and did not free is one that a pin holds. | `write`: `a_pin_keeps_its_state_through_write_backs_an_open_and_a_base_until_its_release`, `a_crash_at_any_moment_of_a_pin_and_its_release_leaves_the_pin_whole_or_none`; the campaign: `pinned-kept` |
+| RC7 | The record of a pin is held to its lists as far as the open can read what was durable then: a pin that stands takes back what its table names and nothing else named, and a release frees no place that the table names. A release also frees each place that a write-back behind the base left for its pin (RC6). Its list is held to nothing else, since the table of its pin is not read any more: a place more that nothing names, or one less that the pin held from before the base, is not found. No account rests on the list: the account that an open makes is of the table and of the pins that stand. | `write`: `a_pin_of_an_older_state_takes_back_what_a_record_freed_since`, `a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash`, `an_open_takes_its_account_from_the_tables_and_not_from_the_list_of_a_release`; the campaign: `taken-back`, `release-alone` |
+
 The store begins a file of the journal with each base, so the position
 of a base is always the first record of a file of its own, and no store
 that this code wrote has a record before its position. The format allows
@@ -168,13 +186,50 @@ that finds it.
 | W7 | A write-back is made in one order: the log durable up to its commit, the images written, their page files durable and named, the record appended, the journal durable. | `a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it`, `a_write_back_covers_no_commit_that_has_not_happened_and_one_at_a_time_waits`, `a_crash_at_any_moment_of_write_backs_leaves_the_state_of_the_records_that_are_durable`; the campaign: `log-first`, `pages-first`, `file-named-first`, `journal-sync` |
 | W8 | A write-back whose images or record could not be written is not made, and is made again. | `a_write_back_that_could_not_be_written_is_not_made_and_is_made_again`, `a_record_whose_append_failed_waits_for_the_file_that_a_base_begins`, `a_write_in_flight_that_is_refused_is_the_answer_and_the_write_back_is_made_again` |
 | W9 | The hand-over publishes the write-back's epoch. | `a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it`; `ledger`: `a_replaced_place_is_free_after_the_hand_over_where_no_state_is_held` |
-| W10 | A base is the table as its last record left it, with a free map made from that table and its own pages; its pages are durable before its manifest; the base before stays whole until then. | `a_base_is_the_table_as_its_last_record_left_it`, `a_base_that_was_not_installed_leaves_the_one_before_in_force`, `a_crash_at_any_moment_of_bases_leaves_the_state_of_the_records_that_are_durable`; `base`: `a_table_page_that_did_not_change_stays_where_it_lies`, `a_place_that_is_held_above_the_last_taken_one_is_no_place_of_the_base`; the campaign: `base-as-recorded`, `clean-free-map`, `base-pages-first`, `base-kept`, `journal-cut` |
-| W11 | The log is cut up to what a durable record covers, and has a file to turn to: a cut goes on, four rounds at most, until the log takes groups and a durable manifest names the file that it turns to next, also where a commit turned the log under it. `Ok` says that it ended so; where commits took each file as fast as it was made, it answers `Error::NotReady` and is made again. | `the_log_is_cut_up_to_what_a_durable_record_covers`, `a_cut_that_a_commit_turns_the_log_under_ends_with_a_file_to_turn_to`, `a_file_of_the_log_that_no_record_covers_is_kept`, `a_crash_at_any_moment_of_cuts_of_the_log_loses_no_commit_that_was_durable`, `a_turn_whose_file_cannot_be_named_is_given_up_and_the_log_takes_groups_as_before`; `log`: `the_log_turns_to_another_file_and_drops_what_is_covered`; the campaign: `log-cut`, `ready-named` |
-| W12 | Several writes of a write-back are in flight at once, four where the options do not say; the first that is refused is the answer, and no run is taken up after it. | `the_writes_of_a_write_back_are_in_flight_together_up_to_the_limit`, `a_write_in_flight_that_is_refused_is_the_answer_and_the_write_back_is_made_again` |
+| W10 | A base is the table as its last record left it, with a free map made from that table and its own pages; its pages are durable before its manifest; the base before stays whole until then. A layout that finds no place takes none. | `a_base_is_the_table_as_its_last_record_left_it`, `a_base_that_was_not_installed_leaves_the_one_before_in_force`, `a_crash_at_any_moment_of_bases_leaves_the_state_of_the_records_that_are_durable`; `base`: `a_table_page_that_did_not_change_stays_where_it_lies`, `a_place_that_is_held_above_the_last_taken_one_is_no_place_of_the_base`, `no_place_is_left_for_a_base_in_a_store_that_is_full`; the campaign: `base-as-recorded`, `clean-free-map`, `base-pages-first`, `base-kept`, `journal-cut` |
+| W11 | The log is cut up to what a durable record covers, and has a file to turn to: a cut goes on, four rounds at most, until the log takes groups and a durable manifest names the file that it turns to next, also where a commit turned the log under it. `Ok` says that it ended so; where commits took each file as fast as it was made, or the log still has to turn behind turns that the file layer refused, it answers `Error::NotReady` and is made again. | `the_log_is_cut_up_to_what_a_durable_record_covers`, `a_cut_that_a_commit_turns_the_log_under_ends_with_a_file_to_turn_to`, `a_cut_that_one_commit_meets_in_each_round_ends_with_a_file_ready_and_a_turn_due`, `a_cut_whose_turn_is_refused_in_each_round_says_that_the_log_has_to_turn_first`, `a_file_of_the_log_that_no_record_covers_is_kept`, `a_crash_at_any_moment_of_cuts_of_the_log_loses_no_commit_that_was_durable`, `a_turn_whose_file_cannot_be_named_is_given_up_and_the_log_takes_groups_as_before`; `log`: `the_log_turns_to_another_file_and_drops_what_is_covered`; the campaign: `log-cut`, `ready-named` |
+| W12 | Several writes of a write-back can be in flight at once, one where the options do not say (section 10); the first that is refused is the answer, and no run is taken up after it. | `the_writes_of_a_write_back_are_in_flight_together_up_to_the_limit`, `a_write_in_flight_that_is_refused_is_the_answer_and_the_write_back_is_made_again` |
 | W13 | A replacement of the manifest that did not end is settled, and ends no session; until then nothing is written that only one of the two manifests would bring back, and every call that replaces the manifest settles it first. | `a_base_that_is_left_in_doubt_is_settled_by_the_next_call_and_ends_no_session`, `a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_appended`, `page_files_whose_naming_is_left_in_doubt_are_named_before_a_load_ends`, `a_call_that_comes_while_a_doubt_is_settled_takes_nothing`, `a_doubt_whose_manifest_cannot_be_read_stays_and_one_that_does_not_read_ends_the_session`, `a_doubt_whose_manifest_is_neither_of_the_two_ends_the_session`, `a_crash_while_a_base_is_in_doubt_or_is_settled_leaves_a_base_that_reads`; `files`: `a_manifest_is_replaced_whole`, `a_replacement_that_fails_says_how_far_it_got`; the campaign: `manifest-sync`, `dir-sync` |
 | W14 | No commit waits for a turn. A commit turns the log itself, by the one append and with a file that is ready: behind its group where that fills the file, and before it where the file takes no group any more. With no file ready, a file that is full goes on taking groups past its size. Where the file takes none any more and no file is ready, the commit is refused by an error of its own, `Error::NoFileReady`, and is counted; it has changed nothing, and it is taken behind the next cut, in the same session. | `a_commit_turns_the_log_itself_where_a_file_is_ready_and_says_so_where_none_is`, `a_full_file_goes_on_taking_groups_while_no_file_is_ready`, `a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn`, `a_commit_that_comes_while_the_log_is_rolled_is_taken_and_none_is_lost`, `a_turn_is_counted_where_the_commit_behind_it_fails`, `a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads` |
 | F1 | The last page number of every directory range of 1,042,441 numbers is the store's own. | `ledger`: `a_table_whose_lower_range_has_no_page_is_given_its_filler_by_the_next_write_back`; `a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it` |
 | F2 | Every directory range below the one with the highest page has a filler, and no other has one. | `a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it`, `a_commit_that_adopts_a_page_beyond_the_border_is_given_its_filler_by_the_write_back_that_covers_it`, `a_crash_while_a_write_back_crosses_a_directory_range_leaves_no_range_without_a_page`, `a_making_whose_pages_lie_beyond_a_border_writes_the_filler_below_them`; `base`: `a_table_with_a_gap_of_a_whole_directory_page_is_not_laid_out` |
+
+### 3.8 Pins (`write`, `ledger`, `recover`)
+
+| Rule | What it says | Tests |
+| --- | --- | --- |
+| P1 | A pin holds one state of the table whole until it is released, also across a crash; its table is written as pages of its own, which share nothing. | `write`: `a_pin_keeps_its_state_through_write_backs_an_open_and_a_base_until_its_release`, `a_crash_at_any_moment_of_a_pin_and_its_release_leaves_the_pin_whole_or_none`, `what_a_held_state_and_a_pin_cost_in_places_and_in_memory`; `ledger`: `no_place_is_both_free_and_named_and_none_is_lost`; the campaign holds every state of a crash to the pins of its moment |
+| P2 | The pages of a pin's table are durable before its record is appended, and the pin stands once the record is durable. What goes wrong before the record is appended leaves no pin and the places as they were; a sync of the record that is refused leaves it to the next open (`Error::Unsettled`). | `write`: `a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash`; `ledger`: `a_pin_that_finds_no_place_for_its_table_leaves_the_places_as_they_were`; the campaign: `pin-pages-first`, and its sessions under faults, where a pin whose record is in doubt stands or does not |
+| P3 | A pin takes back, by name, the places that its state names and that a record has freed. | `write`: `a_pin_of_an_older_state_takes_back_what_a_record_freed_since`; `ledger`: `the_lack_of_each_rule_fails_a_sequence_of_its_own`, `a_ledger_that_does_not_keep_a_rule_is_found_out`; the campaign: `taken-back` |
+| P4 | A write-back frees no place that the table of a pin names. | `ledger`: the same two; `write`: `a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash`; the campaign: `pinned-kept` |
+| P5 | A release frees only what the pin alone held. | `ledger`: the same two; `write`: `a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash`; the campaign: `release-alone` |
+| P6 | What a release frees is free only once the record of the release is durable. What goes wrong before the record is appended leaves the pin standing; a sync of the record that is refused leaves it to the next open (`Error::Unsettled`). | `write`: `a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash`; the campaign: `release-durable` |
+| P7 | Whoever reads the pages of a pin holds a state like any other, also behind the release. | `write`: `whoever_reads_the_pages_of_a_pin_reads_them_behind_its_release_too` |
+
+The models of the design derive the free places from what names a
+place; the store holds them as state. So the account is held over whole
+lives: `no_place_is_both_free_and_named_and_none_is_lost` runs 400
+seeded lives of 80 steps (write-backs, loads, held states, pins of new
+and of held states, releases, punches) beside an account that the test
+keeps by itself, and after every step no place is free and named, none
+is held that nothing names, and what a record says is what was asked
+for. A life that fails is shrunk to the steps that still fail.
+
+### 3.9 Holes (`write`, `ledger`, `space`, `files`)
+
+| Rule | What it says | Tests |
+| --- | --- | --- |
+| H1 | A hole is made of a place only while the place is free, and the place is given to nobody while the punch works on it. | `write`: `free_places_are_given_back_as_holes_once_and_given_out_again`, `a_place_of_a_file_that_was_never_made_is_no_hole_that_a_call_made`, `a_place_that_a_held_state_names_is_no_hole_until_the_state_is_let_go_of`; `ledger`: `no_place_is_both_free_and_named_and_none_is_lost`, `the_lack_of_each_rule_fails_a_sequence_of_its_own`; `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out`; the campaign: `punch-free`, and with a hole made wherever a place is free, `held-tables` and `free-places` |
+| H2 | A hole is a free place like any other: nothing durable knows of it, and a crash at any moment of a punch leaves what it would leave without it. | `write`: `a_crash_at_any_moment_of_holes_leaves_the_state_of_the_records_that_are_durable`, `a_punch_that_fails_leaves_the_places_free_and_the_session_going`; the campaign punches in its sessions and behind a recovery |
+| H3 | A file layer that makes no holes is asked once, and nothing is changed. | `write`: `a_file_layer_that_makes_no_holes_is_asked_once_and_nothing_changes` |
+
+### 3.10 The store of a checkpoint, and inherited files (`write`, `make`, `files`, `space`, `base`)
+
+| Rule | What it says | Tests |
+| --- | --- | --- |
+| CK1 | The store of a checkpoint stands on a pin of the store it is made of, and its manifest names the pin; it is made of a state that the records cover whole, by the session that made the pin. An error of the call does not say that there is no checkpoint: the call made again answers `Error::Exists` where there is one, and can fail as a making does. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_checkpoint_is_made_of_a_state_that_its_pin_holds_and_that_the_records_cover_whole`, `a_checkpoint_whose_making_fails_is_there_or_is_not_as_the_call_made_again_says`, `a_checkpoint_into_a_directory_that_another_has_locked_is_refused_each_time_it_is_asked` |
+| CK2 | A page file that a store inherited is read and nothing else: no place of it is given out, and none is made a hole. | The type: `files::Readable` has no call that writes, truncates or punches, and a store has nothing else of such a file. `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited` (no byte of an inherited file changes through commits, write-backs, holes and a base); `base`: `the_free_map_has_no_page_for_a_file_that_the_store_inherited`; `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out` |
+| CK3 | A file keeps its number in every store that inherits it, and a store's own page files have the numbers that are left; the 64th is refused by name. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited` (a checkpoint of a checkpoint), `the_sixty_fourth_page_file_is_refused_by_name` |
 
 ## 4. What is durable, and the recovery
 
@@ -187,7 +242,8 @@ A write-back is one call, `WriteSession::carry_out`, in this order (W7):
 
 1. The log is synced up to the commit that the write-back covers.
 2. The images are written, sorted by place; those that lie one behind
-   the other are one write, and up to four writes are in flight (W12).
+   the other are one write, and as many writes are in flight as the
+   options say, which is one where they say nothing (W12).
 3. A page file that the store did not have is named by a durable
    manifest, and the page files that were written are synced.
 4. The record is appended to the journal, and the journal is synced.
@@ -240,8 +296,11 @@ file that was ready, and the cut makes another in a round more, with a
 manifest more. A cut makes four rounds at most. Where it answers `Ok`,
 the log takes groups and has a file to turn to. Where commits took each
 file as fast as it was made, it answers `Error::NotReady`, with the log
-taking groups and no file ready, and is made again. The journal is cut
-by the base only.
+taking groups and no file ready, and is made again. It answers so as
+well where the file of the log takes no group any more and the file
+layer refused the turn in each round that turned: a file is ready then
+and the log is still to be turned, which the next commit does, or the
+cut that is made again. The journal is cut by the base only.
 
 Between a turn and the next sync of the log, the file that the log
 turned from can hold groups that are not durable. So a sync of the log
@@ -280,6 +339,44 @@ session
 appends only to files that it made (L2, JL2), and an open that is crashed
 at any moment leaves what the next open takes.
 
+A pin is made in this order (P1, P2): the table of the state is laid
+out as pages of the pin's own, and they are written; the page files they
+lie in are named by a durable manifest and synced; the record of the pin,
+with the places of its directory and the places it takes back, is
+appended to the journal, and the journal is synced. The running store
+has the places of those pages as taken from their layout on; to a crash
+they are free until the record is in the journal, since nothing durable
+names them before. Before the record is appended there is no pin and
+never will be. Once the sync has answered, the pin stands: an open finds
+it in the journal, or in the manifest of a base that was made since, and
+reads its table. Between the two a crash keeps the record or loses it,
+and so it is behind a sync that was refused, which is `Error::Unsettled`
+and ends the session: the open says whether the pin stands, and takes
+its places as it finds them. A release is one record, appended and
+synced, and only then are its places free in the running store (P6); a
+crash between its append and the answer of its sync, and a sync that was
+refused, leave the pin standing or released, as the open finds the
+record. An open reads the table of no pin that a later record released,
+since its pages may hold anything by then: for such a pin it takes the
+lists of the two records as they are (RC6).
+
+A hole needs nothing durable (H2): a place that is punched is free, so
+nothing that a crash keeps names it, and whether the crash keeps the
+punch, loses it or keeps a part of it, the place is free and holds what
+no one reads.
+
+The store of a checkpoint is durable as a store that is made is (MK7):
+its manifest is the last thing given a name. From that rename on the
+directory may be a store, also where the call that made it answers an
+error: the name was not made durable, or the open of the store that was
+made failed. The call made again answers `Error::Exists` where the store
+is there. Where it is not, it makes the checkpoint or fails as a making
+does, with the file layer's error or with `Error::Locked` while another
+holds the lock of the directory, and that answer says no more than the
+first. The pin it stands on is the other store's to keep, in that
+store's journal, and is not released behind an error before the
+directory is known to hold no store, or was removed.
+
 ## 5. When the file layer fails
 
 The answers follow `transactions.md` CM9 and `disk-full-and-backup.md`
@@ -298,6 +395,13 @@ DF4, DF7, DF8 and DF8a.
 | The one append of a turn | none of its own: the commit whose group filled the file has happened all the same, and a cut goes on. A commit that had to turn first is `Error::NoFileReady` | goes on in the file the log has. The file that was ready is ready no more: the next manifest names it no more, an open takes nothing from it, and a cut makes another |
 | A base or a cut of the log, before the manifest is given its name (DF7) | `Error::Io` or `Error::NotReady`: the manifest before is in force, and what was made for the new one is removed | goes on; it is made again |
 | The rename of a new manifest, or the sync of its name (DF8a) | `Error::NotReady`: the replacement is in doubt | goes on; the next commit, load, write-back, base or cut settles it first, and is `Error::NotReady` with nothing taken while it cannot (W13). A manifest that then does not read, or is neither of the two, is damage: the session has ended |
+| A write of the pages of a pin's table, or the append of its record | `Error::Io`: there is no pin, and its places are free again | goes on; behind a failed append the journal takes no record before a base has begun another file |
+| The sync of a pin's page file | `Error::Io`: there is no pin | has ended |
+| The sync of a pin's record, or of the record of a release | `Error::Unsettled`: whether the pin stands is not known | has ended; the open settles it, and the pin's places are as the open finds them |
+| The append of the record of a release | `Error::Io`: the pin stands | goes on, as behind a pin's record |
+| A punch | `Error::Io`: the places that were not punched are free as they were, and so are those that were | goes on; where the file layer answers that it makes no holes, that is no failure: the call says so and the file layer is not asked again |
+| The making of a checkpoint, before its manifest is given its name | the file layer's error: the directory is no store, and a making clears it. A directory that the making refuses by name (`Error::Locked` while another holds its lock, `Error::NotAMaking`) is left as it was | goes on; the pin stands |
+| The rename of a checkpoint's manifest, the sync of its name, or the open of the store that was made | the error as it is. The directory may be a store all the same: the call made again answers `Error::Exists` where it is, and an open reads it. Any other error of that call, `Error::Locked` among them, says no more than the first | goes on; the pin stands, and is not released before the directory is known to hold no store, or was removed |
 | An open | the file layer's error, or `Error::Damaged` and its kin by name | there is none; the next open recovers the same store |
 
 A full device is no case of its own: it is the refusal of the operation
@@ -362,14 +466,20 @@ that are dropped, a load that is under way while a write-back takes its
 places, syncs and cuts of the log, write-backs that write pages again,
 write new ones, give pages up, move nodes, name a top and set, keep or
 give up the root of the flat tree, hand-overs that are made at once or
-after other operations, bases, and views that are held and read back
-later. The file system is frozen at every operation that changed what a
+after other operations, bases, views that are held and read back later,
+pins of the newest state and of states that a view holds, their
+releases, and holes of free places. The file system is frozen at every operation that changed what a
 crash can leave. Every state that the crash plans leave of such an image
 is opened, and the store that the open returns is held to the model: the
 commit it is at and the write-backs in force are among those that the
 moment of the image allows, and it has the pages of exactly that state,
-with their bytes. One state in eight goes on with a commit, a write-back,
-a cut and a base and is opened once more; one in sixteen of the others is
+with their bytes. The pins that stand in it are those that were answered
+as made, less the one whose release was under way, and at most the one
+that was being made beside them; each reads the page numbers of the
+state it was made of, with the bytes of every page. One state in eight
+goes on with a commit, a write-back, holes of every place that is free
+then, a cut and a base and is opened once more, and half of those
+release a pin or make one on the way; one in sixteen of the others is
 given a record of a kind that this version does not write, and has to be
 refused with nothing changed; and a few of each lineage go on as lineages
 of their own, two crashes deep. Two runs in four inject no fault, one
@@ -379,10 +489,17 @@ behind a cut turns the log behind its group, with nothing synced, so
 that a turn can fall between any two groups. A run counts the commits
 that turned the log and the turns that its cuts made.
 
+A campaign's stores have one write of a write-back in flight, the
+store's default, and a run is then one thread and a function of its
+seed. `--writes N` gives them more: threads of the store write the
+images of a write-back, the order in which their writes come to the file
+layer is theirs, and a run is no function of its seed any more. It is
+held to the same rules.
+
 `lignin-crash v2 planted` is the campaign's own acceptance test. It
-plants 25 defects, one at a time, and requires each to be found by a
+plants 31 defects, one at a time, and requires each to be found by a
 violation of a kind the defect makes, in a run whose seed is clean with
-nothing planted: 20 rules of the store that the feature `planted` of
+nothing planted: 26 rules of the store that the feature `planted` of
 `lignin-store` lets a test take out, and five syncs that the file layer
 reports and does not make.
 
@@ -408,6 +525,12 @@ reports and does not make.
 | `before-first` | L7: a sync of the log covers the file that the log turned from | 2.7, 4 | the open refuses a state whose pages cover a commit the log does not have |
 | `closed-once-durable` | L7: a file that the log turned from is named closed only once it is durable to its end | 2.7, 4 | the open refuses a file of the log that is shorter than the manifest says |
 | `start-goes-on` | L8: an open follows a start record only where it goes on | 2.7, 4 | a state has not the pages of commits that the open passed over |
+| `pinned-kept` | P4: a write-back frees no place that the table of a pin names | 4.7 | the store's account of its places refuses the release of the pin |
+| `taken-back` | P3: a pin takes back what its state names and a record freed | 4.7 | the open refuses the record of the pin |
+| `release-alone` | P5: a release frees only what the pin alone held | 4.7 | the store's account refuses the next write-back, or the open refuses the record of the release |
+| `pin-pages-first` | P2: the pages of a pin's table before its record | 4.7 | the open does not read the table of a pin that stands |
+| `release-durable` | P6: what a release frees is free only once its record is durable | 4.7 | a pin stands in a state of a crash that was answered as released |
+| `punch-free` | H1: a hole is made of a place only while it is free | 4.8 | a view that was held, or a page that a commit adopts, reads zeros |
 | `log-sync` | a sync of the log behind its first | W1 | a state is before a commit that was reported durable, or the open refuses a file of the log that was named closed and is shorter than the manifest says |
 | `journal-sync` | a sync of the journal behind its first | JL1 | a state has fewer write-backs than were in force |
 | `pages-sync` | every sync of a page file | W4, W7 | a page file of a recovered state is no file of the store |
@@ -417,16 +540,19 @@ reports and does not make.
 The one rule that is not planted there is RC1's position in the journal
 (section 3.6).
 
-What the campaign does not have yet, because the store does not: pins
-and the release of them, files that a checkpoint shares, and holes.
+What the campaign does not make is the store of a checkpoint. The
+making of one is crashed at every change by `lignin-store`'s own test
+(MK7), and a checkpoint that is opened is a store whose first page files
+are read only: what it then does is what the campaign's stores do.
 
 ## 8. Locks, threads and syncs
 
 The store starts no thread of its own, and none of its calls waits for
 time: a store that nothing calls does nothing. The one exception to "no
-thread" is inside a write-back, which has up to
-`Options::writes_in_flight` threads write its images and joins them
-before it goes on (W12).
+thread" is inside a write-back whose `Options::writes_in_flight` is more
+than 1: it has up to that many threads write its images and joins them
+before it goes on (W12). With 1, the default, the thread that makes the
+write-back writes them itself (section 10).
 
 Neither the lock over what the store knows of itself nor the log's lock
 is held over a sync (W6). The first is held over no call of the file
@@ -438,9 +564,12 @@ waits for the first. That is the one path of every sync of the log: the
 sync that settles an append which was taken back and the syncs of a cut
 take it as well. The one append of a turn of the log is made under the
 log's lock, like the append of a group. Everything that replaces the
-manifest or records a write-back has the other turn, which is only ever
-tried, never waited for: a call that finds it taken answers
-`Error::NotReady`. Its holder keeps it over the syncs it makes, and
+manifest or appends a record to the journal has the other turn, which is
+only ever tried, never waited for: a call that finds it taken answers
+`Error::NotReady`. That is a write-back, a base, a cut of the log, the
+end of a load that has a page file named, a pin and its release; the
+call that makes holes takes it too, so that it meets no replacement of
+the manifest in doubt. Its holder keeps it over the syncs it makes, and
 alone takes the journal's lock. So a reader goes on whatever is in a
 sync, and a commit waits for no sync of a write-back, of a base or of a
 cut of the log (W14), with one exception: a commit whose append was
@@ -464,6 +593,9 @@ counts them:
 | a cut that makes the file to turn to | four: the file and its name, the new manifest and its name; one more for each file of the log that is not durable, which are two behind a commit that turned the log |
 | the first cut of a session that finds a turn due | nine where the log is durable: the four of the file it makes, one for the start of the file it turns to, and the four of the next |
 | a base | five with one page file: its pages, the file the journal goes on in and its name, the new manifest and its name |
+| a pin | two with one page file: the pages of its table, and its record |
+| the release of a pin | one: its record |
+| holes | none |
 
 What the turn costs the commit that makes it, counted on the commit
 alone (`lignin-store/examples/v2_commit_turn.rs`: instructions in user
@@ -477,6 +609,10 @@ two instructions):
 
 The turn is one more append, of the start record, and no sync. The
 header of the file, 20 bytes, is written by the cut that made it.
+
+A store at rest uses no processor time and makes no call of the file
+layer: it has no thread, and holes are made only by the call that is
+told to make them.
 
 ## 9. The lock file
 
@@ -540,3 +676,88 @@ nobody, so the file layer forbids removing it.
   refusal.** A sync of a file that failed is never made again (L5, JL5,
   W5); a sync of a directory may be, by the file layer's contract, and
   the settling of a replacement in doubt is the one place that does.
+- **The table of a pin is written anew, and shares no page with a base
+  or with another pin** (P1). A pin could name the table pages of the
+  base in force where they are the same; then a base that is replaced
+  and a pin that is released would each have to ask who else lies in a
+  page before it is free. Written anew, the pages of a pin are its own
+  and a release frees them all. It costs one page for every 1,021 page
+  numbers of the state and their directory (section 11).
+- **The id of a pin is the id of the file of the journal that takes
+  records, and a count of the pins that the session made.** No id is
+  given twice in the life of a store: no file of the journal is given
+  an id twice, the files of a session have ids above those of every
+  session before it, and the count goes on through the whole session,
+  also behind a base, which begins another file.
+- **Of what its state stands for, a pin keeps the epoch alone across an
+  open,** as the format has it: the commit that the state covers, its
+  counter and the root of the flat tree are the checkpoint's to keep, in
+  its own manifest. So the pages of a pin are read through a type of
+  their own (`PinnedPages`), which shows numbers, places and images and
+  no head, and a checkpoint is made by the session that made the pin.
+- **A checkpoint is made of a state that the records cover whole,** and
+  is at the commit that the state covers. The groups of the commits
+  above the covered one are the log's; a state with a page that only
+  such a group brings is refused by name, and a write-back that covers
+  the commit makes it one. Carrying groups into a checkpoint is left to
+  whoever joins a state of the pages with the layer above it.
+- **Every page file of the store is linked into a checkpoint,** also one
+  that the state names no place in: a file keeps its number, and the
+  checkpoint's own files begin behind all of them.
+- **A hole is no durable knowledge** (H2). The free map of a base says
+  which places are free and not which of them are holes, so the first
+  calls behind an open punch what was punched before. The store makes
+  holes only when it is told to, and of as many places as it is told:
+  how many free places are kept unpunched, and when, is the caller's.
+- **No holes where the file layer has none.** The std backend of
+  `lignin-io` makes holes on Linux and answers `Unsupported` on every
+  other system, macOS among them: a store there keeps the length of its
+  page files, and `GivenBack::holes` says so.
+- **One write of a write-back in flight, unless the store is told
+  otherwise** (`Options::writes_in_flight`, W12). The design asks for
+  several writes in flight from the first version, and the store has
+  them: the setting takes any count, and the tests of W12 and a run of
+  the crash campaign are made at 4. The default is 1 because more bought
+  nothing where it was measured. The maker's sitting on a disk, six
+  rounds, had a write-back with 4 in flight no shorter than with 1 by
+  more than the rounds differ, and the process took 1.08 to 1.35 times
+  the processor time (1.24 in the middle), all of the difference kernel
+  time of the threads that write. The writes of that sitting were
+  buffered, so only the sync waited, and that is one call whatever is in
+  flight. **Not measured:** a disk on which the writes themselves wait
+  (direct I/O, a page cache under pressure, a device whose syncs are
+  slow). There the writes of a write-back that are in flight together
+  can shorten it, and that is what the setting is kept for.
+
+## 11. What a held state and a pin cost
+
+`what_a_held_state_and_a_pin_cost_in_places_and_in_memory` counts both
+on a store of 2,500 pages, whose table has three parts.
+
+**A held state** (a view that is not let go of) costs nothing until a
+later state leaves a place that it names. From then on it costs:
+
+- **in places,** each place that it names and that the newest state
+  names no more: one for every page that was written again or given up
+  since. Such a place is neither written nor punched, and is free once
+  the state is let go of;
+- **in memory,** the parts of its table that the newest state does not
+  share. A part is the places of 1,021 page numbers, 4,088 bytes, in one
+  block of 4,104 with its count of holders; a state shares every part
+  that no write-back or adoption changed since. Beside its parts a state
+  is 96 bytes and 8 for each part: 2 KiB for a GiB of pages.
+
+**A pin** holds its state as a view does, and costs what that costs. It
+also costs:
+
+- **in places,** the pages of its table, written anew: one for every
+  1,021 page numbers of the state and one directory page for every 1,021
+  of those, which is 258 places, 1.0 MiB, for a GiB of pages. Its
+  release frees them;
+- **in the journal,** one record when it is made and one when it is
+  released: the places of its directory and the places it takes back,
+  then the places its release frees, four bytes each;
+- **in memory,** where those pages lie, four bytes each.
+
+A pin of an older state takes its places back and keeps them taken, so
+they are counted with what the store holds on disk until the release.

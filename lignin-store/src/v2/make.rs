@@ -38,6 +38,16 @@
 //!   look and the lock is refused then, and where it listed no lock file
 //!   it keeps the empty one that was made: a lock file that is removed
 //!   while something may lock it by its name excludes nobody.
+//! - **MK7. The store of a checkpoint is made by the same steps, with
+//!   links in place of pages.** It stands on a pin of the store it is
+//!   made of ([`Store::checkpoint`]). Every page file of that store is
+//!   linked under its number and listed as inherited, with the length
+//!   that the state of the pin needs of it, which is durable; the table
+//!   of the pin is the table of its base; it has no page of its own and
+//!   so no free map; and its manifest names the pin. The links, the
+//!   first file of the log and of the journal and their names are
+//!   durable before the manifest is given its name (MK3), so what a crash
+//!   leaves of the making is no store (MK2) and a making clears it (MK4).
 
 use std::{
     io::ErrorKind,
@@ -83,6 +93,24 @@ pub struct First {
     /// The root of the flat tree, a page of the making, or `None` for a
     /// store with no flat page.
     pub flat_root: Option<PageNumber>,
+}
+
+/// What the store of a checkpoint is made of: the pin it stands on, the
+/// state that the pin holds, and the page files of the store that the
+/// pin is of.
+#[derive(Debug)]
+pub(crate) struct StandsOn<'a> {
+    /// The directory of the store that the checkpoint is made of.
+    pub(crate) from: &'a Path,
+    /// The id of the pin.
+    pub(crate) pin: u64,
+    /// The state that the pin holds.
+    pub(crate) table: &'a Table,
+    /// The places of the directory pages of that state's table.
+    pub(crate) directory: &'a [Place],
+    /// The page files of that store, each with the length that the state
+    /// needs of it.
+    pub(crate) files: &'a [(u8, u64)],
 }
 
 /// How many images a making writes with one call at most.
@@ -328,6 +356,100 @@ impl Making {
             ..
         } = self;
         drop(files);
+        Store::open_locked(vfs, &dir, options, lock)
+    }
+
+    /// Ends the making as that of the store of a checkpoint (MK7): the
+    /// store that stands on the pin of `on` is made when this returns
+    /// `Ok`, and not before. Nothing was written into the making.
+    pub(crate) fn finish_on(self, on: &StandsOn<'_>) -> Result<Store, Error> {
+        let pages_dir = self.dir.join(PAGES_DIR);
+        let from = on.from.join(PAGES_DIR);
+        for &(file, _) in on.files {
+            let name = files::page_file_name(file);
+            (self
+                .vfs
+                .hard_link(&from.join(&name), &pages_dir.join(&name)))
+            .map_err(io("linking a page file into a checkpoint"))?;
+        }
+        let one = FileId::MIN;
+        let head = on.table.head();
+        let log_start = FIRST_ITEM_OFFSET;
+        let journal_start = FileHeader::ENCODED_LEN as u64;
+        let mut live = vec![
+            LiveFile::new(FileKind::Log, FileState::Open, one.get(), log_start)
+                .map_err(Error::File)?,
+        ];
+        for &(file, len) in on.files {
+            live.push(
+                LiveFile::new(FileKind::Pages, FileState::Inherited, u32::from(file), len)
+                    .map_err(Error::File)?,
+            );
+        }
+        live.push(
+            LiveFile::new(FileKind::Journal, FileState::Open, one.get(), journal_start)
+                .map_err(Error::File)?,
+        );
+        let manifest = Manifest {
+            last_log: Some(one),
+            last_journal: Some(one),
+            base: Base {
+                epoch: head.epoch,
+                covers: head.covers,
+                counter: head.counter,
+                flat_root: head.flat_root,
+                pages: on.table.highest(),
+                log: Position {
+                    file: one,
+                    offset: log_start,
+                },
+                journal: Position {
+                    file: one,
+                    offset: journal_start,
+                },
+                directory: on.directory.to_vec(),
+                // It has no page of its own, so no file with a free map.
+                free_map: Vec::new(),
+                moved: on.table.moved_nodes().to_vec(),
+            },
+            stands_on: Some(on.pin),
+            pins: Vec::new(),
+            files: live,
+        };
+        let log = self.start(LOG_DIR, numbered_name(one, "log"), |out| {
+            let header = FileHeader::new(FileKind::Log, one.get())?;
+            let start = LogStart {
+                base: 0,
+                after: head.covers,
+            };
+            log::write_file_start(&header, &start, out)
+        })?;
+        let journal = self.start(JOURNAL_DIR, numbered_name(one, "jnl"), |out| {
+            journal::write_file_start(&FileHeader::new(FileKind::Journal, one.get())?, out)
+        })?;
+        let (log_dir, journal_dir) = (self.dir.join(LOG_DIR), self.dir.join(JOURNAL_DIR));
+        // What the linked files hold of the state is durable in the store
+        // they are of. Their names here are not yet.
+        let syncs = [
+            SyncItem::Data(&*log),
+            SyncItem::Data(&*journal),
+            SyncItem::Dir(&pages_dir),
+            SyncItem::Dir(&log_dir),
+            SyncItem::Dir(&journal_dir),
+        ];
+        (self.vfs.sync_together(&syncs)).map_err(io("syncing the files of a checkpoint"))?;
+        drop((log, journal));
+        match install_manifest(&*self.vfs, &self.dir, &manifest) {
+            Ok(()) => {}
+            Err(Install::NotMade(error) | Install::InDoubt(error)) => return Err(error),
+        }
+        let Self {
+            vfs,
+            dir,
+            options,
+            lock,
+            ..
+        } = self;
         Store::open_locked(vfs, &dir, options, lock)
     }
 

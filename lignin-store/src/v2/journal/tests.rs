@@ -22,7 +22,7 @@ use lignin_io::{
     Create, OpenMode, SimVfs, Vfs,
 };
 
-use super::{read_journal, Journal, JournalFile, NotRecorded, Recorded};
+use super::{read_entries, read_journal, Entry, Journal, JournalFile, NotRecorded, Recorded};
 use crate::v2::{
     error::Error,
     files::{numbered_name, JOURNAL_DIR},
@@ -419,13 +419,22 @@ fn what_whole_frames_hold_and_is_no_record_refuses_the_store() {
     write_record(&[1, 2, 0, 0, 0, 0, 0xAA], &mut bytes).expect("a frame");
     tail(&vfs, &bytes);
     assert!(matches!(read(&vfs, &files, start(1)), Err(Error::File(_))));
-    // The record of a pin: the store has none yet.
+    // The record of a pin is a record like that of a write-back, and
+    // is read behind it.
     let vfs = sim(7);
     let files = one_record(&vfs);
     let mut bytes = Vec::new();
     write_pin_released(4, &[place(7)], &mut bytes).expect("a record");
     tail(&vfs, &bytes);
-    assert!(damaged(read(&vfs, &files, start(1))).contains("the record of a pin"));
+    let entries = read_entries(&vfs, &dir(), &files, start(1), Rules::ALL).expect("the journal");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[1],
+        Entry::PinReleased {
+            id: 4,
+            freed: vec![place(7)]
+        }
+    );
     // The file of another journal file's header.
     let vfs = sim(7);
     let files = one_record(&vfs);

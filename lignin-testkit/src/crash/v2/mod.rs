@@ -7,7 +7,8 @@
 //! its choice of crash plans. The store is `lignin_store::v2` behind its
 //! public calls: a making, commits with and without a load they adopt,
 //! the sync and the cut of the log, write-backs with their hand-overs,
-//! bases, views that are held, and the open, which is the recovery. The
+//! bases, views that are held, pins that are made and released, holes
+//! that are made of free places, and the open, which is the recovery. The
 //! file layer is the simulated one of `lignin_io::sim`, so a run needs no
 //! disk and is a function of its seed.
 //!
@@ -58,8 +59,9 @@
 //! recovered**.
 //!
 //! A store that a crash left does not only recover. One state in a few
-//! goes on behind its recovery with a commit, a write-back, a cut of the
-//! log and a base, and is opened once more. A few states of each lineage
+//! goes on behind its recovery with a commit, a write-back, holes of
+//! every place that is free then, a cut of the log and a base, and is
+//! opened once more. A few states of each lineage
 //! go on as lineages of their own, and are crashed again at every
 //! boundary, to the depth the shape says: so the files that a recovery
 //! writes and the recovery itself are crashed like anything else. What a
@@ -83,7 +85,12 @@
 //! - the identity counter, which is that of the commit;
 //! - `Store::verify`, the store's own check: the free map of its base
 //!   against the base's table, and every page of the newest state at its
-//!   place.
+//!   place;
+//! - the pins that stand ([`life::compare_pins`]): each is a pin that was
+//!   answered as made, or the one that was being made, and it reads the
+//!   page numbers of the state it was made of, with the bytes of every
+//!   page at the place that state named. A pin of a state that a view
+//!   held is made behind write-backs that freed places of that state.
 //!
 //! Which states a crash may leave is bounded on both sides
 //! ([`model::Expect`]):
@@ -106,6 +113,10 @@
 //!   be there until the store is opened again, and the model then takes
 //!   what the store has.
 //! - **No write-back over a commit the store is not at.**
+//! - **The pins are those that were made.** A pin that was answered as
+//!   made stands in every state from then on, until its release is under
+//!   way; a pin that was answered as released stands in none; and beside
+//!   them stands at most the one whose record is being made durable.
 //!
 //! # What a violation is
 //!
@@ -145,7 +156,11 @@
 //!
 //! - **Threads.** A run is one thread, so that a seed gives one run. What
 //!   a commit and a reader do beside the syncs of a write-back is
-//!   `lignin-store`'s own tests on threads.
+//!   `lignin-store`'s own tests on threads. The one exception is a
+//!   campaign that is told to give its stores more than one write of a
+//!   write-back in flight (`--writes`): there the store's threads write
+//!   the images, a run is no function of its seed alone, and it is held
+//!   to the same rules.
 //! - **A write-back of the system that fails with no call reporting it,**
 //!   which the campaign of today's store has: the sessions here sync each
 //!   file through the handle that wrote it, and that rule is not shown

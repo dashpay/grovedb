@@ -276,6 +276,18 @@ impl Table {
         self.order
     }
 
+    /// The same state, as the state `order` in the order `lineage`.
+    pub(crate) fn in_order(&self, lineage: Arc<Lineage>, order: u64) -> Self {
+        Self {
+            head: self.head,
+            parts: self.parts.clone(),
+            pages: self.pages,
+            moved: Arc::clone(&self.moved),
+            order,
+            lineage,
+        }
+    }
+
     /// The parts, by the index of their table page.
     pub(crate) fn parts(&self) -> &[Option<Arc<Part>>] {
         &self.parts

@@ -74,11 +74,26 @@ pub enum Rule {
     /// An open follows a start record only where it says the end of the
     /// file before it.
     StartGoesOn,
+    /// A write-back frees no place that the table of a pin names.
+    PinnedKept,
+    /// A pin that is made takes back the places that its table names and
+    /// that a record has freed.
+    TakenBack,
+    /// A pin that is released frees only what it alone held.
+    ReleaseAlone,
+    /// The pages of a pin's table are durable before the record of the
+    /// pin is appended.
+    PinPagesFirst,
+    /// What the release of a pin frees is free only once the record of
+    /// the release is durable.
+    ReleaseDurable,
+    /// A hole is made of a place only while the place is free.
+    PunchFree,
 }
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 27] = [
         Self::Reserved,
         Self::FreePlaces,
         Self::HeldTables,
@@ -100,6 +115,12 @@ impl Rule {
         Self::BeforeFirst,
         Self::ClosedOnceDurable,
         Self::StartGoesOn,
+        Self::PinnedKept,
+        Self::TakenBack,
+        Self::ReleaseAlone,
+        Self::PinPagesFirst,
+        Self::ReleaseDurable,
+        Self::PunchFree,
     ];
 
     /// The rule's name, as a run of the campaign is told it.
@@ -126,6 +147,12 @@ impl Rule {
             Self::BeforeFirst => "before-first",
             Self::ClosedOnceDurable => "closed-once-durable",
             Self::StartGoesOn => "start-goes-on",
+            Self::PinnedKept => "pinned-kept",
+            Self::TakenBack => "taken-back",
+            Self::ReleaseAlone => "release-alone",
+            Self::PinPagesFirst => "pin-pages-first",
+            Self::ReleaseDurable => "release-durable",
+            Self::PunchFree => "punch-free",
         }
     }
 

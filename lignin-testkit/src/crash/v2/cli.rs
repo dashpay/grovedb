@@ -18,11 +18,12 @@ usage: lignin-crash v2 <command> [options]
 
 commands:
   run       run random lives of the page store of 4 KiB pages: commits,
-            loads, write-backs, hand-overs, bases, cuts of the log and views
-            that are held; take a crash image at every write boundary,
-            recover every state the crash plans leave and hold each to the
-            model, until a violation is found or an end that the options
-            name is reached
+            loads, write-backs, hand-overs, bases, cuts of the log, views
+            that are held, pins that are made and released and holes that
+            are made of free places; take a crash image at every write
+            boundary, recover every state the crash plans leave and hold
+            each to the model, until a violation is found or an end that
+            the options name is reached
   seed      make the run of one seed again
   planted   take a rule of the store out, or have the file layer lie, and
             require the campaign to find it: the acceptance test of the
@@ -46,13 +47,19 @@ options:
   --depth N           how many crashes deep a lineage can be (default: 2)
   --again N           one state in N goes on behind its recovery and is
                       opened once more; 0 for none (default: 8)
+  --writes N          how many writes of a write-back the stores have in
+                      flight at most (default: 1, the store's default)
   --defect NAME       planted: the one defect to plant (default: each in
                       turn); `lignin-crash v2 planted --defect list` names
                       them
   --quiet             print no line for a run
 
 A run is a function of its seed and of --faults, --ops, --lineages, --depth
-and --again, so `seed` takes them as the campaign had them. run and seed
+and --again, so `seed` takes them as the campaign had them. With --writes
+above 1 it is not: threads of the store write the images of a write-back,
+the order in which their writes come to the file layer is theirs, and a
+crash image is taken behind a write that another write has not overtaken.
+What a run is held to is the same. run and seed
 exit with 0 when nothing was found and with 1 when a violation was. planted
 exits with 0 when every defect was found and with 1 when one was not. A
 defect is found by a violation of a kind it makes, in a run whose seed
@@ -134,12 +141,18 @@ const fn lost(part: &'static str, after: u64) -> Sabotage {
 /// | `before-first` | A sync of the log leaves out the file that the log turned from. |
 /// | `closed-once-durable` | A manifest names a file that the log turned from closed before it is durable to its end. |
 /// | `start-goes-on` | An open follows a start record that does not say the end of the file before it. |
+/// | `pinned-kept` | A write-back frees a place that the table of a pin names. |
+/// | `taken-back` | A pin takes back no place that its table names and that a record has freed. |
+/// | `release-alone` | The release of a pin frees what the table of the store or of another pin still names. |
+/// | `pin-pages-first` | The record of a pin is appended before the pages of its table are durable. |
+/// | `release-durable` | What the release of a pin frees is free before the record of the release is durable. |
+/// | `punch-free` | A hole is made of a place that is held for another. |
 /// | `log-sync` | A sync of a file of the log after its first does nothing: commits are reported durable that are not. |
 /// | `journal-sync` | The same, of a file of the journal: a write-back is in force whose record is not durable. |
 /// | `pages-sync` | No sync of a page file does anything. |
 /// | `manifest-sync` | No sync of the manifest's temporary file does anything. |
 /// | `dir-sync` | No sync of the store's directory does anything: a manifest that was replaced can come back. |
-pub const DEFECTS: [Defect; 25] = [
+pub const DEFECTS: [Defect; 31] = [
     rule(Rule::Reserved, ANY),
     rule(Rule::FreePlaces, ANY),
     rule(Rule::HeldTables, ANY),
@@ -160,6 +173,12 @@ pub const DEFECTS: [Defect; 25] = [
     rule(Rule::BeforeFirst, CRASH),
     rule(Rule::ClosedOnceDurable, CRASH),
     rule(Rule::StartGoesOn, CRASH),
+    rule(Rule::PinnedKept, ANY),
+    rule(Rule::TakenBack, ANY),
+    rule(Rule::ReleaseAlone, ANY),
+    rule(Rule::PinPagesFirst, CRASH),
+    rule(Rule::ReleaseDurable, CRASH),
+    rule(Rule::PunchFree, ANY),
     file("log-sync", lost("/log/", 1)),
     file("journal-sync", lost("/journal/", 1)),
     file("pages-sync", lost("/pages/", 0)),
@@ -231,6 +250,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--lineages" => shape.lineages = number(value()?)?.max(1) as usize,
             "--depth" => shape.depth = number(value()?)? as usize,
             "--again" => shape.again_one_in = number(value()?)?,
+            "--writes" => shape.writes = number(value()?)?.max(1) as usize,
             "--defect" => {
                 let named = value()?;
                 if named == "list" {
@@ -289,6 +309,7 @@ fn again(seed: u64, shape: &Shape) -> String {
         ("--lineages", shape.lineages as u64, usual.lineages as u64),
         ("--depth", shape.depth as u64, usual.depth as u64),
         ("--again", shape.again_one_in, usual.again_one_in),
+        ("--writes", shape.writes as u64, usual.writes as u64),
     ] {
         if value != usual {
             line += &format!(" {option} {value}");

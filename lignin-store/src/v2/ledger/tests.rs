@@ -40,7 +40,14 @@ fn image(page: PageNumber, at: Place) -> Image {
 
 fn ledger(rules: Rules) -> Ledger {
     let space = Space::new(Place::MAX_INDEX);
-    Ledger::new(rules, space, Table::empty(Arc::default()), Vec::new()).expect("a ledger")
+    Ledger::new(
+        rules,
+        space,
+        Table::empty(Arc::default()),
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("a ledger")
 }
 
 fn refusal(result: Result<impl std::fmt::Debug, Error>) -> Refusal {
@@ -550,7 +557,8 @@ fn a_table_whose_lower_range_has_no_page_is_given_its_filler_by_the_next_write_b
         (space.change(place(at), PlaceState::Free, PlaceState::Taken)).expect("a free place");
     }
     let table = edit.finish(empty.head(), Arc::from([]), 0);
-    let mut ledger = Ledger::new(Rules::ALL, space, table, Vec::new()).expect("a ledger");
+    let mut ledger =
+        Ledger::new(Rules::ALL, space, table, Vec::new(), Vec::new()).expect("a ledger");
     let nothing = WriteBack::new(version(0), Counter::NONE);
     assert_eq!(ledger.fillers(&nothing), (vec![page(RANGE)], vec![]));
 
@@ -603,6 +611,38 @@ fn a_table_whose_lower_range_has_no_page_is_given_its_filler_by_the_next_write_b
 }
 
 #[test]
+fn a_pin_that_finds_no_place_for_its_table_leaves_the_places_as_they_were() {
+    // One file of four places with three pages, and every other file
+    // full: one place is left, and the table of a pin needs two.
+    let empty = Table::empty(Arc::default());
+    let mut edit = Edit::of(&empty);
+    let mut space = Space::new(4);
+    for index in 1..=3 {
+        edit.set(page(index), Some(place(index)));
+        (space.change(place(index), PlaceState::Free, PlaceState::Taken)).expect("a free place");
+    }
+    for file in 2..=Place::MAX_FILE {
+        for index in 1..=4 {
+            let at = Place::new(file, index).expect("a place");
+            (space.change(at, PlaceState::Free, PlaceState::Taken)).expect("a free place");
+        }
+    }
+    let table = edit.finish(empty.head(), Arc::from([]), 0);
+    let mut ledger =
+        Ledger::new(Rules::ALL, space, table, Vec::new(), Vec::new()).expect("a ledger");
+    let taken = ledger.space().count(PlaceState::Taken);
+    let latest = ledger.latest();
+    assert!(matches!(ledger.lay_out_pin(&latest), Err(Error::NoPlace)));
+    assert_eq!(state(&ledger, 4), PlaceState::Free);
+    assert_eq!(ledger.space().count(PlaceState::Taken), taken);
+    assert_eq!(ledger.pins().count(), 0);
+
+    // The place is there for whoever asks next.
+    let session = ledger.begin().expect("a session");
+    assert_eq!(ledger.place(session).expect("a place"), place(4));
+}
+
+#[test]
 fn a_ledger_that_is_opened_holds_what_the_log_adopted() {
     // What a recovery finds: the table and the places as the journal left
     // them, and two pages that commits above the covered one adopted.
@@ -623,8 +663,14 @@ fn a_ledger_that_is_opened_holds_what_the_log_adopted() {
         ),
     ];
     let space = Space::new(Place::MAX_INDEX);
-    let mut ledger =
-        Ledger::new(Rules::ALL, space, Table::empty(Arc::default()), adoptions).expect("a ledger");
+    let mut ledger = Ledger::new(
+        Rules::ALL,
+        space,
+        Table::empty(Arc::default()),
+        adoptions,
+        Vec::new(),
+    )
+    .expect("a ledger");
     assert_eq!(ledger.latest().len(), 2);
     assert_eq!(ledger.latest().place(page(2)), Some(place(2)));
     assert_eq!(
@@ -648,7 +694,13 @@ fn a_ledger_that_is_opened_holds_what_the_log_adopted() {
         },
     )];
     assert!(matches!(
-        Ledger::new(Rules::ALL, space, Table::empty(Arc::default()), taken),
+        Ledger::new(
+            Rules::ALL,
+            space,
+            Table::empty(Arc::default()),
+            taken,
+            Vec::new()
+        ),
         Err(Error::Misplaced(_))
     ));
 }
@@ -701,12 +753,19 @@ enum Step {
     Hold,
     /// A held state is let go of.
     Release { which: u8 },
+    /// A pin is made of a held state, or of the newest where none is
+    /// held.
+    Pin { which: u8 },
+    /// A pin is released.
+    Unpin { which: u8 },
+    /// Holes are made of up to `most` free places.
+    Punch { most: u8 },
 }
 
 fn steps(seed: u64, count: usize) -> Vec<Step> {
     let mut rng = Rng(seed);
     (0..count)
-        .map(|_| match rng.below(16) {
+        .map(|_| match rng.below(22) {
             0 => Step::Commit,
             1..=5 => Step::WriteBack {
                 lag: rng.below(3) as u8,
@@ -728,8 +787,17 @@ fn steps(seed: u64, count: usize) -> Vec<Step> {
                 which: rng.below(3) as u8,
             },
             13 | 14 => Step::Hold,
-            _ => Step::Release {
+            15 => Step::Release {
                 which: rng.below(5) as u8,
+            },
+            16 | 17 => Step::Pin {
+                which: rng.below(5) as u8,
+            },
+            18 | 19 => Step::Unpin {
+                which: rng.below(3) as u8,
+            },
+            _ => Step::Punch {
+                most: 1 + rng.below(6) as u8,
             },
         })
         .collect()
@@ -753,6 +821,15 @@ struct Recorded {
     given_up: Vec<PageNumber>,
 }
 
+/// A pin as the test made it: its id, the state it holds as it was when
+/// the pin was made, and the places that the pages of its table took.
+struct Pinning {
+    id: u64,
+    table: Arc<Table>,
+    pages: Pages,
+    own: Vec<Place>,
+}
+
 /// The ledger beside an account that the test keeps by itself, from the
 /// numbers and the places it was given and from what it asked to be done
 /// with them, and never from the lists that the ledger makes for a
@@ -769,6 +846,17 @@ struct World {
     pending: Option<Recorded>,
     loads: Vec<Loading>,
     held: Vec<(Arc<Table>, Pages)>,
+    pins: Vec<Pinning>,
+    next_pin: u64,
+    /// What the pins took back and what their releases freed beside their
+    /// own pages, counted.
+    taken_back: usize,
+    freed_by_release: usize,
+    /// The holes that were made, and those of them that were given out
+    /// afterwards.
+    punched: BTreeSet<Place>,
+    holes: usize,
+    holes_given_out: usize,
 }
 
 fn told(error: Error) -> String {
@@ -787,22 +875,40 @@ impl World {
             pending: None,
             loads: Vec::new(),
             held: Vec::new(),
+            pins: Vec::new(),
+            next_pin: 0,
+            taken_back: 0,
+            freed_by_release: 0,
+            punched: BTreeSet::new(),
+            holes: 0,
+            holes_given_out: 0,
         }
     }
 
-    /// Asks the ledger for a place for `session`, which was given `own`
-    /// before, and holds the place against the account: when a place is
-    /// given out, nothing names it.
-    fn place(&mut self, session: SessionId, own: &[Place]) -> Result<Place, String> {
-        let place = self.ledger.place(session).map_err(told)?;
+    /// Holds a place that was given out, to a session that was given
+    /// `own` before or to the table of a pin, against the account: when a
+    /// place is given out, nothing names it.
+    fn given_out(&mut self, place: Place, own: &[Place]) -> Result<Place, String> {
+        if self.punched.remove(&place) {
+            self.holes_given_out += 1;
+        }
+        self.unnamed(place, own, "given out")
+    }
+
+    /// Holds a place that is about to be used, `how`, against the
+    /// account: nothing names it.
+    fn unnamed(&self, place: Place, own: &[Place], how: &str) -> Result<Place, String> {
         let names = |pages: &Pages| pages.values().any(|at| *at == place);
         let given = |loading: &Loading| loading.given.contains(&place);
+        let pinned = |pin: &Pinning| names(&pin.pages) || pin.own.contains(&place);
         let why = if names(&self.newest) {
             "the newest state of the table names it"
         } else if self.held.iter().any(|(_, then)| names(then)) {
             "a held state of the table names it"
         } else if names(&self.recorded) {
             "a record names it"
+        } else if self.pins.iter().any(pinned) {
+            "a pin holds it"
         } else if self.loads.iter().any(given) {
             "a load in flight was given it"
         } else if own.contains(&place) {
@@ -810,7 +916,21 @@ impl World {
         } else {
             return Ok(place);
         };
-        Err(format!("{place:?} was given out and {why}"))
+        Err(format!("{place:?} was {how} and {why}"))
+    }
+
+    /// Asks the ledger for a place for `session`, which was given `own`
+    /// before.
+    fn place(&mut self, session: SessionId, own: &[Place]) -> Result<Place, String> {
+        let place = self.ledger.place(session).map_err(told)?;
+        self.given_out(place, own)
+    }
+
+    /// Whether something that a crash keeps names `page` at `place`: the
+    /// records, or the table of a pin.
+    fn durable(&self, page: PageNumber, place: Place) -> bool {
+        self.recorded.get(&page) == Some(&place)
+            || (self.pins.iter()).any(|pin| pin.pages.get(&page) == Some(&place))
     }
 
     fn hand_over(&mut self) -> Result<(), String> {
@@ -896,8 +1016,14 @@ impl World {
                     .chain(made.given_up.iter().map(|page| (*page, None)))
                     .collect();
                 pages.sort_unstable();
+                // A place that the table of a pin names is not freed.
+                let pinned = |page: &PageNumber, place: &Place| {
+                    (self.pins.iter()).any(|pin| pin.pages.get(page) == Some(place))
+                };
                 let mut freed: Vec<Place> = (pages.iter())
-                    .filter_map(|(page, _)| self.newest.get(page).copied())
+                    .filter_map(|(page, _)| Some((page, self.newest.get(page)?)))
+                    .filter(|(page, place)| !pinned(page, place))
+                    .map(|(_, place)| *place)
                     .collect();
                 freed.sort_unstable();
 
@@ -972,6 +1098,88 @@ impl World {
                     self.ledger.released().map_err(told)?;
                 }
             }
+            Step::Pin { which } => {
+                let (table, then) = match self.held.is_empty() {
+                    true => (self.ledger.latest(), self.newest.clone()),
+                    false => {
+                        let (table, then) = &self.held[usize::from(which) % self.held.len()];
+                        (Arc::clone(table), then.clone())
+                    }
+                };
+                // What the pin has to take back, from what was asked for:
+                // each place of its state that nothing a crash keeps
+                // names.
+                let mut back: Vec<Place> = (then.iter())
+                    .filter(|(page, place)| !self.durable(**page, **place))
+                    .map(|(_, place)| *place)
+                    .collect();
+                back.sort_unstable();
+                let plan = self.ledger.lay_out_pin(&table).map_err(told)?;
+                let own: Vec<Place> = plan.lies.places().collect();
+                for (at, &place) in own.iter().enumerate() {
+                    self.given_out(place, &own[..at])?;
+                }
+                if own.len() != plan.pages.len() {
+                    return Err("the table of a pin shares a page".to_owned());
+                }
+                if plan.taken_back != back {
+                    return Err(format!(
+                        "the pin takes {:?} back; it was asked for {back:?}",
+                        plan.taken_back
+                    ));
+                }
+                self.next_pin += 1;
+                let id = self.next_pin;
+                (self.ledger.pin_made(id, Arc::clone(&table), &plan)).map_err(told)?;
+                self.taken_back += back.len();
+                self.pins.push(Pinning {
+                    id,
+                    table,
+                    pages: then,
+                    own,
+                });
+            }
+            Step::Unpin { which } => {
+                if !self.pins.is_empty() {
+                    let at = usize::from(which) % self.pins.len();
+                    let pin = self.pins.remove(at);
+                    // What its release has to free, from what was asked
+                    // for: the pages of its table, and each place of its
+                    // state that nothing else a crash keeps names.
+                    let alone: Vec<Place> = (pin.pages.iter())
+                        .filter(|(page, place)| !self.durable(**page, **place))
+                        .map(|(_, place)| *place)
+                        .collect();
+                    let mut freed: Vec<Place> = pin.own.iter().chain(&alone).copied().collect();
+                    freed.sort_unstable();
+                    let said = self.ledger.release_plan(pin.id).map_err(told)?;
+                    if said != freed {
+                        return Err(format!(
+                            "the release of a pin frees {said:?}; it was asked for {freed:?}"
+                        ));
+                    }
+                    self.ledger.pin_released(pin.id, &said).map_err(told)?;
+                    self.freed_by_release += alone.len();
+                    // The test's own hold on the state ends too.
+                    drop(pin);
+                    self.ledger.released().map_err(told)?;
+                }
+            }
+            Step::Punch { most } => {
+                let (reserved, others) =
+                    (self.ledger.reserve_holes(usize::from(most))).map_err(told)?;
+                // A place is punched where it may be written: nothing
+                // names it, and it was not punched since it was given out
+                // last.
+                for &place in reserved.iter().chain(&others) {
+                    self.unnamed(place, &[], "punched")?;
+                    if !self.punched.insert(place) {
+                        return Err(format!("{place:?} was punched twice"));
+                    }
+                }
+                self.holes += reserved.len();
+                (self.ledger.holes_made(&reserved, reserved.len())).map_err(told)?;
+            }
         }
         Ok(())
     }
@@ -999,6 +1207,21 @@ impl World {
                 return Err("a held state of the table changed".to_owned());
             }
         }
+        for pin in &self.pins {
+            if pin.table.pages().collect::<Pages>() != pin.pages {
+                return Err("the state of a pin changed".to_owned());
+            }
+        }
+        let standing: Vec<u64> = self.pins.iter().map(|pin| pin.id).collect();
+        let mut said: Vec<u64> = self.ledger.pins().collect();
+        said.sort_unstable();
+        let mut asked = standing.clone();
+        asked.sort_unstable();
+        if said != asked {
+            return Err(format!(
+                "the pins {said:?} stand; {asked:?} were made and not released"
+            ));
+        }
         // No two pages of a state lie at one place.
         let places: BTreeSet<Place> = self.newest.values().copied().collect();
         if places.len() != self.newest.len() {
@@ -1018,9 +1241,25 @@ impl World {
             }
             given.extend(loading.given.iter().copied());
         }
-        let taken: BTreeSet<Place> = self.recorded.values().copied().collect();
+        let mut taken: BTreeSet<Place> = self.recorded.values().copied().collect();
         if taken.len() != self.recorded.len() {
             return Err("the records name one place for two pages".to_owned());
+        }
+        // What a crash keeps: the records, and the pins with the pages
+        // of their tables.
+        for pin in &self.pins {
+            for &place in pin.pages.values() {
+                named.insert(place, "the table of a pin names it");
+                taken.insert(place);
+            }
+            for &place in &pin.own {
+                if !taken.insert(place) {
+                    return Err(format!(
+                        "{place:?} holds a page of a pin's table and is named"
+                    ));
+                }
+                named.insert(place, "the table of a pin lies in it");
+            }
         }
         for (&place, why) in &named {
             if space.state(place) == PlaceState::Free {
@@ -1077,6 +1316,10 @@ fn run(steps: &[Step], rules: Rules) -> Result<(), (usize, String)> {
     while let Some(loading) = world.loads.pop() {
         (world.ledger.drop_session(loading.session)).map_err(|error| (end, told(error)))?;
     }
+    while !world.pins.is_empty() {
+        (world.apply(Step::Unpin { which: 0 })).map_err(|error| (end, error))?;
+        world.check().map_err(|error| (end, error))?;
+    }
     world.held.clear();
     world.hand_over().map_err(|error| (end, error))?;
     world
@@ -1125,6 +1368,8 @@ const STEPS: usize = 80;
 fn no_place_is_both_free_and_named_and_none_is_lost() {
     let mut write_backs = 0;
     let mut blocked = 0;
+    let (mut pins, mut taken_back, mut freed_by_release) = (0, 0, 0);
+    let (mut holes, mut holes_given_out) = (0, 0);
     for seed in 0..SEEDS {
         let steps = steps(seed, STEPS);
         if let Err((at, error)) = run(&steps, Rules::ALL) {
@@ -1140,13 +1385,31 @@ fn no_place_is_both_free_and_named_and_none_is_lost() {
             write_backs += usize::from(matches!(step, Step::WriteBack { .. }));
             blocked += world.ledger.blocked();
         }
+        pins += world.next_pin;
+        taken_back += world.taken_back;
+        freed_by_release += world.freed_by_release;
+        holes += world.holes;
+        holes_given_out += world.holes_given_out;
     }
     eprintln!(
         "{SEEDS} seeds of {STEPS} steps: {write_backs} write-backs, {blocked} times a held state \
-         kept a place"
+         kept a place, {pins} pins that took {taken_back} places back and whose releases freed \
+         {freed_by_release} places beside the pages of their tables, {holes} holes of which \
+         {holes_given_out} were given out again"
+    );
+    assert!(holes > 2_000, "{holes} holes");
+    assert!(
+        holes_given_out > 1_000,
+        "{holes_given_out} holes given out again"
     );
     assert!(write_backs > 5_000, "{write_backs} write-backs");
     assert!(blocked > 5_000, "{blocked} times a held state kept a place");
+    assert!(pins > 2_000, "{pins} pins");
+    assert!(taken_back > 500, "{taken_back} places taken back");
+    assert!(
+        freed_by_release > 500,
+        "{freed_by_release} places freed by a release"
+    );
 }
 
 #[test]
@@ -1159,7 +1422,15 @@ fn a_ledger_that_does_not_keep_a_rule_is_found_out() {
     // sequence with the rule kept, which passes: every seed does in the
     // test above, and the shrunk sequence does here. What the lack of each
     // rule looks like is held by a sequence of its own, in the test below.
-    for rule in [Rule::HeldTables, Rule::Reserved, Rule::FreePlaces] {
+    for rule in [
+        Rule::HeldTables,
+        Rule::Reserved,
+        Rule::FreePlaces,
+        Rule::PinnedKept,
+        Rule::TakenBack,
+        Rule::ReleaseAlone,
+        Rule::PunchFree,
+    ] {
         let rules = Rules::ALL.without(rule);
         let mut found = 0;
         let mut shortest: Option<Vec<Step>> = None;
@@ -1202,6 +1473,7 @@ fn the_lack_of_each_rule_fails_a_sequence_of_its_own() {
         pick: 0,
     };
     let load = Step::Load { pages: 1, spare: 0 };
+    let pin = Step::Pin { which: 0 };
     for (rule, steps, at, failure) in [
         // A page is written again. The state that has it at its first
         // place is held once that write-back is recorded and before it is
@@ -1225,6 +1497,46 @@ fn the_lack_of_each_rule_fails_a_sequence_of_its_own() {
             vec![write(0, 1), load],
             1,
             "file#1@1 was given out and a record names it",
+        ),
+        // A page that the table of a pin names is written again: the
+        // record of that write-back frees the place it had.
+        (
+            Rule::PinnedKept,
+            vec![write(0, 1), Step::HandOver, pin, write(1, 0)],
+            3,
+            "the record of the write-back names [], [(page#1, Some(file#1@4))] and [file#1@1]; \
+             it was asked for [], [(page#1, Some(file#1@4))] and []",
+        ),
+        // A pin is made of a held state that names a place which a record
+        // freed since: its record takes nothing back.
+        (
+            Rule::TakenBack,
+            vec![
+                write(0, 1),
+                Step::HandOver,
+                Step::Hold,
+                write(1, 0),
+                Step::HandOver,
+                pin,
+            ],
+            5,
+            "the pin takes [] back; it was asked for [file#1@1]",
+        ),
+        // A pin of the newest state is released: its record frees the
+        // place of a page that the records still name.
+        (
+            Rule::ReleaseAlone,
+            vec![write(0, 1), Step::HandOver, pin, Step::Unpin { which: 0 }],
+            3,
+            "the release of a pin frees [file#1@1, file#1@2, file#1@3]; it was asked for \
+             [file#1@2, file#1@3]",
+        ),
+        // A load in flight has written a place: it is punched.
+        (
+            Rule::PunchFree,
+            vec![load, Step::Punch { most: 1 }],
+            1,
+            "file#1@1 was punched and a load in flight was given it",
         ),
     ] {
         assert_eq!(run(&steps, Rules::ALL), Ok(()), "{rule}");
