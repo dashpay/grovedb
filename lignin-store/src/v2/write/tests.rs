@@ -10,8 +10,8 @@ use std::{
 use lignin_format::{
     header::write_record,
     v2::{
-        file::FileKind, flat::FlatLeafBuilder, log::GroupWriter, long_page, Adopted, Counter,
-        EntryValue, Identity, LongPage, PageNumber, Place,
+        file::FileKind, flat::FlatLeafBuilder, log::GroupWriter, long_page, manifest::FileState,
+        Adopted, Counter, EntryValue, Identity, LongPage, PageNumber, Place,
     },
     CommitVersion,
 };
@@ -398,25 +398,45 @@ fn a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn() {
         assert_eq!(store.versions().0, version(MADE_AT + 1), "{seed}");
         assert_eq!(store.ended(), None);
         assert_eq!(load.pages(), 150);
-        // The turn cannot be made while the device refuses the manifest's
-        // replacement: the commit is not ready, and nothing is taken.
+        // The file takes no group any more, and no file is ready for the
+        // log to turn to: the commit is not taken, and says so by an
+        // error of its own. It has changed nothing that a reader or a
+        // later commit sees: the store is at the commit before, its
+        // newest view reads as before, the load is whole, and the
+        // session goes on.
+        let unchanged = |store: &Store, load: &Loaded<'_>, refused: u64| {
+            assert_eq!(store.versions().0, version(MADE_AT + 1), "{seed}");
+            assert_eq!(reads(store, &expected(&made_pages())), Ok(()), "{seed}");
+            assert_eq!((store.ended(), load.pages()), (None, 150), "{seed}");
+            assert_eq!(store.stats().no_file_ready, refused, "{seed}");
+        };
+        no_file_ready(store.commit(&bytes, Some(&load)));
+        unchanged(&store, &load, 1);
+        // A cut makes the file and turns to it. It cannot while the
+        // device refuses the manifest's replacement, and nothing is
+        // taken.
         vfs.add_rule(FaultRule::new(Fault::Enospc).on(OpKind::Write).times(1));
-        assert!(
-            matches!(
-                store.commit(&bytes, Some(&load)),
-                Err(Error::NotReady { .. })
-            ),
-            "{seed}"
-        );
-        assert_eq!(load.pages(), 150);
-        // With room it is taken, by the same call.
+        let why = not_ready(store.cut_log());
+        assert!(why.contains("turn"), "{seed}: {why}");
+        no_file_ready(store.commit(&bytes, Some(&load)));
+        unchanged(&store, &load, 2);
+        // With room the log turns, and it takes groups again in this
+        // session: the commit is taken, and what it adopted is read.
+        store.cut_log().expect("a cut");
         store.commit(&bytes, Some(&load)).expect("a commit");
+        let mut pages = made_pages();
+        pages.extend(adopted.iter().map(|adopted| (adopted.page.get(), 2)));
+        assert_eq!(pages.len(), PAGES as usize + 150);
+        assert_eq!(store.versions().0, version(MADE_AT + 2), "{seed}");
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()), "{seed}");
+        // And the one behind it.
+        (store.commit(&group(MADE_AT + 3, &[]), None)).expect("a commit");
         store.sync_log().expect("a sync");
         drop(load);
         drop(store);
         let store = open(&vfs, in_order()).expect("the store");
-        assert_eq!(store.versions().0, version(MADE_AT + 2), "{seed}");
-        assert_eq!(store.view().numbers().count(), PAGES as usize + 150);
+        assert_eq!(store.versions().0, version(MADE_AT + 3), "{seed}");
+        assert_eq!(reads(&store, &expected(&pages)), Ok(()), "{seed}");
     }
     eprintln!("a commit whose append failed: failed {failed} times, happened {happened}");
     assert!(failed > 0);
@@ -1918,52 +1938,64 @@ fn what_a_sync_that_failed_left_is_written_again_by_the_next_session_and_is_dura
 
 #[test]
 fn a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads() {
-    let mut met = BTreeSet::new();
-    for point in 1.. {
-        let vfs = sim(29);
-        let store = made(&vfs, in_order());
-        store
-            .commit(&group(MADE_AT + 1, &[]), None)
-            .expect("a commit");
-        vfs.add_rule(
-            FaultRule::new(Fault::Enospc)
-                .on(OpKind::Append)
-                .times(1)
-                .torn_append(false),
-        );
-        assert!(matches!(
-            store.commit(&group(MADE_AT + 2, &[]), None),
-            Err(Error::CommitFailed { .. })
-        ));
-        // The next commit turns the log to another file first.
-        vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
-        let taken = store.commit(&group(MADE_AT + 2, &[]), None).is_ok();
-        let synced = taken && store.sync_log().is_ok();
-        let ended = !vfs.is_powered_off();
-        drop(store);
-        for after in crash_states(&vfs) {
-            let store = open(&after, in_order())
-                .unwrap_or_else(|error| panic!("after change {point}: {error}"));
-            let at = store.versions().0.get();
-            // The commit before the turn was made durable by the append
-            // that failed, and the one behind it is there once it is
-            // synced.
-            let least = if synced { MADE_AT + 2 } else { MADE_AT + 1 };
-            assert!(
-                (least..=MADE_AT + 2).contains(&at),
-                "after change {point}: at {at}"
+    // With a file ready, the commit behind a failed append turns the log
+    // itself, by one append. With none it is not taken until a roll has
+    // made the file and turned to it.
+    for ready in [true, false] {
+        let mut met = BTreeSet::new();
+        for point in 1.. {
+            let vfs = sim(29);
+            let store = made(&vfs, in_order());
+            if ready {
+                store.cut_log().expect("a cut");
+            }
+            store
+                .commit(&group(MADE_AT + 1, &[]), None)
+                .expect("a commit");
+            vfs.add_rule(
+                FaultRule::new(Fault::Enospc)
+                    .on(OpKind::Append)
+                    .times(1)
+                    .torn_append(false),
             );
-            met.insert(at);
-            store.commit(&group(at + 1, &[]), None).expect("a commit");
+            assert!(matches!(
+                store.commit(&group(MADE_AT + 2, &[]), None),
+                Err(Error::CommitFailed { .. })
+            ));
+            vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
+            let rolled = ready || {
+                no_file_ready(store.commit(&group(MADE_AT + 2, &[]), None));
+                store.cut_log().is_ok()
+            };
+            let taken = rolled && store.commit(&group(MADE_AT + 2, &[]), None).is_ok();
+            let synced = taken && store.sync_log().is_ok();
+            let ended = !vfs.is_powered_off();
+            drop(store);
+            for after in crash_states(&vfs) {
+                let store = open(&after, in_order())
+                    .unwrap_or_else(|error| panic!("{ready}, after change {point}: {error}"));
+                let at = store.versions().0.get();
+                // The commit before the turn was made durable by the
+                // append that failed, and the one behind it is there once
+                // it is synced.
+                let least = if synced { MADE_AT + 2 } else { MADE_AT + 1 };
+                assert!(
+                    (least..=MADE_AT + 2).contains(&at),
+                    "{ready}, after change {point}: at {at}"
+                );
+                met.insert(at);
+                store.commit(&group(at + 1, &[]), None).expect("a commit");
+            }
+            if ended {
+                break;
+            }
         }
-        if ended {
-            break;
-        }
+        assert_eq!(
+            met.into_iter().collect::<Vec<_>>(),
+            [MADE_AT + 1, MADE_AT + 2],
+            "{ready}"
+        );
     }
-    assert_eq!(
-        met.into_iter().collect::<Vec<_>>(),
-        [MADE_AT + 1, MADE_AT + 2]
-    );
 }
 
 #[test]
@@ -2098,7 +2130,8 @@ fn log_files(vfs: &SimVfs) -> Vec<u32> {
         .collect()
 }
 
-/// Options with which every cut of the log turns it to another file.
+/// Options with which every cut of the log turns it to another file,
+/// once one is ready.
 fn turning() -> Options {
     Options {
         log_file_bytes: 1,
@@ -2108,18 +2141,30 @@ fn turning() -> Options {
 
 #[test]
 fn the_log_is_cut_up_to_what_a_durable_record_covers() {
-    // With room in the file and no file that a record covers, a cut makes
-    // no call of the file layer.
+    // The first cut of a session makes the file that the log turns to
+    // next, and a manifest names it. With that file ready, room in the
+    // file that takes groups and no file that a record covers, a cut
+    // makes no call of the file layer.
     let vfs = sim(31);
     let store = made(&vfs, in_order());
     store
         .commit(&group(MADE_AT + 1, &[]), None)
         .expect("a commit");
+    assert_eq!(log_files(&vfs).len(), 1);
+    store.cut_log().expect("a cut");
+    assert_eq!(log_files(&vfs).len(), 2);
     let ops = vfs.stats().ops;
     store.cut_log().expect("a cut");
     assert_eq!(vfs.stats().ops, ops);
     drop(store);
 
+    let states = |vfs: &SimVfs| -> Vec<FileState> {
+        (manifest_of(vfs).files.iter())
+            .filter(|file| file.kind() == FileKind::Log)
+            .map(|file| file.state())
+            .collect()
+    };
+    let (named_open, closed) = (FileState::Open, FileState::Closed);
     let vfs = sim(31);
     let store = made(&vfs, turning());
     let first = log_files(&vfs);
@@ -2127,27 +2172,33 @@ fn the_log_is_cut_up_to_what_a_durable_record_covers() {
     for raw in [MADE_AT + 1, MADE_AT + 2] {
         store.commit(&group(raw, &[]), None).expect("a commit");
     }
-    // The log turns, and the file before it is durable at its whole
-    // length: no record covers its commits, so it stays.
+    // The first cut of a session finds a turn due and no file ready. It
+    // makes the file, has a manifest name it, turns to it and makes the
+    // next: every commit is durable, the file before the turn is durable
+    // at its whole length and named closed, and a third file is ready.
+    // No record covers the commits of the first, so it stays.
     store.cut_log().expect("a cut");
     assert_eq!(
         store.versions(),
         (version(MADE_AT + 2), version(MADE_AT + 2))
     );
-    let two = log_files(&vfs);
-    assert_eq!((two.len(), two[0]), (2, first[0]));
+    let three = log_files(&vfs);
+    assert_eq!((three.len(), three[0]), (3, first[0]));
+    assert_eq!(states(&vfs), [closed, named_open, named_open]);
     assert_eq!(manifest_of(&vfs).base.log.file.get(), first[0]);
 
     // A record covers them: the file is named no more, and is removed.
+    // The log goes on at the first group of the file behind it.
     store
         .commit(&group(MADE_AT + 3, &[]), None)
         .expect("a commit");
     let (made, _) = write_back(&store, MADE_AT + 2, &[2], 0, &[], 1).expect("a write-back");
     made.hand_over().expect("a hand-over");
     store.cut_log().expect("a cut");
-    let three = log_files(&vfs);
-    assert_eq!((three.len(), three[0]), (2, two[1]));
-    assert_eq!(manifest_of(&vfs).base.log.file.get(), two[1]);
+    let four = log_files(&vfs);
+    assert_eq!((four.len(), four[..2].to_vec()), (3, three[1..].to_vec()));
+    assert_eq!(states(&vfs), [closed, named_open, named_open]);
+    assert_eq!(manifest_of(&vfs).base.log.file.get(), three[1]);
     let gone = dir().join(LOG_DIR).join(numbered_name(
         lignin_format::FileId::new(first[0]).expect("an id"),
         "log",
@@ -2155,11 +2206,12 @@ fn the_log_is_cut_up_to_what_a_durable_record_covers() {
     assert!(vfs.open(&gone, OpenMode::Read).is_err());
 
     // A record that is durable and not handed over covers as well: the
-    // file with the commit behind the first record goes, and the one
-    // file that is left is the one that takes groups.
+    // file with the commit behind the first record goes, and so does the
+    // file behind it, which holds no commit. What is left is the file
+    // that takes groups and the one that is ready.
     let (pending, _) = write_back(&store, MADE_AT + 3, &[5], 0, &[], 2).expect("a write-back");
     store.cut_log().expect("a cut");
-    assert_eq!(log_files(&vfs).len(), 1);
+    assert_eq!(states(&vfs), [named_open, named_open]);
     drop(pending);
     drop(store);
 
@@ -2187,7 +2239,9 @@ fn a_file_of_the_log_that_no_record_covers_is_kept() {
         }
         store.cut_log().expect("a cut");
         drop(store);
-        assert_eq!(log_files(&vfs).len(), if opens { 2 } else { 1 });
+        // The file with the two commits, the one that takes groups and
+        // the one that is ready; without the rule, the last two.
+        assert_eq!(log_files(&vfs).len(), if opens { 3 } else { 2 });
         match open(&vfs, in_order()) {
             Ok(store) => {
                 assert!(opens);
@@ -2273,9 +2327,9 @@ fn a_crash_at_any_moment_of_cuts_of_the_log_loses_no_commit_that_was_durable() {
         }
         if ended {
             lived.expect("a life with no crash");
-            // The file with the commit that no record covers, and the one
-            // that takes groups.
-            assert_eq!(log_files(&vfs).len(), 2);
+            // The file with the commit that no record covers, the one
+            // that takes groups, and the one that is ready.
+            assert_eq!(log_files(&vfs).len(), 3);
             break;
         }
     }
@@ -2386,6 +2440,12 @@ fn not_ready<T: std::fmt::Debug>(result: Result<T, Error>) -> &'static str {
     }
 }
 
+/// The answer to a commit that found a file which takes no group and no
+/// file to turn to.
+fn no_file_ready<T: std::fmt::Debug>(result: Result<T, Error>) {
+    assert!(matches!(result, Err(Error::NoFileReady)), "{result:?}");
+}
+
 #[test]
 fn a_base_that_is_left_in_doubt_is_settled_by_the_next_call_and_ends_no_session() {
     for rename in [true, false] {
@@ -2477,10 +2537,10 @@ fn a_turn_whose_file_cannot_be_named_is_given_up_and_the_log_takes_groups_as_bef
     };
     assert!(vfs.open(&file(before[0] + 1), OpenMode::Read).is_err());
     (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
-    // The next cut turns the log. The id of the file that was made and
-    // removed is used up.
+    // The next cut makes the file, turns the log to it and makes the
+    // next. The id of the file that was made and removed is used up.
     store.cut_log().expect("a cut");
-    assert_eq!(log_files(&vfs), [before[0], before[0] + 2]);
+    assert_eq!(log_files(&vfs), [before[0], before[0] + 2, before[0] + 3]);
     (store.commit(&group(MADE_AT + 3, &[]), None)).expect("a commit");
     store.sync_log().expect("a sync");
     drop(store);
@@ -2510,31 +2570,363 @@ fn a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_
     }
 }
 
+/// No commit waits for a turn (W14). Where the file that takes groups
+/// takes none any more and a file is ready, the commit turns the log
+/// itself: two appends and no sync. Where none is ready the commit is
+/// not taken, says so, and is counted, and a cut makes the file and
+/// turns to it.
 #[test]
-fn a_turn_of_the_log_settles_a_doubt_first_and_turns_only_where_the_log_asks() {
-    for rename in [true, false] {
-        let vfs = sim(74);
+fn a_commit_turns_the_log_itself_where_a_file_is_ready_and_says_so_where_none_is() {
+    let refuse_an_append = |vfs: &SimVfs| {
+        vfs.add_rule(
+            FaultRule::new(Fault::Enospc)
+                .on(OpKind::Append)
+                .times(1)
+                .torn_append(false),
+        );
+    };
+    let vfs = sim(74);
+    let store = made(&vfs, in_order());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    // An append fails: the file takes no group any more, and no file is
+    // ready.
+    refuse_an_append(&vfs);
+    let failed = store.commit(&group(MADE_AT + 2, &[]), None);
+    assert!(
+        matches!(failed, Err(Error::CommitFailed { .. })),
+        "{failed:?}"
+    );
+    assert_eq!((store.ended(), store.stats().no_file_ready), (None, 0));
+    for refused in 1..=2 {
+        no_file_ready(store.commit(&group(MADE_AT + 2, &[]), None));
+        assert_eq!(store.stats().no_file_ready, refused);
+    }
+    assert_eq!(store.versions().0, version(MADE_AT + 1));
+    // The cut makes the file, turns the log to it and makes the next:
+    // the commit is taken, by its one append.
+    store.cut_log().expect("a cut");
+    assert_eq!(log_files(&vfs).len(), 3);
+    let before = vfs.stats();
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    let made = vfs.stats();
+    assert_eq!((made.ops - before.ops, made.syncs - before.syncs), (1, 0));
+    // With a file ready beforehand no commit is refused: the commit
+    // behind an append that failed turns the log itself, by the one
+    // append of the turn and its own, and no sync.
+    refuse_an_append(&vfs);
+    let failed = store.commit(&group(MADE_AT + 3, &[]), None);
+    assert!(
+        matches!(failed, Err(Error::CommitFailed { .. })),
+        "{failed:?}"
+    );
+    let before = vfs.stats();
+    (store.commit(&group(MADE_AT + 3, &[]), None)).expect("a commit behind a turn");
+    let made = vfs.stats();
+    assert_eq!((made.ops - before.ops, made.syncs - before.syncs), (2, 0));
+    assert_eq!(store.stats().no_file_ready, 2);
+    // That turn used the file up, and the next cut makes another.
+    store.cut_log().expect("a cut");
+    assert_eq!(log_files(&vfs).len(), 4);
+    store.sync_log().expect("a sync");
+    drop(store);
+    let store = open(&vfs, in_order()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 3));
+}
+
+/// With no file ready, a file of the log that is full goes on taking
+/// groups past its size (W14): no commit is refused for it, and none
+/// waits or makes another call of the file layer than its one append.
+#[test]
+fn a_full_file_goes_on_taking_groups_while_no_file_is_ready() {
+    let vfs = sim(76);
+    let store = made(&vfs, turning());
+    let calls = |vfs: &SimVfs, commit: &dyn Fn()| {
+        let before = vfs.stats();
+        commit();
+        let made = vfs.stats();
+        (made.ops - before.ops, made.syncs - before.syncs)
+    };
+    let commit = |raw: u64| {
+        calls(&vfs, &|| {
+            store.commit(&group(raw, &[]), None).expect("a commit");
+        })
+    };
+    for raw in MADE_AT + 1..=MADE_AT + 20 {
+        assert_eq!(commit(raw), (1, 0), "{raw}");
+        assert!(store.log().is_due() && !store.log().has_ready());
+    }
+    assert_eq!((log_files(&vfs).len(), store.stats().no_file_ready), (1, 0));
+    assert_eq!(store.stats().log_turns, 0);
+    // A cut makes the file, turns the log to it and makes the next. From
+    // then on the commit whose group fills the file turns the log, by
+    // one more append.
+    store.cut_log().expect("a cut");
+    assert_eq!(log_files(&vfs).len(), 3);
+    assert!(!store.log().is_due() && store.log().has_ready());
+    assert_eq!(store.stats().log_turns, 1);
+    assert_eq!(commit(MADE_AT + 21), (2, 0));
+    assert!(!store.log().has_ready());
+    assert_eq!(store.stats().log_turns, 2);
+    // With none ready again, the next goes on in the file the log has.
+    assert_eq!(commit(MADE_AT + 22), (1, 0));
+    let counted = store.stats();
+    assert_eq!((counted.no_file_ready, counted.log_turns), (0, 2));
+    store.sync_log().expect("a sync");
+    drop(store);
+    let store = open(&vfs, turning()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 22));
+}
+
+/// A turn whose append is refused is given up (L3): the commit whose
+/// group filled the file has happened all the same, the log goes on in
+/// the file it has, and the file that was ready is named no more by the
+/// next manifest and is removed. Whatever of its start record is in it,
+/// an open takes nothing from it.
+#[test]
+fn a_turn_whose_append_is_refused_leaves_the_commit_and_the_log_as_they_are() {
+    for torn in [false, true] {
+        let vfs = sim(77);
         let store = made(&vfs, turning());
-        store
-            .commit(&group(MADE_AT + 1, &[]), None)
-            .expect("a commit");
-        // The log asks for no turn: none is made.
-        store.turn_log().expect("no turn");
-        assert_eq!(log_files(&vfs).len(), 1, "{rename}");
-        // A cut that turns the log is left in doubt. The turn that a
-        // commit asks for has the turn of the store, and settles the doubt
-        // before it replaces the manifest. Then the log asks for no turn
-        // any more: it has turned, or it takes groups as before.
-        in_doubt(&vfs, rename);
-        assert!(not_ready(store.cut_log()).contains("in doubt"), "{rename}");
-        store.turn_log().expect("a doubt that is settled");
-        assert!(!store.log().needs_turn(), "{rename}");
-        assert_eq!(log_files(&vfs).len(), 1 + usize::from(!rename), "{rename}");
+        store.cut_log().expect("a cut");
+        let named = log_files(&vfs);
+        assert_eq!(named.len(), 2);
+        let file = |number: u32| {
+            let id = lignin_format::FileId::new(number).expect("an id");
+            dir().join(LOG_DIR).join(numbered_name(id, "log"))
+        };
+        vfs.add_rule(
+            FaultRule::new(Fault::Enospc)
+                .on(OpKind::Append)
+                .at(file(named[1]))
+                .times(1)
+                .torn_append(torn),
+        );
+        // The group fills the file, and the append of the turn is refused.
+        (store.commit(&group(MADE_AT + 1, &[]), None)).expect("a commit");
+        assert_eq!(store.versions().0, version(MADE_AT + 1), "{torn}");
+        assert!(store.log().is_due() && !store.log().has_ready(), "{torn}");
+        assert_eq!((store.ended(), store.stats().no_file_ready), (None, 0));
+        // The next commit goes on in the file the log has.
         (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+        store.sync_log().expect("a sync");
+        // In every state a crash leaves now, an open takes nothing from
+        // the file that was to be turned to, which the manifest names.
+        for after in crash_states(&vfs) {
+            let store = open(&after, turning()).expect("the store");
+            assert_eq!(store.versions().0, version(MADE_AT + 2), "{torn}");
+        }
+        // The next cut names that file no more and removes it, makes
+        // another, turns the log to it and makes the next.
+        store.cut_log().expect("a cut");
+        assert_eq!(
+            log_files(&vfs),
+            [named[0], named[1] + 1, named[1] + 2],
+            "{torn}"
+        );
+        assert!(vfs.open(&file(named[1]), OpenMode::Read).is_err(), "{torn}");
+        (store.commit(&group(MADE_AT + 3, &[]), None)).expect("a commit");
         store.sync_log().expect("a sync");
         drop(store);
         let store = open(&vfs, turning()).expect("the store");
-        assert_eq!(store.versions().0, version(MADE_AT + 2), "{rename}");
+        assert_eq!(store.versions().0, version(MADE_AT + 3), "{torn}");
+    }
+}
+
+/// A commit that turns the log while a cut is under way takes the file
+/// that was ready, and leaves a file that is not durable, behind which
+/// no file is made. The cut goes round again, and ends with a file to
+/// turn to (W11).
+#[test]
+fn a_cut_that_a_commit_turns_the_log_under_ends_with_a_file_to_turn_to() {
+    // A file is full at its second group.
+    let one = group(MADE_AT + 1, &[]).len() as u64;
+    let options = Options {
+        log_file_bytes: lignin_format::v2::log::FIRST_ITEM_OFFSET + one + 1,
+        ..in_order()
+    };
+    let (sim, store, gate) = made_holding_with(80, options);
+    store.cut_log().expect("a cut");
+    // The second commit fills the file and turns the log; a cut makes the
+    // next file to turn to; and a write-back covers the two commits, so
+    // that the next cut has the first file to name no more.
+    for raw in [MADE_AT + 1, MADE_AT + 2] {
+        store.commit(&group(raw, &[]), None).expect("a commit");
+    }
+    store.cut_log().expect("a cut");
+    let (made, _) = write_back(&store, MADE_AT + 2, &[2], 0, &[], 1).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    (store.commit(&group(MADE_AT + 3, &[]), None)).expect("a commit");
+    let before = log_files(&sim);
+    assert_eq!(before.len(), 3);
+    assert!(store.log().has_ready() && !store.log().is_due());
+    // The cut enters with a file ready and nothing due. At its first
+    // sync a commit fills the file and turns the log.
+    let (cut, held) = at_each_sync(
+        &gate,
+        || store.cut_log(),
+        |at| {
+            if at == 0 {
+                (store.commit(&group(MADE_AT + 4, &[]), None)).expect("a commit");
+                assert!(!store.log().has_ready());
+                assert_eq!(store.log().turned_from(), 2);
+            }
+        },
+    );
+    cut.expect("a cut");
+    assert!(held > 1, "{held}");
+    // The log takes groups and has a file to turn to; the covered file
+    // is gone, the file that the commit turned from is closed, and the
+    // manifest names the file to turn to next.
+    assert!(store.log().has_ready() && !store.log().needs_turn());
+    let after = log_files(&sim);
+    assert_eq!(after[..2], before[1..]);
+    assert_eq!(after.len(), 3);
+    let states: Vec<FileState> = (manifest_of(&sim).files.iter())
+        .filter(|file| file.kind() == FileKind::Log)
+        .map(|file| file.state())
+        .collect();
+    assert_eq!(
+        states,
+        [FileState::Closed, FileState::Open, FileState::Open]
+    );
+    store.sync_log().expect("a sync");
+    drop(store);
+    let store = open(&sim, options).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 4));
+}
+
+/// A turn is counted where the commit that made it fails behind it: the
+/// log has turned, by the one append, and the group of the commit did
+/// not reach the file it turned to.
+#[test]
+fn a_turn_is_counted_where_the_commit_behind_it_fails() {
+    let vfs = sim(81);
+    let store = made(&vfs, in_order());
+    store.cut_log().expect("a cut");
+    let named = log_files(&vfs);
+    assert_eq!(named.len(), 2);
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let refuse =
+        |rule: FaultRule| vfs.add_rule(rule.on(OpKind::Append).times(1).torn_append(false));
+    // An append is refused: the file takes no group any more.
+    refuse(FaultRule::new(Fault::Enospc));
+    let failed = store.commit(&group(MADE_AT + 2, &[]), None);
+    assert!(
+        matches!(failed, Err(Error::CommitFailed { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(store.stats().log_turns, 0);
+    // The next commit turns the log, and the append of its group, the
+    // second to the file it turned to, is refused.
+    let id = lignin_format::FileId::new(named[1]).expect("an id");
+    let turned_to = dir().join(LOG_DIR).join(numbered_name(id, "log"));
+    refuse(FaultRule::new(Fault::Enospc).at(turned_to).skip(1));
+    let failed = store.commit(&group(MADE_AT + 2, &[]), None);
+    assert!(
+        matches!(failed, Err(Error::CommitFailed { .. })),
+        "{failed:?}"
+    );
+    let counted = store.stats();
+    assert_eq!((counted.log_turns, counted.no_file_ready), (1, 0));
+    assert_eq!(store.versions().0, version(MADE_AT + 1));
+    assert!(store.log().needs_turn() && !store.log().has_ready());
+    // The file it turned to takes no group either, and none is ready.
+    no_file_ready(store.commit(&group(MADE_AT + 2, &[]), None));
+    store.cut_log().expect("a cut");
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    let counted = store.stats();
+    assert_eq!((counted.log_turns, counted.no_file_ready), (2, 1));
+    store.sync_log().expect("a sync");
+    drop(store);
+    let store = open(&vfs, in_order()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 2));
+}
+
+/// A base that is made between a turn and the next sync of the log
+/// names the file that the log turned from closed, where it is durable
+/// to its end, and the file that takes groups with its header alone:
+/// its start record is not durable. In every state a crash leaves then,
+/// an open ends the log in the file before, or follows the turn (L8); it
+/// refuses none of them.
+#[test]
+fn a_base_between_a_turn_and_a_sync_leaves_a_log_that_reads() {
+    let vfs = sim(79);
+    let store = made(&vfs, in_order());
+    store.cut_log().expect("a cut");
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    // An append is refused and taken back: the file is made durable as
+    // it is, and takes no group any more.
+    vfs.add_rule(
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false),
+    );
+    assert!(matches!(
+        store.commit(&group(MADE_AT + 2, &[]), None),
+        Err(Error::CommitFailed { .. })
+    ));
+    // The next commit turns the log before its group, and nothing of the
+    // turn is durable.
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit behind a turn");
+    assert_eq!(
+        store.versions(),
+        (version(MADE_AT + 2), version(MADE_AT + 1))
+    );
+    store.base().expect("a base");
+    let named: Vec<(FileState, u64)> = (manifest_of(&vfs).files.iter())
+        .filter(|file| file.kind() == FileKind::Log)
+        .map(|file| (file.state(), file.valid_len()))
+        .collect();
+    assert_eq!(named.len(), 2);
+    assert_eq!(
+        (named[0].0, named[1]),
+        (FileState::Closed, (FileState::Open, 20))
+    );
+    drop(store);
+    let mut met = BTreeSet::new();
+    for after in crash_states(&vfs) {
+        let store = open(&after, in_order()).expect("the store");
+        met.insert(store.versions().0.get());
+    }
+    assert_eq!(
+        met.into_iter().collect::<Vec<_>>(),
+        [MADE_AT + 1, MADE_AT + 2]
+    );
+}
+
+/// The log turns only to a file that a durable manifest names (L3). The
+/// store without the rule turns to a file as soon as it is made: the
+/// group in it is made durable, and no open finds it.
+#[test]
+fn a_file_that_the_log_turns_to_is_named_by_a_durable_manifest_first() {
+    for (rules, kept) in [
+        (Rules::ALL, true),
+        (Rules::ALL.without(Rule::ReadyNamed), false),
+    ] {
+        let vfs = sim(78);
+        let store = made(&vfs, Options { rules, ..turning() });
+        store.cut_log().expect("a cut");
+        // With the rule the cut's manifest names the file. Without it no
+        // manifest is made, and the file is the log's as soon as it is
+        // made: no durable manifest names it.
+        assert_eq!(log_files(&vfs).len(), if kept { 2 } else { 1 });
+        assert!(store.log().has_ready());
+        // The first group fills the file and the log turns; the second
+        // lies in the file it turned to. Both are made durable.
+        for raw in [MADE_AT + 1, MADE_AT + 2] {
+            store.commit(&group(raw, &[]), None).expect("a commit");
+        }
+        assert_eq!(store.sync_log().expect("a sync"), version(MADE_AT + 2));
+        drop(store);
+        let found = open(&vfs, turning()).expect("the store").versions().0;
+        assert_eq!(found, version(MADE_AT + if kept { 2 } else { 1 }), "{kept}");
     }
 }
 
@@ -2672,10 +3064,24 @@ fn a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for() {
     let (made, _) = write_back(&store, MADE_AT + 4, &[3], 0, &[], 1).expect("a write-back");
     assert_eq!(made_since(&vfs), 3);
     made.hand_over().expect("a hand-over");
-    // A cut that turns the log: the file that the turn begins and its
-    // name, the new manifest and its name. The log was durable.
+    // The first cut of a session, with a turn due and no file ready:
+    // the file to turn to and its name, the manifest that names it and
+    // its name; then, behind the turn, the start of the file that takes
+    // groups now, the next file to turn to and its name, the manifest
+    // and its name. The log was durable.
     store.cut_log().expect("a cut");
-    assert_eq!(made_since(&vfs), 4);
+    assert_eq!(made_since(&vfs), 9);
+    // With a file ready, nothing to turn and nothing to cut: none.
+    store.cut_log().expect("a cut");
+    assert_eq!(made_since(&vfs), 0);
+    // A commit whose group fills the file turns the log itself: none.
+    (store.commit(&group(MADE_AT + 5, &[]), None)).expect("a commit");
+    assert_eq!(made_since(&vfs), 0);
+    // The cut behind it: the file that the log turned from and the one
+    // that takes groups now, the next file to turn to and its name, the
+    // manifest and its name.
+    store.cut_log().expect("a cut");
+    assert_eq!(made_since(&vfs), 6);
     // A base: its pages, the file its journal goes on in and that file's
     // name, the new manifest and its name.
     store.base().expect("a base");
@@ -2741,43 +3147,62 @@ fn made_holding_with(seed: u64, options: Options) -> (SimVfs, Store, Arc<Gate>) 
 }
 
 #[test]
-fn a_commit_that_comes_while_the_log_turns_takes_nothing_and_none_is_lost() {
+fn a_commit_that_comes_while_the_log_is_rolled_is_taken_and_none_is_lost() {
     let (sim, store, gate) = made_holding_with(70, turning());
-    store
-        .commit(&group(MADE_AT + 1, &[]), None)
-        .expect("a commit");
-    let mut refused = 0;
-    let (cut, held) = at_each_sync(
-        &gate,
-        || store.cut_log(),
-        |at| {
-            // The turn is under way. No lock is held over its syncs, and
-            // the sync of the log is made by the one path of the log's
-            // syncs.
-            assert!(store.log.try_lock().is_ok());
-            assert!(store.state.try_lock().is_ok());
-            assert_eq!(store.sync_turn.try_lock().is_err(), at == 0, "{at}");
-            // The log takes no group: the file that the turn closes ends
-            // where its manifest says. A commit takes nothing, and says
-            // so; a view reads.
-            let why = not_ready(store.commit(&group(MADE_AT + 2, &[]), None));
-            assert!(why.contains("turn"), "{why}");
-            refused += 1;
-            assert!(store.view().page(page(2)).is_ok());
-        },
-    );
-    cut.expect("a cut");
-    // The log, the file it turns to with its name, the new manifest, and
-    // the name of the manifest.
-    assert_eq!((held, refused), (4, 4));
-    assert_eq!(store.versions().0, version(MADE_AT + 1));
-    // The turn is made: the commit is taken, in the file the log turned
-    // to, and an open finds every commit.
-    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    let mut last = MADE_AT + 1;
+    store.commit(&group(last, &[]), None).expect("a commit");
+    // Three rolls, with a commit at every sync of each. A file is full at
+    // its first group, so a commit turns the log as soon as a file is
+    // ready: the commits take each file that a round makes, and a roll
+    // that they outrun through all its rounds says that it has no file
+    // to turn to yet. One that answers `Ok` has left one.
+    let mut syncs = Vec::new();
+    let mut outrun = 0;
+    for _ in 0..3 {
+        let (cut, held) = at_each_sync(
+            &gate,
+            || store.cut_log(),
+            |_| {
+                // The roll is under way. No lock that a commit or a
+                // reader takes is held over its syncs: at each of them a
+                // commit is taken, and a view reads.
+                assert!(store.log.try_lock().is_ok());
+                assert!(store.state.try_lock().is_ok());
+                last += 1;
+                (store.commit(&group(last, &[]), None)).expect("a commit");
+                assert!(store.view().page(page(2)).is_ok());
+            },
+        );
+        match cut {
+            Ok(()) => assert!(store.log().has_ready() && !store.log().needs_turn()),
+            Err(Error::NotReady { why }) => {
+                assert!(why.contains("no file to turn to yet"), "{why}");
+                assert!(!store.log().has_ready() && !store.log().needs_turn());
+                outrun += 1;
+            }
+            Err(other) => panic!("{other}"),
+        }
+        syncs.push(held);
+    }
+    eprintln!("a commit at each sync of three rolls: {syncs:?} syncs, {outrun} rolls outrun");
+    // The log, the file to turn to with its name, the manifest and its
+    // name, at the least in one of them.
+    assert!(syncs.iter().all(|held| *held >= 1), "{syncs:?}");
+    assert!(syncs.iter().any(|held| *held >= 4), "{syncs:?}");
+    assert!(outrun > 0);
+    assert_eq!(store.versions().0, version(last));
+    // No commit was refused, and the log turned behind commits.
+    let counted = store.stats();
+    assert_eq!(counted.no_file_ready, 0);
+    assert!(counted.log_turns >= 3, "{}", counted.log_turns);
+    // With no commit under it, a cut ends with a file to turn to.
+    store.cut_log().expect("a cut");
+    assert!(store.log().has_ready() && !store.log().needs_turn());
+    // An open finds every commit.
     store.sync_log().expect("a sync");
     drop(store);
     let store = open(&sim, turning()).expect("the store");
-    assert_eq!(store.versions().0, version(MADE_AT + 2));
+    assert_eq!(store.versions().0, version(last));
 }
 
 #[test]
@@ -2787,6 +3212,8 @@ fn a_commit_whose_append_was_taken_back_is_settled_with_no_lock_of_the_log_held(
         .commit(&group(MADE_AT + 1, &[]), None)
         .expect("a commit");
     store.sync_log().expect("a sync");
+    // A file is ready for the log to turn to.
+    store.cut_log().expect("a cut");
     // The append is refused and leaves nothing: the file is made durable
     // as it is before the failure is answered.
     sim.add_rule(
@@ -2807,9 +3234,10 @@ fn a_commit_whose_append_was_taken_back_is_settled_with_no_lock_of_the_log_held(
     );
     assert_eq!(held, 1);
     assert!(matches!(failed, Err(Error::CommitFailed { .. })));
-    // The next commit turns the log first, and is taken.
+    // The next commit turns the log itself, by one append, and is taken.
     (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
     assert_eq!(store.versions().0, version(MADE_AT + 2));
+    assert_eq!(store.stats().no_file_ready, 0);
     // Where the sync is refused too, whether a crash brings the group
     // back is not known: the commit says so, and the session has ended.
     sim.add_rule(

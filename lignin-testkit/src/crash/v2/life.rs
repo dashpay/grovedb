@@ -472,6 +472,7 @@ impl<'s> Session<'s> {
         let loaded = (self.loaded.as_ref())
             .filter(|_| adopt)
             .map(|pending| &pending.loaded);
+        let turns = self.store.stats().log_turns;
         match self.store.commit(&bytes, loaded) {
             Ok(committed) => {
                 t.model.committed(commit);
@@ -480,6 +481,9 @@ impl<'s> Session<'s> {
                     expect.last = raw;
                 });
                 count(t.tally, "commits", 1);
+                if self.store.stats().log_turns > turns {
+                    count(t.tally, "commits that turned the log", 1);
+                }
                 if adopt {
                     self.loaded = None;
                     count(t.tally, "commits that adopted a load", 1);
@@ -494,6 +498,15 @@ impl<'s> Session<'s> {
                     ));
                 }
                 Ok(Step::Done)
+            }
+            // The file of the log takes no group since an append to it
+            // failed, and no file is ready for the log to turn to: the
+            // commit has not happened, the store says so and counts it,
+            // and a cut makes the file. Only a fault brings that.
+            Err(Error::NoFileReady) if t.faults => {
+                t.watch.expecting(|expect| expect.commit = None);
+                count(t.tally, "commits that found no file ready", 1);
+                self.cut(t)
             }
             Err(error) => {
                 // Whatever else it says, the commit has not happened and
@@ -600,9 +613,12 @@ impl<'s> Session<'s> {
     }
 
     fn cut(&mut self, t: &mut Tools<'_>) -> Result<Step, Failure> {
+        let turns = self.store.stats().log_turns;
         match self.store.cut_log() {
             Ok(()) => {
                 count(t.tally, "cuts of the log", 1);
+                let turned = self.store.stats().log_turns - turns;
+                count(t.tally, "turns of the log by a cut", turned);
                 Ok(Step::Done)
             }
             Err(error) => self.failed(t, "a cut of the log", &error),

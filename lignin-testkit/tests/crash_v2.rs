@@ -32,6 +32,8 @@ fn campaign_of(seed: u64, runs: u64, shape: Shape) -> lignin_testkit::crash::v2:
 
 #[test]
 fn runs_with_every_kind_of_faults_are_clean() {
+    // The log turns in these runs, behind a commit and in a cut.
+    let mut turns = [0, 0];
     for (seed, faults) in [(1, Faults::None), (2, Faults::Syncs), (3, Faults::All)] {
         assert_eq!(Faults::of_seed(seed), faults);
         let report = campaign_of(seed, 2, quick());
@@ -44,7 +46,15 @@ fn runs_with_every_kind_of_faults_are_clean() {
                 "{name}\n{report}"
             );
         }
+        let counted = |name: &str| report.tally.get(name).copied().unwrap_or(0);
+        turns[0] += counted("commits that turned the log");
+        turns[1] += counted("turns of the log by a cut");
     }
+    eprintln!(
+        "the log turned behind {} commits and in cuts {} times",
+        turns[0], turns[1]
+    );
+    assert!(turns.iter().all(|count| *count > 0), "{turns:?}");
 }
 
 #[test]
@@ -72,7 +82,7 @@ fn a_state_that_a_crash_left_goes_on_as_a_lineage_of_its_own() {
 
 /// The first seed from 1 on whose run finds something with `planted`, and
 /// what it finds.
-fn found(planted: Planted, runs: u64) -> (u64, Kind) {
+fn found(planted: Planted, runs: u64) -> (u64, Kind, String) {
     let shape = Shape {
         planted: Some(planted),
         faults: Some(Faults::None),
@@ -81,7 +91,7 @@ fn found(planted: Planted, runs: u64) -> (u64, Kind) {
     let report = campaign_of(1, runs, shape);
     let first = report.violations.first();
     let first = first.unwrap_or_else(|| panic!("{planted:?} was not found\n{report}"));
-    (first.seed, first.failure.kind)
+    (first.seed, first.failure.kind, first.failure.what.clone())
 }
 
 #[test]
@@ -93,7 +103,7 @@ fn a_rule_that_is_taken_out_is_found_and_its_seed_is_clean_with_the_rule() {
             &[Kind::NotRecovered, Kind::NotCommitted, Kind::Inconsistent][..],
         ),
     ] {
-        let (seed, kind) = found(Planted::Rule(rule), 12);
+        let (seed, kind, _) = found(Planted::Rule(rule), 12);
         assert!(kinds.contains(&kind), "{rule}: {kind:?}");
         let clean = Shape {
             faults: Some(Faults::None),
@@ -112,8 +122,15 @@ fn a_sync_that_the_file_layer_reports_and_does_not_make_is_found() {
         part: "/log/",
         after: 1,
     };
-    let (_, kind) = found(Planted::File(lost), 12);
-    assert_eq!(kind, Kind::NotCommitted);
+    let (_, kind, what) = found(Planted::File(lost), 12);
+    // A commit that was reported durable is gone, or a file of the log,
+    // open or closed, is shorter than the length that a manifest says is
+    // durable of it.
+    match kind {
+        Kind::NotCommitted => {}
+        Kind::NotRecovered => assert!(what.contains("shorter than the manifest says"), "{what}"),
+        other => panic!("{other:?}: {what}"),
+    }
 }
 
 fn command(arguments: &[&str]) -> (u8, String) {

@@ -78,13 +78,39 @@
 //!   write-back. No write is taken up after it; those that were under way
 //!   end, in places of the write-back that nothing names and that are
 //!   free again with it.
-//! - **W11. The log is cut up to what a durable record covers**
-//!   ([`Store::cut_log`]): the log turns to another file once the one
-//!   that takes groups holds [`Options::log_file_bytes`](super::Options),
-//!   and a file of it is named no more, and then removed, only when a
+//! - **W11. The log is cut up to what a durable record covers, and
+//!   has a file to turn to** ([`Store::cut_log`]). The call turns the
+//!   log, by one append, once the file that takes groups holds
+//!   [`Options::log_file_bytes`](super::Options) or takes no group any
+//!   more; makes the file that the log turns to next, where none is
+//!   ready, and has a durable manifest name it; and has that manifest
+//!   name no file of the log any more, which is then removed, where a
 //!   record of a write-back that is durable covers every commit in it.
+//!   It goes on until the log takes groups and has a file to turn to:
+//!   an open leaves none, so the first call of a session that finds a
+//!   turn due makes the file, turns to it and makes the next, with a
+//!   manifest for each; and a commit that turns the log while the call
+//!   is under way takes the file that was ready, so the call makes
+//!   another, with a manifest more. It makes four rounds at most. A
+//!   call that answers `Ok` leaves a log that takes groups and has a
+//!   file to turn to; where commits took each file as fast as it was
+//!   made, the call answers that it is not ready
+//!   ([`Error::NotReady`]), with the log taking groups, and is made
+//!   again. A commit goes on through all of it.
 //!   The file before a turn is durable at its whole length before a
-//!   manifest names it closed.
+//!   manifest names it closed, and the log goes on, in a manifest, in a
+//!   file whose start record is durable.
+//! - **W14. No commit waits for a turn.** A commit turns the log itself,
+//!   by the one append and with a file that is ready: behind its group,
+//!   where that fills the file, and before it, where the file takes no
+//!   group any more. With no file ready, a file that is full goes on
+//!   taking groups; where the file takes none any more the commit is
+//!   not taken, says so by an error of its own
+//!   ([`Error::NoFileReady`]), and is counted
+//!   ([`StoreStats::no_file_ready`](super::StoreStats)). It has changed
+//!   nothing; a call of [`Store::cut_log`] makes the file and turns to
+//!   it, and the commit is taken when it is made again, in the same
+//!   session.
 //! - **F1. The last page number of every directory range is the store's
 //!   own.** A directory page of the table stands for 1,042,441 page
 //!   numbers, and the format writes none that has no page while a higher
@@ -99,10 +125,14 @@
 //! - **W5. A sync that failed ends the session for every write.** After a
 //!   sync of the log or of a page file that failed, the store takes no
 //!   commit, no load and no write-back, and says why; reads go on.
-//! - **W6. No lock is held over a sync.** The lock of what the store
-//!   knows of itself is held over no call of the file layer, the lock of
-//!   the log over an append and no more, and what replaces the manifest
-//!   has a turn that is taken only by trying.
+//! - **W6. Neither the lock over what the store knows of itself nor the
+//!   log's lock is held over a sync.** The first is held over no call of
+//!   the file layer, the log's over an append and over no sync. What is
+//!   held over a sync is a turn: that of the log's syncs, which go one
+//!   at a time, so that a second waits for the first; and that of
+//!   whoever replaces the manifest or records a write-back, which is
+//!   taken only by trying, and whose holder alone takes the journal's
+//!   lock.
 
 use std::{
     cell::Cell,
@@ -131,7 +161,7 @@ use super::{
     image::held,
     journal::{NotRecorded, Recorded},
     ledger::SessionId,
-    log::{group_facts, LogFile, NotAppended, Turning},
+    log::{group_facts, LogFile, NotAppended},
     pool::Frame,
     rules::Rule,
     seam::{Load, Places, WriteBack},
@@ -144,6 +174,17 @@ const RUN: usize = 256;
 
 /// Why a turn or a cut of the log was not made.
 const NOT_TURNED: &str = "the log could not turn to another file yet";
+
+/// Why a cut of the log ended with no file for the log to turn to.
+const NO_FILE_YET: &str =
+    "commits turned the log to each file as it was made, and it has no file to turn to yet";
+
+/// The rounds a cut of the log makes at most, which is four, to end with
+/// a log that takes groups and has a file to turn to: two where a turn is
+/// due and no file is ready, and one more for each commit that turned the
+/// log under it. A cut that commits outrun through all four says that it
+/// is not ready.
+const ROLL_ROUNDS: usize = 4;
 
 /// Why a call was not taken while a replacement of the manifest is in
 /// doubt.
@@ -191,9 +232,6 @@ impl Store {
             return Err(Error::Ended { why });
         }
         self.settle(false)?;
-        if self.log().needs_turn() {
-            self.turn_log()?;
-        }
         let session = match loaded {
             Some(loaded) => Some(loaded.session.get().ok_or(Error::NoSession)?),
             None => None,
@@ -231,10 +269,10 @@ impl Store {
                 };
             }
             Err(NotAppended::Unsettled(error)) => return Err(Error::Unsettled { error }),
+            // The log turns by itself where a file is ready (W14).
             Err(NotAppended::NeedsTurn) => {
-                return Err(Error::NotReady {
-                    why: "the log has to turn to another file",
-                });
+                (self.core.no_file_ready).fetch_add(1, Ordering::Relaxed);
+                return Err(Error::NoFileReady);
             }
             Err(NotAppended::Ended(why)) => return Err(Error::Ended { why }),
         }
@@ -262,30 +300,24 @@ impl Store {
         self.log().end_sync(ticket, result)
     }
 
-    /// Turns the log to another file where it asks for one (W2): a
-    /// manifest that names the file before closed, at the length of its
-    /// groups, and the next one open.
-    pub(super) fn turn_log(&self) -> Result<(), Error> {
-        let Ok(_turn) = self.turn.try_lock() else {
-            return Err(Error::NotReady { why: NOT_TURNED });
-        };
-        // With the turn nothing but this call replaces the manifest. A
-        // replacement that another call left in doubt meanwhile is
-        // settled first (W13), and that, or the turn of another commit,
-        // may have left nothing to turn.
-        self.settle(true)?;
-        if !self.log().needs_turn() {
-            return Ok(());
-        }
-        self.name_log_files(true, None)
-    }
-
-    /// Cuts the log (W11): turns it to another file once the one that
-    /// takes groups holds [`Options::log_file_bytes`](super::Options), and
-    /// has a durable manifest name no file of it whose every commit a
-    /// durable record of a write-back covers. Those files are removed.
-    /// Where there is nothing to turn and nothing to cut it makes no call
-    /// of the file layer.
+    /// Cuts the log, and makes the file for it to turn to where none is
+    /// ready (W11). `Ok` says that the log takes groups and has a file to
+    /// turn to. A call that finds a file ready, no turn due, no file of
+    /// the log covered and no replacement of the manifest in doubt makes
+    /// no call of the file layer. Any other makes the log durable; turns
+    /// it, by one append, once the file that takes groups holds
+    /// [`Options::log_file_bytes`](super::Options) or takes no group any
+    /// more; makes the file that the log turns to next, where none is
+    /// ready; and, where it made a file or a file is covered, has a
+    /// durable manifest name the file it made, and no file of the log
+    /// whose every commit a durable record of a write-back covers. Those
+    /// files are removed. It goes on until the log takes groups and has
+    /// a file to turn to: where a turn is due and no file is ready, it
+    /// makes the file, turns to it, and makes the next; and where a
+    /// commit turned the log under it, it makes another file. Where
+    /// commits took each file as fast as it was made, through four
+    /// rounds, the call answers [`Error::NotReady`] with the log taking
+    /// groups, and is made again. A call that fails can be made again.
     pub fn cut_log(&self) -> Result<(), Error> {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
@@ -295,11 +327,7 @@ impl Store {
         };
         self.settle(true)?;
         let covers = self.state().ledger.recorded_covers();
-        let turn = {
-            let log = self.log();
-            log.needs_turn() || log.active_len() >= self.options().log_file_bytes
-        };
-        self.name_log_files(turn, Some(covers))
+        self.roll(covers)
     }
 
     /// Writes `runs`, each the images that lie one behind the other from
@@ -344,87 +372,136 @@ impl Store {
         }
     }
 
-    /// Replaces the manifest by one that names the files of the log as
-    /// they are after a turn, where `turn` asks for one, and without
-    /// those whose every commit is at or below `cut`. The caller has the
-    /// turn.
-    fn name_log_files(&self, turn: bool, cut: Option<CommitVersion>) -> Result<(), Error> {
-        let not_ready = Error::NotReady { why: NOT_TURNED };
-        let vfs = &*self.core.vfs;
-        // A turn: from here on the log takes no group, so that the file
-        // it closes ends where the manifest of the turn says. Every group
-        // is made durable, by the one path of the log's syncs, and the
-        // file the log turns to is made: with no lock held (W6).
-        let turning = match turn {
-            true => Some(self.log().begin_turn()?),
-            false => None,
-        };
-        let mut next = None;
-        if let Some(turning) = &turning {
-            let made = self.sync_log().and_then(|_| {
-                let (made, left) = turning.make(vfs, &self.core.dir);
-                if left {
-                    self.log().used(turning);
-                }
-                made
-            });
-            match made {
-                Ok(file) => next = Some(file),
-                Err(error) => {
-                    self.log().not_turned(turning);
-                    return Err(error);
-                }
+    /// What [`Self::cut_log`] does, with the turn: the log is made
+    /// durable, turned where it is due, given a file to turn to next, and
+    /// named by a manifest without the files whose every commit is at or
+    /// below `cut`. Where a turn is due and no file is ready, that is one
+    /// round with no turn, for the manifest that names the file, and a
+    /// second with it. The roll runs under the turn that
+    /// [`Self::cut_log`] took by trying, and each sync of the log in it
+    /// under the turn of those. Neither the lock over what the store
+    /// knows of itself nor the log's is held over a sync (W6), and no
+    /// commit waits for the roll (W14); one whose append was taken back
+    /// makes a sync of the log of its own, and waits its turn for that.
+    fn roll(&self, cut: CommitVersion) -> Result<(), Error> {
+        {
+            let log = self.log();
+            if log.has_ready() && !log.is_due() && log.covered(cut) == 0 {
+                return Ok(());
             }
         }
-        let (live, covered) = {
+        // A round turns the log where a file is ready, and makes the file
+        // to turn to next where none is. A turn that is due and has no
+        // file to turn to waits for the manifest that names one, which
+        // is a round. A commit that turns the log under a round takes
+        // the file that was ready and leaves a file that is not durable,
+        // behind which none is made. So the roll goes round until the
+        // log takes groups and has a file to turn to, four rounds at
+        // most. Where commits turned the log to each file as fast as it
+        // was made, it has none then, and the roll says so: it is made
+        // again.
+        for _ in 0..ROLL_ROUNDS {
+            self.roll_once(cut)?;
             let log = self.log();
-            let live = log.live(next.as_ref());
-            let covered = cut.map_or(0, |cut| log.covered(cut, next.is_some()));
-            (live, covered)
+            if log.has_ready() && !log.is_due() {
+                return Ok(());
+            }
+        }
+        let log = self.log();
+        match (log.needs_turn(), log.has_ready()) {
+            (true, _) => Err(Error::NotReady { why: NOT_TURNED }),
+            (false, false) => Err(Error::NotReady { why: NO_FILE_YET }),
+            // The file is full once more, and a file is ready: the next
+            // commit turns the log itself.
+            (false, true) => Ok(()),
+        }
+    }
+
+    /// One round of [`Self::roll`]: a sync, the turn where it is due and
+    /// a file is ready, the file to turn to next where none is, and the
+    /// manifest.
+    fn roll_once(&self, cut: CommitVersion) -> Result<(), Error> {
+        let not_ready = Error::NotReady { why: NOT_TURNED };
+        let vfs = &*self.core.vfs;
+        let rules = self.options().rules;
+        // Every group is durable before the file that holds it can be
+        // named closed, by the one path of the log's syncs; and again
+        // behind a turn, for the end of the file before and the start
+        // record of the one that takes groups now.
+        self.sync_log()?;
+        if self.log().turn_where_due() {
+            self.sync_log()?;
+        }
+        // The file that the log turns to next, where none is ready: made
+        // under the cut's turn alone, and durable with its name before a
+        // manifest names it. A turn that happened meanwhile took a file that an
+        // earlier manifest named, and left the file before it open: then
+        // no file is made, since only the last two files are open (L7).
+        let mut made = None;
+        let wanted = {
+            let log = self.log();
+            match !log.has_ready() && log.turned_from_are_durable() {
+                true => Some(log.next_id()?),
+                false => None,
+            }
         };
-        let unmade = |store: &Self, next: Option<LogFile>, turning: Option<Turning>| {
-            let mut log = store.log();
-            if let Some(next) = next {
-                log.unmade(next);
+        if let Some(id) = wanted {
+            let (file, left) = LogFile::make_ready(vfs, &self.core.dir, id);
+            if left {
+                self.log().used(id);
             }
-            if let Some(turning) = &turning {
-                log.not_turned(turning);
+            let mut file = file?;
+            // The defect: the log can turn to the file as soon as it is
+            // made, with no durable manifest that names it.
+            if !rules.holds(Rule::ReadyNamed) {
+                self.log().ready(file);
+            } else {
+                let log_dir = self.core.dir.join(LOG_DIR);
+                let synced =
+                    vfs.sync_together(&[SyncItem::Data(file.handle()), SyncItem::Dir(&log_dir)]);
+                if synced.is_err() {
+                    self.log().unmade(file);
+                    return Err(not_ready);
+                }
+                file.synced();
+                made = Some(file);
             }
+        }
+        let (live, covered, turned_from) = {
+            let log = self.log();
+            let named = match log.turned_from_are_durable() || !rules.holds(Rule::ClosedOnceDurable)
+            {
+                true => made.as_ref(),
+                false => None,
+            };
+            (log.live(named), log.covered(cut), log.turned_from())
         };
-        let log_dir = self.core.dir.join(LOG_DIR);
-        let named = live.and_then(|live| {
-            if let Some(next) = &next {
-                (vfs.sync_together(&[SyncItem::Data(next.handle()), SyncItem::Dir(&log_dir)]))
-                    .map_err(io("syncing a file of the log"))?;
-            }
-            Ok(live)
-        });
-        let live = match named {
+        let live = match live {
             Ok(live) => live,
-            Err(_) => {
-                unmade(self, next, turning);
-                return Err(not_ready);
+            Err(error) => {
+                if let Some(made) = made {
+                    self.log().unmade(made);
+                }
+                return Err(error);
             }
         };
-        // The defect: every file but the one that takes groups is named
-        // no more.
-        let covered = match self.options().rules.holds(Rule::LogCut) {
+        // The defect: every file that the log turned from is named no
+        // more.
+        let covered = match rules.holds(Rule::LogCut) {
             true => covered,
-            false if cut.is_some() => live.len() - 1,
-            false => 0,
+            false => turned_from,
         };
-        if next.is_none() && covered == 0 {
+        if made.is_none() && covered == 0 {
             return Ok(());
         }
         let Some(first) = FileId::new(live[covered].number()) else {
-            unmade(self, next, turning);
+            if let Some(made) = made {
+                self.log().unmade(made);
+            }
             return Err(Error::Damaged {
                 what: "a file of the log has no id",
             });
         };
-        if let Some(next) = &mut next {
-            next.synced();
-        }
         let manifest = {
             let state = self.state();
             let mut files = live[covered..].to_vec();
@@ -434,7 +511,7 @@ impl Store {
                     .cloned(),
             );
             let mut manifest = Manifest {
-                last_log: (next.as_ref().map(LogFile::id)).or(state.manifest.last_log),
+                last_log: (made.as_ref().map(LogFile::id)).or(state.manifest.last_log),
                 files,
                 ..state.manifest.clone()
             };
@@ -447,9 +524,8 @@ impl Store {
             manifest
         };
         let follows = Follows::Log {
-            next,
+            ready: made,
             covered,
-            turning,
         };
         match self.replace_manifest(manifest, follows)? {
             None => Ok(()),
@@ -487,24 +563,20 @@ impl Store {
     /// is `in_force`, and undoes it where the one before stays.
     fn replaced(&self, manifest: Manifest, follows: Follows, in_force: bool) -> Result<(), Error> {
         match follows {
-            Follows::Log {
-                next,
-                covered,
-                turning,
-            } => {
+            Follows::Log { ready, covered } => {
                 let mut log = self.log();
-                if in_force {
-                    if let Some(next) = next {
-                        log.turned(next);
+                match (in_force, ready) {
+                    // The log can turn to the file from here on (L3), and
+                    // what the manifest names no more is removed.
+                    (true, ready) => {
+                        if let Some(ready) = ready {
+                            log.ready(ready);
+                        }
+                        log.dropped(covered);
+                        log.cleared();
                     }
-                    log.dropped(covered);
-                } else {
-                    if let Some(next) = next {
-                        log.unmade(next);
-                    }
-                    if let Some(turning) = &turning {
-                        log.not_turned(turning);
-                    }
+                    (false, Some(ready)) => log.unmade(ready),
+                    (false, None) => {}
                 }
             }
             Follows::Pages => {}
@@ -958,13 +1030,13 @@ impl Store {
             let head = table.head();
             let (covered, logs) = {
                 let log = self.log();
-                (log.covered(head.covers, false), log.live(None)?)
-            };
-            // The defect: every file of the log but the one that takes
-            // groups is named no more.
-            let covered = match rules.holds(Rule::LogCut) {
-                true => covered,
-                false => logs.len() - 1,
+                let covered = match rules.holds(Rule::LogCut) {
+                    true => log.covered(head.covers),
+                    // The defect: every file that the log turned from
+                    // is named no more.
+                    false => log.turned_from(),
+                };
+                (covered, log.live(None)?)
             };
             let logs = &logs[covered..];
             let state = self.state();

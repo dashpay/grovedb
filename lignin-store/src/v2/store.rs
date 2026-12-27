@@ -56,7 +56,7 @@ use super::{
     image::held,
     journal::{Journal, JournalFile},
     ledger::Ledger,
-    log::{Log, LogFile, Turning},
+    log::{Log, LogFile},
     make::Making,
     pool::{Frame, Pin, Pool, PoolStats, Top},
     recover::{recover, PageFiles},
@@ -73,8 +73,9 @@ pub struct Options {
     /// The highest index a place of a page file may have: a file that has
     /// it is followed by the next.
     pub file_places: u32,
-    /// The bytes a file of the log holds before [`Store::cut_log`] turns
-    /// the log to the next.
+    /// The bytes at which a file of the log is full: the commit whose
+    /// group fills it turns the log to the next, where one is ready, and
+    /// [`Store::cut_log`] does otherwise.
     pub log_file_bytes: u64,
     /// How many writes of the images of a write-back are in flight at
     /// once, at most. With 1 they are made one behind the other, in the
@@ -125,6 +126,12 @@ pub struct StoreStats {
     /// Of those, the images of each kind of page, in the order of the
     /// kinds' codes ([`Self::brought_in_of`]).
     brought_in_kinds: [u64; PageKind::ALL.len()],
+    /// Commits that were not taken because the log had to turn to another
+    /// file and none was ready.
+    pub no_file_ready: u64,
+    /// Turns of the log to another file in this session: those that a
+    /// commit made and those that a cut made.
+    pub log_turns: u64,
     /// What the pool counted.
     pub pool: PoolStats,
 }
@@ -158,6 +165,8 @@ pub(super) struct Core {
     files: [OnceLock<FileSlot>; Place::MAX_FILE as usize + 1],
     pub(super) pool: Pool,
     brought_in: AtomicU64,
+    /// Commits that found the log in need of a turn and no file ready.
+    pub(super) no_file_ready: AtomicU64,
     brought_in_kinds: [AtomicU64; PageKind::ALL.len()],
     /// One maker of a page file at a time.
     making: Mutex<()>,
@@ -435,13 +444,12 @@ pub(super) struct State {
 /// What a replacement of the manifest is for: what is done once the new
 /// manifest is in force, and undone where the one before stays.
 pub(super) enum Follows {
-    /// The log turns to `next`, where there is one, and the first
-    /// `covered` of its files are named no more. `turning` is the turn
-    /// that the log is in until then.
+    /// `ready` is the file that the log turns to next, where one was
+    /// made for the manifest, and the first `covered` files of the log
+    /// are named no more.
     Log {
-        next: Option<LogFile>,
+        ready: Option<LogFile>,
         covered: usize,
-        turning: Option<Turning>,
     },
     /// Page files are named.
     Pages,
@@ -479,11 +487,11 @@ pub struct Store {
     /// The journal. Only whoever has the turn takes its lock.
     pub(super) journal: Mutex<Journal>,
     /// The turn of whoever replaces the manifest or records a write-back.
-    /// It is taken only by trying, so nobody waits for a lock that is held
-    /// over a sync.
+    /// It is held over the syncs of its holder and taken only by trying,
+    /// so nobody waits for it.
     pub(super) turn: Mutex<()>,
-    /// One sync of the log at a time: a second waits for the one that
-    /// covers what it asked for.
+    /// One sync of the log at a time: this turn is held over the sync,
+    /// and a second waits for the one that covers what it asked for.
     pub(super) sync_turn: Mutex<()>,
 }
 
@@ -581,6 +589,7 @@ impl Store {
             files: slots,
             pool: Pool::new(options.pool_bytes / PAGE_SIZE),
             brought_in: AtomicU64::new(0),
+            no_file_ready: AtomicU64::new(0),
             brought_in_kinds: std::array::from_fn(|_| AtomicU64::new(0)),
             making: Mutex::new(()),
             _lock: lock,
@@ -641,7 +650,9 @@ impl Store {
             }
         };
         log_file.synced();
-        let log = Log::new(Arc::clone(&core.vfs), dir, log_file, counter, start.base);
+        let log = Log::new(Arc::clone(&core.vfs), dir, log_file, counter, start.base)
+            .keeping(options.rules)
+            .full_at(options.log_file_bytes);
         let mut live = log.live(None)?;
         live.extend(
             (manifest.files.iter())
@@ -785,6 +796,8 @@ impl Store {
         StoreStats {
             brought_in: self.core.brought_in.load(Ordering::Relaxed),
             brought_in_kinds: std::array::from_fn(|kind| kinds[kind].load(Ordering::Relaxed)),
+            no_file_ready: self.core.no_file_ready.load(Ordering::Relaxed),
+            log_turns: self.log().turns(),
             pool: self.core.pool.stats(),
         }
     }
