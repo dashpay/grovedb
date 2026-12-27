@@ -1011,6 +1011,286 @@ own, which are its table and its free map, 28, 180 and 259 pages; beside
 the page file the directory holds a manifest, a journal and a log of 242
 to 270 bytes together.
 
+### A state grown node by node
+
+The nodes of each chain's state, read from the store that the bulk
+builder made of it at 90%, were put one by one into a forest with no
+node and written back through the maker of one group (the example
+`v2_age grow`): four nodes a step, two hundred steps a write-back, one
+page of the relayout a step, into a store in memory. Once in the order
+of the keys, a hosted Merk's nodes behind their host, and once in a
+random order in which no node comes before its host. Every run walked
+its pages at the end and held each record to the place the forest has
+it at, with no value without a record and no page that nothing names.
+One run each, on a virtual machine, Linux on x86-64; the figures are
+counts. The grown store holds no flat row but the root Merk's, which the
+bulk builder's store holds (4.5 MB on mainnet's state, 4.0 MB on
+testnet's). The tables of the kept RocksDB store of the state have
+115.8 MB (mainnet, in 9 files) and 759.6 MB (testnet, in 24).
+
+| | mainnet, key order | mainnet, random | testnet, key order | testnet, random |
+| --- | --- | --- | --- | --- |
+| steps; images written | 195,241; 434,367 | 195,241; 812,106 | 579,680; 1,364,640 | 579,680; 2,000,672 |
+| MB of pages at the end | 102.1 | 110.8 | 726.4 | 740.4 |
+| of the bytes of RocksDB's tables | 0.882 | 0.957 | 0.956 | 0.975 |
+| spine pages; their fill | 20,177; 86.9% | 19,772; 88.7% | 67,062; 86.1% | 65,277; 88.5% |
+| value pages of Merks' own: Merks with a value in one; pages; fill | 108; 302; 72.5% | 110; 483; 82.4% | 805; 2,053; 73.2% | 802; 3,977; 75.0% |
+| shared value pages: Merks with a value in one; pages; fill | 1,052; 3,760; 84.6% | 1,050; 6,107; 49.2% | 19,177; 50,587; 73.9% | 19,180; 53,878; 66.6% |
+| pages of long values | 691 | 691 | 57,640 | 57,640 |
+| a way, mean and longest | 6.016 and 15 | 5.942 and 17 | 6.774 and 18 | 6.467 and 18 |
+| the same in the bulk builder's store | 5.508 and 10 | 5.508 and 10 | 6.125 and 15 | 6.125 and 15 |
+| written a step, the mean of the run: spine pages; value pages; pages of long values; bytes | 2.200; 0.021; 0.004; 9,112 | 4.088; 0.068; 0.004; 17,037 | 2.162; 0.092; 0.099; 9,643 | 3.220; 0.131; 0.099; 14,137 |
+| bytes a step by tenth of the run, the least and the most | 7,503 and 10,360 | 10,142 and 22,963 | 8,328 and 13,454 | 8,623 and 25,441 |
+| of the spine pages: new for the relayout; made for a record that names what it took | 0.996; 0.819 | 0.996; 0.708 | 0.998; 0.782 | 0.999; 0.774 |
+| one read of 100 separate keys: spine and value pages; bytes | 314 and 10; 1,327,104 | 312 and 9; 1,314,816 | 341 and 9; 1,433,600 | 345 and 9; 1,449,984 |
+
+A way is counted as in the tables above, for each record that hosts
+nothing.
+
+What the table shows of the rules:
+
+- **A grown spine is 86.1 to 88.7% full where the bulk builder's at 90%
+  is 88.6 to 88.7%, and a way in it is 0.34 to 0.65 of a page longer.**
+  The relayout (section 9.6) keeps the fill within three points of the
+  builder's, and within a tenth of a point in the random orders; it does
+  not lay the levels out as the builder does in one piece.
+- **A Merk that has more than 64 nodes when its first value needs a
+  place gets no pages of its own** (M46, M51): its values go one by one
+  into shared pages. In both orders of these runs a Merk comes in one
+  piece: in key order whole behind its host, 800 nodes a write-back, and
+  in random order every node that was drawn before its host comes with
+  the host. So most of what lies in shared pages here is of such Merks.
+  On mainnet's state 12 to 14 Merks of more than 64 nodes, each with
+  half a page or more of entries in shared pages, hold 11.4 to 12.1 MB
+  of the 12.3 to 13.0 MB of entries that shared pages hold; on testnet's
+  166 to 169 hold 134 to 140 MB of 147 to 153 MB. In key order the
+  shared pages fill well. In random order they are half full on mainnet:
+  2,347 pages more than in key order, 9.6 MB, where the whole store has
+  8.7 MB more. The Merk with the most on mainnet has 4,468 nodes, each
+  with its value outside its record: 3.70 MB of entries, the room of 908
+  value pages, in 1,121 shared pages in key order and in 1,469 in random
+  order. The bulk builder gives such a Merk pages of its own, whatever
+  its nodes come to (M14).
+
+### A store that ages through the maker
+
+The reference workload of one million documents, with one indexed
+property ("one-property") and with two, each aged by two million steps
+on RocksDB and fed to the bulk builder at 90% into a store of pages in a
+directory, was aged by two million further steps of the same run through
+the maker of one group (the example `v2_age age`). A step is one state
+transition, a create, a delete or a replacement of a document of 441
+bytes, two creates and two deletes in five; twenty steps are a commit
+and two hundred a write-back, with one page of the relayout a step. One
+run each, on a virtual machine, Linux on x86-64, the directory in a file
+system in memory. The figures are counts.
+
+| | one-property | two-property |
+| --- | --- | --- |
+| nodes | 2,020,007 | 4,020,007 |
+| write-backs; images written | 10,000; 19,209,693 | 10,000; 20,538,360 |
+| spine pages and their fill: before | 86,065; 88.1% | 129,132; 88.5% |
+| after 200,000 steps | 86,951; 87.2% | 134,186; 85.2% |
+| after 2,000,000 | 87,075; 87.1% | 133,540; 85.3% |
+| value pages of the root Merk's own and their fill: before | 125,000; 94.8% | 125,000; 94.8% |
+| after 200,000 steps | 144,747; 81.8% | 144,747; 81.8% |
+| after 2,000,000 | 147,003; 80.6% | 147,003; 80.6% |
+| MB of pages: before; from 600,000 steps on; the most | 864.5; 958 to 959; 960.5 | 1,040.9; 1,142 to 1,152; 1,152.5 |
+| written a step over the last 200,000 steps: spine pages; value pages; bytes | 8.281; 1.310; 39,285 | 8.955; 1.310; 42,043 |
+| of the spine pages: new for the relayout; made for a record that names what it took | 1.000; 0.773 | 1.000; 0.762 |
+| a way after the first 20,000 steps, mean and longest | 5.315 and 13 | 5.485 and 13 |
+| a way after 2,000,000 steps | 5.344 and 12 | 5.709 and 13 |
+| one read of 100 separate keys at the end: spine and value pages; bytes | 323 and 44; 1,503,232 | 355 and 44; 1,634,304 |
+| a range of 100 at the end: spine and value pages; bytes | 11 and 16; 110,592 | 12 and 16; 114,688 |
+
+The value pages made a step, by 200,000 steps, the same on both states,
+which have the same documents: 1.579, 1.339, 1.320, 1.314, 1.314, 1.310,
+1.313, 1.311, 1.312, 1.310. Of them 0.102 to 0.106 were made for nothing
+but the length that an entry states (M76).
+
+- **The store stops growing.** The value pages go from 94.8% full, as
+  the builder made them, to 80.6%, and stay there: from 600,000 steps on
+  they are between 146,900 and 147,073. The spine stays where it was
+  after the first 200,000 steps, 87.1 to 87.3% full on the one-property
+  state and 85.1 to 86.4% on the two-property state.
+- **A way grows by 0.03 of a page on the one-property state and by 0.22
+  on the two-property state** over two million steps, with the relayout
+  at one page a step.
+
+### The maker's share of a step beside RocksDB's
+
+The two aged stores of the table above, and RocksDB's store of each
+state aged by the same two million further steps (`lignin-bench age`),
+were each aged by 200,000 steps more: on one virtual machine with eight
+processors, Linux on x86-64, every store in a file system in memory,
+where no write and no sync waits. The machine is shared and its times
+move from one run to the next, so the sides were taken in turn: three
+rounds, in each of them one run of every side, and each run of the
+maker is held against RocksDB's run of the same round. A row gives the
+middle run with the least and the most. Instructions are those of user
+space and of the kernel together.
+
+- **The maker's side** is taken from the call graphs of every thread of
+  the example's process, sampled by the processor's clock 2.5 ms apart
+  and, apart from that, by instructions. It is the samples in the
+  maker's calls (`lay_out_relaying`, or `lay_out` without the relayout,
+  then `Layout::write` and `Written::name_top`), those in the store's
+  calls (the pages it reads for a layout, a write-back with its session
+  and the threads that write its runs, the hand-over, its record of a
+  commit and the cut of its log), and those in what the run does around
+  these calls for a write-back. The steps themselves are not in it: the
+  driver applies them to a forest in memory, which answers for the
+  layer, and that work stands where a writer's would. Nor are the
+  example's reading of the store at its start and its counts at its
+  end. So no state transition is in it: no GroveDB and no hash of Merk.
+  The store had four writes in flight (`Options::writes_in_flight`).
+- **RocksDB's side** is the whole process of the bench, every thread,
+  those of its flushes and compactions among them, to the end of its
+  background work, less the same process over twenty steps: GroveDB
+  applies the same steps to RocksDB, one transaction a block of twenty.
+
+So a ratio below is the maker's share of a step beside all that RocksDB
+does for one. It is not a row of writes: what a transition itself costs
+on the new store is the work of a writer's thread, which is not in the
+maker's side.
+
+| | one-property | two-property |
+| --- | --- | --- |
+| RocksDB: flushes; compactions of the run | 73; 28 | 88; 32 |
+| ms of processor time a step: middle; least and most | 0.446; 0.443 and 0.544 | 0.848; 0.751 and 0.851 |
+| million instructions a step | 4.577 | 6.836 |
+| the maker with the relayout, written a step: spine pages; value pages; bytes | 8.177; 1.310; 38,860 | 8.758; 1.310; 41,239 |
+| ms a step: middle; least and most | 0.190; 0.186 and 0.193 | 0.345; 0.265 and 0.411 |
+| of the middle: user; kernel | 0.158; 0.032 | 0.281; 0.064 |
+| of RocksDB's run of the same round, by round | 0.435, 0.416, 0.349 | 0.405, 0.547, 0.313 |
+| million instructions a step; of RocksDB's | 0.761; 0.166 | 0.978; 0.143 |
+| a page made: thousand instructions; µs of processor time | 80.2; 20.0 | 97.2; 34.2 |
+| the maker without the relayout, written a step: spine pages; value pages; bytes | 6.503; 1.310; 32,002 | 7.087; 1.310; 34,397 |
+| ms a step: middle; least and most | 0.154; 0.126 and 0.218 | 0.282; 0.261 and 0.297 |
+| of RocksDB's run of the same round, by round | 0.346, 0.282, 0.400 | 0.349, 0.347, 0.332 |
+| million instructions a step; of RocksDB's | 0.606; 0.132 | 0.775; 0.113 |
+
+RocksDB's own log of its two million further steps names 725 flushes
+and 278 compactions on the one-property state, 97 of them into its last
+level, and 878 and 319, 99 of them, on the two-property state. A run of
+200,000 steps has a tenth of each, within one.
+
+The middle run with the relayout by part, ms of processor time a step,
+user and kernel:
+
+| | one-property | two-property |
+| --- | --- | --- |
+| laying out (`lay_out_relaying`) | 0.077 and 0.010 | 0.143 and 0.013 |
+| of it: pages read from the store and taken into records | 0.028 and 0.010 | 0.046 and 0.013 |
+| of it: the layer's answers | 0.016 and 0.000 | 0.029 and 0.000 |
+| of it: planning and layout | 0.033 and 0.000 | 0.069 and 0.000 |
+| the images with their checksums (`Layout::write`) | 0.043 and 0.001 | 0.079 and 0.000 |
+| the store's write-back: the calling thread | 0.021 and 0.000 | 0.029 and 0.000 |
+| the store's write-back: the threads that write the runs | 0.001 and 0.021 | 0.001 and 0.051 |
+| what the run does around the calls | 0.013 and 0.000 | 0.023 and 0.000 |
+
+- **The maker's share is 0.17 and 0.14 of RocksDB's step in instructions
+  on the two states, and 0.42 and 0.41 in processor time** in the middle
+  round, with the relayout at one page a step. Its share of the time is
+  2.5 and 2.8 times its share of the instructions. The kernel has 0.17
+  and 0.19 of the maker's side's time, in the reads of pages and in the
+  threads that write.
+- **The relayout adds a quarter to the maker's work.** On the
+  one-property state it adds 1.674 spine pages a step to 6.503: the new
+  page, and 0.675 pages that are made for a record that names what the
+  relayout took; 0.470 pages a step that lost records to it went whole
+  into another. It adds 0.155 million instructions a step to 0.606, and
+  the run with it took 1.257 of the time of the run without it in the
+  middle round (0.871 to 1.475). On the two-property state it adds 1.671
+  spine pages to 7.087, 0.552 of them for such records, with 0.515
+  pages a step gone whole into another, and 0.203 million instructions
+  to 0.775; in time 1.161 (0.941 to 1.575).
+- **A run of 20,000 steps after a start is not this row.** It begins its
+  pass of the relayout at the top, where the records that name what the
+  pass takes lie in pages that the pass makes anyway, so it writes 0.10
+  to 0.11 pages a step for them, and 0.77 and 0.57 of a page a step
+  fewer in all on the two states; and it begins with no page in memory,
+  so a page costs it 90.0 thousand instructions on the one-property
+  state, where the longer run has 80.2, and 99.1 on the two-property
+  state, where that has 97.2.
+- **A run on the aged store took 1.045 (two-property) and 0.952
+  (one-property) of the time of a run on the fresh one in the middle
+  round, and 1.005 and 0.932 of its instructions.** Over 20,000 steps,
+  the sides in turn, against the store as the bulk builder made it: on
+  the two-property state four rounds, from 0.815 to 1.065 of the fresh
+  store's time; on the one-property state five rounds, from 0.878 to
+  1.240. The builder's value pages are 94.8% full and split under the
+  first steps: the fresh store writes 2.104 value pages a step where the
+  aged one writes 1.308, on both states, and on the two-property state
+  7.691 spine pages where the aged one writes 8.187.
+
+### The ways of writing a write-back
+
+The store writes the images of a write-back in runs of pages that lie
+one behind the other, at most `Options::writes_in_flight` writes at once
+(`v2-store.md`, W12). The example sets that number
+(`--writes-in-flight`) and can cut every run into writes of one page
+(`--write-by page`). On the aged two-property store a write-back of 200
+steps has 2,014 images in 1,985 runs, 1.01 pages a run; on the store as
+the bulk builder made it a run has 1.24 pages.
+
+In memory, where no write waits, three ways within the sitting above
+(200,000 steps, three rounds):
+
+| | in runs, 4 in flight | one write a page, 1 in flight | in runs, 8 in flight |
+| --- | --- | --- | --- |
+| ms of processor time a step: middle; least and most | 0.345; 0.265 and 0.411 | 0.272; 0.265 and 0.306 | 0.335; 0.295 and 0.355 |
+| of the middle: user; kernel | 0.281; 0.064 | 0.249; 0.024 | 0.253; 0.082 |
+| the kernel's time for the writes of the runs, in the middle run | 0.051 | 0.012 | 0.069 |
+| of RocksDB's run of the same round, by round | 0.405, 0.547, 0.313 | 0.312, 0.363, 0.361 | 0.417, 0.446, 0.347 |
+| million instructions a step | 0.978 | 0.953 | 0.982 |
+
+On a disk: the same store with its directory on ext4 on the virtual
+machine's own disk, where a synced write of 4 KiB took 0.23 to 0.28 ms
+and the store's pages were in the page cache. 20,000 steps a run, which
+are 100 write-backs of 1,899 images in 1,872 runs; six rounds of the
+three ways, the order moved on by one from round to round. The time on
+the wall is the example's own, taken around its calls; every run was
+sampled as above, 0.25 ms apart.
+
+| in runs, writes in flight | 1 | 2 | 4 |
+| --- | --- | --- | --- |
+| a write-back on the wall, ms: middle; least and most | 69.3; 61.2 and 74.1 | 66.1; 50.2 and 75.1 | 67.4; 55.2 and 80.4 |
+| of it the store's calls | 28.2; 25.3 and 30.4 | 25.9; 20.8 and 30.0 | 27.7; 22.9 and 35.0 |
+| the store's calls over the maker's of the same run | 0.69; 0.68 and 0.71 | 0.66; 0.64 and 0.71 | 0.70; 0.67 and 0.77 |
+| ms of processor time a step, all threads | 0.305; 0.272 and 0.324 | 0.323; 0.250 and 0.363 | 0.388; 0.326 and 0.438 |
+| of the middle run, the store's write-back: user; kernel | 0.025; 0.081 | 0.024; 0.103 | 0.025; 0.170 |
+| of that kernel time, the writes of the runs | 0.033 | 0.057 | 0.121 |
+| million instructions a step | 1.137 | 1.147 | 1.187 |
+
+- **With two or four writes in flight the middle write-back took less
+  time on the wall than with one, by less than the rounds of one way
+  differ, and more processor time.** In the middle a write-back took
+  69.3 ms with one write in flight, 66.1 with two and 67.4 with four,
+  and the six runs of one way lie 13 to 25 ms apart. The writes are
+  buffered, so what waits on this disk is the sync, which is one call
+  whatever is in flight. The store's part of a write-back with four in
+  flight was 0.95, 0.93, 1.05, 0.91, 0.85 and 1.15 of its part with one,
+  round by round. The run with four took 1.08 to 1.35 of the processor
+  time of the run with one, 1.24 in the middle, and the difference is
+  the kernel's time in the threads that write: the same 1,872 writes
+  cost 0.033 ms a step from one thread and 0.121 from four. In a sitting
+  of three rounds in one order, eight in flight cost 0.31 ms a step in
+  the store's calls where one cost 0.12. A disk on which the writes
+  themselves wait was not measured.
+- **Runs save 29 calls in 2,014 a write-back on the aged store,** where a
+  run is 1.01 pages. In the sitting of three rounds on the disk one
+  write a page cost 0.116 ms a step in the store's calls and runs with
+  one in flight 0.124.
+- **A write-back is done in about half the time of its steps.** With one
+  write in flight it took 61 to 74 ms on the wall for 200 steps: in the
+  middle run 27 ms to lay out, 14 for the images and 28 in the store's
+  calls. RocksDB took 140 to 170 ms of processor time for 200 steps of
+  this state on that machine.
+- **On the disk a step takes 1.14 million instructions where it takes
+  0.93 in memory,** with one write in flight over 20,000 steps: the
+  difference is the kernel's, in the store's write-back.
+
 ## 11. Code and tests
 
 The tests are in `lignin-tree/src/maker/tests` unless a file is named.
