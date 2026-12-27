@@ -162,6 +162,11 @@ pub(crate) struct QueryMerk<'a> {
     sequence: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REUSED_MERKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> QueryMerk<'a> {
     pub(crate) fn read(
         slot: &mut Option<Self>,
@@ -185,6 +190,9 @@ impl<'a> QueryMerk<'a> {
             // Plain transactions read live data. Discard a hit spanning a commit
             // and repeat the original open and get, charging only that attempt.
             if sequence == latest() {
+                #[cfg(test)]
+                REUSED_MERKS.set(REUSED_MERKS.get() + 1);
+                // Costs are fees: check that opening again would cost the same.
                 #[cfg(debug_assertions)]
                 {
                     let reopened = open();
