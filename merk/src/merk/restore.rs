@@ -2796,7 +2796,13 @@ mod tests {
             RIGHT
         };
         tree.link_mut(side).unwrap().child_heights_mut().0 = 0;
-        restorer.merk.tree.set(Some(tree));
+        // `finalize` loads the root again, so the stored row is what counts.
+        restorer
+            .merk
+            .storage
+            .put(tree.key(), &tree.encode(), None, None)
+            .unwrap()
+            .unwrap();
         let restored = restorer.finalize(grove_version).unwrap();
 
         assert_eq!(restored.root_hash().unwrap(), source.root_hash().unwrap());
