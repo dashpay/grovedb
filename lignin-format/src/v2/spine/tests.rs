@@ -1642,9 +1642,23 @@ fn ask_each_field(page: &SpinePage<'_>, at: Slot) {
     let (lengths, len) = (record.lengths(), record.merk_record_len_by_arithmetic());
     assert_eq!(lengths.map(|lengths| lengths.merk_record_len()), len);
     let stored = record.merk_record_len();
+    let places = record.places();
     let Ok(node) = record.node() else {
         return;
     };
+    // The places that the record names, read in one pass, are those of
+    // the whole, unless the record names its own slot.
+    if let Ok(places) = places {
+        let mut named = [None; 2 + MAX_HOSTED];
+        named[0] = node.left.map(|link| link.child);
+        named[1] = node.right.map(|link| link.child);
+        if let Hosting::Merks(merks) = node.hosting {
+            for (name, merk) in named[2..].iter_mut().zip(merks.iter()) {
+                *name = merk.root;
+            }
+        }
+        assert_eq!(places, named);
+    }
     // A record that reads whole stores the length its lengths give.
     assert_eq!(stored, len);
     assert_eq!(len, Ok(node.lengths().merk_record_len()));
