@@ -1763,7 +1763,9 @@ fn beside<'b, B: AsRef<[u8]> + 'b>(
 /// first.
 ///
 /// A view that finds a subtree by its prefix takes nothing and derives
-/// nothing. The writer that keeps nothing asks once for a prefix.
+/// nothing, and the engine calls this only where it keeps nothing: no
+/// other view of it takes a host. The writer that keeps nothing asks
+/// once for a prefix.
 fn tell_host<'b, B: AsRef<[u8]> + 'b>(
     view: LigninView<'_>,
     path: &SubtreePath<'b, B>,
@@ -1806,8 +1808,12 @@ fn tell_host<'b, B: AsRef<[u8]> + 'b>(
             });
             return;
         }
-        let (true, Some(host), Some((parent, _))) = (taken, above.take(), hung.derive_parent())
-        else {
+        // A view that took nothing is told nothing further, and
+        // nothing is derived for it.
+        if !taken {
+            return;
+        }
+        let (Some(host), Some((parent, _))) = (above.take(), hung.derive_parent()) else {
             return;
         };
         (hung, of, given) = (parent, host, false);
@@ -2064,9 +2070,12 @@ impl Engine for LigninEngine {
         // A handle that writes is told its path: what a batch drops is
         // found by it ([`over`], [`gone`]).
         let segments = batch.map(|_| path.to_vec());
-        let hung = path.clone();
+        // Only the views of an engine that keeps nothing take a host.
+        let hung = self.unkept.is_some().then(|| path.clone());
         named(path, batch.is_some()).map(|subtree| {
-            tell_host(transaction.view(), &hung, &subtree.prefix);
+            if let Some(hung) = &hung {
+                tell_host(transaction.view(), hung, &subtree.prefix);
+            }
             let handle = LigninNodeStore::deferred(transaction.view(), subtree, batch);
             let handle = keeping_its_root_key(handle);
             let handle = counting_what_is_left(handle);
@@ -2101,7 +2110,9 @@ impl Engine for LigninEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
-        tell_host(transaction.view(), &path, &prefix);
+        if self.unkept.is_some() {
+            tell_host(transaction.view(), &path, &prefix);
+        }
         self.subtree_by_prefix(prefix, batch, transaction)
     }
 
@@ -2128,9 +2139,11 @@ impl Engine for LigninEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
-        let hung = path.clone();
+        let hung = self.unkept.is_some().then(|| path.clone());
         named(path, true).map(|subtree| {
-            tell_host(transaction.view(), &hung, &subtree.prefix);
+            if let Some(hung) = &hung {
+                tell_host(transaction.view(), hung, &subtree.prefix);
+            }
             let handle = LigninNodeStore::immediate(transaction.view(), subtree)
                 .telling_that_it_wrote(&transaction.wrote_at_once);
             counting_what_is_left(keeping_its_root_key(handle))
@@ -2161,7 +2174,9 @@ impl Engine for LigninEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
-        tell_host(transaction.view(), &path, &prefix);
+        if self.unkept.is_some() {
+            tell_host(transaction.view(), &path, &prefix);
+        }
         self.immediate_subtree_by_prefix(prefix, transaction)
     }
 
