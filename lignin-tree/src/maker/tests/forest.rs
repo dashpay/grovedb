@@ -12,6 +12,8 @@ use lignin_format::{
     CommitVersion,
 };
 
+use lignin_store::v2::Pages;
+
 use super::model::Rng;
 use crate::maker::{
     check::{Seen, Walk},
@@ -68,6 +70,12 @@ pub(super) fn read(store: &MemStore, made: &Made) -> (Model, Vec<Way>) {
     })
     .expect("the pages are ones a reader may rely on");
     assert_eq!(walk.unnamed_values(), 0);
+    // Every page of the store is named: by a record, or in the flat tree.
+    if let Some(flat_root) = store.flat_root() {
+        (walk.flat(flat_root, &mut |_, _| {})).expect("the flat tree reads");
+    }
+    let lost = walk.lost(store.numbers());
+    assert!(lost.is_empty(), "pages that nothing names: {lost:?}");
     for (host, key, value) in seen {
         let under = host.map_or(Vec::new(), |host| keys[&host].clone());
         assert!(model.entry(under).or_default().insert(key, value).is_none());
