@@ -347,7 +347,8 @@ are encoded and the costs are held equal:
 **The store's side.** `lignin-store`: a view of the background
 (`a_view_of_the_background_takes_no_frame_of_the_pool`,
 `a_background_view_beside_a_reader_changes_nothing_of_a_small_pool`), the
-count by kind (`a_small_pool_evicts_and_a_pin_keeps_its_image`).
+count by kind (`a_small_pool_evicts_and_a_pin_keeps_its_image`,
+`the_images_read_from_a_file_are_counted_under_every_kind_that_the_format_has`).
 `lignin-io`: the hint changes no byte and no length through a handle of
 each mode (`a_hint_of_a_read_changes_nothing`, in the conformance suite of
 every file layer).
