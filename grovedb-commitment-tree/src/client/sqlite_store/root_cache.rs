@@ -99,9 +99,7 @@ impl Roots {
             let [(l_addr, l_cap), (r_addr, r_cap)] = children(addr, cap)?;
             let (left, l_digest) = self.root(l_addr, &l_cap)?;
             let (right, r_digest) = self.root(r_addr, &r_cap)?;
-            let digest = l_digest
-                .zip(r_digest)
-                .map(|(l, r)| digest(&[l, r].concat()));
+            let digest = l_digest.zip(r_digest).map(|(l, r)| digest_pair(&l, &r));
             (digest, Some((left, right)))
         };
         if let Some(root) = digest.and_then(|d| self.known(node(addr), &d)) {
@@ -118,9 +116,6 @@ impl Roots {
     }
 
     fn witness(&mut self, position: Position) -> Option<Vec<MerkleHashOrchard>> {
-        if position > self.tip {
-            return None;
-        }
         let shard = self.shard(Address::above_position(SHARD_HEIGHT.into(), position))?;
         let mut path = shard.witness(position, self.tip + 1).ok()?;
 
@@ -166,7 +161,14 @@ fn digest(data: &[u8]) -> Digest {
 
 /// What the cache stores beside a root, so that a changed root is noticed too.
 fn seal(shards: &Digest, root: &MerkleHashOrchard) -> Digest {
-    digest(&[*shards, root.to_bytes()].concat())
+    digest_pair(shards, &root.to_bytes())
+}
+
+fn digest_pair(left: &[u8; 32], right: &[u8; 32]) -> Digest {
+    let mut data = [0; 64];
+    data[..32].copy_from_slice(left);
+    data[32..].copy_from_slice(right);
+    digest(&data)
 }
 
 fn load(
@@ -182,7 +184,7 @@ fn load(
         Some(depth) => sql_get_checkpoint_at_depth(conn, depth)?.and_then(|(_, c)| c.position()),
         None => sql_last_shard(conn)?.and_then(|shard| shard.max_position()),
     };
-    let Some(tip) = tip else {
+    let Some(tip) = tip.filter(|tip| position.is_none_or(|p| p <= *tip)) else {
         return Ok(None);
     };
     let shard_index = |p: Position| (u64::from(p) >> SHARD_HEIGHT) as i64;
@@ -228,7 +230,8 @@ fn publish(conn: &Connection, fresh: &[(i64, Digest, MerkleHashOrchard)]) -> rus
         return Ok(());
     }
     // Do not make a query wait for a writer. Zero can also mean that the wallet
-    // installed a busy handler, which setting a timeout would remove.
+    // installed a busy handler. Setting a timeout would remove it, so the
+    // handler stays and decides how long to wait.
     let wait: i32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
     if wait > 0 {
         conn.busy_timeout(Duration::ZERO)?;
