@@ -14,6 +14,16 @@
 //! bytes of the forest's own making, another at every change, so that a
 //! record that states it differs from the one before.
 //!
+//! A put of a new key and a removal recurse by the depth of the Merk that
+//! they change: one call for each node on the way from the root to the
+//! place of the node, and where a removed node has two children one more
+//! for each node down to the edge that takes its place. A put under a
+//! key that is there makes no such call. A Merk that the forest made is
+//! in balance. A Merk that was read from pages ([`Forest::from_pages`])
+//! is as deep as its pages have it, which is no deeper than the walk
+//! that reads them lets pass. Nothing holds the depth of these calls to
+//! the stack of a thread.
+//!
 //! The forest holds the root Merk and the Merks that nodes host. A Merk
 //! that no element hosts and a subtree that was dropped are not of it.
 

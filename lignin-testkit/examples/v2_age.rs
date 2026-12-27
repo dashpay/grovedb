@@ -5,7 +5,8 @@
 //! ```text
 //! v2_age grow SOURCE [--order key|random] [--to DIR] [--nodes-a-step N] [--lines N] [COMMON]
 //! v2_age age STORE --documents N [--index owner|owner-created] [--from STEPS] --steps N [--lines N] [COMMON]
-//! COMMON: [--seed N] [--group STEPS] [--relay PAGES_A_STEP] [--writes-in-flight N] [--no-check]
+//! COMMON: [--seed N] [--group STEPS] [--relay PAGES_A_STEP] [--writes-in-flight N] [--write-by run|page]
+//!         [--no-check]
 //! ```
 //!
 //! `SOURCE` and `STORE` are directories of stores of pages
@@ -26,17 +27,30 @@
 //! and the aging that made the state. The pages go to `STORE`.
 //!
 //! In both, twenty steps are a commit and `--group` steps (200) a
-//! write-back, with `--relay` pages of the relayout a step (1).
+//! write-back, with `--relay` pages of the relayout a step (1). The
+//! store writes the images of a write-back whose places lie one behind
+//! the other with one call, `--writes-in-flight` such calls at once (4).
+//! With `--write-by page` the file layer under the store cuts every
+//! write of several pages into writes of one page each, so that each
+//! image is a call of its own: what the same write-back costs when
+//! nothing is written in runs.
 //! `--lines` lines are printed over the run, each with what the store
 //! holds and what the run counted since the line before; then what a
 //! read passes. Unless `--no-check`, the pages are walked at the end and
 //! held to the forest.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    any::Any,
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use grovedb_version::version::GroveVersion;
 use lignin_format::{v2::value, v2::PAGE_SIZE, CommitVersion};
-use lignin_io::StdVfs;
+use lignin_io::{DirEntry, OpenMode, StdVfs, SyncItem, Vfs, VfsFile, VfsLock};
 use lignin_store::v2::{First, Options as StoreOptions, Pages, Store};
 use lignin_testkit::{
     golden::run::STACK_BYTES,
@@ -73,7 +87,135 @@ struct Options {
     relay: f64,
     lines: u64,
     writes_in_flight: usize,
+    by_page: bool,
     check: bool,
+}
+
+/// The system's files, with every `write_at` of more than a page cut
+/// into writes of one page each and one of what is left behind the last
+/// whole page. Everything else is the system's, an append and the syncs
+/// made together among it.
+#[derive(Debug)]
+struct ByPage(StdVfs);
+
+/// A file of [`ByPage`].
+#[derive(Debug)]
+struct PageFile(Box<dyn VfsFile>);
+
+impl Vfs for ByPage {
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn VfsFile>> {
+        Ok(Box::new(PageFile(self.0.open(path, mode)?)))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn hard_link(&self, original: &Path, link: &Path) -> io::Result<()> {
+        self.0.hard_link(original, link)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.0.remove_file(path)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.0.create_dir(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.0.remove_dir(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        self.0.read_dir(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        self.0.sync_dir(path)
+    }
+
+    fn sync_together(&self, items: &[SyncItem<'_>]) -> io::Result<()> {
+        // The system's own files are handed on, so that it makes their
+        // syncs together as it does without this layer.
+        fn under(file: &dyn VfsFile) -> io::Result<&dyn VfsFile> {
+            let any: &dyn Any = file;
+            (any.downcast_ref::<PageFile>())
+                .map(|file| &*file.0)
+                .ok_or_else(|| io::Error::other("a file of another file layer"))
+        }
+        let mut handed = Vec::with_capacity(items.len());
+        for item in items {
+            handed.push(match *item {
+                SyncItem::Data(file) => SyncItem::Data(under(file)?),
+                SyncItem::All(file) => SyncItem::All(under(file)?),
+                SyncItem::Dir(path) => SyncItem::Dir(path),
+            });
+        }
+        self.0.sync_together(&handed)
+    }
+
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
+        self.0.lock(path)
+    }
+
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
+        self.0.lock_existing(path)
+    }
+}
+
+impl VfsFile for PageFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.0.read_at(buf, offset)
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+
+    fn will_read(&self, offset: u64, len: u64) {
+        self.0.will_read(offset, len)
+    }
+
+    fn reads_at_random(&self) {
+        self.0.reads_at_random()
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        if buf.len() <= PAGE_SIZE {
+            return self.0.write_at(buf, offset);
+        }
+        let (pages, rest) = buf.as_chunks::<PAGE_SIZE>();
+        let mut at = offset;
+        for page in pages {
+            self.0.write_at(page, at)?;
+            at += PAGE_SIZE as u64;
+        }
+        match rest.is_empty() {
+            true => Ok(()),
+            false => self.0.write_at(rest, at),
+        }
+    }
+
+    fn append(&self, buf: &[u8]) -> io::Result<u64> {
+        self.0.append(buf)
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.0.sync_data()
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        self.0.len()
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
 }
 
 fn options() -> Options {
@@ -98,6 +240,7 @@ fn options() -> Options {
         relay: 1.0,
         lines: 10,
         writes_in_flight: StoreOptions::default().writes_in_flight,
+        by_page: false,
         check: true,
     };
     while let Some(arg) = args.next() {
@@ -132,6 +275,13 @@ fn options() -> Options {
             "--lines" => options.lines = number(value("--lines")),
             "--writes-in-flight" => {
                 options.writes_in_flight = number(value("--writes-in-flight")) as usize
+            }
+            "--write-by" => {
+                options.by_page = match value("--write-by").as_str() {
+                    "run" => false,
+                    "page" => true,
+                    other => panic!("no way to write {other}: run or page"),
+                }
             }
             "--no-check" => options.check = false,
             dir if !dir.starts_with("--") => options.store = PathBuf::from(dir),
@@ -310,14 +460,16 @@ fn line<T: Target>(name: &str, run: &mut Run<T>, options: &Options) {
         run.pass.waiting(),
         run.pass.held(),
     );
-    // The Merks of more than 64 nodes whose values lie in shared pages
-    // and are more than a page.
+    // The Merks of more than 64 nodes whose entries in shared pages are
+    // half a page or more, by the kind of the pages.
     let (count, bytes, worst) = scanned.large_in_shared(64);
-    let values: u64 = scanned.merks.values().map(|merk| merk.bytes).sum();
+    let values: u64 = (scanned.merks.values())
+        .map(|merk| merk.in_shared.bytes)
+        .sum();
     println!(
-        "{name} merks of more than 64 nodes with more than a page of values in shared pages: \
-         merks={count} bytes={bytes} of {values} bytes of values outside records | the one with \
-         the most: nodes={} values={} bytes={} in value_pages={} (pages of its own would be {})",
+        "{name} merks of more than 64 nodes with half a page or more of values in shared pages: \
+         merks={count} bytes={bytes} of {values} bytes of entries in shared pages | the one with \
+         the most: nodes={} values={} bytes={} in shared_pages={} (pages of its own would be {})",
         worst[0],
         worst[1],
         worst[2],
@@ -469,13 +621,14 @@ fn grow<T: Target>(run: &mut Run<T>, source: &Source, options: &Options) {
     let every = (steps / options.lines).div_ceil(options.group).max(1) * options.group;
     println!(
         "growing: order={} nodes={} nodes_a_step={} steps={steps} group={} relay={} \
-         writes_in_flight={} a_line_every={every}",
+         writes_in_flight={} write_by={} a_line_every={every}",
         if options.random { "random" } else { "key" },
         order.len(),
         options.nodes_a_step,
         options.group,
         options.relay,
         options.writes_in_flight,
+        if options.by_page { "page" } else { "run" },
     );
     let mut put = HashMap::new();
     let mut since = 0;
@@ -519,7 +672,7 @@ fn age<T: Target>(run: &mut Run<T>, options: &Options) {
         * options.group;
     println!(
         "aging: documents={} index={:?} seed={} from={} steps={} group={} relay={} \
-         writes_in_flight={} nodes={} a_line_every={every}",
+         writes_in_flight={} write_by={} nodes={} a_line_every={every}",
         options.documents,
         options.index,
         options.seed,
@@ -528,6 +681,7 @@ fn age<T: Target>(run: &mut Run<T>, options: &Options) {
         options.group,
         options.relay,
         options.writes_in_flight,
+        if options.by_page { "page" } else { "run" },
         run.forest.len(),
     );
     line("aged, before", run, options);
@@ -559,7 +713,13 @@ fn age<T: Target>(run: &mut Run<T>, options: &Options) {
 fn main() {
     let options = options();
     let run = move || {
-        let disk = || Arc::new(StdVfs);
+        let by_page = options.by_page;
+        let disk = move || -> Arc<dyn Vfs> {
+            match by_page {
+                true => Arc::new(ByPage(StdVfs)),
+                false => Arc::new(StdVfs),
+            }
+        };
         let began = Instant::now();
         let store =
             Store::open(disk(), &options.store, store_options(&options)).expect("the store opens");
