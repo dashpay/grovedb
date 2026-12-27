@@ -35,6 +35,11 @@
 //! by itself, at the moment the upper half puts it out, and a lower half
 //! may make a hash at that moment.
 //!
+//! A walk of values shows rows ([`Row`]) and no record: of each node its
+//! key, its value and the length of Merk's record of it, which is what a
+//! range takes of a node. A lower half that keeps the three beside a
+//! value reads no record for a row.
+//!
 //! # A read that is passed on
 //!
 //! A lower half that cannot answer as Merk's path does says so
@@ -162,9 +167,23 @@ pub trait Record: Clone {
     fn child_aggregate(&self, left: bool) -> Result<Option<AggregateData>, Error>;
 }
 
-/// What a visit of [`Lower::values`] is shown: a record, and its value
-/// where its key is within the span. It answers whether the walk goes on.
-pub type Visit<'v, R> = dyn FnMut(&R, Option<&[u8]>) -> Result<bool, Stop> + 'v;
+/// A row of a walk of [`Lower::values`]: what a range takes of a node, and
+/// no more.
+#[derive(Debug, Clone, Copy)]
+pub struct Row<'r> {
+    /// The node's key.
+    pub key: &'r [u8],
+    /// The node's value, where the key is within the span.
+    pub value: Option<&'r [u8]>,
+    /// The length of Merk's own record of the node, which a row with a
+    /// value is charged by (`cost-model.md` N1). A row with no value is
+    /// charged by no length, and states zero.
+    pub record_len: usize,
+}
+
+/// What a visit of [`Lower::values`] is shown: a row. It answers whether
+/// the walk goes on.
+pub type Visit<'v> = dyn FnMut(Row<'_>) -> Result<bool, Stop> + 'v;
 
 /// The lower half of the reader: the records of one view, with what a
 /// transaction holds over them.
@@ -277,17 +296,17 @@ pub trait Lower {
         path: &[S],
     ) -> Result<Self::Keys, Stop>;
 
-    /// Shows `visit` the records of the Merk of `keys` whose keys are
-    /// within `span`, in the span's order, each with its value, and after
-    /// them the first record past the end of the span, with no value. It
-    /// ends when `visit` says so, after the record past the end, or where
-    /// the Merk has no further record in the span's order. Only then does
-    /// it answer `true`.
+    /// Shows `visit` a row of each node of the Merk of `keys` whose key
+    /// is within `span`, in the span's order, with its value and the
+    /// length of Merk's record of it, and after them a row of the first
+    /// node past the end of the span, with no value. It ends when `visit`
+    /// says so, after the row past the end, or where the Merk has no
+    /// further node in the span's order. Only then does it answer `true`.
     fn values(
         &mut self,
         keys: &mut Self::Keys,
         span: Span<'_>,
-        visit: &mut Visit<'_, Self::Record>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop>;
 
     /// How many records the store holds beside the keys of `keys`, counted

@@ -25,7 +25,7 @@ use lignindb::{
 use super::{
     super::{
         left_behind_key,
-        reader::{Keyed, Line as PlaceLine, Lower, Pages, Place, Record, Rule, Seek, Span, Stop},
+        reader::{Keyed, Line as PlaceLine, Lower, Pages, Place, Rule, Seek, Span, Stop},
         LigninSnapshot, MODEL,
     },
     *,
@@ -877,11 +877,11 @@ impl<L: Lower> PlaceLine for Through<'_, L> {
             ascending,
         };
         let mut found = None;
-        let walked = self.lower.values(&mut self.keys, span, &mut |record, _| {
-            if after && Some(record.key()) == from.as_deref() {
+        let walked = self.lower.values(&mut self.keys, span, &mut |row| {
+            if after && Some(row.key) == from.as_deref() {
                 return Ok(true);
             }
-            found = Some(record.key().to_vec());
+            found = Some(row.key.to_vec());
             Ok(false)
         });
         key.clear();

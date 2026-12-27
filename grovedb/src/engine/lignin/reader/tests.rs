@@ -19,7 +19,7 @@ use std::cell::Cell;
 use grovedb_costs::OperationCost;
 use grovedb_merk::{
     proofs::Query,
-    store::lignin::reader::{Answer, HashOf, Keyed, Lower, Pages, Record, Span, Stop, Visit},
+    store::lignin::reader::{Answer, HashOf, Keyed, Lower, Pages, Span, Stop, Visit},
     CryptoHash,
 };
 use grovedb_version::version::GroveVersion;
@@ -125,16 +125,15 @@ impl<L: Lower> Lower for Told<'_, L> {
         &mut self,
         keys: &mut L::Keys,
         span: Span<'_>,
-        visit: &mut Visit<'_, L::Record>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         (self.before)(None);
         let garbled = self.garbled;
-        self.lower.values(keys, span, &mut |record, value| {
-            let value = match garbled {
-                Some(key) if record.key() == key => value.map(|_| NO_ELEMENT),
-                _ => value,
-            };
-            visit(record, value)
+        self.lower.values(keys, span, &mut |mut row| {
+            if garbled.is_some_and(|key| row.key == key) {
+                row.value = row.value.map(|_| NO_ELEMENT);
+            }
+            visit(row)
         })
     }
 

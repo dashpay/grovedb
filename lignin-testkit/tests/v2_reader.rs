@@ -131,11 +131,8 @@ fn walked<L: Lower>(
 ) -> (Rows, bool) {
     let mut keys = lower.keys(Some(merk), path).expect("a walk begins");
     let mut seen = Vec::new();
-    let ended = lower.values(&mut keys, span, &mut |record, value| {
-        if let Some(value) = value {
-            assert_eq!(record.value_len() as usize, value.len());
-        }
-        seen.push((record.key().to_vec(), value.map(<[u8]>::to_vec)));
+    let ended = lower.values(&mut keys, span, &mut |row| {
+        seen.push((row.key.to_vec(), row.value.map(<[u8]>::to_vec)));
         Ok(true)
     });
     (seen, ended.expect("the walk"))
@@ -773,7 +770,7 @@ fn a_namespace_that_no_element_hosts_and_a_root_tree_of_flat_records_are_passed_
             to: None,
             ascending: true,
         };
-        let ended = lower.values(&mut keys, all, &mut |_, _| panic!("a row of nothing"));
+        let ended = lower.values(&mut keys, all, &mut |_| panic!("a row of nothing"));
         assert!(ended.expect("the walk"));
         let beside = lower.beside(&mut keys, true, 1).map(drop);
         assert_eq!(passed(beside), Some(BESIDE));

@@ -46,7 +46,7 @@ use lignin_store::v2::Pages;
 use super::{
     super::refused,
     pages::{FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED},
-    seam::{Answer, HashOf, Lower, Record, Rule, Span, Stop, Visit},
+    seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
 };
 use crate::{
     merk::defaults::ROOT_KEY_KEY,
@@ -536,7 +536,7 @@ where
         slot: Slot,
         from: Option<&[u8]>,
         span: &Span<'_>,
-        visit: &mut Visit<'_, SpineNode<P::Pin<'v>>>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         let record = (page.record(slot).map_err(unread)?)
             .ok_or_else(|| unread("a link names a slot that holds no record"))?;
@@ -563,13 +563,22 @@ where
             {
                 return Ok(false);
             }
-            let node = SpineNode::with(pin, &record, slot, key, [left, right])?;
             if span.is_past(key) {
-                visit(&node, None)?;
+                visit(Row {
+                    key,
+                    value: None,
+                    record_len: 0,
+                })?;
                 return Ok(false);
             }
-            let value = self.value_of(&node)?;
-            if !visit(&node, Some(value))? {
+            let node = SpineNode::with(pin, &record, slot, key, [left, right])?;
+            let record_len = node.merk_len as usize;
+            let row = Row {
+                key,
+                value: Some(self.value_of(&node)?),
+                record_len,
+            };
+            if !visit(row)? {
                 return Ok(false);
             }
         }
@@ -593,7 +602,7 @@ where
         child: NodePlace,
         from: Option<&[u8]>,
         span: &Span<'_>,
-        visit: &mut Visit<'_, SpineNode<P::Pin<'v>>>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         if child.page() == page.number() {
             return self.visit_from(pin, page, child.slot(), from, span, visit);
@@ -775,7 +784,7 @@ where
         &mut self,
         keys: &mut SpineKeys,
         span: Span<'_>,
-        visit: &mut Visit<'_, Self::Record>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         let Some(root) = keys.root else {
             return Ok(true);

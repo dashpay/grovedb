@@ -230,11 +230,11 @@ fn held_to<L: Lower>(lower: &mut L, nodes: &[TreeNode], random: &mut Random, at:
             }
         }
         let mut seen: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        let mut shown: Vec<L::Record> = Vec::new();
+        let mut lengths: Vec<usize> = Vec::new();
         let went_through = lower
-            .values(&mut keys, span, &mut |record, value| {
-                seen.push((record.key().to_vec(), value.map(<[u8]>::to_vec)));
-                shown.push(record.clone());
+            .values(&mut keys, span, &mut |row| {
+                seen.push((row.key.to_vec(), row.value.map(<[u8]>::to_vec)));
+                lengths.push(row.record_len);
                 Ok(seen.len() < most)
             })
             .expect("the values");
@@ -242,8 +242,17 @@ fn held_to<L: Lower>(lower: &mut L, nodes: &[TreeNode], random: &mut Random, at:
         assert_eq!(seen, expected, "{asked}");
         assert_eq!(went_through, through, "{asked}");
 
-        // A record that the walk showed names its children.
-        for record in shown.iter().take(3) {
+        // A row states the length of Merk's record of its node where it
+        // has a value, and the record under its key names the node's
+        // children.
+        for ((key, value), stated) in seen.iter().zip(&lengths).take(3) {
+            let record = lower.find(&merk, NO_PATH, key).expect("a read by key");
+            let record = record.expect("the record of a row");
+            let record_len = match value {
+                Some(_) => record.record_len().expect("a length"),
+                None => 0,
+            };
+            assert_eq!(*stated, record_len, "{asked}");
             let node = nodes.binary_search_by(|node| node.key().cmp(record.key()));
             let node = &nodes[node.expect("a node of the tree")];
             for left in [true, false] {
@@ -379,7 +388,7 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
     let by_key = keyed.find(&merk, NO_PATH, b"a record");
     assert_eq!(passed(by_key, "a flat record by its key"), FLAT_RECORDS);
     let mut keys = keyed.keys(Some(&merk), NO_PATH).expect("a walk");
-    let range = keyed.values(&mut keys, WHOLE, &mut |_, _| Ok(true));
+    let range = keyed.values(&mut keys, WHOLE, &mut |_| Ok(true));
     assert_eq!(passed(range, "a range over a flat record"), FLAT_RECORDS);
     assert_eq!(format!("{keys:?}"), "KeyedKeys { .. }");
     drop(keys);
@@ -467,8 +476,8 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
     assert_eq!(value, unlinked.value_as_slice());
     let mut shown = Vec::new();
     let mut keys = keyed.keys(Some(&merk), NO_PATH).expect("a walk");
-    let through = keyed.values(&mut keys, WHOLE, &mut |record, _| {
-        shown.push(record.key().to_vec());
+    let through = keyed.values(&mut keys, WHOLE, &mut |row| {
+        shown.push(row.key.to_vec());
         Ok(true)
     });
     assert!(through.expect("the values"));
