@@ -51,7 +51,56 @@ pub fn writes_the_block(op: &Op) -> bool {
 /// step on its savepoints, every open scope is closed, and the scopes of
 /// a case are inside the savepoints its workloads set. One time in forty
 /// they are left open instead, and the stream asks for exactly that.
+///
+/// Before an operation that commits beside the block
+/// ([`Op::commits_beside_the_block`]) every open scope is closed, every
+/// time. The storage of the RocksDB engine asks of a caller of undo
+/// scopes that its transaction be the one writer from its first read to
+/// its commit, and with a scope open its transaction can answer a root
+/// hash from before a commit beside it (`docs/lignindb/engine.md`, "Undo
+/// scopes", "What differs between the engines"). A stream that held
+/// a scope open there would compare the engines where the caller breaks
+/// that rule. A workload puts such an operation where its own block
+/// holds no write, so a scope is open there only where a case put it
+/// behind a block that another of its streams left open, or where the
+/// stream is damaged ([`commits_beside_an_open_scope`]).
 pub fn scoped(ops: Vec<Op>, rng: &mut Rng) -> (Vec<Op>, usize) {
+    scoped_with(ops, rng, true)
+}
+
+/// The places of the operations of `ops` that commit beside the block
+/// ([`Op::commits_beside_the_block`]) while an undo scope that the stream
+/// opened is open: none, in a stream of [`scoped`] and in one of
+/// [`rewound_and_made_again`].
+///
+/// A scope is open from its open to its close or to the operation that
+/// ends its transaction, as the stream states them: a close closes the
+/// innermost one.
+pub fn commits_beside_an_open_scope(ops: &[Op]) -> Vec<usize> {
+    let mut open = 0usize;
+    let mut places = Vec::new();
+    for (at, op) in ops.iter().enumerate() {
+        match op {
+            Op::Transaction(TransactionOp::BeginUndoScope) => open += 1,
+            Op::Transaction(TransactionOp::FinishUndoScope | TransactionOp::RollbackUndoScope) => {
+                open = open.saturating_sub(1)
+            }
+            op if op.ends_transaction() => open = 0,
+            op if op.commits_beside_the_block() && open > 0 => places.push(at),
+            _ => {}
+        }
+    }
+    places
+}
+
+/// [`scoped`], which closes the open scopes before an operation that
+/// commits beside the block; a test takes that rule out to see that it
+/// is the rule that keeps a stream from holding a scope open there.
+pub(crate) fn scoped_with(
+    ops: Vec<Op>,
+    rng: &mut Rng,
+    closed_before_a_commit_beside: bool,
+) -> (Vec<Op>, usize) {
     let close = |rng: &mut Rng| {
         Op::Transaction(match rng.chance(1, 2) {
             true => TransactionOp::RollbackUndoScope,
@@ -68,6 +117,12 @@ pub fn scoped(ops: Vec<Op>, rng: &mut Rng) -> (Vec<Op>, usize) {
             Op::Transaction(TransactionOp::SetSavepoint | TransactionOp::RollbackToSavepoint)
         );
         if (ends || on_savepoints) && open > 0 && rng.chance(39, 40) {
+            for _ in 0..open {
+                out.push(close(rng));
+            }
+            open = 0;
+        }
+        if closed_before_a_commit_beside && open > 0 && op.commits_beside_the_block() {
             for _ in 0..open {
                 out.push(close(rng));
             }
@@ -174,8 +229,10 @@ pub fn rewound_and_made_again(ops: Vec<Op>, rng: &mut Rng) -> (Vec<Op>, usize) {
 mod tests {
     use grovedb::Element;
 
+    use std::collections::BTreeSet;
+
     use super::*;
-    use crate::workload::{Path, Read, Write};
+    use crate::workload::{HandoverBatch, PartialBatch, Path, Read, Write};
 
     const SCOPES: u64 = 0x7363_6f70_6573;
 
@@ -301,6 +358,225 @@ mod tests {
         assert!(read_again > 100, "{read_again}");
         assert!(left_open > 0, "no scope was left open");
         assert!(met_closed > 20 * left_open, "{met_closed} {left_open}");
+    }
+
+    /// [`blocks`] as a damaged stream has them: with a conversion in a
+    /// transaction of its own, and a flush of the pending drops, behind
+    /// writes of a block, where a scope can be open.
+    fn blocks_with_commits_beside() -> Vec<Op> {
+        let mut ops = Vec::new();
+        for (at, op) in blocks().into_iter().enumerate() {
+            ops.push(op);
+            match at % 11 {
+                4 => ops.push(Op::Write(Write::ConvertToBigSumTree {
+                    path: vec![vec![1]],
+                    key: b"sums".to_vec(),
+                    own_transaction: true,
+                })),
+                9 => ops.push(Op::FlushPendingDrops),
+                _ => {}
+            }
+        }
+        ops
+    }
+
+    /// Which operations commit beside the block: the conversion in a
+    /// transaction of its own and the flush of the pending drops, and no
+    /// other kind of operation, no step on the transaction and no write
+    /// of the block. The conversion alone is a write that GroveDB commits
+    /// by itself.
+    #[test]
+    fn two_operations_commit_beside_the_block() {
+        let convert = |own_transaction| {
+            Op::Write(Write::ConvertToBigSumTree {
+                path: vec![vec![1]],
+                key: b"sums".to_vec(),
+                own_transaction,
+            })
+        };
+        let step = Op::Transaction;
+        let beside = [convert(true), Op::FlushPendingDrops];
+        let read = || Read::GetAux { key: vec![1] };
+        let partial = || PartialBatch {
+            ops: Vec::new(),
+            add_on: Vec::new(),
+            pause_height: None,
+        };
+        let inside = [
+            convert(false),
+            insert(vec![vec![1]]),
+            Op::Batch(Vec::new()),
+            Op::PartialBatch(partial()),
+            Op::FlagsBatch(Vec::new()),
+            Op::FlagsPartialBatch(partial()),
+            Op::FlagsHandoverBatch(HandoverBatch {
+                ops: Vec::new(),
+                full_handover_owners: BTreeSet::new(),
+            }),
+            Op::Commit,
+            Op::Read(read()),
+            step(TransactionOp::Rollback),
+            step(TransactionOp::Abandon),
+            step(TransactionOp::SetSavepoint),
+            step(TransactionOp::RollbackToSavepoint),
+            step(TransactionOp::OpenSnapshot),
+            step(TransactionOp::CloseSnapshot),
+            step(TransactionOp::SnapshotRead(read())),
+            step(TransactionOp::BlockRead(read())),
+            step(TransactionOp::BeginUndoScope),
+            step(TransactionOp::FinishUndoScope),
+            step(TransactionOp::RollbackUndoScope),
+        ];
+        for op in &beside {
+            assert!(op.commits_beside_the_block(), "{op:?}");
+            assert!(!writes_the_block(op), "{op:?}");
+        }
+        for op in &inside {
+            assert!(!op.commits_beside_the_block(), "{op:?}");
+            assert!(!op.commits_by_itself(), "{op:?}");
+        }
+        assert!(convert(true).commits_by_itself());
+        assert!(!Op::FlushPendingDrops.commits_by_itself());
+    }
+
+    /// What [`commits_beside_an_open_scope`] finds: an operation that
+    /// commits beside the block behind an open of a scope with no close
+    /// and no end of the transaction between, and no other.
+    #[test]
+    fn a_commit_beside_an_open_scope_is_found_where_it_stands() {
+        let step = Op::Transaction;
+        let (begin, finish, rewind) = (
+            step(TransactionOp::BeginUndoScope),
+            step(TransactionOp::FinishUndoScope),
+            step(TransactionOp::RollbackUndoScope),
+        );
+        let write = insert(vec![vec![1]]);
+        let convert = Op::Write(Write::ConvertToBigSumTree {
+            path: vec![vec![1]],
+            key: b"sums".to_vec(),
+            own_transaction: true,
+        });
+        let flush = Op::FlushPendingDrops;
+        let found = |ops: &[&Op]| {
+            let ops: Vec<Op> = ops.iter().map(|op| (*op).clone()).collect();
+            commits_beside_an_open_scope(&ops)
+        };
+        assert_eq!(found(&[&begin, &write, &convert]), [2]);
+        assert_eq!(found(&[&begin, &flush, &write, &flush]), [1, 3]);
+        assert_eq!(found(&[&begin, &begin, &write, &rewind, &convert]), [4]);
+        let none: [usize; 0] = [];
+        assert_eq!(found(&[&write, &convert, &flush]), none);
+        assert_eq!(found(&[&begin, &write, &finish, &convert]), none);
+        assert_eq!(found(&[&begin, &write, &rewind, &flush]), none);
+        assert_eq!(found(&[&begin, &write, &Op::Commit, &convert]), none);
+        assert_eq!(
+            found(&[&begin, &write, &step(TransactionOp::Abandon), &flush]),
+            none
+        );
+        // A conversion in the block's transaction is a write of the block.
+        let inside = Op::Write(Write::ConvertToBigSumTree {
+            path: vec![vec![1]],
+            key: b"sums".to_vec(),
+            own_transaction: false,
+        });
+        assert_eq!(found(&[&begin, &inside, &write]), none);
+    }
+
+    /// No stream of [`scoped`] holds a scope open across an operation
+    /// that commits beside the block, and the stream is there in its
+    /// order. The rule that closes the scopes is what keeps it so: the
+    /// same draws without it leave scopes open before hundreds of such
+    /// operations. Right before such an operation stand as many closes
+    /// as scopes were open, and hundreds of times that is two or more,
+    /// of scopes one inside another. A stream of
+    /// [`rewound_and_made_again`] has none either:
+    /// its scopes are open over writes of the block and reads inside it
+    /// alone.
+    #[test]
+    fn no_scope_is_open_where_an_operation_commits_beside_the_block() {
+        let plain = blocks_with_commits_beside();
+        let beside = |ops: &[Op]| {
+            let commits = |op: &&Op| op.commits_beside_the_block();
+            ops.iter().filter(commits).count()
+        };
+        assert!(beside(&plain) > 400, "{}", beside(&plain));
+        let none: [usize; 0] = [];
+        let is_close = |op: &Op| {
+            matches!(
+                op,
+                Op::Transaction(TransactionOp::FinishUndoScope | TransactionOp::RollbackUndoScope)
+            )
+        };
+        let (mut left_open, mut closed_for_it, mut nested) = (0, 0, 0);
+        for seed in 0..20 {
+            let (ops, opened) = scoped(plain.clone(), &mut Rng::derive(seed, SCOPES, 3));
+            assert_eq!(commits_beside_an_open_scope(&ops), none, "seed {seed}");
+            // How many scopes are open before each operation, and the
+            // closes that stand right before one that commits beside the
+            // block: as many as scopes were open before the first of them.
+            let mut depths = Vec::with_capacity(ops.len());
+            let mut open = 0usize;
+            for op in &ops {
+                depths.push(open);
+                match op {
+                    Op::Transaction(TransactionOp::BeginUndoScope) => open += 1,
+                    op if is_close(op) => open = open.saturating_sub(1),
+                    op if op.ends_transaction() => open = 0,
+                    _ => {}
+                }
+            }
+            for (at, op) in ops.iter().enumerate() {
+                if op.commits_beside_the_block() {
+                    let closes = ops[..at].iter().rev().take_while(|op| is_close(op));
+                    let closes = closes.count();
+                    assert_eq!(depths[at - closes], closes, "seed {seed}, operation {at}");
+                    nested += usize::from(closes > 1);
+                }
+            }
+            assert!(opened > 100, "seed {seed}: {opened} scopes");
+            assert_eq!(beside(&ops), beside(&plain), "seed {seed}");
+            let mut rest = ops.iter();
+            for op in &plain {
+                assert!(rest.any(|kept| kept == op), "seed {seed}: {op:?} is gone");
+            }
+
+            // The same draws with the rule taken out.
+            let mut rng = Rng::derive(seed, SCOPES, 3);
+            let (without, _) = scoped_with(plain.clone(), &mut rng, false);
+            let found = commits_beside_an_open_scope(&without);
+            assert!(
+                found.len() > 20,
+                "seed {seed}: {} scopes left open are found",
+                found.len()
+            );
+            left_open += found.len();
+            closed_for_it += usize::from(ops != without);
+
+            let mut rng = Rng::derive(seed, SCOPES, 4);
+            let (made_again, _) = rewound_and_made_again(plain.clone(), &mut rng);
+            assert_eq!(
+                commits_beside_an_open_scope(&made_again),
+                none,
+                "seed {seed}"
+            );
+        }
+        assert!(left_open > 1_000, "{left_open}");
+        assert_eq!(closed_for_it, 20);
+        assert!(nested > 100, "{nested}");
+    }
+
+    /// A stream with no operation that commits beside the block is made
+    /// as it was before the scopes were closed there: the rule draws
+    /// nothing where it closes nothing.
+    #[test]
+    fn a_stream_with_no_commit_beside_the_block_is_made_as_before() {
+        let plain = blocks();
+        for seed in 0..20 {
+            let with = scoped(plain.clone(), &mut Rng::derive(seed, SCOPES, 1));
+            let mut rng = Rng::derive(seed, SCOPES, 1);
+            let without = scoped_with(plain.clone(), &mut rng, false);
+            assert_eq!(with, without, "seed {seed}");
+        }
     }
 
     /// What [`rewound_and_made_again`] makes of a stream: with the

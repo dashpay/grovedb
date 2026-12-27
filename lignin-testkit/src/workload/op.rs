@@ -974,13 +974,42 @@ impl Op {
     /// transaction. The one such op is a [`Write::ConvertToBigSumTree`] in
     /// a transaction of its own.
     pub fn commits_by_itself(&self) -> bool {
-        matches!(
-            self,
-            Op::Write(Write::ConvertToBigSumTree {
-                own_transaction: true,
-                ..
-            })
-        )
+        matches!(self, Op::Write(write) if write.in_a_transaction_of_its_own())
+    }
+
+    /// Whether the op changes committed state beside the block's
+    /// transaction, which stays open: GroveDB is handed no transaction
+    /// for it. Two do: a write GroveDB commits by itself
+    /// ([`Op::commits_by_itself`]), and [`Op::FlushPendingDrops`], which
+    /// GroveDB offers on the database alone and which frees the storage
+    /// of the drops that are committed.
+    ///
+    /// A caller of GroveDB makes no such write while an undo scope is
+    /// open on its transaction. The storage of the RocksDB engine asks of
+    /// a caller of undo scopes that its transaction be the one writer
+    /// from its first read to its commit. Its `Tx::begin_undo_scope`
+    /// says: "A concurrent commit or direct database write could
+    /// invalidate a cached read or be overwritten by replay." So a
+    /// stream holds no scope open across such an op
+    /// ([`scoped`](super::scopes::scoped); `docs/lignindb/engine.md`,
+    /// "Undo scopes").
+    ///
+    /// Every kind of op is named here and none falls through, and so is
+    /// every kind of write ([`Write::in_a_transaction_of_its_own`]): a
+    /// new one does not compile until it says which it is.
+    pub fn commits_beside_the_block(&self) -> bool {
+        match self {
+            Op::Write(write) => write.in_a_transaction_of_its_own(),
+            Op::FlushPendingDrops => true,
+            Op::Batch(_)
+            | Op::Read(_)
+            | Op::Commit
+            | Op::PartialBatch(_)
+            | Op::Transaction(_)
+            | Op::FlagsBatch(_)
+            | Op::FlagsPartialBatch(_)
+            | Op::FlagsHandoverBatch(_) => false,
+        }
     }
 
     /// Whether the open transaction holds no write once the op is applied:
@@ -1067,6 +1096,36 @@ impl IndexedTree {
 }
 
 impl Write {
+    /// Whether GroveDB is given no transaction for the write and makes it
+    /// in one of its own, which it commits beside the block's
+    /// ([`Op::commits_by_itself`]). Every kind of write is named, so that
+    /// a new one has to say.
+    pub fn in_a_transaction_of_its_own(&self) -> bool {
+        match self {
+            Write::ConvertToBigSumTree {
+                own_transaction, ..
+            } => *own_transaction,
+            Write::Insert { .. }
+            | Write::Delete { .. }
+            | Write::ClearSubtree { .. }
+            | Write::Append { .. }
+            | Write::PutAux { .. }
+            | Write::DeleteAux { .. }
+            | Write::DropFlat { .. }
+            | Write::InsertIfNotExists { .. }
+            | Write::InsertIfChanged { .. }
+            | Write::DeleteIfEmptyTree { .. }
+            | Write::DeleteUpTree { .. }
+            | Write::DeleteBuilt { .. }
+            | Write::IndexedInsert { .. }
+            | Write::IndexedDelete { .. }
+            | Write::ReconcileIndexed { .. }
+            | Write::CommitmentInsert { .. }
+            | Write::SectionalDelete { .. }
+            | Write::SectionalDeleteUpTree { .. } => false,
+        }
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Write::Insert { path, key, element } => put_insert(out, 0, path, key, element),

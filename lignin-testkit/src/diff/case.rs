@@ -837,6 +837,80 @@ mod tests {
         );
     }
 
+    /// No case holds an undo scope open across an operation that commits
+    /// beside the block: a conversion in a transaction of its own, or a
+    /// flush of the pending drops. The storage of the RocksDB engine asks
+    /// of a caller of undo scopes that its transaction be the one writer,
+    /// and with a scope open its transaction can answer a root hash from
+    /// before a commit beside it (`docs/lignindb/engine.md`, "Undo
+    /// scopes"), so the engines can answer such a stream differently,
+    /// each as it should.
+    ///
+    /// The case of the seed that is named had one, and its stream as it
+    /// was made then is made here: the case with no scopes, and the scopes
+    /// put in by the same draws with the rule taken out. It holds a scope
+    /// open across a conversion in a transaction of its own, which stands
+    /// right behind a write of the block: there the root hash that the
+    /// RocksDB engine answered in the block was the one from before the
+    /// conversion. The case is that stream up to there, then the close of
+    /// the scope, then the conversion.
+    #[test]
+    fn no_case_holds_a_scope_open_across_a_commit_beside_the_block() {
+        use crate::workload::scopes::{
+            commits_beside_an_open_scope, scoped_with, writes_the_block,
+        };
+
+        let none: [usize; 0] = [];
+        let (mut commits, mut scoped_cases) = (0, 0);
+        for seed in 0..120 {
+            let case = Case::generate(seed, &Shape::default());
+            assert_eq!(commits_beside_an_open_scope(&case.ops), none, "seed {seed}");
+            let beside = |op: &&Op| op.commits_beside_the_block();
+            commits += case.ops.iter().filter(beside).count();
+            scoped_cases += usize::from(case.scopes > 0);
+        }
+        assert!(commits > 150, "{commits} operations commit beside a block");
+        assert!(scoped_cases > 30, "{scoped_cases} cases have scopes");
+
+        let seed = 0x8656_1c0c_9d9c_8c59;
+        let shape = Shape::default()
+            .for_grove_version(5)
+            .expect("a grove version");
+        let case = Case::generate(seed, &shape);
+        assert!(case.scopes > 0);
+        assert_eq!(commits_beside_an_open_scope(&case.ops), none);
+        // The stream with no scopes, and the scopes of the case's own
+        // draws with the rule and without it.
+        let unscoped = Shape { scoped: 0, ..shape };
+        let plain = Case::generate(seed, &unscoped).ops;
+        let draws = || Rng::derive(seed, SCOPES, 1);
+        assert!(scoped(plain.clone(), &mut draws()).0 == case.ops);
+        let (without, _) = scoped_with(plain, &mut draws(), false);
+        let held = commits_beside_an_open_scope(&without);
+        let first = *held.first().expect("a scope is open there with no rule");
+        assert!(without[first].commits_by_itself(), "{:?}", without[first]);
+        assert!(
+            writes_the_block(&without[first - 1]),
+            "{:?}",
+            without[first - 1]
+        );
+        // The case is that stream up to there, then the close of every
+        // scope that was open, then the conversion.
+        assert!(
+            without[..first] == case.ops[..first],
+            "the streams part before {first}"
+        );
+        let is_close = |op: &&Op| {
+            matches!(
+                op,
+                Op::Transaction(TransactionOp::FinishUndoScope | TransactionOp::RollbackUndoScope)
+            )
+        };
+        let closes = case.ops[first..].iter().take_while(is_close).count();
+        assert!(closes > 0, "no scope is closed at {first}");
+        assert!(case.ops[first + closes] == without[first]);
+    }
+
     /// The streams of three seeds, pinned: the same seed gives the same case
     /// on another machine and after a dependency changed. The third has
     /// three streams, interleaved, and five mutations. They are pinned as

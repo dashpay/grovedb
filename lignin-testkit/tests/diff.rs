@@ -2492,6 +2492,132 @@ fn a_commit_refused_for_its_undo_scopes_leaves_the_records_of_the_last_commit_kn
     }
 }
 
+/// A drain of the pending drops beside an undo scope that is open on the
+/// block's transaction.
+///
+/// No stream of the fuzzer has it. The drain writes committed state
+/// beside the block, which the storage of the RocksDB engine forbids a
+/// caller of undo scopes, and the streams close every scope before it
+/// (`Op::commits_beside_the_block`). No caller may rely on what an engine
+/// answers there. This holds what was seen where it was tried, and no
+/// more: a tree with two items is dropped flat and the drop committed, a
+/// scope is opened on the next block, and the drain, a read and a write
+/// of the block behind it, the close of the scope and the commit are
+/// answered alike by both engines, with their root hashes and what they
+/// store. The drain frees records that the block does not reach, so it
+/// changes nothing that the scope of the RocksDB engine read before.
+///
+/// It is so with the scope finished and with it rolled back, with the
+/// key of the dropped tree read inside the scope before the drain and
+/// after it, which both engines refuse alike, and with no scope. Grove
+/// version 5 takes every other step of the four histories.
+#[test]
+fn a_drain_beside_an_open_undo_scope_is_answered_alike_where_it_was_tried() {
+    use lignin_testkit::{
+        diff::Case,
+        workload::{Op, Read, TransactionOp, Write},
+    };
+
+    let (top, gone, kept): (&[u8], &[u8], &[u8]) = (b"top", b"gone", b"kept");
+    let at = |path: &[&[u8]]| -> Vec<Vec<u8>> { path.iter().map(|key| key.to_vec()).collect() };
+    let insert = |path: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: at(path),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let read = |path: &[&[u8]], key: &[u8]| {
+        Op::Transaction(TransactionOp::BlockRead(Read::Get {
+            path: at(path),
+            key: key.to_vec(),
+        }))
+    };
+    let item = |byte: u8| grovedb::Element::new_item(vec![byte]);
+    let step = Op::Transaction;
+    // A tree with two items beside a tree that stays, dropped flat, and
+    // the drop committed.
+    let dropped = vec![
+        insert(&[], top, grovedb::Element::empty_tree()),
+        insert(&[top], gone, grovedb::Element::empty_tree()),
+        insert(&[top, gone], b"a", item(1)),
+        insert(&[top, gone], b"b", item(2)),
+        insert(&[top], kept, grovedb::Element::empty_tree()),
+        Op::Commit,
+        Op::Write(Write::DropFlat {
+            path: at(&[top]),
+            key: gone.to_vec(),
+        }),
+        Op::Commit,
+    ];
+    let behind = || vec![read(&[top], kept), insert(&[top, kept], b"x", item(3))];
+    let begin = || step(TransactionOp::BeginUndoScope);
+    // Each history behind the drop, and its steps that grove version 5
+    // refuses on both engines.
+    let histories: [(&str, Vec<Op>, Vec<usize>); 4] = [
+        (
+            "the scope finished",
+            [
+                vec![begin(), Op::FlushPendingDrops],
+                behind(),
+                vec![step(TransactionOp::FinishUndoScope), Op::Commit],
+            ]
+            .concat(),
+            Vec::new(),
+        ),
+        (
+            "the scope rolled back",
+            [
+                vec![begin(), Op::FlushPendingDrops],
+                behind(),
+                vec![step(TransactionOp::RollbackUndoScope), Op::Commit],
+            ]
+            .concat(),
+            Vec::new(),
+        ),
+        (
+            "the dropped tree's key read in the scope",
+            [
+                vec![
+                    begin(),
+                    read(&[top], gone),
+                    Op::FlushPendingDrops,
+                    read(&[top], gone),
+                ],
+                behind(),
+                vec![step(TransactionOp::FinishUndoScope), Op::Commit],
+            ]
+            .concat(),
+            vec![dropped.len() + 1, dropped.len() + 3],
+        ),
+        (
+            "no scope",
+            [vec![Op::FlushPendingDrops], behind(), vec![Op::Commit]].concat(),
+            Vec::new(),
+        ),
+    ];
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        for (name, history, refused) in &histories {
+            let what = format!("{name}, on grove version {number}");
+            let ops = [dropped.clone(), history.clone()].concat();
+            let case = Case::of(0x8656_1c0c_9d9c_8c59, grove_version, ops);
+            let run = ran(&case);
+            if let Some(divergence) = &run.divergence {
+                let report = divergence.report(&case, "RocksDB", "LigninDB");
+                panic!("{what}:\n{}", report.join("\n"));
+            }
+            assert_eq!(run.ended_at, None, "{what}");
+            assert_eq!(run.cut_short, None, "{what}");
+            assert_eq!(run.tally.steps as usize, case.ops.len(), "{what}");
+            println!("{what}: failed alike at {:?}", run.failed_steps);
+            if number == 5 {
+                assert_eq!(&run.failed_steps, refused, "{what}");
+            }
+        }
+    }
+}
+
 /// The conversion of the sum tree at `tree` to its counterpart with a
 /// 128-bit sum in a transaction of its own (`ConvertToBigSumTree`),
 /// which GroveDB commits by itself, beside the block.
