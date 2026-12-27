@@ -68,6 +68,7 @@ mod fast;
 mod outside;
 mod relay;
 mod rows;
+mod spare;
 
 pub use relay::Pass;
 
@@ -738,6 +739,14 @@ fn hash_of(hash: &Hash) -> Hash {
     *hash
 }
 
+impl Drop for Layout {
+    /// The boxes of the images that it kept are the next layout's.
+    fn drop(&mut self) {
+        spare::give_back(&mut self.images);
+        spare::give_back(&mut self.vimages);
+    }
+}
+
 impl Layout {
     /// The image that the bytes of `rec` lie in which are not its own.
     fn image_of(&self, rec: &Rec) -> Option<&Image> {
@@ -884,7 +893,7 @@ impl Layout {
         let index = self.pages.len();
         // The image stays with the layout: the bytes of its records are
         // read from it where they are needed.
-        let image: Box<Image> = Box::new(*pages.page(number)?);
+        let image = spare::copy_of(&*pages.page(number)?);
         let home = self.images.len() as u32;
         let page = SpinePage::from_opened(&image)?;
         let mut held = Pg {

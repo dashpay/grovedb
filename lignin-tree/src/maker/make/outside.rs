@@ -52,7 +52,7 @@ use lignin_format::v2::{
 };
 use lignin_store::v2::{Error as StoreError, Pages};
 
-use super::{Bytes, Host, Layout, To, Val, Vat, NO_IMAGE};
+use super::{spare, Bytes, Host, Layout, To, Val, Vat, NO_IMAGE};
 use crate::maker::{
     error::{GroupFault, MakeError},
     values::{len_in_page, long_plan, Body, ENTRY_HEAD},
@@ -362,7 +362,7 @@ impl Layout {
     /// memory. A copy of the image stays with the layout: the keys and
     /// the values of its entries are read from it where they are needed.
     fn vtake(&mut self, number: PageNumber, image: &Image) -> Result<usize, MakeError> {
-        let image: Box<Image> = Box::new(*image);
+        let image = spare::copy_of(image);
         let page = ValuePage::from_opened(&image)?;
         let home = self.vimages.len() as u32;
         let mut entries = Vec::with_capacity(page.count());
