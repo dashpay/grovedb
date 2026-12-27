@@ -2493,11 +2493,12 @@ fn a_commit_refused_for_its_undo_scopes_leaves_the_records_of_the_last_commit_kn
 }
 
 /// A drain of the pending drops beside an undo scope that is open on the
-/// block's transaction.
+/// block's transaction, or behind one that was rolled back in it.
 ///
-/// No stream of the fuzzer has it. The drain writes committed state
+/// No stream of the fuzzer has either. The drain writes committed state
 /// beside the block, which the storage of the RocksDB engine forbids a
 /// caller of undo scopes, and the streams close every scope before it
+/// and roll none back before it in its transaction
 /// (`Op::commits_beside_the_block`). No caller may rely on what an engine
 /// answers there. This holds what was seen where it was tried, and no
 /// more: a tree with two items is dropped flat and the drop committed, a
@@ -2509,10 +2510,11 @@ fn a_commit_refused_for_its_undo_scopes_leaves_the_records_of_the_last_commit_kn
 ///
 /// It is so with the scope finished and with it rolled back, with the
 /// key of the dropped tree read inside the scope before the drain and
-/// after it, which both engines refuse alike, and with no scope. Grove
-/// version 5 takes every other step of the four histories.
+/// after it, which both engines refuse alike, with a scope that wrote
+/// into the tree that stays rolled back before the drain, and with no
+/// scope. Grove version 5 takes every other step of the five histories.
 #[test]
-fn a_drain_beside_an_open_undo_scope_is_answered_alike_where_it_was_tried() {
+fn a_drain_beside_a_transaction_with_undo_scopes_is_answered_alike_where_it_was_tried() {
     use lignin_testkit::{
         diff::Case,
         workload::{Op, Read, TransactionOp, Write},
@@ -2554,7 +2556,22 @@ fn a_drain_beside_an_open_undo_scope_is_answered_alike_where_it_was_tried() {
     let begin = || step(TransactionOp::BeginUndoScope);
     // Each history behind the drop, and its steps that grove version 5
     // refuses on both engines.
-    let histories: [(&str, Vec<Op>, Vec<usize>); 4] = [
+    let histories: [(&str, Vec<Op>, Vec<usize>); 5] = [
+        (
+            "a scope rolled back before the drain",
+            [
+                vec![
+                    begin(),
+                    insert(&[top, kept], b"w", item(4)),
+                    step(TransactionOp::RollbackUndoScope),
+                    Op::FlushPendingDrops,
+                ],
+                behind(),
+                vec![Op::Commit],
+            ]
+            .concat(),
+            Vec::new(),
+        ),
         (
             "the scope finished",
             [
