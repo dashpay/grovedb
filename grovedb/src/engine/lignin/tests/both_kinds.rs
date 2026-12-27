@@ -6,8 +6,11 @@
 //! The histories that hold every answer to RocksDB's are in
 //! [`append_only`](super::append_only). Here: the store at a close while
 //! both kinds are there, the child and the appends in one transaction,
-//! and a child whose key is the key of one of the tree's own records.
+//! a child whose key is the key of one of the tree's own records, and
+//! two children beside the tree's records, the second made in a
+//! transaction, with what the cursors of that transaction show.
 
+use grovedb_costs::OperationCost;
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::{
@@ -18,6 +21,7 @@ use super::{
 };
 use crate::{
     batch::QualifiedGroveDbOp, engine::Engine, operations::delete::DeleteOptions, Element, GroveDb,
+    TransactionArg,
 };
 
 const ROOT: &[&[u8]] = &[];
@@ -420,5 +424,236 @@ fn a_child_made_under_the_key_of_a_record_of_its_tree_takes_the_record_on_both_e
                 }
             }
         }
+    }
+}
+
+/// What the node cursor of the subtree of `tree` shows through `through`,
+/// from its first record on or from its last back: every key with the
+/// bytes under it, then the cursor's status, and what the walk is charged.
+fn walked<'db, E: Engine>(
+    h: &mut History<'db, E>,
+    tree: &[u8],
+    back: bool,
+    through: TransactionArg<'db, '_, E>,
+) {
+    use grovedb_merk::store::{NodeCursor, NodeStore};
+
+    let engine = h.db.engine();
+    let own;
+    let transaction = match through {
+        Some(transaction) => transaction,
+        None => {
+            own = engine.start_read_transaction();
+            &own
+        }
+    };
+    let mut cost = OperationCost::default();
+    let path: &[&[u8]] = &[tree];
+    let handle = (engine.subtree(path.into(), None, transaction)).unwrap_add_cost(&mut cost);
+    let mut cursor = NodeStore::cursor(&handle);
+    match back {
+        false => cursor.seek_to_first().unwrap_add_cost(&mut cost),
+        true => cursor.seek_to_last().unwrap_add_cost(&mut cost),
+    }
+    let mut shown = Vec::new();
+    while shown.len() < 1_000 && cursor.valid().unwrap_add_cost(&mut cost) {
+        let key = cursor.key().unwrap_add_cost(&mut cost).map(<[u8]>::to_vec);
+        let value = (cursor.value().unwrap_add_cost(&mut cost)).map(<[u8]>::to_vec);
+        let ends = value.is_none();
+        shown.push(format!("{key:?} {value:?}"));
+        if ends {
+            break;
+        }
+        match back {
+            false => cursor.next().unwrap_add_cost(&mut cost),
+            true => cursor.prev().unwrap_add_cost(&mut cost),
+        }
+    }
+    let shown = format!("{} | {:?}", shown.join(" | "), cursor.status());
+    (h.answers).push(("walk".to_owned(), cost, shown));
+}
+
+/// How a walk shows the node or the record under `key`.
+fn shown_under(key: &[u8]) -> String {
+    format!("{:?} Some(", Some(key.to_vec()))
+}
+
+/// A tree that keeps flat records, three appends and a keyed child; then
+/// in a transaction an append and a second keyed child, which leaves the
+/// node of the first with no link to it. The node cursor of the tree's
+/// subtree is walked both ways before the transaction, through it,
+/// beside it and after its commit.
+fn children_beside_records<'db, T: Appended, E: Engine>(
+    db: &'db GroveDb<E>,
+    v: &'db GroveVersion,
+) -> Vec<Answer> {
+    let tree = T::NAME.as_bytes();
+    let under: &[&[u8]] = &[tree];
+    let child = || Element::new_item(b"a keyed child".to_vec());
+    let mut h = History::new(db, v);
+    h.write(
+        "insert",
+        db.insert(ROOT, tree, T::empty(None), None, None, v),
+    );
+    for n in 0..3 {
+        h.write("append", T::append(db, ROOT, tree, n, None, v));
+    }
+    h.write("insert", db.insert(under, b"child", child(), None, None, v));
+    walked(&mut h, tree, false, None);
+    walked(&mut h, tree, true, None);
+    let tx = db.start_transaction();
+    let through = Some(&tx);
+    h.write_in("append", T::append(db, ROOT, tree, 3, through, v), through);
+    let late = db.insert(under, b"late", child(), None, through, v);
+    h.write_in("insert", late, through);
+    walked(&mut h, tree, false, through);
+    walked(&mut h, tree, true, through);
+    walked(&mut h, tree, false, None);
+    walked(&mut h, tree, true, None);
+    h.write("commit", db.commit_transaction(tx));
+    walked(&mut h, tree, false, None);
+    walked(&mut h, tree, true, None);
+    h.answers
+}
+
+/// Keyed children beside the records of their tree: the node cursor of
+/// the tree's subtree shows the node of each child and each record of
+/// the tree with RocksDB's bytes at RocksDB's charges, from its first
+/// key on and from its last back. So it is before a transaction that
+/// appends and makes a second child, through that transaction, beside
+/// it and after its commit. The second child leaves the node of the
+/// first with no link to it, and that node is kept: the cursor shows it
+/// in the transaction and after the commit. Every answer, cost and root
+/// hash of [`children_beside_records`] is RocksDB's, for the four kinds
+/// of tree on every grove version, and the store is sound at its close.
+#[cfg(feature = "rocksdb_storage")]
+#[test]
+fn keyed_children_beside_the_records_of_their_tree_are_walked_as_on_rocksdb() {
+    fn case<T: Appended>(number: usize, v: &GroveVersion) {
+        let case = format!("{}, grove version {number}", T::NAME);
+        let on_rocksdb = {
+            let dir = tempfile::tempdir().expect("a directory");
+            let db = GroveDb::<crate::RocksDbEngine>::open_with_engine(dir.path());
+            children_beside_records::<T, _>(&db.expect("a database on RocksDB"), v)
+        };
+        let dir = tempfile::tempdir().expect("a directory");
+        let on_lignin = {
+            let db = Lignin::open_with_engine(dir.path()).expect("a database");
+            let answers = children_beside_records::<T, _>(&db, v);
+            db.flush().expect("a flush");
+            answers
+        };
+        check(dir.path(), v);
+        assert_eq!(on_lignin.len(), on_rocksdb.len(), "{case}");
+        for (at, (lignin, rocks)) in on_lignin.iter().zip(&on_rocksdb).enumerate() {
+            assert_eq!(lignin, rocks, "{case}: step {at}");
+        }
+        // The history is the one it says: every write of it is taken,
+        // and each walk comes to its end.
+        for (call, times) in [("insert", 3), ("append", 4), ("commit", 1)] {
+            assert_eq!(taken(&on_lignin, call), times, "{case}: {call}");
+        }
+        let walks = on_lignin.iter().filter(|(call, ..)| call == "walk");
+        let walks: Vec<&str> = walks.map(|(.., shown)| shown.as_str()).collect();
+        assert_eq!(walks.len(), 8, "{case}");
+        for (at, walk) in walks.iter().enumerate() {
+            assert!(walk.ends_with(" | Ok(())"), "{case}, walk {at}: {walk}");
+            // The first child in every walk, also once the second has
+            // left its node; the second in its transaction and after
+            // the commit.
+            assert!(walk.contains(&shown_under(b"child")), "{case}, walk {at}");
+            let late = walk.contains(&shown_under(b"late"));
+            assert_eq!(late, matches!(at, 2 | 3 | 6 | 7), "{case}, walk {at}");
+        }
+    }
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        case::<Mmr>(number + 1, v);
+        case::<Bulk>(number + 1, v);
+        case::<Dense>(number + 1, v);
+        case::<Commitment>(number + 1, v);
+    }
+}
+
+/// What a transaction reads of the tree: the node cursor both ways, the
+/// tree's own reads and the root hash.
+#[cfg(feature = "unsafe-dump-load")]
+fn looked<'db, T: Appended, E: Engine>(
+    h: &mut History<'db, E>,
+    tree: &[u8],
+    through: TransactionArg<'db, '_, E>,
+) {
+    walked(h, tree, false, through);
+    walked(h, tree, true, through);
+    T::reads(h, ROOT, tree, 1, through);
+    let root = h.db.root_hash(through, h.v);
+    h.read("root", root);
+}
+
+/// In the transaction that made a keyed child, the cursor of flat
+/// records stands on the key of the child's node and gives no value
+/// there (`transactions.md` ST1). A dump of the tree through that
+/// transaction walks that cursor, and is refused in the dump's own
+/// words. Nothing is damaged: every read through the transaction
+/// answers and is charged as before the dump, the transaction commits,
+/// and the store is sound at its close. For the four kinds of tree on
+/// every grove version.
+#[cfg(feature = "unsafe-dump-load")]
+#[test]
+fn a_dump_through_the_transaction_that_made_a_keyed_child_is_refused_and_damages_nothing() {
+    fn case<T: Appended>(number: usize, v: &GroveVersion) {
+        let case = format!("{}, grove version {number}", T::NAME);
+        let tree = T::NAME.as_bytes();
+        let under: &[&[u8]] = &[tree];
+        let dir = tempfile::tempdir().expect("a directory");
+        {
+            let db = Lignin::open_with_engine(dir.path()).expect("a database");
+            let mut h = History::new(&db, v);
+            h.write(
+                "insert",
+                db.insert(ROOT, tree, T::empty(None), None, None, v),
+            );
+            for n in 0..3 {
+                h.write("append", T::append(&db, ROOT, tree, n, None, v));
+            }
+            let tx = db.start_transaction();
+            let through = Some(&tx);
+            let child = Element::new_item(b"a keyed child".to_vec());
+            let made = db.insert(under, b"child", child, None, through, v);
+            h.write_in("insert", made, through);
+            let before = h.answers.len();
+            looked::<T, _>(&mut h, tree, through);
+            let asked = h.answers.len();
+            let mut out = Vec::new();
+            let refused = db
+                .dump_subtree(ROOT, tree, &mut out, through, v)
+                .expect_err("the dump walks the cursor of flat records");
+            let refused = refused.to_string();
+            assert!(
+                refused.contains("a cursor at a record returned no key or value"),
+                "{case}: {refused}"
+            );
+            looked::<T, _>(&mut h, tree, through);
+            assert_eq!(
+                &h.answers[asked..],
+                &h.answers[before..asked],
+                "{case}: every read is what it was"
+            );
+            h.write("commit", db.commit_transaction(tx));
+            walked(&mut h, tree, false, None);
+            for (call, times) in [("insert", 2), ("append", 3), ("commit", 1)] {
+                assert_eq!(taken(&h.answers, call), times, "{case}: {call}");
+            }
+            let (.., committed) = h.answers.last().expect("a walk");
+            assert!(committed.contains(&shown_under(b"child")), "{case}");
+            assert!(committed.ends_with(" | Ok(())"), "{case}: {committed}");
+            db.flush().expect("a flush");
+        }
+        check(dir.path(), v);
+    }
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        case::<Mmr>(number + 1, v);
+        case::<Bulk>(number + 1, v);
+        case::<Dense>(number + 1, v);
+        case::<Commitment>(number + 1, v);
     }
 }
