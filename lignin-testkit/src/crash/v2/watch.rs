@@ -279,6 +279,10 @@ impl VfsFile for Watched {
         self.watch.observed(self.file.write_at(buf, offset))
     }
 
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.watch.observed(self.file.punch_hole(offset, len))
+    }
+
     fn append(&self, buf: &[u8]) -> io::Result<u64> {
         self.watch.observed(self.file.append(buf))
     }

@@ -767,8 +767,9 @@ impl Run<'_> {
     }
 
     /// The store that was recovered in `fs` goes on: a commit, a
-    /// write-back of it that writes a page again, a cut of the log and a
-    /// base; then it is closed and opened, and says what it is to say.
+    /// write-back of it that writes a page again, holes of every place
+    /// that is free then, a cut of the log and a base; then it is closed
+    /// and opened, and says what it is to say.
     /// With `pinning` it releases the first of the pins `pins` before, or
     /// makes one of its state where none stands; the pins that stand
     /// then hold what they held all the way.
@@ -824,6 +825,8 @@ impl Run<'_> {
         (made.hand_over()).map_err(|error| step("a hand-over", error))?;
         after.covered = next;
         after.moved.clear();
+        // What the recovery has as free is punched.
+        (store.give_back(usize::MAX)).map_err(|error| step("a punch", error))?;
         store.cut_log().map_err(|error| step("a cut", error))?;
         store.base().map_err(|error| step("a base", error))?;
         said(&store, &after, &pins)?;

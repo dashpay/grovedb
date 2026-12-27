@@ -8,6 +8,12 @@
 //! | held | Nothing that a crash keeps names the place, and the store that runs must not write it yet: it was given to a session, a commit adopted it and no record covers that commit, a state of the table that is still held names it, or a manifest that names it is not known to be durable. |
 //! | free | It may be given out, and so written or punched. |
 //!
+//! Of the free places the account knows which are **holes**: those that
+//! were punched out of their file since the account was made and that
+//! were not given out since. It is what keeps a place from being punched
+//! twice, and nothing else: a hole is a free place like any other, and an
+//! account that is made anew knows of none.
+//!
 //! *Taken* is what a recovery would find: a store that is opened makes the
 //! same account from its base and its journal. *Held* is known only to the
 //! store that runs, and a crash forgets it, which is right: what held the
@@ -143,6 +149,8 @@ struct FileSpace {
     untaken: Bits,
     /// The places that are held, among those that are not taken.
     held: Bits,
+    /// The places that are holes, among those that are free.
+    holes: Bits,
 }
 
 impl FileSpace {
@@ -171,6 +179,13 @@ impl FileSpace {
         self.reach(index);
         self.untaken.set(index, state != PlaceState::Taken);
         self.held.set(index, state == PlaceState::Held);
+        // Whoever was given the place may have written it.
+        self.holes.set(index, false);
+    }
+
+    /// The free places that are no holes, as the bits of the word `word`.
+    fn unpunched(&self, word: usize) -> u64 {
+        self.untaken.word(word) & !self.held.word(word) & !self.holes.word(word)
     }
 
     /// The lowest free index above `above`, up to `limit`.
@@ -324,6 +339,62 @@ impl Space {
             .sum()
     }
 
+    /// The free places that a hole can be made of, in ascending order, at
+    /// most `most` of them: those of the files the store writes that lie
+    /// at or below the extent of their file and are no holes.
+    pub fn unpunched(&self, most: usize) -> Vec<Place> {
+        let mut found = Vec::new();
+        for file in self.own_files() {
+            let space = &self.files[usize::from(file)];
+            for word in 0..=space.extent as usize / 64 {
+                let mut free = space.unpunched(word);
+                while free != 0 {
+                    if found.len() >= most {
+                        return found;
+                    }
+                    let index = word as u32 * 64 + free.trailing_zeros();
+                    free &= free - 1;
+                    found.extend(Place::new(file, index));
+                }
+            }
+        }
+        found
+    }
+
+    /// How many free places a hole can be made of.
+    pub fn count_unpunched(&self) -> u64 {
+        (self.own_files())
+            .map(|file| {
+                let space = &self.files[usize::from(file)];
+                space.untaken.count() - space.held.count() - space.holes.count()
+            })
+            .sum()
+    }
+
+    /// `place`, which is free, is a hole from here on, until it is given
+    /// out.
+    pub fn hole(&mut self, place: Place) -> Result<(), Misplaced> {
+        let state = self.state(place);
+        if state != PlaceState::Free {
+            return Err(Misplaced {
+                place,
+                state,
+                expected: PlaceState::Free,
+            });
+        }
+        if let Some(space) = self.files.get_mut(usize::from(place.file()))
+            && place.index() <= space.extent
+        {
+            space.holes.set(place.index(), true);
+        }
+        Ok(())
+    }
+
+    /// Whether `place` is a hole.
+    pub fn is_hole(&self, place: Place) -> bool {
+        (self.file(place.file())).is_some_and(|space| space.holes.get(place.index()))
+    }
+
     /// The places in `state`, in ascending order, among those up to the
     /// extents of the files.
     pub fn places(&self, state: PlaceState) -> impl Iterator<Item = Place> + '_ {
@@ -393,6 +464,58 @@ mod tests {
         let refused = space.change(at, Taken, Free).expect_err("it is free");
         assert_eq!(refused.to_string(), "place 1@70 is free, not taken");
         assert_eq!(space.own_files().collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn a_free_place_is_a_hole_from_its_punch_until_it_is_given_out() {
+        let mut space = Space::new(Place::MAX_INDEX);
+        for index in 1..=130 {
+            space
+                .change(place(1, index), Free, Taken)
+                .expect("a free place");
+        }
+        assert!(space.unpunched(usize::MAX).is_empty());
+        assert_eq!(space.count_unpunched(), 0);
+        for index in [3, 64, 65, 130] {
+            space.change(place(1, index), Taken, Free).expect("taken");
+        }
+        space.change(place(1, 7), Taken, Held).expect("taken");
+        // An inherited file has no place for a hole.
+        space.add_file(2, false);
+        let free = [place(1, 3), place(1, 64), place(1, 65), place(1, 130)];
+        assert_eq!(space.unpunched(usize::MAX), free);
+        assert_eq!(space.unpunched(2), free[..2]);
+        assert_eq!(space.count_unpunched(), 4);
+
+        // Only a free place is a hole.
+        for (at, state) in [(place(1, 1), Taken), (place(1, 7), Held)] {
+            let refused = space.hole(at).expect_err("it is not free");
+            assert_eq!((refused.state, refused.expected), (state, Free));
+            assert!(!space.is_hole(at));
+        }
+        space.hole(place(1, 64)).expect("a free place");
+        space.hole(place(1, 130)).expect("a free place");
+        assert!(space.is_hole(place(1, 64)) && space.is_hole(place(1, 130)));
+        assert_eq!(space.unpunched(usize::MAX), [place(1, 3), place(1, 65)]);
+        assert_eq!(space.count_unpunched(), 2);
+        // It is free like any other, and the lowest is given first.
+        assert_eq!(space.state(place(1, 64)), Free);
+        assert_eq!(space.count(Free), 4);
+        assert_eq!(space.lowest_free(Some(place(1, 3))), Some(place(1, 64)));
+
+        // Given out, it is no hole, also once it is free again.
+        space.change(place(1, 64), Free, Held).expect("free");
+        assert!(!space.is_hole(place(1, 64)));
+        space.change(place(1, 64), Held, Free).expect("held");
+        assert!(!space.is_hole(place(1, 64)));
+        assert_eq!(
+            space.unpunched(usize::MAX),
+            [place(1, 3), place(1, 64), place(1, 65)]
+        );
+        // A place above the extent was never written: it needs no hole.
+        space.hole(place(1, 500)).expect("a free place");
+        assert!(!space.is_hole(place(1, 500)));
+        assert_eq!(space.count_unpunched(), 3);
     }
 
     #[test]

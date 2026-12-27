@@ -19,10 +19,11 @@ usage: lignin-crash v2 <command> [options]
 commands:
   run       run random lives of the page store of 4 KiB pages: commits,
             loads, write-backs, hand-overs, bases, cuts of the log, views
-            that are held and pins that are made and released; take a crash
-            image at every write boundary, recover every state the crash
-            plans leave and hold each to the model, until a violation is
-            found or an end that the options name is reached
+            that are held, pins that are made and released and holes that
+            are made of free places; take a crash image at every write
+            boundary, recover every state the crash plans leave and hold
+            each to the model, until a violation is found or an end that
+            the options name is reached
   seed      make the run of one seed again
   planted   take a rule of the store out, or have the file layer lie, and
             require the campaign to find it: the acceptance test of the
@@ -139,12 +140,13 @@ const fn lost(part: &'static str, after: u64) -> Sabotage {
 /// | `release-alone` | The release of a pin frees what the table of the store or of another pin still names. |
 /// | `pin-pages-first` | The record of a pin is appended before the pages of its table are durable. |
 /// | `release-durable` | What the release of a pin frees is free before the record of the release is durable. |
+/// | `punch-free` | A hole is made of a place that is held for another. |
 /// | `log-sync` | A sync of a file of the log after its first does nothing: commits are reported durable that are not. |
 /// | `journal-sync` | The same, of a file of the journal: a write-back is in force whose record is not durable. |
 /// | `pages-sync` | No sync of a page file does anything. |
 /// | `manifest-sync` | No sync of the manifest's temporary file does anything. |
 /// | `dir-sync` | No sync of the store's directory does anything: a manifest that was replaced can come back. |
-pub const DEFECTS: [Defect; 30] = [
+pub const DEFECTS: [Defect; 31] = [
     rule(Rule::Reserved, ANY),
     rule(Rule::FreePlaces, ANY),
     rule(Rule::HeldTables, ANY),
@@ -170,6 +172,7 @@ pub const DEFECTS: [Defect; 30] = [
     rule(Rule::ReleaseAlone, ANY),
     rule(Rule::PinPagesFirst, CRASH),
     rule(Rule::ReleaseDurable, CRASH),
+    rule(Rule::PunchFree, ANY),
     file("log-sync", lost("/log/", 1)),
     file("journal-sync", lost("/journal/", 1)),
     file("pages-sync", lost("/pages/", 0)),

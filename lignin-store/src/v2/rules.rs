@@ -87,11 +87,13 @@ pub enum Rule {
     /// What the release of a pin frees is free only once the record of
     /// the release is durable.
     ReleaseDurable,
+    /// A hole is made of a place only while the place is free.
+    PunchFree,
 }
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Reserved,
         Self::FreePlaces,
         Self::HeldTables,
@@ -118,6 +120,7 @@ impl Rule {
         Self::ReleaseAlone,
         Self::PinPagesFirst,
         Self::ReleaseDurable,
+        Self::PunchFree,
     ];
 
     /// The rule's name, as a run of the campaign is told it.
@@ -149,6 +152,7 @@ impl Rule {
             Self::ReleaseAlone => "release-alone",
             Self::PinPagesFirst => "pin-pages-first",
             Self::ReleaseDurable => "release-durable",
+            Self::PunchFree => "punch-free",
         }
     }
 

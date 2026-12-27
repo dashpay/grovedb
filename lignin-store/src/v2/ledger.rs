@@ -930,6 +930,53 @@ impl Ledger {
         Ok(())
     }
 
+    /// Reserves places for holes: up to `most` free places that a hole
+    /// can be made of are held from here on, ascending. The second list
+    /// is empty; without the rule it has the defect's places, which are
+    /// held for another and stay so.
+    pub(crate) fn reserve_holes(&mut self, most: usize) -> Result<(Vec<Place>, Vec<Place>), Error> {
+        self.released()?;
+        let reserved = self.space.unpunched(most);
+        for place in &reserved {
+            misplaced(
+                self.space
+                    .change(*place, PlaceState::Free, PlaceState::Held),
+            )?;
+        }
+        let mut others = Vec::new();
+        if !self.rules.holds(Rule::PunchFree) {
+            // The defect: what is held for another is punched as well.
+            let held = self.space.places(PlaceState::Held);
+            others = held
+                .filter(|place| reserved.binary_search(place).is_err())
+                .take(most)
+                .collect();
+        }
+        Ok((reserved, others))
+    }
+
+    /// The punch of the places `reserved` has ended: they are free again,
+    /// and the first `made` of them are holes.
+    pub(crate) fn holes_made(&mut self, reserved: &[Place], made: usize) -> Result<(), Error> {
+        for (at, place) in reserved.iter().enumerate() {
+            misplaced(
+                self.space
+                    .change(*place, PlaceState::Held, PlaceState::Free),
+            )?;
+            if at < made {
+                misplaced(self.space.hole(*place))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many free places a hole can be made of, once the states of
+    /// the table that nobody holds any more are taken in.
+    pub(crate) fn unpunched(&mut self) -> Result<u64, Error> {
+        self.released()?;
+        Ok(self.space.count_unpunched())
+    }
+
     /// How many places are held because a held state of the table still
     /// names them.
     #[cfg(test)]

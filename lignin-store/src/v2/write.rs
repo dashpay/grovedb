@@ -1138,6 +1138,124 @@ pub struct EpochPin {
     pub directory: Vec<Place>,
 }
 
+/// What a call of [`Store::give_back`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GivenBack {
+    /// The places that it made holes: those that a call of the file
+    /// layer was made for.
+    pub places: u64,
+    /// The calls of the file layer that made them: one for the places
+    /// that follow one another in a file.
+    pub calls: u64,
+    /// The free places that a hole can still be made of.
+    pub left: u64,
+    /// Whether the file layer makes holes. Once it has answered that it
+    /// makes none, it is not asked again in this session.
+    pub holes: bool,
+}
+
+impl Store {
+    /// Gives free places back to the file system: up to `most` places of
+    /// the store's own files that are free, were given out once and are
+    /// no holes yet are punched out of their files. The lowest are taken
+    /// first. A place that was given out may have been written, and the
+    /// store does not know whether it was: such a place is punched
+    /// whether or not its file reaches it. What is counted as punched is
+    /// what a call of the file layer was made for. A place of a file that
+    /// was never made needs no hole: the account has it as one from here
+    /// on, so that it is not asked for again, and no call is made for it
+    /// and no number here counts it.
+    ///
+    /// A place is punched exactly where it may be written (S9): it is
+    /// free, so nothing that a crash keeps names it, no held state of
+    /// the table does, and it is given to nobody; and for as long as the
+    /// call works on it, it is given to nobody else. So a crash at any
+    /// moment of the call leaves what it would leave without the call.
+    /// Nothing is synced. A place that was punched is free like any
+    /// other, and is punched again only once it was given out and freed
+    /// again; an open knows of no hole, so the first calls behind it
+    /// punch what was punched before.
+    ///
+    /// Where the file layer answers that it makes no holes, or the file
+    /// system keeps none, nothing is changed, `holes` says so, and the
+    /// file layer is not asked again. Any other failure of a punch is
+    /// answered as it is: the places that were not punched are free as
+    /// they were.
+    pub fn give_back(&self, most: usize) -> Result<GivenBack, Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::NotReady {
+                why: "the manifest is being replaced, or a write-back is under way",
+            });
+        };
+        self.settle(true)?;
+        if self.core.no_holes.load(Ordering::Relaxed) {
+            return Ok(GivenBack {
+                left: self.state().ledger.unpunched()?,
+                ..GivenBack::default()
+            });
+        }
+        let (reserved, others) = self.state().ledger.reserve_holes(most)?;
+        let mut given = GivenBack {
+            holes: true,
+            ..GivenBack::default()
+        };
+        // The places that follow one another in a file are one call.
+        let mut failed = None;
+        let mut made = 0;
+        let mut at = 0;
+        while at < reserved.len() && failed.is_none() {
+            let first = reserved[at];
+            let mut count = 1;
+            while (reserved.get(at + count as usize)).is_some_and(|next| {
+                next.file() == first.file() && next.index() == first.index() + count
+            }) {
+                count += 1;
+            }
+            // A file that the store does not have was never written: its
+            // places need no hole, and no call is made for them.
+            let punched = match self.core.own_there(first.file()) {
+                Some(file) => file.punch(first, count).map(|()| true),
+                None => Ok(false),
+            };
+            match punched {
+                Ok(called) => {
+                    made += count as usize;
+                    given.calls += u64::from(called);
+                    given.places += u64::from(called) * u64::from(count);
+                }
+                Err(error) => failed = Some(error),
+            }
+            at += count as usize;
+        }
+        // The planted defect: places that are held for another.
+        for place in &others {
+            if let Some(file) = self.core.own_there(place.file()) {
+                let _ = file.punch(*place, 1);
+                self.core.pool.forget(*place);
+            }
+        }
+        let left = {
+            let mut state = self.state();
+            state.ledger.holes_made(&reserved, made)?;
+            state.ledger.unpunched()?
+        };
+        given.left = left;
+        self.core.holes.fetch_add(given.places, Ordering::Relaxed);
+        match failed {
+            None => Ok(given),
+            Some(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                self.core.no_holes.store(true, Ordering::Relaxed);
+                given.holes = false;
+                Ok(given)
+            }
+            Some(error) => Err(io("making holes of free places")(error)),
+        }
+    }
+}
+
 /// The pages of the state that a pin holds, to read.
 ///
 /// Whoever holds this reads the images that the state names, whatever is

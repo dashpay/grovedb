@@ -29,7 +29,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, OnceLock,
     },
 };
@@ -132,6 +132,9 @@ pub struct StoreStats {
     /// Turns of the log to another file in this session: those that a
     /// commit made and those that a cut made.
     pub log_turns: u64,
+    /// Places that were given back to the file system as holes in this
+    /// session.
+    pub holes: u64,
     /// What the pool counted.
     pub pool: PoolStats,
 }
@@ -168,6 +171,10 @@ pub(super) struct Core {
     /// Commits that found the log in need of a turn and no file ready.
     pub(super) no_file_ready: AtomicU64,
     brought_in_kinds: [AtomicU64; PageKind::ALL.len()],
+    /// Places that were made holes.
+    pub(super) holes: AtomicU64,
+    /// The file layer has answered that it makes no holes.
+    pub(super) no_holes: AtomicBool,
     /// One maker of a page file at a time.
     making: Mutex<()>,
     _lock: Box<dyn VfsLock>,
@@ -207,6 +214,14 @@ impl Core {
             _ => Err(Error::Damaged {
                 what: "a place names a page file that the store does not write",
             }),
+        }
+    }
+
+    /// The page file `file` of the store's own, where the store has it.
+    pub(super) fn own_there(&self, file: u8) -> Option<&Own> {
+        match self.files[usize::from(file)].get() {
+            Some(FileSlot::Own(own)) => Some(own),
+            _ => None,
         }
     }
 
@@ -591,6 +606,8 @@ impl Store {
             brought_in: AtomicU64::new(0),
             no_file_ready: AtomicU64::new(0),
             brought_in_kinds: std::array::from_fn(|_| AtomicU64::new(0)),
+            holes: AtomicU64::new(0),
+            no_holes: AtomicBool::new(false),
             making: Mutex::new(()),
             _lock: lock,
         });
@@ -799,6 +816,7 @@ impl Store {
             brought_in_kinds: std::array::from_fn(|kind| kinds[kind].load(Ordering::Relaxed)),
             no_file_ready: self.core.no_file_ready.load(Ordering::Relaxed),
             log_turns: self.log().turns(),
+            holes: self.core.holes.load(Ordering::Relaxed),
             pool: self.core.pool.stats(),
         }
     }

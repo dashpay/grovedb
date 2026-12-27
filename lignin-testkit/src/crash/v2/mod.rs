@@ -7,8 +7,8 @@
 //! its choice of crash plans. The store is `lignin_store::v2` behind its
 //! public calls: a making, commits with and without a load they adopt,
 //! the sync and the cut of the log, write-backs with their hand-overs,
-//! bases, views that are held, pins that are made and released, and the
-//! open, which is the recovery. The
+//! bases, views that are held, pins that are made and released, holes
+//! that are made of free places, and the open, which is the recovery. The
 //! file layer is the simulated one of `lignin_io::sim`, so a run needs no
 //! disk and is a function of its seed.
 //!
@@ -59,8 +59,9 @@
 //! recovered**.
 //!
 //! A store that a crash left does not only recover. One state in a few
-//! goes on behind its recovery with a commit, a write-back, a cut of the
-//! log and a base, and is opened once more. A few states of each lineage
+//! goes on behind its recovery with a commit, a write-back, holes of
+//! every place that is free then, a cut of the log and a base, and is
+//! opened once more. A few states of each lineage
 //! go on as lineages of their own, and are crashed again at every
 //! boundary, to the depth the shape says: so the files that a recovery
 //! writes and the recovery itself are crashed like anything else. What a

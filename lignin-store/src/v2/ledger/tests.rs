@@ -726,12 +726,14 @@ enum Step {
     Pin { which: u8 },
     /// A pin is released.
     Unpin { which: u8 },
+    /// Holes are made of up to `most` free places.
+    Punch { most: u8 },
 }
 
 fn steps(seed: u64, count: usize) -> Vec<Step> {
     let mut rng = Rng(seed);
     (0..count)
-        .map(|_| match rng.below(20) {
+        .map(|_| match rng.below(22) {
             0 => Step::Commit,
             1..=5 => Step::WriteBack {
                 lag: rng.below(3) as u8,
@@ -759,8 +761,11 @@ fn steps(seed: u64, count: usize) -> Vec<Step> {
             16 | 17 => Step::Pin {
                 which: rng.below(5) as u8,
             },
-            _ => Step::Unpin {
+            18 | 19 => Step::Unpin {
                 which: rng.below(3) as u8,
+            },
+            _ => Step::Punch {
+                most: 1 + rng.below(6) as u8,
             },
         })
         .collect()
@@ -815,6 +820,11 @@ struct World {
     /// own pages, counted.
     taken_back: usize,
     freed_by_release: usize,
+    /// The holes that were made, and those of them that were given out
+    /// afterwards.
+    punched: BTreeSet<Place>,
+    holes: usize,
+    holes_given_out: usize,
 }
 
 fn told(error: Error) -> String {
@@ -837,13 +847,25 @@ impl World {
             next_pin: 0,
             taken_back: 0,
             freed_by_release: 0,
+            punched: BTreeSet::new(),
+            holes: 0,
+            holes_given_out: 0,
         }
     }
 
     /// Holds a place that was given out, to a session that was given
     /// `own` before or to the table of a pin, against the account: when a
     /// place is given out, nothing names it.
-    fn given_out(&self, place: Place, own: &[Place]) -> Result<Place, String> {
+    fn given_out(&mut self, place: Place, own: &[Place]) -> Result<Place, String> {
+        if self.punched.remove(&place) {
+            self.holes_given_out += 1;
+        }
+        self.unnamed(place, own, "given out")
+    }
+
+    /// Holds a place that is about to be used, `how`, against the
+    /// account: nothing names it.
+    fn unnamed(&self, place: Place, own: &[Place], how: &str) -> Result<Place, String> {
         let names = |pages: &Pages| pages.values().any(|at| *at == place);
         let given = |loading: &Loading| loading.given.contains(&place);
         let pinned = |pin: &Pinning| names(&pin.pages) || pin.own.contains(&place);
@@ -862,7 +884,7 @@ impl World {
         } else {
             return Ok(place);
         };
-        Err(format!("{place:?} was given out and {why}"))
+        Err(format!("{place:?} was {how} and {why}"))
     }
 
     /// Asks the ledger for a place for `session`, which was given `own`
@@ -1111,6 +1133,21 @@ impl World {
                     self.ledger.released().map_err(told)?;
                 }
             }
+            Step::Punch { most } => {
+                let (reserved, others) =
+                    (self.ledger.reserve_holes(usize::from(most))).map_err(told)?;
+                // A place is punched where it may be written: nothing
+                // names it, and it was not punched since it was given out
+                // last.
+                for &place in reserved.iter().chain(&others) {
+                    self.unnamed(place, &[], "punched")?;
+                    if !self.punched.insert(place) {
+                        return Err(format!("{place:?} was punched twice"));
+                    }
+                }
+                self.holes += reserved.len();
+                (self.ledger.holes_made(&reserved, reserved.len())).map_err(told)?;
+            }
         }
         Ok(())
     }
@@ -1300,6 +1337,7 @@ fn no_place_is_both_free_and_named_and_none_is_lost() {
     let mut write_backs = 0;
     let mut blocked = 0;
     let (mut pins, mut taken_back, mut freed_by_release) = (0, 0, 0);
+    let (mut holes, mut holes_given_out) = (0, 0);
     for seed in 0..SEEDS {
         let steps = steps(seed, STEPS);
         if let Err((at, error)) = run(&steps, Rules::ALL) {
@@ -1318,11 +1356,19 @@ fn no_place_is_both_free_and_named_and_none_is_lost() {
         pins += world.next_pin;
         taken_back += world.taken_back;
         freed_by_release += world.freed_by_release;
+        holes += world.holes;
+        holes_given_out += world.holes_given_out;
     }
     eprintln!(
         "{SEEDS} seeds of {STEPS} steps: {write_backs} write-backs, {blocked} times a held state \
          kept a place, {pins} pins that took {taken_back} places back and whose releases freed \
-         {freed_by_release} places beside the pages of their tables"
+         {freed_by_release} places beside the pages of their tables, {holes} holes of which \
+         {holes_given_out} were given out again"
+    );
+    assert!(holes > 2_000, "{holes} holes");
+    assert!(
+        holes_given_out > 1_000,
+        "{holes_given_out} holes given out again"
     );
     assert!(write_backs > 5_000, "{write_backs} write-backs");
     assert!(blocked > 5_000, "{blocked} times a held state kept a place");
@@ -1351,6 +1397,7 @@ fn a_ledger_that_does_not_keep_a_rule_is_found_out() {
         Rule::PinnedKept,
         Rule::TakenBack,
         Rule::ReleaseAlone,
+        Rule::PunchFree,
     ] {
         let rules = Rules::ALL.without(rule);
         let mut found = 0;
@@ -1451,6 +1498,13 @@ fn the_lack_of_each_rule_fails_a_sequence_of_its_own() {
             3,
             "the release of a pin frees [file#1@1, file#1@2, file#1@3]; it was asked for \
              [file#1@2, file#1@3]",
+        ),
+        // A load in flight has written a place: it is punched.
+        (
+            Rule::PunchFree,
+            vec![load, Step::Punch { most: 1 }],
+            1,
+            "file#1@1 was punched and a load in flight was given it",
         ),
     ] {
         assert_eq!(run(&steps, Rules::ALL), Ok(()), "{rule}");

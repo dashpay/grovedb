@@ -421,18 +421,19 @@ impl<'s> Session<'s> {
     pub fn step(&mut self, t: &mut Tools<'_>) -> Result<Step, Failure> {
         t.watch.take_fault();
         let step = match t.rng.below(100) {
-            0..=24 => self.commit(t),
-            25..=34 => self.load(t),
-            35..=36 => self.drop_load(t),
-            37..=42 => self.sync(t),
-            43..=61 => self.write_back(t),
-            62..=66 => self.hand_over(t),
-            67..=73 => self.base(t),
-            74..=78 => self.cut(t),
-            79..=84 => self.hold(t),
-            85..=89 => self.release(t),
-            90..=95 => self.pin(t),
-            _ => self.unpin(t),
+            0..=22 => self.commit(t),
+            23..=32 => self.load(t),
+            33..=34 => self.drop_load(t),
+            35..=39 => self.sync(t),
+            40..=58 => self.write_back(t),
+            59..=63 => self.hand_over(t),
+            64..=69 => self.base(t),
+            70..=74 => self.cut(t),
+            75..=80 => self.hold(t),
+            81..=85 => self.release(t),
+            86..=91 => self.pin(t),
+            92..=95 => self.unpin(t),
+            _ => self.punch(t),
         }?;
         // What the log says is durable is durable.
         let (last, durable) = self.store.versions();
@@ -707,6 +708,27 @@ impl<'s> Session<'s> {
                 Kind::Session,
                 format!("a view that was held reads other than when it was taken: {wrong:?}"),
             )),
+        }
+    }
+
+    /// Makes holes of free places: of all of them, or of a few. It
+    /// changes nothing that the store says.
+    fn punch(&mut self, t: &mut Tools<'_>) -> Result<Step, Failure> {
+        let most = match t.rng.below(2) {
+            0 => usize::MAX,
+            _ => 1 + t.rng.below(6) as usize,
+        };
+        match self.store.give_back(most) {
+            Ok(given) if given.holes && given.places <= most as u64 => {
+                count(t.tally, "punches", 1);
+                count(t.tally, "holes", given.places);
+                Ok(Step::Done)
+            }
+            Ok(given) => Err(Failure::new(
+                Kind::Session,
+                format!("a punch of at most {most} places answered {given:?}"),
+            )),
+            Err(error) => self.failed(t, "a punch", &error),
         }
     }
 

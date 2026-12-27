@@ -1,8 +1,8 @@
 //! The crash campaign of the page store of 4 KiB pages
 //! (`lignin_testkit::crash::v2`): its runs are clean with every kind of
-//! faults, they make pins and release them, a run is a function of its
-//! seed, the command says what it did, and a defect that is planted is
-//! found where the same seed is clean without it.
+//! faults, they make pins, release them and make holes, a run is a
+//! function of its seed, the command says what it did, and a defect that
+//! is planted is found where the same seed is clean without it.
 
 use lignin_store::v2::rules::Rule;
 use lignin_testkit::crash::v2::{
@@ -58,14 +58,16 @@ fn runs_with_every_kind_of_faults_are_clean() {
 }
 
 #[test]
-fn runs_make_pins_of_new_and_of_held_states_and_release_them() {
-    let report = campaign_of(1, 4, quick());
+fn runs_make_pins_of_new_and_of_held_states_release_them_and_make_holes() {
+    let report = campaign_of(4, 2, quick());
     assert!(report.clean(), "{report}");
     for name in [
         "pins",
         "pins of a state that was held",
         "pins released",
         "crash states in which a pin stood",
+        "punches",
+        "holes",
     ] {
         assert!(
             report.tally.get(name).is_some_and(|count| *count > 0),
