@@ -161,6 +161,14 @@ fn settle_pin(after: &SimVfs, reached: &PinLife) -> Result<bool, String> {
     if reached.released && stands {
         return Err("the pin was released and stands".to_owned());
     }
+    // Where it stands, the commit that its state was published at is
+    // there: the log was durable up to it before the pin's record (P8).
+    if stands && store.versions().0 < version(MADE_AT + 1) {
+        return Err(format!(
+            "the pin stands, and the store is at the commit {}: the commit of its state is lost",
+            store.versions().0.get()
+        ));
+    }
     // Where it stands, every page of its state is as it was pinned.
     if stands {
         let standing = store.state().ledger.standing();
@@ -273,6 +281,7 @@ fn a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash() {
         Rule::PinnedKept,
         Rule::ReleaseAlone,
         Rule::PinPagesFirst,
+        Rule::PinLogFirst,
         Rule::ReleaseDurable,
     ] {
         let found = found_without(rule).unwrap_or_else(|| panic!("{rule}: no state found it"));

@@ -145,6 +145,12 @@
 //!   goes wrong before the record is appended leaves no pin and the
 //!   places as they were. A sync of the record that is refused leaves it
 //!   to the next open whether the pin stands ([`Error::Unsettled`]).
+//! - **P8. The log is durable up to the last commit before anything of a
+//!   pin is written,** and so up to the commit that the pin's state was
+//!   published at: a pin that a crash keeps is of a commit that the crash
+//!   keeps. The record of a pin is synced in the journal, and without
+//!   this a crash could keep it and lose the group of that commit in the
+//!   log.
 //! - **P3. A pin takes back, by name, the places that its state names and
 //!   that a record has freed:** its record lists them, and they are taken
 //!   from then on.
@@ -1378,15 +1384,17 @@ impl Store {
     /// released, no place that the state names is written, punched or
     /// free, also after a crash.
     ///
-    /// The table of the state is written as pages of the pin's own, in
-    /// places that are taken from their layout on, and the page files
-    /// are made durable; then the record of the pin is appended to the
-    /// journal and made durable. The pin stands once this has answered.
+    /// First the log is made durable up to the last commit, which the
+    /// state is at or below (P8). Then the table of the state is written
+    /// as pages of the pin's own, in places that are taken from their
+    /// layout on, and the page files are made durable; then the record
+    /// of the pin is appended to the journal and made durable. The pin
+    /// stands once this has answered.
     ///
     /// What goes wrong before the record is appended leaves no pin, now
     /// or after a crash, and the places of its table are free again;
-    /// where a sync of a page file failed, the session has ended as
-    /// well. Where the sync of the record is refused, the answer is
+    /// where a sync of the log or of a page file failed, the session has
+    /// ended as well. Where the sync of the record is refused, the answer is
     /// [`Error::Unsettled`]: the record is in the journal, and a crash
     /// keeps it or loses it. The session has ended with the places as
     /// they are, and the next open says whether the pin stands
@@ -1401,13 +1409,20 @@ impl Store {
             });
         };
         self.settle(true)?;
+        // The log, before anything of the pin is written (P8). Without
+        // the rule the defect: the pin's record can be durable and the
+        // group of the commit that its state was published at lost.
+        let rules = self.options().rules;
+        let (last, durable) = self.versions();
+        if durable < last && rules.holds(Rule::PinLogFirst) {
+            self.sync_log()?;
+        }
         let table = Arc::clone(view.table());
         let plan = self.state().ledger.lay_out_pin(&table)?;
         let not_made = |store: &Self, error: Error| {
             let _ = store.state().ledger.pin_not_made(&plan);
             error
         };
-        let rules = self.options().rules;
         let mut files = BTreeSet::new();
         for page in &plan.pages {
             self.core.pool.forget(page.place);

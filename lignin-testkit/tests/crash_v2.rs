@@ -135,6 +135,8 @@ fn a_rule_that_is_taken_out_is_found_and_its_seed_is_clean_with_the_rule() {
         ),
         // A pin that was released stands in what a crash leaves.
         (Rule::ReleaseDurable, &[Kind::NotCommitted][..]),
+        // A pin stands of a commit that the crash took back.
+        (Rule::PinLogFirst, &[Kind::NotCommitted][..]),
     ] {
         let (seed, kind, _) = found(Planted::Rule(rule), 12);
         assert!(kinds.contains(&kind), "{rule}: {kind:?}");

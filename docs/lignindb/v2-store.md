@@ -207,6 +207,7 @@ that finds it.
 | P5 | A release frees only what the pin alone held. | `ledger`: the same two; `write`: `a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash`; the campaign: `release-alone` |
 | P6 | What a release frees is free only once the record of the release is durable. What goes wrong before the record is appended leaves the pin standing; a sync of the record that is refused leaves it to the next open (`Error::Unsettled`). | `write`: `a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash`; the campaign: `release-durable` |
 | P7 | Whoever reads the pages of a pin holds a state like any other, also behind the release. | `write`: `whoever_reads_the_pages_of_a_pin_reads_them_behind_its_release_too` |
+| P8 | The log is durable up to the last commit before anything of a pin is written: a pin that a crash keeps is of a commit that the crash keeps. | `write`: `a_crash_at_any_moment_of_a_pin_and_its_release_leaves_the_pin_whole_or_none`, `a_store_that_does_not_keep_a_rule_of_pins_is_found_out_by_a_crash`; the campaign: `pin-log-first` |
 
 The models of the design derive the free places from what names a
 place; the store holds them as state. So the account is held over whole
@@ -341,7 +342,10 @@ session
 appends only to files that it made (L2, JL2), and an open that is crashed
 at any moment leaves what the next open takes.
 
-A pin is made in this order (P1, P2): the table of the state is laid
+A pin is made in this order (P8, P1, P2): the log is made durable up
+to the last commit, which the state is at or below, so that no crash
+keeps the pin and loses the commit that its state was published at; the
+table of the state is laid
 out as pages of the pin's own, and they are written; the page files they
 lie in are named by a durable manifest and synced; the record of the pin,
 with the places of its directory and the places it takes back, is
@@ -398,7 +402,7 @@ DF4, DF7, DF8 and DF8a.
 | A base or a cut of the log, before the manifest is given its name (DF7) | `Error::Io` or `Error::NotReady`: the manifest before is in force, and what was made for the new one is removed | goes on; it is made again |
 | The rename of a new manifest, or the sync of its name (DF8a) | `Error::NotReady`: the replacement is in doubt | goes on; the next commit, load, write-back, base or cut settles it first, and is `Error::NotReady` with nothing taken while it cannot (W13). A manifest that then does not read, or is neither of the two, is damage: the session has ended |
 | A write of the pages of a pin's table, or the append of its record | `Error::Io`: there is no pin, and its places are free again | goes on; behind a failed append the journal takes no record before a base has begun another file |
-| The sync of a pin's page file | `Error::Io`: there is no pin | has ended |
+| The sync of the log before a pin, or of a pin's page file | `Error::Io`: there is no pin | has ended |
 | The sync of a pin's record, or of the record of a release | `Error::Unsettled`: whether the pin stands is not known | has ended; the open settles it, and the pin's places are as the open finds them |
 | The append of the record of a release | `Error::Io`: the pin stands | goes on, as behind a pin's record |
 | A punch | `Error::Io`: the places that were not punched are free as they were, and so are those that were | goes on; where the file layer answers that it makes no holes, that is no failure: the call says so and the file layer is not asked again |
@@ -478,7 +482,9 @@ moment of the image allows, and it has the pages of exactly that state,
 with their bytes. The pins that stand in it are those that were answered
 as made, less the one whose release was under way, and at most the one
 that was being made beside them; each reads the page numbers of the
-state it was made of, with the bytes of every page. One state in eight
+state it was made of, with the bytes of every page, and each is of a
+commit that the store is at or beyond: the model knows the commit that
+a pin's state was published at. One state in eight
 goes on with a commit, a write-back, holes of every place that is free
 then, a cut and a base and is opened once more, and half of those
 release a pin or make one on the way; one in sixteen of the others is
@@ -499,9 +505,9 @@ layer is theirs, and a run is no function of its seed any more. It is
 held to the same rules.
 
 `lignin-crash v2 planted` is the campaign's own acceptance test. It
-plants 31 defects, one at a time, and requires each to be found by a
+plants 32 defects, one at a time, and requires each to be found by a
 violation of a kind the defect makes, in a run whose seed is clean with
-nothing planted: 26 rules of the store that the feature `planted` of
+nothing planted: 27 rules of the store that the feature `planted` of
 `lignin-store` lets a test take out, and five syncs that the file layer
 reports and does not make.
 
@@ -531,6 +537,7 @@ reports and does not make.
 | `taken-back` | P3: a pin takes back what its state names and a record freed | 4.7 | the open refuses the record of the pin |
 | `release-alone` | P5: a release frees only what the pin alone held | 4.7 | the store's account refuses the next write-back, or the open refuses the record of the release |
 | `pin-pages-first` | P2: the pages of a pin's table before its record | 4.7 | the open does not read the table of a pin that stands |
+| `pin-log-first` | P8: the log before a pin's record | 2.7 | a pin stands in a state of a crash that is at a commit below the one the pin's state was published at |
 | `release-durable` | P6: what a release frees is free only once its record is durable | 4.7 | a pin stands in a state of a crash that was answered as released |
 | `punch-free` | H1: a hole is made of a place only while it is free | 4.8 | a view that was held, or a page that a commit adopts, reads zeros |
 | `log-sync` | a sync of the log behind its first | W1 | a state is before a commit that was reported durable, or the open refuses a file of the log that was named closed and is shorter than the manifest says |
@@ -595,7 +602,7 @@ counts them:
 | a cut that makes the file to turn to | four: the file and its name, the new manifest and its name; one more for each file of the log that is not durable, which are two behind a commit that turned the log |
 | the first cut of a session that finds a turn due | nine where the log is durable: the four of the file it makes, one for the start of the file it turns to, and the four of the next |
 | a base | five with one page file: its pages, the file the journal goes on in and its name, the new manifest and its name |
-| a pin | two with one page file: the pages of its table, and its record |
+| a pin | two with one page file: the pages of its table, and its record; before them one for each file of the log that is not durable |
 | the release of a pin | one: its record |
 | holes | none |
 
