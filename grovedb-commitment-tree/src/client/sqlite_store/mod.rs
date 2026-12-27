@@ -4,7 +4,8 @@
 //! allowing commitment tree state to persist across application restarts.
 //!
 //! The store creates 4 tables with a `commitment_tree_` prefix so it can
-//! coexist safely in any existing SQLite database.
+//! coexist safely in any existing SQLite database. Client queries add a fifth,
+//! `commitment_tree_root_cache`, which can be dropped at any time.
 //!
 //! # Connection modes
 //!
@@ -13,6 +14,7 @@
 //! - **Shared**: `SqliteShardStore::new_shared(arc)` shares an
 //!   `Arc<Mutex<Connection>>` with other components (e.g., PMT's `Database`).
 
+mod root_cache;
 mod sql_helpers;
 pub(crate) mod tree_serialization;
 

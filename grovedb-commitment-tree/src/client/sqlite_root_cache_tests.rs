@@ -1,0 +1,472 @@
+//! Compares cached queries with a plain `ShardTree` on the same database. That
+//! tree never reads the cache, and issues the same statements as wallets built
+//! before the cache existed.
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use incrementalmerkletree::{frontier::Frontier, Address, Marking, Position, Retention};
+use orchard::tree::MerkleHashOrchard;
+use rand::{rngs::StdRng, RngExt, SeedableRng};
+use rusqlite::{
+    hooks::{AuthAction, AuthContext, Authorization},
+    Connection, OpenFlags,
+};
+use shardtree::{store::ShardStore, ShardTree};
+
+use super::{ClientPersistentCommitmentTree, SqliteShardStore, SHARD_HEIGHT};
+use crate::test_utils::test_leaf;
+
+struct Wallet {
+    conn: Arc<Mutex<Connection>>,
+    tree: ClientPersistentCommitmentTree,
+    plain: ShardTree<SqliteShardStore, 32, SHARD_HEIGHT>,
+}
+
+impl Wallet {
+    fn open(conn: Connection, max_checkpoints: usize) -> Self {
+        let conn = Arc::new(Mutex::new(conn));
+        let store = SqliteShardStore::new_shared(conn.clone()).unwrap();
+        Self {
+            tree: ClientPersistentCommitmentTree::open_on_shared_connection(
+                conn.clone(),
+                max_checkpoints,
+            )
+            .unwrap(),
+            plain: ShardTree::new(store, max_checkpoints),
+            conn,
+        }
+    }
+
+    fn in_memory(max_checkpoints: usize) -> Self {
+        Self::open(Connection::open_in_memory().unwrap(), max_checkpoints)
+    }
+
+    fn append(&mut self, leaves: impl IntoIterator<Item = u64>) {
+        for i in leaves {
+            self.tree.append(test_leaf(i), Retention::Marked).unwrap();
+        }
+    }
+
+    fn sql(&self, sql: &str) {
+        self.conn.lock().unwrap().execute_batch(sql).unwrap();
+    }
+
+    fn rows(&self, sql: &str) -> BTreeMap<i64, Vec<u8>> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return BTreeMap::new();
+        };
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    }
+
+    fn cache(&self) -> BTreeMap<i64, Vec<u8>> {
+        self.rows("SELECT node, CAST(digest || root AS BLOB) FROM commitment_tree_root_cache")
+    }
+
+    fn shards(&self) -> BTreeMap<i64, Vec<u8>> {
+        self.rows("SELECT shard_index, shard_data FROM commitment_tree_shards")
+    }
+
+    /// Asks the cache directly, so that a fallback to `ShardTree` is a failure.
+    fn check(&self) {
+        let store = self.plain.store();
+        for depth in 0..store.checkpoint_count().unwrap() {
+            let Some(tip) = self.plain.max_leaf_position(Some(depth)).unwrap() else {
+                continue;
+            };
+            let tip = u64::from(tip);
+            for position in [0, tip / 2, tip, tip + 1].map(Position::from) {
+                let expected = self.plain.witness_at_checkpoint_depth(position, depth);
+                assert_eq!(
+                    store.cached_witness(position, depth),
+                    expected.ok().flatten(),
+                    "{position:?} at depth {depth}"
+                );
+            }
+        }
+        let expected = self.plain.root_at_checkpoint_depth(None).unwrap().unwrap();
+        assert_eq!(store.cached_root(), Some(expected));
+        assert_eq!(self.tree.anchor().unwrap(), expected.into());
+    }
+}
+
+fn changed(before: &BTreeMap<i64, Vec<u8>>, after: &BTreeMap<i64, Vec<u8>>) -> Vec<i64> {
+    let differs = |(k, v): &(&i64, &Vec<u8>)| before.get(k) != Some(v);
+    after.iter().filter(differs).map(|(k, _)| *k).collect()
+}
+
+const RESET: &str = "DELETE FROM commitment_tree_checkpoint_marks_removed;
+    DELETE FROM commitment_tree_checkpoints;
+    DELETE FROM commitment_tree_shards;";
+
+#[test]
+fn replaced_shards_are_hashed_again() {
+    for (sql, rewind) in [
+        ("", true),
+        (RESET, false),
+        (
+            "DROP TABLE commitment_tree_shards; DELETE FROM commitment_tree_checkpoints;",
+            false,
+        ),
+        (
+            "CREATE TABLE copy (shard_index INTEGER PRIMARY KEY, shard_data BLOB NOT NULL);
+             INSERT INTO copy SELECT * FROM commitment_tree_shards;
+             DROP TABLE commitment_tree_shards;
+             ALTER TABLE copy RENAME TO commitment_tree_shards;",
+            true,
+        ),
+    ] {
+        let mut wallet = Wallet::in_memory(10);
+        wallet.append(0..41);
+        wallet.tree.checkpoint(1).unwrap();
+        wallet.append(41..64);
+        wallet.check();
+        wallet.sql(sql);
+        if rewind {
+            assert!(wallet.plain.truncate_to_checkpoint(&1).unwrap());
+        }
+        let conn = wallet.conn.clone();
+        wallet.tree = ClientPersistentCommitmentTree::open_on_shared_connection(conn, 10).unwrap();
+        wallet.append(1000..1070);
+        wallet.tree.checkpoint(2).unwrap();
+        wallet.check();
+        wallet.check();
+    }
+}
+
+#[test]
+fn one_changed_byte_in_an_old_shard_is_noticed() {
+    let mut wallet = Wallet::in_memory(10);
+    wallet.append(0..128);
+    wallet.tree.checkpoint(1).unwrap();
+    let before = wallet.tree.anchor().unwrap();
+    let mut data = wallet.shards().remove(&2).unwrap();
+    // Four parents of two bytes each, one tag, then the hash of the first leaf.
+    data[9] ^= 1;
+    wallet
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE commitment_tree_shards SET shard_data = ?1 WHERE shard_index = 2",
+            [data],
+        )
+        .unwrap();
+    wallet.check();
+    assert_ne!(wallet.tree.anchor().unwrap(), before);
+}
+
+#[test]
+fn damaged_cache_rows_are_replaced() {
+    let mut wallet = Wallet::in_memory(10);
+    wallet.append(0..70);
+    wallet.tree.checkpoint(1).unwrap();
+    wallet.check();
+    let good = wallet.cache();
+    // Shards 0 to 3, two pairs and one group of four.
+    assert_eq!(
+        good.keys().copied().collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4, 5, 6]
+    );
+    for sql in [
+        "UPDATE commitment_tree_root_cache SET root = zeroblob(3)",
+        "UPDATE commitment_tree_root_cache SET root = CAST(printf('%032d', 0) AS BLOB) || 'x'",
+        "UPDATE commitment_tree_root_cache SET root = unhex(printf('%.64c', 'f'))",
+        "UPDATE commitment_tree_root_cache SET digest = zeroblob(32)",
+        "DELETE FROM commitment_tree_root_cache WHERE node > 0",
+        "DROP TABLE commitment_tree_root_cache",
+    ] {
+        wallet.sql(sql);
+        wallet.check();
+        assert_eq!(wallet.cache(), good, "{sql}");
+    }
+}
+
+#[test]
+fn sync_past_100_checkpoints_hashes_only_changed_shards() {
+    let mut wallet = Wallet::in_memory(100);
+    let sync = |wallet: &mut Wallet, id: u32| {
+        wallet.append(u64::from(id) * 5..u64::from(id) * 5 + 5);
+        wallet.tree.checkpoint(id).unwrap();
+    };
+    for id in 0..103 {
+        sync(&mut wallet, id);
+    }
+    wallet.tree.anchor().unwrap();
+    let (cache, shards) = (wallet.cache(), wallet.shards());
+    for id in 103..106 {
+        sync(&mut wallet, id);
+    }
+    // A query writes one row for every root it had to compute.
+    let computed = || {
+        let changes = || wallet.conn.lock().unwrap().total_changes();
+        let before = changes();
+        wallet.tree.anchor().unwrap();
+        (changes() - before) as usize
+    };
+    let first = computed();
+    assert_eq!(computed(), 0);
+
+    let complete = (106 * 5) >> SHARD_HEIGHT;
+    let mut rewritten = changed(&shards, &wallet.shards());
+    rewritten.retain(|shard| *shard < complete);
+    assert!(rewritten[0] < 2, "pruning must rewrite an old shard");
+    assert!(rewritten.len() < 5);
+    let hashed = changed(&cache, &wallet.cache());
+    let hashed_shards: Vec<_> = hashed
+        .iter()
+        .filter(|n| *n % 2 == 0)
+        .map(|n| n / 2)
+        .collect();
+    assert_eq!(hashed_shards, rewritten);
+    assert_eq!(hashed.len(), first);
+    assert!(hashed.len() <= rewritten.len() * 6);
+    let expected = wallet.plain.root_at_checkpoint_depth(None).unwrap();
+    assert_eq!(wallet.plain.store().cached_root(), expected);
+}
+
+#[test]
+fn roots_over_an_imported_cap_are_not_cached() {
+    let import = |first_leaf: u64| {
+        let mut wallet = Wallet::in_memory(10);
+        let mut frontier = Frontier::<MerkleHashOrchard, 32>::empty();
+        // The frontier keeps shard 5 and the roots of 0..64 and 64..80.
+        for i in (first_leaf..first_leaf + 80).chain(80..96) {
+            frontier.append(MerkleHashOrchard::from_bytes(&test_leaf(i)).unwrap());
+        }
+        let checkpoint = Retention::Checkpoint {
+            id: 1,
+            marking: Marking::None,
+        };
+        wallet.plain.insert_frontier(frontier, checkpoint).unwrap();
+        wallet
+    };
+    let mut wallet = import(0);
+    let cap = wallet.plain.store().get_cap().unwrap();
+    assert!(!cap.is_empty());
+    wallet.append(96..150);
+    wallet.tree.checkpoint(2).unwrap();
+    wallet.check();
+    // Shards 5 to 8, and the pair of 6 and 7.
+    assert_eq!(
+        wallet.cache().into_keys().collect::<Vec<_>>(),
+        [10, 12, 13, 14, 16]
+    );
+    assert_eq!(wallet.plain.store().get_cap().unwrap(), cap);
+
+    let other = import(5000).plain.store().get_cap().unwrap();
+    assert_ne!(other, cap);
+    wallet.plain.store_mut().put_cap(other).unwrap();
+    wallet.check();
+
+    wallet.plain.store_mut().put_cap(cap).unwrap();
+    assert!(wallet.plain.truncate_to_checkpoint(&1).unwrap());
+    wallet.check();
+    wallet.append(2000..2050);
+    wallet.check();
+}
+
+#[test]
+fn checkpoints_inside_and_on_the_edge_of_a_shard() {
+    let mut wallet = Wallet::in_memory(20);
+    for i in 0..130 {
+        wallet.append([i]);
+        if [0, 14, 15, 16, 31, 32, 46, 47, 63, 64, 100].contains(&i) {
+            wallet.tree.checkpoint(i as u32).unwrap();
+        }
+    }
+    let shallow = |position: u64, depth| {
+        let path = wallet.tree.witness(Position::from(position), depth);
+        path.unwrap().unwrap();
+        wallet.cache().into_keys().last()
+    };
+    assert_eq!(shallow(0, 10), None);
+    assert_eq!(shallow(0, 7), None);
+    // The checkpoint after leaf 47 covers shards 0 to 2, and not the later ones.
+    assert_eq!(shallow(0, 3), Some(4));
+    wallet.check();
+    assert_eq!(wallet.cache().into_keys().last(), Some(14));
+
+    // A root in the cap may cover leaves that an older checkpoint does not.
+    let second_half = Address::from_parts(6.into(), 1);
+    let end = Position::from(130);
+    wallet.plain.root_caching(second_half, end).unwrap();
+    assert!(!wallet.plain.store().get_cap().unwrap().is_empty());
+    wallet.check();
+}
+
+fn file(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    conn
+}
+
+#[test]
+fn failed_cache_writes_do_not_fail_or_delay_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA page_size = 512").unwrap();
+    let mut wallet = Wallet::open(conn, 10);
+    wallet.append(0..150);
+    wallet.tree.checkpoint(1).unwrap();
+    let query = |wallet: &Wallet| {
+        wallet.check();
+        assert!(wallet.conn.lock().unwrap().is_autocommit());
+        assert!(wallet.cache().is_empty());
+    };
+
+    let read_only = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+    query(&Wallet::open(read_only.unwrap(), 10));
+
+    let hour = Duration::from_secs(3600);
+    wallet.conn.lock().unwrap().busy_timeout(hour).unwrap();
+    let other = Connection::open(&path).unwrap();
+    for lock in [
+        "BEGIN IMMEDIATE",
+        "BEGIN; SELECT * FROM commitment_tree_cap",
+    ] {
+        other.execute_batch(lock).unwrap();
+        let start = Instant::now();
+        query(&wallet);
+        assert!(start.elapsed() < hour);
+        other.execute_batch("ROLLBACK").unwrap();
+    }
+    let timeout = |conn: &Connection| {
+        conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(timeout(&wallet.conn.lock().unwrap()), 3_600_000);
+
+    // A busy handler belongs to the wallet and has to survive the query.
+    let calls = Arc::new(Mutex::new(0));
+    let counter = calls.clone();
+    let handler = move |_| {
+        *counter.lock().unwrap() += 1;
+        false
+    };
+    let set_handler = |handler| wallet.conn.lock().unwrap().busy_handler(handler).unwrap();
+    set_handler(Some(handler));
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    query(&wallet);
+    let during_query = *calls.lock().unwrap();
+    let begin = wallet.conn.lock().unwrap().execute_batch("BEGIN IMMEDIATE");
+    assert!(begin.is_err());
+    assert_eq!(*calls.lock().unwrap(), during_query + 1);
+    other.execute_batch("ROLLBACK").unwrap();
+
+    let limit = |pages: u32| {
+        let conn = wallet.conn.lock().unwrap();
+        conn.pragma_update(None, "max_page_count", pages).unwrap();
+    };
+    wallet.sql("VACUUM");
+    let pages = other.query_row("PRAGMA page_count", [], |row| row.get(0));
+    limit(pages.unwrap());
+    query(&wallet);
+    limit(100_000);
+    wallet.check();
+    assert!(!wallet.cache().is_empty());
+}
+
+#[test]
+fn queries_do_not_write_inside_a_wallet_transaction() {
+    let mut wallet = Wallet::in_memory(10);
+    wallet.append(0..31);
+    wallet.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY); BEGIN");
+    wallet.append(31..40);
+    wallet.tree.checkpoint(1).unwrap();
+    let changes = || wallet.conn.lock().unwrap().total_changes();
+    let before = changes();
+    wallet.check();
+    assert_eq!(changes(), before);
+    assert!(wallet.cache().is_empty());
+    wallet.sql("ROLLBACK");
+
+    wallet.append(1000..1009);
+    wallet.sql("INSERT INTO notes VALUES (77)");
+    wallet.check();
+    assert!(!wallet.cache().is_empty());
+    assert_eq!(wallet.conn.lock().unwrap().last_insert_rowid(), 77);
+}
+
+#[test]
+fn a_query_reads_one_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet.db");
+    let mut wallet = Wallet::open(file(&path), 10);
+    wallet.append(0..40);
+    wallet.tree.checkpoint(1).unwrap();
+    wallet.append(40..64);
+    let expected = wallet.plain.root_at_checkpoint_depth(None).unwrap();
+
+    // Another connection rewinds and grows the tree after the tip was read.
+    let other = Mutex::new(Some(Wallet::open(file(&path), 10)));
+    let interfere = move |ctx: AuthContext<'_>| {
+        let reads_cap = matches!(
+            ctx.action,
+            AuthAction::Read {
+                table_name: "commitment_tree_cap",
+                ..
+            }
+        );
+        if let Some(mut other) = reads_cap.then(|| other.lock().unwrap().take()).flatten() {
+            other.plain.truncate_to_checkpoint(&1).unwrap();
+            other.append(1000..1050);
+        }
+        Authorization::Allow
+    };
+    wallet
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(Some(interfere))
+        .unwrap();
+    assert_eq!(wallet.plain.store().cached_root(), expected);
+    assert_ne!(
+        wallet.plain.root_at_checkpoint_depth(None).unwrap(),
+        expected
+    );
+    wallet.check();
+}
+
+#[test]
+fn random_histories_match_the_uncached_tree() {
+    let mut rng = StdRng::seed_from_u64(5891);
+    for max_checkpoints in [1, 3, 8] {
+        let mut wallet = Wallet::in_memory(max_checkpoints);
+        let mut leaf = 0;
+        for id in 0..40 {
+            for _ in 0..rng.random_range(1..24) {
+                leaf += 1;
+                let retention = match rng.random_range(0..4) {
+                    0 => Retention::Ephemeral,
+                    1 => Retention::Reference,
+                    _ => Retention::Marked,
+                };
+                wallet.tree.append(test_leaf(leaf), retention).unwrap();
+            }
+            wallet.tree.checkpoint(id).unwrap();
+            match rng.random_range(0..5) {
+                0 => {
+                    let depth = rng.random_range(0..max_checkpoints);
+                    wallet.plain.truncate_to_checkpoint_depth(depth).unwrap();
+                }
+                1 => {
+                    let tip = wallet.plain.max_leaf_position(None).unwrap().unwrap();
+                    let position = rng.random_range(0..=u64::from(tip)).into();
+                    wallet.plain.remove_mark(position, None).unwrap();
+                }
+                _ => {}
+            }
+            if rng.random_bool(0.7) {
+                wallet.check();
+            }
+        }
+    }
+}

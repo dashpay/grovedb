@@ -46,6 +46,10 @@ use crate::commitment_frontier::{merkle_hash_from_bytes, CommitmentTreeError};
 /// [`ClientMemoryCommitmentTree`](crate::ClientMemoryCommitmentTree)
 /// but all state is persisted to a SQLite database. Drop and re-open from the
 /// same database to resume where you left off.
+///
+/// [`witness`](Self::witness) and [`anchor`](Self::anchor) keep the subtree
+/// roots they compute in a separate table, unless they run inside a wallet
+/// transaction. A failure to write that table does not fail the query.
 pub struct ClientPersistentCommitmentTree {
     inner: ShardTree<SqliteShardStore, { NOTE_COMMITMENT_TREE_DEPTH as u8 }, SHARD_HEIGHT>,
 }
@@ -191,6 +195,13 @@ impl ClientPersistentCommitmentTree {
         position: Position,
         checkpoint_depth: usize,
     ) -> Result<Option<MerklePath>, CommitmentTreeError> {
+        if let Some(path) = self
+            .inner
+            .store()
+            .cached_witness(position, checkpoint_depth)
+        {
+            return Ok(Some(MerklePath::from(path)));
+        }
         self.inner
             .witness_at_checkpoint_depth(position, checkpoint_depth)
             .map(|opt| opt.map(MerklePath::from))
@@ -201,6 +212,9 @@ impl ClientPersistentCommitmentTree {
     ///
     /// Returns the empty tree anchor if no leaves have been appended.
     pub fn anchor(&self) -> Result<Anchor, CommitmentTreeError> {
+        if let Some(root) = self.inner.store().cached_root() {
+            return Ok(Anchor::from(root));
+        }
         match self
             .inner
             .root_at_checkpoint_depth(None)
