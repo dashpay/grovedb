@@ -274,7 +274,8 @@ fn line<T: Target>(name: &str, run: &mut Run<T>, options: &Options) {
     );
     println!(
         "{name} written a step, groups of {}: spine={:.3} (of them new for the relayout {:.3}, \
-         made for a record that names what it took {:.3}) value={:.3} long={:.3} flat={:.3} \
+         made for a record that names what it took {:.3}) value={:.3} (of them made for a \
+         length alone {:.3}) long={:.3} flat={:.3} \
          pages, {:.0} bytes | a step: splits={:.4} shared={:.4} joined={:.4} \
          lost_pages_joined={:.4} records_moved={:.3} (by the relayout {:.3}) values_moved={:.3} \
          held_back={:.3} | read a step: spine={:.3} (for the relayout {:.3}) value={:.3} \
@@ -284,6 +285,7 @@ fn line<T: Target>(name: &str, run: &mut Run<T>, options: &Options) {
         a(report.relaid),
         a(report.relay_parents),
         a(report.value_made),
+        a(report.value_for_length),
         a(report.long_made),
         a(report.flat_made),
         a(lap.images * PAGE_SIZE as u64),
