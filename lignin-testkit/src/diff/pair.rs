@@ -530,7 +530,9 @@ fn past_the_last_key<'db, A: StreamEngine, B: StreamEngine>(
     candidate: (&'db GroveDb<B>, &Runner<'db, B>),
     grove_version: &grovedb_version::version::GroveVersion,
 ) -> Option<Family> {
-    if !Known::loses_every_row(parts, answers.0, answers.1) {
+    if !Known::loses_every_row(parts, answers.0, answers.1)
+        && !Known::stands_on_no_record(parts, answers.0, answers.1)
+    {
         return None;
     }
     let (reference_db, reference_runner) = reference;
@@ -952,11 +954,15 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 roots.0.is_some() && was.step.root_hash == roots.0 && is.step.root_hash == roots.1;
             let cost = || {
                 // Where both refused the batch: each has the root hash
-                // it had, and both refused after the look.
+                // it had, and both refused after the look through the
+                // trees whose removal the batch lists before the
+                // operation it was refused at, which alone count.
                 let (was_said, is_said) = (&was.remarks, &is.remarks);
-                let after_the_look =
-                    unchanged && known.refused_after_the_look(op, &kept, was_said, is_said);
-                Known::family_of_cost(&kept, &was.step, &is.step, &parts, after_the_look)
+                let looked = known
+                    .refused_after_the_look(op, &kept, was_said, is_said)
+                    .filter(|_| unchanged);
+                let kept = looked.as_ref().unwrap_or(&kept);
+                Known::family_of_cost(kept, &was.step, &is.step, &parts, looked.is_some())
             };
             let refused_write = || {
                 // The reference read what the candidate did not: it

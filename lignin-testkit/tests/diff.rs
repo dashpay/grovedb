@@ -1657,11 +1657,268 @@ fn the_cost_of_a_refused_batch_that_looked_through_a_tree_over_a_kept_record_is_
     }
 }
 
+/// The batch of the test above where two trees were made again over
+/// kept records, and the same batch with the removal of the second
+/// tree listed last, after the delete in a tree that was never made.
+/// On grove versions 4 and 5 a batch looks at its operations in the
+/// order listed: both engines looked through the first tree, where
+/// RocksDB read the record it kept, and were refused before they came
+/// to the second, which neither looked through. The refusal differs in
+/// the cost alone and is counted with the costs of such batches and
+/// passed over, and each engine is charged for it what the batch
+/// without the last removal costs it. The same batch with the delete
+/// in the tree that was never made listed first is refused alike on
+/// every grove version, and so are all three on grove versions 1 to 3.
+#[test]
+fn the_cost_of_a_batch_refused_between_two_trees_over_kept_records_is_passed_over() {
+    use lignin_testkit::{
+        diff::Case,
+        workload::{BatchOp, Op, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let delete = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
+        path: path(at),
+        key: key.to_vec(),
+    };
+    let tree = grovedb::Element::empty_tree;
+    let mut ops = vec![Op::Write(Write::Insert {
+        path: Vec::new(),
+        key: b"p".to_vec(),
+        element: tree(),
+    })];
+    // Each of the two trees is made with an empty sum tree under `01`,
+    // removed by a plain delete, made again, and holds an item under
+    // `02`.
+    for key in [b"t", b"u"] {
+        ops.extend([
+            put(&[b"p"], key, tree()),
+            put(&[b"p", key], &[1], grovedb::Element::empty_sum_tree()),
+            Op::Batch(vec![delete(&[b"p"], key)]),
+            put(&[b"p"], key, tree()),
+            put(&[b"p", key], &[2], grovedb::Element::new_item(vec![7; 8])),
+        ]);
+    }
+    const ALONE: usize = 11;
+    const BETWEEN: usize = 12;
+    const BEFORE_BOTH: usize = 13;
+    ops.extend([
+        Op::Batch(vec![delete(&[b"p"], b"t"), delete(&[b"p", b"never"], &[1])]),
+        Op::Batch(vec![
+            delete(&[b"p"], b"t"),
+            delete(&[b"p", b"never"], &[1]),
+            delete(&[b"p"], b"u"),
+        ]),
+        Op::Batch(vec![
+            delete(&[b"p", b"never"], &[1]),
+            delete(&[b"p"], b"t"),
+            delete(&[b"p"], b"u"),
+        ]),
+        Op::Commit,
+    ]);
+    assert!(matches!(&ops[BETWEEN], Op::Batch(batch) if batch.len() == 3));
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let case = Case::of(43, grove_version, ops.clone());
+        let run = ran(&case);
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(&case, "RocksDB", "LigninDB");
+            panic!("grove version {number}:\n{}", report.join("\n"));
+        }
+        assert_eq!(run.ended_at, None, "grove version {number}");
+        assert_eq!(run.tally.steps as usize, case.ops.len(), "{number}");
+        let families = run.tally.families;
+        if number < 4 {
+            assert_eq!(run.failed_steps, [ALONE, BETWEEN, BEFORE_BOTH], "{number}");
+            assert!(run.passed_costs.is_empty(), "grove version {number}");
+            assert_eq!(families.answers[8], 0, "grove version {number}");
+            continue;
+        }
+        assert_eq!(run.failed_steps, [BEFORE_BOTH], "grove version {number}");
+        let steps: Vec<usize> = run.passed_costs.iter().map(|cost| cost.step).collect();
+        assert_eq!(steps, [ALONE, BETWEEN], "grove version {number}");
+        let failed = |lines: &[String]| {
+            let mut failed = lines.iter().filter(|line| line.starts_with("failed "));
+            failed.next().cloned()
+        };
+        let refused = Some("failed InvalidPath".to_string());
+        for cost in &run.passed_costs {
+            assert_eq!(cost.parts, [Part::Cost], "grove version {number}");
+            assert_eq!(failed(&cost.reference), refused, "{cost:?}");
+            assert_eq!(failed(&cost.candidate), refused, "{cost:?}");
+        }
+        let (alone, between) = (&run.passed_costs[0], &run.passed_costs[1]);
+        let (reference, candidate) = (cost_of(&between.reference), cost_of(&between.candidate));
+        println!("refused between two trees on grove version {number}: {reference} | {candidate}");
+        assert_eq!(reference, cost_of(&alone.reference), "{number}");
+        assert_eq!(candidate, cost_of(&alone.candidate), "{number}");
+        assert_ne!(reference, candidate, "grove version {number}");
+        assert_eq!(families.answers[8], 1, "grove version {number}");
+    }
+}
+
 /// The whole costs of the refused batch of the test above.
 const REFUSED_ON_ROCKSDB: &str =
     "cost seeks=7 loaded=1070 added=0 replaced=0 removed=- hashes=5 sinsemilla=0";
 const REFUSED_ON_LIGNINDB: &str =
     "cost seeks=5 loaded=612 added=0 replaced=0 removed=- hashes=4 sinsemilla=0";
+
+/// A batch of plain deletes that deletes one of two elements of a tree
+/// and the tree itself is refused by GroveDB while it applies, on every
+/// grove version and both engines, with nothing written: the tree that
+/// it deletes still has a root to hand up. On grove versions 4
+/// and 5 the batch has looked at every operation before: where it also
+/// removes a tree that was made again over a record a plain delete
+/// left, both engines looked through that tree, RocksDB read the record
+/// and was charged for it, and the refusal differs in the cost alone.
+/// The step is counted with the costs of such batches and passed over,
+/// with the removal of that tree listed last or listed first. A batch
+/// that removes two such trees, one listed before the refused pair and
+/// one after it, looked through both: RocksDB is charged for the kept
+/// record of each, twice the seeks and the bytes that one costs it.
+/// Without such a tree in the batch both engines refuse alike, and on
+/// grove versions 1 to 3, which look through nothing, all four batches
+/// are refused alike.
+#[test]
+fn the_cost_of_a_batch_refused_while_it_applies_over_a_kept_record_is_passed_over() {
+    use lignin_testkit::{
+        diff::Case,
+        workload::{BatchOp, Op, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let delete = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
+        path: path(at),
+        key: key.to_vec(),
+    };
+    let tree = grovedb::Element::empty_tree;
+    let item = || grovedb::Element::new_item(vec![7; 8]);
+    const LISTED_LAST: usize = 14;
+    const LISTED_FIRST: usize = 15;
+    const BOTH_TREES: usize = 16;
+    const NO_SUCH_TREE: usize = 17;
+    let mut ops = vec![Op::Write(Write::Insert {
+        path: Vec::new(),
+        key: b"p".to_vec(),
+        element: tree(),
+    })];
+    // Each of the trees `t` and `u` is made with an empty sum tree under
+    // `01`, removed by a plain delete, made again, and holds an item
+    // under `02`.
+    for key in [b"t", b"u"] {
+        ops.extend([
+            put(&[b"p"], key, tree()),
+            put(&[b"p", key], &[1], grovedb::Element::empty_sum_tree()),
+            Op::Batch(vec![delete(&[b"p"], key)]),
+            put(&[b"p"], key, tree()),
+            put(&[b"p", key], &[2], item()),
+        ]);
+    }
+    ops.extend([
+        // The tree `k` holds two items, of which the batches delete one.
+        put(&[b"p"], b"k", tree()),
+        put(&[b"p", b"k"], b"y", item()),
+        put(&[b"p", b"k"], b"z", item()),
+        Op::Batch(vec![
+            delete(&[b"p", b"k"], b"z"),
+            delete(&[b"p"], b"k"),
+            delete(&[b"p"], b"t"),
+        ]),
+        Op::Batch(vec![
+            delete(&[b"p"], b"t"),
+            delete(&[b"p", b"k"], b"z"),
+            delete(&[b"p"], b"k"),
+        ]),
+        Op::Batch(vec![
+            delete(&[b"p"], b"t"),
+            delete(&[b"p", b"k"], b"z"),
+            delete(&[b"p"], b"k"),
+            delete(&[b"p"], b"u"),
+        ]),
+        Op::Batch(vec![delete(&[b"p", b"k"], b"z"), delete(&[b"p"], b"k")]),
+        Op::Commit,
+    ]);
+    assert!(matches!(&ops[LISTED_LAST], Op::Batch(batch) if batch.len() == 3));
+    assert!(matches!(&ops[BOTH_TREES], Op::Batch(batch) if batch.len() == 4));
+    assert!(matches!(&ops[NO_SUCH_TREE], Op::Batch(batch) if batch.len() == 2));
+    const WORDS: &str = "modification of tree when it will be deleted";
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let case = Case::of(47, grove_version, ops.clone());
+        let run = ran(&case);
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(&case, "RocksDB", "LigninDB");
+            panic!("grove version {number}:\n{}", report.join("\n"));
+        }
+        assert_eq!(run.ended_at, None, "grove version {number}");
+        assert_eq!(run.tally.steps as usize, case.ops.len(), "{number}");
+        let families = run.tally.families;
+        if number < 4 {
+            let all = [LISTED_LAST, LISTED_FIRST, BOTH_TREES, NO_SUCH_TREE];
+            assert_eq!(run.failed_steps, all, "{number}");
+            assert!(run.passed_costs.is_empty(), "grove version {number}");
+            assert_eq!(families.answers[8], 0, "grove version {number}");
+            continue;
+        }
+        assert_eq!(run.failed_steps, [NO_SUCH_TREE], "grove version {number}");
+        let steps: Vec<usize> = run.passed_costs.iter().map(|cost| cost.step).collect();
+        let passed = [LISTED_LAST, LISTED_FIRST, BOTH_TREES];
+        assert_eq!(steps, passed, "grove version {number}");
+        let failed = |lines: &[String]| {
+            let mut failed = lines.iter().filter(|line| line.starts_with("failed "));
+            failed.next().cloned()
+        };
+        let in_the_words = |lines: &[String]| lines.iter().any(|line| line.contains(WORDS));
+        for cost in &run.passed_costs {
+            assert_eq!(cost.parts, [Part::Cost], "grove version {number}");
+            assert!(failed(&cost.reference).is_some(), "{cost:?}");
+            assert_eq!(failed(&cost.reference), failed(&cost.candidate), "{cost:?}");
+            assert!(in_the_words(&cost.reference), "{cost:?}");
+            assert!(in_the_words(&cost.candidate), "{cost:?}");
+        }
+        let (last, first) = (&run.passed_costs[0], &run.passed_costs[1]);
+        let (reference, candidate) = (cost_of(&last.reference), cost_of(&last.candidate));
+        println!("refused while it applies on grove version {number}: {reference} | {candidate}");
+        assert_ne!(reference, candidate, "grove version {number}");
+        assert_eq!(cost_of(&first.reference), reference, "{number}");
+        assert_eq!(cost_of(&first.candidate), candidate, "{number}");
+        // With two such trees RocksDB is charged for the kept record of
+        // each: twice the seeks and the bytes loaded that one costs it
+        // above LigninDB.
+        let both = &run.passed_costs[2];
+        let (two, its) = (cost_of(&both.reference), cost_of(&both.candidate));
+        println!("refused over two such trees on grove version {number}: {two} | {its}");
+        let above = |apart: &[(String, i128)], field: &str| {
+            let of_the_field = apart.iter().find(|(name, _)| name == field);
+            of_the_field.map(|(_, above)| *above)
+        };
+        let (one_tree, two_trees) = (fields_apart(reference, candidate), fields_apart(two, its));
+        for field in ["seeks", "loaded"] {
+            let one = above(&one_tree, field).expect("the field differs");
+            assert!(one < 0, "grove version {number}: {field} {one}");
+            assert_eq!(above(&two_trees, field), Some(2 * one), "{number}: {field}");
+        }
+        assert_eq!(families.answers[8], 1, "grove version {number}");
+    }
+}
 
 /// A batch that writes below a tree that a plain delete removed and
 /// also into a tree that was never made, which both engines refuse:
@@ -1767,6 +2024,122 @@ fn a_batch_refused_at_a_kept_record_by_lignindb_and_further_on_by_rocksdb_is_pas
         }
         assert_eq!(families.answers[9], 1, "grove version {number}");
         assert!(!Family::RefusedBelowPlainDelete.ends_a_case());
+    }
+}
+
+/// The batch of the test above where the tree that was never made is as
+/// deep as the kept subtree. On grove versions 1 to 3 a batch goes
+/// through the subtrees of its deepest level in the order of their
+/// paths. Where the tree that was never made comes after the kept
+/// subtree in that order, LigninDB refuses at the kept subtree and
+/// RocksDB, which opens it by the record it kept, at the tree that was
+/// never made: the step is counted apart and passed over in whichever
+/// order the batch lists the two. Where it comes before the kept
+/// subtree, both engines refuse the batch alike there. Grove versions 4
+/// and 5 look at the operations in the order listed: with the kept
+/// subtree first the step is passed over, and with the tree that was
+/// never made first both engines refuse alike. No run ends.
+#[test]
+fn a_batch_refused_at_a_kept_record_and_at_a_subtree_as_deep_further_on_is_passed_over() {
+    use lignin_testkit::{
+        diff::{Case, Family},
+        workload::{BatchOp, Op, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| BatchOp::InsertOrReplace {
+        path: path(at),
+        key: key.to_vec(),
+        element,
+    };
+    let delete = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
+        path: path(at),
+        key: key.to_vec(),
+    };
+    let tree = grovedb::Element::empty_tree;
+    // The kept subtree is `p/t/01`; `p/u/01` comes after it in the order
+    // of paths and `p/a/01` before it.
+    let (kept, after, before) = (
+        delete(&[b"p", b"t", &[1]], b"k"),
+        delete(&[b"p", b"u", &[1]], b"k"),
+        delete(&[b"p", b"a", &[1]], b"k"),
+    );
+    let ops = vec![
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: b"p".to_vec(),
+            element: tree(),
+        }),
+        Op::Batch(vec![
+            put(&[b"p"], b"t", tree()),
+            put(&[b"p", b"t"], &[1], grovedb::Element::empty_sum_tree()),
+        ]),
+        Op::Commit,
+        Op::Batch(vec![delete(&[b"p"], b"t")]),
+        Op::Commit,
+        // Into a tree that was never made alone: refused alike.
+        Op::Batch(vec![after.clone()]),
+        Op::Batch(vec![after.clone(), kept.clone()]),
+        Op::Batch(vec![kept.clone(), after.clone()]),
+        Op::Batch(vec![before.clone(), kept.clone()]),
+        Op::Batch(vec![kept.clone(), before.clone()]),
+        Op::Batch(vec![put(&[b"p"], b"t", tree())]),
+        Op::Commit,
+    ];
+    const ALONE: usize = 5;
+    const AFTER_LISTED_FIRST: usize = 6;
+    const AFTER_LISTED_LAST: usize = 7;
+    const BEFORE_LISTED_FIRST: usize = 8;
+    const BEFORE_LISTED_LAST: usize = 9;
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let case = Case::of(41, grove_version, ops.clone());
+        let run = ran(&case);
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(&case, "RocksDB", "LigninDB");
+            panic!("grove version {number}:\n{}", report.join("\n"));
+        }
+        assert_eq!(run.ended_at, None, "grove version {number}");
+        assert_eq!(run.tally.steps as usize, case.ops.len(), "{number}");
+        let (alike, passed): (&[usize], &[usize]) = match number {
+            1..=3 => (
+                &[ALONE, BEFORE_LISTED_FIRST, BEFORE_LISTED_LAST],
+                &[AFTER_LISTED_FIRST, AFTER_LISTED_LAST],
+            ),
+            _ => (
+                &[ALONE, AFTER_LISTED_FIRST, BEFORE_LISTED_FIRST],
+                &[AFTER_LISTED_LAST, BEFORE_LISTED_LAST],
+            ),
+        };
+        assert_eq!(run.failed_steps, alike, "grove version {number}");
+        let steps: Vec<usize> = run
+            .passed_refusals
+            .iter()
+            .map(|passed| passed.step)
+            .collect();
+        assert_eq!(steps, passed, "grove version {number}");
+        for refused in &run.passed_refusals {
+            assert_eq!(refused.parts, [Part::Cost], "{refused:?}");
+            let said = |lines: &[String]| {
+                let mut failed = lines.iter().filter(|line| line.starts_with("# failed"));
+                failed.next().cloned().expect("the words of a refusal")
+            };
+            let (reference, candidate) = (said(&refused.reference), said(&refused.candidate));
+            println!("grove version {number}: {reference} | {candidate}");
+            let further_on = match refused.step {
+                BEFORE_LISTED_LAST => "at path [p/a] for key 0x01",
+                _ => "at path [p/u] for key 0x01",
+            };
+            assert!(reference.ends_with(further_on), "{reference}");
+            assert!(
+                candidate.ends_with("at path [p/t] for key 0x01"),
+                "{candidate}"
+            );
+        }
+        let family = Family::RefusedBelowPlainDelete;
+        assert_eq!(run.tally.families.answers_of(family), 1, "{number}");
     }
 }
 
@@ -4149,7 +4522,13 @@ fn a_case_that_keeps_the_contract_of_a_put_leaves_out_a_put_over_a_tree_that_hol
 /// of a read past the last key: the run passes it over, counts it and
 /// ends at nothing. With the tree left where it is, with the band read
 /// in ascending order, and with a band that ends below a second entry,
-/// the engines answer alike under every key.
+/// the engines answer alike under every key. A band above the one entry
+/// holds no row on either engine: under a key whose prefix comes after
+/// the subtree of the axis RocksDB steps back onto the record of the
+/// entry and LigninDB onto none, so the engines differ in the bytes
+/// loaded alone, LigninDB the larger by no more than a cursor on no
+/// record is charged; that read is of the family too, and under a key
+/// whose prefix comes before the subtree the engines answer alike.
 #[test]
 fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_differs_by_what_follows()
 {
@@ -4182,6 +4561,8 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
     ];
     const LO: i128 = -660_793;
     const HI: i128 = 739_396;
+    // A band above the sum of the one entry.
+    const ABOVE_THE_ENTRY: (i128, i128) = (59_018, 95_267);
 
     let flags = || Some(vec![0, 0, 4]);
     let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
@@ -4208,8 +4589,8 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
         })
     };
     // The read of a band, after a commit or inside the transaction.
-    let band = |committed: bool, descending: bool| {
-        let band = AxisQuery::bounded(IndexAxis::Sum, LO, HI, 5, descending);
+    let band_of = |committed: bool, descending: bool, (lo, hi): (i128, i128)| {
+        let band = AxisQuery::bounded(IndexAxis::Sum, lo, hi, 5, descending);
         let read = Op::Read(Read::PathQuery {
             query: Box::new(PathQuery::new_axis(path(&[RANKED, BOTH]), band)),
             proven: true,
@@ -4219,6 +4600,7 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
             false => vec![read],
         }
     };
+    let band = |committed: bool, descending: bool| band_of(committed, descending, (LO, HI));
     // The operations before the read: with `removed`, the seven of the
     // case but for its read; without, the tree stays.
     let before_the_read = |key: &[u8], removed: bool| {
@@ -4317,6 +4699,40 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
             ]);
             ops.extend(band(committed, true));
             alike(ops, "the band ends below an entry");
+
+            // A band above the entry: no row on either engine. Where a
+            // record follows on RocksDB alone, the bytes loaded alone
+            // differ, and the read is passed over.
+            let mut ops = before_the_read(key, true);
+            ops.extend(band_of(committed, true, ABOVE_THE_ENTRY));
+            if follows {
+                let case = Case::of(59, grove_version, ops);
+                let run = ran(&case);
+                let ended = run
+                    .divergence
+                    .as_ref()
+                    .map(|divergence| &divergence.candidate);
+                assert_eq!(ended, None, "{what}, a band above the entry");
+                assert_eq!(run.ended_at, None, "{what}");
+                assert!(run.failed_steps.is_empty(), "{what}");
+                let [passed] = run.passed_past_the_last_key.as_slice() else {
+                    panic!("{what}: {:?}", run.passed_past_the_last_key);
+                };
+                assert_eq!(passed.step, case.ops.len() - 1, "{what}");
+                assert_eq!(passed.family, Some(Family::PastTheLastKey), "{what}");
+                assert_eq!(passed.parts, [Part::Cost], "{what}");
+                for lines in [&passed.reference, &passed.candidate] {
+                    assert_eq!(entries(lines).as_deref(), Some("entries 0"), "{what}");
+                }
+                let apart = fields_apart(cost_of(&passed.reference), cost_of(&passed.candidate));
+                let [(field, above)] = apart.as_slice() else {
+                    panic!("{what}: {apart:?}");
+                };
+                assert_eq!(field, "loaded", "{what}");
+                assert!(0 < *above && *above <= 288, "{what}: {above}");
+            } else {
+                alike(ops, "a band above the entry");
+            }
 
             // The seven operations.
             let mut ops = before_the_read(key, true);
