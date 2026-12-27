@@ -163,6 +163,10 @@ pub(super) enum Fault {
     /// is taken as tight where its batch is told so. The model enters
     /// no such tree: the tests of the kinds plant it.
     TightUnderFlatRecords,
+    /// A Merk that a move brought is not stated by the put of the node
+    /// that hosts it from here on, where the element of that node names
+    /// no Merk. The tests of the moves plant it.
+    MoveSaysNothingOfWhatHangs,
     /// The namespaces of the pages are not asked: a subtree that no
     /// host's record answers for is found only where a host's record
     /// answers for it, which is nowhere.

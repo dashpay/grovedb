@@ -5187,6 +5187,7 @@ impl<'s> Txn<'s> {
             Counts::add(&self.session.counts().by_key_applications);
         }
         let since = state.since;
+        let brought_to = brought;
         // An application by key, or of a batch that is not tight, can
         // leave a record that the tree of its Merk does not reach: from
         // then on a key that a handle does not find in that Merk may
@@ -5264,7 +5265,7 @@ impl<'s> Txn<'s> {
         }
         let owes = !batch.subtrees.is_empty() || !planned.rooted.is_empty();
         if owes || !state.unsaid.is_empty() {
-            self.plan_owed(state, batch, base, &told, &mut planned)?;
+            self.plan_owed(state, batch, base, (&told, brought_to), &mut planned)?;
         }
         // A host that the batch puts states the root of each Merk it
         // hosts as the whole batch leaves it, wherever the host stands
@@ -6446,9 +6447,10 @@ impl<'s> Txn<'s> {
         state: &State,
         batch: &Batch<'a>,
         base: &dyn Base,
-        told: &Told<'_, '_>,
+        told: (&Told<'_, '_>, &[Subtree]),
         planned: &mut Planned<'a>,
     ) -> Result<(), WriterError> {
+        let (told, brought) = told;
         let mut under: Vec<(Subtree, HostName)> = Vec::new();
         for write in batch.subtrees {
             let (subtree, host) = match *write {
@@ -6477,6 +6479,23 @@ impl<'s> Txn<'s> {
             }
             if let Some(host) = state.host_of(self.session, subtree)? {
                 under.push((subtree, host));
+            }
+        }
+        // A Merk that a move of the batch brought hangs under the node
+        // that hosts it from here on. Where the element of that node
+        // names no Merk, the put of the node says nothing of it by
+        // itself, and the record would name neither its root nor its
+        // mark.
+        let brought = match planted(Fault::MoveSaysNothingOfWhatHangs) {
+            true => &[][..],
+            false => brought,
+        };
+        for subtree in brought {
+            if under.iter().any(|(known, _)| known == subtree) {
+                continue;
+            }
+            if let Some(host) = state.host_of(self.session, *subtree)? {
+                under.push((*subtree, host));
             }
         }
         // A mark that a batch before left unsaid is said by a put of
