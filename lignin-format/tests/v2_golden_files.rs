@@ -29,8 +29,8 @@ use lignin_format::v2::{
     long::LONG_ROOM,
     manifest::Manifest,
     Column, EntryValue, Epoch, Error, FileKind, FlatBranch, FlatLeaf, Found, FreeMapPage, Hosting,
-    Image, LongIndexPage, LongPage, PageKind, PagePlace, Place, Row, SpinePage, TableDirectoryPage,
-    TablePage, Value, ValueKind, ValuePage, PAGE_SIZE,
+    Image, LongIndexPage, LongPage, MerkLen, PageKind, PagePlace, Place, Row, SpinePage,
+    TableDirectoryPage, TablePage, Value, ValueKind, ValuePage, PAGE_SIZE,
 };
 use v2_pages::*;
 
@@ -183,9 +183,23 @@ fn the_value_pages_read_to_their_contents() {
     assert!(page.is_own());
     assert_eq!(page.next(), Some(number(VALUES_OWN + 1)));
     assert_eq!(page.before(), Some(number(VALUES_OWN - 1)));
+    assert_eq!(page.count(), 3);
     let (position, entry) = page.find(identity(4)).expect("reads").expect("found");
     assert_eq!((position, entry.key), (0, &b"r"[..]));
     assert_eq!(entry.value, EntryValue::Whole(&outside_value()));
+    // The entry states the length that the spine page's record of the
+    // node states, and each entry its own.
+    let spine = committed("spine_page");
+    let spine = SpinePage::open(&spine, number(SPINE), place_of(number(SPINE))).expect("opens");
+    let record = spine.record(slot(4)).expect("reads").expect("a record");
+    assert_eq!(record.identity(), Ok(identity(4)));
+    assert_eq!(record.merk_record_len(), Ok(367));
+    assert_eq!(entry.merk_len.get(), Some(367));
+    let stated: Vec<_> = (page.entries())
+        .map(|entry| entry.expect("an entry").merk_len.get())
+        .collect();
+    assert_eq!(stated, [Some(367), Some(9_104), None]);
+    assert_eq!(own_merk_lens().map(MerkLen::get), stated[..]);
     let (position, entry) = page.find(identity(9)).expect("reads").expect("found");
     assert_eq!((position, entry.key), (1, &b"s"[..]));
     let long = long_value();
@@ -202,6 +216,26 @@ fn the_value_pages_read_to_their_contents() {
     assert_eq!(tail, &long[2 * LONG_ROOM..]);
     let listed: Vec<_> = list.iter().map(|page| page.expect("a number")).collect();
     assert_eq!(listed, LONG.map(number));
+    // The longer value: its record has more than 65,535 bytes, which the
+    // entry says with `FF FF`.
+    let (position, entry) = page.find(identity(10)).expect("reads").expect("found");
+    assert_eq!((position, entry.key), (2, &b"t"[..]));
+    assert_eq!(entry.merk_len, MerkLen::BY_ARITHMETIC);
+    assert_eq!(entry.merk_len.encode(), [0xFF, 0xFF]);
+    let longer = longer_value();
+    let EntryValue::Long {
+        len,
+        level,
+        list,
+        tail,
+    } = entry.value
+    else {
+        panic!("a long value");
+    };
+    assert_eq!((len, level), (70_000, 0));
+    assert_eq!(tail, &longer[LONGER.len() * LONG_ROOM..]);
+    let listed: Vec<_> = list.iter().map(|page| page.expect("a number")).collect();
+    assert_eq!(listed, LONGER.map(number).collect::<Vec<_>>());
     assert_eq!(page.find(identity(5)), Ok(None));
 
     let image = committed("value_page_shared");
@@ -214,8 +248,50 @@ fn the_value_pages_read_to_their_contents() {
         .map(|entry| entry.expect("an entry").key)
         .collect();
     assert_eq!(keys, [&b"zeta"[..], b"alpha"]);
+    let stated: Vec<_> = (page.entries())
+        .map(|entry| entry.expect("an entry").merk_len.get())
+        .collect();
+    assert_eq!(stated, [Some(267), Some(277)]);
+    assert_eq!(SHARED_MERK_LENS, [267, 277]);
     let (_, entry) = page.find(identity(5)).expect("reads").expect("found");
     assert_eq!(entry.value, EntryValue::Whole(&bytes(129, 6)));
+}
+
+#[test]
+fn a_value_page_under_a_code_that_is_withdrawn_is_refused_by_name() {
+    // The golden value pages with the codes that the value pages had
+    // before their entries held the length of Merk's record, each sealed
+    // again at its place: neither opens, as a value page or as any page.
+    for (name, page_number, kind, code) in [
+        ("value_page_own", VALUES_OWN, PageKind::ValueOwn, 17),
+        (
+            "value_page_shared",
+            VALUES_SHARED,
+            PageKind::ValueShared,
+            18,
+        ),
+    ] {
+        let place = place_of(number(page_number));
+        let mut image = committed(name);
+        assert_eq!(kind_at(&image, place), Ok(kind), "{name}");
+        image[0] = code;
+        let body = &image[..PAGE_SIZE - 4];
+        let checksum = reference_checksum(&[&place.encode(), body]);
+        image[PAGE_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+        let refused = Error::WithdrawnPageKind { code };
+        assert_eq!(kind_at(&image, place), Err(refused), "{name}");
+        assert_eq!(
+            ValuePage::open(&image, number(page_number), place).map(|_| ()),
+            Err(refused),
+            "{name}"
+        );
+        assert_eq!(
+            SpinePage::open(&image, number(page_number), place).map(|_| ()),
+            Err(refused),
+            "{name}"
+        );
+    }
+    assert_eq!(PageKind::WITHDRAWN, [17, 18]);
 }
 
 #[test]
@@ -446,7 +522,7 @@ struct Example {
 /// The spine page and the two pages of the table are given whole. Of the
 /// shared value page the documents give the header, the directory, the
 /// front of the first entry and the checksum, and of a Merk's own value
-/// page the front of the entry of a long value.
+/// page the fronts of the entries of its two long values.
 const EXAMPLES: &[Example] = &[
     Example {
         file: "spine_page",
@@ -479,19 +555,25 @@ const EXAMPLES: &[Example] = &[
     Example {
         file: "value_page_shared",
         pieces: &[
-            (0, "12 02 16 00 00 00 2a 0f 9e 0e"),
-            (3882, "06 00 00 00 00 04 7a 65 74 61 05 0c 13"),
-            (4092, "0b 4f 20 74"),
+            (0, "1b 02 16 00 00 00 28 0f 9a 0e"),
+            (3880, "06 00 00 00 00 0b 01 04 7a 65 74 61 05 0c 13"),
+            (4092, "dc d2 48 b3"),
         ],
-        zeros: 10..3742,
+        zeros: 10..3738,
     },
     Example {
         file: "value_page_own",
-        pieces: &[(
-            2934,
-            "09 00 00 00 00 01 73 28 23 00 00 02 00 1e 00 00 00 1f 00 00 00 de \
+        pieces: &[
+            (
+                2930,
+                "09 00 00 00 00 90 23 01 73 28 23 00 00 02 00 1e 00 00 00 1f 00 00 00 de \
                  e5 ec",
-        )],
+            ),
+            (
+                2292,
+                "0a 00 00 00 00 ff ff 01 74 70 11 01 00 11 00 32 00 00 00",
+            ),
+        ],
         zeros: 0..0,
     },
     Example {

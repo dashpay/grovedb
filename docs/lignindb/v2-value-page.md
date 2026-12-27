@@ -27,8 +27,9 @@ Section 8 maps each rule to its code and its tests.
 
 - **Value.** The value of a Merk node: a serialized element. One of more
   than 128 bytes lies outside its node's record.
-- **Entry.** What a value page holds of one value: the node's identity, its
-  key, and the value or where the value's bytes are.
+- **Entry.** What a value page holds of one value: the node's identity, the
+  length of Merk's record of the node, its key, and the value or where the
+  value's bytes are.
 - **A Merk's own value pages.** Value pages that hold values of one Merk and
   of no other, in the order of the keys. They are linked in that order.
 - **Shared value page.** A value page that holds values of several Merks.
@@ -40,7 +41,7 @@ Section 8 maps each rule to its code and its tests.
 
 ```
 A Merk's own                         Shared
-0   kind = 17                        0   kind = 18
+0   kind = 26                        0   kind = 27
 1   count: entries, 1 to 255         1   count: entries, 1 to 255
 2   number (4 bytes)                 2   number (4 bytes)
 6   next (4 bytes)                   6   directory
@@ -69,8 +70,9 @@ An entry:
 
 ```
 0   identity (5 bytes)
-5   key length
-6   key
+5   the length of Merk's record of the node (2 bytes)
+7   key length
+8   key
     form 0:        the value, which is the rest of the entry
     forms 1 to 3:  the value's length (4 bytes)
                    how many page numbers follow (2 bytes)
@@ -78,38 +80,45 @@ An entry:
                    the tail: the value's last bytes, the rest of the entry
 ```
 
+The length of Merk's record stands in every form, in the two bytes that the
+node's record stores it in (`v2-spine-page.md`, S13): the length itself, or
+`FF FF` for every length of 65,535 bytes or more (V12).
+
 ## 3. Example
 
 The shared page 22 as it lies at the place of file 1, index 22: two values
-of two Merks. It is the golden file `value_page_shared`, and the entry of a
-long value below is one of the golden file `value_page_own`;
+of two Merks. It is the golden file `value_page_shared`, and the two entries
+of long values below are of the golden file `value_page_own`;
 `the_examples_of_the_documents_are_the_golden_pages` holds both files to the
 bytes written here. The offsets in front of a line are hexadecimal.
 
 ```
-0000  12 02 16 00 00 00      kind 18, 2 entries, page 22
-0006  2a 0f 9e 0e            entries at 3882 and 3742, both whole
-000a  zeros up to 3742
+0000  1b 02 16 00 00 00      kind 27, 2 entries, page 22
+0006  28 0f 9a 0e            entries at 3880 and 3738, both whole
+000a  zeros up to 3738
 ```
 
-The first entry, at 3882, 210 bytes:
+The first entry, at 3880, 212 bytes:
 
 ```
 06 00 00 00 00     identity 6
+0b 01              Merk's record of the node has 267 bytes
 04                 key length
 7a 65 74 61        key "zeta"
 05 0c 13 ...       the value, 200 bytes
 ```
 
-The second, at 3742, 140 bytes, of the node 5 with the key "alpha", holds a
-value of 129 bytes. The page's checksum is `0b 4f 20 74`.
+The second, at 3738, 142 bytes, of the node 5 with the key "alpha", holds a
+value of 129 bytes. Merk's record of that node, which links two children,
+has 277 bytes (`15 01`). The page's checksum is `dc d2 48 b3`.
 
-An entry of a long value, from a page of a Merk's own: the node 9 with the
-key "s" and a value of 9,000 bytes, of which two long pages hold 8,170 and
-the entry the last 830.
+An entry of a long value, from a page of a Merk's own, at 2930: the node 9
+with the key "s" and a value of 9,000 bytes, of which two long pages hold
+8,170 and the entry the last 830.
 
 ```
 09 00 00 00 00     identity 9
+90 23              Merk's record of the node has 9,104 bytes
 01                 key length
 73                 key "s"
 28 23 00 00        the value has 9,000 bytes
@@ -119,16 +128,32 @@ the entry the last 830.
 de e5 ec ...       the tail, 830 bytes
 ```
 
+The entry behind it in the order of the keys, at 2292: the node 10 with the
+key "t" and a value of 70,000 bytes. Merk's record of the node has more than
+65,535 bytes, so the entry states `FF FF` and a reader takes the length
+from the node's record.
+
+```
+0a 00 00 00 00     identity 10
+ff ff              Merk's record has 65,535 bytes or more
+01                 key length
+74                 key "t"
+70 11 01 00        the value has 70,000 bytes
+11 00              17 page numbers
+32 00 00 00 ...    the pages 50 to 66, then the tail of 555 bytes
+```
+
 ## 4. Rules of a value page
 
 - **V1. A value page has 1 to 255 entries.** No entry of the directory is
   free.
 - **V2. An entry is found by the identity of its node.** No two entries of a
-  page have one identity. The key is in the entry so that a range of a
-  Merk's values is read from its value pages alone.
+  page have one identity. The key and the length of Merk's record are in
+  the entry so that a range of a Merk's values is read, and each of its rows
+  charged, from its value pages alone.
 - **V3. A value in a value page has more than 128 bytes.** A shorter one
   lies in its record. An entry of at most 4,076 bytes holds its value whole
-  (form 0); that is a value of at most 4,070 bytes less the length of its
+  (form 0); that is a value of at most 4,068 bytes less the length of its
   key. A longer value is a long value (section 5).
 - **V4. In a Merk's own pages the keys ascend,** within a page and from a
   page to its next. **`next` is always true.** Whenever a page leaves the
@@ -154,6 +179,22 @@ de e5 ec ...       the tail, 830 bytes
   before.
 - **V7. A shared page has no order of keys and no links.** Its entries are
   found by their identities alone.
+- **V12. An entry states the length of Merk's record of its node, as the
+  node's record states it.** It is what a row of a range is charged. The
+  two bytes are those of the record (the spine page's S13 and R9): the
+  length itself, or `FF FF` for every length of 65,535 bytes or more, and a
+  reader that finds `FF FF` takes the length from the node's record.
+
+  Merk's record holds the value and 66 bytes more at the least: two bytes
+  and two hashes, of a node that links no child and whose feature has no
+  byte. So an entry whose length is less than its value's and 66 is no
+  entry, and where the value alone has 65,469 bytes or more, only `FF FF`
+  is one.
+
+  That the length is the one its node's record states, no page can check by
+  itself. It is a rule for the writer: an entry is written again whenever
+  the length of its node's record changes, also where the value stays as it
+  is.
 
 ## 5. Long values
 
@@ -177,8 +218,8 @@ level 2.
   rest of the value and lies in the entry; it may have no byte, and it never
   is the whole value.
 - **V9. The entry lists at the lowest level whose numbers fit it.** An entry
-  with a key of `k` bytes has room for (4,076 - 12 - k) / 4 page numbers,
-  1,008 for a key of 32 bytes. Where the long pages of the value are no more
+  with a key of `k` bytes has room for (4,076 - 14 - k) / 4 page numbers,
+  1,007 for a key of 32 bytes. Where the long pages of the value are no more
   than that, the entry lists them (form 1): values of up to 4.1 MB for such
   a key.
   Where the index pages that list them are no more than that, the entry
@@ -204,10 +245,12 @@ page's number, and is told whether the page is a Merk's own or shared.
   checks where they lie, and it reads the whole of the one it answers with.
 - **R13. An entry is read by its position** for a range: the entries of a
   Merk's own page in the order of the directory are in the order of the
-  keys.
+  keys. Each gives its key, its value and the length of Merk's record of
+  its node; where that is `FF FF`, the node's record gives it (V12).
 - **R14. The whole check** (R4) holds a page to V1 to V3, V6, the order of
-  the keys within a page of a Merk's own, P5 and L1 to L4. What V4 and V5
-  say of other pages no page can check by itself.
+  the keys within a page of a Merk's own, the bound of V12, P5 and L1 to
+  L4. What V4 and V5 say of other pages, and that a length is the one its
+  node's record states (V12), no page can check by itself.
 
 The faults by rule:
 
@@ -216,6 +259,7 @@ The faults by rule:
 | `Empty`, `Reserved`, `Offset`, `Padding` | V1, the directory field, L1 to L4, P5 |
 | `Duplicate` | V2 |
 | `ValueLength` | V3 |
+| `MerkLength` | V12: a length that is less than the value's and 66 bytes |
 | `Order` | V4, within a page |
 | `SelfLink`, `NoPage` | V6, N1 |
 | `Cut`, `NoIdentity`, `KeyLength` | an entry that ends before its fields do; N1; a key of more than 255 bytes |
@@ -227,11 +271,24 @@ The faults by rule:
 - **W5. A value page is written whole by a builder,** which is given the
   entries in the order they have in the page: in a page of a Merk's own,
   the order of the keys. It refuses an entry out of that order, a second
-  entry of one identity, and an entry that is not in its form (V3, V9).
+  entry of one identity, and an entry that is not in its form (V3, V9, the
+  bound of V12).
 - **W6. The builder says when the page is full** (`PageFull`), and is then
   as it was. It says how many bytes are left.
 - **W7. A long page and an index page are each written by one call** from
   the bytes or the numbers they hold.
+- **W8. The builder is given the length of Merk's record with the entry**
+  and writes its two bytes. That the length is the record's (V12) is the
+  caller's to hold.
+
+  The bulk builder and the maker of one group (`v2-maker.md`) state the
+  length that the node's record has at the moment they make the entry. The
+  bulk builder makes it before the node's right child has come, without
+  the length of that child's key. The maker does not write an entry again
+  where a later change of the group, or a later group, changes the length
+  of the record and leaves the value. Until they hold V12, a store they
+  write is not to be kept: a row of a range would be charged a length that
+  its record does not have.
 
 ## 8. Code and tests
 
@@ -240,6 +297,7 @@ The faults by rule:
 | Section 2 | `ValueEntry::{write, read}`, `ValuePage` | `the_bytes_of_a_small_page`, `a_page_gives_back_every_entry_and_finds_each_by_its_identity` |
 | V1, V2, V6 | `ValuePage::{from_opened, check}`, `ValueBuilder` | `a_directory_that_lies_is_refused`, `the_builder_keeps_the_order_and_says_when_the_page_is_full` |
 | V3, V9 | `value::{is_whole, list_level}`, `ValueEntry::encoded_len` | `where_a_value_is_whole_and_where_its_list_goes_to_index_pages`, `an_entry_that_is_not_in_its_form_is_refused_by_name` |
+| V12, W8 | `spine::MerkLen`, `ValueEntry::{merk_len, encoded_len, read}` | `the_length_of_merks_record_stands_behind_the_identity_in_every_form`, `a_length_of_65535_bytes_or_more_is_ff_ff`, `a_length_that_no_record_of_the_value_has_is_refused`, `values_of_16_kib_to_64_kib_are_long_values_with_the_length_of_their_records`; against Merk's own bytes `lignin-testkit/tests/v2_record.rs`: `nothing_is_missing_from_a_record_on_any_grove_version` |
 | V4, V5 | `ValuePage::{next, before, is_before}` | `the_page_before_is_a_hint_that_is_held_to_the_next_page`, `after_a_split_the_hint_names_the_lower_half_and_the_next_pages_lead_back`, `after_a_join_the_hint_fails_and_nothing_wrong_is_read`, `where_the_number_is_used_again_the_hint_fails` |
 | V8, V10 | `long::LongShape` | `the_shape_of_a_long_value` |
 | Section 5 | `long::{LongPage, LongIndexPage, PageList, long_page, long_index_page}` | `a_long_page_is_refused_where_it_is_not_itself`, `an_index_page_is_refused_where_it_is_not_itself`, `a_list_of_page_numbers_is_whole_numbers` |

@@ -703,6 +703,64 @@ const fn stored_merk_len(len: u64) -> u16 {
     }
 }
 
+/// The bytes that Merk's record of a node has beside its value at the
+/// least: its first two bytes and two hashes, of a node that links no
+/// child and whose feature has no byte.
+pub const LEAST_BESIDE_VALUE: usize = 2 + 64;
+
+/// The length of Merk's record of a node as two bytes state it, in the
+/// node's record and in the entry of its value in a value page: the length
+/// itself, or, for every length of 65,535 bytes or more, that the record's
+/// own lengths give it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MerkLen(u16);
+
+impl MerkLen {
+    /// The bytes it is written in.
+    pub const ENCODED_LEN: usize = MERK_LEN;
+
+    /// What stands for every length of 65,535 bytes or more.
+    pub const BY_ARITHMETIC: Self = Self(BY_ARITHMETIC);
+
+    /// What two bytes state of a record of `len` bytes.
+    pub const fn of(len: u64) -> Self {
+        Self(stored_merk_len(len))
+    }
+
+    /// The length, or `None` for one of 65,535 bytes or more: the two
+    /// bytes do not hold it, and the node's record gives it
+    /// ([`SpineRecord::merk_record_len`]).
+    pub const fn get(self) -> Option<u64> {
+        if self.0 == BY_ARITHMETIC {
+            None
+        } else {
+            Some(self.0 as u64)
+        }
+    }
+
+    /// Whether a node whose value has `value_len` bytes can have a record
+    /// of this length: Merk's record holds the value and
+    /// [`LEAST_BESIDE_VALUE`] bytes more at the least. So a value that
+    /// alone brings the record to 65,535 bytes leaves only
+    /// [`Self::BY_ARITHMETIC`].
+    pub const fn fits_value(self, value_len: usize) -> bool {
+        match self.get() {
+            None => true,
+            Some(len) => len >= (value_len as u64).saturating_add(LEAST_BESIDE_VALUE as u64),
+        }
+    }
+
+    /// The two bytes written to disk.
+    pub const fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        self.0.to_le_bytes()
+    }
+
+    /// What two bytes of a page state: every two bytes state a length.
+    pub const fn decode(bytes: [u8; Self::ENCODED_LEN]) -> Self {
+        Self(u16::from_le_bytes(bytes))
+    }
+}
+
 /// The bytes of the place of a link of the form `form`.
 #[inline(always)]
 const fn place_bytes(form: u8) -> usize {

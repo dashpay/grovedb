@@ -182,9 +182,11 @@ fn a_page_of_a_kind_that_is_not_given_is_refused_by_name() {
                 given += 1;
                 continue;
             }
-            // The kinds of the store before have a name of their own.
+            // The kinds of the store before have a name of their own, and
+            // so have the two codes that are withdrawn.
             let expected = match code {
                 1..=3 => Error::OldPageKind { code },
+                17 | 18 => Error::WithdrawnPageKind { code },
                 code => Error::UnknownPageKind { code },
             };
             assert_eq!(kind_at(&other, *place), Err(expected), "{name}");

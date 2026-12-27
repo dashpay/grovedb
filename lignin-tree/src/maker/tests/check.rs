@@ -7,7 +7,8 @@ use lignin_format::v2::{
         Heights, HostedMerk, HostedMerks, Hosting, Link, Node, Value, ValueKind, SHORT_FEATURE,
     },
     value::{EntryValue, ValueBuilder, ValueEntry},
-    Generation, Identity, Image, NodePlace, PageKind, PageNumber, Place, Slot, SpineBuilder,
+    Generation, Identity, Image, MerkLen, NodePlace, PageKind, PageNumber, Place, Slot,
+    SpineBuilder,
 };
 
 use lignin_format::CommitVersion;
@@ -93,6 +94,7 @@ fn values(
         builder
             .push(&ValueEntry {
                 identity: id(*raw),
+                merk_len: MerkLen::of(2 + 1 + 64 + value.len() as u64),
                 key,
                 value: *value,
             })

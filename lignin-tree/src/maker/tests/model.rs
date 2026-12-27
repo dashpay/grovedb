@@ -155,13 +155,13 @@ impl TestMerk {
 /// The bytes the entry of a node's value takes in a value page, with its
 /// field of the directory.
 pub fn entry_len(node: &TestNode) -> usize {
-    let head = 2 + 5 + 1 + node.key.len();
+    let head = 2 + value::ENTRY_HEAD + node.key.len();
     match value::is_whole(node.key.len(), node.value.len()) {
         true => head + node.value.len(),
         false => {
             let len = node.value.len() as u32;
             let level = value::list_level(node.key.len(), len);
-            let most = value::MAX_ENTRY - 6;
+            let most = value::MAX_ENTRY - value::ENTRY_HEAD;
             let (tail, shape) = crate::maker::values::long_plan(node.key.len(), len, most, level);
             head + 6 + 4 * shape.listed(level) as usize + tail
         }

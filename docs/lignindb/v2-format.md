@@ -117,8 +117,6 @@ byte set where another byte follows.
   | Code | Kind | Document |
   | --- | --- | --- |
   | 16 | spine page | `v2-spine-page.md` |
-  | 17 | value page of a Merk's own | `v2-value-page.md` |
-  | 18 | shared value page | `v2-value-page.md` |
   | 19 | page of a long value | `v2-value-page.md` |
   | 20 | index page of a long value | `v2-value-page.md` |
   | 21 | leaf of the flat tree | `v2-flat-page.md` |
@@ -126,9 +124,11 @@ byte set where another byte follows.
   | 23 | table page | `v2-table-page.md` |
   | 24 | directory page of the table | `v2-table-page.md` |
   | 25 | page of the free map | `v2-files.md` |
+  | 26 | value page of a Merk's own | `v2-value-page.md` |
+  | 27 | shared value page | `v2-value-page.md` |
 
-  Any other code is refused: 1, 2 and 3 as a page of today's store, the rest
-  as no kind.
+  Any other code is refused: 1, 2 and 3 as a page of today's store, 17 and
+  18 as codes that are withdrawn (section 7), the rest as no kind.
 - **P3. The last four bytes are the checksum of the place and the page.** It
   is the masked CRC32C of `format.md` (C1, C2) over the four bytes of the
   place the image lies at, as N3 writes them, and then the first 4,092 bytes
@@ -203,6 +203,7 @@ line.
 | `PageLength` | the bytes are not 4,096 (P1) |
 | `Checksum` | the stored checksum is not that of the bytes at this place (P3) |
 | `OldPageKind` | the kind is 1, 2 or 3 (N4) |
+| `WithdrawnPageKind` | the kind is 17 or 18, which are withdrawn (section 7) |
 | `UnknownPageKind` | the kind is no code of P2 |
 | `WrongPageKind` | the image is a page of another kind than the reader asked for |
 | `WrongNumber` | the image names another page than the reader asked for (P4) |
@@ -238,7 +239,9 @@ not give.
 - **Z3. A code once given is never given another meaning,** also after its
   kind has gone out of use. So a build of any later version reads a page, a
   record or an entry of a code of this version as this version wrote it,
-  whichever store it lies in.
+  whichever store it lies in. The one exception are the page kinds 17 and
+  18, which are withdrawn (below): they are given no other meaning either,
+  and every build refuses them.
 - **Z4. A build that does not know a code refuses it by name, and does not
   guess.** It does not skip what stands under the code, does not read it as
   a kind it knows, and does not take it for the torn end of a file. For each
@@ -257,11 +260,24 @@ not give.
 | --- | --- | --- | --- |
 | format version | bytes 10 and 11 of every file's header | 2; 1 is the store before | `UnknownVersion`, read before the file's kind; for 1 `OldStore` |
 | file kind | bytes 8 and 9 of the header | 1, 2, 6, 7 (`v2-files.md`, section 2) | `UnknownFileKind` |
-| page kind | the first byte of a page | 16 to 25 (P2); 1 to 3 are the store before | `UnknownPageKind`; for 1 to 3 `OldPageKind` |
+| page kind | the first byte of a page | 16 and 19 to 27 (P2); 17 and 18 are withdrawn; 1 to 3 are the store before | `UnknownPageKind`; for 17 and 18 `WithdrawnPageKind`; for 1 to 3 `OldPageKind` |
 | record of a log file behind its start record | the first byte of a frame's payload | 4, a part of a group | `Body(RecordKind)` |
 | entry of the log | the first byte of an entry | 16 to 28 (`v2-log.md`, section 4) | `Body(RecordKind)` |
 | record of the journal | the first byte of each part's payload | 1 to 3 (`v2-files.md`, section 3) | `Body(RecordKind)` |
 | column of the flat tree | the first byte of a row's key | 1 to 4 and 16 to 19 (`v2-flat-page.md`, section 7) | the fault `Column` |
+
+**The layout was opened once, before any store was kept in it, for one
+thing: an entry of a value page states the length of Merk's record of its
+node** (`v2-value-page.md`, V12). The two kinds of value page were written
+under the codes 17 and 18 with entries that held no such length. They are
+written under 26 and 27 now, and nothing else of the layout changed with
+them: no byte of another page, of a record or of a file.
+
+The codes 17 and 18 are withdrawn. No build writes a page under them. Every
+build refuses a page that it reads under one of them, by a name of its own
+(`WithdrawnPageKind`), so a store that was made before is refused and never
+read as if its entries held the length. And neither code is given again
+(Z3). There is no second opening: from here on a change comes as Z2 says.
 
 **The manifest has no code of its own.** Its layout is that of its file's
 format version. Under version 2 its one record has no room for a field
@@ -310,7 +326,10 @@ identity or a flag in one of them is not held to what another holds.
 bytes that the writers write today and to its contents as the readers read
 it, and never writes a file again that is there. That is how Z1 is held: a
 change of a byte under a code of this version fails that test. A later
-version adds the files of what it adds beside them.
+version adds the files of what it adds beside them. The two files of the
+value pages are pages of the codes 26 and 27. No golden file is a page of a
+code that is withdrawn: the test makes one of each of the two files and
+holds it to its refusal.
 
 ## 8. Code and tests
 
@@ -330,6 +349,7 @@ version adds the files of what it adds beside them.
 | Z2 to Z4, the format version | `file::FileHeader::decode` | `lignin-format/tests/v2_later_version.rs`: `a_file_of_a_format_version_that_is_not_given_is_refused_by_name` |
 | Z2 to Z4, a kind of file | `file::FileKind::from_code` | `a_file_of_a_kind_that_is_not_given_is_refused_by_name` |
 | Z2 to Z4, a kind of page | `page::PageKind::from_code`, `page::kind_at`, each page's `open` | `a_page_of_a_kind_that_is_not_given_is_refused_by_name`; `a_kind_has_one_code_and_no_code_of_the_store_before` |
+| Z3, the codes that are withdrawn | `page::PageKind::{from_code, WITHDRAWN}`, `Error::WithdrawnPageKind` | `a_kind_has_one_code_and_no_code_of_the_store_before`, `an_image_of_another_kind_or_of_the_store_before_is_refused_by_name`, `a_page_of_a_kind_that_is_not_given_is_refused_by_name`; `lignin-format/tests/v2_golden_files.rs`: `a_value_page_under_a_code_that_is_withdrawn_is_refused_by_name` |
 | Z2 to Z4, the log | `log::scan`, the reader of an entry | `an_entry_of_the_log_of_a_kind_that_is_not_given_is_refused_by_name`, `a_record_of_a_log_file_of_a_kind_that_is_not_given_is_refused_by_name` |
 | Z2 to Z4, the journal | `journal::scan`, `journal::Record::decode` | `a_record_of_the_journal_of_a_kind_that_is_not_given_is_refused_by_name` |
 | Z2 to Z4, a column | `rows::Row::of`, `rows::check_row` | `a_row_of_a_column_that_is_not_given_is_refused_by_name` |

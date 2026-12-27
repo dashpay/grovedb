@@ -51,9 +51,9 @@
 use std::{cmp::Ordering, hint::black_box};
 
 use lignin_format::v2::{
-    spine::SHORT_FEATURE, EntryValue, Found, Heights, Identity, Image, Link, Node, NodePlace,
-    PageNumber, Place, Slot, SpineBuilder, SpinePage, SpineRecord, Value, ValueBuilder, ValueEntry,
-    ValuePage, PAGE_SIZE,
+    spine::SHORT_FEATURE, EntryValue, Found, Heights, Identity, Image, Link, MerkLen, Node,
+    NodePlace, PageNumber, Place, Slot, SpineBuilder, SpinePage, SpineRecord, Value, ValueBuilder,
+    ValueEntry, ValuePage, PAGE_SIZE,
 };
 
 const PAGES: usize = 64;
@@ -507,6 +507,9 @@ fn main() {
             builder
                 .push(&ValueEntry {
                     identity: Identity::new(index as u64 + 1).expect("an identity"),
+                    merk_len: MerkLen::of(
+                        (2 + 2 * (35 + KEY_LEN + 1) + 1 + 64 + LONG_VALUE_LEN) as u64,
+                    ),
                     key,
                     value: EntryValue::Whole(value),
                 })

@@ -2080,13 +2080,13 @@ impl Bench {
 
 #[test]
 fn half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own() {
-    // An entry is its value and 16 bytes with a key of 8: two values of
-    // 1,003 bytes are a byte under half a page.
-    let entry = |value: usize| 2 + Identity::ENCODED_LEN + 1 + 8 + value;
-    assert_eq!(entry(1003) * 2 + 1, value::OWN_ROOM / 2);
-    for (second, own) in [(1003, false), (1004, true)] {
+    // An entry is its value and 18 bytes with a key of 8: two values of
+    // 1,001 bytes are a byte under half a page.
+    let entry = |value: usize| 2 + value::ENTRY_HEAD + 8 + value;
+    assert_eq!(entry(1001) * 2 + 1, value::OWN_ROOM / 2);
+    for (second, own) in [(1001, false), (1002, true)] {
         let mut bench = Bench::new();
-        let report = bench.group(|model| model.put(MerkAt::Base, b"value..1", vec![1; 1003]));
+        let report = bench.group(|model| model.put(MerkAt::Base, b"value..1", vec![1; 1001]));
         assert_eq!((report.promoted, report.value_new), (0, 1));
         assert!(!bench.value_page(b"value..1").1);
         let report = bench.group(|model| model.put(MerkAt::Base, b"value..2", vec![2; second]));

@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use lignin_format::v2::{
-    spine::{Heights, ValueKind, INLINE_VALUE_MAX, MAX_HOSTED},
-    value, Error as FormatError, Generation, Hash, Identity, NodePlace, PageNumber, Slot,
+    spine::{Heights, Lengths, ValueKind, INLINE_VALUE_MAX, MAX_HOSTED},
+    value, Error as FormatError, Generation, Hash, Identity, MerkLen, NodePlace, PageNumber, Slot,
 };
 
 use lignin_store::v2::Load;
@@ -538,9 +538,20 @@ impl Bulk {
         let (value, entry) = match is_inline {
             true => (ValueAt::Inline, None),
             false => {
+                // The length of Merk's record as the node is given: the key
+                // of a right child comes behind the node and is not in it.
+                let links = || left.iter().chain(&right);
+                let lengths = Lengths {
+                    links: links().count(),
+                    child_keys: links().map(|link| usize::from(link.key_len)).sum(),
+                    aggregates: links().map(|link| link.aggregate.len()).sum(),
+                    feature: node.feature.len(),
+                    value: node.value.len(),
+                };
                 let entry = values::entry(
                     load,
                     node.identity,
+                    MerkLen::of(lengths.merk_record_len()),
                     node.key,
                     node.value,
                     &mut self.report.values,

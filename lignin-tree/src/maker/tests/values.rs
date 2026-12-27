@@ -120,13 +120,13 @@ fn a_merk_with_half_a_page_of_values_has_pages_of_its_own_in_a_chain() {
 
 #[test]
 fn half_a_page_of_values_is_where_a_merk_gets_pages_of_its_own() {
-    // Three values of 660 bytes under keys of 8 are 2,028 bytes of
+    // Three values of 660 bytes under keys of 8 are 2,034 bytes of
     // entries; half a page is 2,039.
-    for (extra, own) in [(0, false), (10, false), (11, true), (400, true)] {
+    for (extra, own) in [(0, false), (4, false), (5, true), (400, true)] {
         let mut lens = [660, 660, 660 + extra].into_iter();
         let merk = merk(5, 3, 8, |_| lens.next().unwrap());
         let bytes: usize = merk.nodes().iter().map(|node| entry_len(node)).sum();
-        assert_eq!(bytes, 2_028 + extra);
+        assert_eq!(bytes, 2_034 + extra);
         assert_eq!(bytes >= value::OWN_ROOM / 2, own);
         let (store, placed, report) = build(&merk, BulkParams::DEFAULT);
         assert_eq!(placed.own_value_pages, own, "{bytes} bytes of entries");
@@ -378,12 +378,12 @@ fn small_merks_whose_roots_are_neighbours_share_a_value_page() {
 #[test]
 fn a_value_longer_than_a_page_is_whole_pages_and_a_tail() {
     let key_len = 16;
-    let whole = value::MAX_ENTRY - 6 - key_len;
+    let whole = value::MAX_ENTRY - value::ENTRY_HEAD - key_len;
     let room = long::LONG_ROOM;
     // The longest value that lies whole, the first that does not, values
     // that end with a page, one whose tail does not fit its entry, and
     // one whose long pages are listed by index pages.
-    let most_listed = (value::MAX_ENTRY - 6 - key_len - 6) / 4;
+    let most_listed = (value::MAX_ENTRY - value::ENTRY_HEAD - key_len - 6) / 4;
     assert!(most_listed < long::INDEX_ENTRIES);
     let lens = [
         whole,
@@ -407,7 +407,12 @@ fn a_value_longer_than_a_page_is_whole_pages_and_a_tail() {
             return (0, 0);
         }
         let level = value::list_level(key_len, len as u32);
-        let (tail, shape) = long_plan(key_len, len as u32, value::MAX_ENTRY - 6, level);
+        let (tail, shape) = long_plan(
+            key_len,
+            len as u32,
+            value::MAX_ENTRY - value::ENTRY_HEAD,
+            level,
+        );
         (u64::from(shape.pages), tail)
     };
     assert_eq!(expected(whole), (0, 0));
@@ -440,7 +445,12 @@ fn a_tail_that_does_not_fit_its_entry_goes_into_a_last_page() {
     let key_len = 250;
     let len = long::LONG_ROOM + 3_900;
     let level = value::list_level(key_len, len as u32);
-    let (tail, shape) = long_plan(key_len, len as u32, value::MAX_ENTRY - 6, level);
+    let (tail, shape) = long_plan(
+        key_len,
+        len as u32,
+        value::MAX_ENTRY - value::ENTRY_HEAD,
+        level,
+    );
     assert_eq!((tail, shape.pages, shape.last), (0, 2, 3_900));
     let merk = merk(19, 1, key_len, |_| len);
     let (store, placed, report) = build(&merk, BulkParams::DEFAULT);

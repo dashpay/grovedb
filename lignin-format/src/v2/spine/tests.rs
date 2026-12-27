@@ -967,6 +967,11 @@ fn the_length_of_merks_record_is_stored_by_the_builder_and_held_by_the_reader() 
         // The builder stores the length, or 65,535 for every length from
         // there on, which the reader then makes from the record's lengths.
         assert_eq!(stored(&good), merk.min(0xFFFF));
+        // They are the two bytes that an entry of a value page states the
+        // same length in.
+        assert_eq!(good[7..9], MerkLen::of(merk).encode());
+        assert_eq!(MerkLen::of(merk).get(), (merk < 0xFFFF).then_some(merk));
+        assert!(MerkLen::of(merk).fits_value(node.node().value.len()));
         assert_eq!(fault_of(&good), Ok(()));
         record_of(&good, &|record| {
             assert_eq!(record.merk_record_len(), Ok(merk));

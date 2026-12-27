@@ -49,11 +49,12 @@ use lignin_format::v2::{
     long_index_page, long_page,
     rows::Row as FlatRow,
     spine::{
-        self, Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpinePage, Value, ValueKind,
+        self, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, Node, SpinePage, Value,
+        ValueKind,
     },
     value::{EntryValue, ValueBuilder},
     Columns, Dropped, Error as FormatError, FlatBranchBuilder, FlatLeafBuilder, Generation, Hash,
-    Identity, Image, NamespaceEntry, NodePlace, PageNumber, Slot, SpineBuilder, Unhosted,
+    Identity, Image, MerkLen, NamespaceEntry, NodePlace, PageNumber, Slot, SpineBuilder, Unhosted,
 };
 use lignin_store::v2::{Pages, Places, WriteBack, TOP_LEVELS};
 
@@ -168,6 +169,21 @@ struct Rec {
 }
 
 impl Rec {
+    /// What two bytes state of the length of Merk's record of the node
+    /// with a value of `value_len` bytes, by the links and the feature
+    /// that the record has now.
+    fn merk_len(&self, value_len: usize) -> MerkLen {
+        let links = || self.left.iter().chain(&self.right);
+        let lengths = Lengths {
+            links: links().count(),
+            child_keys: links().map(|link| usize::from(link.key_len)).sum(),
+            aggregates: links().map(|link| link.aggregate.len()).sum(),
+            feature: self.feature.len(),
+            value: value_len,
+        };
+        MerkLen::of(lengths.merk_record_len())
+    }
+
     fn names(&self) -> impl Iterator<Item = To> + '_ {
         let links = (self.left.iter().chain(&self.right)).map(|link| link.to);
         let roots = match &self.hosting {

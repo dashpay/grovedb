@@ -8,7 +8,7 @@ use lignin_format::v2::{
     long::{self, LongShape, PageList},
     long_index_page, long_page,
     value::{self, EntryValue, ValueBuilder, ValueEntry},
-    Identity, PageNumber,
+    Identity, MerkLen, PageNumber,
 };
 
 use lignin_store::v2::Load;
@@ -17,9 +17,8 @@ use super::{error::MakeError, held::allocated};
 
 /// The bytes of an entry's field in the directory of its page.
 const DIRECTORY_ENTRY: usize = 2;
-/// The bytes of an entry before its key: the identity and the key's
-/// length.
-pub(super) const ENTRY_HEAD: usize = Identity::ENCODED_LEN + 1;
+/// The bytes of an entry before its key, as the format has them.
+pub(super) const ENTRY_HEAD: usize = value::ENTRY_HEAD;
 /// The bytes of a long value's entry between its key and its list.
 const LONG_HEAD: usize = 4 + 2;
 /// The entries a value page holds at most.
@@ -46,6 +45,10 @@ pub(super) struct Entry {
     /// waits to be told its value's page.
     pub node: u32,
     pub identity: Identity,
+    /// The length of Merk's record of the node that the entry states: the
+    /// one the node's record had when the entry was made, or the one the
+    /// entry was read with.
+    pub merk_len: MerkLen,
     pub key: Box<[u8]>,
     pub body: Body,
 }
@@ -87,6 +90,7 @@ impl Entry {
         };
         Ok(ValueEntry {
             identity: self.identity,
+            merk_len: self.merk_len,
             key: &self.key,
             value,
         })
@@ -181,11 +185,13 @@ pub(super) fn write_long<L: Load>(
     })
 }
 
-/// The entry of the value `bytes` of the node `identity` with `key`. A
-/// value that is longer than a page has its pages written here.
+/// The entry of the value `bytes` of the node `identity` with `key`, whose
+/// record of Merk has the length that `merk_len` states. A value that is
+/// longer than a page has its pages written here.
 pub(super) fn entry<L: Load>(
     load: &mut L,
     identity: Identity,
+    merk_len: MerkLen,
     key: &[u8],
     bytes: &[u8],
     counts: &mut ValueCounts,
@@ -203,6 +209,7 @@ pub(super) fn entry<L: Load>(
     let entry = Entry {
         node: super::held::NONE,
         identity,
+        merk_len,
         key: key.into(),
         body,
     };

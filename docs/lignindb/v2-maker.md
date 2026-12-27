@@ -717,9 +717,10 @@ every hash and wrote its pages to a store in memory.
 
 Of the 57.2 MB that the builder at 100% has above today's loader, 53.0 MB
 are value pages. A document of this workload is a value of 441 bytes and
-its entry in a value page has 481, with the identity and the key of its
-node, so a page with 4,078 bytes of room holds eight and is 94.36% full;
-today's value log keeps such a value in 459 bytes.
+its entry in a value page has 483, with the identity, the length of Merk's
+record and the key of its node, so a page with 4,078 bytes of room holds
+eight and is 94.75% full; today's value log keeps such a value in 459
+bytes.
 
 ### Into a store of pages on a disk
 

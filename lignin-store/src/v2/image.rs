@@ -87,8 +87,8 @@ mod tests {
 
     use lignin_format::v2::{
         long_index_page, long_page, table_directory_page, table_page, EntryValue, Error,
-        FlatBranchBuilder, FlatLeafBuilder, FreeMapBuilder, Hosting, Identity, Image, Node,
-        PageKind, PageNumber, Place, Slot, SpineBuilder, Value, ValueBuilder, ValueEntry,
+        FlatBranchBuilder, FlatLeafBuilder, FreeMapBuilder, Hosting, Identity, Image, MerkLen,
+        Node, PageKind, PageNumber, Place, Slot, SpineBuilder, Value, ValueBuilder, ValueEntry,
         PAGE_SIZE,
     };
     use lignin_format::Checksum;
@@ -193,6 +193,7 @@ mod tests {
         let long_value = [7; 200];
         let entry = ValueEntry {
             identity: node,
+            merk_len: MerkLen::of(2 + 1 + 64 + long_value.len() as u64),
             key: b"key",
             value: EntryValue::Whole(&long_value),
         };
