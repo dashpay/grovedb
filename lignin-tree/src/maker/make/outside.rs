@@ -54,6 +54,7 @@ use lignin_store::v2::{Error as StoreError, Pages};
 
 use super::{spare, Bytes, Host, Layout, To, Val, Vat, NO_IMAGE};
 use crate::maker::{
+    check::DEEPEST,
     error::{GroupFault, MakeError},
     values::{len_in_page, long_plan, Body, ENTRY_HEAD},
 };
@@ -283,6 +284,18 @@ impl Layout {
         }
     }
 
+    /// What a way by key from the root of the Merk ends in when it has
+    /// met `met` records: more than a Merk is deep, so its links lead in
+    /// a round.
+    fn deeper(&self, merk: usize, met: usize) -> Result<(), MakeError> {
+        match met > DEEPEST {
+            true => Err(MakeError::TooDeep {
+                generation: self.merks[merk].generation,
+            }),
+            false => Ok(()),
+        }
+    }
+
     /// The record under `key` in the Merk.
     fn seek<P: Pages>(
         &mut self,
@@ -291,7 +304,10 @@ impl Layout {
         key: &[u8],
     ) -> Result<Option<usize>, MakeError> {
         let mut at = self.merks[merk].root;
+        let mut met = 0;
         while let Some(to) = at {
+            met += 1;
+            self.deeper(merk, met)?;
             let index = self.rec_at(pages, to)?;
             let side = match key.cmp(self.key(index)?) {
                 Ordering::Equal => return Ok(Some(index)),
@@ -314,7 +330,10 @@ impl Layout {
     ) -> Result<Option<usize>, MakeError> {
         let mut at = self.merks[merk].root;
         let mut nearest = None;
+        let mut met = 0;
         while let Some(to) = at {
+            met += 1;
+            self.deeper(merk, met)?;
             let index = self.rec_at(pages, to)?;
             let order = self.key(index)?.cmp(key);
             let (is_nearer, goes_right) = match above {

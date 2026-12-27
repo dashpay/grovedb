@@ -322,6 +322,22 @@ impl Layout {
             Fk::Leaf(_) => return Err(none),
         };
         let child = self.fload(pages, at)?;
+        // A page that a branch names by its number lies one level under
+        // the branch, and a leaf under a branch of the first level: no
+        // way down the flat tree leads in a round.
+        if let Fref::At(page) = at {
+            let under = match &self.fps[branch].kind {
+                Fk::Branch { level, .. } => level.checked_sub(1),
+                Fk::Leaf(_) => None,
+            };
+            let found = match &self.fps[child].kind {
+                Fk::Branch { level, .. } => *level,
+                Fk::Leaf(_) => 0,
+            };
+            if under != Some(found) {
+                return Err(MakeError::FlatLevel { page });
+            }
+        }
         if let Fk::Branch { first, seps, .. } = &mut self.fps[branch].kind {
             match index.checked_sub(1) {
                 None => *first = Fref::In(child),

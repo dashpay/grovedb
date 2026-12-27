@@ -17,7 +17,7 @@ use lignin_store::v2::{
 };
 
 use crate::maker::{
-    check::{top, CheckError, Walk},
+    check::{top, CheckError, Walk, DEEPEST},
     mem::MemStore,
 };
 
@@ -293,10 +293,10 @@ fn a_node_with_two_records_and_links_that_go_round_are_refused() {
 
 #[test]
 fn links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused() {
-    // A chain of 512 right-linked records reaches the walk's depth
-    // limit. A chain of 513 exceeds it.
+    // A chain of as many right-linked records as a way may pass reaches
+    // the walk's depth limit. A chain of one more exceeds it.
     const A_PAGE: usize = 50;
-    for count in [512usize, 513] {
+    for count in [DEEPEST, DEEPEST + 1] {
         let mut store = MemStore::new();
         let pages: Vec<PageNumber> = (0..count.div_ceil(A_PAGE))
             .map(|_| store.number().unwrap())
@@ -318,14 +318,14 @@ fn links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused() {
         let mut seen = 0;
         let walked = Walk::new(&store).merk(place(0), false, &mut |_| seen += 1);
         match count {
-            512 => {
+            DEEPEST => {
                 walked.unwrap();
-                assert_eq!(seen, 512);
+                assert_eq!(seen, DEEPEST);
             }
             _ => {
                 let error = walked.unwrap_err();
                 assert!(
-                    matches!(error, CheckError::TooDeep(deepest) if deepest == place(512)),
+                    matches!(error, CheckError::TooDeep(deepest) if deepest == place(DEEPEST)),
                     "{error}"
                 );
             }

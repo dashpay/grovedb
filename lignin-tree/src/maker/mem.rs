@@ -53,6 +53,14 @@ impl MemStore {
         Self::default()
     }
 
+    /// Puts another image under a number that the table has, as no load
+    /// and no write-back does: for a test of pages that no builder made.
+    #[cfg(test)]
+    pub(super) fn swap(&mut self, page: PageNumber, image: Box<Image>) {
+        let held = self.table.get_mut(&page).expect("a page of the table");
+        held.1 = image;
+    }
+
     /// How many pages the table holds.
     pub fn len(&self) -> usize {
         self.table.len()
