@@ -715,42 +715,42 @@ fn add_worst_case_backward_references_fan_out(
     worst_case_layer_element_estimates: &WorstCaseLayerInformation,
 ) -> Result<(), Error> {
     let node_type = in_parent_tree_type.inner_node_type();
-    for _ in 0..fan_out.rewrites {
-        add_worst_case_get_merk_node(
-            cost,
-            MERK_BIGGEST_KEY_SIZE,
-            MERK_BIGGEST_VALUE_SIZE,
-            node_type,
-        )
-        .map_err(Error::MerkError)?;
-        add_cost_case_merk_replace_same_size(
-            cost,
-            MERK_BIGGEST_KEY_SIZE,
-            MERK_BIGGEST_VALUE_SIZE,
-            in_parent_tree_type,
-        );
-        cost.hash_node_calls = cost
-            .hash_node_calls
-            .saturating_add(super::BACKWARD_REFERENCES_REWRITE_HASH_CALLS);
-    }
-    for _ in 0..fan_out.resolution_loads {
-        add_worst_case_get_merk_node(
-            cost,
-            MERK_BIGGEST_KEY_SIZE,
-            MERK_BIGGEST_VALUE_SIZE,
-            node_type,
-        )
-        .map_err(Error::MerkError)?;
-    }
+    let mut rewrite_cost = OperationCost::default();
+    add_worst_case_get_merk_node(
+        &mut rewrite_cost,
+        MERK_BIGGEST_KEY_SIZE,
+        MERK_BIGGEST_VALUE_SIZE,
+        node_type,
+    )
+    .map_err(Error::MerkError)?;
+    add_cost_case_merk_replace_same_size(
+        &mut rewrite_cost,
+        MERK_BIGGEST_KEY_SIZE,
+        MERK_BIGGEST_VALUE_SIZE,
+        in_parent_tree_type,
+    );
+    rewrite_cost.hash_node_calls = rewrite_cost
+        .hash_node_calls
+        .saturating_add(super::BACKWARD_REFERENCES_REWRITE_HASH_CALLS);
+    super::add_saturating_scaled(cost, &rewrite_cost, fan_out.rewrites as u64);
+    let mut resolution_cost = OperationCost::default();
+    add_worst_case_get_merk_node(
+        &mut resolution_cost,
+        MERK_BIGGEST_KEY_SIZE,
+        MERK_BIGGEST_VALUE_SIZE,
+        node_type,
+    )
+    .map_err(Error::MerkError)?;
+    super::add_saturating_scaled(cost, &resolution_cost, fan_out.resolution_loads as u64);
     cost.storage_cost.added_bytes = cost
         .storage_cost
         .added_bytes
         .saturating_add(fan_out.registration_added_bytes);
-    for _ in 0..fan_out.propagations {
-        worst_case_merk_propagate(worst_case_layer_element_estimates)
-            .unwrap_add_cost(cost)
-            .map_err(Error::MerkError)?;
-    }
+    let mut propagation_cost = OperationCost::default();
+    worst_case_merk_propagate(worst_case_layer_element_estimates)
+        .unwrap_add_cost(&mut propagation_cost)
+        .map_err(Error::MerkError)?;
+    super::add_saturating_scaled(cost, &propagation_cost, fan_out.propagations as u64);
     // A derived write in a FOREIGN subtree also propagates up the Grove.
     // Per ancestor level (the registration rule bounds every
     // bidirectional-edge position to
@@ -787,9 +787,7 @@ fn add_worst_case_backward_references_fan_out(
         in_parent_tree_type,
     );
     // …and the in-Merk propagation to that Merk's root.
-    worst_case_merk_propagate(worst_case_layer_element_estimates)
-        .unwrap_add_cost(&mut level_cost)
-        .map_err(Error::MerkError)?;
+    level_cost += propagation_cost;
     super::add_saturating_scaled(
         cost,
         &level_cost,
@@ -2426,6 +2424,209 @@ mod tests {
                     assert_eq!(received, 9);
                 }
                 other => panic!("expected an unknown version error, got {other:?}"),
+            }
+        }
+    }
+
+    fn add_worst_case_backward_references_fan_out_loop(
+        cost: &mut OperationCost,
+        fan_out: crate::batch::estimated_costs::BackwardReferencesFanOut,
+        in_parent_tree_type: TreeType,
+        worst_case_layer_element_estimates: &WorstCaseLayerInformation,
+    ) -> Result<(), crate::Error> {
+        use grovedb_merk::estimated_costs::{
+            add_cost_case_merk_replace_layered, add_cost_case_merk_replace_same_size,
+            worst_case_costs::{
+                add_worst_case_get_merk_node, worst_case_merk_propagate, MERK_BIGGEST_KEY_SIZE,
+                MERK_BIGGEST_VALUE_SIZE,
+            },
+        };
+
+        let node_type = in_parent_tree_type.inner_node_type();
+        for _ in 0..fan_out.rewrites {
+            add_worst_case_get_merk_node(
+                cost,
+                MERK_BIGGEST_KEY_SIZE,
+                MERK_BIGGEST_VALUE_SIZE,
+                node_type,
+            )
+            .map_err(crate::Error::MerkError)?;
+            add_cost_case_merk_replace_same_size(
+                cost,
+                MERK_BIGGEST_KEY_SIZE,
+                MERK_BIGGEST_VALUE_SIZE,
+                in_parent_tree_type,
+            );
+            cost.hash_node_calls = cost.hash_node_calls.saturating_add(
+                crate::batch::estimated_costs::BACKWARD_REFERENCES_REWRITE_HASH_CALLS,
+            );
+        }
+        for _ in 0..fan_out.resolution_loads {
+            add_worst_case_get_merk_node(
+                cost,
+                MERK_BIGGEST_KEY_SIZE,
+                MERK_BIGGEST_VALUE_SIZE,
+                node_type,
+            )
+            .map_err(crate::Error::MerkError)?;
+        }
+        cost.storage_cost.added_bytes = cost
+            .storage_cost
+            .added_bytes
+            .saturating_add(fan_out.registration_added_bytes);
+        for _ in 0..fan_out.propagations {
+            worst_case_merk_propagate(worst_case_layer_element_estimates)
+                .unwrap_add_cost(cost)
+                .map_err(crate::Error::MerkError)?;
+        }
+        let mut level_cost = OperationCost::default();
+        add_worst_case_get_merk_node(
+            &mut level_cost,
+            MERK_BIGGEST_KEY_SIZE,
+            MERK_BIGGEST_VALUE_SIZE,
+            node_type,
+        )
+        .map_err(crate::Error::MerkError)?;
+        add_worst_case_get_merk_node(
+            &mut level_cost,
+            MERK_BIGGEST_KEY_SIZE,
+            MERK_BIGGEST_VALUE_SIZE,
+            node_type,
+        )
+        .map_err(crate::Error::MerkError)?;
+        add_cost_case_merk_replace_layered(
+            &mut level_cost,
+            MERK_BIGGEST_KEY_SIZE,
+            MERK_BIGGEST_VALUE_SIZE,
+            in_parent_tree_type,
+        );
+        worst_case_merk_propagate(worst_case_layer_element_estimates)
+            .unwrap_add_cost(&mut level_cost)
+            .map_err(crate::Error::MerkError)?;
+        crate::batch::estimated_costs::add_saturating_scaled(
+            cost,
+            &level_cost,
+            fan_out.propagations as u64
+                * crate::bidirectional_references::MAX_BACKWARD_REFERENCES_GROVE_DEPTH as u64,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_worst_case_backward_references_fan_out_matches_loop() {
+        use crate::batch::estimated_costs::BackwardReferencesFanOut;
+
+        let tree_types = [
+            TreeType::NormalTree,
+            TreeType::SumTree,
+            TreeType::BigSumTree,
+            TreeType::CountTree,
+            TreeType::CountSumTree,
+            TreeType::ProvableCountTree,
+            TreeType::ProvableCountSumTree,
+            TreeType::CommitmentTree(4),
+            TreeType::MmrTree,
+            TreeType::BulkAppendTree(4),
+            TreeType::DenseAppendOnlyFixedSizeTree(4),
+            TreeType::ProvableSumTree,
+            TreeType::ProvableCountProvableSumTree,
+            TreeType::ProvableSumIndexedTree,
+            TreeType::ProvableBigSumIndexedTree,
+            TreeType::ProvableCountIndexedTree,
+            TreeType::ProvableCountProvableSumIndexedTree,
+            TreeType::ProvableCountProvableBigSumIndexedTree,
+            TreeType::PrivateDocumentStore(4),
+            TreeType::ProvableCountProvableBigSumTree,
+            TreeType::CountBigSumTree,
+            TreeType::ProvableBigSumTree,
+        ];
+        let layers = [
+            WorstCaseLayerInformation::MaxElementsNumber(0),
+            WorstCaseLayerInformation::MaxElementsNumber(1),
+            WorstCaseLayerInformation::MaxElementsNumber(4),
+            WorstCaseLayerInformation::MaxElementsNumber(u32::MAX),
+            WorstCaseLayerInformation::NumberOfLevels(0),
+            WorstCaseLayerInformation::NumberOfLevels(1),
+            WorstCaseLayerInformation::NumberOfLevels(2),
+            WorstCaseLayerInformation::NumberOfLevels(3),
+            WorstCaseLayerInformation::NumberOfLevels(32),
+        ];
+        let fan_outs = [
+            BackwardReferencesFanOut {
+                rewrites: 0,
+                resolution_loads: 0,
+                propagations: 0,
+                registration_added_bytes: 0,
+            },
+            BackwardReferencesFanOut {
+                rewrites: 0,
+                resolution_loads: 0,
+                propagations: 0,
+                registration_added_bytes: 123,
+            },
+            BackwardReferencesFanOut {
+                rewrites: 1,
+                resolution_loads: 0,
+                propagations: 0,
+                registration_added_bytes: 0,
+            },
+            BackwardReferencesFanOut {
+                rewrites: 0,
+                resolution_loads: 1,
+                propagations: 0,
+                registration_added_bytes: 0,
+            },
+            BackwardReferencesFanOut {
+                rewrites: 0,
+                resolution_loads: 0,
+                propagations: 1,
+                registration_added_bytes: 0,
+            },
+            BackwardReferencesFanOut::worst_item_with_capacity(0),
+            BackwardReferencesFanOut::worst_item_with_capacity(4),
+            BackwardReferencesFanOut::worst_item(),
+            BackwardReferencesFanOut::worst_reference(512),
+        ];
+        let near_limit = OperationCost {
+            seek_count: u32::MAX - 10_000,
+            storage_cost: StorageCost {
+                added_bytes: u32::MAX - 100,
+                replaced_bytes: u32::MAX - 200_000_000,
+                removed_bytes: NoStorageRemoval,
+            },
+            storage_loaded_bytes: u64::MAX - 400_000_000,
+            hash_node_calls: u32::MAX - 3_000_000,
+            sinsemilla_hash_calls: 7,
+        };
+
+        for tree_type in tree_types {
+            for layer in &layers {
+                for fan_out in fan_outs {
+                    for start in [OperationCost::default(), near_limit.clone()] {
+                        let mut expected = start.clone();
+                        let mut actual = start;
+                        add_worst_case_backward_references_fan_out_loop(
+                            &mut expected,
+                            fan_out,
+                            tree_type,
+                            layer,
+                        )
+                        .expect("loop implementation should succeed");
+                        super::add_worst_case_backward_references_fan_out(
+                            &mut actual,
+                            fan_out,
+                            tree_type,
+                            layer,
+                        )
+                        .expect("scaled implementation should succeed");
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for tree_type={tree_type:?}, layer={layer:?}, \
+                             rewrites={}, resolution_loads={}, propagations={}",
+                            fan_out.rewrites, fan_out.resolution_loads, fan_out.propagations
+                        );
+                    }
+                }
             }
         }
     }
