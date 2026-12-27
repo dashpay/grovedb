@@ -705,7 +705,7 @@ pub(super) fn needs_its_writes_kept(what: &str) -> Result<(), BenchError> {
 }
 
 /// The names of the writer's counts, in the order [`counted`] gives them.
-const COUNTED: [&str; 48] = [
+const COUNTED: [&str; 51] = [
     "hits",
     "misses",
     "by_key",
@@ -754,10 +754,13 @@ const COUNTED: [&str; 48] = [
     "hosts_absent",
     "nodes_asked",
     "nodes_worked_out",
+    "hosts_brought",
+    "groups_without_rows",
+    "groups_without_hosts",
 ];
 
 /// What the writer that keeps nothing has counted so far.
-fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 48]> {
+fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 51]> {
     use std::sync::atomic::Ordering::Relaxed;
     let counts = db.engine().unkept_counts()?;
     let directory =
@@ -815,6 +818,9 @@ fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 48]> {
         counts.hosts_absent.load(Relaxed),
         counts.nodes_asked.load(Relaxed),
         counts.nodes_worked_out.load(Relaxed),
+        counts.hosts_brought.load(Relaxed),
+        counts.groups_without_rows.load(Relaxed),
+        counts.groups_without_hosts.load(Relaxed),
     ])
 }
 
@@ -822,7 +828,7 @@ fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 48]> {
 /// them when it was committed, in the order of the blocks: kept in memory
 /// and printed when the engine is dropped, so that a block prints
 /// nothing.
-static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 48])>> = std::sync::Mutex::new(Vec::new());
+static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 51])>> = std::sync::Mutex::new(Vec::new());
 
 fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
     if let Some(counts) = counted(db) {
@@ -962,7 +968,7 @@ impl Drop for LigninDbEngine {
         let blocks = BLOCKS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let row = |counts: &[u64; 48]| {
+        let row = |counts: &[u64; 51]| {
             let row: Vec<String> = counts.iter().map(u64::to_string).collect();
             row.join(" ")
         };
