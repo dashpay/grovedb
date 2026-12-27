@@ -263,7 +263,7 @@ impl ElementFetchFromStorageExtensions for Element {
         let element = cost_return_on_error!(
             &mut cost,
             Self::get(merk, key.as_ref(), allow_cache, grove_version)
-                .add_context(format!("path is {}", path_as_slices_hex_to_ascii(path)))
+                .add_context_with(|| format!("path is {}", path_as_slices_hex_to_ascii(path)))
         );
 
         let absolute_element = cost_return_on_error_into_no_add!(
@@ -297,7 +297,7 @@ impl ElementFetchFromStorageExtensions for Element {
         let maybe_element = cost_return_on_error!(
             &mut cost,
             Self::get_optional(merk, key.as_ref(), allow_cache, grove_version)
-                .add_context(format!("path is {}", path_as_slices_hex_to_ascii(path)))
+                .add_context_with(|| format!("path is {}", path_as_slices_hex_to_ascii(path)))
         );
 
         match maybe_element {
@@ -738,6 +738,39 @@ mod tests {
                 hash_node_calls: 0,
                 sinsemilla_hash_calls: 0,
             }
+        );
+    }
+
+    #[test]
+    fn test_get_with_absolute_refs_missing_key_preserves_path_context() {
+        let grove_version = GroveVersion::latest();
+        let storage = TempStorage::new();
+        let batch = StorageBatch::new();
+        let transaction = storage.start_transaction();
+        let ctx = storage
+            .get_transactional_storage_context(SubtreePath::empty(), Some(&batch), &transaction)
+            .unwrap();
+        let merk = Merk::open_base(
+            ctx,
+            TreeType::NormalTree,
+            Some(&Element::value_defined_cost_for_serialized_value),
+            grove_version,
+        )
+        .unwrap()
+        .unwrap();
+
+        let err = Element::get_with_absolute_refs(
+            &merk,
+            &[b"alpha", b"beta"],
+            b"missing",
+            true,
+            grove_version,
+        )
+        .value
+        .unwrap_err();
+        assert!(
+            err.to_string().ends_with(", path is alpha/beta"),
+            "unexpected error text: {err}"
         );
     }
 }

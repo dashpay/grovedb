@@ -125,7 +125,7 @@ where
             let stripped =
                 grovedb_element::Element::deserialize(stored, grove_version).and_then(|element| {
                     element
-                        .stripped_of_backward_references()
+                        .into_stripped_of_backward_references()
                         .serialize(grove_version)
                 });
             if let Ok(stripped) = stripped {

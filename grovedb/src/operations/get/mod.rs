@@ -151,7 +151,7 @@ impl GroveDb {
                 )
                 .add_cost(cost)
             }
-            other => Ok(other.stripped_of_backward_references()).wrap_with_cost(cost),
+            other => Ok(other.into_stripped_of_backward_references()).wrap_with_cost(cost),
         }
     }
 
@@ -407,7 +407,7 @@ impl GroveDb {
                     // the logical (stripped) form, matching what proofs carry
                     // and what forward references commit to. For every other
                     // element this is the stored element unchanged.
-                    return Ok(current_element.stripped_of_backward_references())
+                    return Ok(current_element.into_stripped_of_backward_references())
                         .wrap_with_cost(cost);
                 }
             }
@@ -532,7 +532,7 @@ impl GroveDb {
             tx.as_ref(),
             grove_version,
         )
-        .map_ok(|element| element.map(|e| e.stripped_of_backward_references()))
+        .map_ok(|element| element.map(Element::into_stripped_of_backward_references))
     }
 
     /// Get tree item without following references
@@ -563,14 +563,14 @@ impl GroveDb {
         };
         let get = |merk: &_| {
             Element::get(merk, key, allow_cache, grove_version)
-                .add_context(format!("path is {}", path))
+                .add_context_with(|| format!("path is {}", path))
                 .map_err(|e| e.into())
         };
         match opened {
             Some(slot) => QueryMerk::read(slot, transaction, open, get),
             None => open().flat_map_ok(|merk| get(&merk)),
         }
-        .map_ok(|element| element.stripped_of_backward_references())
+        .map_ok(Element::into_stripped_of_backward_references)
     }
 
     /// Get tree item without following references
@@ -660,7 +660,7 @@ impl GroveDb {
                 );
 
                 Element::get(&merk_to_get_from, parent_key, true, grove_version)
-                    .add_context(format!("path is {}", path))
+                    .add_context_with(|| format!("path is {}", path))
                     .map_err(|e| e.into())
             }
             .unwrap_add_cost(&mut cost);

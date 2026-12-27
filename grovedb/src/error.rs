@@ -221,12 +221,27 @@ impl Error {
 pub trait GroveDbErrorExt {
     /// Appends additional context to the error within this result.
     fn add_context(self, append: impl AsRef<str>) -> Self;
+
+    /// Appends lazily constructed context to the error within this result.
+    fn add_context_with<S: AsRef<str>>(self, f: impl FnOnce() -> S) -> Self
+    where
+        Self: Sized,
+    {
+        self.add_context(f())
+    }
 }
 
 impl<T> GroveDbErrorExt for CostResult<T, Error> {
     fn add_context(self, append: impl AsRef<str>) -> Self {
         self.map_err(|mut e| {
             e.add_context(append.as_ref());
+            e
+        })
+    }
+
+    fn add_context_with<S: AsRef<str>>(self, f: impl FnOnce() -> S) -> Self {
+        self.map_err(|mut e| {
+            e.add_context(f().as_ref());
             e
         })
     }

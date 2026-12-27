@@ -1045,6 +1045,112 @@ fn convert_if_reference_to_absolute_reference_preserves_sum_value() {
 }
 
 #[test]
+fn into_stripped_of_backward_references_matches_borrowed() {
+    use grovedb_element::{BackwardReference, BackwardReferences, BidirectionalReference};
+
+    let backref = BackwardReference {
+        inverted_reference: ReferencePathType::SiblingReference(b"ref1".to_vec()),
+        cascade_on_update: true,
+    };
+    let populated = BackwardReferences::from(vec![backref.clone()]);
+    let flags = Some(vec![4, 5]);
+    let cases = [
+        Element::Item(b"plain".to_vec(), flags.clone()),
+        Element::Tree(Some(b"r".to_vec()), flags.clone()),
+        Element::new_non_counted(Element::Item(b"nc".to_vec(), flags.clone())).unwrap(),
+        Element::ItemWithBackwardsReferences(b"v".to_vec(), populated.clone(), flags.clone()),
+        Element::SumItemWithBackwardsReferences(-9, populated.clone(), flags.clone()),
+        Element::ItemWithSumItemWithBackwardsReferences(
+            b"vs".to_vec(),
+            12,
+            populated,
+            flags.clone(),
+        ),
+        Element::BidirectionalReference(
+            BidirectionalReference {
+                forward_reference_path: ReferencePathType::SiblingReference(b"t".to_vec()),
+                cascade_on_update: true,
+                max_hop: Some(4),
+                backward_references: vec![backref],
+            },
+            flags,
+        ),
+    ];
+
+    for el in cases {
+        let expected = el.stripped_of_backward_references();
+        let actual = el.into_stripped_of_backward_references();
+        assert_eq!(actual, expected);
+        if let Some(refs) = actual.backward_references() {
+            assert!(refs.is_empty());
+        }
+    }
+}
+
+#[test]
+fn convert_if_reference_to_absolute_reference_preserves_bidi_fields_and_non_counted() {
+    use grovedb_element::{BackwardReference, BidirectionalReference};
+
+    let path = [b"root".as_ref(), b"branch".as_ref()];
+    let key = Some(b"leaf".as_ref());
+    let backref = BackwardReference {
+        inverted_reference: ReferencePathType::SiblingReference(b"k".to_vec()),
+        cascade_on_update: false,
+    };
+    let bidi = Element::BidirectionalReference(
+        BidirectionalReference {
+            forward_reference_path: ReferencePathType::SiblingReference(b"target".to_vec()),
+            cascade_on_update: true,
+            max_hop: Some(5),
+            backward_references: vec![backref.clone()],
+        },
+        Some(vec![9, 8]),
+    );
+    let converted = bidi
+        .convert_if_reference_to_absolute_reference(&path, key)
+        .unwrap();
+    assert_eq!(
+        converted,
+        Element::BidirectionalReference(
+            BidirectionalReference {
+                forward_reference_path: ReferencePathType::AbsolutePathReference(vec![
+                    b"root".to_vec(),
+                    b"branch".to_vec(),
+                    b"target".to_vec(),
+                ]),
+                cascade_on_update: true,
+                max_hop: Some(5),
+                backward_references: vec![backref],
+            },
+            Some(vec![9, 8]),
+        )
+    );
+
+    let nc_ref = Element::new_non_counted(Element::new_reference_with_max_hops_and_flags(
+        ReferencePathType::SiblingReference(b"sib".to_vec()),
+        Some(2),
+        Some(vec![3]),
+    ))
+    .unwrap();
+    let nc_converted = nc_ref
+        .convert_if_reference_to_absolute_reference(&path, key)
+        .unwrap();
+    assert_eq!(
+        nc_converted,
+        Element::new_non_counted(Element::new_reference_with_max_hops_and_flags(
+            ReferencePathType::AbsolutePathReference(vec![
+                b"root".to_vec(),
+                b"branch".to_vec(),
+                b"sib".to_vec(),
+            ]),
+            Some(2),
+            Some(vec![3]),
+        ))
+        .unwrap()
+    );
+}
+
+#[test]
 fn flag_accessors_handle_reference_with_sum_item() {
     let mut element = Element::new_reference_with_sum_item_with_flags(
         ReferencePathType::AbsolutePathReference(vec![b"k".to_vec()]),

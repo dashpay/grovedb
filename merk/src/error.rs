@@ -214,12 +214,27 @@ impl From<grovedb_query::error::Error> for Error {
 pub trait MerkErrorExt {
     /// Appends additional context to the error message.
     fn add_context(self, append: impl AsRef<str>) -> Self;
+
+    /// Appends lazily constructed context to the error message.
+    fn add_context_with<S: AsRef<str>>(self, f: impl FnOnce() -> S) -> Self
+    where
+        Self: Sized,
+    {
+        self.add_context(f())
+    }
 }
 
 impl<T> MerkErrorExt for CostResult<T, Error> {
     fn add_context(self, append: impl AsRef<str>) -> Self {
         self.map_err(|mut e| {
             e.add_context(append.as_ref());
+            e
+        })
+    }
+
+    fn add_context_with<S: AsRef<str>>(self, f: impl FnOnce() -> S) -> Self {
+        self.map_err(|mut e| {
+            e.add_context(f().as_ref());
             e
         })
     }
@@ -261,6 +276,30 @@ mod tests {
             Error::CorruptedData(s) => assert_eq!(s, "data, decode"),
             _ => panic!("expected corrupted data"),
         }
+    }
+
+    #[test]
+    fn test_cost_result_add_context_with_is_lazy_on_ok_and_matches_on_err() {
+        let ok_res: CostResult<u32, Error> = Ok(7).wrap_with_cost(Default::default());
+        let ok_val = ok_res
+            .add_context_with(|| -> String {
+                panic!("add_context_with closure must not run on Ok");
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_val, 7);
+
+        let err_eager: CostResult<(), Error> =
+            Err(Error::PathKeyNotFound("missing".to_string())).wrap_with_cost(Default::default());
+        let err_lazy: CostResult<(), Error> =
+            Err(Error::PathKeyNotFound("missing".to_string())).wrap_with_cost(Default::default());
+        let eager = err_eager.add_context("path is a/b");
+        let lazy = err_lazy.add_context_with(|| "path is a/b".to_string());
+        assert_eq!(eager.cost, lazy.cost);
+        assert_eq!(
+            eager.value.unwrap_err().to_string(),
+            lazy.value.unwrap_err().to_string()
+        );
     }
 
     #[test]

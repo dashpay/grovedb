@@ -640,7 +640,9 @@ impl ElementAggregateSumQueryExtensions for Element {
                 let element_res = subtree_res
                     .flat_map_ok(|subtree| {
                         Element::get(&subtree, key, query_options.allow_cache, grove_version)
-                            .add_context(format!("path is {}", path_as_slices_hex_to_ascii(path)))
+                            .add_context_with(|| {
+                                format!("path is {}", path_as_slices_hex_to_ascii(path))
+                            })
                             .map_err(|e| e.into())
                     })
                     .unwrap_add_cost(&mut cost);

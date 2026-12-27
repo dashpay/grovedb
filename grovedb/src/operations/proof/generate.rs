@@ -4169,7 +4169,7 @@ impl GroveDb {
         let serialized_referenced_elem = cost_return_on_error_into!(
             &mut cost,
             referenced_elem
-                .stripped_of_backward_references()
+                .into_stripped_of_backward_references()
                 .serialize(grove_version)
                 .wrap_with_cost(OperationCost::default())
         );
@@ -4257,7 +4257,7 @@ impl GroveDb {
             .wrap_with_cost(cost);
         }
         let serialized_referenced_elem = match referenced_elem
-            .stripped_of_backward_references()
+            .into_stripped_of_backward_references()
             .serialize(grove_version)
         {
             Ok(bytes) => bytes,

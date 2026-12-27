@@ -510,7 +510,7 @@ impl ElementQueryExtensions for Element {
         // Public results never carry referrer lists — they are internal
         // bookkeeping (raw queries return backward-references elements
         // unresolved, but still stripped).
-        let element = element.stripped_of_backward_references();
+        let element = element.into_stripped_of_backward_references();
 
         if budget.offset.unwrap_or(0) == 0 {
             match result_type {
@@ -586,7 +586,9 @@ fn query_item_internal<'a>(
                 || compat::merk_optional_tx(storage, subtree_path.clone(), tx, None, grove_version),
                 |subtree| {
                     Element::get(subtree, key, query_options.allow_cache, grove_version)
-                        .add_context(format!("path is {}", path_as_slices_hex_to_ascii(path)))
+                        .add_context_with(|| {
+                            format!("path is {}", path_as_slices_hex_to_ascii(path))
+                        })
                         .map_err(|e| e.into())
                 },
             )

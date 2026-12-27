@@ -1207,60 +1207,48 @@ impl Element {
         // to follow non-absolute references, we need the path they are stored at
         // this information is lost during the aggregation phase.
         Ok(match self {
-            Element::Reference(ref reference_path_type, max_hop, ref flags) => {
-                match reference_path_type {
-                    ReferencePathType::AbsolutePathReference(..) => self,
-                    _ => {
-                        // Element is a reference and is not absolute.
-                        // build the stored path for this reference
-                        let absolute_path =
-                            path_from_reference_path_type(reference_path_type.clone(), path, key)?;
-                        // return an absolute reference that contains this info
-                        Element::Reference(
-                            ReferencePathType::AbsolutePathReference(absolute_path),
-                            max_hop,
-                            flags.clone(),
-                        )
-                    }
+            Element::Reference(reference_path_type, max_hop, flags) => match reference_path_type {
+                ReferencePathType::AbsolutePathReference(..) => {
+                    Element::Reference(reference_path_type, max_hop, flags)
                 }
-            }
-            Element::ReferenceWithSumItem(
-                ref reference_path_type,
-                max_hop,
-                sum_value,
-                ref flags,
-            ) => {
+                other => {
+                    let absolute_path = path_from_reference_path_type(other, path, key)?;
+                    Element::Reference(
+                        ReferencePathType::AbsolutePathReference(absolute_path),
+                        max_hop,
+                        flags,
+                    )
+                }
+            },
+            Element::ReferenceWithSumItem(reference_path_type, max_hop, sum_value, flags) => {
                 match reference_path_type {
-                    ReferencePathType::AbsolutePathReference(..) => self,
-                    _ => {
-                        // Mirror the Reference arm: rebuild as absolute,
-                        // preserving the sum value.
-                        let absolute_path =
-                            path_from_reference_path_type(reference_path_type.clone(), path, key)?;
+                    ReferencePathType::AbsolutePathReference(..) => Element::ReferenceWithSumItem(
+                        reference_path_type,
+                        max_hop,
+                        sum_value,
+                        flags,
+                    ),
+                    other => {
+                        let absolute_path = path_from_reference_path_type(other, path, key)?;
                         Element::ReferenceWithSumItem(
                             ReferencePathType::AbsolutePathReference(absolute_path),
                             max_hop,
                             sum_value,
-                            flags.clone(),
+                            flags,
                         )
                     }
                 }
             }
-            Element::BidirectionalReference(ref reference, ref flags) => {
+            Element::BidirectionalReference(mut reference, flags) => {
                 match reference.forward_reference_path {
-                    ReferencePathType::AbsolutePathReference(..) => self,
-                    _ => {
-                        // Mirror the Reference arm: rebuild the forward path
-                        // as absolute, preserving every other field.
-                        let absolute_path = path_from_reference_path_type(
-                            reference.forward_reference_path.clone(),
-                            path,
-                            key,
-                        )?;
-                        let mut reference = reference.clone();
+                    ReferencePathType::AbsolutePathReference(..) => {
+                        Element::BidirectionalReference(reference, flags)
+                    }
+                    other => {
+                        let absolute_path = path_from_reference_path_type(other, path, key)?;
                         reference.forward_reference_path =
                             ReferencePathType::AbsolutePathReference(absolute_path);
-                        Element::BidirectionalReference(reference, flags.clone())
+                        Element::BidirectionalReference(reference, flags)
                     }
                 }
             }
@@ -2730,6 +2718,15 @@ impl Element {
             refs.clear();
         }
         stripped
+    }
+
+    /// Consuming version of [`Self::stripped_of_backward_references`]: avoids
+    /// cloning when the caller already owns the element.
+    pub fn into_stripped_of_backward_references(mut self) -> Element {
+        if let Some(refs) = self.backward_references_mut() {
+            refs.clear();
+        }
+        self
     }
 
     /// Enforce the backward-references budgets: an item declares a

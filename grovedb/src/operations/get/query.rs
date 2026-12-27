@@ -350,7 +350,7 @@ where {
             | Element::ProvableCountProvableBigSumTree(..) => {
                 // Public results carry the logical (stripped) form; the
                 // referrer list is internal bookkeeping.
-                Ok(element.stripped_of_backward_references())
+                Ok(element.into_stripped_of_backward_references())
             }
             Element::BidirectionalReference(..) => {
                 unreachable!("normalized to Element::Reference above")
