@@ -198,6 +198,54 @@ fn a_merk_that_is_emptied_after_the_batch_that_writes_its_empty_element_is_marke
     );
 }
 
+/// The check of the hosts at a commit and the rule of the unsaid mark
+/// pass over a Merk only where the element of its host has not the
+/// place. Here the element has it: the session is told the places, and
+/// the node `h` is a tree. A batch that is the first to mark the Merk
+/// puts no host, so the mark is unsaid and the commit is refused until
+/// a put of the host says it. With the condition taken out both pass
+/// over the Merk, and the commit is taken with the mark in no record.
+#[test]
+fn a_mark_under_an_element_that_has_the_place_is_not_passed_over() {
+    let through = |fault: Option<Fault>| {
+        let session = Session::over(2).unwrap().with_places(places);
+        let pages = pages();
+        let txn = session.begin();
+        apply(
+            &txn,
+            &pages,
+            Some((&[2; 32], None, &[Z])),
+            Some(FILLS),
+            true,
+        );
+        plant(fault);
+        apply(&txn, &pages, None, Some(EMPTIES), false);
+        let unsaid = txn.commit();
+        // The put of the host that says the mark.
+        let said = unsaid.is_err().then(|| {
+            apply(&txn, &pages, Some((&[4; 32], None, &[Z])), None, true);
+            (named(&txn), txn.commit())
+        });
+        plant(None);
+        (unsaid, said)
+    };
+    let (unsaid, said) = through(None);
+    assert!(matches!(unsaid, Err(WriterError::NotYet(_))), "{unsaid:?}");
+    let Some((named, committed)) = said else {
+        panic!("the commit was refused");
+    };
+    assert_eq!(named, Some((HostedRoot::Empty, true)));
+    assert!(
+        matches!(committed, Ok(Committed::Published(_))),
+        "{committed:?}"
+    );
+    let (unsaid, _) = through(Some(Fault::PlaceUnasked));
+    assert!(
+        matches!(unsaid, Ok(Committed::Published(_))),
+        "with the condition taken out the commit is taken: {unsaid:?}"
+    );
+}
+
 /// How many Merks an element of these tests hosts by its kind: an item
 /// none, anything else one.
 fn places(value: &[u8]) -> usize {

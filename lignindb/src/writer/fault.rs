@@ -108,6 +108,10 @@ pub(super) enum Fault {
     /// A put that says what its node hosts and leaves out a Merk which
     /// hangs under the node does not name that Merk.
     LeftOutUnnamed,
+    /// The check of the hosts at a commit and the rule of the unsaid
+    /// mark pass over every Merk, as they pass over one at a place that
+    /// the element of its host has not.
+    PlaceUnasked,
     /// A change set of a batch whose stamp stands is applied as its
     /// handle read whatever the subtrees of the batch did under its
     /// prefix: into a Merk that the batch made again, cleared or

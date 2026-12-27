@@ -6308,6 +6308,9 @@ impl<'s> Txn<'s> {
         session: &Session,
         host: &HostName,
     ) -> Result<bool, WriterError> {
+        if planted(Fault::PlaceUnasked) {
+            return Ok(false);
+        }
         let identity = match state.newest(Unit::data(host.subtree), &host.key) {
             Some(Held::Node { identity, .. }) => identity,
             Some(Held::Removed) => return Ok(true),
