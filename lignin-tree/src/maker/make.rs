@@ -482,6 +482,10 @@ struct Pg {
     relaid: bool,
     /// It is among the pages that lost a record to the relayout.
     listed: bool,
+    /// One more than the bytes that its records take with its
+    /// directory, as they were last summed, or zero: no record came into
+    /// the page, left it or was stated since.
+    summed: Cell<u32>,
 }
 
 /// What a layout counted.
@@ -1040,6 +1044,24 @@ impl Layout {
     /// record of the page keeps.
     fn used(&self, page: usize) -> usize {
         let held = &self.pages[page];
+        // What a record takes in its page depends on the record and on
+        // which of the records it names lie in the page: on nothing
+        // that changes while the page holds the same records and none
+        // of them is stated ([`Self::put`], [`Self::take`],
+        // [`Self::touch`]).
+        let summed = held.summed.get() as usize;
+        if summed != 0 && !cfg!(debug_assertions) {
+            return summed - 1;
+        }
+        let used = self.sum(page);
+        debug_assert!(summed == 0 || summed - 1 == used, "page {page}");
+        held.summed.set(used as u32 + 1);
+        used
+    }
+
+    /// Sums [`Self::used`].
+    fn sum(&self, page: usize) -> usize {
+        let held = &self.pages[page];
         let records: usize = held.recs.iter().map(|&index| self.size(index)).sum();
         let kept = (held.recs.iter())
             .filter_map(|&index| self.recs[index].slot)
@@ -1065,6 +1087,7 @@ impl Layout {
         self.recs[index].slot = None;
         self.pages[page].recs.push(index);
         self.pages[page].dirty = true;
+        self.pages[page].summed.set(0);
         self.suspect.insert(page);
     }
 
@@ -1076,6 +1099,7 @@ impl Layout {
         let held = &mut self.pages[page];
         held.recs.retain(|&other| other != index);
         held.dirty = true;
+        held.summed.set(0);
         self.sparse.insert(page);
     }
 
@@ -1083,6 +1107,7 @@ impl Layout {
     fn touch(&mut self, index: usize) {
         let page = self.recs[index].page;
         self.pages[page].dirty = true;
+        self.pages[page].summed.set(0);
         self.suspect.insert(page);
     }
 
@@ -1923,6 +1948,7 @@ impl Layout {
                 });
                 self.fresh.insert(identity, index);
                 self.pages[page].recs.push(index);
+                self.pages[page].summed.set(0);
                 (index, at)
             }
         };
