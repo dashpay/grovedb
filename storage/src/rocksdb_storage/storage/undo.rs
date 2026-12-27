@@ -257,9 +257,11 @@ impl Tx<'_> {
     ///
     /// Each scope retains one before-image per distinct (column family, key)
     /// plus up to 256 default-family reads of at most 2,048 key and value
-    /// bytes each. From the first scope on, the transaction also retains up to
-    /// 16 MiB, bookkeeping included, of its own latest default-family writes
-    /// to serve reads of them, until it ends.
+    /// bytes each. From the first scope on, the transaction also retains about
+    /// 16 MiB, estimated bookkeeping included, of its own latest
+    /// default-family writes to serve reads of them, until it ends. A table
+    /// grown for many tiny entries keeps its capacity when they are dropped,
+    /// so it can hold up to about 13 MB more until then.
     /// Only writes applied to this transaction participate.
     /// Capture and replay do not contribute to logical operation costs.
     pub fn begin_undo_scope(&self) -> Result<(), Error> {
