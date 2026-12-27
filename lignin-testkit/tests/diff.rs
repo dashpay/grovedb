@@ -1772,6 +1772,154 @@ const REFUSED_ON_ROCKSDB: &str =
 const REFUSED_ON_LIGNINDB: &str =
     "cost seeks=5 loaded=612 added=0 replaced=0 removed=- hashes=4 sinsemilla=0";
 
+/// A batch of plain deletes that deletes one of two elements of a tree
+/// and the tree itself is refused by GroveDB while it applies, on every
+/// grove version and both engines, with nothing written: the tree that
+/// it deletes still has a root to hand up. On grove versions 4
+/// and 5 the batch has looked at every operation before: where it also
+/// removes a tree that was made again over a record a plain delete
+/// left, both engines looked through that tree, RocksDB read the record
+/// and was charged for it, and the refusal differs in the cost alone.
+/// The step is counted with the costs of such batches and passed over,
+/// with the removal of that tree listed last or listed first. A batch
+/// that removes two such trees, one listed before the refused pair and
+/// one after it, looked through both: RocksDB is charged for the kept
+/// record of each, twice the seeks and the bytes that one costs it.
+/// Without such a tree in the batch both engines refuse alike, and on
+/// grove versions 1 to 3, which look through nothing, all four batches
+/// are refused alike.
+#[test]
+fn the_cost_of_a_batch_refused_while_it_applies_over_a_kept_record_is_passed_over() {
+    use lignin_testkit::{
+        diff::Case,
+        workload::{BatchOp, Op, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let delete = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
+        path: path(at),
+        key: key.to_vec(),
+    };
+    let tree = grovedb::Element::empty_tree;
+    let item = || grovedb::Element::new_item(vec![7; 8]);
+    const LISTED_LAST: usize = 14;
+    const LISTED_FIRST: usize = 15;
+    const BOTH_TREES: usize = 16;
+    const NO_SUCH_TREE: usize = 17;
+    let mut ops = vec![Op::Write(Write::Insert {
+        path: Vec::new(),
+        key: b"p".to_vec(),
+        element: tree(),
+    })];
+    // Each of the trees `t` and `u` is made with an empty sum tree under
+    // `01`, removed by a plain delete, made again, and holds an item
+    // under `02`.
+    for key in [b"t", b"u"] {
+        ops.extend([
+            put(&[b"p"], key, tree()),
+            put(&[b"p", key], &[1], grovedb::Element::empty_sum_tree()),
+            Op::Batch(vec![delete(&[b"p"], key)]),
+            put(&[b"p"], key, tree()),
+            put(&[b"p", key], &[2], item()),
+        ]);
+    }
+    ops.extend([
+        // The tree `k` holds two items, of which the batches delete one.
+        put(&[b"p"], b"k", tree()),
+        put(&[b"p", b"k"], b"y", item()),
+        put(&[b"p", b"k"], b"z", item()),
+        Op::Batch(vec![
+            delete(&[b"p", b"k"], b"z"),
+            delete(&[b"p"], b"k"),
+            delete(&[b"p"], b"t"),
+        ]),
+        Op::Batch(vec![
+            delete(&[b"p"], b"t"),
+            delete(&[b"p", b"k"], b"z"),
+            delete(&[b"p"], b"k"),
+        ]),
+        Op::Batch(vec![
+            delete(&[b"p"], b"t"),
+            delete(&[b"p", b"k"], b"z"),
+            delete(&[b"p"], b"k"),
+            delete(&[b"p"], b"u"),
+        ]),
+        Op::Batch(vec![delete(&[b"p", b"k"], b"z"), delete(&[b"p"], b"k")]),
+        Op::Commit,
+    ]);
+    assert!(matches!(&ops[LISTED_LAST], Op::Batch(batch) if batch.len() == 3));
+    assert!(matches!(&ops[BOTH_TREES], Op::Batch(batch) if batch.len() == 4));
+    assert!(matches!(&ops[NO_SUCH_TREE], Op::Batch(batch) if batch.len() == 2));
+    const WORDS: &str = "modification of tree when it will be deleted";
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let case = Case::of(47, grove_version, ops.clone());
+        let run = ran(&case);
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(&case, "RocksDB", "LigninDB");
+            panic!("grove version {number}:\n{}", report.join("\n"));
+        }
+        assert_eq!(run.ended_at, None, "grove version {number}");
+        assert_eq!(run.tally.steps as usize, case.ops.len(), "{number}");
+        let families = run.tally.families;
+        if number < 4 {
+            let all = [LISTED_LAST, LISTED_FIRST, BOTH_TREES, NO_SUCH_TREE];
+            assert_eq!(run.failed_steps, all, "{number}");
+            assert!(run.passed_costs.is_empty(), "grove version {number}");
+            assert_eq!(families.answers[8], 0, "grove version {number}");
+            continue;
+        }
+        assert_eq!(run.failed_steps, [NO_SUCH_TREE], "grove version {number}");
+        let steps: Vec<usize> = run.passed_costs.iter().map(|cost| cost.step).collect();
+        let passed = [LISTED_LAST, LISTED_FIRST, BOTH_TREES];
+        assert_eq!(steps, passed, "grove version {number}");
+        let failed = |lines: &[String]| {
+            let mut failed = lines.iter().filter(|line| line.starts_with("failed "));
+            failed.next().cloned()
+        };
+        let in_the_words = |lines: &[String]| lines.iter().any(|line| line.contains(WORDS));
+        for cost in &run.passed_costs {
+            assert_eq!(cost.parts, [Part::Cost], "grove version {number}");
+            assert!(failed(&cost.reference).is_some(), "{cost:?}");
+            assert_eq!(failed(&cost.reference), failed(&cost.candidate), "{cost:?}");
+            assert!(in_the_words(&cost.reference), "{cost:?}");
+            assert!(in_the_words(&cost.candidate), "{cost:?}");
+        }
+        let (last, first) = (&run.passed_costs[0], &run.passed_costs[1]);
+        let (reference, candidate) = (cost_of(&last.reference), cost_of(&last.candidate));
+        println!("refused while it applies on grove version {number}: {reference} | {candidate}");
+        assert_ne!(reference, candidate, "grove version {number}");
+        assert_eq!(cost_of(&first.reference), reference, "{number}");
+        assert_eq!(cost_of(&first.candidate), candidate, "{number}");
+        // With two such trees RocksDB is charged for the kept record of
+        // each: twice the seeks and the bytes loaded that one costs it
+        // above LigninDB.
+        let both = &run.passed_costs[2];
+        let (two, its) = (cost_of(&both.reference), cost_of(&both.candidate));
+        println!("refused over two such trees on grove version {number}: {two} | {its}");
+        let above = |apart: &[(String, i128)], field: &str| {
+            let of_the_field = apart.iter().find(|(name, _)| name == field);
+            of_the_field.map(|(_, above)| *above)
+        };
+        let (one_tree, two_trees) = (fields_apart(reference, candidate), fields_apart(two, its));
+        for field in ["seeks", "loaded"] {
+            let one = above(&one_tree, field).expect("the field differs");
+            assert!(one < 0, "grove version {number}: {field} {one}");
+            assert_eq!(above(&two_trees, field), Some(2 * one), "{number}: {field}");
+        }
+        assert_eq!(families.answers[8], 1, "grove version {number}");
+    }
+}
+
 /// A batch that writes below a tree that a plain delete removed and
 /// also into a tree that was never made, which both engines refuse:
 /// LigninDB at the subtree under the record that the delete left, which

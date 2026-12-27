@@ -1732,6 +1732,12 @@ impl Known {
     /// records. A batch that is refused at an operation before every
     /// such delete, or by the engines at different operations, has not
     /// looked on both.
+    ///
+    /// Or both engines said GroveDB's words for a batch that modifies a
+    /// tree which it deletes ([`MODIFIES_A_TREE_IT_DELETES`]): that
+    /// refusal comes while the batch applies, after its look at every
+    /// operation, so such a batch looked through every tree of `kept`,
+    /// wherever it lists their deletes.
     pub fn refused_after_the_look(
         &self,
         op: &Op,
@@ -1743,6 +1749,13 @@ impl Known {
             && (op.batch_ops()).all(|batch_op| matches!(batch_op, BatchOp::Delete { .. }));
         if !deletes_alone || self.backward_references || kept.trees.is_empty() {
             return None;
+        }
+        let while_it_applied = |said: &[String]| {
+            let those = |remark: &String| remark.contains(MODIFIES_A_TREE_IT_DELETES);
+            said.iter().any(those)
+        };
+        if while_it_applied(reference_said) && while_it_applied(candidate_said) {
+            return Some(kept.of(|_| true));
         }
         let refused_at = op.batch_ops().position(|batch_op| {
             let subtree = batch_op.path();
@@ -3271,6 +3284,11 @@ fn rows_in(value: &Value) -> Option<usize> {
         Value::Nothing | Value::Element(_) => None,
     }
 }
+
+/// GroveDB's words for a batch that modifies a tree which one of its
+/// operations deletes (`grovedb/src/batch/batch_structure.rs`). A batch
+/// is refused so while it applies.
+const MODIFIES_A_TREE_IT_DELETES: &str = "modification of tree when it will be deleted";
 
 /// Whether `cost` is no more than `most` in the seeks, the bytes loaded
 /// and the hash calls.
@@ -5347,6 +5365,21 @@ mod tests {
         // with a put in the batch; and a batch of another kind.
         let before = Op::Batch(vec![delete(&[b"p", b"never"], &[1]), delete(&[b"p"], b"t")]);
         assert_eq!(looked(&before, &kept, &never, &never), None);
+        // Refused while it applied, for a tree that it modifies and
+        // deletes: both refusals in GroveDB's words for that, wherever
+        // the removal is listed. One refusal in those words is none.
+        let applying = vec![format!(
+            "failed: invalid batch operation error: {MODIFIES_A_TREE_IT_DELETES}"
+        )];
+        let both = |op: &Op| looked(op, &kept, &applying, &applying);
+        assert_eq!(both(&after), Some(kept.clone()));
+        assert_eq!(both(&before), Some(kept.clone()));
+        assert_eq!(looked(&after, &kept, &applying, &never), None);
+        assert_eq!(looked(&before, &kept, &never, &applying), None);
+        assert_eq!(
+            looked(&after, &KeptBelow::default(), &applying, &applying),
+            None
+        );
         let two = KeptBelow {
             trees: vec![path(&[b"p", b"t"]), path(&[b"p", b"u"])],
             path_hashes: 0,
