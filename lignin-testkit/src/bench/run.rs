@@ -2820,6 +2820,7 @@ mod tests {
         dir: tempfile::TempDir,
         commits: std::cell::Cell<u64>,
         spun: std::cell::Cell<u64>,
+        begun: std::cell::Cell<Option<u64>>,
         ended: std::cell::Cell<Option<CpuClocks>>,
     }
 
@@ -2850,6 +2851,7 @@ mod tests {
                 dir: tempfile::tempdir().expect("a directory"),
                 commits: Default::default(),
                 spun: Default::default(),
+                begun: Default::default(),
                 ended: Default::default(),
             })
         }
@@ -2859,6 +2861,11 @@ mod tests {
         }
 
         fn begin_block(&self) -> SpinningBlock<'_> {
+            // The calling thread's clock at the first block, which a phase
+            // begins behind its own first reading.
+            if self.begun.get().is_none() {
+                self.begun.set(Some(CpuClocks::now().thread));
+            }
             SpinningBlock(self)
         }
 
@@ -2950,9 +2957,21 @@ mod tests {
             "{} ns counted of the {spun} ns the engine's threads ran",
             run.other_threads_cpu_ns
         );
-        // And nothing they ran after the wait saw the work end.
+        // And nothing they ran after the wait saw the work end is in the
+        // count: it is no more than a bound that ends at that reading. Two
+        // counts are ordered only up to this thread's runs inside their
+        // readings ([`CpuClocks::now`]), so the bound is not the count since
+        // the reading before the phase. It takes the process's clock from
+        // that reading, which is before the phase's own first one, and this
+        // thread's clock from the first block, which is behind it: each
+        // clock then stands on the side that makes the bound the larger,
+        // whatever this thread runs inside a reading.
         let ended = engine.ended.get().expect("a wait");
-        assert!(run.other_threads_cpu_ns <= ended.others_since(&before));
+        let outside = CpuClocks {
+            process: before.process,
+            thread: engine.begun.get().expect("a block"),
+        };
+        assert!(run.other_threads_cpu_ns <= ended.others_since(&outside));
         // The second and the third block had a time each, 40 ms apart.
         assert_eq!(run.totals.blocks, 3);
         assert!(began.elapsed() >= Duration::from_millis(80) && run.late <= 2);
