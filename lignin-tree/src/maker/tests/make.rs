@@ -2079,6 +2079,83 @@ impl Bench {
 }
 
 #[test]
+fn the_hash_of_a_value_that_an_entry_states_of_a_record_that_keeps_none_makes_the_record_longer() {
+    // A node with a short value and no Merk under it keeps no hash of
+    // its value. An entry that states hashes alone and such a hash: the
+    // record is as it was but for the hash, which it keeps from then on,
+    // and its page holds the 32 bytes more.
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        for at in [5u8, 3, 7] {
+            model.put(MerkAt::Base, &[at], vec![at; 20]);
+        }
+    });
+    let before = bench.model.clone();
+    let (leaf, _) = before.seek(MerkAt::Base, &[3]);
+    let leaf = leaf.expect("the node");
+    let place = before.places[&leaf];
+    let read = |store: &MemStore, place: NodePlace| {
+        let page = SpinePage::from_opened(store.page(place.page()).unwrap()).unwrap();
+        assert_eq!(page.check(), Ok(()));
+        let record = page.record(place.slot()).unwrap().expect("the record");
+        let node = record.node().unwrap();
+        let value = match node.value {
+            Value::Inline(value) => value.to_vec(),
+            Value::Outside { .. } => panic!("the value lies in its record"),
+        };
+        (record.bytes().len(), node.value_hash.copied(), value)
+    };
+    let (len, kept, value) = read(&bench.store, place);
+    assert_eq!((kept, value), (None, vec![3; 20]));
+    bench.model.put(MerkAt::Base, &[3], vec![9; 20]);
+    let mut group = OwnedGroup::between(&before, &bench.model, 2, &mut bench.rng);
+    match group.entries.get_mut(&leaf) {
+        Some((_, change)) => {
+            *change = OwnedChange::Hashes {
+                left: None,
+                right: None,
+                value_hash: Some(spread(1)),
+            }
+        }
+        None => panic!("the node has an entry"),
+    }
+    let (_, moved, ..) = write_back(&mut bench.store, &group).unwrap();
+    let now = (moved.iter())
+        .find(|(identity, _)| *identity == id(leaf))
+        .map_or(place, |&(_, place)| place);
+    assert_eq!(
+        read(&bench.store, now),
+        (len + 32, Some(spread(1)), vec![3; 20])
+    );
+    // The same of a record that keeps a hash: the hash is another, and
+    // the record is as long as it was.
+    let mut again = group.clone();
+    again.covers = 3;
+    match again.entries.get_mut(&leaf) {
+        Some((at, change)) => {
+            *at = Some(now);
+            *change = OwnedChange::Hashes {
+                left: None,
+                right: None,
+                value_hash: Some(spread(2)),
+            }
+        }
+        None => panic!("the node has an entry"),
+    }
+    for (node, (at, _)) in again.entries.iter_mut() {
+        if let Some(&(_, place)) = moved.iter().find(|(identity, _)| *identity == id(*node)) {
+            *at = Some(place);
+        }
+    }
+    let (_, moved_again, ..) = write_back(&mut bench.store, &again).unwrap();
+    assert!(moved_again.is_empty(), "{moved_again:?}");
+    assert_eq!(
+        read(&bench.store, now),
+        (len + 32, Some(spread(2)), vec![3; 20])
+    );
+}
+
+#[test]
 fn half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own() {
     // An entry is its value and 18 bytes with a key of 8: two values of
     // 1,001 bytes are a byte under half a page.

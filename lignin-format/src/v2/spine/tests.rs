@@ -368,69 +368,136 @@ fn what_was_read_writes_back_to_the_same_bytes() {
 }
 
 #[test]
-fn a_record_that_was_read_goes_into_another_image_of_its_page_by_its_bytes() {
+fn the_records_of_a_page_go_into_another_image_of_it_in_runs_by_their_bytes() {
     let mut rng = SplitMix64::new(0xC0B1);
-    let mut copied = 0;
+    let (mut copied, mut runs, mut gaps) = (0, 0, 0);
     for round in 0..300 {
         let own = number(1 + below(&mut rng, 1000) as u32);
         let (_, mut nodes) = any_page(&mut rng, own);
         let here = place(2, 1 + round);
         let image = settle(own, &mut nodes).finish(here).expect("a page");
         let page = SpinePage::open(&image, own, here).expect("the page");
-        // Every record by its bytes, and every second one: the image is
-        // the one that the nodes gave, wherever it will lie.
-        for every in [1, 2] {
+        let held: Vec<(Slot, Node<'_>)> = page.nodes().map(|node| node.expect("a node")).collect();
+        // The records in runs of any length, by their bytes or each as
+        // its node: the image is the one that the nodes gave, wherever
+        // it will lie.
+        for _ in 0..3 {
             let there = place(3, 7 + round);
             let mut again = SpineBuilder::new(own);
             let mut given = SpineBuilder::new(own);
-            for (at, entry) in page.nodes().enumerate() {
-                let (slot, node) = entry.expect("a node");
-                let record = page.record(slot).expect("a slot").expect("a record");
-                assert_eq!(record.bytes().len(), node.encoded_len(own).unwrap());
-                match at % every {
-                    0 => again.push_record(slot, &record).expect("it fitted before"),
-                    _ => again.push(slot, &node).expect("it fitted before"),
+            let mut at = 0;
+            while at < held.len() {
+                let end = (at + below(&mut rng, 9) as usize).min(held.len() - 1);
+                let (first, last) = (held[at].0, held[end].0);
+                if one_in(&mut rng, 4) {
+                    for (slot, node) in &held[at..=end] {
+                        again.push(*slot, node).expect("it fitted before");
+                    }
+                } else {
+                    again
+                        .push_records(&page, first, last)
+                        .expect("they fitted before");
+                    copied += end + 1 - at;
+                    runs += 1;
+                    gaps += usize::from(last.index() - first.index() > end - at);
                 }
-                given.push(slot, &node).expect("it fitted before");
-                copied += 1;
+                for (slot, node) in &held[at..=end] {
+                    given.push(*slot, node).expect("it fitted before");
+                }
+                assert_eq!((again.slots(), again.used()), (given.slots(), given.used()));
+                at = end + 1;
             }
-            assert_eq!(again.used(), given.used());
             assert_eq!(again.finish(there), given.finish(there));
         }
-        // A record of a page with another number is no record of this one.
+        // An image of a page with another number holds no record of this
+        // one.
+        let (first, last) = (held[0].0, held[held.len() - 1].0);
         let other = number(own.get() + 1);
-        let (slot, _) = page.nodes().next().expect("a record").expect("a node");
-        let record = page.record(slot).expect("a slot").expect("a record");
         let mut builder = SpineBuilder::new(other);
         assert_eq!(
-            builder.push_record(slot, &record),
+            builder.push_records(&page, first, last),
             Err(Error::WrongNumber {
                 found: own.get(),
                 expected: other.get()
             })
         );
         assert_eq!((builder.slots(), builder.used()), (0, 0));
-        // A slot is given once, above those given before.
+        // A slot is given once, above those given before, and the last
+        // of a run is not below its first.
         let mut builder = SpineBuilder::new(own);
-        builder
-            .push_record(slot, &record)
-            .expect("the first record");
-        let before = (builder.slots(), builder.used());
-        assert!(matches!(
-            builder.push_record(slot, &record),
-            Err(Error::Record {
-                fault: Fault::Order,
-                ..
-            })
-        ));
-        assert_eq!((builder.slots(), builder.used()), before);
+        builder.push_records(&page, first, first).expect("a record");
+        let before = builder.clone();
+        for (from, to) in [(first, first), (first, last), (last, first)] {
+            assert!(matches!(
+                builder.push_records(&page, from, to),
+                Err(Error::Record {
+                    fault: Fault::Order,
+                    ..
+                })
+            ));
+            assert_eq!(builder.image, before.image);
+            assert_eq!(
+                (builder.slots(), builder.used()),
+                (before.slots(), before.used())
+            );
+        }
+        // A run begins and ends with a slot that holds a record.
+        let free = (first.index()..Slot::PER_PAGE)
+            .filter_map(Slot::new)
+            .find(|slot| held.iter().all(|(used, _)| used != slot))
+            .expect("a free slot");
+        let mut builder = SpineBuilder::new(own);
+        for (from, to) in [(free, free), (first, free)] {
+            assert!(matches!(
+                builder.push_records(&page, from, to),
+                Err(Error::Record {
+                    fault: Fault::NoRecord,
+                    ..
+                })
+            ));
+        }
+        assert_eq!((builder.slots(), builder.used()), (0, 0));
     }
-    assert!(copied > 4000, "{copied} records were copied");
+    assert!(
+        copied > 4000 && runs > 500 && gaps > 50,
+        "{copied} {runs} {gaps}"
+    );
 
-    // A record that names a slot of its page: the page is refused where
-    // that slot was given no record, as for a node that is put, and a
-    // record is not put into the slot that it names.
+    // A page that has no room for a run stays as it was.
     let own = number(7);
+    let here = place(1, 9);
+    let wide = Owned::leaf(1, b"a", &[7; INLINE_VALUE_MAX]);
+    let mut full = SpineBuilder::new(own);
+    let mut count = 0;
+    while full.push(slot(count), &wide.node()).is_ok() {
+        count += 1;
+    }
+    let image = full.finish(here).expect("a page");
+    let page = SpinePage::open(&image, own, here).expect("the page");
+    // The first record of this image is longer than the page's by more
+    // than a record of the page: the page's other records have no room
+    // behind it, and all but two of them have.
+    let wider = Owned::leaf(1, &[b'a'; 255], &[7; INLINE_VALUE_MAX]);
+    let mut builder = SpineBuilder::new(own);
+    builder.push(slot(0), &wider.node()).expect("a record");
+    let before = builder.clone();
+    assert_eq!(
+        builder.push_records(&page, slot(1), slot(count - 1)),
+        Err(Error::PageFull)
+    );
+    assert_eq!(builder.image, before.image);
+    assert_eq!(
+        (builder.slots(), builder.used()),
+        (before.slots(), before.used())
+    );
+    builder
+        .push_records(&page, slot(1), slot(count - 3))
+        .expect("two records less fit");
+
+    // A record that names a slot of its page. A debug build reads the
+    // slots that the records of a run name: the page is refused where
+    // such a slot was given no record, as for a node that is put. A
+    // release build does not look at the records.
     let (first, second) = (slot(0), slot(1));
     let hash = [9; 32];
     let child = Link {
@@ -459,21 +526,231 @@ fn a_record_that_was_read_goes_into_another_image_of_its_page_by_its_bytes() {
         ..leaf
     };
     builder.push(second, &above).expect("a node above it");
-    let here = place(1, 9);
     let image = builder.finish(here).expect("a page");
     let page = SpinePage::open(&image, own, here).expect("the page");
-    let record = page.record(second).expect("a slot").expect("a record");
     let mut alone = SpineBuilder::new(own);
-    alone.push_record(second, &record).expect("the record");
-    assert_eq!(alone.finish(here), Err(Error::Page(Fault::NoRecord)));
-    let mut into_its_name = SpineBuilder::new(own);
-    assert!(matches!(
-        into_its_name.push_record(first, &record),
-        Err(Error::Record {
-            fault: Fault::NoRecord,
-            ..
-        })
-    ));
+    alone
+        .push_records(&page, second, second)
+        .expect("the record");
+    match cfg!(debug_assertions) {
+        true => assert_eq!(alone.finish(here), Err(Error::Page(Fault::NoRecord))),
+        false => assert!(alone.finish(here).is_ok()),
+    }
+}
+
+#[test]
+fn a_record_goes_into_an_image_by_its_bytes_with_other_places_and_hashes() {
+    let mut rng = SplitMix64::new(0x9A7C);
+    let (mut patched, mut nearer, mut farther, mut hashed, mut hosting) = (0, 0, 0, 0, 0);
+    for round in 0..300 {
+        let was = number(1 + below(&mut rng, 1000) as u32);
+        let (_, mut nodes) = any_page(&mut rng, was);
+        let here = place(2, 1 + round);
+        let image = settle(was, &mut nodes).finish(here).expect("a page");
+        let page = SpinePage::open(&image, was, here).expect("the page");
+        for entry in page.nodes() {
+            let (slot_was, node) = entry.expect("a node");
+            let record = page.record(slot_was).expect("a slot").expect("a record");
+            // The page that the record goes into, which may be its own,
+            // its slot there, and for each record that it names a place:
+            // in that page or in another.
+            let own = match one_in(&mut rng, 2) {
+                true => was,
+                false => number(2000 + below(&mut rng, 1000) as u32),
+            };
+            let at = slot(below(&mut rng, 200) as usize);
+            let anywhere = |rng: &mut SplitMix64| match one_in(rng, 2) {
+                true => {
+                    let other = (at.index() + 1 + below(rng, 250) as usize) % Slot::PER_PAGE;
+                    NodePlace::new(own, slot(other))
+                }
+                false => NodePlace::new(
+                    number(4000 + below(rng, 1000) as u32),
+                    slot(below(rng, 255) as usize),
+                ),
+            };
+            let hashes: [Hash; 3] = [hash(&mut rng), hash(&mut rng), hash(&mut rng)];
+            let mut patch = Patch::default();
+            let mut now = node;
+            let sides = [
+                (&mut now.left, &mut patch.left_hash),
+                (&mut now.right, &mut patch.right_hash),
+            ];
+            for (side, (link, other)) in sides.into_iter().enumerate() {
+                let Some(link) = link else {
+                    continue;
+                };
+                let to = anywhere(&mut rng);
+                nearer += usize::from(link.child.page() != was && to.page() == own);
+                farther += usize::from(link.child.page() == was && to.page() != own);
+                link.child = to;
+                patch.places[side] = Some(to);
+                if one_in(&mut rng, 2) {
+                    link.hash = &hashes[side];
+                    *other = Some(&hashes[side]);
+                    hashed += 1;
+                }
+            }
+            if now.value_hash.is_some() && one_in(&mut rng, 2) {
+                now.value_hash = Some(&hashes[2]);
+                patch.value_hash = Some(&hashes[2]);
+            }
+            let mut merks: Vec<HostedMerk> = Vec::new();
+            if let Hosting::Merks(held) = node.hosting {
+                for (position, mut merk) in held.iter().enumerate() {
+                    if merk.root.is_some() {
+                        let to = anywhere(&mut rng);
+                        merk.root = Some(to);
+                        patch.places[2 + position] = Some(to);
+                        hosting += 1;
+                    }
+                    merks.push(merk);
+                }
+                now.hosting = Hosting::Merks(HostedMerks::new(&merks).expect("one to four"));
+            }
+            // What is written is what the node with those places and
+            // hashes writes, behind a record that the page holds before.
+            let mut again = SpineBuilder::new(own);
+            let mut given = SpineBuilder::new(own);
+            if at.index() > 0 && one_in(&mut rng, 2) {
+                let before = Owned::leaf(9, b"before", b"it");
+                again.push(slot(0), &before.node()).expect("a leaf");
+                given.push(slot(0), &before.node()).expect("a leaf");
+            }
+            let fresh = again.clone();
+            again
+                .push_patched(at, &record, &patch)
+                .expect("a record of a page fits an empty one");
+            given
+                .push(at, &now)
+                .expect("a record of a page fits an empty one");
+            assert_eq!(again.image, given.image, "{node:?} as {now:?}");
+            assert_eq!((again.slots, again.low), (given.slots, given.low));
+            assert_eq!((again.used.0, again.named.0), (given.used.0, given.named.0));
+            patched += 1;
+
+            // A patch that gives a place where the record names none, or
+            // none where it names one, a hash for a link that it does not
+            // have or for a value hash that it does not keep, or the
+            // record's own slot as a place: each is refused, and the
+            // builder stays as it was.
+            let mut wrong: Vec<(Patch<'_>, Fault)> = Vec::new();
+            for side in 0..2 {
+                let (mut other, mut with_hash) = (patch, patch);
+                other.places[side] = match patch.places[side] {
+                    Some(_) => None,
+                    None => Some(anywhere(&mut rng)),
+                };
+                [&mut other.left_hash, &mut other.right_hash][side].take();
+                wrong.push((other, Fault::LinkForm));
+                if patch.places[side].is_none() {
+                    *[&mut with_hash.left_hash, &mut with_hash.right_hash][side] =
+                        Some(&hashes[side]);
+                    wrong.push((with_hash, Fault::LinkForm));
+                } else {
+                    let mut own_slot = patch;
+                    own_slot.places[side] = Some(NodePlace::new(own, at));
+                    wrong.push((own_slot, Fault::NoRecord));
+                }
+            }
+            if node.value_hash.is_none() {
+                let mut other = patch;
+                other.value_hash = Some(&hashes[2]);
+                wrong.push((other, Fault::ValueHash));
+            }
+            for position in 0..MAX_HOSTED {
+                let mut other = patch;
+                other.places[2 + position] = match patch.places[2 + position] {
+                    Some(_) => None,
+                    None => Some(anywhere(&mut rng)),
+                };
+                wrong.push((other, Fault::Hosting));
+            }
+            for (other, fault) in wrong {
+                let mut builder = fresh.clone();
+                assert_eq!(
+                    builder.push_patched(at, &record, &other),
+                    Err(Error::Record {
+                        at: at.encode(),
+                        fault
+                    }),
+                    "{node:?} with {other:?}"
+                );
+                assert_eq!(builder.image, fresh.image);
+                assert_eq!((builder.slots, builder.low), (fresh.slots, fresh.low));
+            }
+            // A slot is given once, above those given before.
+            let after = again.clone();
+            assert!(matches!(
+                again.push_patched(at, &record, &patch),
+                Err(Error::Record {
+                    fault: Fault::Order,
+                    ..
+                })
+            ));
+            assert_eq!(again.image, after.image);
+        }
+    }
+    assert!(patched > 4000, "{patched} records were patched");
+    assert!(
+        nearer > 300 && farther > 300 && hashed > 1000 && hosting > 300,
+        "{nearer} {farther} {hashed} {hosting}"
+    );
+
+    // A page that has no room for the record as it is now stays as it
+    // was: a record that names another page is four bytes longer than
+    // one that names its own.
+    let (own, here) = (number(7), place(1, 9));
+    let hash = [9; 32];
+    let child = Link {
+        child: NodePlace::new(own, slot(0)),
+        heights: Heights { left: 0, right: 0 },
+        key_len: 1,
+        hash: &hash,
+        aggregate: SHORT_FEATURE,
+    };
+    let leaf = Owned::leaf(1, b"a", b"v");
+    let above = Owned::leaf(2, b"b", &[5; 60]);
+    let mut above = above.node();
+    above.left = Some(child);
+    let mut builder = SpineBuilder::new(own);
+    builder.push(slot(0), &leaf.node()).expect("a leaf");
+    builder.push(slot(1), &above).expect("a node above it");
+    let image = builder.finish(here).expect("a page");
+    let page = SpinePage::open(&image, own, here).expect("the page");
+    let record = page.record(slot(1)).expect("a slot").expect("a record");
+    // A page that leaves the record two bytes more than it has: records
+    // of 42 to 170 bytes, each with its slot, take the rest.
+    let least = (Owned::leaf(3, b"c", &[]).node().encoded_len(own)).expect("a record");
+    let (low, high) = (least + SLOT_ENTRY, least + INLINE_VALUE_MAX + SLOT_ENTRY);
+    let mut full = SpineBuilder::new(own);
+    let mut count = 0;
+    let mut rest = full.room_at(slot(0)).expect("the first slot") - (record.bytes().len() + 2);
+    while rest > 0 {
+        let takes = match rest {
+            _ if rest <= high => rest,
+            _ if rest - high >= low => high,
+            _ => rest - low,
+        };
+        let filler = Owned::leaf(3, b"c", &vec![1; takes - low]);
+        full.push(slot(count), &filler.node()).expect("room for it");
+        count += 1;
+        rest -= takes;
+    }
+    assert_eq!(full.room_at(slot(count)), Some(record.bytes().len() + 2));
+    let before = full.clone();
+    let mut away = Patch::default();
+    away.places[0] = Some(NodePlace::new(number(8), slot(0)));
+    assert_eq!(
+        full.push_patched(slot(count), &record, &away),
+        Err(Error::PageFull)
+    );
+    assert_eq!(full.image, before.image);
+    assert_eq!((full.slots, full.low), (before.slots, before.low));
+    let mut near = Patch::default();
+    near.places[0] = Some(NodePlace::new(own, slot(0)));
+    full.push_patched(slot(count), &record, &near)
+        .expect("the record as long as it was fits");
 }
 
 #[test]
