@@ -34,6 +34,7 @@ use lignindb::txn::{Cursor, StandIns, Subtree, Unit, WriteTxn};
 
 use super::{
     access::{column, fault, Failure, Prefix, Seek},
+    directory::keeps_flat_records,
     left::Left,
     place::{Marked, Place},
     LigninChangeSet, LigninNodeStore, LigninWriter, Mode, MODEL,
@@ -524,18 +525,19 @@ impl<'db> FlatStore for LigninNodeStore<'db> {
     /// outside the transaction or a write scope that merged into it, is
     /// the same refusal: the caller gives up the batch.
     fn clear(&self) -> CostResult<(), StorageError> {
-        let has_nodes = || match self.entry() {
-            Ok(entry) => Ok(entry.is_some_and(|entry| entry.root_key.is_some())),
+        // The subtree's entry where its Merk has a node.
+        let with_nodes = || match self.entry() {
+            Ok(entry) => Ok(entry.filter(|entry| entry.root_key.is_some())),
             Err(error) => Err(storage_error(error)),
         };
         let mut cost = OperationCost::default();
-        match has_nodes() {
-            Ok(false) => {}
-            Ok(true) => return self.clear_nodes(),
+        match with_nodes() {
+            Ok(None) => {}
+            Ok(Some(entry)) => return self.clear_nodes(keeps_flat_records(&entry.tree_type)),
             Err(error) => return Err(error).wrap_with_cost(cost),
         }
         cost_return_on_error!(&mut cost, self.data().clear());
-        match has_nodes() {
+        match with_nodes().map(|entry| entry.is_some()) {
             Ok(false) => Ok(()),
             Ok(true) => Err(StorageError::NotSupported(
                 "lignindb: the removal of the flat records of a subtree that got a Merk meanwhile"
@@ -549,17 +551,29 @@ impl<'db> FlatStore for LigninNodeStore<'db> {
 
 impl LigninNodeStore<'_> {
     /// Removes the nodes of the subtree's Merk as the records of its data
-    /// keyspace ([`FlatStore::clear`]).
-    fn clear_nodes(&self) -> CostResult<(), StorageError> {
+    /// keyspace ([`FlatStore::clear`]), which leaves the Merk with no
+    /// root.
+    ///
+    /// With `of_flat_records` this is a clear of a tree that keeps flat
+    /// records and has keyed children, and the Merk is that of the
+    /// children. The element of such a tree names no root, and the
+    /// clear need not write it: the cell of its node would go on
+    /// pointing at a root that is removed. So the batch holds the
+    /// element: its node is put again as the transaction holds it and
+    /// names the Merk with the same write
+    /// ([`LigninBatch::hold_hosts`]). The element of any other tree
+    /// names the root of its Merk, and is written or removed with that
+    /// root.
+    fn clear_nodes(&self, of_flat_records: bool) -> CostResult<(), StorageError> {
         let mut cost = OperationCost::default();
-        if !matches!(self.held.mode, Mode::Deferred(Some(_))) {
+        let Mode::Deferred(Some(batch)) = &self.held.mode else {
             return Err(StorageError::NotSupported(
                 "lignindb: the removal of the nodes of a Merk as the records of a flat keyspace, \
                  through a handle that does not stage its writes"
                     .to_owned(),
             ))
             .wrap_with_cost(cost);
-        }
+        };
         let mut cursor = NodeStore::cursor(self);
         let mut removed = NodeStore::change_set(self);
         cursor.seek_to_first().unwrap_add_cost(&mut cost);
@@ -571,6 +585,9 @@ impl LigninNodeStore<'_> {
         }
         cost_return_on_error_no_add!(cost, cursor.status());
         removed.state_root(None);
+        if of_flat_records {
+            batch.hold_hosts();
+        }
         NodeStore::commit(self, removed)
             .map_err(storage_error)
             .add_cost(cost)

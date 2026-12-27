@@ -952,6 +952,9 @@ struct Marks {
     /// any more: it was told something that a change set kept so could
     /// meet ([`LigninBatch::unlay`]).
     unlaid: bool,
+    /// Whether the batch holds the elements of its Merks where it is
+    /// applied ([`LigninBatch::hold_hosts`]).
+    holds_hosts: bool,
 }
 
 impl Marks {
@@ -1008,6 +1011,7 @@ impl Marks {
         }
         self.held.take_in(other.held);
         self.unlaid = true;
+        self.holds_hosts |= other.holds_hosts;
     }
 }
 
@@ -1026,6 +1030,21 @@ impl LigninBatch {
     /// A batch with nothing staged.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Has the batch hold the element of each Merk that it hands over
+    /// anchored, where it is applied ([`LigninSettled::hold_hosts`]).
+    ///
+    /// A handle says it at a clear of a tree that keeps flat records and
+    /// has keyed children, where it removes every node of the Merk of
+    /// those children. The clear leaves that Merk with no root, and on
+    /// some grove versions it leaves the element of the tree as it is.
+    /// The node of the element is then put again as the transaction
+    /// holds it and names the Merk with the same write: a pointer that
+    /// stayed behind in its cell would name a node that the write
+    /// removes.
+    pub(super) fn hold_hosts(&self) {
+        self.marks().holds_hosts = true;
     }
 
     fn marks(&self) -> MutexGuard<'_, Marks> {
@@ -2017,7 +2036,7 @@ impl LigninSettled {
             two_hosts: marks.two_hosts.iter().any(|prefix| live.contains(prefix)),
             hosts: Hosts::default(),
             stops: BTreeSet::new(),
-            holds: false,
+            holds: marks.holds_hosts,
             over_trees: marks.over_trees,
             tree_reads: marks.tree_reads,
             moved: Vec::new(),
