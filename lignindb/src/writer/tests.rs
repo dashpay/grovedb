@@ -7,6 +7,7 @@ mod hosts;
 mod left_out;
 mod looks;
 mod model;
+mod moves;
 mod pending;
 mod scopes;
 

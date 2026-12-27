@@ -980,7 +980,7 @@ fn a_cursor_that_is_opened_after_a_commit_met_the_move_is_refused() {
 
 /// The pages as a cursor reads a node of them: the node under the key
 /// as the pages have it.
-struct Shown<'a>(&'a Pages);
+pub(super) struct Shown<'a>(pub(super) &'a Pages);
 
 impl crate::writer::Pages for Shown<'_> {
     type Node = Record;

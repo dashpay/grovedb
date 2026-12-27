@@ -91,7 +91,10 @@ pub enum HostedRoot {
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedMerk {
-    /// The 32 bytes that name the Merk's subtree.
+    /// The 32 bytes that named the Merk's subtree when the record was
+    /// stated. A move of a subtree above takes the Merk to another
+    /// prefix and writes no node of it, so no reader may find a Merk
+    /// by these bytes: a Merk is found by its generation.
     pub subtree: [u8; 32],
     /// The Merk's generation.
     pub generation: Generation,
