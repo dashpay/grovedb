@@ -424,9 +424,10 @@ and the release of them, files that a checkpoint shares, and holes.
 
 The store starts no thread of its own, and none of its calls waits for
 time: a store that nothing calls does nothing. The one exception to "no
-thread" is inside a write-back, which has up to
-`Options::writes_in_flight` threads write its images and joins them
-before it goes on (W12).
+thread" is inside a write-back whose `Options::writes_in_flight` is more
+than 1: it has up to that many threads write its images and joins them
+before it goes on (W12). With 1, the default, the thread that makes the
+write-back writes them itself (section 10).
 
 Neither the lock over what the store knows of itself nor the log's lock
 is held over a sync (W6). The first is held over no call of the file
@@ -540,3 +541,16 @@ nobody, so the file layer forbids removing it.
   refusal.** A sync of a file that failed is never made again (L5, JL5,
   W5); a sync of a directory may be, by the file layer's contract, and
   the settling of a replacement in doubt is the one place that does.
+- **One write of a write-back in flight, unless the store is told
+  otherwise** (`Options::writes_in_flight`, W12). The design asks for
+  several writes in flight from the first version, and the store has
+  them: the setting takes any count, and the tests of W12 and a run of
+  the crash campaign are made at 4. The default is 1 because more bought
+  nothing where it was measured. The maker's sitting on a disk, six
+  rounds, had a write-back with 4 in flight no shorter than with 1 by
+  more than the rounds differ, and the process took 1.08 to 1.35 times
+  the processor time (1.24 in the middle), all of the difference kernel
+  time of the threads that write. **Not measured:** a disk on which the
+  writes themselves wait. There the writes of a write-back that are in
+  flight together can shorten it, and that is what the setting is kept
+  for.

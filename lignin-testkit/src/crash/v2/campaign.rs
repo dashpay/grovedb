@@ -113,6 +113,11 @@ pub struct Shape {
     /// One state in this many goes on behind its recovery and is opened
     /// once more; 0 for none.
     pub again_one_in: u64,
+    /// How many writes of a write-back the stores have in flight at
+    /// most. With 1 a run is one thread and a function of its seed; with
+    /// more, threads of the store write the images of a write-back, and
+    /// the order in which their writes come to the file layer is theirs.
+    pub writes: usize,
     /// The defect that is planted.
     pub planted: Option<Planted>,
 }
@@ -127,6 +132,7 @@ impl Default for Shape {
             samples: 4,
             faults: None,
             again_one_in: 8,
+            writes: 1,
             planted: None,
         }
     }
@@ -917,7 +923,7 @@ fn version_of(raw: u64) -> lignin_store::v2::CommitVersion {
 /// The options of the stores of the run of `seed`: a small pool, small
 /// page files and a log that turns often, so that a run meets what a
 /// store meets in a long life.
-fn options_of(seed: u64, planted: Option<Planted>) -> Options {
+fn options_of(seed: u64, planted: Option<Planted>, writes: usize) -> Options {
     let mut rng = SimRng::derive(seed, stream::RUN, 0);
     let rules = match planted {
         Some(Planted::Rule(rule)) => Rules::ALL.without(rule),
@@ -927,8 +933,9 @@ fn options_of(seed: u64, planted: Option<Planted>) -> Options {
         pool_bytes: (8 + rng.below(40) as usize) * lignin_store::v2::PAGE_SIZE,
         file_places: [31, 63, 255][rng.below(3) as usize],
         log_file_bytes: [1, 3_000, 1 << 20][rng.below(3) as usize],
-        // One write at a time: a seed gives one order of the operations.
-        writes_in_flight: 1,
+        // With one write at a time a seed gives one order of the
+        // operations.
+        writes_in_flight: writes.max(1),
         rules,
     }
 }
@@ -938,7 +945,7 @@ pub fn run(seed: u64, shape: &Shape) -> RunReport {
     let mut run = Run {
         seed,
         shape,
-        options: options_of(seed, shape.planted),
+        options: options_of(seed, shape.planted, shape.writes),
         faults: shape.faults.unwrap_or(Faults::of_seed(seed)),
         sabotage: match shape.planted {
             Some(Planted::File(sabotage)) => Some(sabotage),

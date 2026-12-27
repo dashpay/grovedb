@@ -77,6 +77,18 @@ fn runs_make_pins_of_new_and_of_held_states_release_them_and_make_holes() {
 }
 
 #[test]
+fn runs_whose_stores_have_four_writes_in_flight_are_clean() {
+    let shape = Shape {
+        writes: 4,
+        ..quick()
+    };
+    let report = campaign_of(7, 3, shape);
+    assert!(report.clean(), "{report}");
+    assert!(report.points > 300, "{report}");
+    assert!(report.tally["write-backs"] > 0, "{report}");
+}
+
+#[test]
 fn a_run_is_a_function_of_its_seed() {
     let (first, second) = (run(5, &quick()), run(5, &quick()));
     assert!(first.violations.is_empty(), "{:?}", first.violations);
@@ -191,6 +203,7 @@ fn the_command_refuses_what_it_does_not_know() {
         &["run", "--seed"],
         &["run", "--seed", "x"],
         &["run", "--faults", "some"],
+        &["run", "--writes"],
         &["run", "--defect", "log-sync"],
         &["seed", "--runs", "2"],
         &["planted", "--points", "9"],

@@ -156,7 +156,11 @@
 //!
 //! - **Threads.** A run is one thread, so that a seed gives one run. What
 //!   a commit and a reader do beside the syncs of a write-back is
-//!   `lignin-store`'s own tests on threads.
+//!   `lignin-store`'s own tests on threads. The one exception is a
+//!   campaign that is told to give its stores more than one write of a
+//!   write-back in flight (`--writes`): there the store's threads write
+//!   the images, a run is no function of its seed alone, and it is held
+//!   to the same rules.
 //! - **A write-back of the system that fails with no call reporting it,**
 //!   which the campaign of today's store has: the sessions here sync each
 //!   file through the handle that wrote it, and that rule is not shown

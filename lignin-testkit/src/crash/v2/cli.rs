@@ -47,13 +47,19 @@ options:
   --depth N           how many crashes deep a lineage can be (default: 2)
   --again N           one state in N goes on behind its recovery and is
                       opened once more; 0 for none (default: 8)
+  --writes N          how many writes of a write-back the stores have in
+                      flight at most (default: 1, the store's default)
   --defect NAME       planted: the one defect to plant (default: each in
                       turn); `lignin-crash v2 planted --defect list` names
                       them
   --quiet             print no line for a run
 
 A run is a function of its seed and of --faults, --ops, --lineages, --depth
-and --again, so `seed` takes them as the campaign had them. run and seed
+and --again, so `seed` takes them as the campaign had them. With --writes
+above 1 it is not: threads of the store write the images of a write-back,
+the order in which their writes come to the file layer is theirs, and a
+crash image is taken behind a write that another write has not overtaken.
+What a run is held to is the same. run and seed
 exit with 0 when nothing was found and with 1 when a violation was. planted
 exits with 0 when every defect was found and with 1 when one was not. A
 defect is found by a violation of a kind it makes, in a run whose seed
@@ -244,6 +250,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--lineages" => shape.lineages = number(value()?)?.max(1) as usize,
             "--depth" => shape.depth = number(value()?)? as usize,
             "--again" => shape.again_one_in = number(value()?)?,
+            "--writes" => shape.writes = number(value()?)?.max(1) as usize,
             "--defect" => {
                 let named = value()?;
                 if named == "list" {
@@ -302,6 +309,7 @@ fn again(seed: u64, shape: &Shape) -> String {
         ("--lineages", shape.lineages as u64, usual.lineages as u64),
         ("--depth", shape.depth as u64, usual.depth as u64),
         ("--again", shape.again_one_in, usual.again_one_in),
+        ("--writes", shape.writes as u64, usual.writes as u64),
     ] {
         if value != usual {
             line += &format!(" {option} {value}");

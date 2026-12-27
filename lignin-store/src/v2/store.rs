@@ -78,8 +78,19 @@ pub struct Options {
     /// [`Store::cut_log`] does otherwise.
     pub log_file_bytes: u64,
     /// How many writes of the images of a write-back are in flight at
-    /// once, at most. With 1 they are made one behind the other, in the
-    /// order of their places.
+    /// once, at most. With 1, the default, they are made one behind the
+    /// other, in the order of their places, by the thread that makes the
+    /// write-back.
+    ///
+    /// The default is 1 because more bought nothing where it was
+    /// measured: on a disk, over six rounds, a write-back with 4 in
+    /// flight was not shorter by more than the rounds differ, and the
+    /// process took 1.08 to 1.35 times the processor time, all of the
+    /// difference kernel time of the threads that write. The writes of
+    /// that sitting were buffered, so only the sync waited, which is one
+    /// call whatever is in flight. Not measured is a disk on which the
+    /// writes themselves wait; there a higher count can pay, and the
+    /// setting is for that.
     pub writes_in_flight: usize,
     /// The rules the store keeps: all of them, but in a test that takes
     /// one out.
@@ -92,7 +103,7 @@ impl Default for Options {
             pool_bytes: 256 << 20,
             file_places: Place::MAX_INDEX,
             log_file_bytes: 1 << 20,
-            writes_in_flight: 4,
+            writes_in_flight: 1,
             rules: Rules::ALL,
         }
     }
