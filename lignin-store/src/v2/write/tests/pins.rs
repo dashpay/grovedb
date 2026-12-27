@@ -4,7 +4,13 @@
 use lignin_format::v2::{manifest::ManifestPin, Image, PAGE_SIZE};
 
 use super::*;
-use crate::v2::{base::ReadPlace, space::PlaceState, PinnedPages};
+use crate::v2::{
+    base::ReadPlace,
+    journal::Entry,
+    space::PlaceState,
+    table::{Part, Table},
+    PinnedPages,
+};
 
 /// The bytes of the long page `number`, read at `place` whatever the
 /// newest state of the table says of the page.
@@ -405,4 +411,155 @@ fn whoever_reads_the_pages_of_a_pin_reads_them_behind_its_release_too() {
         }
         store.verify().expect("the store holds");
     }
+}
+
+#[test]
+fn an_open_takes_its_account_from_the_tables_and_not_from_the_list_of_a_release() {
+    // The record of a release, written by hand behind a session: with the
+    // list that the store would write, with a place more that nothing
+    // names, and with no place at all; the last also behind a base.
+    for (list, base) in [
+        ("as the store writes it", false),
+        ("a place more", false),
+        ("no place", false),
+        ("no place", true),
+    ] {
+        let vfs = sim(83);
+        let store = made(&vfs, in_order());
+        store
+            .commit(&group(MADE_AT + 1, &[]), None)
+            .expect("a commit");
+        let view = store.view();
+        let pin = store.pin_epoch(&view).expect("a pin");
+        let left: Vec<Place> = [2, 5, 7]
+            .map(|number| view.table().place(page(number)).expect("a place"))
+            .to_vec();
+        drop(view);
+        // The record of this write-back frees none of the three places:
+        // the pin holds them.
+        let (made, _) = write_back(&store, MADE_AT + 1, &[2, 5], 0, &[7], 1).expect("a write-back");
+        drop(made.hand_over().expect("a hand-over"));
+        if base {
+            store.base().expect("a base");
+        }
+        let mut freed = store.state().ledger.release_plan(pin.id).expect("a plan");
+        assert_eq!(
+            freed.len(),
+            left.len() + 2,
+            "with a table page and its directory"
+        );
+        let extra = Place::new(1, 9_000).expect("a place");
+        match list {
+            "a place more" => freed.push(extra),
+            "no place" => freed.clear(),
+            _ => {}
+        }
+        let journal = *journal_files(&vfs).last().expect("a file of the journal");
+        drop(store);
+        let record = (Entry::PinReleased { id: pin.id, freed })
+            .encode()
+            .expect("a record");
+        let name = numbered_name(lignin_format::FileId::new(journal).expect("an id"), "jnl");
+        let path = dir().join(JOURNAL_DIR).join(name);
+        let file = (vfs.open(&path, OpenMode::Append(Create::Never))).expect("the journal");
+        file.append(&record).expect("an append");
+        file.sync_data().expect("a sync");
+        drop(file);
+
+        let opened = open(&vfs, in_order());
+        if (list, base) == ("no place", false) {
+            // The write-back behind the base left three places for the
+            // pin, and nothing frees them: that is found.
+            match opened {
+                Err(Error::Damaged { what }) => {
+                    assert_eq!(what, "a record frees other places than its pages left");
+                }
+                other => panic!("{:?}", other.map(drop)),
+            }
+            continue;
+        }
+        // The open takes the release: no pin stands, and what the pin
+        // held is free whatever the list says, since nothing that stands
+        // names it. A place that the list names beside is as it was.
+        let store = opened.unwrap_or_else(|error| panic!("{list}, {base}: {error}"));
+        assert!(store.epoch_pins().is_empty(), "{list}, {base}");
+        for place in left.iter().chain(&pin.directory).chain([&extra]) {
+            let state = state_of(&store, *place);
+            assert_eq!(state, PlaceState::Free, "{list}, {base}: {place:?}");
+        }
+        let mut after = made_pages();
+        after.remove(&7);
+        after.extend([(2, 1), (5, 1)]);
+        assert_eq!(reads(&store, &expected(&after)), Ok(()), "{list}, {base}");
+    }
+}
+
+#[test]
+fn what_a_held_state_and_a_pin_cost_in_places_and_in_memory() {
+    // A store of 2,500 pages: its table has three parts, of 1,021 page
+    // numbers each.
+    const COUNT: u32 = 2_500;
+    let vfs = sim(79);
+    let mut making = Store::make(Arc::new(vfs.clone()), &dir(), in_order()).expect("a making");
+    for _ in 0..COUNT {
+        let number = making.number().expect("a number");
+        let place = making.place().expect("a place");
+        let image = long_page(number, &payload(number.get(), 0), place).expect("a long page");
+        making.write(number, place, &image).expect("a write");
+    }
+    let store = (making.finish(First {
+        covers: version(MADE_AT),
+        counter: Counter::at(Identity::new(COUNTER).expect("an identity")),
+        flat_root: None,
+    }))
+    .expect("a store");
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let count = |store: &Store, state: PlaceState| store.state().ledger.space().count(state);
+    let (taken, held) = (
+        count(&store, PlaceState::Taken),
+        count(&store, PlaceState::Held),
+    );
+
+    // A held state costs no place until a write-back leaves a place that
+    // it names. Then it costs that place, for as long as it is held, and
+    // in memory the parts of its table that the newest state does not
+    // share: here one of three.
+    let view = store.view();
+    let (made, _) = write_back(&store, MADE_AT + 1, &[2, 5, 9], 0, &[], 1).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    assert_eq!(count(&store, PlaceState::Taken), taken);
+    assert_eq!(count(&store, PlaceState::Held), held + 3);
+    let newest = store.view();
+    let shared: Vec<bool> = (0..3)
+        .map(|part| view.table().shares_part(newest.table(), part))
+        .collect();
+    assert_eq!(shared, [false, true, true]);
+    assert_eq!(view.table().parts().len(), 3);
+    drop(newest);
+    eprintln!(
+        "a part of a table: {} bytes; a state of a table beside its parts: {} bytes and 8 for \
+         each part",
+        std::mem::size_of::<Part>(),
+        std::mem::size_of::<Table>()
+    );
+    assert_eq!(std::mem::size_of::<Part>(), 4_088);
+    assert!(std::mem::size_of::<Table>() <= 96);
+
+    // A pin of that state costs the pages of its table, written anew:
+    // one for each part and one of their directory. The three places are
+    // taken back, and are the pin's from then on.
+    let pin = store.pin_epoch(&view).expect("a pin");
+    assert_eq!(pin.directory.len(), 1);
+    assert_eq!(count(&store, PlaceState::Taken), taken + 3 + 4);
+    assert_eq!(count(&store, PlaceState::Held), held);
+    drop(view);
+    assert_eq!(count(&store, PlaceState::Taken), taken + 3 + 4);
+
+    // Its release gives all of them back.
+    store.release_pin(pin.id).expect("a release");
+    assert_eq!(count(&store, PlaceState::Taken), taken);
+    assert_eq!(count(&store, PlaceState::Held), held);
+    store.verify().expect("the store holds");
 }

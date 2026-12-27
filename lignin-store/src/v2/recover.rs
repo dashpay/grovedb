@@ -34,7 +34,14 @@
 //!   can read what was durable then.** A pin that stands takes back every
 //!   place that its table names and that neither the table nor a pin
 //!   named when it was made, where every pin of that moment still stands.
-//!   A release frees no place that the table names.
+//!   A release frees no place that the table names, and it frees each
+//!   place that a write-back behind the base left for its pin (RC6). Its
+//!   list is held to nothing else: the table of the pin it releases is
+//!   not read any more, so a place more that nothing names, or one less
+//!   that the pin held from before the base, is not found. No account
+//!   rests on the list: the account of the places that an open makes is
+//!   of the table as the records leave it and of the pins that stand,
+//!   and of nothing that a release says.
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 

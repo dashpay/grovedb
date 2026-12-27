@@ -3100,6 +3100,17 @@ fn a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for() {
     ]);
     assert_eq!(reads(&store, &expected(&pages)), Ok(()));
     assert_eq!(made_since(&vfs), 0);
+    // A pin: the page file that the pages of its table lie in, and the
+    // journal. Its release: the journal. Holes: none.
+    let pin = store.pin_epoch(&store.view()).expect("a pin");
+    assert_eq!(made_since(&vfs), 2);
+    let (made, _) = write_back(&store, MADE_AT + 4, &[4], 0, &[], 2).expect("a write-back");
+    made.hand_over().expect("a hand-over");
+    assert_eq!(made_since(&vfs), 2);
+    store.release_pin(pin.id).expect("a release");
+    assert_eq!(made_since(&vfs), 1);
+    assert!(store.give_back(usize::MAX).expect("holes").places > 0);
+    assert_eq!(made_since(&vfs), 0);
 }
 
 #[test]

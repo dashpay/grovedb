@@ -70,8 +70,9 @@
 //!   sync or a read that is refused leaves the doubt for the next call;
 //!   a manifest that does not read, or is neither of the two, is damage
 //!   and ends the session.
-//! - **W12. Several writes of a write-back are in flight at once,** at
-//!   most [`Options::writes_in_flight`](super::Options) of them. Each is
+//! - **W12. Several writes of a write-back can be in flight at once,** at
+//!   most [`Options::writes_in_flight`](super::Options) of them, which is
+//!   one where the options do not say. Each is
 //!   of images that lie one behind the other in a page file, no two are
 //!   of one place, and the page files they go to are there before the
 //!   first begins. The first write that is refused is the answer of the
@@ -133,6 +134,59 @@
 //!   whoever replaces the manifest or records a write-back, which is
 //!   taken only by trying, and whose holder alone takes the journal's
 //!   lock.
+//! - **P1. A pin holds one state of the table whole until it is
+//!   released, also across a crash** ([`Store::pin_epoch`]). No place
+//!   that the state names is written, punched or free while the pin
+//!   stands. Its table is written as pages of the pin's own, which share
+//!   nothing with a base or another pin, so that a release frees all of
+//!   them.
+//! - **P2. The pages of a pin's table are durable before its record is
+//!   appended, and the pin stands once the record is durable.** What
+//!   goes wrong before the record is appended leaves no pin and the
+//!   places as they were. A sync of the record that is refused leaves it
+//!   to the next open whether the pin stands ([`Error::Unsettled`]).
+//! - **P3. A pin takes back, by name, the places that its state names and
+//!   that a record has freed:** its record lists them, and they are taken
+//!   from then on.
+//! - **P4. A write-back frees no place that the table of a pin names:**
+//!   its record leaves the place out, and the release of the pin settles
+//!   it.
+//! - **P5. A release frees only what the pin alone held:** the pages of
+//!   its table, and each place of its state that neither the records nor
+//!   the table of another pin name ([`Store::release_pin`]).
+//! - **P6. What a release frees is free only once the record of the
+//!   release is durable.** What goes wrong before the record is appended
+//!   leaves the pin standing. A sync of the record that is refused
+//!   leaves it to the next open whether the pin stands
+//!   ([`Error::Unsettled`]).
+//! - **P7. Whoever reads the pages of a pin holds a state like any
+//!   other** ([`Store::pinned_pages`]): the places stay as they are for
+//!   that reader also behind the release, until it lets go.
+//! - **H1. A hole is made of a place only while the place is free, and
+//!   the place is given to nobody while the punch works on it**
+//!   ([`Store::give_back`]). So to punch is to use: a place is punched
+//!   exactly where it may be written (S9).
+//! - **H2. A hole is a free place like any other.** Nothing is made
+//!   durable for it and nothing durable knows of it: what a crash leaves
+//!   of a punch is a free place that holds what it held, zeros, or a part
+//!   of each. An open knows of no hole.
+//! - **H3. A file layer that makes no holes is asked once,** and nothing
+//!   is changed.
+//! - **CK1. The store of a checkpoint stands on a pin of the store it is
+//!   made of, and its manifest names the pin** ([`Store::checkpoint`];
+//!   `make`, MK7). It is made of a state that the records cover whole,
+//!   by the session that made the pin. An error of the call does not
+//!   say that there is no checkpoint: from the rename of its manifest on
+//!   the directory may be a store, and the call made again answers
+//!   [`Error::Exists`] where it is one. Any other error of that call says
+//!   no more than the first.
+//! - **CK2. A page file that a store inherited is read and nothing
+//!   else.** Its type has no call that writes, truncates or punches; no
+//!   place of it is given out, and none is made a hole.
+//! - **CK3. A file keeps its number in every store that inherits it, and
+//!   a store's own page files have the numbers that are left.** Where
+//!   all 63 are taken, the place that is asked for is refused by name
+//!   ([`Error::NoPlace`]) and nothing is written.
 
 use std::{
     cell::Cell,
