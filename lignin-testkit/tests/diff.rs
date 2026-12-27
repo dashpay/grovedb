@@ -1770,6 +1770,122 @@ fn a_batch_refused_at_a_kept_record_by_lignindb_and_further_on_by_rocksdb_is_pas
     }
 }
 
+/// The batch of the test above where the tree that was never made is as
+/// deep as the kept subtree. On grove versions 1 to 3 a batch goes
+/// through the subtrees of its deepest level in the order of their
+/// paths. Where the tree that was never made comes after the kept
+/// subtree in that order, LigninDB refuses at the kept subtree and
+/// RocksDB, which opens it by the record it kept, at the tree that was
+/// never made: the step is counted apart and passed over in whichever
+/// order the batch lists the two. Where it comes before the kept
+/// subtree, both engines refuse the batch alike there. Grove versions 4
+/// and 5 look at the operations in the order listed: with the kept
+/// subtree first the step is passed over, and with the tree that was
+/// never made first both engines refuse alike. No run ends.
+#[test]
+fn a_batch_refused_at_a_kept_record_and_at_a_subtree_as_deep_further_on_is_passed_over() {
+    use lignin_testkit::{
+        diff::{Case, Family},
+        workload::{BatchOp, Op, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| BatchOp::InsertOrReplace {
+        path: path(at),
+        key: key.to_vec(),
+        element,
+    };
+    let delete = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
+        path: path(at),
+        key: key.to_vec(),
+    };
+    let tree = grovedb::Element::empty_tree;
+    // The kept subtree is `p/t/01`; `p/u/01` comes after it in the order
+    // of paths and `p/a/01` before it.
+    let (kept, after, before) = (
+        delete(&[b"p", b"t", &[1]], b"k"),
+        delete(&[b"p", b"u", &[1]], b"k"),
+        delete(&[b"p", b"a", &[1]], b"k"),
+    );
+    let ops = vec![
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: b"p".to_vec(),
+            element: tree(),
+        }),
+        Op::Batch(vec![
+            put(&[b"p"], b"t", tree()),
+            put(&[b"p", b"t"], &[1], grovedb::Element::empty_sum_tree()),
+        ]),
+        Op::Commit,
+        Op::Batch(vec![delete(&[b"p"], b"t")]),
+        Op::Commit,
+        // Into a tree that was never made alone: refused alike.
+        Op::Batch(vec![after.clone()]),
+        Op::Batch(vec![after.clone(), kept.clone()]),
+        Op::Batch(vec![kept.clone(), after.clone()]),
+        Op::Batch(vec![before.clone(), kept.clone()]),
+        Op::Batch(vec![kept.clone(), before.clone()]),
+        Op::Batch(vec![put(&[b"p"], b"t", tree())]),
+        Op::Commit,
+    ];
+    const ALONE: usize = 5;
+    const AFTER_LISTED_FIRST: usize = 6;
+    const AFTER_LISTED_LAST: usize = 7;
+    const BEFORE_LISTED_FIRST: usize = 8;
+    const BEFORE_LISTED_LAST: usize = 9;
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let case = Case::of(41, grove_version, ops.clone());
+        let run = ran(&case);
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(&case, "RocksDB", "LigninDB");
+            panic!("grove version {number}:\n{}", report.join("\n"));
+        }
+        assert_eq!(run.ended_at, None, "grove version {number}");
+        assert_eq!(run.tally.steps as usize, case.ops.len(), "{number}");
+        let (alike, passed): (&[usize], &[usize]) = match number {
+            1..=3 => (
+                &[ALONE, BEFORE_LISTED_FIRST, BEFORE_LISTED_LAST],
+                &[AFTER_LISTED_FIRST, AFTER_LISTED_LAST],
+            ),
+            _ => (
+                &[ALONE, AFTER_LISTED_FIRST, BEFORE_LISTED_FIRST],
+                &[AFTER_LISTED_LAST, BEFORE_LISTED_LAST],
+            ),
+        };
+        assert_eq!(run.failed_steps, alike, "grove version {number}");
+        let steps: Vec<usize> = run
+            .passed_refusals
+            .iter()
+            .map(|passed| passed.step)
+            .collect();
+        assert_eq!(steps, passed, "grove version {number}");
+        for refused in &run.passed_refusals {
+            assert_eq!(refused.parts, [Part::Cost], "{refused:?}");
+            let said = |lines: &[String]| {
+                let mut failed = lines.iter().filter(|line| line.starts_with("# failed"));
+                failed.next().cloned().expect("the words of a refusal")
+            };
+            let (reference, candidate) = (said(&refused.reference), said(&refused.candidate));
+            println!("grove version {number}: {reference} | {candidate}");
+            let further_on = match refused.step {
+                BEFORE_LISTED_LAST => "at path [p/a] for key 0x01",
+                _ => "at path [p/u] for key 0x01",
+            };
+            assert!(reference.ends_with(further_on), "{reference}");
+            assert!(
+                candidate.ends_with("at path [p/t] for key 0x01"),
+                "{candidate}"
+            );
+        }
+        let family = Family::RefusedBelowPlainDelete;
+        assert_eq!(run.tally.families.answers_of(family), 1, "{number}");
+    }
+}
+
 /// The batch of the test above that lists the kept subtree first, after
 /// a rollback. A plain delete removes a tree with an element and the
 /// block is committed; the next block is rolled back, or abandoned,

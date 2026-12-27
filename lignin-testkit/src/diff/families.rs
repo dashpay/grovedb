@@ -120,11 +120,12 @@
 //!   that subtree, printed so by no other path of the batch; and either
 //!   the reference holds the record as a tree that keeps a Merk, its
 //!   answer is `InvalidPath`, its remark the same words for a path that
-//!   the batch opens later (a shallower one, or from grove version 4
-//!   on the subtree of an operation listed later), printed so by no
-//!   other path, and it was charged more bytes loaded than LigninDB and
-//!   no fewer seeks and hash calls, for it read the kept record, opened
-//!   the subtree by it and refused at a level it came to afterwards; or
+//!   the batch opens later (a shallower one, or one as deep that
+//!   comes later in the order of paths; from grove version 4 on the
+//!   subtree of an operation listed later), printed so by no other
+//!   path, and it was charged more bytes loaded than LigninDB and no
+//!   fewer seeks and hash calls, for it read the kept record, opened
+//!   the subtree by it and refused at one it came to afterwards; or
 //!   it holds the record as another element, and its answer is
 //!   `CorruptedPath` in GroveDB's words for a parent that is no tree,
 //!   for it refused at the record it kept. At the next walk
@@ -459,7 +460,8 @@ pub struct AtALeftRecord<'a> {
     /// deletes looks at its operations in the order they are listed
     /// before it applies any ([`Known::looks_in_the_order_listed`]):
     /// the fourth and later. On the earlier ones it opens its subtrees
-    /// from the deepest level up.
+    /// from the deepest level up, and those of one level in the order
+    /// of their paths.
     pub in_the_order_listed: bool,
 }
 
@@ -1843,13 +1845,16 @@ impl Known {
     ///   - The reference holds the record as the element of a tree that
     ///     keeps a Merk. Its answer is `InvalidPath`, its remark is
     ///     GroveDB's for no element above a path that the batch opens
-    ///     later (on the first three grove versions another, shallower
-    ///     path; from the fourth on the subtree of an operation that is
+    ///     later (on the first three grove versions another path that
+    ///     is shallower, or as deep and greater in the order of paths:
+    ///     a batch of those versions goes through its levels from the
+    ///     deepest up, and through the subtrees of one level in that
+    ///     order; from the fourth on the subtree of an operation that is
     ///     listed after the first one into that subtree), printed so by
     ///     no other path of the batch, and it was charged more bytes
     ///     loaded than the candidate and no fewer seeks and hash calls.
     ///     The reference read the record it kept there, opened the
-    ///     subtree, and refused at a level it came to afterwards.
+    ///     subtree, and refused at one it came to afterwards.
     ///   - The reference holds the record as another element. Its answer
     ///     is `CorruptedPath`, and its remark GroveDB's for a parent
     ///     that is no tree ([`PARENT_IS_NO_TREE`]). Those words name no
@@ -1888,8 +1893,11 @@ impl Known {
             let listed_at =
                 |path: &Path| op.batch_ops().position(|batch_op| batch_op.path() == path);
             let further_on = |subtree: &Path| match at.in_the_order_listed {
-                false => (opened_by(op).iter())
-                    .any(|other| other.len() < subtree.len() && said_of(other)),
+                false => (opened_by(op).iter()).any(|other| {
+                    let later = other.len() < subtree.len()
+                        || (other.len() == subtree.len() && other > subtree);
+                    later && said_of(other)
+                }),
                 true => op.batch_ops().map(BatchOp::path).any(|other| {
                     other != subtree && listed_at(subtree) < listed_at(other) && said_of(other)
                 }),
@@ -5494,7 +5502,8 @@ mod tests {
         assert_eq!(of_left(&mixed, was, is, &read_no_more), None);
         // Not with no such subtree, in other words on either side,
         // where the reference refused at the same subtree or at none
-        // that the batch opens, or at one that is no shallower.
+        // that the batch opens, or at one that is as deep and comes
+        // before it in the order of paths.
         let none = AtALeftRecord {
             subtrees: &[],
             ..at
@@ -5523,6 +5532,36 @@ mod tests {
             ..at
         };
         assert_eq!(of_left(&as_deep, was, is, &at_as_deep), None);
+        // At one that is as deep and comes after it in the order of
+        // paths, the batch came to it afterwards: of the family, in
+        // whichever order the batch lists the two.
+        let later = [
+            delete(&[b"p", b"t", &[1]], b"k"),
+            delete(&[b"p", b"u", &[2]], &[1]),
+        ];
+        let at_later = AtALeftRecord {
+            reference_said: &words("p/u", "0x02"),
+            ..at
+        };
+        for listed in [[0, 1], [1, 0]] {
+            let batch = Op::Batch(listed.map(|at| later[at].clone()).to_vec());
+            assert_eq!(of_left(&batch, was, is, &at_later), family, "{listed:?}");
+            let read_no_more = AtALeftRecord {
+                reference_read_more: false,
+                ..at_later
+            };
+            assert_eq!(of_left(&batch, was, is, &read_no_more), None, "{listed:?}");
+        }
+        // A deeper one comes before it.
+        let deeper = Op::Batch(vec![
+            delete(&[b"p", b"t", &[1]], b"k"),
+            delete(&[b"p", b"u", &[2], &[3]], &[1]),
+        ]);
+        let at_deeper = AtALeftRecord {
+            reference_said: &words("p/u/0x02", "0x03"),
+            ..at
+        };
+        assert_eq!(of_left(&deeper, was, is, &at_deeper), None);
         // From grove version 4 on the order is the one listed: the
         // reference's refusal is for the subtree of an operation that
         // is listed after the one into the kept subtree, whatever its
