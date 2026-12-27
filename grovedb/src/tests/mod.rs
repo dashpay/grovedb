@@ -99,6 +99,7 @@ mod direct_insert_indexed_tests;
 mod error_display_tests;
 mod estimated_costs_average_case_tests;
 mod estimated_costs_worst_case_tests;
+#[cfg(feature = "estimated_costs")]
 mod fee_estimate_copies_tests;
 mod flat_drop_tests;
 mod get_cost_estimator_tests;

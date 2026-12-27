@@ -5,12 +5,10 @@
 
 use std::collections::HashMap;
 
-#[cfg(feature = "estimated_costs")]
 use grovedb_costs::{
     storage_cost::{removal::StorageRemovedBytes::NoStorageRemoval, StorageCost},
     OperationCost,
 };
-#[cfg(feature = "estimated_costs")]
 use grovedb_merk::estimated_costs::{
     average_case_costs::{
         EstimatedLayerCount::ApproximateElements,
@@ -20,13 +18,10 @@ use grovedb_merk::estimated_costs::{
     },
     worst_case_costs::{WorstCaseLayerInformation, WorstCaseLayerInformation::MaxElementsNumber},
 };
-#[cfg(feature = "estimated_costs")]
 use grovedb_merk::tree_type::TreeType;
 use grovedb_version::version::GroveVersion;
-#[cfg(feature = "estimated_costs")]
 use grovedb_version::version::{v1::GROVE_V1, v5::GROVE_V5};
 
-#[cfg(feature = "estimated_costs")]
 use crate::batch::estimated_costs::EstimatedCostsType::{AverageCaseCostsType, WorstCaseCostsType};
 use crate::{
     batch::{key_info::KeyInfo, BatchApplyOptions, GroveOp, KeyInfoPath, QualifiedGroveDbOp},
@@ -53,7 +48,6 @@ fn avg_layers(
         .collect()
 }
 
-#[cfg(feature = "estimated_costs")]
 fn worst_layers(
     entries: Vec<(Vec<&[u8]>, WorstCaseLayerInformation)>,
 ) -> HashMap<KeyInfoPath, WorstCaseLayerInformation> {
@@ -72,7 +66,6 @@ fn worst_layers(
         .collect()
 }
 
-#[cfg(feature = "estimated_costs")]
 fn normal_subtrees_layer(n: u32) -> EstimatedLayerInformation {
     EstimatedLayerInformation {
         tree_type: TreeType::NormalTree,
@@ -81,7 +74,6 @@ fn normal_subtrees_layer(n: u32) -> EstimatedLayerInformation {
     }
 }
 
-#[cfg(feature = "estimated_costs")]
 fn normal_items_layer(n: u32) -> EstimatedLayerInformation {
     EstimatedLayerInformation {
         tree_type: TreeType::NormalTree,
@@ -90,7 +82,6 @@ fn normal_items_layer(n: u32) -> EstimatedLayerInformation {
     }
 }
 
-#[cfg(feature = "estimated_costs")]
 #[test]
 fn estimate_inserted_merks_skips_get_merk_for_newly_inserted_tree() {
     let gv = &GROVE_V5;
@@ -203,7 +194,6 @@ fn estimate_inserted_merks_skips_get_merk_for_newly_inserted_tree() {
     );
 }
 
-#[cfg(feature = "estimated_costs")]
 #[test]
 fn estimate_base_merk_loaded_once_across_level_zero_and_root_update() {
     let gv = &GROVE_V5;
@@ -279,7 +269,6 @@ fn estimate_base_merk_loaded_once_across_level_zero_and_root_update() {
     );
 }
 
-#[cfg(feature = "estimated_costs")]
 #[test]
 fn estimate_indexed_tree_bubbles_secondary_axes_to_parent() {
     let gv = &GROVE_V5;
@@ -351,7 +340,6 @@ fn estimate_indexed_tree_bubbles_secondary_axes_to_parent() {
     );
 }
 
-#[cfg(feature = "estimated_costs")]
 #[test]
 fn estimate_refuses_invalid_batches_with_exact_errors() {
     let gv = &GROVE_V5;
