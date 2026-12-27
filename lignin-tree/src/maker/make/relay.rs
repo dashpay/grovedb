@@ -70,12 +70,12 @@
 //! records to the pass after it. A pass is in memory alone; after an
 //! open the caller has none and begins one.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use lignin_format::v2::{Error as FormatError, PageNumber, Slot};
 use lignin_store::v2::Pages;
 
-use super::{Layout, Made, Pg, To, CAP, NEAR, SLOT_ENTRY};
+use super::{fast::Set as HashSet, Layout, Made, Pg, To, CAP, NEAR, SLOT_ENTRY};
 use crate::maker::{
     error::{GroupFault, MakeError},
     group::RootKind,

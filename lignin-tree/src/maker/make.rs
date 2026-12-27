@@ -41,7 +41,7 @@
 //! when such pages share out what they hold, and when a Merk gets pages
 //! of its own.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
 use lignin_format::v2::{
     flat,
@@ -64,11 +64,14 @@ use super::{
     values::Body,
 };
 
+mod fast;
 mod outside;
 mod relay;
 mod rows;
 
 pub use relay::Pass;
+
+use fast::{Map as HashMap, Set as HashSet};
 
 use outside::{Mrk, Next, Vop, Vp};
 use rows::{Fe, Fk, Fp, Fref};
@@ -1046,22 +1049,22 @@ fn lay_out_with<P: Pages, G: Group>(
     let mut layout = Layout {
         recs: Vec::new(),
         pages: Vec::new(),
-        by_place: HashMap::new(),
-        fresh: HashMap::new(),
+        by_place: HashMap::default(),
+        fresh: HashMap::default(),
         naming: false,
-        dangling: HashMap::new(),
-        by_number: HashMap::new(),
+        dangling: HashMap::default(),
+        by_number: HashMap::default(),
         suspect: BTreeSet::new(),
         sparse: BTreeSet::new(),
         roots: Vec::new(),
         merks: Vec::new(),
-        by_generation: HashMap::new(),
+        by_generation: HashMap::default(),
         vps: Vec::new(),
-        by_vnumber: HashMap::new(),
+        by_vnumber: HashMap::default(),
         long_gone: Vec::new(),
         relen: Vec::new(),
         fps: Vec::new(),
-        by_fnumber: HashMap::new(),
+        by_fnumber: HashMap::default(),
         flat_root: flat_root.map(Fref::At),
         covers: group.covers(),
         counter: group.counter(),
@@ -1070,7 +1073,7 @@ fn lay_out_with<P: Pages, G: Group>(
     };
     // The entries by the place of their record, for the links of an
     // entry that states hashes alone.
-    let mut at_place: HashMap<NodePlace, Identity> = HashMap::new();
+    let mut at_place: HashMap<NodePlace, Identity> = HashMap::default();
     let mut last: Option<Identity> = None;
     for entry in group.entries() {
         if last.is_some_and(|last| last >= entry.identity) {
@@ -1131,12 +1134,12 @@ fn lay_out_with<P: Pages, G: Group>(
             return Err(GroupFault::RootRow.into());
         }
     }
-    let mut reached: HashSet<Identity> = HashSet::new();
+    let mut reached: HashSet<Identity> = HashSet::default();
     let mut waiting: Vec<Visit> = Vec::new();
     // The Merk in which the epoch below named a node, by the node's
     // place: of what a record named that the group states anew or
     // removes.
-    let mut was_in: HashMap<NodePlace, Generation> = HashMap::new();
+    let mut was_in: HashMap<NodePlace, Generation> = HashMap::default();
     for (position, root) in group.roots().enumerate() {
         let to = root.root.map(to_of);
         let merk = layout.merk(Mrk::new(
