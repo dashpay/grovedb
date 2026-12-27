@@ -281,3 +281,38 @@ fn a_write_by_the_push_function_is_seen_by_the_next_key() {
         );
     });
 }
+
+#[test]
+fn a_commit_ends_the_reuse_except_on_a_snapshot() {
+    use crate::util::compat::{merk_optional_tx, QueryMerk};
+    use grovedb_merk::element::get::ElementFetchFromStorageExtensions;
+    let v = GroveVersion::latest();
+    let db = make_test_grovedb(v);
+    insert(&db, TEST_LEAF, 0, Element::new_item(vec![0]), v);
+    let live = db.start_transaction();
+    let snapshot = db.start_snapshot_read_transaction();
+    for (tx, expected_opens, expected_value) in [(&snapshot, 1, 0), (&live, 2, 2)] {
+        let opens = std::cell::Cell::new(0);
+        let mut slot = None;
+        let mut read = || {
+            QueryMerk::read(
+                &mut slot,
+                tx,
+                || {
+                    opens.set(opens.get() + 1);
+                    merk_optional_tx(&db.db, (&[TEST_LEAF]).into(), tx, None, v)
+                },
+                |merk| Element::get(merk, [0], true, v).map_err(Into::into),
+            )
+        };
+        let first = read();
+        insert(&db, TEST_LEAF, 0, Element::new_item(vec![2]), v);
+        let second = read();
+        assert_eq!(
+            second.value.unwrap(),
+            Element::new_item(vec![expected_value])
+        );
+        assert_eq!(first.cost, second.cost);
+        assert_eq!(opens.get(), expected_opens);
+    }
+}

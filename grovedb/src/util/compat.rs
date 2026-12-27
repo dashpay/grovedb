@@ -169,14 +169,22 @@ impl<'a> QueryMerk<'a> {
         open: impl FnOnce() -> CostResult<ReadMerk<'a>, Error>,
         get: impl Fn(&ReadMerk<'a>) -> CostResult<Element, Error>,
     ) -> CostResult<Element, Error> {
-        let sequence = tx.latest_sequence_number();
+        // Later commits do not change what a snapshot reads.
+        let latest = || {
+            if tx.is_snapshot_read() {
+                0
+            } else {
+                tx.latest_sequence_number()
+            }
+        };
+        let sequence = latest();
         if let Some(cached) = slot
             && cached.sequence == sequence
         {
             let result = get(&cached.merk);
             // Plain transactions read live data. Discard a hit spanning a commit
             // and repeat the original open and get, charging only that attempt.
-            if sequence == tx.latest_sequence_number() {
+            if sequence == latest() {
                 return result.add_cost(cached.open_cost.clone());
             }
         }
