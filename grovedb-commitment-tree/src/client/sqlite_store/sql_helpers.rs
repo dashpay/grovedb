@@ -115,19 +115,17 @@ pub(crate) fn sql_get_shard(
         )
         .optional()?;
 
-    match row {
-        None => Ok(None),
-        Some(data) => {
-            let mut pos = 0;
-            let tree = deserialize_tree(&data, &mut pos)?;
-            let located = LocatedTree::from_parts(shard_root, tree).map_err(|addr| {
-                SqliteShardStoreError::Serialization(format!(
-                    "tree extends beyond shard root at {addr:?}"
-                ))
-            })?;
-            Ok(Some(located))
-        }
-    }
+    row.map(|data| parse_shard(shard_root, &data)).transpose()
+}
+
+pub(crate) fn parse_shard(
+    shard_root: Address,
+    data: &[u8],
+) -> Result<LocatedPrunableTree<MerkleHashOrchard>, SqliteShardStoreError> {
+    let tree = deserialize_tree(data, &mut 0)?;
+    LocatedTree::from_parts(shard_root, tree).map_err(|addr| {
+        SqliteShardStoreError::Serialization(format!("tree extends beyond shard root at {addr:?}"))
+    })
 }
 
 pub(crate) fn sql_last_shard(

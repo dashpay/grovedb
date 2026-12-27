@@ -20,7 +20,7 @@ use shardtree::{
 };
 
 use super::{
-    sql_helpers::{sql_get_cap, sql_get_checkpoint_at_depth, sql_get_shard, sql_last_shard},
+    sql_helpers::{parse_shard, sql_get_cap, sql_get_checkpoint_at_depth, sql_last_shard},
     SqliteShardStore, SqliteShardStoreError, SHARD_HEIGHT,
 };
 use crate::{
@@ -315,10 +315,24 @@ fn load(
     checkpoint_depth: Option<usize>,
     position: Option<Position>,
 ) -> Result<Option<Roots>, SqliteShardStoreError> {
-    let committed = conn.is_autocommit();
-    let _snapshot = committed
+    let snapshot = conn
+        .is_autocommit()
         .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Deferred))
         .transpose()?;
+    let roots = read(conn, checkpoint_depth, position, snapshot.is_some())?;
+    // Dropping it would call the wallet's rollback hook.
+    if let Some(snapshot) = snapshot {
+        snapshot.commit()?;
+    }
+    Ok(roots)
+}
+
+fn read(
+    conn: &Connection,
+    checkpoint_depth: Option<usize>,
+    position: Option<Position>,
+    committed: bool,
+) -> Result<Option<Roots>, SqliteShardStoreError> {
     let tip = match checkpoint_depth {
         Some(depth) => sql_get_checkpoint_at_depth(conn, depth)?.and_then(|(_, c)| c.position()),
         None => sql_last_shard(conn)?.and_then(|shard| shard.max_position()),
@@ -349,21 +363,24 @@ fn load(
     let mut rows = stmt.query([last])?;
     while let Some(row) = rows.next()? {
         let index = row.get(0)?;
-        let digest = digest(row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?);
+        // Tables made before the check for it can have negative numbers.
+        let Ok(shard) = u64::try_from(index) else {
+            return Ok(None);
+        };
+        let data = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+        let digest = digest(data);
         roots.digests.insert(index, digest);
-        let addr = Address::from_parts(SHARD_HEIGHT.into(), index as u64);
+        let addr = Address::from_parts(SHARD_HEIGHT.into(), shard);
         let cold = roots.known(node(addr), &digest).is_none();
         if index == last || index == target || cold {
-            let shard = sql_get_shard(conn, addr)?;
-            shard.map(|shard| roots.store.put_shard(shard));
+            let Ok(()) = roots.store.put_shard(parse_shard(addr, data)?);
         }
         if cold && addr.max_position() <= tip {
-            roots.cold.push(index as u64);
+            roots.cold.push(shard);
         }
         #[cfg(debug_assertions)]
         if u64::from(tip) < MAX_CHECKED_NOTES {
-            let shard = sql_get_shard(conn, addr)?;
-            shard.map(|shard| roots.uncached.put_shard(shard));
+            let Ok(()) = roots.uncached.put_shard(parse_shard(addr, data)?);
         }
     }
     roots.cold.sort_unstable();

@@ -5,11 +5,14 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
-use incrementalmerkletree::{frontier::Frontier, Address, Marking, Position, Retention};
+use incrementalmerkletree::{frontier::Frontier, Address, Hashable, Marking, Position, Retention};
 use orchard::tree::{Anchor, MerkleHashOrchard, MerklePath};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use rusqlite::{
@@ -19,7 +22,7 @@ use rusqlite::{
 use shardtree::{store::ShardStore, ShardTree, Tree};
 
 use super::{ClientPersistentCommitmentTree, SqliteShardStore, SHARD_HEIGHT};
-use crate::test_utils::test_leaf;
+use crate::{commitment_frontier::merkle_hash_from_bytes, test_utils::test_leaf};
 
 struct Wallet {
     conn: Arc<Mutex<Connection>>,
@@ -681,4 +684,67 @@ fn whole_and_pruned_shards_hashed_together_match_shardtree() {
         }
     }
     assert_eq!(checked, rows.len());
+}
+
+/// Hashes every leaf with `orchard`, without any tree code.
+fn root_of(leaves: u64) -> MerkleHashOrchard {
+    let leaf = |i| merkle_hash_from_bytes(&test_leaf(i)).unwrap();
+    let hashes = (0..leaves).map(leaf).collect::<Vec<_>>();
+    let up = |hashes: Vec<_>, level: u8| {
+        let empty = MerkleHashOrchard::empty_root(level.into());
+        let combine = |pair: &[_]| {
+            let right = pair.get(1).unwrap_or(&empty);
+            MerkleHashOrchard::combine(level.into(), &pair[0], right)
+        };
+        hashes.chunks(2).map(combine).collect()
+    };
+    (0..32).fold(hashes, up)[0]
+}
+
+#[test]
+fn notes_in_a_partial_last_shard_count() {
+    for leaves in [1, 16, 17, 31, 33, 145, 160, 161] {
+        let mut wallet = Wallet::in_memory(10);
+        wallet.append(0..leaves);
+        wallet.tree.checkpoint(1).unwrap();
+        let root = wallet.plain.store().cached_root();
+        assert_eq!(root, Some(root_of(leaves)), "{leaves} notes");
+        wallet.check();
+    }
+}
+
+#[test]
+fn queries_do_not_call_the_rollback_hook() {
+    let mut wallet = Wallet::in_memory(10);
+    wallet.append(0..40);
+    wallet.tree.checkpoint(1).unwrap();
+    let rollbacks = Arc::new(AtomicUsize::new(0));
+    let count = rollbacks.clone();
+    let hook = move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    };
+    wallet
+        .conn
+        .lock()
+        .unwrap()
+        .rollback_hook(Some(hook))
+        .unwrap();
+    wallet.check();
+    assert!(!wallet.cache().is_empty());
+    assert_eq!(rollbacks.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_negative_shard_number_is_left_to_the_uncached_tree() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE commitment_tree_shards (
+            shard_index INTEGER PRIMARY KEY, shard_data BLOB NOT NULL)",
+    )
+    .unwrap();
+    let mut wallet = Wallet::open(conn, 10);
+    wallet.append(0..40);
+    wallet.tree.checkpoint(1).unwrap();
+    wallet.sql("INSERT INTO commitment_tree_shards SELECT -1, shard_data FROM commitment_tree_shards WHERE shard_index = 0");
+    wallet.check_not_cached();
 }

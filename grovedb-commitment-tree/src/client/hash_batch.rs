@@ -7,7 +7,10 @@
 
 use std::{
     panic::resume_unwind,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    },
     thread::Builder,
 };
 
@@ -83,7 +86,10 @@ pub(super) fn combine_pairs(
 
 /// The point every hash starts from.
 fn start() -> Affine {
-    Point::hash_to_curve(Q_PERSONALIZATION)(b"z.cash:Orchard-MerkleCRH").to_affine()
+    static START: LazyLock<Affine> = LazyLock::new(|| {
+        Point::hash_to_curve(Q_PERSONALIZATION)(b"z.cash:Orchard-MerkleCRH").to_affine()
+    });
+    *START
 }
 
 /// Checks one hash of the batch, and leaves all of them to `orchard` if it differs.
