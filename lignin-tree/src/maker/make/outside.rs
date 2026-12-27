@@ -269,7 +269,7 @@ impl Layout {
         while let Some(to) = at {
             let index = self.rec_at(pages, to)?;
             let rec = &self.recs[index];
-            let link = match key.cmp(&rec.key) {
+            let link = match key.cmp(rec.key.get(self.image_of(rec))) {
                 Ordering::Equal => return Ok(Some(index)),
                 Ordering::Less => &rec.left,
                 Ordering::Greater => &rec.right,
@@ -293,7 +293,7 @@ impl Layout {
         while let Some(to) = at {
             let index = self.rec_at(pages, to)?;
             let rec = &self.recs[index];
-            let order = rec.key.as_slice().cmp(key);
+            let order = rec.key.get(self.image_of(rec)).cmp(key);
             let (is_nearer, goes_right) = match above {
                 false => (order == Ordering::Less, order == Ordering::Less),
                 true => (order == Ordering::Greater, order != Ordering::Greater),
@@ -542,7 +542,7 @@ impl Layout {
             };
             match self.vof(pages, rec)? {
                 Some(below) if self.vps[below].own && below != page => break below,
-                _ => key = self.recs[rec].key.clone(),
+                _ => key = self.key(rec).to_vec(),
             }
         };
         let mut steps = 0usize;
@@ -824,7 +824,7 @@ impl Layout {
     /// The entry of the value `bytes` of the record `rec`. It states the
     /// length of Merk's record as the record is now.
     fn ventry(&self, rec: usize, bytes: Vec<u8>) -> Result<Ve, MakeError> {
-        let (identity, key) = (self.recs[rec].identity, &self.recs[rec].key);
+        let (identity, key) = (self.recs[rec].identity, self.key(rec));
         let merk_len = self.recs[rec].merk_len(bytes.len());
         let (body, fresh) = match value::is_whole(key.len(), bytes.len()) {
             true => (Body::Whole(bytes.into_boxed_slice()), None),
@@ -848,7 +848,7 @@ impl Layout {
             node: held::NONE,
             identity,
             merk_len,
-            key: key.as_slice().into(),
+            key: key.into(),
             body,
         };
         Ok(Ve {
@@ -1068,7 +1068,7 @@ impl Layout {
     ) -> Result<(), MakeError> {
         let mut beside: [Option<usize>; 2] = [None, None];
         for (side, above) in [false, true].into_iter().enumerate() {
-            let mut key = self.recs[rec].key.clone();
+            let mut key = self.key(rec).to_vec();
             while let Some(node) = self.beside(pages, merk, &key, above)? {
                 let waits = matches!(
                     self.recs[node].value,
@@ -1081,7 +1081,7 @@ impl Layout {
                     beside[side] = self.vof(pages, node)?;
                     break;
                 }
-                key = self.recs[node].key.clone();
+                key = self.key(node).to_vec();
             }
         }
         let own = (beside.iter().flatten().copied()).find(|&page| self.vps[page].own);
