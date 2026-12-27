@@ -45,6 +45,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     thread,
 };
 
@@ -872,17 +873,106 @@ fn nothing_is_missing_from_a_record_on_any_grove_version() {
     assert_eq!(found, OF_THE_VALUE_ALONE);
 }
 
+/// What a run over a grove that is kept on disk counted.
+struct Kept {
+    /// The grove's root hash, in hexadecimal.
+    root_hash: String,
+    /// The records of the grove.
+    records: u64,
+    /// Those of them whose value lies outside the record.
+    outside: u64,
+    /// Of each value that was checked: its length, and the length of
+    /// Merk's record of its node.
+    found: Vec<(usize, usize)>,
+    /// What the checks of those values counted.
+    tally: Tally,
+}
+
+impl Kept {
+    /// How many of the checked values have `low` bytes or more and less
+    /// than `high`, and how many of those have an entry that states
+    /// `FF FF`: Merk's record of the node has 65,535 bytes or more.
+    fn within(&self, low: usize, high: usize) -> (usize, usize) {
+        let of = || (self.found.iter()).filter(|(value, _)| (low..high).contains(value));
+        (
+            of().count(),
+            of().filter(|(_, record)| *record >= 65_535).count(),
+        )
+    }
+}
+
+/// Opens the grove on RocksDB in `dir` and checks each record of it whose
+/// value lies outside the record and has `from` bytes or more, as every
+/// record of the suite is checked: the value is written into a value page
+/// and the pages of a long value, read back, and held to Merk's own bytes
+/// of the record, the value and the length of Merk's record that its
+/// entry states. A value that lies in its record has no entry and is not
+/// taken, whatever `from` is.
+///
+/// The grove's root hash is taken and printed before anything is counted,
+/// and held to `root` where one is given: the hash in hexadecimal, or its
+/// first and its last digits with `..` between them.
+fn check_kept_grove(dir: &Path, from: usize, root: Option<&str>) -> Kept {
+    let grove_version = GROVE_VERSIONS.last().expect("a grove version");
+    let db = GroveDb::open(dir).expect("the grove opens");
+    let root_hash = db.root_hash(None, grove_version).unwrap();
+    let root_hash: String = (root_hash.expect("the root hash").iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("the root hash of the grove: {root_hash}");
+    if let Some(expected) = root {
+        let (first, last) = expected.split_once("..").unwrap_or((expected, ""));
+        assert!(
+            root_hash.starts_with(first) && root_hash.ends_with(last),
+            "the grove is not the one with the root hash {expected}"
+        );
+    }
+    let mut tally = Tally::default();
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    let (mut records, mut outside) = (0u64, 0u64);
+    check_grove_where(
+        "the kept grove",
+        &db,
+        grove_version,
+        &mut tally,
+        &mut |key, record| {
+            let value_len = parts(key, record, grove_version).value.len();
+            records += 1;
+            if value_len <= INLINE_VALUE_MAX {
+                return false;
+            }
+            outside += 1;
+            if value_len < from {
+                return false;
+            }
+            found.push((value_len, record.len()));
+            true
+        },
+    );
+    // Each value that was taken was checked, lies outside its record, and
+    // its entry states `FF FF` exactly where the record has 65,535 bytes
+    // or more. A record is its value and 66 bytes at the least.
+    let by_arithmetic = found.iter().filter(|(_, record)| *record >= 65_535).count();
+    assert_eq!(tally.nodes, found.len() as u64);
+    assert_eq!(tally.outside, found.len() as u64);
+    assert_eq!(tally.by_arithmetic, by_arithmetic as u64);
+    assert!(found.iter().all(|(value, record)| record - value >= 66));
+    Kept {
+        root_hash,
+        records,
+        outside,
+        found,
+        tally,
+    }
+}
+
 /// The long values of a grove that is kept on disk: each record whose
-/// value has `LIGNIN_V2_RECORD_FROM` bytes or more (4,096 where it is not
-/// set) is written as the others are, its value into a value page and the
-/// pages of a long value, read back, and held to Merk's own bytes of it:
-/// the value, and the length of Merk's record that its entry states.
+/// value lies outside it and has `LIGNIN_V2_RECORD_FROM` bytes or more
+/// (4,096 where it is not set) is checked by [`check_kept_grove`].
 ///
 /// `LIGNIN_V2_RECORD_GROVE` is the directory of a grove on RocksDB. It is
 /// opened as GroveDB opens it, which writes to it: give it a copy. The
-/// grove's root hash is printed before anything is counted, and held to
-/// `LIGNIN_V2_RECORD_ROOT` where that is set: the hash in hexadecimal, or
-/// its first and its last digits with `..` between them.
+/// grove's root hash is held to `LIGNIN_V2_RECORD_ROOT` where that is set.
 #[test]
 #[ignore = "reads a copy of a grove on RocksDB, named in LIGNIN_V2_RECORD_GROVE"]
 fn the_long_values_of_a_kept_grove_state_the_length_of_merks_record() {
@@ -891,74 +981,95 @@ fn the_long_values_of_a_kept_grove_state_the_length_of_merks_record() {
         Ok(from) => from.parse().expect("a number of bytes"),
         Err(_) => 4096,
     };
-    let grove_version = GROVE_VERSIONS.last().expect("a grove version");
+    let root = std::env::var("LIGNIN_V2_RECORD_ROOT").ok();
     on_a_big_stack(|| {
-        let db = GroveDb::open(&dir).expect("the grove opens");
-        let root_hash = db.root_hash(None, grove_version).unwrap();
-        let root_hash: String = (root_hash.expect("the root hash").iter())
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        println!("the root hash of the grove: {root_hash}");
-        if let Ok(expected) = std::env::var("LIGNIN_V2_RECORD_ROOT") {
-            let (first, last) = expected.split_once("..").unwrap_or((&expected, ""));
-            assert!(
-                root_hash.starts_with(first) && root_hash.ends_with(last),
-                "the grove is not the one with the root hash {expected}"
-            );
-        }
-        let mut tally = Tally::default();
-        // The length of each value that is checked, and of Merk's record
-        // of its node.
-        let mut found: Vec<(usize, usize)> = Vec::new();
-        let (mut records, mut outside) = (0u64, 0u64);
-        check_grove_where(
-            "the kept grove",
-            &db,
-            grove_version,
-            &mut tally,
-            &mut |key, record| {
-                let value_len = parts(key, record, grove_version).value.len();
-                records += 1;
-                outside += u64::from(value_len > INLINE_VALUE_MAX);
-                if value_len < from {
-                    return false;
-                }
-                found.push((value_len, record.len()));
-                true
-            },
+        let kept = check_kept_grove(Path::new(&dir), from, root.as_deref());
+        println!(
+            "{} records, {} with the value outside",
+            kept.records, kept.outside
         );
-        println!("{records} records, {outside} with the value outside");
-        let within = |low: usize, high: usize| {
-            let of: Vec<_> = (found.iter())
-                .filter(|(value, _)| (low..high).contains(value))
-                .collect();
-            let by_arithmetic = of.iter().filter(|(_, record)| *record >= 65_535).count();
-            (of.len(), by_arithmetic)
-        };
         for (name, low, high) in [
             ("less than 4 KiB", 0, 4 << 10),
             ("4 KiB to 16 KiB", 4 << 10, 16 << 10),
             ("16 KiB to 64 KiB", 16 << 10, 64 << 10),
             ("64 KiB or more", 64 << 10, usize::MAX),
         ] {
-            let (values, by_arithmetic) = within(low, high);
+            let (values, by_arithmetic) = kept.within(low, high);
             println!("values of {name}: {values}, {by_arithmetic} of them state FF FF");
         }
-        println!("of them longer than a page's entry: {}", tally.long);
-        let (values, by_arithmetic) = within(from, usize::MAX);
-        let shortest = found.iter().min().expect("a value of that length");
-        let longest = found.iter().max().expect("a value of that length");
+        println!("of them longer than a page's entry: {}", kept.tally.long);
+        let (values, by_arithmetic) = kept.within(0, usize::MAX);
+        let shortest = kept.found.iter().min().expect("a value of that length");
+        let longest = kept.found.iter().max().expect("a value of that length");
         println!(
-            "values of {from} bytes or more: {values}, each written, read back and held to \
-             Merk's bytes in three layouts; {by_arithmetic} state FF FF; the shortest has \
-             {} bytes in a record of {}, the longest {} in a record of {}",
+            "values outside their records of {from} bytes or more: {values}, each written, \
+             read back and held to Merk's bytes in three layouts; {by_arithmetic} state FF FF; \
+             the shortest has {} bytes in a record of {}, the longest {} in a record of {}",
             shortest.0, shortest.1, longest.0, longest.1
         );
-        assert_eq!(tally.nodes, values as u64);
-        assert_eq!(tally.outside, values as u64);
-        assert_eq!(tally.by_arithmetic, by_arithmetic as u64);
-        // A record is its value and 66 bytes at the least.
-        assert!(found.iter().all(|(value, record)| record - value >= 66));
+    });
+}
+
+/// The run over a kept grove, on the grove that the workload of large
+/// values leaves in a directory: from whatever length it starts, it takes
+/// the values that lie outside their records and no other, and it holds
+/// the grove to a root hash it is given.
+#[test]
+fn the_run_over_a_kept_grove_takes_the_values_outside_their_records() {
+    let grove_version = GROVE_VERSIONS.last().expect("a grove version");
+    let dir = tempfile::tempdir().expect("temp dir");
+    on_a_big_stack(|| {
+        let workload = (Workload::suite(Features::for_grove_version(grove_version)).into_iter())
+            .find(|workload| workload.name() == "large-values")
+            .expect("the workload of large values");
+        {
+            let db = GroveDb::open(dir.path()).expect("open");
+            simulate(
+                workload.name(),
+                &db,
+                workload.stream(SEED),
+                grove_version,
+                &[],
+                Run {
+                    sample_every: 0,
+                    check_every: 0,
+                    verify_mirror: false,
+                },
+                |_, _, _| {},
+            );
+        }
+        // From no length at all: every value outside its record, and none
+        // of those that lie in their records.
+        let all = check_kept_grove(dir.path(), 0, None);
+        println!(
+            "{} records, {} with the value outside, {} of them long, {} state FF FF",
+            all.records, all.outside, all.tally.long, all.tally.by_arithmetic
+        );
+        assert!(all.records > all.outside, "no value lies in its record");
+        assert_eq!(all.found.len() as u64, all.outside);
+        assert!(all.found.iter().all(|(value, _)| *value > INLINE_VALUE_MAX));
+        // The grove holds values that are whole in a page, long values, and
+        // records on both sides of what two bytes state.
+        assert!(all.tally.long > 0 && all.outside > all.tally.long);
+        assert!(all.tally.by_arithmetic > 0 && all.tally.long > all.tally.by_arithmetic);
+        let (values, by_arithmetic) = all.within(0, usize::MAX);
+        assert_eq!(
+            (values as u64, by_arithmetic as u64),
+            (all.outside, all.tally.by_arithmetic)
+        );
+        // From a page on, under the root hash of the first run, whole and
+        // by its first and last digits: the same values, less the shorter.
+        let ends = format!("{}..{}", &all.root_hash[..8], &all.root_hash[60..]);
+        for root in [all.root_hash.as_str(), ends.as_str()] {
+            let long = check_kept_grove(dir.path(), 4096, Some(root));
+            assert_eq!((long.records, long.outside), (all.records, all.outside));
+            let expected: Vec<_> = (all.found.iter().copied())
+                .filter(|(value, _)| *value >= 4096)
+                .collect();
+            assert_eq!(long.found, expected);
+            assert!(!long.found.is_empty() && long.found.len() < all.found.len());
+            assert_eq!(long.tally.long, long.found.len() as u64);
+        }
     });
 }
 
