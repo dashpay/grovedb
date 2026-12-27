@@ -836,7 +836,9 @@ assert_eq!(anchor_before, anchor_after);  // same anchor, no re-scan needed
 
 **Appending many notes:** each `append` is its own SQLite commit. A sync should pass
 its notes to `append_batch` in groups instead: the result is the same, each group is
-one commit, and a group that fails leaves the tree unchanged.
+one commit, and a group that fails leaves the tree unchanged. On a shared connection
+with a transaction already open, neither call commits: the notes are saved when that
+transaction commits, and lost if it rolls back.
 
 **Shared connection example** (for wallets with an existing SQLite database):
 

@@ -140,7 +140,9 @@ impl ClientPersistentCommitmentTree {
     /// # Atomicity
     ///
     /// The batch runs inside a SQLite savepoint. On `Err` none of its notes
-    /// were added and the persisted tree state is unchanged.
+    /// were added and the persisted tree state is unchanged. If the caller has
+    /// a transaction open on a shared connection, the batch becomes part of it
+    /// and is saved only when that transaction commits.
     pub fn append_batch(
         &mut self,
         notes: impl IntoIterator<Item = ([u8; 32], Retention<u32>)>,
