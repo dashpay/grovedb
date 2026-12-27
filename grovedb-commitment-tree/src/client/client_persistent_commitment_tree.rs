@@ -42,7 +42,7 @@ use crate::commitment_frontier::{merkle_hash_from_bytes, CommitmentTreeError};
 
 /// Persistent Orchard commitment tree backed by SQLite.
 ///
-/// Same API as
+/// Works like
 /// [`ClientMemoryCommitmentTree`](crate::ClientMemoryCommitmentTree)
 /// but all state is persisted to a SQLite database. Drop and re-open from the
 /// same database to resume where you left off.
@@ -123,28 +123,67 @@ impl ClientPersistentCommitmentTree {
         cmx: [u8; 32],
         retention: Retention<u32>,
     ) -> Result<(), CommitmentTreeError> {
-        let leaf = merkle_hash_from_bytes(&cmx).ok_or(CommitmentTreeError::InvalidFieldElement)?;
+        self.append_batch([(cmx, retention)])
+    }
+
+    /// Append note commitments to the tree in order, as one operation.
+    ///
+    /// Leaves, checkpoints, anchors and witnesses are the same as after calling
+    /// [`append`](Self::append) for each note. Inserting the notes reads and
+    /// writes each shard once, and the batch is one SQLite commit, so prefer
+    /// this whenever more than one note is at hand, as in a sync.
+    ///
+    /// Checkpoint ids must be strictly increasing, within the batch and
+    /// against the stored checkpoints. Commitments and ids are checked before
+    /// anything is written. An empty batch does nothing.
+    ///
+    /// # Atomicity
+    ///
+    /// The batch runs inside a SQLite savepoint. On `Err` none of its notes
+    /// were added and the persisted tree state is unchanged.
+    pub fn append_batch(
+        &mut self,
+        notes: impl IntoIterator<Item = ([u8; 32], Retention<u32>)>,
+    ) -> Result<(), CommitmentTreeError> {
+        let leaves = notes
+            .into_iter()
+            .map(|(cmx, retention)| {
+                merkle_hash_from_bytes(&cmx)
+                    .map(|leaf| (leaf, retention))
+                    .ok_or(CommitmentTreeError::InvalidFieldElement)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if leaves.is_empty() {
+            return Ok(());
+        }
         // `ShardTree::batch_insert` (unlike `ShardTree::append`) does not
         // check checkpoint-id ordering before writing, and the SQLite store
         // would only reject the duplicate id after the shard row is already
         // persisted. Refuse here, before any mutation, with the same
         // strictly-increasing contract as `ShardTree::append`.
-        if let Retention::Checkpoint { id, .. } = &retention {
-            let max =
+        let mut checkpoint_ids = leaves
+            .iter()
+            .filter_map(|(_, retention)| match retention {
+                Retention::Checkpoint { id, .. } => Some(*id),
+                _ => None,
+            })
+            .peekable();
+        if checkpoint_ids.peek().is_some() {
+            let mut max =
                 self.inner.store().max_checkpoint_id().map_err(|e| {
                     CommitmentTreeError::InvalidData(format!("max_checkpoint_id: {e}"))
                 })?;
-            if max.as_ref() >= Some(id) {
-                return Err(CommitmentTreeError::CheckpointOutOfOrder {
-                    provided: *id,
-                    max: max.expect("comparison above requires max to be Some"),
-                });
+            for id in checkpoint_ids {
+                if let Some(max) = max.filter(|max| *max >= id) {
+                    return Err(CommitmentTreeError::CheckpointOutOfOrder { provided: id, max });
+                }
+                max = Some(id);
             }
         }
         let start = self.next_position()?;
         self.atomically(|tree| {
             tree.inner
-                .batch_insert(start, std::iter::once((leaf, retention)))
+                .batch_insert(start, leaves.into_iter())
                 .map_err(|e| CommitmentTreeError::InvalidData(format!("append failed: {e}")))?;
             Ok(())
         })

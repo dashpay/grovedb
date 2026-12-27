@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `undo_scope_depth` and `is_poisoned` on a transaction: how many undo scopes
   are open, and whether a failed rewind or a native savepoint set inside a
   scope left it usable only for a full `rollback`.
+- `ClientPersistentCommitmentTree::append_batch` appends many notes in one
+  SQLite commit. The tree is the same as after appending them one by one.
 
 ### Changed
 - Only for a transaction that uses undo scopes: a commit with a scope open is

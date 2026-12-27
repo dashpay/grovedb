@@ -834,6 +834,10 @@ let anchor_after = tree.anchor()?;
 assert_eq!(anchor_before, anchor_after);  // same anchor, no re-scan needed
 ```
 
+**Appending many notes:** each `append` is its own SQLite commit. A sync should pass
+its notes to `append_batch` in groups instead: the result is the same, each group is
+one commit, and a group that fails leaves the tree unchanged.
+
 **Shared connection example** (for wallets with an existing SQLite database):
 
 ```rust

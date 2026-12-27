@@ -30,6 +30,8 @@ mod client_persistent_commitment_tree;
 pub use client_persistent_commitment_tree::ClientPersistentCommitmentTree;
 
 #[cfg(all(test, feature = "sqlite"))]
+mod sqlite_append_batch_tests;
+#[cfg(all(test, feature = "sqlite"))]
 mod sqlite_client_tests;
 #[cfg(all(test, feature = "sqlite"))]
 mod sqlite_store_tests;
