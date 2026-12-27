@@ -1076,6 +1076,58 @@ fn a_file_that_somebody_else_put_where_a_checkpoint_is_built_is_not_removed() {
     }
 }
 
+/// A directory with entries that comes to the target between the
+/// creation's last look at it and the rename is not replaced either. The
+/// file layer refuses the rename, under one kind whichever error the file
+/// system has for a directory with entries, and the creation says that
+/// the target is there.
+#[test]
+fn a_target_that_gets_entries_between_the_last_look_and_the_rename_is_refused() {
+    let came = Arc::new(AtomicBool::new(false));
+    let (db, versions) = store_on_meddling(|plain, checkpoints| {
+        let target = checkpoints.join("1");
+        let built = built_in(&target);
+        let (looks, came) = (AtomicUsize::new(0), Arc::clone(&came));
+        // The creation looks at its target when it begins and once more
+        // before the rename, and behind that second look it lists the
+        // directory it built in. There the target gets a directory with a
+        // file.
+        let between = move |dir: &Path| -> std::io::Result<()> {
+            if dir == target {
+                looks.fetch_add(1, Ordering::SeqCst);
+            } else if dir == built
+                && looks.load(Ordering::SeqCst) == 2
+                && !came.swap(true, Ordering::SeqCst)
+            {
+                std::fs::create_dir(&target)?;
+                std::fs::write(target.join("kept"), b"as it was")?;
+            }
+            Ok(())
+        };
+        Meddling::before_list(plain, Box::new(between))
+    });
+    let mut world = World::new(&db, &versions);
+    block(&mut world, &mut Rng::new(79), 0, 10);
+    let target = checkpoints_in(&db).join("1");
+    let refused = checkpointer(&db, &versions).create(&target);
+    assert!(
+        came.load(Ordering::SeqCst),
+        "nothing came to the target: {refused:?}"
+    );
+    assert!(
+        matches!(&refused, Err(CheckpointError::TargetExists { target: named })
+            if *named == target),
+        "{refused:?}"
+    );
+    // What came there is as it was, and nothing of the creation is left
+    // beside it.
+    let kept = BTreeMap::from([(PathBuf::from("kept"), Some(b"as it was".to_vec()))]);
+    assert_eq!(everything_in(&StdVfs, &target), kept);
+    assert!(!staging(&target).exists());
+    assert_eq!(versions.pins_held(), 0);
+    world.check_committed();
+}
+
 /// A target of which the file layer does not say whether it is there is
 /// refused before anything is made for it: only a name that is known to
 /// be free is given to a checkpoint.

@@ -16,7 +16,8 @@
 //! | [`Vfs::sync_together`] | for each item of this backend, its call above, in the order of the list, until one fails | for its items on an APFS volume, `fsync` on each and then `fcntl(F_FULLFSYNC)` once for the volume, and for each other item of this backend its call above, until one fails |
 //! | [`Vfs::lock`] | `flock(LOCK_EX \| LOCK_NB)` | the same |
 //! | [`Vfs::hard_link`] | `linkat` | the same |
-//! | [`Vfs::rename`] | `rename` | the same |
+//! | [`Vfs::rename`] | `rename`; its `EEXIST` is answered as [`DirectoryNotEmpty`](std::io::ErrorKind::DirectoryNotEmpty) | the same |
+//! | [`Vfs::remove_dir`] | `rmdir`; its `EEXIST` is answered as [`DirectoryNotEmpty`](std::io::ErrorKind::DirectoryNotEmpty) | the same |
 //! | [`VfsFile::read_at`], [`VfsFile::write_at`] | `pread64`, `pwrite64` | `pread`, `pwrite` |
 //! | [`VfsFile::will_read`] | `posix_fadvise(POSIX_FADV_WILLNEED)` on the range | `fcntl(F_RDADVISE)` on the range; neither under Miri, which has no such call |
 //! | [`VfsFile::append`] | `write` on an `O_APPEND` descriptor | the same |
@@ -46,6 +47,16 @@
 //! [`Vfs::rename`] is `rename` for a directory as for a file. On Linux and
 //! on macOS that call replaces a directory only if it has no entries, and
 //! refuses to move a directory into itself.
+//!
+//! For a directory with entries, POSIX lets `rename` and `rmdir` each answer
+//! `ENOTEMPTY` or `EEXIST`, and file systems differ: to a rename onto such a
+//! directory XFS answers `EEXIST`, where ext4 and tmpfs answer `ENOTEMPTY`.
+//! `std` gives `ENOTEMPTY` as the contract's kind,
+//! [`DirectoryNotEmpty`](std::io::ErrorKind::DirectoryNotEmpty), and `EEXIST`
+//! as `AlreadyExists`. Neither call answers `EEXIST` for anything else, so
+//! [`Vfs::rename`] and [`Vfs::remove_dir`] answer it under the contract's
+//! kind as well, in an error whose text holds the system's own. An `EEXIST`
+//! of any other call is the contract's `AlreadyExists` and stays.
 //!
 //! [`Vfs::sync_dir`] and a [`SyncItem::Dir`] open their path with
 //! `O_DIRECTORY` on Linux on x86-64 and on AArch64 and on macOS, except
@@ -173,6 +184,7 @@
 
 use std::{
     any::Any,
+    fmt,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Write},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
@@ -188,13 +200,63 @@ const MAX_FILE_LEN: u64 = i64::MAX as u64;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdVfs;
 
+/// [`Vfs::rename`] by `rename`, which is the system's call, or in a test
+/// what answers in its place.
+fn rename_using(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    rename(from, to).map_err(entries_under_their_kind)
+}
+
+/// [`Vfs::remove_dir`] by `remove_dir`, as [`rename_using`].
+fn remove_dir_using(
+    path: &Path,
+    remove_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    remove_dir(path).map_err(entries_under_their_kind)
+}
+
+/// What `rename` or `rmdir` answered, with a directory with entries under
+/// the contract's kind whichever error the system has for it.
+///
+/// The system says `ENOTEMPTY` or `EEXIST`, as its file system likes. The
+/// first is [`ErrorKind::DirectoryNotEmpty`] as `std` gives it. The second
+/// is given that kind here, and keeps the system's error ([`HasEntries`]).
+/// Every other error comes as it is.
+fn entries_under_their_kind(error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(rustix::io::Errno::EXIST.raw_os_error()) {
+        return io::Error::new(ErrorKind::DirectoryNotEmpty, HasEntries(error));
+    }
+    error
+}
+
+/// The `EEXIST` that the system answered to a `rename` or an `rmdir` for
+/// a directory with entries, inside the error that is answered in its
+/// place.
+#[derive(Debug)]
+struct HasEntries(io::Error);
+
+impl fmt::Display for HasEntries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the directory has entries ({})", self.0)
+    }
+}
+
+impl std::error::Error for HasEntries {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl Vfs for StdVfs {
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn VfsFile>> {
         Ok(Box::new(StdFile::open(path, mode)?))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        fs::rename(from, to)
+        rename_using(from, to, |from, to| fs::rename(from, to))
     }
 
     fn hard_link(&self, original: &Path, link: &Path) -> io::Result<()> {
@@ -210,7 +272,7 @@ impl Vfs for StdVfs {
     }
 
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
-        fs::remove_dir(path)
+        remove_dir_using(path, |path| fs::remove_dir(path))
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {

@@ -27,6 +27,130 @@ mod conformance {
 mod device_probe;
 mod together;
 
+/// The error that `std` makes of the system's `errno`.
+fn system(errno: rustix::io::Errno) -> io::Error {
+    io::Error::from_raw_os_error(errno.raw_os_error())
+}
+
+#[test]
+fn a_directory_with_entries_has_the_contracts_kind_whichever_error_the_system_has() {
+    use rustix::io::Errno;
+    let (from, to) = (Path::new("from"), Path::new("to"));
+    // Each of the two calls, with what the system answers given in the
+    // system's place: no file system has to be the one that says `EEXIST`.
+    let rename = |errno: Errno| {
+        rename_using(from, to, |old, new| {
+            assert_eq!((old, new), (from, to));
+            Err(system(errno))
+        })
+    };
+    let remove_dir = |errno: Errno| {
+        remove_dir_using(to, |path| {
+            assert_eq!(path, to);
+            Err(system(errno))
+        })
+    };
+    type Call<'a> = (&'a str, &'a dyn Fn(Errno) -> io::Result<()>);
+    let calls: [Call<'_>; 2] = [("rename", &rename), ("remove_dir", &remove_dir)];
+    for (name, call) in calls {
+        // `EEXIST`, as XFS answers a rename onto a directory with entries.
+        let error = call(Errno::EXIST).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DirectoryNotEmpty, "{name}");
+        assert_eq!(error.raw_os_error(), None, "{name}");
+        // The system's own error is in what is answered: its text with its
+        // number, and the error itself.
+        let said = system(Errno::EXIST);
+        assert_eq!(said.kind(), ErrorKind::AlreadyExists);
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            format!("the directory has entries ({said})"),
+            "{name}"
+        );
+        let number = format!("os error {}", Errno::EXIST.raw_os_error());
+        assert!(text.contains(&number), "{name}: {text}");
+        let kept = (error.get_ref())
+            .and_then(|inner| inner.source())
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the system's error");
+        assert_eq!(
+            (kept.kind(), kept.raw_os_error()),
+            (said.kind(), said.raw_os_error()),
+            "{name}"
+        );
+        // `ENOTEMPTY`, as most file systems answer, has the contract's kind
+        // as `std` gives it and comes as it is.
+        let error = call(Errno::NOTEMPTY).unwrap_err();
+        assert_eq!(
+            (error.kind(), error.raw_os_error()),
+            (
+                ErrorKind::DirectoryNotEmpty,
+                Some(Errno::NOTEMPTY.raw_os_error())
+            ),
+            "{name}"
+        );
+        // Every other error of the system comes as it is.
+        for errno in [
+            Errno::NOENT,
+            Errno::NOTDIR,
+            Errno::ISDIR,
+            Errno::INVAL,
+            Errno::XDEV,
+            Errno::NOSPC,
+            Errno::ACCESS,
+            Errno::BUSY,
+            Errno::IO,
+        ] {
+            let error = call(errno).unwrap_err();
+            assert_eq!(
+                (error.kind(), error.raw_os_error()),
+                (system(errno).kind(), Some(errno.raw_os_error())),
+                "{name}: {errno:?}"
+            );
+        }
+    }
+    // What the system does is answered with `Ok`.
+    assert!(rename_using(from, to, |_, _| Ok(())).is_ok());
+    assert!(remove_dir_using(to, |_| Ok(())).is_ok());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no hard links")]
+fn only_rename_and_remove_dir_answer_a_name_that_is_there_as_entries() {
+    let (vfs, root, _dir) = setup();
+    let (from, full, file) = (root.join("from"), root.join("full"), root.join("file"));
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&full).unwrap();
+    fs::write(full.join("inside"), b"content").unwrap();
+    fs::write(&file, b"content").unwrap();
+    // The two calls on this machine's files, whatever its file system
+    // says for a directory with entries.
+    let error = vfs.rename(&from, &full).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DirectoryNotEmpty, "{error}");
+    let error = vfs.remove_dir(&full).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DirectoryNotEmpty, "{error}");
+    assert_eq!(fs::read(full.join("inside")).unwrap(), b"content");
+    assert!(fs::metadata(&from).unwrap().is_dir());
+    // The calls whose `EEXIST` is the contract's `AlreadyExists` keep it,
+    // with the system's number: a directory, a link and a new file at a
+    // name that is taken.
+    let taken = [
+        vfs.create_dir(&full).unwrap_err(),
+        vfs.hard_link(&file, &full.join("inside")).unwrap_err(),
+        (vfs.open(&file, OpenMode::Write(Create::New)).map(drop)).expect_err("the name is taken"),
+    ];
+    for error in taken {
+        assert_eq!(
+            (error.kind(), error.raw_os_error()),
+            (
+                ErrorKind::AlreadyExists,
+                Some(rustix::io::Errno::EXIST.raw_os_error())
+            ),
+            "{error}"
+        );
+    }
+}
+
 fn append_file(path: &Path) -> StdFile {
     StdFile::open(path, OpenMode::Append(Create::New)).unwrap()
 }
