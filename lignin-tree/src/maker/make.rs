@@ -903,14 +903,7 @@ impl Layout {
             let place = NodePlace::new(number, slot);
             // Of the record only what the layout plans with is read: the
             // node, the nodes it names, and how long it is.
-            let mut names = [None; NAMES];
-            names[0] = record.left_child()?.map(To::Page);
-            names[1] = record.right_child()?.map(To::Page);
-            if let Hosting::Merks(merks) = record.hosting()? {
-                for (name, merk) in names[2..].iter_mut().zip(merks.iter()) {
-                    *name = merk.root.map(To::Page);
-                }
-            }
+            let names = record.places()?.map(|place| place.map(To::Page));
             // The bytes it takes with everything it names in other
             // pages: those it takes here, and as many more for each
             // record of this page that it names as such a name is
