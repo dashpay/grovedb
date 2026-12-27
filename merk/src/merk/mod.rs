@@ -544,9 +544,9 @@ where
                 cost_return_on_error_no_add!(
                     cost,
                     batch
-                        .put(
+                        .put_owned(
                             &key,
-                            &value,
+                            value,
                             Some((maybe_sum_tree_cost, left_size, right_size)),
                             Some(storage_cost)
                         )

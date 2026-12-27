@@ -30,7 +30,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{btree_map::IntoValues, BTreeMap},
+    collections::{btree_map::IntoIter, BTreeMap},
     path::Path,
 };
 
@@ -252,6 +252,18 @@ pub trait Batch {
         cost_info: Option<KeyValueStorageCost>,
     ) -> Result<(), grovedb_costs::error::Error>;
 
+    /// [`Batch::put`] for a caller that has no more use for the value, which
+    /// an implementation keeping the value need not copy then.
+    fn put_owned<K: AsRef<[u8]>>(
+        &mut self,
+        key: K,
+        value: Vec<u8>,
+        children_sizes: ChildrenSizesWithIsSumTree,
+        cost_info: Option<KeyValueStorageCost>,
+    ) -> Result<(), grovedb_costs::error::Error> {
+        self.put(key, &value, children_sizes, cost_info)
+    }
+
     /// Appends to the database batch a put operation for aux storage.
     fn put_aux<K: AsRef<[u8]>>(
         &mut self,
@@ -383,20 +395,18 @@ impl Operations {
 impl std::fmt::Debug for Operations {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut fmt = f.debug_struct("Operations");
-
-        fmt.field(
-            "data",
-            &self.data.values().map(|e| &e.op).collect::<Vec<_>>(),
-        );
-        fmt.field("aux", &self.aux.values().map(|e| &e.op).collect::<Vec<_>>());
-        fmt.field(
-            "roots",
-            &self.roots.values().map(|e| &e.op).collect::<Vec<_>>(),
-        );
-        fmt.field(
-            "meta",
-            &self.meta.values().map(|e| &e.op).collect::<Vec<_>>(),
-        );
+        for (name, entries) in [
+            ("data", &self.data),
+            ("aux", &self.aux),
+            ("roots", &self.roots),
+            ("meta", &self.meta),
+        ] {
+            let ops: Vec<_> = entries
+                .iter()
+                .map(|(key, entry)| (visualized(key), &entry.op))
+                .collect();
+            fmt.field(name, &ops);
+        }
 
         fmt.finish()
     }
@@ -452,9 +462,8 @@ impl StorageBatch {
         Operations::put_into(
             &mut ops.data,
             generation,
-            key.clone(),
+            key,
             AbstractBatchOperation::Put {
-                key,
                 value,
                 children_sizes,
                 cost_info,
@@ -484,12 +493,8 @@ impl StorageBatch {
         Operations::put_into(
             &mut ops.aux,
             generation,
-            key.clone(),
-            AbstractBatchOperation::PutAux {
-                key,
-                value,
-                cost_info,
-            },
+            key,
+            AbstractBatchOperation::PutAux { value, cost_info },
         );
     }
 
@@ -505,12 +510,8 @@ impl StorageBatch {
         Operations::put_into(
             &mut ops.roots,
             generation,
-            key.clone(),
-            AbstractBatchOperation::PutRoot {
-                key,
-                value,
-                cost_info,
-            },
+            key,
+            AbstractBatchOperation::PutRoot { value, cost_info },
         );
     }
 
@@ -526,12 +527,8 @@ impl StorageBatch {
         Operations::put_into(
             &mut ops.meta,
             generation,
-            key.clone(),
-            AbstractBatchOperation::PutMeta {
-                key,
-                value,
-                cost_info,
-            },
+            key,
+            AbstractBatchOperation::PutMeta { value, cost_info },
         );
     }
 
@@ -564,8 +561,8 @@ impl StorageBatch {
         Operations::delete_into(
             &mut ops.data,
             generation,
-            key.clone(),
-            AbstractBatchOperation::Delete { key, cost_info },
+            key,
+            AbstractBatchOperation::Delete { cost_info },
         );
     }
 
@@ -578,8 +575,8 @@ impl StorageBatch {
         Operations::delete_into(
             &mut ops.aux,
             generation,
-            key.clone(),
-            AbstractBatchOperation::DeleteAux { key, cost_info },
+            key,
+            AbstractBatchOperation::DeleteAux { cost_info },
         );
     }
 
@@ -592,8 +589,8 @@ impl StorageBatch {
         Operations::delete_into(
             &mut ops.roots,
             generation,
-            key.clone(),
-            AbstractBatchOperation::DeleteRoot { key, cost_info },
+            key,
+            AbstractBatchOperation::DeleteRoot { cost_info },
         );
     }
 
@@ -604,45 +601,27 @@ impl StorageBatch {
         Operations::delete_into(
             &mut ops.meta,
             generation,
-            key.clone(),
-            AbstractBatchOperation::DeleteMeta { key, cost_info },
+            key,
+            AbstractBatchOperation::DeleteMeta { cost_info },
         );
     }
 
     /// Merge batch into this one
     pub fn merge(&self, other: StorageBatch) {
-        for op in other.into_iter() {
-            match op {
-                AbstractBatchOperation::Put {
-                    key,
-                    value,
-                    children_sizes,
-                    cost_info,
-                } => self.put(key, value, children_sizes, cost_info),
-                AbstractBatchOperation::PutAux {
-                    key,
-                    value,
-                    cost_info,
-                } => self.put_aux(key, value, cost_info),
-                AbstractBatchOperation::PutRoot {
-                    key,
-                    value,
-                    cost_info,
-                } => self.put_root(key, value, cost_info),
-                AbstractBatchOperation::PutMeta {
-                    key,
-                    value,
-                    cost_info,
-                } => self.put_meta(key, value, cost_info),
-                AbstractBatchOperation::Delete { key, cost_info } => self.delete(key, cost_info),
-                AbstractBatchOperation::DeleteAux { key, cost_info } => {
-                    self.delete_aux(key, cost_info)
-                }
-                AbstractBatchOperation::DeleteRoot { key, cost_info } => {
-                    self.delete_root(key, cost_info)
-                }
-                AbstractBatchOperation::DeleteMeta { key, cost_info } => {
-                    self.delete_meta(key, cost_info)
+        let other = other.operations.into_inner();
+        let ops = &mut *self.operations.borrow_mut();
+        let generation = ops.generation;
+        for (into, from) in [
+            (&mut ops.data, other.data),
+            (&mut ops.roots, other.roots),
+            (&mut ops.aux, other.aux),
+            (&mut ops.meta, other.meta),
+        ] {
+            for (key, Entry { op, .. }) in from {
+                if op.is_put() {
+                    Operations::put_into(into, generation, key, op);
+                } else {
+                    Operations::delete_into(into, generation, key, op);
                 }
             }
         }
@@ -683,14 +662,14 @@ impl StorageBatch {
 
 /// Iterator over storage batch operations.
 pub(crate) struct StorageBatchIter {
-    data: IntoValues<Vec<u8>, Entry>,
-    aux: IntoValues<Vec<u8>, Entry>,
-    meta: IntoValues<Vec<u8>, Entry>,
-    roots: IntoValues<Vec<u8>, Entry>,
+    data: IntoIter<Vec<u8>, Entry>,
+    aux: IntoIter<Vec<u8>, Entry>,
+    meta: IntoIter<Vec<u8>, Entry>,
+    roots: IntoIter<Vec<u8>, Entry>,
 }
 
 impl Iterator for StorageBatchIter {
-    type Item = AbstractBatchOperation;
+    type Item = (Vec<u8>, AbstractBatchOperation);
 
     fn next(&mut self) -> Option<Self::Item> {
         self.meta
@@ -698,7 +677,7 @@ impl Iterator for StorageBatchIter {
             .or_else(|| self.aux.next())
             .or_else(|| self.roots.next())
             .or_else(|| self.data.next())
-            .map(|entry| entry.op)
+            .map(|(key, entry)| (key, entry.op))
     }
 }
 
@@ -709,10 +688,10 @@ impl StorageBatch {
         let operations = self.operations.into_inner();
 
         StorageBatchIter {
-            data: operations.data.into_values(),
-            aux: operations.aux.into_values(),
-            meta: operations.meta.into_values(),
-            roots: operations.roots.into_values(),
+            data: operations.data.into_iter(),
+            aux: operations.aux.into_iter(),
+            meta: operations.meta.into_iter(),
+            roots: operations.roots.into_iter(),
         }
     }
 }
@@ -730,82 +709,81 @@ impl Default for StorageBatch {
 pub(crate) enum AbstractBatchOperation {
     /// Deferred put operation
     Put {
-        key: Vec<u8>,
         value: Vec<u8>,
         children_sizes: ChildrenSizesWithIsSumTree,
         cost_info: Option<KeyValueStorageCost>,
     },
     /// Deferred put operation for aux storage
     PutAux {
-        key: Vec<u8>,
         value: Vec<u8>,
         cost_info: Option<KeyValueStorageCost>,
     },
     /// Deferred put operation for roots storage
     PutRoot {
-        key: Vec<u8>,
         value: Vec<u8>,
         cost_info: Option<KeyValueStorageCost>,
     },
     /// Deferred put operation for metadata storage
     PutMeta {
-        key: Vec<u8>,
         value: Vec<u8>,
         cost_info: Option<KeyValueStorageCost>,
     },
     /// Deferred delete operation
     Delete {
-        key: Vec<u8>,
         cost_info: Option<KeyValueStorageCost>,
     },
     /// Deferred delete operation for aux storage
     DeleteAux {
-        key: Vec<u8>,
         cost_info: Option<KeyValueStorageCost>,
     },
     /// Deferred delete operation for roots storage
     DeleteRoot {
-        key: Vec<u8>,
         cost_info: Option<KeyValueStorageCost>,
     },
     /// Deferred delete operation for metadata storage
     DeleteMeta {
-        key: Vec<u8>,
         cost_info: Option<KeyValueStorageCost>,
     },
+}
+
+impl AbstractBatchOperation {
+    fn is_put(&self) -> bool {
+        match self {
+            Self::Put { .. }
+            | Self::PutAux { .. }
+            | Self::PutRoot { .. }
+            | Self::PutMeta { .. } => true,
+            Self::Delete { .. }
+            | Self::DeleteAux { .. }
+            | Self::DeleteRoot { .. }
+            | Self::DeleteMeta { .. } => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for AbstractBatchOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut fmt = f.debug_struct(self.as_ref());
-
-        let mut key_buf = Vec::new();
-        let mut value_buf = Vec::new();
-
         match self {
-            AbstractBatchOperation::Put { key, value, .. }
-            | AbstractBatchOperation::PutAux { key, value, .. }
-            | AbstractBatchOperation::PutMeta { key, value, .. }
-            | AbstractBatchOperation::PutRoot { key, value, .. } => {
-                key_buf.clear();
-                value_buf.clear();
-                visualize_to_vec(&mut key_buf, key.as_slice());
-                visualize_to_vec(&mut value_buf, value.as_slice());
-                fmt.field("key", &String::from_utf8_lossy(&key_buf))
-                    .field("value", &String::from_utf8_lossy(&value_buf));
+            AbstractBatchOperation::Put { value, .. }
+            | AbstractBatchOperation::PutAux { value, .. }
+            | AbstractBatchOperation::PutMeta { value, .. }
+            | AbstractBatchOperation::PutRoot { value, .. } => {
+                fmt.field("value", &visualized(value));
             }
-            AbstractBatchOperation::Delete { key, .. }
-            | AbstractBatchOperation::DeleteAux { key, .. }
-            | AbstractBatchOperation::DeleteMeta { key, .. }
-            | AbstractBatchOperation::DeleteRoot { key, .. } => {
-                key_buf.clear();
-                visualize_to_vec(&mut key_buf, key.as_slice());
-                fmt.field("key", &String::from_utf8_lossy(&key_buf));
-            }
+            AbstractBatchOperation::Delete { .. }
+            | AbstractBatchOperation::DeleteAux { .. }
+            | AbstractBatchOperation::DeleteMeta { .. }
+            | AbstractBatchOperation::DeleteRoot { .. } => {}
         }
-
         fmt.finish()
     }
+}
+
+fn visualized(bytes: &[u8]) -> String {
+    let mut buf = Vec::new();
+    visualize_to_vec(&mut buf, bytes);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[cfg(test)]
@@ -840,23 +818,16 @@ mod tests {
     #[test]
     fn test_debug_output_batch_operation() {
         let op1 = AbstractBatchOperation::PutMeta {
-            key: b"key1".to_vec(),
             value: b"value1".to_vec(),
             cost_info: None,
         };
-        let op2 = AbstractBatchOperation::DeleteRoot {
-            key: b"key1".to_vec(),
-            cost_info: None,
-        };
+        let op2 = AbstractBatchOperation::DeleteRoot { cost_info: None };
         assert_eq!(
             format!("{op1:?}"),
-            "PutMeta { key: \"[hex: 6b657931, str: key1]\", value: \"[hex: 76616c756531, str: \
+            "PutMeta { value: \"[hex: 76616c756531, str: \
              value1]\" }"
         );
-        assert_eq!(
-            format!("{op2:?}"),
-            "DeleteRoot { key: \"[hex: 6b657931, str: key1]\" }"
-        );
+        assert_eq!(format!("{op2:?}"), "DeleteRoot");
     }
 
     #[test]
@@ -872,7 +843,7 @@ mod tests {
         batch.delete(b"key".to_vec(), None);
 
         assert_eq!(batch.len(), 1);
-        let operations: Vec<_> = batch.into_iter().collect();
+        let operations: Vec<_> = batch.into_iter().map(|(_, op)| op).collect();
         assert_eq!(operations.len(), 1);
         assert!(matches!(operations[0], AbstractBatchOperation::Put { .. }));
     }
@@ -890,7 +861,7 @@ mod tests {
         );
 
         assert_eq!(batch.len(), 1);
-        let operations: Vec<_> = batch.into_iter().collect();
+        let operations: Vec<_> = batch.into_iter().map(|(_, op)| op).collect();
         assert_eq!(operations.len(), 1);
         assert!(matches!(operations[0], AbstractBatchOperation::Put { .. }));
     }
@@ -902,7 +873,7 @@ mod tests {
         batch.delete_aux(b"key".to_vec(), Some(removed_bytes_cost(3)));
         batch.delete_aux(b"key".to_vec(), Some(removed_bytes_cost(7)));
 
-        let mut operations = batch.into_iter();
+        let mut operations = batch.into_iter().map(|(_, op)| op);
         match operations.next().expect("expected one operation") {
             AbstractBatchOperation::DeleteAux { cost_info, .. } => {
                 let removed = cost_info.expect("cost info should be set");
@@ -928,7 +899,7 @@ mod tests {
         // Operation 2 deletes that very node: it must win.
         batch.delete(b"key".to_vec(), Some(removed_bytes_cost(5)));
 
-        let operations: Vec<_> = batch.into_iter().collect();
+        let operations: Vec<_> = batch.into_iter().map(|(_, op)| op).collect();
         assert_eq!(operations.len(), 1);
         assert!(matches!(
             operations[0],
@@ -950,7 +921,7 @@ mod tests {
 
         let variants: Vec<_> = batch
             .into_iter()
-            .map(|op| matches!(op, AbstractBatchOperation::Put { .. }))
+            .map(|(_, op)| matches!(op, AbstractBatchOperation::Put { .. }))
             .collect();
         assert_eq!(variants, vec![true, true]);
     }
@@ -966,7 +937,7 @@ mod tests {
         // afterwards removes the key.
         batch.delete(b"key".to_vec(), None);
 
-        let operations: Vec<_> = batch.into_iter().collect();
+        let operations: Vec<_> = batch.into_iter().map(|(_, op)| op).collect();
         assert_eq!(operations.len(), 1);
         assert!(matches!(
             operations[0],
@@ -992,7 +963,7 @@ mod tests {
 
         let variants: Vec<_> = batch
             .into_iter()
-            .map(|op| match op {
+            .map(|(_, op)| match op {
                 AbstractBatchOperation::Put { .. } => "Put",
                 AbstractBatchOperation::PutAux { .. } => "PutAux",
                 AbstractBatchOperation::PutRoot { .. } => "PutRoot",
@@ -1009,5 +980,51 @@ mod tests {
             variants,
             vec!["PutMeta", "DeleteMeta", "PutAux", "PutRoot", "Put"]
         );
+    }
+
+    #[test]
+    fn test_storage_batch_merge_keeps_the_winner_of_each_collision() {
+        let value = |op: &AbstractBatchOperation| match op {
+            AbstractBatchOperation::Put { value, .. } => Some(value.clone()),
+            _ => None,
+        };
+        let write = |batch: &StorageBatch, put: bool, text: &[u8]| {
+            if put {
+                batch.put(b"key".to_vec(), text.to_vec(), dummy_children_sizes(), None);
+            } else {
+                batch.delete(b"key".to_vec(), None);
+            }
+        };
+        for (first, second, boundary, winner) in [
+            (true, true, false, Some(b"second".to_vec())),
+            (true, false, false, Some(b"first".to_vec())),
+            (false, true, false, Some(b"second".to_vec())),
+            (false, false, false, None),
+            (true, true, true, Some(b"second".to_vec())),
+            (true, false, true, None),
+            (false, true, true, Some(b"second".to_vec())),
+            (false, false, true, None),
+        ] {
+            let batch = StorageBatch::new();
+            write(&batch, first, b"first");
+            if boundary {
+                batch.next_operation();
+            }
+            let other = StorageBatch::new();
+            // The other batch's own generations do not carry over.
+            other.next_operation();
+            other.next_operation();
+            write(&other, second, b"second");
+            batch.merge(other);
+
+            let operations: Vec<_> = batch.into_iter().collect();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations[0].0, b"key");
+            assert_eq!(
+                value(&operations[0].1),
+                winner,
+                "first {first}, second {second}, boundary {boundary}"
+            );
+        }
     }
 }

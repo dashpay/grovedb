@@ -163,6 +163,16 @@ impl Batch for PrefixedMultiContextBatchPart {
         children_sizes: ChildrenSizesWithIsSumTree,
         cost_info: Option<KeyValueStorageCost>,
     ) -> Result<(), grovedb_costs::error::Error> {
+        self.put_owned(key, value.to_vec(), children_sizes, cost_info)
+    }
+
+    fn put_owned<K: AsRef<[u8]>>(
+        &mut self,
+        key: K,
+        value: Vec<u8>,
+        children_sizes: ChildrenSizesWithIsSumTree,
+        cost_info: Option<KeyValueStorageCost>,
+    ) -> Result<(), grovedb_costs::error::Error> {
         let prefixed_key = make_prefixed_key(&self.prefix, key);
 
         // Update the key_storage_cost based on the prefixed key
@@ -175,12 +185,8 @@ impl Batch for PrefixedMultiContextBatchPart {
             key_value_storage_cost
         });
 
-        self.batch.put(
-            prefixed_key,
-            value.to_vec(),
-            children_sizes,
-            updated_cost_info,
-        );
+        self.batch
+            .put(prefixed_key, value, children_sizes, updated_cost_info);
         Ok(())
     }
 

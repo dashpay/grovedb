@@ -634,7 +634,7 @@ impl RocksDbStorage {
         let mut pending_costs = OperationCost::default();
         let mut records = Vec::with_capacity(storage_batch.len());
 
-        for op in storage_batch.into_iter() {
+        for (key, op) in storage_batch.into_iter() {
             // We only add costs for put root if they are set, otherwise it is free
             let free = matches!(
                 &op,
@@ -643,39 +643,32 @@ impl RocksDbStorage {
                     ..
                 }
             );
-            let (family, key, value, children_sizes, cost_info) = match op {
+            let (family, value, children_sizes, cost_info) = match op {
                 AbstractBatchOperation::Put {
-                    key,
                     value,
                     children_sizes,
                     cost_info,
-                } => (DEFAULT_FAMILY, key, Some(value), children_sizes, cost_info),
-                AbstractBatchOperation::PutAux {
-                    key,
-                    value,
-                    cost_info,
-                } => (AUX_FAMILY, key, Some(value), None, cost_info),
-                AbstractBatchOperation::PutRoot {
-                    key,
-                    value,
-                    cost_info,
-                } => (ROOTS_FAMILY, key, Some(value), None, cost_info),
-                AbstractBatchOperation::PutMeta {
-                    key,
-                    value,
-                    cost_info,
-                } => (META_FAMILY, key, Some(value), None, cost_info),
-                AbstractBatchOperation::Delete { key, cost_info } => {
-                    (DEFAULT_FAMILY, key, None, None, cost_info)
+                } => (DEFAULT_FAMILY, Some(value), children_sizes, cost_info),
+                AbstractBatchOperation::PutAux { value, cost_info } => {
+                    (AUX_FAMILY, Some(value), None, cost_info)
                 }
-                AbstractBatchOperation::DeleteAux { key, cost_info } => {
-                    (AUX_FAMILY, key, None, None, cost_info)
+                AbstractBatchOperation::PutRoot { value, cost_info } => {
+                    (ROOTS_FAMILY, Some(value), None, cost_info)
                 }
-                AbstractBatchOperation::DeleteRoot { key, cost_info } => {
-                    (ROOTS_FAMILY, key, None, None, cost_info)
+                AbstractBatchOperation::PutMeta { value, cost_info } => {
+                    (META_FAMILY, Some(value), None, cost_info)
                 }
-                AbstractBatchOperation::DeleteMeta { key, cost_info } => {
-                    (META_FAMILY, key, None, None, cost_info)
+                AbstractBatchOperation::Delete { cost_info } => {
+                    (DEFAULT_FAMILY, None, None, cost_info)
+                }
+                AbstractBatchOperation::DeleteAux { cost_info } => {
+                    (AUX_FAMILY, None, None, cost_info)
+                }
+                AbstractBatchOperation::DeleteRoot { cost_info } => {
+                    (ROOTS_FAMILY, None, None, cost_info)
+                }
+                AbstractBatchOperation::DeleteMeta { cost_info } => {
+                    (META_FAMILY, None, None, cost_info)
                 }
             };
             if let Some(value) = &value {
