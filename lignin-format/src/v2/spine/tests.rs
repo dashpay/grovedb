@@ -370,7 +370,7 @@ fn what_was_read_writes_back_to_the_same_bytes() {
 #[test]
 fn the_records_of_a_page_go_into_another_image_of_it_in_runs_by_their_bytes() {
     let mut rng = SplitMix64::new(0xC0B1);
-    let (mut copied, mut runs, mut gaps) = (0, 0, 0);
+    let (mut copied, mut runs, mut gaps, mut elsewhere) = (0, 0, 0, 0);
     for round in 0..300 {
         let own = number(1 + below(&mut rng, 1000) as u32);
         let (_, mut nodes) = any_page(&mut rng, own);
@@ -408,6 +408,37 @@ fn the_records_of_a_page_go_into_another_image_of_it_in_runs_by_their_bytes() {
                 at = end + 1;
             }
             assert_eq!(again.finish(there), given.finish(there));
+        }
+        // A run behind a record of another length lies elsewhere than it
+        // lay in its page: each of its slots is told where its record
+        // lies now.
+        if held.len() >= 2 {
+            let (first, node) = held[0];
+            let other = Owned::leaf(77, b"another record", &[3; 9]);
+            let (behind, last) = (held[1].0, held[held.len() - 1].0);
+            let mut again = SpineBuilder::new(own);
+            let mut given = SpineBuilder::new(own);
+            again.push(first, &other.node()).expect("a leaf");
+            given.push(first, &other.node()).expect("a leaf");
+            let fits = (held[1..].iter()).try_for_each(|(slot, node)| given.push(*slot, node));
+            match fits {
+                Ok(()) => {
+                    again
+                        .push_records(&page, behind, last)
+                        .expect("as much room as the nodes took");
+                    let there = place(3, 9 + round);
+                    assert_eq!(again.finish(there), given.finish(there));
+                    let moved = other.node().encoded_len(own) != node.encoded_len(own);
+                    elsewhere += usize::from(moved);
+                }
+                Err(error) => {
+                    assert_eq!(error, Error::PageFull);
+                    assert_eq!(
+                        again.push_records(&page, behind, last),
+                        Err(Error::PageFull)
+                    );
+                }
+            }
         }
         // An image of a page with another number holds no record of this
         // one.
@@ -459,8 +490,8 @@ fn the_records_of_a_page_go_into_another_image_of_it_in_runs_by_their_bytes() {
         assert_eq!((builder.slots(), builder.used()), (0, 0));
     }
     assert!(
-        copied > 4000 && runs > 500 && gaps > 50,
-        "{copied} {runs} {gaps}"
+        copied > 4000 && runs > 500 && gaps > 50 && elsewhere > 200,
+        "{copied} {runs} {gaps} {elsewhere}"
     );
 
     // A page that has no room for a run stays as it was.
@@ -1068,6 +1099,25 @@ fn a_wrong_record_under_a_right_checksum_is_refused_or_goes_byte_for_byte() {
         Some(root),
     );
     assert_eq!(ways, refused(Fault::NoSlot));
+    // A root that a record hosts names the record's own slot: as for a
+    // link that does.
+    let mut hosts_here = Owned::leaf(1, b"k", b"v");
+    hosts_here.hosting = OwnedHosting::Merks(vec![HostedMerk {
+        root: Some(at(7, 3)),
+        ..NO_MERK
+    }]);
+    let here = encoded(&hosts_here, own);
+    let root_at = here.len() - 1 - Slot::ENCODED_LEN;
+    assert_eq!(here[root_at], 3);
+    assert_eq!(
+        by_its_bytes(own, &with_byte(&here, root_at, 0), &beside, None),
+        Ways {
+            places: Err(Fault::NoRecord),
+            copied: copy(Fault::NoRecord),
+            run: Ok(()),
+            patched: Err(Fault::NoRecord),
+        }
+    );
 
     // And every byte of records of every shape made another in turn, each
     // record cut anywhere, and each with bytes behind its end: whatever
