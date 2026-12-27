@@ -65,7 +65,7 @@ use lignin_format::{
     v2::{
         flat,
         rows::{Column, Columns, NamespaceEntry, Unhosted},
-        Generation,
+        Generation, PageKind,
     },
     CommitVersion,
 };
@@ -525,7 +525,8 @@ fn a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk() {
                 .filter(|page| store.page(**page).unwrap()[0] == kind);
             of_kind.count()
         };
-        let (spine, values) = (of_kind(16), of_kind(17));
+        let spine = of_kind(PageKind::Spine.code());
+        let values = of_kind(PageKind::ValueOwn.code());
         assert_eq!(spine + values, asked.len());
         assert!(
             spine > 4 && values >= names.len() / 9,
