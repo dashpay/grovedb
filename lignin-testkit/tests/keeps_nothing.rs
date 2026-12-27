@@ -1638,3 +1638,169 @@ fn a_cursor_that_leaves_its_subtree_stands_as_on_rocksdb_whatever_lies_beside() 
     }
     assert_eq!(ran, 10, "the cases");
 }
+
+/// What a transaction answers where two trees under the tree `h`
+/// change places by one batch of moves and an item is then put under
+/// the tree that came to `x`: each batch with its cost, the reads of
+/// what came with theirs, the root hash, and the commit. `commits`
+/// says where the transaction commits and another begins: after `x`
+/// is made, after `y` is made, and after the moves. `x` has a tree
+/// with nothing in it under the key `under_x`, and `y` a tree with an
+/// item under the key `00`. With `made`, the database holds the two
+/// trees already, and the transaction begins with the moves.
+fn two_trees_change_places<E: Engine>(
+    db: &GroveDb<E>,
+    commits: [bool; 3],
+    under_x: u8,
+    made: bool,
+    version: &GroveVersion,
+) -> Vec<String> {
+    use grovedb::{batch::QualifiedGroveDbOp, Element};
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let tree = |at: &[&[u8]], key: &[u8]| {
+        let element = Element::empty_tree();
+        QualifiedGroveDbOp::insert_only_known_to_not_already_exist_op(
+            path(at),
+            key.to_vec(),
+            element,
+        )
+    };
+    let item = |at: &[&[u8]], key: &[u8], byte: u8| {
+        let element = Element::new_item(vec![byte; 40]);
+        QualifiedGroveDbOp::insert_only_known_to_not_already_exist_op(
+            path(at),
+            key.to_vec(),
+            element,
+        )
+    };
+    let moved = |from: &[u8], to: &[u8]| {
+        QualifiedGroveDbOp::move_op(path(&[b"h"]), from.to_vec(), to.to_vec())
+    };
+    let batches = [
+        (
+            vec![tree(&[b"h"], b"x"), tree(&[b"h", b"x"], &[under_x])],
+            commits[0],
+            "x is made",
+        ),
+        (
+            vec![
+                tree(&[b"h"], b"y"),
+                tree(&[b"h", b"y"], &[0]),
+                item(&[b"h", b"y", &[0]], b"k", 7),
+            ],
+            commits[1],
+            "y is made",
+        ),
+        (
+            vec![moved(b"x", b"y"), moved(b"y", b"x")],
+            commits[2],
+            "the trees change places",
+        ),
+        (
+            vec![item(&[b"h", b"x", &[0]], b"m", 9)],
+            false,
+            "an item is put beside the one that came",
+        ),
+    ];
+    let mut said = Vec::new();
+    let mut transaction = db.start_transaction();
+    let first = match made {
+        true => 2,
+        false => 0,
+    };
+    for (ops, commits, what) in batches.into_iter().skip(first) {
+        let applied = db.apply_batch(ops, None, Some(&transaction), version);
+        let taken = applied.value.is_ok();
+        said.push(format!("{what}: taken: {taken}, {:?}", applied.cost));
+        // The item that came with the tree, and the tree it is under.
+        for (at, key) in [(&[b"h", b"x", &[0]][..], &b"k"[..]), (&[b"h", b"x"], &[0])] {
+            let read = db.get(at, key, Some(&transaction), version);
+            let found = read.value.map_err(|error| error.to_string());
+            said.push(format!("  the read of {key:?}: {found:?}, {:?}", read.cost));
+        }
+        if commits {
+            let committed = db.commit_transaction(transaction).unwrap();
+            committed.expect("a commit");
+            transaction = db.start_transaction();
+        }
+    }
+    let root = db.root_hash(Some(&transaction), version).unwrap();
+    said.push(format!("the root hash: {root:?}"));
+    let committed = db.commit_transaction(transaction).unwrap();
+    said.push(format!("the commit is taken: {}", committed.is_ok()));
+    said
+}
+
+/// Two trees under one tree change places by one batch of moves, and
+/// an item is then put under the tree that one of them holds: on
+/// RocksDB, on today's engine and on the writer that keeps nothing
+/// every batch has the same cost, the item that came with its tree is
+/// read beside the new one, and the root hash and the commit are the
+/// same. Each of the two trees is made by the transaction that moves
+/// it, or committed before, or both are in the database when it is
+/// opened, which for the writer is in its pages; the item is put by
+/// the transaction of the moves, or by the next. On the grove versions
+/// that take a move.
+#[test]
+fn two_trees_that_change_places_are_written_and_read_as_on_rocksdb() {
+    let nowhere: &[&[u8]] = &[];
+    let takes_moves =
+        |version: &GroveVersion| version.grovedb_versions.apply_batch.move_element >= 1;
+    let mut ran = 0;
+    for version in grovedb_version::version::GROVE_VERSIONS.iter() {
+        if !takes_moves(version) {
+            continue;
+        }
+        for case in 0..14_u8 {
+            // Every place of a commit with the two trees under one key,
+            // and the two ends with them under two; then the two trees
+            // in the database from the start, under one key and under
+            // two, with a commit after the moves and without.
+            let (commits, under_x, made) = match case {
+                0..8 => ([case & 1 != 0, case & 2 != 0, case & 4 != 0], 0, false),
+                8 => ([false; 3], 1, false),
+                9 => ([true; 3], 1, false),
+                _ => ([false, false, case & 1 != 0], (case - 10) / 2, true),
+            };
+            let named = format!(
+                "grove version {}, commits after x, after y and after the moves: {commits:?}, \
+                 the tree under x has the key {under_x}, the trees are there from the start: {made}",
+                version.protocol_version
+            );
+            let scratch = tempfile::tempdir().expect("a directory");
+            let (rocks, kept, unkept) = on_three_engines(scratch.path(), |db| {
+                let tree = grovedb::Element::empty_tree;
+                db.tree(nowhere, b"h", tree(), version);
+                if made {
+                    db.tree(&[b"h"], b"x", tree(), version);
+                    db.tree(&[b"h", b"x"], &[under_x], tree(), version);
+                    db.tree(&[b"h"], b"y", tree(), version);
+                    db.tree(&[b"h", b"y"], &[0], tree(), version);
+                    db.item(&[b"h", b"y", &[0]], b"k", version);
+                }
+            });
+            let on_rocksdb = two_trees_change_places(&rocks, commits, under_x, made, version);
+            let last = on_rocksdb.len() - 1;
+            assert_eq!(
+                on_rocksdb[last], "the commit is taken: true",
+                "RocksDB, {named}"
+            );
+            let came = &on_rocksdb[last - 3];
+            assert!(
+                came.contains("the read of [107]: Ok("),
+                "RocksDB reads the item that came with its tree, {named}: {came}"
+            );
+            let on_todays_engine = two_trees_change_places(&kept, commits, under_x, made, version);
+            assert_eq!(on_todays_engine, on_rocksdb, "today's engine, {named}");
+            let on_the_writer = two_trees_change_places(&unkept, commits, under_x, made, version);
+            assert_eq!(on_the_writer, on_rocksdb, "the writer, {named}");
+            ran += 1;
+        }
+    }
+    assert!(
+        ran >= 28,
+        "the cases on the grove versions that take a move: {ran}"
+    );
+}
