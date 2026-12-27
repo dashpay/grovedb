@@ -223,21 +223,15 @@ impl Pool {
     /// image of `page`, or the table that named the place is wrong.
     #[cfg(test)]
     pub(crate) fn get(&self, page: PageNumber, place: Place) -> Result<Option<Arc<Frame>>, Error> {
-        self.find(page, place, true)
+        self.find(page, place)
     }
 
     /// The frame of the image at `place`, if the pool has it. It is the
-    /// image of `page`, or the table that named the place is wrong. With
-    /// `asked` the frame counts as asked for, which keeps it a turn of
-    /// the hand longer; a reader of the background asks without it, so
-    /// that the pool evicts what it would evict with no such reader.
+    /// image of `page`, or the table that named the place is wrong. The
+    /// frame counts as asked for, which keeps it a turn of the hand
+    /// longer.
     #[inline]
-    pub(crate) fn find(
-        &self,
-        page: PageNumber,
-        place: Place,
-        asked: bool,
-    ) -> Result<Option<Arc<Frame>>, Error> {
+    pub(crate) fn find(&self, page: PageNumber, place: Place) -> Result<Option<Arc<Frame>>, Error> {
         let key = key(place);
         let shard = read(self.shard(key));
         let Some(entry) = shard.frames.get(&key) else {
@@ -246,8 +240,23 @@ impl Pool {
         if entry.frame.page != page {
             return Err(another_page(page, place, entry.frame.page));
         }
-        if asked && !entry.asked.load(Ordering::Relaxed) {
+        if !entry.asked.load(Ordering::Relaxed) {
             entry.asked.store(true, Ordering::Relaxed);
+        }
+        Ok(Some(Arc::clone(&entry.frame)))
+    }
+
+    /// As [`Self::find`], and the frame does not count as asked for. A
+    /// reader of the background asks so: the pool then evicts what it
+    /// would evict with no such reader.
+    pub(crate) fn peek(&self, page: PageNumber, place: Place) -> Result<Option<Arc<Frame>>, Error> {
+        let key = key(place);
+        let shard = read(self.shard(key));
+        let Some(entry) = shard.frames.get(&key) else {
+            return Ok(None);
+        };
+        if entry.frame.page != page {
+            return Err(another_page(page, place, entry.frame.page));
         }
         Ok(Some(Arc::clone(&entry.frame)))
     }
@@ -441,6 +450,7 @@ impl Top {
     }
 
     /// The frames the top keeps.
+    #[cfg(test)]
     pub(crate) fn frames(&self) -> impl Iterator<Item = &Arc<Frame>> + '_ {
         self.slots.iter().flatten()
     }

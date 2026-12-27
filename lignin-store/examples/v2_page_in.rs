@@ -137,6 +137,17 @@ fn today(pages: u32, reads: u64, count: usize) -> Result<u64, Failure> {
     })
 }
 
+/// Reads `reads` pages of the first `pages` in turn, so that no page is
+/// asked for again before sixty-four others were.
+fn in_turn<P: Pages>(view: &P, reads: u64, pages: u32) -> Result<u64, Failure> {
+    let mut sum = 0;
+    for turn in 0..reads {
+        let pin = view.page(page(1 + (turn % u64::from(pages)) as u32))?;
+        sum += u64::from(black_box(pin[7]));
+    }
+    Ok(sum)
+}
+
 fn main() -> Result<(), Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let number = |at: usize| -> Result<u64, Failure> {
@@ -150,19 +161,12 @@ fn main() -> Result<(), Failure> {
         "miss" | "background" => {
             let (store, pages) = open(&dir, 64)?;
             let view = store.view();
-            let view = if mode == "miss" {
-                view
-            } else {
-                view.for_background()
-            };
             let reads = number(2)?;
-            // In turn, so that no page is asked for again before sixty-four
-            // others were.
-            let mut sum = 0;
-            for turn in 0..reads {
-                let pin = view.page(page(1 + (turn % u64::from(pages)) as u32))?;
-                sum += u64::from(black_box(pin[7]));
-            }
+            let sum = if mode == "miss" {
+                in_turn(&view, reads, pages)?
+            } else {
+                in_turn(&view.for_background(), reads, pages)?
+            };
             (reads, sum, store.stats())
         }
         "hit" | "kept" => {
