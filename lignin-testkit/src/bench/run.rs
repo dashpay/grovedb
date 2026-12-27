@@ -753,6 +753,8 @@ impl OpenPhase {
         apply_meter: Metered,
         commit_meter: Metered,
     ) -> Result<PhaseRun, BenchError> {
+        #[cfg(grovedb_engine_seam)]
+        super::lignindb::report_beside_on_rocksdb();
         let mut totals = self.totals;
         let idle = engine.wait_for_background()?;
         let other_threads_cpu_ns = idle.others_since(&self.cpu);
@@ -1938,12 +1940,11 @@ fn lock_copy(scratch: &Path, engine: &str) -> Result<std::fs::File, BenchError> 
     match lock.try_lock() {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => Err(BenchError::Check(format!(
-            "another `writes` call is measuring over the copy of {engine} in {}:              one call at a time for an engine and a scratch directory",
+            "another `writes` call is measuring over the copy of {engine} in {}: \
+             one call at a time for an engine and a scratch directory",
             scratch.display()
         ))),
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(BenchError::io("locking the copy", error))
-        }
+        Err(std::fs::TryLockError::Error(error)) => Err(BenchError::io("locking the copy", error)),
     }
 }
 

@@ -2,8 +2,8 @@
 
 use lignin_tree::{layer::Record, node::NodeHandle};
 
-use super::stands::PagesEntry;
-use crate::txn::{Subtree, Unit};
+use super::stands::{PagesEntry, PagesHosted};
+use crate::txn::{HostName, Subtree, Unit};
 
 /// The pages under a layer, at the one version they have while the
 /// session lives. Each answer is of that version, whatever the layer
@@ -41,6 +41,30 @@ pub trait Base: Sync {
     /// `subtree`, or `None` where none is entered there: an entry that a
     /// drop of the pages' own left behind is none.
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, String>;
+
+    /// What the record of `host` says of the subtree under `subtree`,
+    /// which hangs at the host's position: the node under the host's
+    /// key is found through `at` where that is the handle of its cell,
+    /// and by its key otherwise.
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, String>;
+
+    /// Whether the cell of the node under the key of `host` names the
+    /// root of a Merk at the position of `host` or at a later one:
+    /// `false` where it names none there, and where the pages have no
+    /// node under the key. A host that is told with no position has
+    /// the first, so every position is looked at; a subtree beside the
+    /// first of its element is asked for from the second on. The node
+    /// is found as [`Self::hosted`] finds it. An answer of `true` for
+    /// a cell that names none costs a look in the directory and
+    /// changes no answer, which is what the trait provides.
+    fn hosts_any(&self, _host: &HostName, _at: Option<NodeHandle>) -> Result<bool, String> {
+        Ok(true)
+    }
 
     /// Every subtree that the pages have entered below the Merk of
     /// `subtree`, at any depth, each with what they hold of it: what a

@@ -115,7 +115,7 @@ pub(super) struct StoredParts {
 
 impl StoredParts {
     /// What a read shows of a flat record with the bytes `record`.
-    fn flat(record: Vec<u8>) -> StoredNode {
+    pub(super) fn flat(record: Vec<u8>) -> StoredNode {
         Box::new(Self {
             feature: TreeFeatureType::BasicMerkNode,
             value_hash: CryptoHash::default(),
@@ -498,6 +498,28 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
     /// What the subtree directory holds of `subtree`, or `None` for a
     /// subtree that is not entered.
     fn subtree(&self, subtree: &Prefix) -> Result<Option<LigninEntry>, Error>;
+
+    /// Tells the access the element that hosts `subtree`, from a caller
+    /// that opens the subtree by its path: an access that finds a
+    /// subtree through the record of its host reads it there. `host`
+    /// is asked only where the access would take its answer, and the
+    /// call says whether it was taken. An access that finds a subtree
+    /// by its prefix takes nothing, which is what the trait provides.
+    ///
+    /// The host is the caller's word: it has to be the element that
+    /// the subtree hangs from, and an access that takes it does not
+    /// ask the subtree directory whether it is.
+    fn tell_host(&self, _subtree: &Prefix, _host: &dyn Fn() -> Option<LigninHosted>) -> bool {
+        false
+    }
+
+    /// As [`Self::tell_host`], for a subtree that the element hosts at
+    /// the position that `host` names or at a later one, from a caller
+    /// that cannot say which: the element then answers only where it
+    /// hosts nothing from that position on.
+    fn tell_host_from(&self, _subtree: &Prefix, _host: &dyn Fn() -> Option<LigninHosted>) -> bool {
+        false
+    }
 
     /// The record under `key` in a keyspace of `subtree` that holds no
     /// nodes.
@@ -1571,12 +1593,23 @@ pub(super) fn link_of(link: &Option<LinkWrite>) -> Option<LinkPut<'_>> {
 }
 
 fn apply(scope: &Scope<'_, '_>, write: &Write) -> Result<Written, Error> {
-    // No node of a change set that says it is the whole Merk is read here
-    // to compare its value. So such a change set must state every value
-    // and remove nothing, and it is refused for a subtree with no entry
-    // and for a Merk whose entry names a root. The entry is read before the
-    // write, as a read of its own: what a commit outside the transaction
-    // does to the entry after that read is not checked here.
+    check_whole(write, |subtree| read_subtree(scope, subtree))?;
+    with_write(write, |batch, whole| {
+        apply_batch(scope, batch, whole, &mut None)
+    })
+}
+
+/// Holds the change sets of `write` that say they are the whole Merk to
+/// what that takes. No node of such a change set is read to compare its
+/// value: so it must state every value and remove nothing, and it is
+/// refused for a subtree with no entry and for a Merk whose entry names
+/// a root. `entry` reads the entry before the write, as a read of its
+/// own: what a commit outside the transaction does to the entry after
+/// that read is not checked here.
+pub(super) fn check_whole(
+    write: &Write,
+    entry: impl Fn(&Prefix) -> Result<Option<LigninEntry>, Error>,
+) -> Result<(), Error> {
     for merk in write.merks.iter().filter(|merk| merk.whole) {
         let keeps = |node: &NodeWrite| matches!(node.value, ValueWrite::Kept);
         if merk.nodes.iter().any(keeps) || !merk.removed.is_empty() {
@@ -1584,7 +1617,7 @@ fn apply(scope: &Scope<'_, '_>, write: &Write) -> Result<Written, Error> {
                 "a change set that is said to be the whole Merk keeps a value or removes a node",
             ));
         }
-        let entry = read_subtree(scope, &merk.subtree)?;
+        let entry = entry(&merk.subtree)?;
         if entry.is_none() {
             return Err(refused(
                 "a change set that is said to be the whole Merk, for a subtree that is not entered",
@@ -1597,6 +1630,15 @@ fn apply(scope: &Scope<'_, '_>, write: &Write) -> Result<Written, Error> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Shows `run` the batch that `write` is for a transaction, and which
+/// of its change sets say they are the whole Merk.
+pub(super) fn with_write<T>(
+    write: &Write,
+    run: impl FnOnce(&Batch<'_>, &[bool]) -> Result<T, Error>,
+) -> Result<T, Error> {
     let whole: Vec<bool> = write.merks.iter().map(|merk| merk.whole).collect();
 
     let hosted: Vec<Vec<Option<Vec<Subtree>>>> = (write.merks.iter())
@@ -1657,16 +1699,12 @@ fn apply(scope: &Scope<'_, '_>, write: &Write) -> Result<Written, Error> {
         })
         .collect();
     let subtrees: Vec<SubtreeWrite<'_>> = write.subtrees.iter().map(subtree_write).collect();
-    apply_batch(
-        scope,
-        &Batch {
-            records: &records,
-            merks: &merks,
-            subtrees: &subtrees,
-        },
-        &whole,
-        &mut None,
-    )
+    let batch = Batch {
+        records: &records,
+        merks: &merks,
+        subtrees: &subtrees,
+    };
+    run(&batch, &whole)
 }
 
 /// A node that a write puts again as the transaction holds it

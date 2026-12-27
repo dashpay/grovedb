@@ -399,8 +399,16 @@ impl LigninEngine {
             return self.pass_on(FAULT_ARMED);
         }
         let mut cost = OperationCost::default();
-        let answer = match &transaction.kind {
-            Kind::Snapshot(snapshot, _) => {
+        // A snapshot of the pages is read through the lower half over
+        // pages. Every other transaction is read by key through its
+        // view: a write transaction, a scope, and a snapshot on the
+        // writer that keeps nothing.
+        let pages = match &transaction.kind {
+            Kind::Snapshot(snapshot, _) => snapshot.pages(),
+            Kind::Write(_) | Kind::Scope(_) => None,
+        };
+        let answer = match pages {
+            Some(snapshot) => {
                 let operation = snapshot.snapshot().operation();
                 match Pages::new(snapshot, &operation) {
                     Ok(lower) => {
@@ -410,7 +418,7 @@ impl LigninEngine {
                     Err(stop) => Err(stop.into()),
                 }
             }
-            Kind::Write(_) | Kind::Scope(_) => {
+            None => {
                 let lower = Keyed::new(transaction.view());
                 let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
                 read.run(&mut Walk::new(lower, grove_version), &mut cost)
@@ -454,11 +462,14 @@ impl LigninEngine {
             return None;
         }
         match &transaction.kind {
-            Kind::Snapshot(snapshot, _) => Some(Box::new(KeptOperation {
-                engine: self,
-                snapshot,
-                operation: OnceCell::new(),
-            })),
+            Kind::Snapshot(snapshot, _) => {
+                let snapshot = snapshot.pages()?;
+                Some(Box::new(KeptOperation {
+                    engine: self,
+                    snapshot,
+                    operation: OnceCell::new(),
+                }))
+            }
             Kind::Write(_) | Kind::Scope(_) => None,
         }
     }

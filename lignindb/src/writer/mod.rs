@@ -18,6 +18,7 @@ mod base;
 mod error;
 mod fault;
 mod group;
+mod namespaces;
 mod read;
 mod session;
 mod set;
@@ -28,7 +29,8 @@ mod txn;
 
 pub use base::Base;
 pub use error::WriterError;
+pub use namespaces::Namespaces;
 pub use read::{Flat, Pages, Read};
-pub use session::{Counts, Session, View};
-pub use stands::{Entered, Name, PagesEntry};
+pub use session::{Asker, Counts, Session, View};
+pub use stands::{Entered, Name, PagesEntry, PagesHosted};
 pub use txn::{Applied, Committed, Kept, Scope, Staged, Txn};

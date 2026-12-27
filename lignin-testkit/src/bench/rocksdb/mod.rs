@@ -42,6 +42,8 @@ use self::{
     info_log::{EventTotals, InfoLogTail},
     wal::{LogTail, WalTotals},
 };
+#[cfg(grovedb_engine_seam)]
+use super::lignindb::{beside, write_beside, Beside, BESIDE_CALLS, BESIDE_MADE_ON_ROCKSDB};
 use super::{
     engine::{Block, Counters, Engine, NodeAnatomy},
     machine::CpuClocks,
@@ -415,6 +417,21 @@ impl Block for RocksDbBlock<'_> {
             }
             _ => &self.transaction,
         };
+        // The calls that the bench makes beside the workload on the
+        // writer that keeps nothing, made here as well where they are
+        // asked for in each transition.
+        #[cfg(grovedb_engine_seam)]
+        if matches!(op, Op::Batch(_)) {
+            let tree = match beside() {
+                Beside::DropEach => Some(true),
+                Beside::ItemEach => Some(false),
+                Beside::Nothing | Beside::DropOnce => None,
+            };
+            if let Some(tree) = tree {
+                write_beside(self.db, transaction, tree, 0..BESIDE_CALLS, grove_version)?;
+                BESIDE_MADE_ON_ROCKSDB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let CostContext { value, cost } = apply(self.db, op, Some(transaction), grove_version);
         match value? {
             Outcome::Abandoned => self.transaction = self.db.start_transaction(),

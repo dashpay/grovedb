@@ -1,7 +1,8 @@
 //! A session of the writer: what its transactions share.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    ops::Bound,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -15,12 +16,16 @@ use lignin_tree::{
 };
 
 use super::{
+    base::Base,
     error::WriterError,
+    fault::{planted, Fault},
+    namespaces::Namespaces,
+    read::Pages,
     set::{holds, Wrote},
-    stands::{PagesEntry, Standing, Subtrees},
+    stands::{PagesEntry, PagesHosted, Standing, Subtrees},
     txn::{State, Txn},
 };
-use crate::txn::{Column, Subtree, Unit};
+use crate::txn::{Column, HostName, Subtree, Unit};
 
 /// The flat records that a commit wrote, each put or removed.
 pub(super) type FlatPart = BTreeMap<(Unit, Box<[u8]>), Option<Arc<[u8]>>>;
@@ -125,8 +130,10 @@ pub struct Counts {
     pub same: AtomicU64,
     /// Batches applied.
     pub applications: AtomicU64,
-    /// Batches applied by key in everything: the stamp their handles saw
-    /// was not the transaction's any more, or none was told.
+    /// Batches with a change set applied by key. In everything: the
+    /// stamp their handles saw was not the transaction's any more, or
+    /// none was told. In one Merk or more: the subtrees of the batch
+    /// took the Merk out, made it again or brought it.
     pub by_key_applications: AtomicU64,
     /// Nodes that their handles made and that took their identities
     /// with nothing looked up, while another Merk than theirs may hold
@@ -146,6 +153,131 @@ pub struct Counts {
     pub groups_without_rows: AtomicU64,
     /// The bytes of those groups.
     pub group_bytes: AtomicU64,
+    /// Asks of the pages' directory for what they hold of a prefix, by
+    /// who asked ([`Asker`]): every first ask of a session that was
+    /// given no namespaces, and with them the asks of a prefix that
+    /// came alone.
+    pub directory_asks: [AtomicU64; Asker::ALL.len()],
+    /// First asks of a prefix that the namespaces answered.
+    pub among_namespaces: AtomicU64,
+    /// First asks of a prefix that the record of its host answered.
+    pub through_hosts: AtomicU64,
+    /// First asks of a prefix whose host was told and did not say what
+    /// hangs at the position: the directory was asked, and the ask is
+    /// counted in [`Self::directory_asks`] too.
+    pub unsaid_hosts: AtomicU64,
+    /// Of the first asks that the record of a host answered
+    /// ([`Self::through_hosts`]), those it answered with no subtree:
+    /// the pages hold no Merk that the host could be in, no node under
+    /// its key, or a cell that names no root at the position.
+    pub hosts_none: AtomicU64,
+    /// Of those, the asks for which the pages hold no Merk that the
+    /// host could be in: no cell was read.
+    pub hosts_absent: AtomicU64,
+}
+
+/// Who asks what the pages hold of a prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    /// A read of a node or of a flat record.
+    Read,
+    /// The question what is entered under a prefix.
+    Entry,
+    /// A cursor.
+    Cursor,
+    /// What a batch states of a subtree as a whole.
+    Statement,
+    /// A change set or a record of a batch.
+    Write,
+    /// A claim of a scope.
+    Claim,
+    /// A move, for what is entered below the Merk it moves.
+    Move,
+}
+
+impl Asker {
+    /// Every one, in the order of [`Counts::directory_asks`].
+    pub const ALL: [Self; 7] = [
+        Self::Read,
+        Self::Entry,
+        Self::Cursor,
+        Self::Statement,
+        Self::Write,
+        Self::Claim,
+        Self::Move,
+    ];
+}
+
+/// What a first ask of a prefix reads of the pages, and for whom.
+pub(super) trait Asks<E> {
+    fn who(&self) -> Asker;
+
+    /// What the pages' directory holds of the subtree under `subtree`.
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, E>;
+
+    /// What the record of `host` says of the subtree under `subtree`.
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, E>;
+
+    /// Whether the cell of the node under the key of `host` names the
+    /// root of a Merk at the position of `host` or at a later one.
+    fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, E>;
+}
+
+/// The pages as a read goes to them, asked for `1`.
+pub(super) struct OfPages<'a, P: ?Sized>(pub(super) &'a P, pub(super) Asker);
+
+impl<P: Pages + ?Sized> Asks<P::Error> for OfPages<'_, P> {
+    fn who(&self) -> Asker {
+        self.1
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, P::Error> {
+        self.0.entry(subtree)
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, P::Error> {
+        self.0.hosted(subtree, host, at)
+    }
+
+    fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, P::Error> {
+        self.0.hosts_any(host, at)
+    }
+}
+
+/// The pages as a write reads them, asked for `1`.
+pub(super) struct OfBase<'a>(pub(super) &'a dyn Base, pub(super) Asker);
+
+impl Asks<WriterError> for OfBase<'_> {
+    fn who(&self) -> Asker {
+        self.1
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
+        self.0.entry(subtree).map_err(WriterError::Base)
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, WriterError> {
+        (self.0.hosted(subtree, host, at)).map_err(WriterError::Base)
+    }
+
+    fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, WriterError> {
+        (self.0.hosts_any(host, at)).map_err(WriterError::Base)
+    }
 }
 
 impl Counts {
@@ -167,6 +299,59 @@ struct Known {
     /// What the pages hold of the subtree, once that was asked: it does
     /// not change while the session lives.
     pages: Option<Option<Arc<Standing>>>,
+    /// The element that hosts the subtree, where a caller that opens
+    /// the subtree by its path told it before the pages were asked,
+    /// with the place of that element's cell where the caller had it.
+    host: Option<ToldHost>,
+}
+
+/// A subtree whose first ask is under way, with those whose asks it is
+/// made inside: the ask of a prefix asks the prefix of the Merk that
+/// its host is in.
+struct Asked<'a> {
+    subtree: Subtree,
+    outside: Option<&'a Asked<'a>>,
+}
+
+impl Asked<'_> {
+    /// Whether the ask of `subtree` is under way.
+    fn holds(&self, subtree: Subtree) -> bool {
+        let mut at = Some(self);
+        while let Some(asked) = at {
+            if asked.subtree == subtree {
+                return true;
+            }
+            at = asked.outside;
+        }
+        false
+    }
+}
+
+/// An ask came back to a prefix whose ask is under way.
+struct Circle;
+
+/// The element that a caller told as the host of a subtree.
+#[derive(Debug, Clone)]
+pub(super) struct ToldHost {
+    pub(super) host: HostName,
+    /// The place of the element's cell in the pages, where the caller
+    /// had it.
+    pub(super) at: Option<NodeHandle>,
+    /// Whether the position of the subtree among those the element
+    /// hosts is said. Where it is not, the position of `host` is the
+    /// first that the subtree can have, and the cell of the element
+    /// answers only where it names no root from there on.
+    pub(super) placed: bool,
+}
+
+/// The subtrees that a session has given a generation, in the order of
+/// their prefixes. A subtree is listed where it is first seen, which is
+/// all that a read or a write pays, and is put in its place where the
+/// order is asked for: by a step of a cursor from no key.
+#[derive(Default)]
+struct Seen {
+    fresh: Vec<Subtree>,
+    order: BTreeSet<Subtree>,
 }
 
 /// What the transactions of one writer share: the identities given out,
@@ -175,7 +360,13 @@ pub struct Session {
     pub(super) source: Source,
     /// The first page number that no cell under the layer has.
     pages: u32,
+    /// The subtrees of the pages that no host's record answers for,
+    /// where the session was given them: what the pages hold of a
+    /// prefix is then found through its host, and not in their
+    /// directory.
+    namespaces: Option<Namespaces>,
     known: Mutex<HashMap<Subtree, Known>>,
+    seen: Mutex<Seen>,
     /// Whether a commit holds the record of each host to the root of
     /// the Merk it hosts, in a debug build (`Txn::commit`).
     pub(super) hosts_held: bool,
@@ -192,6 +383,9 @@ pub struct Session {
     /// The prefix of the base Merk of the store, where the session was
     /// told it: the log names that Merk as what it is.
     pub(super) base: Option<Subtree>,
+    /// Which tree types keep their data as flat records, where the
+    /// session was told ([`Self::with_flat_kinds`]).
+    pub(super) flat_kinds: Option<crate::txn::FlatKinds>,
     /// The transactions that are open, each by what it holds: a commit
     /// compares its key set with each of them when it is published
     /// (`transactions.md` CF3).
@@ -220,7 +414,9 @@ impl Session {
         Ok(Self {
             source: Source::above(pages).ok_or(WriterError::BaseTooLarge)?,
             pages: pages.max(1),
+            namespaces: None,
             known: Mutex::default(),
+            seen: Mutex::default(),
             hosts_held: true,
             published: Mutex::new(Published {
                 view: Arc::default(),
@@ -230,6 +426,7 @@ impl Session {
             commit: Mutex::default(),
             group: Mutex::default(),
             base: None,
+            flat_kinds: None,
             open: Mutex::default(),
             counts: Counts::default(),
         })
@@ -247,6 +444,13 @@ impl Session {
     /// A transaction of the session.
     pub fn begin(&self) -> Txn<'_> {
         Txn::new(self)
+    }
+
+    /// A transaction of the session that reads one version: the newest
+    /// view where it is made, whatever is committed after, as a
+    /// snapshot does (`transactions.md` RD1). It takes no write.
+    pub fn begin_reading(&self) -> Txn<'_> {
+        Txn::at_one_version(self)
     }
 
     /// The identity of the node whose cell the pages under the layer
@@ -288,12 +492,68 @@ impl Session {
         self.latest.load(Ordering::Acquire)
     }
 
+    /// The session, given the namespaces of the pages it is over: every
+    /// subtree there that the record of no host answers for. From then
+    /// on a subtree of the pages is found among them or through the
+    /// element that a caller names as its host ([`Txn::tell_host`]),
+    /// and the pages' directory is asked only for a prefix that comes
+    /// with no host.
+    ///
+    /// The host is the caller's word, and the session does not ask the
+    /// directory whether the subtree hangs from it: a host that is not
+    /// the one has the pages read as holding no subtree under the
+    /// prefix, or another. In a build with debug assertions every
+    /// answer that was found without the directory is held to it.
+    #[must_use]
+    pub fn with_namespaces(mut self, namespaces: Namespaces) -> Self {
+        self.namespaces = Some(namespaces);
+        self
+    }
+
+    /// The session, with the namespaces that `left_out` names taken
+    /// from those it was given: what a test plants, to see that the
+    /// pages' directory, which a build with debug assertions asks
+    /// beside every answer, does not agree. **No API of this crate.**
+    #[doc(hidden)]
+    #[must_use]
+    pub fn leaving_out(mut self, left_out: impl Fn(&PagesEntry) -> bool) -> Self {
+        if let Some(namespaces) = &mut self.namespaces {
+            namespaces.leave_out(left_out);
+        }
+        self
+    }
+
+    /// The session, with the namespaces it was given taken from it: it
+    /// asks the pages' directory for every prefix, whatever host comes
+    /// with one. For a test that holds a session which finds the
+    /// subtrees of its pages through their hosts to one that does not.
+    /// **No API of this crate.**
+    #[doc(hidden)]
+    #[must_use]
+    pub fn asking_the_directory(mut self) -> Self {
+        self.namespaces = None;
+        self
+    }
+
     /// The session, told that the Merk under `base` is the base Merk of
     /// the store: the one that no element hosts and that every other
     /// hangs below.
     #[must_use]
     pub fn with_base(mut self, base: Subtree) -> Self {
         self.base = Some(base);
+        self
+    }
+
+    /// The session, told which tree types keep their data as flat
+    /// records of the data column: `kinds` says it of the bytes that a
+    /// subtree was entered with. Under a subtree of such a type a key
+    /// holds a flat record or a node of the Merk of its keyed children,
+    /// and not both, so a node that a batch puts there takes the flat
+    /// record under its key (`transactions.md` ST1). A session that is
+    /// told nothing looks for no flat record under a node.
+    #[must_use]
+    pub fn with_flat_kinds(mut self, kinds: crate::txn::FlatKinds) -> Self {
+        self.flat_kinds = Some(kinds);
         self
     }
 
@@ -340,9 +600,31 @@ impl Session {
             return Ok(known.generation);
         }
         let generation = self.new_generation()?;
-        let pages = None;
-        known.insert(subtree, Known { generation, pages });
+        let (pages, host) = (None, None);
+        let first = Known {
+            generation,
+            pages,
+            host,
+        };
+        known.insert(subtree, first);
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.fresh.push(subtree);
         Ok(generation)
+    }
+
+    /// The nearest subtree after `from` in the order of the prefixes,
+    /// or with `back` before it, that the session has given a
+    /// generation: every subtree that a transaction of it has read or
+    /// written a node under is one.
+    pub(super) fn seen_beside(&self, from: Subtree, back: bool) -> Option<Subtree> {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let Seen { fresh, order } = &mut *seen;
+        order.extend(fresh.drain(..));
+        let near = match back {
+            false => (order.range((Bound::Excluded(from), Bound::Unbounded))).next(),
+            true => order.range(..from).next_back(),
+        };
+        near.copied()
     }
 
     /// What the pages hold of the subtree under `subtree`, where that
@@ -354,21 +636,240 @@ impl Session {
 
     /// What the pages hold of the subtree under `subtree`, as the Merk
     /// it is for every transaction of the session. The pages are asked
-    /// once, through `read`.
+    /// once for a prefix, through `read`, which answers for the prefix
+    /// it is given.
+    ///
+    /// The Merk is named by the session, and the Merks it is below are
+    /// those of the Merk that its host is in, with that Merk: so the
+    /// prefix of the host is asked too, where it was not.
     pub(super) fn of_pages<E: From<WriterError>>(
         &self,
         subtree: Subtree,
-        read: impl FnOnce() -> Result<Option<PagesEntry>, E>,
+        asks: &dyn Asks<E>,
     ) -> Result<Option<Arc<Standing>>, E> {
-        if let Some(pages) = self.cached(subtree) {
-            return Ok(pages);
+        match self.of_pages_inside(subtree, asks, None)? {
+            Ok(pages) => Ok(pages),
+            // Every told host in the circle was left by then: it is the
+            // directory that names a subtree below itself.
+            Err(Circle) => Err(E::from(WriterError::Base(format!(
+                "the directory of the pages names the subtree under {subtree:?} below itself"
+            )))),
         }
-        let entry = read()?;
+    }
+
+    /// [`Self::of_pages`], inside the first asks of `outside`: the ask
+    /// of a prefix asks the prefix of the Merk that its host is in, and
+    /// an ask that comes back to a prefix which is under way says so
+    /// and keeps nothing.
+    fn of_pages_inside<E: From<WriterError>>(
+        &self,
+        subtree: Subtree,
+        asks: &dyn Asks<E>,
+        outside: Option<&Asked<'_>>,
+    ) -> Result<Result<Option<Arc<Standing>>, Circle>, E> {
+        if let Some(pages) = self.cached(subtree) {
+            return Ok(Ok(pages));
+        }
+        if outside.is_some_and(|outside| outside.holds(subtree)) {
+            return Ok(Err(Circle));
+        }
         let generation = self.generation(subtree)?;
-        let entry = entry.map(|entry| Arc::new(Standing::of_pages(subtree, generation, entry)));
+        let asked = Asked { subtree, outside };
+        let (entry, listed) = match self.through_the_host(subtree, asks, &asked)? {
+            Some(found) => {
+                #[cfg(debug_assertions)]
+                self.hold_to_the_directory(subtree, found.as_ref(), asks)?;
+                (found, false)
+            }
+            None => {
+                Counts::add(&self.counts.directory_asks[asks.who() as usize]);
+                (asks.entry(subtree)?, true)
+            }
+        };
+        let entry = match entry {
+            Some(entry) => {
+                let hosting = match &entry.host {
+                    Some(host) => match self.of_pages_inside(host.subtree, asks, Some(&asked))? {
+                        Ok(hosting) => hosting,
+                        Err(circle) => return Ok(Err(circle)),
+                    },
+                    None => None,
+                };
+                let above = hosting.map_or_else(Box::default, |hosting| hosting.below());
+                // An entry of the directory names as many Merks above.
+                debug_assert!(
+                    !listed || above.len() == entry.above.len(),
+                    "{subtree:?}: {entry:?}"
+                );
+                Some(Arc::new(Standing::of_pages(
+                    subtree, generation, entry, above,
+                )))
+            }
+            None => None,
+        };
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let known = known.get_mut(&subtree);
-        Ok(known.and_then(|known| known.pages.get_or_insert(entry).clone()))
+        Ok(Ok(known.and_then(|known| {
+            known.pages.get_or_insert(entry).clone()
+        })))
+    }
+
+    /// What the pages hold of the subtree under `subtree`, found without
+    /// their directory: among the namespaces, or through the element
+    /// that a caller told as its host. `None` where the session was
+    /// given no namespaces, and for a prefix that is in none of them
+    /// and comes with no host: the directory is asked then.
+    ///
+    /// A host under whose key the pages have no node, or whose cell
+    /// names no root for the subtree, hosts none there: with nothing
+    /// among the namespaces, the pages hold no subtree under the
+    /// prefix, where the host is the one that such a subtree would hang
+    /// from. That it is, is the caller's word
+    /// ([`Self::with_namespaces`]).
+    ///
+    /// A host that is told in a circle is not followed: a caller can
+    /// name a subtree as the one that holds its own element, or two as
+    /// each other's. Where the ask of the Merk that the host is in
+    /// comes back to a prefix whose ask is under way (`asked` and those
+    /// outside it), the host is left and the directory is asked.
+    fn through_the_host<E: From<WriterError>>(
+        &self,
+        subtree: Subtree,
+        asks: &dyn Asks<E>,
+        asked: &Asked<'_>,
+    ) -> Result<Option<Option<PagesEntry>>, E> {
+        let Some(namespaces) = &self.namespaces else {
+            return Ok(None);
+        };
+        if !planted(Fault::NamespacesLeftOut)
+            && let Some(entry) = namespaces.get(subtree)
+        {
+            Counts::add(&self.counts.among_namespaces);
+            return Ok(Some(Some(entry.clone())));
+        }
+        let told = {
+            let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            known.get(&subtree).and_then(|known| known.host.clone())
+        };
+        let Some(ToldHost { host, at, placed }) = told else {
+            return Ok(None);
+        };
+        // The Merk that the host is in, as the pages have it: with none
+        // there, nothing hangs under a node of it. A host that is told
+        // with no position answers where its cell names no root.
+        let above = match self.of_pages_inside(host.subtree, asks, Some(asked))? {
+            Ok(above) => above,
+            Err(Circle) => return Ok(None),
+        };
+        let hosted = match (above, placed) {
+            (None, _) => {
+                Counts::add(&self.counts.hosts_absent);
+                PagesHosted::Nothing
+            }
+            (Some(_), true) => asks.hosted(subtree, &host, at)?,
+            (Some(_), false) => match asks.hosts_any(&host, at)? {
+                true => PagesHosted::Unsaid,
+                false => PagesHosted::Nothing,
+            },
+        };
+        let entry = match hosted {
+            PagesHosted::Unsaid => {
+                Counts::add(&self.counts.unsaid_hosts);
+                return Ok(None);
+            }
+            PagesHosted::Nothing => {
+                Counts::add(&self.counts.hosts_none);
+                None
+            }
+            PagesHosted::Merk {
+                root_key,
+                tree_type,
+            } => Some(PagesEntry {
+                id: 0,
+                above: Vec::new(),
+                tree_type,
+                host: Some(host),
+                root_key: Some(root_key),
+            }),
+        };
+        Counts::add(&self.counts.through_hosts);
+        Ok(Some(entry))
+    }
+
+    /// In a build with debug assertions: what was found of the subtree
+    /// under `subtree` without the pages' directory is what the
+    /// directory holds of it, unless a planted fault is what is looked
+    /// for.
+    #[cfg(debug_assertions)]
+    fn hold_to_the_directory<E: From<WriterError>>(
+        &self,
+        subtree: Subtree,
+        found: Option<&PagesEntry>,
+        asks: &dyn Asks<E>,
+    ) -> Result<(), E> {
+        if planted(Fault::NamespacesLeftOut) {
+            return Ok(());
+        }
+        let directory = asks.entry(subtree)?;
+        let said = |entry: &PagesEntry| {
+            let host = entry.host.clone();
+            (entry.tree_type.clone(), host, entry.root_key.clone())
+        };
+        assert_eq!(
+            found.map(said),
+            directory.as_ref().map(said),
+            "what the pages hold of the subtree under {subtree:?}, through its host and by their \
+             directory"
+        );
+        Ok(())
+    }
+
+    /// Whether the session was given the namespaces of its pages, and
+    /// so finds a subtree of the pages through its host.
+    pub(super) const fn finds_through_hosts(&self) -> bool {
+        self.namespaces.is_some()
+    }
+
+    /// How many namespaces of its pages the session was given, where
+    /// it was given them.
+    pub fn namespaces(&self) -> Option<usize> {
+        self.namespaces.as_ref().map(Namespaces::len)
+    }
+
+    /// Tells the session the element that hosts the subtree under
+    /// `subtree`, as a caller that opens the subtree by its path knows
+    /// it, with the place of that element's cell in the pages where the
+    /// caller has it. It is taken for the first ask of the pages under
+    /// the prefix, the first that is told, and only by a session that
+    /// was given the namespaces. `host` is asked with no lock of the
+    /// session held, and only where the session would take its answer;
+    /// with `None` nothing is told.
+    ///
+    /// Says whether a host was taken: `false` where the session asks
+    /// its pages' directory, where it has asked the pages for the
+    /// prefix or was told a host before, and where `host` gave none.
+    pub(super) fn tell(&self, subtree: Subtree, host: impl FnOnce() -> Option<ToldHost>) -> bool {
+        if self.namespaces.is_none() || self.generation(subtree).is_err() {
+            return false;
+        }
+        let untold = |known: &HashMap<Subtree, Known>| {
+            let known = known.get(&subtree);
+            known.is_some_and(|known| known.pages.is_none() && known.host.is_none())
+        };
+        if !untold(&self.known.lock().unwrap_or_else(PoisonError::into_inner)) {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if untold(&known)
+            && let Some(known) = known.get_mut(&subtree)
+        {
+            known.host = Some(host);
+            return true;
+        }
+        false
     }
 
     /// Takes in that a transaction is open, by what it holds.

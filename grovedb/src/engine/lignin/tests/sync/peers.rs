@@ -1352,7 +1352,8 @@ fn went<S: Side, T: Side>(
                 }
             } else if let Err(error) = &again {
                 (went.broken).push(format!(
-                    "a session that refused a payload before applying it then refused the                      source's own payload: {error}"
+                    "a session that refused a payload before applying it then refused the \
+                     source's own payload: {error}"
                 ));
                 went.end = End::Failed;
                 drop(session);

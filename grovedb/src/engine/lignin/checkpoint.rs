@@ -15,7 +15,7 @@ use lignindb::{
 };
 
 use super::{
-    error::{failed, not_supported},
+    error::{failed, merk_error, not_supported},
     LigninEngine,
 };
 
@@ -24,6 +24,13 @@ impl LigninEngine {
     /// a checkpoint of the database at `target`, with the default
     /// [`CheckpointOptions`].
     pub(super) fn checkpoint_at(&self, target: &Path) -> Result<(), Error> {
+        // A checkpoint is made of the pages. The writer that keeps
+        // nothing writes none of them, so a checkpoint under it would
+        // hold nothing of what it took: it is refused by name.
+        if self.unkept.is_some() {
+            let refused = grovedb_merk::store::lignin::LigninUnkept::does_not_take("a checkpoint");
+            return Err(merk_error(refused));
+        }
         (self.db.checkpoint(target, CheckpointOptions::default()))
             .map(|_| ())
             .map_err(creation_error)

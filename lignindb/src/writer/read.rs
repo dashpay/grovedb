@@ -11,7 +11,7 @@
 //! key, or one it made. A transaction that such a commit has met is
 //! asked for its own write of the key before anything else.
 
-use std::sync::Arc;
+use std::{ops::Bound, sync::Arc};
 
 use lignin_format::CellAddress;
 use lignin_tree::{
@@ -22,11 +22,11 @@ use lignin_tree::{
 use super::{
     error::WriterError,
     fault::{planted, Fault},
-    session::Counts,
-    stands::PagesEntry,
+    session::{Asker, Counts, OfPages},
+    stands::{PagesEntry, PagesHosted},
     txn::{Reading, Txn},
 };
-use crate::txn::Subtree;
+use crate::txn::{Column, HostName, Subtree, Unit};
 
 /// The pages under a layer, as a read goes to them: at the one version
 /// they have while the session lives.
@@ -55,6 +55,56 @@ pub trait Pages {
     /// `subtree`, or `None` where none is entered there
     /// ([`Base::entry`](super::Base::entry)).
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, Self::Error>;
+
+    /// What the record of `host` says of the subtree under `subtree`
+    /// ([`Base::hosted`](super::Base::hosted)).
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, Self::Error>;
+
+    /// Whether the cell of the node under the key of `host` names the
+    /// root of a Merk at the position of `host` or at a later one
+    /// ([`Base::hosts_any`](super::Base::hosts_any)).
+    fn hosts_any(&self, _host: &HostName, _at: Option<NodeHandle>) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    /// The nearest key from `from` on, or with `back` from `from` back,
+    /// under which the Merk of `subtree` has a node: what a cursor over
+    /// the nodes of that Merk comes to. `None` where it has no node on
+    /// that side, and where no subtree is entered under the prefix.
+    fn beside(
+        &self,
+        subtree: Subtree,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// The nearest key from `from` on, or with `back` from `from` back,
+    /// under which the pages hold a flat record of `unit`: what a cursor
+    /// over the flat records of that unit comes to. `None` where they
+    /// hold none on that side.
+    fn flat_beside(
+        &self,
+        unit: Unit,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// The nearest subtree after `from` in the order of the prefixes,
+    /// or with `back` before it, under which the pages may hold a
+    /// record of `column`: a flat record of the column, and for the
+    /// data column a node of a Merk. `None` where no subtree that way
+    /// has either.
+    fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, Self::Error>;
 
     /// The handle of the cell of `node`.
     fn handle(&self, node: &Self::Node) -> Option<NodeHandle>;
@@ -205,7 +255,8 @@ impl Txn<'_> {
             && let Some((host, _)) = host
             && asks_host
         {
-            self.session().of_pages(host, || pages.entry(host))?;
+            self.session()
+                .of_pages(host, &OfPages(pages, Asker::Read))?;
         }
         if hint.is_none()
             && let Some((host, host_key)) = host

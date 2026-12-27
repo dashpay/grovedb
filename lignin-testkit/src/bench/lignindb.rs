@@ -681,8 +681,31 @@ fn keeps_nothing() -> bool {
     std::env::var_os("LIGNIN_BENCH_KEEPS_NOTHING").is_some_and(|value| value == "1")
 }
 
+/// Whether a block was begun in this process through the writer that
+/// keeps nothing.
+static BEGAN_KEEPING_NOTHING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What `what` is refused with under the switch of the writer that
+/// keeps nothing: a part of the bench that needs what it wrote kept.
+fn kept_none(what: &str) -> BenchError {
+    BenchError::Check(format!(
+        "LIGNIN_BENCH_KEEPS_NOTHING=1 keeps nothing of what is written, and {what} needs it \
+         kept. The switch is for rows over a kept database that is opened once"
+    ))
+}
+
+/// Refuses `what` under the switch of the writer that keeps nothing
+/// ([`kept_none`]), before any of it is run.
+pub(super) fn needs_its_writes_kept(what: &str) -> Result<(), BenchError> {
+    match keeps_nothing() {
+        true => Err(kept_none(what)),
+        false => Ok(()),
+    }
+}
+
 /// The names of the writer's counts, in the order [`counted`] gives them.
-const COUNTED: [&str; 22] = [
+const COUNTED: [&str; 46] = [
     "hits",
     "misses",
     "by_key",
@@ -705,12 +728,42 @@ const COUNTED: [&str; 22] = [
     "entered",
     "taken_out",
     "found",
+    "among_namespaces",
+    "through_hosts",
+    "directory_read",
+    "directory_entry",
+    "directory_cursor",
+    "directory_statement",
+    "directory_write",
+    "directory_claim",
+    "directory_move",
+    "lookup_node",
+    "lookup_root",
+    "lookup_subtree",
+    "lookup_record",
+    "lookup_records",
+    "lookup_cursor",
+    "lookup_entry",
+    "lookup_below",
+    "lookup_host",
+    "lookup_reader",
+    "hosts_unsaid",
+    "hosts_by_place",
+    "hosts_by_search",
+    "hosts_none",
+    "hosts_absent",
 ];
 
 /// What the writer that keeps nothing has counted so far.
-fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 22]> {
+fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 46]> {
     use std::sync::atomic::Ordering::Relaxed;
     let counts = db.engine().unkept_counts()?;
+    let directory =
+        |who: lignindb::writer::Asker| counts.directory_asks[who as usize].load(Relaxed);
+    let lookups = db.engine().unkept_lookups().unwrap_or_default();
+    let hosts = db.engine().unkept_hosts_found().unwrap_or_default();
+    let [read, entry, cursor, statement, write, claim, moved] =
+        lignindb::writer::Asker::ALL.map(directory);
     Some([
         counts.hits.load(Relaxed),
         counts.misses.load(Relaxed),
@@ -734,6 +787,30 @@ fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 22]> {
         counts.entered.load(Relaxed),
         counts.taken_out.load(Relaxed),
         counts.found.load(Relaxed),
+        counts.among_namespaces.load(Relaxed),
+        counts.through_hosts.load(Relaxed),
+        read,
+        entry,
+        cursor,
+        statement,
+        write,
+        claim,
+        moved,
+        lookups[0],
+        lookups[1],
+        lookups[2],
+        lookups[3],
+        lookups[4],
+        lookups[5],
+        lookups[6],
+        lookups[7],
+        lookups[8],
+        lookups[9],
+        counts.unsaid_hosts.load(Relaxed),
+        hosts.0,
+        hosts.1,
+        counts.hosts_none.load(Relaxed),
+        counts.hosts_absent.load(Relaxed),
     ])
 }
 
@@ -741,7 +818,7 @@ fn counted(db: &GroveDb<LigninEngine>) -> Option<[u64; 22]> {
 /// them when it was committed, in the order of the blocks: kept in memory
 /// and printed when the engine is dropped, so that a block prints
 /// nothing.
-static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 22])>> = std::sync::Mutex::new(Vec::new());
+static BLOCKS: std::sync::Mutex<Vec<(bool, [u64; 46])>> = std::sync::Mutex::new(Vec::new());
 
 fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
     if let Some(counts) = counted(db) {
@@ -754,9 +831,11 @@ fn count_block(db: &GroveDb<LigninEngine>, committed: bool) {
 
 /// What the bench does beside the workload on the writer that keeps
 /// nothing, by `LIGNIN_BENCH_DROPS`: it measures what a subtree that was
-/// dropped costs the transitions that come after it.
+/// dropped costs the transitions that come after it. With `each` and
+/// with `item`, RocksDB's block makes the same calls, so that the two
+/// engines are measured over the same work.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Beside {
+pub(super) enum Beside {
     Nothing,
     /// `once`: before the first block, one commit enters a small tree
     /// under the root and a second drops it ([`write_beside`]).
@@ -770,7 +849,7 @@ enum Beside {
     ItemEach,
 }
 
-fn beside() -> Beside {
+pub(super) fn beside() -> Beside {
     let asked = std::env::var_os("LIGNIN_BENCH_DROPS");
     match asked.as_ref().and_then(|value| value.to_str()) {
         Some("once") => Beside::DropOnce,
@@ -787,8 +866,22 @@ const BESIDE_KEY: &[u8] = b"\xfe beside the workload";
 /// workload.
 static BESIDE_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// How often RocksDB's block made the calls beside the workload.
+pub(super) static BESIDE_MADE_ON_ROCKSDB: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Says how often RocksDB's block made the calls beside the workload,
+/// where it made them: the engines of a pair run in a process each, and
+/// this one tells it where a phase of it ends.
+pub(super) fn report_beside_on_rocksdb() {
+    let beside = BESIDE_MADE_ON_ROCKSDB.load(std::sync::atomic::Ordering::Relaxed);
+    if beside > 0 {
+        eprintln!("ROCKSDB beside the workload: {beside}");
+    }
+}
+
 /// How many calls [`write_beside`] makes.
-const BESIDE_CALLS: usize = 4;
+pub(super) const BESIDE_CALLS: usize = 4;
 
 /// Makes, through `transaction`, those of the calls beside the workload
 /// that `calls` names. With `tree` they enter a small tree under the root
@@ -799,9 +892,9 @@ const BESIDE_CALLS: usize = 4;
 /// deleted here: the delete of a tree asks for a cursor over the nodes of
 /// its Merk, which the writer that keeps nothing does not take. What the
 /// calls cost is not counted for the workload.
-fn write_beside(
-    db: &GroveDb<LigninEngine>,
-    transaction: &Transaction<'_, LigninEngine>,
+pub(super) fn write_beside<'db, E: grovedb::Engine>(
+    db: &'db GroveDb<E>,
+    transaction: &Transaction<'db, E>,
     tree: bool,
     calls: std::ops::Range<usize>,
     grove_version: &GroveVersion,
@@ -865,7 +958,7 @@ impl Drop for LigninDbEngine {
         let blocks = BLOCKS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let row = |counts: &[u64; 22]| {
+        let row = |counts: &[u64; 46]| {
             let row: Vec<String> = counts.iter().map(u64::to_string).collect();
             row.join(" ")
         };
@@ -892,6 +985,13 @@ impl LigninDbEngine {
 
     /// Opens the database in `dir` as `tuning` says.
     pub(super) fn open_tuned(dir: &Path, tuning: Tuning) -> Result<Self, BenchError> {
+        // A database that is opened after a block was written through
+        // the writer that keeps nothing is as it was before the block.
+        if keeps_nothing() && BEGAN_KEEPING_NOTHING.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(kept_none(
+                "a database that is opened again after it was written",
+            ));
+        }
         let engine = match keeps_nothing() {
             true => LigninEngine::open_keeping_nothing(dir, &tuning.options),
             false => LigninEngine::open_with(dir, &tuning.options),
@@ -957,6 +1057,9 @@ impl Engine for LigninDbEngine {
         // One commit enters a small tree and a second drops it, before
         // the first block of the sitting.
         static ONCE: std::sync::Once = std::sync::Once::new();
+        if keeps_nothing() {
+            BEGAN_KEEPING_NOTHING.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if keeps_nothing() && beside() == Beside::DropOnce {
             ONCE.call_once(|| {
                 let version = GroveVersion::latest();

@@ -1,9 +1,12 @@
 //! The writer held to small Merks whose pages are a map.
 
+mod cursors;
 mod gens;
 mod group;
+mod hosts;
 mod looks;
 mod model;
+mod pending;
 mod scopes;
 
 use std::{
@@ -24,7 +27,7 @@ use lignin_tree::{
 
 use super::{
     fault::{plant, Fault},
-    Base, Committed, Flat, PagesEntry, Session, Staged, Txn, WriterError,
+    Base, Committed, Flat, PagesEntry, PagesHosted, Session, Staged, Txn, WriterError,
 };
 use crate::txn::{
     Batch, BatchError, Column, HostName, HostPut, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite,
@@ -137,6 +140,15 @@ impl Base for Pages {
         Ok(self.entered(subtree))
     }
 
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        _at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, String> {
+        Ok(hosted_as_entered(self.entered(subtree), host))
+    }
+
     fn below(&self, subtree: Subtree) -> Result<Vec<(Subtree, PagesEntry)>, String> {
         // `Z` is below `X`, and nothing else is below anything.
         let below = (subtree == X).then(|| self.entered(Z)).flatten();
@@ -180,6 +192,60 @@ impl Pages {
     }
 }
 
+/// The nearest of `keys`, which come in their order, from `from` on, or
+/// with `back` from `from` back: how the pages of a test answer a
+/// cursor.
+fn nearest<'a>(
+    keys: impl DoubleEndedIterator<Item = &'a [u8]> + 'a,
+    from: std::ops::Bound<&[u8]>,
+    back: bool,
+) -> Option<Vec<u8>> {
+    use std::ops::Bound;
+    let within = |key: &&[u8]| match (from, back) {
+        (Bound::Unbounded, _) => true,
+        (Bound::Included(from), false) => *key >= from,
+        (Bound::Excluded(from), false) => *key > from,
+        (Bound::Included(from), true) => *key <= from,
+        (Bound::Excluded(from), true) => *key < from,
+    };
+    let mut keys: Box<dyn Iterator<Item = &'a [u8]> + 'a> = match back {
+        true => Box::new(keys.rev()),
+        false => Box::new(keys),
+    };
+    keys.find(within).map(<[u8]>::to_vec)
+}
+
+/// The nearest of `subtrees` after `from` in the order of the prefixes,
+/// or with `back` before it: how the pages of a test answer a step of a
+/// cursor from no key.
+fn neighbour(
+    subtrees: impl Iterator<Item = Subtree>,
+    from: Subtree,
+    back: bool,
+) -> Option<Subtree> {
+    match back {
+        false => subtrees.filter(|of| *of > from).min(),
+        true => subtrees.filter(|of| *of < from).max(),
+    }
+}
+
+/// What the record of `host` says of a subtree of which the pages hold
+/// `entry`, in pages that are a map: the cell of a host names the root
+/// of a Merk that hangs under it and has a node, and of no other.
+fn hosted_as_entered(entry: Option<PagesEntry>, host: &HostName) -> PagesHosted {
+    match entry.filter(|entry| entry.host.as_ref() == Some(host)) {
+        Some(PagesEntry {
+            root_key: Some(root_key),
+            tree_type,
+            ..
+        }) => PagesHosted::Merk {
+            root_key,
+            tree_type,
+        },
+        _ => PagesHosted::Nothing,
+    }
+}
+
 /// The pages as a read asks them what they hold of a subtree: no test
 /// here reads a node through them.
 struct Asked<'a>(&'a Pages);
@@ -204,6 +270,51 @@ impl super::Pages for Asked<'_> {
 
     fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
         Ok(self.0.entered(subtree))
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        _at: Option<NodeHandle>,
+    ) -> Result<PagesHosted, WriterError> {
+        Ok(hosted_as_entered(self.0.entered(subtree), host))
+    }
+
+    fn beside(
+        &self,
+        subtree: Subtree,
+        from: std::ops::Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        let of = self.0.nodes.keys().filter(|(of, _)| *of == subtree);
+        Ok(nearest(of.map(|(_, key)| key.as_slice()), from, back))
+    }
+
+    fn flat_beside(
+        &self,
+        unit: Unit,
+        from: std::ops::Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        let of = self.0.flat.keys().filter(|(of, _)| *of == unit);
+        Ok(nearest(of.map(|(_, key)| key.as_slice()), from, back))
+    }
+
+    fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, WriterError> {
+        let nodes = self.0.nodes.keys().map(|(of, _)| *of);
+        let nodes = nodes.filter(|_| column == Column::Data);
+        let flat = self.0.flat.keys().filter(|(of, _)| of.column == column);
+        Ok(neighbour(
+            nodes.chain(flat.map(|(of, _)| of.subtree)),
+            from,
+            back,
+        ))
     }
 
     fn handle(&self, node: &Record) -> Option<NodeHandle> {
@@ -1299,4 +1410,225 @@ fn a_kept_value_is_dated_at_its_read_as_far_back_as_64_commits() {
     // The key sets of 64 commits are kept. A read from further back
     // cannot be dated, and is taken to be met (CF3).
     assert_eq!(ended(65, false), Err(WriterError::Conflict));
+}
+
+/// The tree type that the pages of these tests have for `X`, taken as
+/// one that keeps flat records.
+fn keeps_flat(tree_type: &[u8]) -> bool {
+    tree_type == [0]
+}
+
+/// Whether `txn` reads a flat record under `key` of the data column of
+/// `X`, over `pages`.
+fn has_data_record(pages: &Pages, txn: &Txn<'_>, key: &[u8]) -> bool {
+    let unit = Unit::data(X);
+    match txn.flat(&Asked(pages), unit, key).unwrap() {
+        Flat::Held(held) => held.is_some(),
+        Flat::Pages(under) => {
+            let of_pages = Unit::new(unit.column, under);
+            pages.flat.contains_key(&(of_pages, key.to_vec()))
+        }
+    }
+}
+
+/// Under a subtree whose tree type keeps flat records a key holds one
+/// record (`transactions.md` ST1): a node that a batch puts takes the
+/// flat record of the data column under its key, whether a commit wrote
+/// the record, the pages hold it, or the transaction wrote it. The
+/// transaction reads none of the three afterwards, and neither does one
+/// that begins after its commit. A session that was told no such tree
+/// type leaves the records, and so does the planted fault.
+#[test]
+fn a_node_put_under_a_tree_that_keeps_flat_records_takes_the_flat_record_under_its_key() {
+    const KEYS: [&[u8]; 3] = [b"c", b"p", b"t"];
+    let unit = Unit::data(X);
+    let node = |key: &'static [u8]| put(key, &[3; 32], ValuePut::Value(b"a node"), None);
+    let record = |txn: &Txn<'_>, pages: &Pages, key: &'static [u8]| {
+        let record = [RecordWrite::put(Column::Data, X, key, b"a flat record")];
+        let batch = Batch {
+            records: &record,
+            ..Batch::default()
+        };
+        (txn.apply(&batch, &Staged::at(txn.stamp()), pages)).expect("the record is put");
+    };
+    // The records that are read once the three nodes are put: by the
+    // transaction that put them, and by one that begins after it.
+    let left = |told: bool, fault: Option<Fault>| {
+        let session = Session::over(2).unwrap();
+        let session = match told {
+            true => session.with_flat_kinds(keeps_flat),
+            false => session,
+        };
+        let mut pages = Pages::default();
+        let of_pages = (unit, b"p".to_vec());
+        pages.flat.insert(of_pages, b"a flat record".to_vec());
+        let first = session.begin();
+        record(&first, &pages, b"c");
+        assert_eq!(first.commit(), Ok(Committed::Published(1)));
+        let txn = session.begin();
+        record(&txn, &pages, b"t");
+        assert_eq!(
+            KEYS.map(|key| has_data_record(&pages, &txn, key)),
+            [true; 3]
+        );
+        plant(fault);
+        let applied = apply(&txn, &pages, &KEYS.map(node), &[]);
+        plant(None);
+        applied.expect("the nodes are put");
+        let own = KEYS.map(|key| has_data_record(&pages, &txn, key));
+        assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+        let after = session.begin();
+        (own, KEYS.map(|key| has_data_record(&pages, &after, key)))
+    };
+    assert_eq!(left(true, None), ([false; 3], [false; 3]));
+    assert_eq!(left(false, None), ([true; 3], [true; 3]));
+    let planted = left(true, Some(Fault::NodeLeavesFlatRecord));
+    assert_eq!(planted, ([true; 3], [true; 3]));
+}
+
+/// A transaction that reads one version reads the view it was made at,
+/// whatever is committed after: a node by its key and a flat record.
+/// A transaction that was open beside it reads the newest. It takes no
+/// write, its commit publishes nothing, and neither its commit nor its
+/// rollback moves it.
+#[test]
+fn a_transaction_that_reads_one_version_reads_it_whatever_is_committed_after() {
+    let session = Session::over(2).unwrap();
+    let pages = Pages::default();
+    let meta = Unit::new(Column::Meta, X);
+    let write = |value: &'static [u8]| {
+        let txn = session.begin();
+        let node = put(b"a", &[3; 32], ValuePut::Value(value), None);
+        apply(&txn, &pages, &[node], &[]).expect("the node is put");
+        let record = [RecordWrite::put(Column::Meta, X, b"k", value)];
+        let batch = Batch {
+            records: &record,
+            ..Batch::default()
+        };
+        (txn.apply(&batch, &Staged::at(txn.stamp()), &pages)).expect("the record is put");
+        txn.commit()
+    };
+    let read = |txn: &Txn<'_>| {
+        let noted = txn.noted(X, b"a").unwrap();
+        let value = match noted.flatten().and_then(|identity| txn.node(identity)) {
+            Some(Entry::Record(record)) => Some(record.value.clone()),
+            _ => None,
+        };
+        (value, pages.flat_in(txn, meta, b"k"))
+    };
+    assert_eq!(write(b"one"), Ok(Committed::Published(1)));
+    let reading = session.begin_reading();
+    let beside = session.begin();
+    let first = read(&reading);
+    assert_eq!(first.0, Some(Value::Bytes(b"one"[..].into())));
+    assert_eq!(first.1, Some(Some(Arc::from(&b"one"[..]))));
+    assert_eq!(write(b"two"), Ok(Committed::Published(2)));
+    assert_eq!(read(&reading), first);
+    assert_eq!(reading.version(), 1);
+    assert_eq!(read(&beside).0, Some(Value::Bytes(b"two"[..].into())));
+    assert_eq!(beside.version(), 2);
+    // It takes no write, and neither its commit nor its rollback moves
+    // it to another version.
+    let node = put(b"b", &[4; 32], ValuePut::Value(b"x"), None);
+    let refused = apply(&reading, &pages, &[node], &[]);
+    assert!(matches!(refused, Err(WriterError::ReadOnly)), "{refused:?}");
+    assert_eq!(reading.commit(), Ok(Committed::Empty));
+    assert_eq!(read(&reading), first);
+    assert_eq!(reading.rollback(), Ok(()));
+    assert_eq!(read(&reading), first);
+    assert_eq!(session.begin().version(), 2);
+}
+
+/// The Merk under a tree that keeps flat records is that of the keyed
+/// children of the tree. Its handle is opened with no root, whatever
+/// the Merk holds, puts one node and states it as the root: the node
+/// that was the root is left where the tree does not reach it, and a
+/// second put of a key would make a second node under the key. A
+/// change set into such a Merk is not taken as tight, whatever its
+/// batch is told: its node is found by its key, so a key keeps one
+/// node, and a read by key that had a place of the key reads the node
+/// that was put last, also once a rewind took a put back. With the rule
+/// planted out the second put of a key makes a second node, and the
+/// read by key follows its place to the first: a build with debug
+/// assertions holds the handle's word to what the transaction wrote,
+/// and fails that put by name.
+#[test]
+fn a_change_set_under_a_tree_that_keeps_flat_records_is_not_taken_as_tight() {
+    // One node that its handle made and states as the root, in a batch
+    // that is told tight.
+    fn alone(txn: &Txn<'_>, pages: &Pages, key: &'static [u8], value: &'static [u8]) {
+        let nodes = [put(key, &[3; 32], ValuePut::Value(value), None)];
+        let merk = MerkWrite {
+            subtree: X,
+            nodes: &nodes,
+            removed: &[],
+            root: RootPut::Set(Some(key)),
+            anchored: false,
+            whole: false,
+        };
+        let batch = Batch {
+            merks: &[merk],
+            ..Batch::default()
+        };
+        let staged = Staged {
+            made: &|_, _| true,
+            ..Staged::at(txn.stamp())
+        };
+        txn.apply(&batch, &staged, pages).expect("the node is put");
+    }
+    // The value that a read by key finds, with no place and no host
+    // given.
+    fn by_key(txn: &Txn<'_>, pages: &Pages, key: &[u8]) -> Option<Vec<u8>> {
+        match txn.read(&Asked(pages), X, None, key, None, false) {
+            Ok((_, super::Read::Entry(_, record))) => match &record.value {
+                Value::Bytes(bytes) => Some(bytes.to_vec()),
+                _ => panic!("a made node states its value"),
+            },
+            Ok((_, super::Read::None)) => None,
+            other => panic!("a read by key: {}", other.is_ok()),
+        }
+    }
+    // What the reads by key find: of `a` after its second put, and of
+    // `ac` after a rewind and its second put.
+    let history = |fault: Option<Fault>| {
+        let session = Session::over(2).unwrap().with_flat_kinds(keeps_flat);
+        let pages = Pages::default();
+        let txn = session.begin();
+        plant(fault);
+        alone(&txn, &pages, b"a", b"one");
+        alone(&txn, &pages, b"ac", b"two");
+        assert_eq!(by_key(&txn, &pages, b"a"), Some(b"one".to_vec()));
+        assert_eq!(by_key(&txn, &pages, b"ac"), Some(b"two".to_vec()));
+        txn.set_savepoint().unwrap();
+        alone(&txn, &pages, b"b", b"three");
+        alone(&txn, &pages, b"a", b"four");
+        let a = by_key(&txn, &pages, b"a");
+        txn.rollback_to_savepoint().unwrap();
+        assert_eq!(by_key(&txn, &pages, b"a"), Some(b"one".to_vec()));
+        assert_eq!(by_key(&txn, &pages, b"ac"), Some(b"two".to_vec()));
+        alone(&txn, &pages, b"c", b"five");
+        alone(&txn, &pages, b"ac", b"six");
+        let ac = by_key(&txn, &pages, b"ac");
+        plant(None);
+        (a, ac)
+    };
+    let (four, six) = (Some(b"four".to_vec()), Some(b"six".to_vec()));
+    assert_eq!(history(None), (four, six));
+    let planted = catch_unwind(AssertUnwindSafe(|| {
+        history(Some(Fault::TightUnderFlatRecords))
+    }));
+    plant(None);
+    // A build with debug assertions holds the handle's word to what the
+    // transaction wrote, and fails the second put of the key by name.
+    #[cfg(debug_assertions)]
+    {
+        let panic = planted.expect_err("the put is held to its key");
+        let said = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(said.contains("under a key that has a node"), "{said}");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let (one, two) = (Some(b"one".to_vec()), Some(b"two".to_vec()));
+        assert_eq!(planted.ok(), Some((one, two)));
+    }
 }

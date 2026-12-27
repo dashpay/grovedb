@@ -81,6 +81,62 @@ pub(super) enum Fault {
     /// nothing of: what it had changed of the node before the mark is
     /// not in the group of its commit.
     RewindForgetsWhatChanged,
+    /// A cursor comes to a key that its transaction or a commit of its
+    /// view left with no node.
+    CursorShowsWhatWasRemoved,
+    /// A cursor steps over a key under which its transaction or a
+    /// commit of its view wrote a node.
+    CursorMissesWhatChanged,
+    /// A cursor reads the committed side from the newest view, and not
+    /// from the view of its open.
+    CursorReadsTheNewestView,
+    /// A step of a cursor from no key counts the records of the
+    /// subtrees that the pages have a record under, and of no other:
+    /// a subtree that only the transaction or a commit of its view
+    /// wrote a record under is passed.
+    BesideAsksThePagesAlone,
+    /// The committed read of a key shows what the transaction wrote
+    /// under it.
+    CommittedReadShowsItsWrites,
+    /// A change set of a batch whose stamp stands is applied as its
+    /// handle read whatever the subtrees of the batch did under its
+    /// prefix: into a Merk that the batch made again, cleared or
+    /// brought with a move too.
+    AsReadWhateverWasTaken,
+    /// No rule of what is read: a batch that took a subtree out is
+    /// applied by key in everything, as one whose stamp does not
+    /// stand, and none of its Merks is tight afterwards.
+    ByKeyBesideWhatWasTaken,
+    /// What stands under a prefix is kept as it was worked out over a
+    /// drop, a clear or a move of the transaction: over a name that is
+    /// left and a prefix that is taken.
+    StandingKeptOverATake,
+    /// What stands under a prefix is kept over a rewind.
+    StandingKeptOverARewind,
+    /// What stands under a prefix is kept over a commit that the
+    /// transaction takes in.
+    StandingKeptOverACommit,
+    /// What stands under a prefix is kept over an enter of the
+    /// transaction under that prefix.
+    StandingKeptOverAnEnter,
+    /// A node that is put under a key of a tree that keeps flat records
+    /// leaves the flat record under that key. The model writes no flat
+    /// record into the data column: the tests of the kinds plant it.
+    NodeLeavesFlatRecord,
+    /// A change set into the Merk under a tree that keeps flat records
+    /// is taken as tight where its batch is told so. The model enters
+    /// no such tree: the tests of the kinds plant it.
+    TightUnderFlatRecords,
+    /// The namespaces of the pages are not asked: a subtree that no
+    /// host's record answers for is found only where a host's record
+    /// answers for it, which is nowhere.
+    NamespacesLeftOut,
+    /// A commit is taken while a pending mark stands. The model sets no
+    /// mark: the tests of the marks plant it.
+    MarkLeftAtCommit,
+    /// A rewind leaves the pending marks as they are. The tests of the
+    /// marks plant it.
+    RewindKeepsMarks,
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
@@ -126,7 +182,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 21] = [
+    pub(super) const ALL: [Self; 26] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -148,14 +204,38 @@ impl Fault {
         Self::MergeForgetsItsWrites,
         Self::ChangeOfTheNewestWriteAlone,
         Self::RewindForgetsWhatChanged,
+        Self::CursorShowsWhatWasRemoved,
+        Self::CursorMissesWhatChanged,
+        Self::CursorReadsTheNewestView,
+        Self::BesideAsksThePagesAlone,
+        Self::CommittedReadShowsItsWrites,
     ];
 
     /// Every fault that takes out a rule of what stands under a prefix:
     /// the random histories of subtrees have to fail with each.
-    pub(super) const OF_SUBTREES: [Self; 4] = [
+    pub(super) const OF_SUBTREES: [Self; 9] = [
         Self::EntryWhateverItsGeneration,
         Self::EntryLeftOut,
         Self::DropRecordLeftOut,
         Self::FoundEnterForgotten,
+        Self::AsReadWhateverWasTaken,
+        Self::StandingKeptOverATake,
+        Self::StandingKeptOverARewind,
+        Self::StandingKeptOverACommit,
+        Self::StandingKeptOverAnEnter,
+    ];
+
+    /// Every fault that takes out a rule of the open of a subtree
+    /// through its host.
+    pub(super) const OF_HOSTS: [Self; 1] = [Self::NamespacesLeftOut];
+
+    /// The faults that keep what stands under a prefix over a change
+    /// of it: with one planted, the kept answer is not held to the one
+    /// worked out afresh where it is given.
+    pub(super) const OF_STANDING: [Self; 4] = [
+        Self::StandingKeptOverATake,
+        Self::StandingKeptOverARewind,
+        Self::StandingKeptOverACommit,
+        Self::StandingKeptOverAnEnter,
     ];
 }

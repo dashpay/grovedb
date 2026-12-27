@@ -787,11 +787,15 @@ fn what_a_clear_left_of_a_found_subtree_stands_by_itself_once_the_subtree_is_dro
 /// The mark of a Merk under an element is said by the record of the
 /// element's node. A batch that is not tight and writes into such a
 /// Merk without a put of that node is the first to mark the Merk and
-/// cannot say so: it is refused by name, and nothing of it is taken.
-/// With the put of the node beside it, it is taken. A session whose
-/// caller leaves hosts behind takes it without.
+/// cannot say so: it is taken, and its mark is unsaid. No commit is
+/// taken while it is, by name, and the transaction is as it was. A
+/// later batch that puts the node says the mark, and the commit is
+/// taken. A rewind takes back the put that said the mark, and with it
+/// the saying; and it takes back the batch that left the mark unsaid,
+/// and with it the mark. A session whose caller leaves hosts behind is
+/// held to none of it.
 #[test]
-fn a_first_mark_of_a_merk_under_an_element_needs_the_put_of_its_host() {
+fn a_first_mark_of_a_merk_under_an_element_is_said_by_a_later_put_of_its_host() {
     let pages = pages();
     let loose = |txn: &Txn<'_>, merks: &[MerkWrite<'_>]| {
         let batch = Batch {
@@ -804,21 +808,47 @@ fn a_first_mark_of_a_merk_under_an_element_needs_the_put_of_its_host() {
         };
         txn.apply(&batch, &staged, &pages).map(drop)
     };
+    let unsaid = |txn: &Txn<'_>| {
+        let refused = txn.commit();
+        assert!(
+            matches!(refused, Err(WriterError::NotYet(_))),
+            "{refused:?}"
+        );
+        assert!(!txn.is_empty(), "the transaction is as it was");
+    };
     let more = [put(b"r", &[6; 32], ValuePut::Value(b"v"), None)];
     let above = [put(b"h", &[9; 32], ValuePut::Value(b"tree"), Some(cell(1)))];
 
+    // The put of the host in a later batch says the mark.
     let session = Session::over(3).unwrap();
     let txn = session.begin();
-    let refused = loose(&txn, &[merk(Z, &more, &[])]);
-    assert!(
-        matches!(refused, Err(WriterError::NotYet(_))),
-        "{refused:?}"
-    );
-    assert!(txn.is_empty(), "nothing of the batch is taken");
+    loose(&txn, &[merk(Z, &more, &[])]).expect("the batch is taken, and its mark is unsaid");
     assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(None));
+    unsaid(&txn);
+    // A rewind takes the saying back.
+    txn.set_savepoint().unwrap();
+    loose(&txn, &[merk(X, &above, &[])]).expect("the put of the host");
+    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
+    txn.rollback_to_savepoint().unwrap();
+    unsaid(&txn);
+    loose(&txn, &[merk(X, &above, &[])]).expect("the put of the host");
+    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+
+    // The put of the host beside the batch says it at once.
+    let session = Session::over(3).unwrap();
+    let txn = session.begin();
     loose(&txn, &[merk(X, &above, &[]), merk(Z, &more, &[])]).expect("with the put of the host");
     assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+
+    // A rewind takes the batch back, and its mark with it.
+    let session = Session::over(3).unwrap();
+    let txn = session.begin();
+    txn.set_savepoint().unwrap();
+    loose(&txn, &[merk(Z, &more, &[])]).expect("the batch is taken");
+    txn.rollback_to_savepoint().unwrap();
+    assert_eq!(txn.commit(), Ok(Committed::Empty));
 
     let session = Session::over(3).unwrap().with_hosts_left_behind();
     let txn = session.begin();
@@ -873,8 +903,9 @@ fn the_record_of_a_host_carries_the_mark_of_the_merk_under_its_node() {
 }
 
 /// A drop of a subtree if it is entered that takes nothing ends no
-/// place: its batch is applied as its handles read. One that takes its
-/// subtree is applied by key.
+/// place: its batch is applied as its handles read. So is one that
+/// takes its subtree, where it writes the Merk of the host: that Merk
+/// stands as its handle read it.
 #[test]
 fn a_drop_if_entered_that_takes_nothing_leaves_its_batch_applied_as_read() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -908,7 +939,7 @@ fn a_drop_if_entered_that_takes_nothing_leaves_its_batch_applied_as_read() {
     )
     .expect("the subtree leaves");
     assert!(!entered(&txn, &pages, Z));
-    assert_eq!(by_key(), 1);
+    assert_eq!(by_key(), 0);
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
 }
 
@@ -1303,6 +1334,182 @@ fn a_move_is_dated_at_the_read_of_the_node_that_hosted_the_subtree() {
     assert_eq!(refusal(moved(&txn, read, old)), value_taken);
     moved(&txn, read, txn.stamp()).expect("the subtree is moved");
     assert_eq!(txn.commit(), Ok(Committed::Published(4)));
+}
+
+/// Two subtrees change places in one batch, each with what is below it
+/// (`transactions.md` MV2, MV4). A Merk below the first, which its move
+/// names, goes with it. A Merk with no node below the second, which no
+/// move names, leaves with the move of the second: its prefix is free
+/// for the Merk that the first move brings there, and the batch is not
+/// refused for a subtree that is entered under it.
+#[test]
+fn a_merk_goes_to_the_prefix_of_one_that_leaves_with_another_move_of_the_batch() {
+    const BELOW_Z: Subtree = Subtree::new([10; 32]);
+    const BELOW_Y: Subtree = Subtree::new([11; 32]);
+    let under = |subtree, key| {
+        Some(HostPut {
+            subtree,
+            key,
+            position: 0,
+        })
+    };
+    let session = Session::over(3).unwrap().with_hosts_left_behind();
+    let pages = pages();
+    let txn = session.begin();
+    // `Y` under a new node `k` of `X`, and a subtree under the node `n`
+    // of each of `Z` and `Y`: the one below `Z` has a node, the one
+    // below `Y` has none.
+    let enters = [
+        SubtreeWrite::Enter {
+            subtree: Y,
+            tree_type: &[0],
+            host: host(b"k", 0),
+        },
+        SubtreeWrite::Enter {
+            subtree: BELOW_Z,
+            tree_type: &[0],
+            host: under(Z, b"n"),
+        },
+        SubtreeWrite::Enter {
+            subtree: BELOW_Y,
+            tree_type: &[0],
+            host: under(Y, b"n"),
+        },
+    ];
+    let tree = ValuePut::Value(b"tree");
+    let in_x = [
+        NodePut {
+            hosted: Hosted::Set(&[Z]),
+            ..put(b"h", &[1; 32], tree, Some(cell(1)))
+        },
+        NodePut {
+            hosted: Hosted::Set(&[Y]),
+            ..put(b"k", &[2; 32], tree, None)
+        },
+    ];
+    let in_y = [NodePut {
+        hosted: Hosted::Set(&[BELOW_Y]),
+        ..put(b"n", &[3; 32], tree, None)
+    }];
+    let in_z = [NodePut {
+        hosted: Hosted::Set(&[BELOW_Z]),
+        ..put(b"n", &[4; 32], tree, None)
+    }];
+    let below_z = [put(b"v", &[5; 32], ValuePut::Value(b"item"), None)];
+    let rooted = |subtree, nodes, root| MerkWrite {
+        root: RootPut::Set(Some(root)),
+        ..merk(subtree, nodes, &[])
+    };
+    let made = [
+        merk(X, &in_x, &[]),
+        rooted(Y, &in_y, b"n"),
+        rooted(Z, &in_z, b"n"),
+        rooted(BELOW_Z, &below_z, b"v"),
+    ];
+    apply(&txn, &pages, &enters, &made, &[]).expect("the subtrees are made");
+    for subtree in [Y, Z, BELOW_Y, BELOW_Z] {
+        assert!(entered(&txn, &pages, subtree), "{subtree}");
+    }
+
+    let pairs = [(BELOW_Z, BELOW_Y)];
+    let moves = [
+        SubtreeWrite::Move {
+            from: Z,
+            to: Y,
+            host: HostPut {
+                subtree: X,
+                key: b"k",
+                position: 0,
+            },
+            read: None,
+            below: &pairs,
+        },
+        SubtreeWrite::Move {
+            from: Y,
+            to: Z,
+            host: HostPut {
+                subtree: X,
+                key: b"h",
+                position: 0,
+            },
+            read: None,
+            below: &[],
+        },
+    ];
+    let hosts = [
+        NodePut {
+            hosted: Hosted::Set(&[Z]),
+            ..put(b"h", &[6; 32], tree, None)
+        },
+        NodePut {
+            hosted: Hosted::Set(&[Y]),
+            ..put(b"k", &[7; 32], tree, None)
+        },
+    ];
+    apply(&txn, &pages, &moves, &[merk(X, &hosts, &[])], &[]).expect("the two change places");
+    // The Merk that was below `Z` is below `Y`, and nothing came to the
+    // prefix it left.
+    let moved_along = |txn: &Txn<'_>| {
+        assert!(entered(txn, &pages, Y) && entered(txn, &pages, Z));
+        assert!(entered(txn, &pages, BELOW_Y), "the Merk below went along");
+        assert!(!entered(txn, &pages, BELOW_Z), "nothing came where it was");
+    };
+    moved_along(&txn);
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    moved_along(&session.begin());
+}
+
+/// A Merk that a transaction moves keeps its root for that transaction.
+/// A commit before stated the root; the mover asks for the entry of the
+/// subtree under the prefix it brought the Merk to, and is answered the
+/// root before its commit as after it. An entry with no root there would
+/// say of a Merk with nodes that it has none.
+#[test]
+fn a_moved_merk_has_its_root_under_its_new_prefix_before_the_commit() {
+    let session = Session::over(3).unwrap().with_hosts_left_behind();
+    let pages = pages();
+    let root_under = |txn: &Txn<'_>, subtree| match txn.entry(&Asked(&pages), subtree).unwrap() {
+        Entered::This { root_key, .. } => root_key,
+        other => panic!("{other:?}"),
+    };
+    // A commit makes a node the root of the Merk under `Z`.
+    let maker = session.begin();
+    let node = [put(b"n", &[1; 32], ValuePut::Value(b"item"), None)];
+    let made = MerkWrite {
+        root: RootPut::Set(Some(b"n")),
+        ..merk(Z, &node, &[])
+    };
+    apply(&maker, &pages, &[], &[made], &[]).expect("a node");
+    assert_eq!(maker.commit(), Ok(Committed::Published(1)));
+
+    // The subtree goes to `Y`, under a new node `k` of `X`.
+    let txn = session.begin();
+    assert_eq!(root_under(&txn, Z), Some(b"n".to_vec()));
+    let hosted = [Y];
+    let host = NodePut {
+        hosted: Hosted::Set(&hosted),
+        ..put(b"k", &[2; 32], ValuePut::Value(b"tree"), None)
+    };
+    let moves = [SubtreeWrite::Move {
+        from: Z,
+        to: Y,
+        host: HostPut {
+            subtree: X,
+            key: b"k",
+            position: 0,
+        },
+        read: Some(cell(1)),
+        below: &[],
+    }];
+    apply(&txn, &pages, &moves, &[merk(X, &[host], &[])], &[]).expect("the subtree is moved");
+    assert!(!entered(&txn, &pages, Z));
+    assert_eq!(
+        root_under(&txn, Y),
+        Some(b"n".to_vec()),
+        "before the commit"
+    );
+    assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+    assert_eq!(root_under(&session.begin(), Y), Some(b"n".to_vec()));
 }
 
 /// An enter is judged again at the commit of its transaction, by the
