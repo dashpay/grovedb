@@ -264,7 +264,7 @@ where {
         allow_cache: bool,
         cost: &mut OperationCost,
         transaction: &'t crate::Transaction,
-        opened: &mut super::ReferenceMerks<'t>,
+        opened: Option<&mut super::ReferenceMerks<'t>>,
         grove_version: &GroveVersion,
     ) -> Result<Element, Error> {
         check_grovedb_v0!(
@@ -314,7 +314,7 @@ where {
                                 std::collections::HashSet::new(),
                                 allow_cache,
                                 Some(transaction),
-                                Some(opened),
+                                opened,
                                 grove_version,
                             )
                             .unwrap_add_cost(cost)?
@@ -406,7 +406,7 @@ where {
             )
         );
 
-        let mut opened = super::ReferenceMerks::default();
+        let mut opened = (elements.len() > 1).then(super::ReferenceMerks::default);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| {
@@ -416,7 +416,7 @@ where {
                         allow_cache,
                         &mut cost,
                         tx.as_ref(),
-                        &mut opened,
+                        opened.as_mut(),
                         grove_version,
                     )
                 })

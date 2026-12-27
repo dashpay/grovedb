@@ -50,7 +50,7 @@ fn repeated_keys_and_reference_targets_open_once_and_charge_every_read() {
             p.query.query.left_to_right = false;
             for parent in [TEST_LEAF, ANOTHER_TEST_LEAF] {
                 let (result, reopened) = with_one_failed_parent_read(parent, 1, || run(&p));
-                assert!(!reopened);
+                assert_eq!(reopened, cfg!(debug_assertions));
                 assert_eq!(result.cost, cost);
                 assert_eq!(result.value.unwrap().0.to_elements(), expected);
             }
@@ -291,7 +291,10 @@ fn a_commit_ends_the_reuse_except_on_a_snapshot() {
     insert(&db, TEST_LEAF, 0, Element::new_item(vec![0]), v);
     let live = db.start_transaction();
     let snapshot = db.start_snapshot_read_transaction();
-    for (tx, expected_opens, expected_value) in [(&snapshot, 1, 0), (&live, 2, 2)] {
+    for (tx, expected_opens, expected_value) in [
+        (&snapshot, 1 + usize::from(cfg!(debug_assertions)), 0),
+        (&live, 2, 2),
+    ] {
         let opens = std::cell::Cell::new(0);
         let mut slot = None;
         let mut read = || {

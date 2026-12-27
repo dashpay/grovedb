@@ -166,7 +166,7 @@ impl<'a> QueryMerk<'a> {
     pub(crate) fn read(
         slot: &mut Option<Self>,
         tx: &Transaction,
-        open: impl FnOnce() -> CostResult<ReadMerk<'a>, Error>,
+        open: impl Fn() -> CostResult<ReadMerk<'a>, Error>,
         get: impl Fn(&ReadMerk<'a>) -> CostResult<Element, Error>,
     ) -> CostResult<Element, Error> {
         // Later commits do not change what a snapshot reads.
@@ -185,6 +185,20 @@ impl<'a> QueryMerk<'a> {
             // Plain transactions read live data. Discard a hit spanning a commit
             // and repeat the original open and get, charging only that attempt.
             if sequence == latest() {
+                #[cfg(debug_assertions)]
+                {
+                    let reopened = open();
+                    if sequence == latest()
+                        && let Ok(reopened_merk) = reopened.value
+                    {
+                        assert_eq!(reopened.cost, cached.open_cost);
+                        assert_eq!(reopened_merk.root_key(), cached.merk.root_key());
+                        assert_eq!(
+                            reopened_merk.root_hash().value,
+                            cached.merk.root_hash().value
+                        );
+                    }
+                }
                 return result.add_cost(cached.open_cost.clone());
             }
         }

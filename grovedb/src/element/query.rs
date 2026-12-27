@@ -583,7 +583,7 @@ fn query_item_internal<'a>(
             let element_res = compat::QueryMerk::read(
                 opened,
                 tx,
-                || compat::merk_optional_tx(storage, subtree_path, tx, None, grove_version),
+                || compat::merk_optional_tx(storage, subtree_path.clone(), tx, None, grove_version),
                 |subtree| {
                     Element::get(subtree, key, query_options.allow_cache, grove_version)
                         .add_context(format!("path is {}", path_as_slices_hex_to_ascii(path)))
