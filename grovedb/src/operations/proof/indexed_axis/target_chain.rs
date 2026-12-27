@@ -214,14 +214,13 @@ mod build {
         let mut cost = OperationCost::default();
 
         // The head: the primary entry itself.
-        let head_parent: Vec<&[u8]> = indexed_path.iter().map(Vec::as_slice).collect();
         let head_element = cost_return_on_error!(
             &mut cost,
             QueryMerk::read(
                 head_opened,
                 transaction,
                 || grovedb.open_transactional_merk_at_path(
-                    head_parent.as_slice().into(),
+                    indexed_path.into(),
                     transaction,
                     Some(batch),
                     grove_version,
@@ -304,14 +303,13 @@ mod build {
                 ))
                 .wrap_with_cost(cost);
             };
-            let next_parent_slices: Vec<&[u8]> = next_parent.iter().map(Vec::as_slice).collect();
             let next_element = cost_return_on_error!(
                 &mut cost,
                 target_opened.read(
                     next_parent,
                     transaction,
                     || grovedb.open_transactional_merk_at_path(
-                        next_parent_slices.as_slice().into(),
+                        next_parent.into(),
                         transaction,
                         Some(batch),
                         grove_version,
