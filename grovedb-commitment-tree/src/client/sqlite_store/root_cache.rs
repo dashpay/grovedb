@@ -6,7 +6,10 @@
 //! here returns `None`, and the caller asks the `ShardTree` on the database. That
 //! includes every query while `commitment_tree_cap` holds an imported root.
 
-use std::{collections::HashMap, fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, fmt::Debug, num::NonZeroUsize, panic::resume_unwind, sync::Arc,
+    thread::Builder, time::Duration,
+};
 
 use incrementalmerkletree::{Address, MerklePath, Position};
 use orchard::{tree::MerkleHashOrchard, NOTE_COMMITMENT_TREE_DEPTH};
@@ -32,7 +35,9 @@ const DIGEST_KEY: &[u8; 32] = b"grovedb/commitment-tree/roots/v1";
 const MAX_CHECKED_NOTES: u64 = 2048;
 
 type Cap = PrunableTree<MerkleHashOrchard>;
+type CapNode = (Cap, Option<Digest>);
 type Digest = [u8; 32];
+type FreshRoot = (i64, Digest, MerkleHashOrchard);
 type MemoryStore = MemoryShardStore<MerkleHashOrchard, u32>;
 type MemoryTree = ShardTree<MemoryStore, DEPTH, SHARD_HEIGHT>;
 
@@ -43,7 +48,8 @@ struct Roots {
     store: MemoryStore,
     digests: HashMap<i64, Digest>,
     cached: HashMap<i64, (Digest, Option<MerkleHashOrchard>)>,
-    fresh: Vec<(i64, Digest, MerkleHashOrchard)>,
+    /// Complete shards whose root is not cached, in order.
+    cold: Vec<u64>,
     /// The same snapshot with every shard and without cached roots.
     #[cfg(debug_assertions)]
     uncached: MemoryStore,
@@ -51,7 +57,7 @@ struct Roots {
 
 impl SqliteShardStore {
     pub(crate) fn cached_root(&self) -> Option<MerkleHashOrchard> {
-        self.query_roots(None, None, |tree| {
+        self.query_roots(None, None, threads(), |tree| {
             tree.root_at_checkpoint_depth(Some(0)).ok()?
         })
     }
@@ -61,7 +67,26 @@ impl SqliteShardStore {
         position: Position,
         checkpoint_depth: usize,
     ) -> Option<MerklePath<MerkleHashOrchard, DEPTH>> {
-        self.query_roots(Some(checkpoint_depth), Some(position), |tree| {
+        self.query_roots(Some(checkpoint_depth), Some(position), threads(), |tree| {
+            tree.witness_at_checkpoint_depth(position, 0).ok()?
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_root_with_threads(&self, threads: usize) -> Option<MerkleHashOrchard> {
+        self.query_roots(None, None, threads, |tree| {
+            tree.root_at_checkpoint_depth(Some(0)).ok()?
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_witness_with_threads(
+        &self,
+        position: Position,
+        checkpoint_depth: usize,
+        threads: usize,
+    ) -> Option<MerklePath<MerkleHashOrchard, DEPTH>> {
+        self.query_roots(Some(checkpoint_depth), Some(position), threads, |tree| {
             tree.witness_at_checkpoint_depth(position, 0).ok()?
         })
     }
@@ -70,12 +95,15 @@ impl SqliteShardStore {
         &self,
         checkpoint_depth: Option<usize>,
         position: Option<Position>,
+        threads: usize,
         query: impl Fn(&MemoryTree) -> Option<T>,
     ) -> Option<T> {
         let mut roots = self
             .with_conn(|conn| load(conn, checkpoint_depth, position))
             .ok()??;
-        let (cap, _) = roots.cap(Address::from_parts(DEPTH.into(), 0))?;
+        let budget = threads.min(roots.cold.len()).max(1);
+        let mut fresh = Vec::new();
+        let (cap, _) = roots.cap(Address::from_parts(DEPTH.into(), 0), budget, &mut fresh)?;
         let Ok(()) = roots.store.put_cap(cap);
         let result = query(&ShardTree::new(roots.store, 1));
         #[cfg(debug_assertions)]
@@ -83,8 +111,8 @@ impl SqliteShardStore {
             let uncached = query(&ShardTree::new(roots.uncached, 1));
             assert_eq!(result, uncached, "cached roots changed the answer");
         }
-        if !roots.fresh.is_empty() {
-            let _ = self.with_conn(|conn| publish(conn, &roots.fresh));
+        if !fresh.is_empty() {
+            let _ = self.with_conn(|conn| publish(conn, &fresh));
         }
         result
     }
@@ -96,9 +124,27 @@ impl Roots {
         root.filter(|root| *stored == seal(digest, root))
     }
 
+    /// Shares the threads between two subtrees by the shards left to hash in each.
+    /// With zero for either of them, one thread does both.
+    fn split(&self, l_addr: Address, r_addr: Address, budget: usize) -> (usize, usize) {
+        if budget <= 1 {
+            return (0, 0);
+        }
+        let s = u8::from(l_addr.level()) - SHARD_HEIGHT;
+        let lo = self.cold.partition_point(|&i| i < l_addr.index() << s);
+        let mid = lo + self.cold[lo..].partition_point(|&i| i < r_addr.index() << s);
+        let hi = mid + self.cold[mid..].partition_point(|&i| i < (r_addr.index() + 1) << s);
+        let (l, total) = ((mid - lo) as u64, (hi - lo) as u64);
+        if total == 0 {
+            return (0, 0);
+        }
+        let left = ((budget as u64 * l + total / 2) / total) as usize;
+        (left, budget - left)
+    }
+
     /// The roots of `addr` and of the subtrees below it, down to the shards. A
     /// subtree has a root and a digest if all its shards are complete.
-    fn cap(&mut self, addr: Address) -> Option<(Cap, Option<Digest>)> {
+    fn cap(&self, addr: Address, budget: usize, fresh: &mut Vec<FreshRoot>) -> Option<CapNode> {
         let first_shard = Address::above_position(SHARD_HEIGHT.into(), addr.position_range_start());
         if first_shard.max_position() > self.tip {
             return Some((Tree::empty(), None));
@@ -109,8 +155,32 @@ impl Roots {
             (Some(*digest), shard?.take_root())
         } else {
             let (l_addr, r_addr) = addr.children()?;
-            let (left, l_digest) = self.cap(l_addr)?;
-            let (right, r_digest) = self.cap(r_addr)?;
+            let ((left, l_digest), (right, r_digest)) = match self.split(l_addr, r_addr, budget) {
+                (l, r) if l > 0 && r > 0 => {
+                    let half = |addr, budget| {
+                        let mut fresh = Vec::new();
+                        Some((self.cap(addr, budget, &mut fresh)?, fresh))
+                    };
+                    let (left, right) = std::thread::scope(|s| {
+                        let left = Builder::new().spawn_scoped(s, || half(l_addr, l));
+                        let right = half(r_addr, r);
+                        let left = match left {
+                            Ok(left) => left.join().unwrap_or_else(|p| resume_unwind(p)),
+                            // The system has no thread left to give.
+                            Err(_) => half(l_addr, 1),
+                        };
+                        (left, right)
+                    });
+                    let ((left, l_fresh), (right, r_fresh)) = (left?, right?);
+                    fresh.extend(l_fresh);
+                    fresh.extend(r_fresh);
+                    (left, right)
+                }
+                (l, r) => (
+                    self.cap(l_addr, l.max(1), fresh)?,
+                    self.cap(r_addr, r.max(1), fresh)?,
+                ),
+            };
             let digest = l_digest.zip(r_digest).map(|(l, r)| digest_pair(&l, &r));
             (digest, Tree::parent(None, left, right))
         };
@@ -121,7 +191,7 @@ impl Roots {
             Some(root) => root,
             None => {
                 let root = tree.root_hash(addr, addr.position_range_end()).ok()?;
-                self.fresh.push((node(addr), digest, root));
+                fresh.push((node(addr), digest, root));
                 root
             }
         };
@@ -132,6 +202,12 @@ impl Roots {
         };
         Some((tree, Some(digest)))
     }
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(16)
 }
 
 /// In-order number of a subtree. It does not change when the tree grows, and
@@ -183,7 +259,7 @@ fn load(
         store: store_at(tip),
         digests: HashMap::new(),
         cached: read_cache(conn, 2 * last).unwrap_or_default(),
-        fresh: Vec::new(),
+        cold: Vec::new(),
         #[cfg(debug_assertions)]
         uncached: store_at(tip),
     };
@@ -196,9 +272,13 @@ fn load(
         let digest = digest(row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?);
         roots.digests.insert(index, digest);
         let addr = Address::from_parts(SHARD_HEIGHT.into(), index as u64);
-        if index == last || index == target || roots.known(node(addr), &digest).is_none() {
+        let cold = roots.known(node(addr), &digest).is_none();
+        if index == last || index == target || cold {
             let shard = sql_get_shard(conn, addr)?;
             shard.map(|shard| roots.store.put_shard(shard));
+        }
+        if cold && addr.max_position() <= tip {
+            roots.cold.push(index as u64);
         }
         #[cfg(debug_assertions)]
         if u64::from(tip) < MAX_CHECKED_NOTES {
@@ -206,6 +286,7 @@ fn load(
             shard.map(|shard| roots.uncached.put_shard(shard));
         }
     }
+    roots.cold.sort_unstable();
     Ok(Some(roots))
 }
 
@@ -265,4 +346,58 @@ fn write_cache(
     }
     drop(insert);
     tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use incrementalmerkletree::{Address, Position};
+
+    use super::*;
+
+    #[test]
+    fn split_shares_budget_by_cold_shards_and_skips_warm_cache() {
+        let mut roots = Roots {
+            tip: Position::from((2048 + 14) * 16 - 1),
+            store: store_at(Position::from(0)),
+            digests: HashMap::new(),
+            cached: HashMap::new(),
+            cold: (0..2048 + 14).collect(),
+            #[cfg(debug_assertions)]
+            uncached: store_at(Position::from(0)),
+        };
+        let (left, right) = Address::from_parts(16.into(), 0).children().unwrap();
+        assert_eq!(roots.split(left, right, 2), (2, 0));
+        assert_eq!(roots.split(left, right, 4), (4, 0));
+        assert_eq!(roots.split(left, right, 16), (16, 0));
+        assert_eq!(roots.split(left, right, 1), (0, 0));
+
+        // 512 left + 50 right splits proportionally, not half each.
+        roots.cold = (0..512 + 50).collect();
+        let (l10, r10) = Address::from_parts(14.into(), 0).children().unwrap();
+        assert_eq!(roots.split(l10, r10, 6), (5, 1));
+        assert_eq!(roots.split(l10, r10, 16), (15, 1));
+
+        // Warm cache has no cold shards, so no threads are spawned.
+        roots.cold.clear();
+        assert_eq!(roots.split(left, right, 16), (0, 0));
+
+        // Real warm SQLite database loads with zero cold shards.
+        let conn = Connection::open_in_memory().unwrap();
+        let store = SqliteShardStore::new(conn).unwrap();
+        let mut tree = ShardTree::<_, DEPTH, SHARD_HEIGHT>::new(store, 10);
+        for i in 0..40u64 {
+            let leaf = crate::test_utils::test_leaf(i);
+            let h = merkle_hash_from_bytes(&leaf).unwrap();
+            tree.append(h, incrementalmerkletree::Retention::Marked)
+                .unwrap();
+        }
+        tree.checkpoint(1).unwrap();
+        let store = tree.store();
+        assert!(store.cached_root().is_some());
+        let loaded = store
+            .with_conn(|c| load(c, Some(0), Some(Position::from(0))))
+            .unwrap()
+            .unwrap();
+        assert!(loaded.cold.is_empty());
+    }
 }

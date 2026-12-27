@@ -10,7 +10,7 @@ use std::{
 };
 
 use incrementalmerkletree::{frontier::Frontier, Marking, Position, Retention};
-use orchard::tree::{MerkleHashOrchard, MerklePath};
+use orchard::tree::{Anchor, MerkleHashOrchard, MerklePath};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use rusqlite::{
     hooks::{AuthAction, AuthContext, Authorization},
@@ -477,4 +477,172 @@ fn random_histories_match_the_uncached_tree() {
             }
         }
     }
+}
+
+#[test]
+fn thread_budgets_match_single_threaded_results_and_cache_rows() {
+    let budgets = [1, 2, 3, 16];
+    let sizes = [
+        15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 255, 256, 257, 295,
+    ];
+    for n in sizes {
+        let mut wallet = Wallet::in_memory(10);
+        wallet.append(0..n);
+        wallet.tree.checkpoint(1).unwrap();
+
+        let store = wallet.plain.store();
+        let tip = n - 1;
+        let expected_root = wallet
+            .plain
+            .root_at_checkpoint_depth(None)
+            .unwrap()
+            .unwrap();
+        let expected_anchor = Anchor::from(expected_root);
+        let positions = [0, tip / 2, tip].map(Position::from);
+        let expected_witnesses: Vec<_> = positions
+            .into_iter()
+            .map(|p| (p, wallet.plain.witness_at_checkpoint_depth(p, 0).unwrap()))
+            .collect();
+
+        let mut baseline_root_cache = None;
+        let mut baseline_witness_cache = None;
+        for budget in budgets {
+            wallet.sql("DROP TABLE IF EXISTS commitment_tree_root_cache");
+            let root = store.cached_root_with_threads(budget).unwrap();
+            assert_eq!(
+                root, expected_root,
+                "root mismatch at n={n}, budget={budget}"
+            );
+            assert_eq!(Anchor::from(root), expected_anchor);
+            let root_cache = wallet.cache();
+            match &baseline_root_cache {
+                None => baseline_root_cache = Some(root_cache),
+                Some(expected) => assert_eq!(
+                    &root_cache, expected,
+                    "root cache rows differ at n={n}, budget={budget}"
+                ),
+            }
+
+            wallet.sql("DROP TABLE IF EXISTS commitment_tree_root_cache");
+            for (pos, expected_w) in &expected_witnesses {
+                let got = store.cached_witness_with_threads(*pos, 0, budget);
+                assert_eq!(
+                    &got, expected_w,
+                    "witness mismatch at n={n}, pos={pos:?}, budget={budget}"
+                );
+            }
+            let witness_cache = wallet.cache();
+            match &baseline_witness_cache {
+                None => baseline_witness_cache = Some(witness_cache),
+                Some(expected) => assert_eq!(
+                    &witness_cache, expected,
+                    "witness cache rows differ at n={n}, budget={budget}"
+                ),
+            }
+        }
+        assert_eq!(wallet.tree.anchor().unwrap(), expected_anchor);
+    }
+
+    // Partial warm cache: 256 warm notes followed by 30 new notes.
+    let mut wallet = Wallet::in_memory(10);
+    wallet.append(0..256);
+    wallet.tree.checkpoint(1).unwrap();
+    wallet.tree.anchor().unwrap();
+    let warm_cache = wallet.cache();
+    wallet.append(256..286);
+    wallet.tree.checkpoint(2).unwrap();
+    let expected_root = wallet
+        .plain
+        .root_at_checkpoint_depth(None)
+        .unwrap()
+        .unwrap();
+    let expected_witness = wallet
+        .plain
+        .witness_at_checkpoint_depth(Position::from(200), 0)
+        .unwrap();
+    let mut baseline_cache = None;
+    for budget in budgets {
+        wallet.sql("DELETE FROM commitment_tree_root_cache");
+        {
+            let conn = wallet.conn.lock().unwrap();
+            let mut ins = conn
+                .prepare("INSERT INTO commitment_tree_root_cache VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for (&node, blob) in &warm_cache {
+                ins.execute((node, &blob[..32], &blob[32..])).unwrap();
+            }
+        }
+        let store = wallet.plain.store();
+        assert_eq!(
+            store.cached_witness_with_threads(Position::from(200), 0, budget),
+            expected_witness
+        );
+        assert_eq!(store.cached_root_with_threads(budget), Some(expected_root));
+        let rows = wallet.cache();
+        match &baseline_cache {
+            None => baseline_cache = Some(rows),
+            Some(expected) => {
+                assert_eq!(&rows, expected, "partial cache mismatch at budget={budget}")
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_and_damaged_shards_fall_back_across_thread_budgets() {
+    let budgets = [1, 2, 3, 16];
+    let mut wallet = Wallet::in_memory(10);
+    wallet.append(0..130);
+    wallet.tree.checkpoint(1).unwrap();
+    let original = wallet.shards();
+
+    let assert_fallback = |wallet: &Wallet, label: &str| {
+        let store = wallet.plain.store();
+        for budget in budgets {
+            assert_eq!(
+                store.cached_root_with_threads(budget),
+                None,
+                "{label} root at budget={budget}"
+            );
+            assert_eq!(
+                store.cached_witness_with_threads(Position::from(0), 0, budget),
+                None,
+                "{label} witness at budget={budget}"
+            );
+            assert!(
+                wallet.cache().is_empty(),
+                "{label} cache at budget={budget}"
+            );
+        }
+    };
+
+    // Missing complete shard.
+    wallet.sql("DELETE FROM commitment_tree_shards WHERE shard_index = 2");
+    assert_fallback(&wallet, "missing shard");
+    wallet
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO commitment_tree_shards VALUES (2, ?1)",
+            [&original[&2]],
+        )
+        .unwrap();
+
+    // Corrupt serialization bytes in a complete shard.
+    wallet.sql("UPDATE commitment_tree_shards SET shard_data = zeroblob(3) WHERE shard_index = 5");
+    assert_fallback(&wallet, "corrupt bytes");
+    wallet
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE commitment_tree_shards SET shard_data = ?1 WHERE shard_index = 5",
+            [&original[&5]],
+        )
+        .unwrap();
+
+    // Valid empty shard tree replacing a complete shard (fails root_hash in worker).
+    wallet.sql("UPDATE commitment_tree_shards SET shard_data = X'00' WHERE shard_index = 3");
+    assert_fallback(&wallet, "empty shard");
 }
