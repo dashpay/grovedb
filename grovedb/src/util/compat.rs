@@ -154,7 +154,7 @@ where
     }
 }
 
-type ReadMerk<'a> = Merk<PrefixedRocksDbTransactionContext<'a>>;
+pub(crate) type ReadMerk<'a> = Merk<PrefixedRocksDbTransactionContext<'a>>;
 
 pub(crate) struct QueryMerk<'a> {
     merk: ReadMerk<'a>,

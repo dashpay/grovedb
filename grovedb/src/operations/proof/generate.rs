@@ -29,16 +29,19 @@ use grovedb_version::{
 #[cfg(feature = "proof_debug")]
 use crate::query_result_type::QueryResultType;
 use crate::{
-    operations::proof::{
-        util::hex_to_ascii, GroveDBProof, GroveDBProofV0, GroveDBProofV1, LayerProof,
-        MerkOnlyLayerProof, ProofBytes, ProveOptions,
+    operations::{
+        get::ReferenceMerks,
+        proof::{
+            util::hex_to_ascii, GroveDBProof, GroveDBProofV0, GroveDBProofV1, LayerProof,
+            MerkOnlyLayerProof, ProofBytes, ProveOptions,
+        },
     },
     query::{
         validated::ValidatedPathQuery, AggregateKind, HasSubquery, PathQueryShape,
         PathTrunkChunkQuery,
     },
     reference_path::path_from_reference_path_type,
-    Element, Error, GroveDb, PathQuery, Transaction, TransactionArg,
+    Element, Error, GroveDb, PathQuery, Transaction,
 };
 
 /// A non-Merk subtree kind a V1 proof descends into, carrying the element
@@ -2085,9 +2088,36 @@ impl GroveDb {
     /// `limit_state.consumed_rows`, from which the caller settles its
     /// own frame budget.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prove_subqueries_v1(
-        &self,
-        transaction: &Transaction,
+    pub(crate) fn prove_subqueries_v1<'db>(
+        &'db self,
+        transaction: &'db Transaction,
+        path: Vec<&[u8]>,
+        validated: &ValidatedPathQuery<'_>,
+        limit_state: &mut super::V1LimitState,
+        inherited_instance: Option<u16>,
+        prove_options: &ProveOptions,
+        current_depth: usize,
+        grove_version: &GroveVersion,
+    ) -> CostResult<LayerProof, Error> {
+        let mut opened = ReferenceMerks::default();
+        self.prove_subqueries_v1_inner(
+            transaction,
+            &mut opened,
+            path,
+            validated,
+            limit_state,
+            inherited_instance,
+            prove_options,
+            current_depth,
+            grove_version,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove_subqueries_v1_inner<'db>(
+        &'db self,
+        transaction: &'db Transaction,
+        opened: &mut ReferenceMerks<'db>,
         path: Vec<&[u8]>,
         validated: &ValidatedPathQuery<'_>,
         limit_state: &mut super::V1LimitState,
@@ -2176,6 +2206,7 @@ impl GroveDb {
                     limit_state,
                     &mut frame_instance,
                     transaction,
+                    opened,
                     prove_options,
                     grove_version,
                 )
@@ -2305,6 +2336,8 @@ impl GroveDb {
                     query.left_to_right,
                     limit_state,
                     &mut frame_instance,
+                    transaction,
+                    opened,
                     grove_version,
                 )
                 .add_cost(cost);
@@ -2469,6 +2502,8 @@ impl GroveDb {
                                 count_for_ref,
                                 sum_for_ref,
                                 count_sum_for_ref,
+                                transaction,
+                                opened,
                                 grove_version,
                             )
                         );
@@ -2573,7 +2608,8 @@ impl GroveDb {
                                         count_for_ref,
                                         sum_for_ref,
                                         count_sum_for_ref,
-                                        None,
+                                        transaction,
+                                        opened,
                                         false,
                                         grove_version,
                                     )
@@ -2957,7 +2993,9 @@ impl GroveDb {
 
                                 let mut layer_proof = cost_return_on_error!(
                                     &mut cost,
-                                    self.prove_subqueries_v1(transaction,
+                                    self.prove_subqueries_v1_inner(
+                                        transaction,
+                                        opened,
                                         lower_path.clone(),
                                         validated,
                                         limit_state,
@@ -3076,7 +3114,9 @@ impl GroveDb {
 
                                 let mut layer_proof = cost_return_on_error!(
                                     &mut cost,
-                                    self.prove_subqueries_v1(transaction,
+                                    self.prove_subqueries_v1_inner(
+                                        transaction,
+                                        opened,
                                         lower_path.clone(),
                                         validated,
                                         limit_state,
@@ -3196,7 +3236,9 @@ impl GroveDb {
 
                                 let mut layer_proof = cost_return_on_error!(
                                     &mut cost,
-                                    self.prove_subqueries_v1(transaction,
+                                    self.prove_subqueries_v1_inner(
+                                        transaction,
+                                        opened,
                                         lower_path.clone(),
                                         validated,
                                         limit_state,
@@ -3303,7 +3345,9 @@ impl GroveDb {
 
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
-                                    self.prove_subqueries_v1(transaction,
+                                    self.prove_subqueries_v1_inner(
+                                        transaction,
+                                        opened,
                                         lower_path,
                                         validated,
                                         limit_state,
@@ -3526,7 +3570,9 @@ impl GroveDb {
 
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
-                                    self.prove_subqueries_v1(transaction,
+                                    self.prove_subqueries_v1_inner(
+                                        transaction,
+                                        opened,
                                         lower_path,
                                         validated,
                                         limit_state,
@@ -3573,7 +3619,9 @@ impl GroveDb {
 
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
-                                    self.prove_subqueries_v1(transaction,
+                                    self.prove_subqueries_v1_inner(
+                                        transaction,
+                                        opened,
                                         lower_path,
                                         validated,
                                         limit_state,
@@ -3614,7 +3662,9 @@ impl GroveDb {
 
                                 let layer_proof = cost_return_on_error!(
                                     &mut cost,
-                                    self.prove_subqueries_v1(transaction,
+                                    self.prove_subqueries_v1_inner(
+                                        transaction,
+                                        opened,
                                         lower_path,
                                         validated,
                                         limit_state,
@@ -3780,9 +3830,10 @@ impl GroveDb {
     /// every local of every arm of its (very large) body is reserved in the
     /// recursive frame, so self-contained sections live in their own frames
     /// (see `proof_generation_succeeds_at_reasonable_depth`).
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn prove_count_offset_layer_v1<'a, S>(
-        &self,
+    fn prove_count_offset_layer_v1<'db, 'a, S>(
+        &'db self,
         subtree: &'a Merk<S>,
         path: &[&[u8]],
         path_query: &PathQuery,
@@ -3790,6 +3841,8 @@ impl GroveDb {
         left_to_right: bool,
         limit_state: &mut super::V1LimitState,
         frame_instance: &mut Option<u16>,
+        transaction: &'db Transaction,
+        opened: &mut ReferenceMerks<'db>,
         grove_version: &GroveVersion,
     ) -> CostResult<LayerProof, Error>
     where
@@ -3849,7 +3902,8 @@ impl GroveDb {
             self.rewrite_count_page_reference_rows(
                 &mut prove_result.ops,
                 path,
-                None,
+                transaction,
+                opened,
                 false,
                 grove_version
             )
@@ -3875,8 +3929,8 @@ impl GroveDb {
     /// Emit a branch-local count-unit page with this instance's effective budget.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn prove_local_count_offset_layer_v1<'a, S>(
-        &self,
+    fn prove_local_count_offset_layer_v1<'db, 'a, S>(
+        &'db self,
         subtree: &'a Merk<S>,
         path: &[&[u8]],
         offset: u16,
@@ -3884,7 +3938,8 @@ impl GroveDb {
         left_to_right: bool,
         limit_state: &mut super::V1LimitState,
         frame_instance: &mut Option<u16>,
-        transaction: &Transaction,
+        transaction: &'db Transaction,
+        opened: &mut ReferenceMerks<'db>,
         prove_options: &ProveOptions,
         grove_version: &GroveVersion,
     ) -> CostResult<LayerProof, Error>
@@ -3932,7 +3987,8 @@ impl GroveDb {
             self.rewrite_count_page_reference_rows(
                 &mut prove_result.ops,
                 path,
-                Some(transaction),
+                transaction,
+                opened,
                 true,
                 grove_version
             )
@@ -3962,12 +4018,14 @@ impl GroveDb {
     /// `refuse_populated_targets`, a reference that resolves to a populated
     /// tree is refused. Out of line for the frame-size reason documented on
     /// [`Self::prove_count_offset_layer_v1`].
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn rewrite_count_page_reference_rows(
-        &self,
+    fn rewrite_count_page_reference_rows<'db>(
+        &'db self,
         ops: &mut LinkedList<Op>,
         path: &[&[u8]],
-        transaction: TransactionArg,
+        transaction: &'db Transaction,
+        opened: &mut ReferenceMerks<'db>,
         refuse_populated_targets: bool,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
@@ -4053,6 +4111,7 @@ impl GroveDb {
                     None,
                     count_sum_for_ref,
                     transaction,
+                    opened,
                     refuse_populated_targets,
                     grove_version,
                 )
@@ -4125,15 +4184,18 @@ impl GroveDb {
     /// bidirectional bytes in trusted-value results — a truncated window can
     /// still count such a row as in range. Out of line for the frame-size
     /// reason documented on [`Self::prove_count_offset_layer_v1`].
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn rewrite_filler_bidirectional_row_v1(
-        &self,
+    fn rewrite_filler_bidirectional_row_v1<'db>(
+        &'db self,
         key: &[u8],
         value: &[u8],
         path: &[&[u8]],
         count_for_ref: Option<u64>,
         sum_for_ref: Option<i64>,
         count_sum_for_ref: Option<CountSumForRef>,
+        transaction: &'db Transaction,
+        opened: &mut ReferenceMerks<'db>,
         grove_version: &GroveVersion,
     ) -> CostResult<Node, Error> {
         let mut cost = OperationCost::default();
@@ -4158,11 +4220,13 @@ impl GroveDb {
         );
         let referenced_elem = cost_return_on_error_into!(
             &mut cost,
-            self.follow_reference_with_max_hop(
+            self.follow_reference_with_max_hop_visiting(
                 absolute_path.as_slice().into(),
                 reference.max_hop,
+                Default::default(),
                 true,
-                None,
+                Some(transaction),
+                Some(opened),
                 grove_version
             )
         );
@@ -4197,8 +4261,8 @@ impl GroveDb {
     /// the frame-size reason documented on [`Self::prove_count_offset_layer_v1`].
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn rewrite_reference_row_v1(
-        &self,
+    fn rewrite_reference_row_v1<'db>(
+        &'db self,
         key: &[u8],
         value: &[u8],
         reference_path: grovedb_element::reference_path::ReferencePathType,
@@ -4209,7 +4273,8 @@ impl GroveDb {
         count_for_ref: Option<u64>,
         sum_for_ref: Option<i64>,
         count_sum_for_ref: Option<CountSumForRef>,
-        transaction: TransactionArg,
+        transaction: &'db Transaction,
+        opened: &mut ReferenceMerks<'db>,
         refuse_populated_target: bool,
         grove_version: &GroveVersion,
     ) -> CostResult<Node, Error> {
@@ -4221,11 +4286,13 @@ impl GroveDb {
         );
         let referenced_elem = cost_return_on_error_into!(
             &mut cost,
-            self.follow_reference_with_max_hop(
+            self.follow_reference_with_max_hop_visiting(
                 absolute_path.as_slice().into(),
                 bidi_max_hop,
+                Default::default(),
                 true,
-                transaction,
+                Some(transaction),
+                Some(opened),
                 grove_version
             )
         );

@@ -31,7 +31,10 @@ use grovedb_version::{check_grovedb_v0_with_cost, version::GroveVersion};
 use crate::bidirectional_references::BidirectionalReference;
 use crate::{
     reference_path::{path_from_reference_path_type, path_from_reference_qualified_path_type},
-    util::{compat::QueryMerk, validate_path_segment_lengths, TxRef},
+    util::{
+        compat::{QueryMerk, ReadMerk},
+        validate_path_segment_lengths, TxRef,
+    },
     Element, Error, GroveDb, Transaction, TransactionArg,
 };
 
@@ -39,10 +42,10 @@ use crate::{
 pub const MAX_REFERENCE_HOPS: usize = 10;
 
 #[derive(Default)]
-struct ReferenceMerks<'a>(Vec<(Vec<Vec<u8>>, Option<QueryMerk<'a>>)>);
+pub(crate) struct ReferenceMerks<'a>(Vec<(Vec<Vec<u8>>, Option<QueryMerk<'a>>)>);
 
 impl<'a> ReferenceMerks<'a> {
-    fn slot(&mut self, path: &[Vec<u8>]) -> Option<&mut Option<QueryMerk<'a>>> {
+    pub(crate) fn slot(&mut self, path: &[Vec<u8>]) -> Option<&mut Option<QueryMerk<'a>>> {
         if let Some(i) = self.0.iter().position(|(p, _)| p == path) {
             return Some(&mut self.0[i].1);
         }
@@ -51,6 +54,19 @@ impl<'a> ReferenceMerks<'a> {
         }
         self.0.push((path.to_vec(), None));
         self.0.last_mut().map(|(_, slot)| slot)
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        path: &[Vec<u8>],
+        tx: &Transaction,
+        open: impl Fn() -> CostResult<ReadMerk<'a>, Error>,
+        get: impl Fn(&ReadMerk<'a>) -> CostResult<Element, Error>,
+    ) -> CostResult<Element, Error> {
+        match self.slot(path) {
+            Some(slot) => QueryMerk::read(slot, tx, open, get),
+            None => open().flat_map_ok(|merk| get(&merk)),
+        }
     }
 }
 
@@ -306,7 +322,7 @@ impl GroveDb {
     /// written seeds its own position; see
     /// [`Self::follow_reference_as_stored_for_write`]).
     #[allow(clippy::too_many_arguments)]
-    fn follow_reference_with_max_hop_visiting<'a, B: AsRef<[u8]>>(
+    pub(crate) fn follow_reference_with_max_hop_visiting<'a, B: AsRef<[u8]>>(
         &'a self,
         path: SubtreePath<B>,
         max_hop: Option<u8>,

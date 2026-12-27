@@ -148,6 +148,8 @@ fn build_chains_for_keys<'db>(
     let mut cost = OperationCost::default();
     let sort_len = crate::operations::indexed_tree::axis_sort_key_len(axis);
     let mut chains = Vec::with_capacity(secondary_keys.len());
+    let mut head_opened = None;
+    let mut target_opened = crate::operations::get::ReferenceMerks::default();
     for secondary_key in secondary_keys {
         if secondary_key.len() < sort_len {
             return Err(
@@ -161,6 +163,8 @@ fn build_chains_for_keys<'db>(
             super::target_chain::build_target_chain(
                 grovedb,
                 indexed_path,
+                &mut head_opened,
+                &mut target_opened,
                 primary_key,
                 transaction,
                 batch,

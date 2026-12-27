@@ -64,8 +64,10 @@ mod build {
 
     use super::super::{IndexedTargetChain, IndexedTargetCommitment, IndexedTargetNode};
     use crate::{
-        operations::MAX_REFERENCE_HOPS, reference_path::path_from_reference_path_type, Element,
-        Error, GroveDb, Transaction,
+        operations::{get::ReferenceMerks, MAX_REFERENCE_HOPS},
+        reference_path::path_from_reference_path_type,
+        util::compat::QueryMerk,
+        Element, Error, GroveDb, Transaction,
     };
 
     /// Derive the commitment shape for one node, reading whatever roots that
@@ -198,9 +200,12 @@ mod build {
     /// `PutCombinedReference`), so the head's commitment reaches the terminal
     /// in one step no matter how many hops the path takes. Carrying the
     /// middle of the chain would hand a verifier bytes it cannot check.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_target_chain<'db>(
         grovedb: &'db GroveDb,
         indexed_path: &[Vec<u8>],
+        head_opened: &mut Option<QueryMerk<'db>>,
+        target_opened: &mut ReferenceMerks<'db>,
         primary_key: &[u8],
         transaction: &'db Transaction,
         batch: &'db StorageBatch,
@@ -210,25 +215,27 @@ mod build {
 
         // The head: the primary entry itself.
         let head_parent: Vec<&[u8]> = indexed_path.iter().map(Vec::as_slice).collect();
-        let head_merk = cost_return_on_error!(
-            &mut cost,
-            grovedb.open_transactional_merk_at_path(
-                head_parent.as_slice().into(),
-                transaction,
-                Some(batch),
-                grove_version,
-            )
-        );
         let head_element = cost_return_on_error!(
             &mut cost,
-            Element::get(&head_merk, primary_key, true, grove_version).map_err(|e| {
-                Error::CorruptedData(format!(
-                    "indexed target chain: primary entry {} is missing: {e}",
-                    hex::encode(primary_key)
-                ))
-            })
+            QueryMerk::read(
+                head_opened,
+                transaction,
+                || grovedb.open_transactional_merk_at_path(
+                    head_parent.as_slice().into(),
+                    transaction,
+                    Some(batch),
+                    grove_version,
+                ),
+                |head_merk| Element::get(head_merk, primary_key, true, grove_version).map_err(
+                    |e| {
+                        Error::CorruptedData(format!(
+                            "indexed target chain: primary entry {} is missing: {e}",
+                            hex::encode(primary_key)
+                        ))
+                    }
+                ),
+            )
         );
-        drop(head_merk);
 
         let mut head_qualified = indexed_path.to_vec();
         head_qualified.push(primary_key.to_vec());
@@ -298,25 +305,27 @@ mod build {
                 .wrap_with_cost(cost);
             };
             let next_parent_slices: Vec<&[u8]> = next_parent.iter().map(Vec::as_slice).collect();
-            let next_merk = cost_return_on_error!(
-                &mut cost,
-                grovedb.open_transactional_merk_at_path(
-                    next_parent_slices.as_slice().into(),
-                    transaction,
-                    Some(batch),
-                    grove_version,
-                )
-            );
             let next_element = cost_return_on_error!(
                 &mut cost,
-                Element::get(&next_merk, next_key, true, grove_version).map_err(|e| {
-                    Error::CorruptedReferencePathKeyNotFound(format!(
-                        "indexed target chain: reference target {} is missing: {e}",
-                        hex::encode(next_key)
-                    ))
-                })
+                target_opened.read(
+                    next_parent,
+                    transaction,
+                    || grovedb.open_transactional_merk_at_path(
+                        next_parent_slices.as_slice().into(),
+                        transaction,
+                        Some(batch),
+                        grove_version,
+                    ),
+                    |next_merk| Element::get(next_merk, next_key, true, grove_version).map_err(
+                        |e| {
+                            Error::CorruptedReferencePathKeyNotFound(format!(
+                                "indexed target chain: reference target {} is missing: {e}",
+                                hex::encode(next_key)
+                            ))
+                        }
+                    ),
+                )
             );
-            drop(next_merk);
 
             if !next_element.underlying().is_reference() {
                 let terminal = cost_return_on_error!(
