@@ -244,7 +244,9 @@ impl Model {
     fn height(&self, node: Option<u64>) -> u8 {
         node.map_or(0, |node| {
             let node = &self.nodes[&node];
-            1 + self.height(node.left).max(self.height(node.right))
+            // A side of more levels than a byte states is said with the
+            // most that it states.
+            (self.height(node.left).max(self.height(node.right))).saturating_add(1)
         })
     }
 
@@ -2803,4 +2805,326 @@ fn a_node_with_something_under_it_though_its_element_is_no_tree_comes_through() 
     bench.group(|model| model.put(MerkAt::Base, &[3], vec![9; 30]));
     bench.group(|model| model.put(MerkAt::Base, &[4], vec![4; 20]));
     bench.group(|model| under(model, 3, false));
+}
+
+/// The key at `at` of the keys of [`chains`], `long` bytes long.
+fn chain_key(at: u8, long: usize) -> Vec<u8> {
+    let mut key = vec![b'k'; long];
+    key[long - 1] = at;
+    key
+}
+
+/// A root Merk of `2 * each + 1` nodes with keys of `long` bytes and
+/// values of `value` bytes that one group made. The root has the middle
+/// key; the keys below it hang from one another to the right and the
+/// keys above it to the left, so that the keys nearest to the root's are
+/// the deepest.
+fn chains(each: u8, long: usize, value: usize) -> Bench {
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        let below = 0..each;
+        let above = (each + 1..=2 * each).rev();
+        for at in [each].into_iter().chain(below).chain(above) {
+            model.put(MerkAt::Base, &chain_key(at, long), vec![at; value]);
+        }
+    });
+    bench
+}
+
+/// The nodes on the way from the root of the root Merk to the node
+/// under `key`, that node the last.
+fn way(model: &Model, key: &[u8]) -> Vec<u64> {
+    let mut way = Vec::new();
+    let mut at = model.root;
+    while let Some(node) = at {
+        way.push(node);
+        let held = &model.nodes[&node];
+        at = match key.cmp(&held.key) {
+            std::cmp::Ordering::Equal => return way,
+            std::cmp::Ordering::Less => held.left,
+            std::cmp::Ordering::Greater => held.right,
+        };
+    }
+    panic!("no node under the key");
+}
+
+/// The store with links that lead in a round of `rounds` records: the
+/// record that names the last node of `way` names the record of the
+/// node `rounds` before the last in its place. Every record of the page
+/// is in its form and the page under its checksum.
+fn turned_back(store: &MemStore, model: &Model, way: &[u64], rounds: usize) -> MemStore {
+    let last = way.len() - 1;
+    let place_of = |at: usize| model.places[&way[at]];
+    let (from, old, new) = (place_of(last - 1), place_of(last), place_of(last - rounds));
+    let number = from.page();
+    let (place, image) = store.get(number).expect("the page of the record");
+    let page = SpinePage::from_opened(image).unwrap();
+    let mut builder = lignin_format::v2::SpineBuilder::new(number);
+    let mut turned = 0;
+    for index in 0..Slot::PER_PAGE {
+        let slot = Slot::new(index).unwrap();
+        let Some(mut node) = page.node(slot).unwrap() else {
+            continue;
+        };
+        if slot == from.slot() {
+            for link in [&mut node.left, &mut node.right].into_iter().flatten() {
+                if link.child == old {
+                    link.child = new;
+                    turned += 1;
+                }
+            }
+        }
+        builder.push(slot, &node).unwrap();
+    }
+    assert_eq!(turned, 1);
+    let mut store = store.clone();
+    store.swap(number, Box::new(builder.finish(place).unwrap()));
+    store
+}
+
+/// What the layout of the group over the store ends in. A layout that
+/// has not ended after a minute is taken for one that does not end: it
+/// runs on a thread of its own, which the test leaves behind.
+fn ends(
+    store: &MemStore,
+    flat_root: Option<PageNumber>,
+    group: &OwnedGroup,
+) -> Result<MakeReport, MakeError> {
+    let (store, group) = (store.clone(), group.clone());
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ended = lay_out(&store, flat_root, &group).map(|layout| layout.report());
+        let _ = tell.send(ended);
+    });
+    told.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the layout does not end")
+}
+
+/// The layout of the group over the store ends with the error of links
+/// that lead deeper than a Merk is, of the root Merk, and took nothing
+/// of the store.
+fn too_deep(store: &MemStore, group: &OwnedGroup) {
+    let error = match ends(store, store.flat_root(), group) {
+        Ok(report) => panic!("{report:?}"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, MakeError::TooDeep { generation: named } if named == generation(BASE)),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the links of the Merk of generation {} lead deeper than a Merk is",
+            generation(BASE)
+        )
+    );
+    assert_eq!(store.unwritten(), (0, 0));
+}
+
+/// The value page of the node under `key` in the root Merk.
+fn value_page_of(store: &MemStore, model: &Model, key: &[u8]) -> PageNumber {
+    let (node, _) = model.seek(MerkAt::Base, key);
+    let place = model.places[&node.expect("the node")];
+    let page = SpinePage::from_opened(store.page(place.page()).unwrap()).unwrap();
+    let node = page.node(place.slot()).unwrap().expect("the record");
+    match node.value {
+        Value::Outside { page, .. } => page,
+        _ => panic!("the value lies in its record"),
+    }
+}
+
+#[test]
+fn links_in_a_round_below_a_record_whose_value_asks_its_neighbours_end_the_layout_by_name() {
+    // More nodes than a Merk has that is read whole, each value in its
+    // record. The value of the root then goes outside its record: the
+    // group states the record of the root alone, and the layout asks the
+    // nearest node on each side of the root's key, down the links of
+    // records that the group does not state.
+    let mut bench = chains(40, 2, 20);
+    let before = bench.model.clone();
+    let mut after = before.clone();
+    after.put(MerkAt::Base, &chain_key(40, 2), vec![2; 900]);
+    let group = OwnedGroup::between(&before, &after, bench.round + 1, &mut bench.rng);
+    assert_eq!(group.entries.len(), 1);
+    // What the group makes of the store as it is.
+    let expected = write_back(&mut bench.store.clone(), &group).unwrap();
+    // The way to the nearest key below the root's. The record before
+    // its last names a record above itself: a round of two records, and
+    // one of three.
+    let way = way(&before, &chain_key(39, 2));
+    assert_eq!(way.len(), 41);
+    for rounds in [2, 3] {
+        too_deep(&turned_back(&bench.store, &before, &way, rounds), &group);
+    }
+    // The layouts that ended left nothing behind: the group makes of the
+    // store what it made before them.
+    let made = write_back(&mut bench.store, &group).unwrap();
+    assert_eq!((&made.1, &made.2), (&expected.1, &expected.2));
+    let root = take(&mut after, &group, &made.0, &made.1);
+    hold(&bench.store, &after, root);
+}
+
+#[test]
+fn links_in_a_round_above_a_value_that_goes_to_another_page_end_the_layout_by_name() {
+    // Every value in a page of the Merk's own, and keys so long that
+    // the records take more than one spine page. The value of the root
+    // grows: its page holds too much, and a value beside it goes to
+    // another page. Its record is found by its key from the root, down
+    // the links of records that the group does not state.
+    let mut bench = chains(20, 150, 900);
+    assert!(bench.model.base_own);
+    let root = chain_key(20, 150);
+    let before = bench.model.clone();
+    let mut after = before.clone();
+    after.put(MerkAt::Base, &root, vec![2; 2_300]);
+    let group = OwnedGroup::between(&before, &after, bench.round + 1, &mut bench.rng);
+    assert_eq!(group.entries.len(), 1);
+    // What the group makes of the store as it is, and the values that
+    // went to another page with it.
+    let mut sound = bench.store.clone();
+    let expected = write_back(&mut sound, &group).unwrap();
+    assert!(expected.3.values_moved > 0);
+    let mut with_places = after.clone();
+    take(&mut with_places, &group, &expected.0, &expected.1);
+    let went = |key: &[u8]| {
+        value_page_of(&bench.store, &before, key) != value_page_of(&sound, &with_places, key)
+    };
+    // The deepest of them lies deep enough for a round of three records
+    // under the root's, in another spine page than the root: a page that
+    // the layout reads only on its way to the value's record.
+    let ways: Vec<Vec<u64>> = (0..=40u8)
+        .map(|at| chain_key(at, 150))
+        .filter(|key| *key != root && went(key))
+        .map(|key| way(&before, &key))
+        .collect();
+    let lens: Vec<usize> = ways.iter().map(Vec::len).collect();
+    let way = (ways.iter().max_by_key(|way| way.len())).expect("a value went");
+    assert!(way.len() >= 5, "{lens:?}");
+    let page_of = |at: usize| before.places[&way[at]].page();
+    let last = way.len() - 1;
+    assert!(
+        (last - 3..last).all(|at| page_of(at) != page_of(0)),
+        "{lens:?}"
+    );
+    for rounds in [2, 3] {
+        too_deep(&turned_back(&bench.store, &before, way, rounds), &group);
+    }
+    let made = write_back(&mut bench.store, &group).unwrap();
+    assert_eq!((&made.1, &made.2), (&expected.1, &expected.2));
+    let root = take(&mut after, &group, &made.0, &made.1);
+    hold(&bench.store, &after, root);
+}
+
+#[test]
+fn a_way_by_key_passes_as_many_records_as_the_walk_allows_and_no_more() {
+    // The root has the highest key, and the keys below it hang from one
+    // another to the right: the way to the nearest key below the root's
+    // passes the root and every other record. No link leads in a round.
+    // With one record more than a way may pass, the Merk is one that no
+    // link can state the heights of.
+    let key = |at: usize| (at as u16).to_be_bytes();
+    for records in [check::DEEPEST, check::DEEPEST + 1] {
+        let mut rng = Rng::new(11);
+        let mut model = Model::default();
+        model.put(MerkAt::Base, &key(records), vec![1; 20]);
+        for at in 1..records {
+            model.put(MerkAt::Base, &key(at), vec![1; 20]);
+        }
+        assert_eq!(way(&model, &key(records - 1)).len(), records);
+        let mut store = MemStore::new();
+        let group = OwnedGroup::between(&Model::default(), &model, 1, &mut rng);
+        let (roots, moved, _, _) = write_back(&mut store, &group).unwrap();
+        take(&mut model, &group, &roots, &moved);
+        // The value of the root goes outside its record, and the layout
+        // asks the nearest node below the root's key.
+        let mut after = model.clone();
+        after.put(MerkAt::Base, &key(records), vec![2; 900]);
+        let group = OwnedGroup::between(&model, &after, 2, &mut rng);
+        match records > check::DEEPEST {
+            false => {
+                ends(&store, store.flat_root(), &group).unwrap();
+            }
+            true => too_deep(&store, &group),
+        }
+    }
+}
+
+/// Writes the branch `number` of the flat tree, `level` above the
+/// leaves, with one separator: `first` before it and `behind` from it
+/// on.
+fn branch_at(
+    store: &mut MemStore,
+    number: PageNumber,
+    level: u8,
+    first: PageNumber,
+    separator: &[u8],
+    behind: PageNumber,
+) {
+    let place = store.place().unwrap();
+    let mut builder = FlatBranchBuilder::new(number, level, separator, first).unwrap();
+    builder.push(separator, behind).unwrap();
+    let image = builder.finish(place).unwrap();
+    store.write(number, place, &image).unwrap();
+}
+
+#[test]
+fn a_flat_page_that_is_not_one_level_under_its_branch_ends_the_layout_by_name() {
+    let refused = |store: &MemStore, root: PageNumber, named: PageNumber| {
+        // The row of the root Merk, which every group puts, lies before
+        // every separator: its way leads through the first children.
+        let error = match ends(store, Some(root), &rows_alone(Vec::new())) {
+            Ok(report) => panic!("{report:?}"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, MakeError::FlatLevel { page } if page == named),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("the flat page {named} is not one level under its branch")
+        );
+        assert_eq!(store.unwritten(), (0, 0));
+    };
+    // The tree: a branch of the second level over two branches of the
+    // first, and what the branch on the left names as its first child.
+    let tree = |first_of_left: &dyn Fn(&mut MemStore, PageNumber) -> PageNumber| {
+        let mut store = MemStore::new();
+        let leaves = [
+            leaf_of(&mut store, &[b"f0"]),
+            leaf_of(&mut store, &[b"m0"]),
+            leaf_of(&mut store, &[b"t0"]),
+        ];
+        let (top, left, right) = (
+            store.number().unwrap(),
+            store.number().unwrap(),
+            store.number().unwrap(),
+        );
+        let first = first_of_left(&mut store, top);
+        branch_at(&mut store, left, 1, first, b"f", leaves[0]);
+        branch_at(&mut store, right, 1, leaves[1], b"t", leaves[2]);
+        branch_at(&mut store, top, 2, left, b"m", right);
+        (store, top, first)
+    };
+    // A branch over the leaves where a leaf has to lie: no round, and
+    // a way that would end in a leaf two levels under the top's leaves.
+    let (store, top, first) = tree(&|store, _| {
+        let (under, leaf) = (store.number().unwrap(), leaf_of(store, &[b"b0"]));
+        let lowest = leaf_of(store, &[b"a0"]);
+        branch_at(store, under, 1, lowest, b"b", leaf);
+        under
+    });
+    refused(&store, top, first);
+    // The branch above: a round of two pages, which a way that is not
+    // held to the levels follows without an end.
+    let (store, top, first) = tree(&|_, top| top);
+    assert_eq!(first, top);
+    refused(&store, top, top);
+    // With a leaf there, the tree takes the group.
+    let (mut store, top, _) = tree(&|store, _| leaf_of(store, &[b"a0"]));
+    let layout = lay_out(&store, Some(top), &rows_alone(Vec::new())).unwrap();
+    let made = layout.write(&mut store).unwrap().name_top(&store).unwrap();
+    store.carry_out(made.back()).unwrap();
+    assert_eq!(keys_of(&store).len(), 5);
 }

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use lignin_format::v2::{Error as FormatError, Fault, Generation, Identity, NodePlace};
+use lignin_format::v2::{Error as FormatError, Fault, Generation, Identity, NodePlace, PageNumber};
 
 use lignin_store::v2::Error as StoreError;
 
@@ -261,6 +261,20 @@ pub enum MakeError {
     RowOrder,
     /// A group breaks a rule of groups.
     Group(GroupFault),
+    /// The links of a Merk lead from its root through more records than
+    /// a Merk is deep. They lead in a round, or the pages hold what no
+    /// builder made: the store is one that a walk refuses.
+    TooDeep {
+        /// The generation of the Merk.
+        generation: Generation,
+    },
+    /// A page of the flat tree does not lie one level under the branch
+    /// that names it. A branch that names a page above it leads in a
+    /// round: the store is one that a walk refuses.
+    FlatLevel {
+        /// The page that the branch names.
+        page: PageNumber,
+    },
     /// The maker's own account of what it holds is not what it has to be:
     /// a fault of its code, or a group that breaks a rule of groups where
     /// the maker does not see it (`maker::group`).
@@ -287,6 +301,13 @@ impl fmt::Display for MakeError {
             }
             Self::RowOrder => f.write_str("the rows were not given in the order of their keys"),
             Self::Group(fault) => write!(f, "no group: {fault}"),
+            Self::TooDeep { generation } => write!(
+                f,
+                "the links of the Merk of generation {generation} lead deeper than a Merk is"
+            ),
+            Self::FlatLevel { page } => {
+                write!(f, "the flat page {page} is not one level under its branch")
+            }
             Self::Broken(what) => write!(f, "a fault of the maker: {what}"),
         }
     }
