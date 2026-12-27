@@ -505,6 +505,10 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
     /// is asked only where the access would take its answer, and the
     /// call says whether it was taken. An access that finds a subtree
     /// by its prefix takes nothing, which is what the trait provides.
+    ///
+    /// The host is the caller's word: it has to be the element that
+    /// the subtree hangs from, and an access that takes it does not
+    /// ask the subtree directory whether it is.
     fn tell_host(&self, _subtree: &Prefix, _host: &dyn Fn() -> Option<LigninHosted>) -> bool {
         false
     }

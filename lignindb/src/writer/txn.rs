@@ -5231,7 +5231,10 @@ impl<'s> Txn<'s> {
     /// outside the pages, in the Merk that stands under the prefix: the
     /// transaction's own note of the key, else that of the committed
     /// Merk. A key that has a node there fails the application by name.
-    /// The pages are not asked.
+    /// The pages are not asked: the check reads no page that the
+    /// application does not read, so a build with it counts the reads
+    /// of its pages as one without it does. A made node over a node
+    /// that the pages alone have is not found by it.
     ///
     /// A transaction that a commit has met is not held to it: it reads
     /// its own writes before the commit's, so a handle of it can miss a
@@ -6850,6 +6853,11 @@ impl<'s> Txn<'s> {
     /// transaction or a commit made of the subtree, and is taken once,
     /// before the pages are asked. `host` is asked only where its
     /// answer would be taken, and with `None` nothing is told.
+    ///
+    /// The host is the caller's word: it has to be the element that a
+    /// subtree under the prefix hangs from in the pages, and the
+    /// directory is not asked whether it is, except in a build with
+    /// debug assertions.
     ///
     /// Says whether the host was taken: a caller that knows the path
     /// tells the host of the Merk above next, since the first ask of a

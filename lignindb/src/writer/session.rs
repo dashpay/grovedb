@@ -498,6 +498,12 @@ impl Session {
     /// element that a caller names as its host ([`Txn::tell_host`]),
     /// and the pages' directory is asked only for a prefix that comes
     /// with no host.
+    ///
+    /// The host is the caller's word, and the session does not ask the
+    /// directory whether the subtree hangs from it: a host that is not
+    /// the one has the pages read as holding no subtree under the
+    /// prefix, or another. In a build with debug assertions every
+    /// answer that was found without the directory is held to it.
     #[must_use]
     pub fn with_namespaces(mut self, namespaces: Namespaces) -> Self {
         self.namespaces = Some(namespaces);
@@ -716,7 +722,10 @@ impl Session {
     ///
     /// A host under whose key the pages have no node, or whose cell
     /// names no root for the subtree, hosts none there: with nothing
-    /// among the namespaces, the pages hold no subtree under the prefix.
+    /// among the namespaces, the pages hold no subtree under the
+    /// prefix, where the host is the one that such a subtree would hang
+    /// from. That it is, is the caller's word
+    /// ([`Self::with_namespaces`]).
     ///
     /// A host that is told in a circle is not followed: a caller can
     /// name a subtree as the one that holds its own element, or two as
