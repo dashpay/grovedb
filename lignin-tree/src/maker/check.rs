@@ -3,9 +3,10 @@
 //!
 //! The format's whole check (`docs/lignindb/v2-format.md`, R4) reads one
 //! page. What it cannot see is what one page says of another: that a link
-//! names a record, that a value lies where its record says, that the
-//! value pages of a Merk follow each other in the order of the keys, that
-//! no node has two records. [`Walk`] holds the pages to those, from the
+//! names a record, that a value lies where its record says, that its
+//! entry states the length of Merk's record that the record states, that
+//! the value pages of a Merk follow each other in the order of the keys,
+//! that no node has two records. [`Walk`] holds the pages to those, from the
 //! roots down, and shows every record and every row it passes to its
 //! caller.
 
@@ -19,7 +20,8 @@ use lignin_format::v2::{
     long::{self, LongIndexPage, LongPage, PageList},
     spine::{Hosting, Node, Value},
     value::{EntryValue, ValuePage},
-    Error as FormatError, Identity, Image, NodePlace, PageKind, PageNumber, Slot, SpinePage,
+    Error as FormatError, Identity, Image, MerkLen, NodePlace, PageKind, PageNumber, Slot,
+    SpinePage,
 };
 
 use lignin_store::v2::{Error as StoreError, Pages};
@@ -58,6 +60,10 @@ pub enum CheckError {
     /// The value page a record names has no entry of the record's node,
     /// or one with another key or of another length.
     NoValue(NodePlace),
+    /// The entry of a record's value states another length of Merk's
+    /// record than the record: another length, `FF FF` where the record
+    /// states a length, or a length where the record states `FF FF`.
+    MerkLength(NodePlace),
     /// The pages of a long value do not hold what its entry says.
     LongValue(PageNumber),
     /// The value pages of a Merk's own do not follow each other in the
@@ -100,6 +106,11 @@ impl fmt::Display for CheckError {
             Self::NoValue(place) => write!(
                 f,
                 "the value of the record at {place} is not in the page it names"
+            ),
+            Self::MerkLength(place) => write!(
+                f,
+                "the entry of the value of the record at {place} states another length of \
+                 Merk's record than the record"
             ),
             Self::LongValue(page) => {
                 write!(f, "the pages of a long value of page {page} do not hold it")
@@ -463,6 +474,12 @@ impl<'p, P: Pages> Walk<'p, P> {
             .ok_or(CheckError::NoValue(place))?;
         if entry.key != node.key || entry.value.len() != len as usize {
             return Err(CheckError::NoValue(place));
+        }
+        // The entry states the length of Merk's record in the two bytes
+        // that the record stores for it: a row of a range is charged what
+        // a fetch of the node is.
+        if entry.merk_len != MerkLen::of(node.lengths().merk_record_len()) {
+            return Err(CheckError::MerkLength(place));
         }
         self.values.insert(node.identity);
         if page.is_own() {

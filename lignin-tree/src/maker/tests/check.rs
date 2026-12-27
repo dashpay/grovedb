@@ -6,9 +6,9 @@ use lignin_format::v2::{
     spine::{
         Heights, HostedMerk, HostedMerks, Hosting, Link, Node, Value, ValueKind, SHORT_FEATURE,
     },
-    value::{EntryValue, ValueBuilder, ValueEntry},
+    value::{EntryValue, ValueBuilder, ValueEntry, ValuePage},
     Generation, Identity, Image, MerkLen, NodePlace, PageKind, PageNumber, Place, Slot,
-    SpineBuilder,
+    SpineBuilder, SpinePage,
 };
 
 use lignin_format::CommitVersion;
@@ -84,17 +84,61 @@ fn spine(store: &mut MemStore, number: PageNumber, records: &[(usize, Node<'_>)]
         .unwrap();
 }
 
+/// What two bytes state of Merk's record of a node with `links` links,
+/// each to a child with a key of one byte, and a value of `value_len`
+/// bytes: as [`leaf`] and [`to`] make them.
+fn merk_len(links: usize, value_len: usize) -> MerkLen {
+    MerkLen::of((2 + links * (35 + 1 + 1) + 1 + 64 + value_len) as u64)
+}
+
+/// What two bytes state of Merk's record of the node `identity` as its
+/// record in `store` has it, or of a node with a value of `value_len`
+/// bytes that links no child where the store has no record of the node.
+fn stated(store: &MemStore, identity: Identity, value_len: usize) -> MerkLen {
+    for number in store.numbers() {
+        let Ok(page) = SpinePage::from_opened(store.page(number).unwrap()) else {
+            continue;
+        };
+        for index in 0..Slot::PER_PAGE {
+            match page.node(Slot::new(index).unwrap()) {
+                Ok(Some(node)) if node.identity == identity => {
+                    return MerkLen::of(node.lengths().merk_record_len());
+                }
+                _ => {}
+            }
+        }
+    }
+    merk_len(0, value_len)
+}
+
+/// A value page with an entry for each node, which states the length of
+/// Merk's record that the node's record in the store states: the spine
+/// pages are written before the value pages.
 fn values(
     store: &mut MemStore,
-    mut builder: ValueBuilder,
+    builder: ValueBuilder,
     number: PageNumber,
     entries: &[(u64, &[u8], EntryValue<'_>)],
 ) {
-    for (raw, key, value) in entries {
+    let stating: Vec<_> = (entries.iter())
+        .map(|(raw, key, value)| (*raw, stated(store, id(*raw), value.len()), *key, *value))
+        .collect();
+    values_stating(store, builder, number, &stating);
+}
+
+/// A value page whose entries state the lengths of Merk's records that
+/// they are given with.
+fn values_stating(
+    store: &mut MemStore,
+    mut builder: ValueBuilder,
+    number: PageNumber,
+    entries: &[(u64, MerkLen, &[u8], EntryValue<'_>)],
+) {
+    for (raw, merk_len, key, value) in entries {
         builder
             .push(&ValueEntry {
                 identity: id(*raw),
-                merk_len: MerkLen::of(2 + 1 + 64 + value.len() as u64),
+                merk_len: *merk_len,
                 key,
                 value: *value,
             })
@@ -592,6 +636,117 @@ fn the_flag_of_a_merks_own_pages_is_held_to_every_value() {
         matches!(error, CheckError::NotOwn(place) if place == at(a, 1)),
         "{error}"
     );
+}
+
+#[test]
+fn an_entry_that_states_another_length_of_merks_record_than_its_record_is_refused() {
+    // A node that links one child, with a value of 200 bytes in a shared
+    // page: Merk's record of it has 304 bytes.
+    let record = merk_len(1, LONG.len());
+    assert_eq!(record.get(), Some(304));
+    let cases = [
+        ("", record),
+        // A stale entry: the length that the record had before the node
+        // linked its child.
+        ("stale", merk_len(0, LONG.len())),
+        ("one byte more", MerkLen::of(305)),
+        // `FF FF` where the record states a length.
+        ("FF FF", MerkLen::BY_ARITHMETIC),
+    ];
+    for (name, entry) in cases {
+        let mut store = MemStore::new();
+        let (a, b) = two(&mut store);
+        let top = Node {
+            left: to(at(a, 1), 1),
+            ..far(1, b"m", b, 200)
+        };
+        spine(&mut store, a, &[(0, top), (1, leaf(2, b"a"))]);
+        values_stating(
+            &mut store,
+            ValueBuilder::shared(b),
+            b,
+            &[(1, entry, b"m", EntryValue::Whole(&LONG))],
+        );
+        // The page itself is in its form: only the walk sees the record.
+        let page = ValuePage::from_opened(store.page(b).unwrap()).unwrap();
+        page.check().unwrap();
+        let mut walk = Walk::new(&store);
+        match (name, walk.merk(at(a, 0), false, &mut |_| {})) {
+            ("", Ok(())) => assert_eq!(walk.census().outside, 1),
+            ("", other) => panic!("the entry of the record's own length: {other:?}"),
+            (_, Err(CheckError::MerkLength(place))) => {
+                assert_eq!(place, at(a, 0), "{name}");
+                assert_eq!(
+                    CheckError::MerkLength(place).to_string(),
+                    format!(
+                        "the entry of the value of the record at {place} states another length \
+                         of Merk's record than the record"
+                    )
+                );
+            }
+            (_, other) => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_entry_is_held_to_its_record_on_both_sides_of_what_two_bytes_hold() {
+    // A node that links two children: Merk's record of it has its value
+    // and 141 bytes. A value of 65,393 bytes makes a record of 65,534
+    // bytes, the longest that two bytes state, and one byte more a record
+    // whose entry states `FF FF`. The page takes either entry for either
+    // value: the walk alone holds each to its record.
+    let room = long::LONG_ROOM;
+    for (len, record) in [(65_393usize, 65_534u64), (65_394, 65_535)] {
+        let bytes = vec![7u8; len];
+        let truth = merk_len(2, len);
+        assert_eq!(truth, MerkLen::of(record));
+        assert_eq!(truth.get().is_none(), record == 65_535);
+        for entry in [MerkLen::of(65_534), MerkLen::BY_ARITHMETIC] {
+            let mut store = MemStore::new();
+            let (a, b) = two(&mut store);
+            let top = Node {
+                left: to(at(a, 1), 1),
+                right: to(at(a, 2), 1),
+                ..far(1, b"m", b, len as u32)
+            };
+            let nodes = [(0, top), (1, leaf(2, b"a")), (2, leaf(3, b"x"))];
+            spine(&mut store, a, &nodes);
+            let (in_pages, tail) = bytes.split_at(len - len % room);
+            let mut listed = Vec::new();
+            for chunk in in_pages.chunks(room) {
+                let number = store.number().unwrap();
+                let place = store.place().unwrap();
+                let image = long_page(number, chunk, place).unwrap();
+                store.write(number, place, &image).unwrap();
+                listed.push(number);
+            }
+            let list = PageList::encode(&listed);
+            let value = EntryValue::Long {
+                len: len as u32,
+                level: 0,
+                list: PageList::new(&list).unwrap(),
+                tail,
+            };
+            values_stating(
+                &mut store,
+                ValueBuilder::shared(b),
+                b,
+                &[(1, entry, b"m", value)],
+            );
+            let mut walk = Walk::new(&store);
+            let walked = walk.merk(at(a, 0), false, &mut |seen| {
+                if seen.node.identity == id(1) {
+                    assert_eq!(seen.value, bytes);
+                }
+            });
+            match (entry == truth, walked) {
+                (true, Ok(())) => assert_eq!(walk.lost(store.numbers()), Vec::new()),
+                (false, Err(CheckError::MerkLength(place))) => assert_eq!(place, at(a, 0)),
+                (_, other) => panic!("a value of {len} bytes, {entry:?}: {other:?}"),
+            }
+        }
+    }
 }
 
 #[test]

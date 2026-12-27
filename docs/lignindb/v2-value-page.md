@@ -194,7 +194,8 @@ ff ff              Merk's record has 65,535 bytes or more
   That the length is the one its node's record states, no page can check by
   itself. It is a rule for the writer: an entry is written again whenever
   the length of its node's record changes, also where the value stays as it
-  is.
+  is. The walk over the pages of a store holds each entry to its record
+  (`v2-maker.md`, M31).
 
 ## 5. Long values
 

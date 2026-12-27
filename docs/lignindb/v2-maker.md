@@ -236,7 +236,10 @@ to.
   ascend from a record's left to its right; a link that states another
   length of its child's key than the child's key has; links that lead deeper
   than any Merk is; a value page that has no entry of the record's node, or
-  one with another key or of another length; a node with entries in two
+  one with another key or of another length; an entry that states another
+  length of Merk's record than the record of its node states (the value
+  page's V12): another length, `FF FF` where the record states a length, or
+  a length where the record states `FF FF`; a node with entries in two
   value pages.
 - **M32. Value pages of a Merk's own are held to their chain:** the values
   are met entry by entry and from a page to its next. A Merk that is said to
@@ -796,7 +799,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M25 | `Bulk::stretch` | `above_its_budget_the_builder_lays_out_what_waits_and_holds_little`, `a_large_merk_under_a_small_budget_keeps_its_chains_and_its_fill`, `a_grove_of_many_merks_under_a_small_budget_reads_back` |
 | M27 | `FlatBulk` | `the_builder_of_a_flat_tree_holds_a_page_of_each_level` (`lignin-tree/tests/maker_alloc.rs`) |
 | M28, M29 | `Bulk::make`, `values`, `FlatBulk` | `a_small_merk_is_one_page_that_reads_back`, `groves_of_every_shape_read_back_as_they_were_given`, `the_store_in_memory_gives_each_number_and_place_once_and_holds_an_image_to_both` |
-| M31 | `check::Walk::merk` | `a_link_that_names_no_record_or_no_page_is_refused`, `a_page_of_another_kind_than_its_link_says_is_refused`, `a_node_with_two_records_and_links_that_go_round_are_refused`, `links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused`, `keys_out_of_order_and_a_wrong_length_of_a_childs_key_are_refused`, `a_value_that_is_not_where_its_record_says_is_refused`, `a_node_with_two_values_and_a_value_that_nothing_names_are_found` |
+| M31 | `check::Walk::merk` | `a_link_that_names_no_record_or_no_page_is_refused`, `a_page_of_another_kind_than_its_link_says_is_refused`, `a_node_with_two_records_and_links_that_go_round_are_refused`, `links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused`, `keys_out_of_order_and_a_wrong_length_of_a_childs_key_are_refused`, `a_value_that_is_not_where_its_record_says_is_refused`, `an_entry_that_states_another_length_of_merks_record_than_its_record_is_refused`, `an_entry_is_held_to_its_record_on_both_sides_of_what_two_bytes_hold`, `a_node_with_two_values_and_a_value_that_nothing_names_are_found` |
 | M32 | `check::Walk::merk` | `value_pages_of_a_merks_own_are_held_to_their_chain`, `the_flag_of_a_merks_own_pages_is_held_to_every_value` |
 | M33 | `check::Walk` | `the_pages_of_a_long_value_are_held_to_what_its_entry_says` |
 | M34 | `check::Walk::flat` | `a_walk_refuses_a_tree_whose_pages_are_not_in_their_order_or_at_their_level` |
