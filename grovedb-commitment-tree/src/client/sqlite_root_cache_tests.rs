@@ -209,6 +209,13 @@ fn damaged_cache_rows_are_replaced() {
         wallet.check();
         assert_eq!(wallet.cache(), good, "{sql}");
     }
+
+    // Shard 4 is not complete, so no query replaces this row.
+    wallet.sql("INSERT INTO commitment_tree_root_cache VALUES (8, zeroblob(3), zeroblob(3))");
+    let changes = || wallet.conn.lock().unwrap().total_changes();
+    let before = changes();
+    wallet.check();
+    assert_eq!(changes(), before, "one damaged row hid the others");
 }
 
 #[test]
