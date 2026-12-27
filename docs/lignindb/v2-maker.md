@@ -360,10 +360,12 @@ whether it has pages of its own. So the maker finds the value pages of a
 Merk from its records, each of which names the page of its value.
 
 - **M46. A Merk of at most 64 nodes is read whole when a value of it needs
-  a place.** A Merk is known to be larger when more of its records than
-  that are read. The place of a value of a larger Merk is decided by two
-  nodes: on each side of the value's key the nearest that is not itself
-  waiting for a place, found from the root by the key.
+  a place,** and so is one of which at most 64 nodes have a record in
+  the epoch below (M83). A Merk is known to be larger when the walk of
+  its records comes to a 65th such record, which is not read. The place
+  of a value of a larger Merk is decided by two nodes: on each side of
+  the value's key the nearest that is not itself waiting for a place,
+  found from the root by the key.
 - **M47. A value goes into a page of its Merk's own.** Of a Merk that is
   read whole it is the page that holds the nearest key below the
   value's, and where no value below it lies in such a page, the one that
@@ -408,7 +410,9 @@ Merk from its records, each of which names the page of its value.
   comes to such a Merk: values that it has in several shared pages stay
   there until one does. A value of a larger Merk whose two neighbours
   lie in no page of the Merk's own goes alone into a shared page: the
-  one it lay in, a neighbour's, one found as above, or a new one.
+  one it lay in, a neighbour's, one found as above, or a new one. A
+  Merk of more than 64 nodes that is read whole and has no page of its
+  own is laid whole instead (M83).
 - **M52. Whenever an entry goes to another page, the record of its node
   is written again,** so a record always names the page of its value. The
   record is the one at hand, or it is found by its key from the root of
@@ -427,11 +431,12 @@ Merk from its records, each of which names the page of its value.
   generation, and is clear otherwise. It stays set while the Merk has a
   node and no value that the group stated lies in its record or in a
   shared page, and no value page is read for it. Where it is clear and a
-  value of the Merk came into a value page or left one, a Merk of at
-  most 64 nodes is asked anew: it is set where the Merk has a node, no
-  node has its value in its record, and every value page that its
+  value of the Merk came into a value page or left one, a Merk that is
+  read whole (M46) is asked anew: it is set where the Merk has a node,
+  no node has its value in its record, and every value page that its
   records name is one of its own (M18). Of a larger Merk it is not set
-  anew. A flag that is clear costs a range its shorter way and no more.
+  anew, nor of one whose values M83 places as a larger Merk's. A flag
+  that is clear costs a range its shorter way and no more.
 - **M76. An entry whose value stays is made again when the record of its
   node states another length of Merk's record** (M75). A group can change
   that length and keep the value: the node gains or loses a child, a
@@ -448,17 +453,42 @@ Merk from its records, each of which names the page of its value.
   for nothing else are counted (`MakeReport::value_for_length`). A value that the group
   states gets its entry when every record is as the group states it, so
   that entry states the length at once.
+- **M83. A Merk is read whole while at most 64 of its nodes have a
+  record in the epoch below, and one of more than 64 nodes that is read
+  whole and has no page of its own is laid whole.** The nodes that the
+  group made are in memory, however many they are, so no more records
+  are read for such a Merk than for one of 64 nodes (M46). Where it has
+  more than 64 nodes and no page of its own, its values that wait for a
+  place get it at once, together with the values that the Merk has in
+  shared pages, as M51 has it for a Merk that is read whole. Where their
+  entries are half the room of a page of a Merk's own or more, all of
+  them go into new pages of the Merk's own, in the order of the keys,
+  each page as far as it takes them. Where they are less, they lie
+  together in one shared page. At most 64 values move for it, those of
+  the nodes that were there, and it is asked anew whether every value of
+  the Merk lies in pages of its own (M55). Where the Merk has a page of
+  its own, each value goes by its two neighbours (M47), as of any larger
+  Merk, and as of a larger Merk what is said of its pages is not set
+  anew in that group. **A Merk of which more than 64 nodes have a record
+  in the epoch below is not read whole, and it gets no first page of its
+  own:** a value of it whose two neighbours lie in no page of the Merk's
+  own goes alone into a shared page (M51), whatever the Merk holds in
+  shared pages. No page says how much a Merk holds outside its records
+  or whether it has pages of its own, and a new page of a Merk's own
+  needs the page before it by key (the value page's V4): to find either,
+  the Merk would have to be read.
 
-M46 to M51 are the rules that the layouts were measured with. On a Merk
-whose every value lies outside its record and that got its first values
-while it had at most 64 nodes, the nearest key below is then always in a
-page of the Merk's own, or the Merk has none. Shared pages can stay
-beside a Merk's own pages, or in their stead: of a Merk of more than 64
-nodes that mixes values in its records with longer ones, and of a Merk
-whose values came only when it had more than 64 nodes, which this maker
-gives no page of its own. Where the hint of such a Merk's page fails,
-the page before it is found by reading the Merk's keys back to the
-nearest value in a page of its own.
+M46 to M51 and M83 are the rules that the layouts of section 10 were
+measured with. On a Merk whose every value lies outside its record and
+that was read whole when its first values came, the nearest key below
+is then always in a page of the Merk's own, or the Merk has none. Shared
+pages can stay beside a Merk's own pages, or in their stead: of a Merk
+of more than 64 nodes that mixes values in its records with longer
+ones, and of a Merk of which more than 64 nodes were there before its
+values came to half a page, which this maker gives no page of its own
+(M83). Where the hint of such a Merk's page fails, the page before it is
+found by reading the Merk's keys back to the nearest value in a page of
+its own.
 
 ### 9.4 The flat tree
 
@@ -779,16 +809,18 @@ only where it must.
 
   Every other walk of a layout from a record or a page to one that it
   names is counted by something else. A Merk is read whole up to 64
-  records and is a larger one beyond them (M46). The group is followed
-  from its roots through its entries, and an entry that is reached a
-  second time is refused (`GroupFault::ReachedTwice`). The records of a
-  subtree in a page are taken once each (M41). The relayout makes no
-  more pages than it is given (M69), each of no more records than a
-  page has slots. Where the nearest record beside a key is asked again
-  from the key that was found (M46, M49), each ask is for a lower key
-  than the one before, or each for a higher one. The pages of a Merk's
-  own are followed from a page to its next for 2^24 steps, and the step
-  after them ends the layout with `MakeError::Broken`.
+  records of the epoch below and is a larger one beyond them (M46,
+  M83); the records on that walk that the group made are each passed
+  once, since the group is followed from its roots through its entries
+  and an entry that is reached a second time is refused
+  (`GroupFault::ReachedTwice`). The records of a subtree in a page are
+  taken once each (M41). The relayout makes no more pages than it is
+  given (M69), each of no more records than a page has slots. Where the
+  nearest record beside a key is asked again from the key that was
+  found (M46, M49), each ask is for a lower key than the one before, or
+  each for a higher one. The pages of a Merk's own are followed from a
+  page to its next for 2^24 steps, and the step after them ends the
+  layout with `MakeError::Broken`.
 
 ### 9.9 The calls, for whoever gives the maker its groups
 
@@ -1030,17 +1062,17 @@ testnet's). The tables of the kept RocksDB store of the state have
 
 | | mainnet, key order | mainnet, random | testnet, key order | testnet, random |
 | --- | --- | --- | --- | --- |
-| steps; images written | 195,241; 434,367 | 195,241; 812,106 | 579,680; 1,364,640 | 579,680; 2,000,672 |
-| MB of pages at the end | 102.1 | 110.8 | 726.4 | 740.4 |
-| of the bytes of RocksDB's tables | 0.882 | 0.957 | 0.956 | 0.975 |
+| steps; images written | 195,241; 435,012 | 195,241; 811,889 | 579,680; 1,366,497 | 579,680; 2,005,689 |
+| MB of pages at the end | 104.4 | 102.0 | 733.0 | 727.5 |
+| of the bytes of RocksDB's tables | 0.902 | 0.881 | 0.965 | 0.958 |
 | spine pages; their fill | 20,177; 86.9% | 19,772; 88.7% | 67,062; 86.1% | 65,277; 88.5% |
-| value pages of Merks' own: Merks with a value in one; pages; fill | 108; 302; 72.5% | 110; 483; 82.4% | 805; 2,053; 73.2% | 802; 3,977; 75.0% |
-| shared value pages: Merks with a value in one; pages; fill | 1,052; 3,760; 84.6% | 1,050; 6,107; 49.2% | 19,177; 50,587; 73.9% | 19,180; 53,878; 66.6% |
+| value pages of Merks' own: Merks with a value in one; pages; fill | 122; 4,317; 73.9% | 122; 4,145; 77.0% | 969; 49,217; 72.6% | 969; 49,151; 72.7% |
+| shared value pages: Merks with a value in one; pages; fill | 1,038; 299; 72.2% | 1,038; 292; 73.9% | 19,018; 5,031; 64.3% | 19,018; 5,538; 58.1% |
 | pages of long values | 691 | 691 | 57,640 | 57,640 |
 | a way, mean and longest | 6.016 and 15 | 5.942 and 17 | 6.774 and 18 | 6.467 and 18 |
 | the same in the bulk builder's store | 5.508 and 10 | 5.508 and 10 | 6.125 and 15 | 6.125 and 15 |
-| written a step, the mean of the run: spine pages; value pages; pages of long values; bytes | 2.200; 0.021; 0.004; 9,112 | 4.088; 0.068; 0.004; 17,037 | 2.162; 0.092; 0.099; 9,643 | 3.220; 0.131; 0.099; 14,137 |
-| bytes a step by tenth of the run, the least and the most | 7,503 and 10,360 | 10,142 and 22,963 | 8,328 and 13,454 | 8,623 and 25,441 |
+| written a step, the mean of the run: spine pages; value pages; pages of long values; bytes | 2.200; 0.024; 0.004; 9,126 | 4.090; 0.064; 0.004; 17,033 | 2.162; 0.096; 0.099; 9,656 | 3.222; 0.139; 0.099; 14,172 |
+| bytes a step by tenth of the run, the least and the most | 7,503 and 10,385 | 10,142 and 22,923 | 8,328 and 13,473 | 8,623 and 25,527 |
 | of the spine pages: new for the relayout; made for a record that names what it took | 0.996; 0.819 | 0.996; 0.708 | 0.998; 0.782 | 0.999; 0.774 |
 | one read of 100 separate keys: spine and value pages; bytes | 314 and 10; 1,327,104 | 312 and 9; 1,314,816 | 341 and 9; 1,433,600 | 345 and 9; 1,449,984 |
 
@@ -1054,23 +1086,53 @@ What the table shows of the rules:
   The relayout (section 9.6) keeps the fill within three points of the
   builder's, and within a tenth of a point in the random orders; it does
   not lay the levels out as the builder does in one piece.
-- **A Merk that has more than 64 nodes when its first value needs a
-  place gets no pages of its own** (M46, M51): its values go one by one
-  into shared pages. In both orders of these runs a Merk comes in one
+- **A Merk that comes in one piece with half a page of values gets pages
+  of its own** (M83). In both orders of these runs a Merk comes in one
   piece: in key order whole behind its host, 800 nodes a write-back, and
   in random order every node that was drawn before its host comes with
-  the host. So most of what lies in shared pages here is of such Merks.
-  On mainnet's state 12 to 14 Merks of more than 64 nodes, each with
-  half a page or more of entries in shared pages, hold 11.4 to 12.1 MB
-  of the 12.3 to 13.0 MB of entries that shared pages hold; on testnet's
-  166 to 169 hold 134 to 140 MB of 147 to 153 MB. In key order the
-  shared pages fill well. In random order they are half full on mainnet:
-  2,347 pages more than in key order, 9.6 MB, where the whole store has
-  8.7 MB more. The Merk with the most on mainnet has 4,468 nodes, each
-  with its value outside its record: 3.70 MB of entries, the room of 908
-  value pages, in 1,121 shared pages in key order and in 1,469 in random
-  order. The bulk builder gives such a Merk pages of its own, whatever
-  its nodes come to (M14).
+  the host. A Merk whose first values come with such a piece is read
+  whole, however many nodes the piece has, since they are the group's:
+  122 Merks of mainnet's state and 969 of testnet's have pages of their
+  own, as many in either order. No Merk of more than 64 nodes on
+  mainnet's state has half a page of entries in shared pages; on
+  testnet's 5 to 7 have, 0.24 to 0.32 MB together, of which the one with
+  the most has 541 nodes, 409 of them with a value in a shared page. A
+  count of the driver gives these Merks, by the kind of the page that
+  holds each entry, and the end of section 9.3 names the Merks that the
+  rules leave so. The bulk builder gives a Merk with half a page of
+  values pages of its own whatever its nodes come to (M14).
+- **A Merk's own pages are 73 to 77% full, and in key order 73 to 74%.**
+  In key order each new value goes into its Merk's last page, and a
+  page that holds too much shares with the pages around it or becomes
+  one more with them (M48). A rule for an append, under which a value
+  above every key of its Merk's last page begins a new page where the
+  last is full and leaves that one as it is, is open. It changes a
+  rule that every layout here was measured with, and no run here has
+  it.
+
+The random order of the table is one draw. The same run under eight
+seeds on mainnet's state and under four on testnet's, the table's
+among them, each walked and held to the forest as above:
+
+| | mainnet, eight seeds | testnet, four seeds |
+| --- | --- | --- |
+| MB of pages at the end | 101.5, 101.6, 101.8, 102.0, 102.6, 102.7, 103.4, 107.7 | 725.0, 726.4, 726.9, 727.5 |
+| bytes written a step, the mean of the run | 11,221 to 19,859 | 14,172 to 22,346 |
+| spine pages; their fill | 19,772 to 20,239 and once 21,166; 86.7 to 88.7% and once 82.9% | 65,277 to 65,975; 87.5 to 88.5% |
+| value pages of Merks' own; shared value pages | 3,995 to 4,256; 283 to 292 | 48,796 to 49,151; 5,043 to 5,538 |
+| Merks of more than 64 nodes with half a page or more of entries in shared pages | none | 5 to 8, with 0.17 to 0.26 MB |
+
+The eight stores of mainnet's state have 4,284 to 4,545 value pages and
+19,772 to 21,166 spine pages, the four of testnet's 53,839 to 54,689 and
+65,277 to 65,975. The seed with 107.7 MB ends with 1,602 of its 21,166
+spine pages under half full, where the other seven end with 228 to 362.
+That count rises and falls within a run: the same seed has 1,217 such
+pages at three tenths of its run and 88 a tenth later, and the seed of
+the table above has 1,400 at nine tenths and 228 at its end. A pass of
+the relayout goes on by one page a step (section 9.6), and a page that
+the groups left under half full stays so until the pass takes its
+records. The same seed wrote the fewest images of the eight, 534,847
+where the others wrote 682,136 to 946,596.
 
 ### A store that ages through the maker
 
@@ -1116,6 +1178,13 @@ but the length that an entry states (M76).
 - **A way grows by 0.03 of a page on the one-property state and by 0.22
   on the two-property state** over two million steps, with the relayout
   at one page a step.
+
+The rule for a Merk that is read whole (M83) changes no count of these
+two runs: with it each prints the counts that it prints without it,
+line by line. Twenty thousand steps more on each of the two aged
+stores make the same images with it as without it, 188,879 and
+195,897, and the process runs 0.06% and 0.03% fewer instructions with
+it. The rows of the next two sections were taken without it.
 
 ### The maker's share of a step beside RocksDB's
 
@@ -1358,6 +1427,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M80 | `Layout::{below, used, sum}`, `make/fast.rs` | `the_lowest_page_of_a_set_is_the_one_an_ordered_set_gives`, `numbers_in_a_row_have_places_of_their_own_in_a_table`; every test of the maker of one group, in a build that checks: a sum that is kept is held to the sum |
 | M81 | `make/spare.rs` | `a_box_that_was_given_back_holds_the_next_image_and_nothing_of_the_one_before` |
 | M82 | `Layout::{seek, beside, deeper}` (`make/outside.rs`), `Layout::fchild` (`make/rows.rs`), `check::DEEPEST`, `MakeError::{TooDeep, FlatLevel}` | `links_in_a_round_below_a_record_whose_value_asks_its_neighbours_end_the_layout_by_name`, `links_in_a_round_above_a_value_that_goes_to_another_page_end_the_layout_by_name`, `a_way_by_key_passes_as_many_records_as_the_walk_allows_and_no_more` and `a_flat_page_that_is_not_one_level_under_its_branch_ends_the_layout_by_name`, in a build that checks and in a release build: the first two lay a group out over pages with a round of two records and of three and then over the pages as a builder made them, the third over a Merk with a way of 257 records and one of 258, with no round, and the fourth over a tree with a branch where a leaf has to lie, over one with a round of two pages, and over the tree as a builder makes it; `links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused` holds the walk to the same count |
+| M83 | `Layout::{whole, enter_whole, together, own_pages}` (`make/outside.rs`) | `a_merk_that_a_group_makes_with_more_nodes_than_are_read_whole_gets_pages_of_its_own`, `half_a_page_of_values_is_where_a_merk_that_a_group_makes_gets_pages_of_its_own`, `a_merk_with_a_node_that_gets_more_than_are_read_whole_in_one_group_is_laid_whole`, `a_merk_is_read_whole_while_at_most_64_of_its_nodes_were_there_before_the_group`, `a_merk_that_is_laid_whole_with_less_than_half_a_page_keeps_its_values_in_one_shared_page`, `a_merk_with_pages_of_its_own_that_gets_many_nodes_in_one_group_keeps_them_in_its_pages`, `a_merk_of_more_nodes_than_are_read_whole_that_was_there_gets_no_page_of_its_own`; `a_forest_that_groups_change_reads_back_after_every_write_back` (the first group of a run makes Merks of more than 64 nodes: what the rule lays out reads back) |
 | The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
 | The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
 | The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
@@ -1540,3 +1610,26 @@ and
 | M76 | every entry whose value stays is made again | the second test of the length: a value page is made where the two bytes stay |
 | M76 | a page that is made for a length alone is not counted | the two tests of the length: their counts |
 | M76 | the entries are made again before the other changes of the value pages | the first test of the length: a page that is made for more than a length is counted |
+
+### The Merk that is read whole, taken out
+
+Each line is one change of the code of M83, made alone, with the seven
+tests of its row,
+`a_value_of_a_large_merk_between_values_in_their_records_goes_to_a_shared_page`,
+`a_merk_that_loses_every_node_is_not_said_to_have_its_values_in_pages_of_its_own`,
+`half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own`
+and
+`values_that_come_into_a_shared_page_end_what_was_said_of_pages_of_the_merks_own`
+run over it in a build that checks and in a release build. Every one
+makes a test fail, in both builds alike.
+
+| Rule | What was taken out | What fails |
+| --- | --- | --- |
+| M83 | a Merk is read whole only while it has at most 64 nodes | `a_merk_that_a_group_makes_with_more_nodes_than_are_read_whole_gets_pages_of_its_own`, `half_a_page_of_values_is_where_a_merk_that_a_group_makes_gets_pages_of_its_own`, `a_merk_with_a_node_that_gets_more_than_are_read_whole_in_one_group_is_laid_whole`, `a_merk_is_read_whole_while_at_most_64_of_its_nodes_were_there_before_the_group` |
+| M83 | a Merk with 65 records in the epoch below is still read whole | `a_merk_is_read_whole_while_at_most_64_of_its_nodes_were_there_before_the_group` |
+| M51, M83 | exactly half a page of entries goes into a shared page | `half_a_page_of_values_is_where_a_group_gives_a_merk_pages_of_its_own`, `half_a_page_of_values_is_where_a_merk_that_a_group_makes_gets_pages_of_its_own` |
+| M83 | what the Merk has in shared pages does not go with the values that are laid whole | `a_merk_with_a_node_that_gets_more_than_are_read_whole_in_one_group_is_laid_whole`, `a_merk_is_read_whole_while_at_most_64_of_its_nodes_were_there_before_the_group` |
+| M83 | a Merk that has pages of its own is laid whole again | `a_merk_with_pages_of_its_own_that_gets_many_nodes_in_one_group_keeps_them_in_its_pages`: the layout ends with `MakeError::Broken`, a page of a Merk's own that holds nothing and stays |
+| M55, M83 | of a Merk of more than 64 nodes that is read whole it is not asked anew whether every value lies in pages of its own | `a_merk_that_a_group_makes_with_more_nodes_than_are_read_whole_gets_pages_of_its_own`, `a_merk_with_a_node_that_gets_more_than_are_read_whole_in_one_group_is_laid_whole` |
+| M83 | several values that wait do not go into the one shared page that holds the Merk's values | `a_merk_that_is_laid_whole_with_less_than_half_a_page_keeps_its_values_in_one_shared_page` |
+| M83 | of several values that go into a shared page together only the first is named to its record | the same test: the layout ends with `MakeError::Broken`, a value that got no page |
