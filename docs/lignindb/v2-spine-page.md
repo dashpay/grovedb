@@ -384,6 +384,12 @@ number.
 - **R11. The whole check** (R4) holds a page to S1 to S13, P5 and L1 to L4.
   A page that passes it comes out of a builder that is given its nodes as
   the same bytes.
+- **R12. The places that a record names are read in one pass:** of its two
+  children, and behind them of the root of each Merk that its node hosts
+  (`SpineRecord::places`). Of the record's other fields only the lengths
+  are read that say where these lie. A link in the form for another page
+  that names the record's own page is refused (`OwnPage`), and so is a
+  record that names its own slot (`NoRecord`).
 
 The faults by rule:
 
@@ -421,6 +427,25 @@ A page is written whole by a builder.
 - **W4. A page is finished for the place it will lie at** (P3). A page with
   no record is refused, and so is one in which a link or a root names a slot
   of the page that was given no record (S4).
+- **W5. The records of another image of the same page are taken by their
+  bytes.** A record names a record of its own page by the slot alone (2.3),
+  so its bytes are the same record in every image of the page in which the
+  records that it names keep their slots. A builder takes the records that
+  such an image holds between two slots, into the same slots, in one piece
+  (`SpineBuilder::push_records`). Whoever gives them says that each slot of
+  the page that one of them names holds a record in this image too. The
+  builder reads nothing of a record that it takes so, and W4 is not held to
+  the slots that such a record names; a build that checks reads those slots
+  and holds W4 to them.
+- **W6. A record is taken by its bytes with other places and other hashes**
+  (`SpineBuilder::push_patched`): the places of the records that it names,
+  the hashes of its links and the hash of its value. What is written is
+  what the builder writes for the node that the record reads as, with those
+  in their stead: a place in the page takes one byte and one in another
+  page five. A record whose lengths lead past its end, that names no page
+  or no slot, that names its own page in the form for another, or whose
+  hosting has no form is refused. Its other bytes go as they are and are
+  not held to their form.
 
 ## 7. Sizes
 
@@ -455,6 +480,8 @@ children.
 | R9, S13 | `SpineRecord::{merk_record_len, merk_record_len_by_arithmetic, lengths}` | the same, `the_length_of_merks_record_holds_at_each_border_of_a_varint` and `the_length_of_merks_record_is_stored_by_the_builder_and_held_by_the_reader` |
 | R10 | `SpinePage::{find, find_with}` | `a_key_is_found_by_the_links_that_stay_in_the_page`, `a_search_agrees_with_the_keys_in_order` |
 | R11, R1 | `SpinePage::check` | `no_bytes_make_a_reader_panic_and_what_passes_the_check_has_one_form`, `random_bytes_are_no_page_and_random_records_never_panic`; the fuzz target `v2_spine` |
+| R12 | `SpineRecord::places` | `a_record_goes_into_an_image_by_its_bytes_with_other_places_and_hashes`, `a_wrong_record_under_a_right_checksum_is_refused_or_goes_byte_for_byte`; the fuzz target `v2_spine` |
+| W5, W6 | `SpineBuilder::{push_records, push_patched}`, `Patch`, `SpineRecord::bytes` | `the_records_of_a_page_go_into_another_image_of_it_in_runs_by_their_bytes`, `a_record_goes_into_an_image_by_its_bytes_with_other_places_and_hashes`, `a_wrong_record_under_a_right_checksum_is_refused_or_goes_byte_for_byte`; the fuzz target `v2_spine`: a page that passes the whole check comes out of a builder that is given its records by their bytes, in one run or each with the places it names, as the same bytes |
 | W1 to W4 | `SpineBuilder` | `a_page_gives_back_every_node_it_was_given`, `what_was_read_writes_back_to_the_same_bytes`, `a_full_page_says_so_and_stays_as_it_was`, `a_record_always_fits_an_empty_page` |
 | P3, P4 | `SpinePage::{open, from_opened}` | `a_page_is_refused_at_another_place_under_another_number_or_as_another_kind`, `an_image_that_was_opened_is_taken_again_without_its_checksum` |
 | The golden file `spine_page`, which is the example of section 3 | `SpineBuilder` | `lignin-format/tests/v2_golden_files.rs`: `the_writers_write_the_golden_files`, `the_spine_page_reads_to_its_contents`, `the_examples_of_the_documents_are_the_golden_pages` |

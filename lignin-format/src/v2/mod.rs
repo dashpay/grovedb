@@ -41,8 +41,8 @@ pub use rows::{
     Unhosted,
 };
 pub use spine::{
-    Found, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, MerkLen, Node, SpineBuilder,
-    SpinePage, SpineRecord, Value, ValueKind,
+    Found, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, MerkLen, Node, Patch,
+    SpineBuilder, SpinePage, SpineRecord, Value, ValueKind,
 };
 pub use table::{
     table_directory_page, table_page, TableDirectoryPage, TablePage, TablePosition, TABLE_ENTRIES,

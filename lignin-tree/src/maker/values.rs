@@ -53,28 +53,20 @@ pub(super) struct Entry {
     pub body: Body,
 }
 
-impl Entry {
-    /// The bytes the entry takes in a page, with its field in the
-    /// directory.
-    pub fn len(&self) -> usize {
-        let body = match &self.body {
+impl Body {
+    /// The bytes that an entry with this body and a key of `key` bytes
+    /// takes in a page, with its field in the directory.
+    pub(super) fn len_in_page(&self, key: usize) -> usize {
+        let body = match self {
             Body::Whole(value) => value.len(),
             Body::Long { list, tail, .. } => LONG_HEAD + list.len() + tail.len(),
         };
-        DIRECTORY_ENTRY + ENTRY_HEAD + self.key.len() + body
+        DIRECTORY_ENTRY + ENTRY_HEAD + key + body
     }
 
-    /// The memory the entry takes while it waits for its page.
-    pub fn memory(&self) -> usize {
-        let body = match &self.body {
-            Body::Whole(value) => allocated(value.len()),
-            Body::Long { list, tail, .. } => allocated(list.len()) + allocated(tail.len()),
-        };
-        std::mem::size_of::<Self>() + allocated(self.key.len()) + body
-    }
-
-    pub(super) fn view(&self) -> Result<ValueEntry<'_>, MakeError> {
-        let value = match &self.body {
+    /// The body as an entry of a page has it.
+    pub(super) fn value(&self) -> Result<EntryValue<'_>, MakeError> {
+        Ok(match self {
             Body::Whole(value) => EntryValue::Whole(value),
             Body::Long {
                 len,
@@ -87,12 +79,42 @@ impl Entry {
                 list: PageList::new(list).ok_or(MakeError::Broken("a list of no whole numbers"))?,
                 tail,
             },
+        })
+    }
+}
+
+/// The bytes that an entry which a page holds takes there, with its
+/// field in the directory.
+pub(super) fn len_in_page(entry: &ValueEntry<'_>) -> usize {
+    let body = match &entry.value {
+        EntryValue::Whole(value) => value.len(),
+        EntryValue::Long { list, tail, .. } => LONG_HEAD + list.as_bytes().len() + tail.len(),
+    };
+    DIRECTORY_ENTRY + ENTRY_HEAD + entry.key.len() + body
+}
+
+impl Entry {
+    /// The bytes the entry takes in a page, with its field in the
+    /// directory.
+    pub fn len(&self) -> usize {
+        self.body.len_in_page(self.key.len())
+    }
+
+    /// The memory the entry takes while it waits for its page.
+    pub fn memory(&self) -> usize {
+        let body = match &self.body {
+            Body::Whole(value) => allocated(value.len()),
+            Body::Long { list, tail, .. } => allocated(list.len()) + allocated(tail.len()),
         };
+        std::mem::size_of::<Self>() + allocated(self.key.len()) + body
+    }
+
+    pub(super) fn view(&self) -> Result<ValueEntry<'_>, MakeError> {
         Ok(ValueEntry {
             identity: self.identity,
             merk_len: self.merk_len,
             key: &self.key,
-            value,
+            value: self.body.value()?,
         })
     }
 }

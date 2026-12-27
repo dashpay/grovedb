@@ -1060,6 +1060,92 @@ impl<'a> SpineRecord<'a> {
         }))
     }
 
+    /// The record's bytes, as they lie in its page.
+    ///
+    /// A record names a record of its own page by the slot alone. So the
+    /// bytes are the record in another image of the same page for as long
+    /// as every record of the page that this one names has there the slot
+    /// it has here ([`SpineBuilder::push_records`]).
+    #[inline]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.body
+    }
+
+    /// The slots of the record's page that it names: those of its
+    /// children and of the roots it hosts that lie in the page.
+    fn places_here(&self) -> Result<impl Iterator<Item = Slot> + 'a, Error> {
+        let own = self.own;
+        let children = [self.left_child()?, self.right_child()?];
+        let roots = match self.hosting()? {
+            Hosting::Merks(merks) => Some(merks),
+            _ => None,
+        };
+        let roots = (roots.into_iter())
+            .flat_map(|merks| (0..merks.len()).filter_map(move |at| merks.get(at)))
+            .filter_map(|merk| merk.root);
+        Ok((children.into_iter().flatten())
+            .chain(roots)
+            .filter(move |place| place.page() == own)
+            .map(NodePlace::slot))
+    }
+
+    /// The place of each record that this one names: of the left child,
+    /// of the right child, and behind them of the root of each Merk that
+    /// the record hosts, by the Merk's position; `None` where the record
+    /// names none. They are what [`Patch::places`] gives anew.
+    ///
+    /// The record is passed once, and of its other fields only the
+    /// lengths are read that say where these lie. A link or a root in the
+    /// form for another page that names the record's own page is refused
+    /// ([`Fault::OwnPage`]), and so is a record that names its own slot
+    /// ([`Fault::NoRecord`]): whoever follows the places of records that
+    /// were read so is not led back to the record it stands at.
+    pub fn places(&self) -> Result<[Option<NodePlace>; 2 + MAX_HOSTED], Error> {
+        (|| {
+            let mut places = [None; 2 + MAX_HOSTED];
+            let shape = self.shape()?;
+            places[0] = self.place(shape.links_at, shape.forms[0])?;
+            let right = self.link_end(&shape, shape.links_at, shape.forms[0])?;
+            places[1] = self.place(right, shape.forms[1])?;
+            for (place, form) in places.iter().zip(shape.forms) {
+                if form == LINK_AWAY && place.is_some_and(|place| place.page() == self.own) {
+                    return Err(Fault::OwnPage);
+                }
+            }
+            let here = NodePlace::new(self.own, self.slot);
+            if self.flags() & HOSTING == 0 {
+                return match places.contains(&Some(here)) {
+                    true => Err(Fault::NoRecord),
+                    false => Ok(places),
+                };
+            }
+            // Behind the links: the feature where it is written out, the
+            // value hash where it is kept, and then what hangs under the
+            // node.
+            let mut at = self.link_end(&shape, right, shape.forms[1])?;
+            if self.explicit() {
+                let &len = self.body.get(at).ok_or(Fault::Cut)?;
+                at += 1 + usize::from(len);
+            }
+            if self.flags() & NO_VALUE_HASH == 0 {
+                at += 32;
+            }
+            let (&first, bytes) = (self.body.get(at..))
+                .and_then(|hosting| hosting.split_first())
+                .ok_or(Fault::Cut)?;
+            if first != HANGS {
+                read_hosted(first, bytes, self.own, |position, merk| {
+                    places[2 + position] = merk.root;
+                })?;
+            }
+            match places.contains(&Some(here)) {
+                true => Err(Fault::NoRecord),
+                false => Ok(places),
+            }
+        })()
+        .map_err(|fault| self.fail(fault))
+    }
+
     /// The node's identity.
     #[inline]
     pub fn identity(&self) -> Result<Identity, Error> {
@@ -1447,6 +1533,12 @@ impl Slots {
         self.0[slot.index() / 64] |= 1 << (slot.index() % 64);
     }
 
+    fn insert_all(&mut self, other: &Self) {
+        for (mine, theirs) in self.0.iter_mut().zip(other.0) {
+            *mine |= theirs;
+        }
+    }
+
     fn is_within(&self, other: &Self) -> bool {
         (self.0.iter().zip(other.0)).all(|(mine, theirs)| mine & !theirs == 0)
     }
@@ -1679,6 +1771,23 @@ impl<'a> SpinePage<'a> {
     }
 }
 
+/// What a record that goes into an image by its bytes has anew
+/// ([`SpineBuilder::push_patched`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Patch<'a> {
+    /// The place that each record has now which the record names: the
+    /// left child, the right child, and behind them the root of each
+    /// Merk that the record hosts, by the Merk's position. `None` where
+    /// the record names none.
+    pub places: [Option<NodePlace>; 2 + MAX_HOSTED],
+    /// The left child's hash, where it is another.
+    pub left_hash: Option<&'a Hash>,
+    /// The right child's hash, where it is another.
+    pub right_hash: Option<&'a Hash>,
+    /// The hash of the value, where it is another.
+    pub value_hash: Option<&'a Hash>,
+}
+
 /// Lays records out in one spine page and says when the page is full.
 ///
 /// Records are given in the order of their slots. Where a record goes is
@@ -1763,6 +1872,277 @@ impl SpineBuilder {
         self.used.insert(slot);
         for target in node.places_here(self.number) {
             self.named.insert(target);
+        }
+        Ok(())
+    }
+
+    /// Puts the records that `page`, another image of this page, holds
+    /// in the slots from `first` to `last` into the same slots, by their
+    /// bytes ([`SpineRecord::bytes`]). Both slots hold a record there, and
+    /// a slot between them that holds none stays free.
+    ///
+    /// The records are not taken apart and not held to their form: they
+    /// are the records that were read. Whoever puts them says that every
+    /// record of the page that one of them names by a slot has that slot
+    /// in this image too. A debug build reads the slots that each names
+    /// and holds them as for a node that is put ([`Self::finish`]); a
+    /// release build does not look at the records. An image of a page
+    /// with another number is refused ([`Error::WrongNumber`]). The slots
+    /// and the room are held as in [`Self::push`], and the builder is as
+    /// it was after a refusal.
+    pub fn push_records(
+        &mut self,
+        page: &SpinePage<'_>,
+        first: Slot,
+        last: Slot,
+    ) -> Result<(), Error> {
+        let fail = |slot: Slot, fault| Error::Record {
+            at: slot.encode(),
+            fault,
+        };
+        if page.number != self.number {
+            return Err(Error::WrongNumber {
+                found: page.number.get(),
+                expected: self.number.get(),
+            });
+        }
+        if first > last || self.room_at(first).is_none() {
+            return Err(fail(first, Fault::Order));
+        }
+        let room = self.room_at(last).ok_or(fail(last, Fault::Order))?;
+        // The records lie one behind another, from where the first ends
+        // down to where the last begins.
+        let top = page.body(first)?.ok_or(fail(first, Fault::NoRecord))?;
+        page.body(last)?.ok_or(fail(last, Fault::NoRecord))?;
+        let high = page.offset(first.index()) + top.len();
+        let low = page.offset(last.index());
+        let slots = || (first.index()..=last.index()).filter_map(Slot::new);
+        let mut above = high;
+        for slot in slots() {
+            let offset = page.offset(slot.index());
+            if offset == 0 {
+                continue;
+            }
+            if offset >= above || offset < low {
+                return Err(fail(slot, Fault::Offset));
+            }
+            above = offset;
+        }
+        let len = high - low;
+        if len > room {
+            return Err(Error::PageFull);
+        }
+        let mut named = Slots::default();
+        if cfg!(debug_assertions) {
+            for slot in slots() {
+                let Some(record) = page.record(slot)? else {
+                    continue;
+                };
+                for target in record.places_here()? {
+                    if target == slot {
+                        return Err(fail(slot, Fault::NoRecord));
+                    }
+                    named.insert(target);
+                }
+            }
+        }
+        let start = self.low - len;
+        self.image[start..self.low].copy_from_slice(&page.image[low..high]);
+        for slot in slots() {
+            let offset = page.offset(slot.index());
+            if offset == 0 {
+                continue;
+            }
+            let entry = HEADER + SLOT_ENTRY * slot.index();
+            let now = (offset - low + start) as u16;
+            self.image[entry..entry + SLOT_ENTRY].copy_from_slice(&now.to_le_bytes());
+            self.used.insert(slot);
+        }
+        self.low = start;
+        self.slots = last.index() + 1;
+        self.named.insert_all(&named);
+        Ok(())
+    }
+
+    /// Puts into `slot` the record `record`, of an image of this page or
+    /// of another, by its bytes, with the places and the hashes of
+    /// `patch` in the stead of its own.
+    ///
+    /// What is written is the record that [`Self::push`] writes for the
+    /// node that `record` reads as with those places and hashes. A place
+    /// in this page takes one byte and one in another page five, so the
+    /// record may be longer or shorter than it was. The patch gives a
+    /// place for each record that `record` names and for no other
+    /// ([`Fault::LinkForm`] for a child, [`Fault::Hosting`] for a root),
+    /// and a hash only for a link that the record has and for a value
+    /// hash that it keeps ([`Fault::LinkForm`], [`Fault::ValueHash`]).
+    ///
+    /// Of the record it reads where its fields lie, the places that it
+    /// names, and the Merks that it hosts: a record whose lengths lead
+    /// past its end, that names no page or no slot, that names its own
+    /// page in the form for another, or whose hosting has no form is
+    /// refused by the fault's name. Its other bytes go as they are and
+    /// are not held to their form: with the places it had and no hash, a
+    /// record that is not refused is written byte for byte as it was. The
+    /// slot and the room are held as in [`Self::push`], and the builder
+    /// is as it was after a refusal.
+    pub fn push_patched(
+        &mut self,
+        slot: Slot,
+        record: &SpineRecord<'_>,
+        patch: &Patch<'_>,
+    ) -> Result<(), Error> {
+        let fail = |fault| Error::Record {
+            at: slot.encode(),
+            fault,
+        };
+        let room = self.room_at(slot).ok_or(fail(Fault::Order))?;
+        let (own, body, flags) = (self.number, record.body, record.flags());
+        let here = NodePlace::new(own, slot);
+        if patch.places.iter().flatten().any(|&place| place == here) {
+            return Err(fail(Fault::NoRecord));
+        }
+        // Where the parts of the record lie: each begins where the one
+        // before it ends.
+        let shape = record.shape().map_err(fail)?;
+        let links_at = shape.links_at;
+        let right_at = (record.link_end(&shape, links_at, shape.forms[0])).map_err(fail)?;
+        let feature_at = (record.link_end(&shape, right_at, shape.forms[1])).map_err(fail)?;
+        let value_hash_at = record.value_hash_at(&shape).map_err(fail)?;
+        let hosting_at = record.hosting_at(&shape).map_err(fail)?;
+        let value_at = record.value_at(&shape).map_err(fail)?;
+        if value_at > body.len() {
+            return Err(fail(Fault::Cut));
+        }
+        // The forms of the links as they are now, and how long the record
+        // is with them. A link that the record has names a place, and one
+        // in the form for another page names another page: what a record
+        // says in another form than its one is not written on.
+        let mut forms = [LINK_NONE; 2];
+        let mut len = body.len();
+        for (side, now) in forms.iter_mut().enumerate() {
+            let was_at = [links_at, right_at][side];
+            *now = match (shape.forms[side], patch.places[side]) {
+                (LINK_NONE, None) => LINK_NONE,
+                (LINK_NONE, Some(_)) | (_, None) => return Err(fail(Fault::LinkForm)),
+                (form, Some(place)) => {
+                    let was = record.place(was_at, form).map_err(fail)?;
+                    if form == LINK_AWAY && was.is_some_and(|was| was.page() == record.own) {
+                        return Err(fail(Fault::OwnPage));
+                    }
+                    let now = if place.page() == own {
+                        LINK_HERE
+                    } else {
+                        LINK_AWAY
+                    };
+                    len = len + place_bytes(now) - place_bytes(form);
+                    now
+                }
+            };
+        }
+        let hashes = [patch.left_hash, patch.right_hash];
+        if (0..2).any(|side| hashes[side].is_some() && forms[side] == LINK_NONE) {
+            return Err(fail(Fault::LinkForm));
+        }
+        if patch.value_hash.is_some() && flags & NO_VALUE_HASH != 0 {
+            return Err(fail(Fault::ValueHash));
+        }
+        // The Merks that it hosts, each with its root where the root is
+        // now.
+        let mut merks = [HostedMerk {
+            tree_type: 0,
+            generation: Generation::MIN,
+            root: None,
+            unlinked: false,
+            own_value_pages: false,
+        }; MAX_HOSTED];
+        let mut hosted = 0;
+        if flags & HOSTING != 0 {
+            let (first, bytes) = record.hosting_bytes(&shape).map_err(fail)?;
+            if first != HANGS {
+                read_hosted(first, bytes, record.own, |position, merk| {
+                    merks[position] = merk;
+                })
+                .map_err(fail)?;
+                hosted = usize::from(first & HOSTED_COUNT);
+            }
+        }
+        for (position, &place) in patch.places[2..].iter().enumerate() {
+            let old = match position < hosted {
+                true => merks[position].root,
+                false => None,
+            };
+            match (old, place) {
+                (None, None) => {}
+                (Some(old), Some(place)) => {
+                    len = len + place_len(place, own) - place_len(old, record.own);
+                    merks[position].root = Some(place);
+                }
+                _ => return Err(fail(Fault::Hosting)),
+            }
+        }
+        if len > room {
+            return Err(Error::PageFull);
+        }
+        let start = self.low - len;
+        let out = &mut self.image[start..self.low];
+        // Its head and its key, with the forms of the links where they
+        // stand: in the first byte, or behind the key where the heights
+        // are written out.
+        out[..links_at].copy_from_slice(&body[..links_at]);
+        let both = forms[0] | (forms[1] << RIGHT_SHIFT);
+        match shape.heights_len {
+            1 => out[0] = (flags & !(LINK_BITS | (LINK_BITS << RIGHT_SHIFT))) | both,
+            _ => out[links_at - 1] = both,
+        }
+        // Each link: its place as it is now, and behind it the bytes it
+        // had, with its hash where that is another.
+        let mut at = links_at;
+        let links = [(links_at, right_at), (right_at, feature_at)];
+        for (side, (from, to)) in links.into_iter().enumerate() {
+            let Some(place) = patch.places[side] else {
+                continue;
+            };
+            at += put_place(place, own, &mut out[at..]);
+            let rest = &body[from + place_bytes(shape.forms[side])..to];
+            out[at..at + rest.len()].copy_from_slice(rest);
+            if let Some(hash) = hashes[side] {
+                let hash_at = at + shape.heights_len + 1;
+                out[hash_at..hash_at + 32].copy_from_slice(hash);
+            }
+            at += rest.len();
+        }
+        // The feature and the value hash.
+        let between = &body[feature_at..hosting_at];
+        out[at..at + between.len()].copy_from_slice(between);
+        if let Some(hash) = patch.value_hash {
+            let hash_at = at + (value_hash_at - feature_at);
+            out[hash_at..hash_at + 32].copy_from_slice(hash);
+        }
+        at += between.len();
+        // What hangs under it, and the value.
+        if flags & HOSTING != 0 {
+            at += match HostedMerks::new(&merks[..hosted]) {
+                Some(merks) => Hosting::Merks(merks).write(own, &mut out[at..]),
+                None => Hosting::Under.write(own, &mut out[at..]),
+            };
+        }
+        let value = &body[value_at..];
+        if out.len() - at != value.len() {
+            // The lengths above do not meet: nothing of the record stays.
+            out.fill(0);
+            return Err(fail(Fault::Cut));
+        }
+        out[at..].copy_from_slice(value);
+        let entry = HEADER + SLOT_ENTRY * slot.index();
+        self.image[entry..entry + SLOT_ENTRY].copy_from_slice(&(start as u16).to_le_bytes());
+        self.low = start;
+        self.slots = slot.index() + 1;
+        self.used.insert(slot);
+        for place in patch.places.iter().flatten() {
+            if place.page() == own {
+                self.named.insert(place.slot());
+            }
         }
         Ok(())
     }

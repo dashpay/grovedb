@@ -11,11 +11,11 @@ use std::fmt::Write as _;
 
 use lignin_format::{
     v2::{
-        kind_at, long_index_page, long_page, table_directory_page, table_page, Epoch, Error,
-        FlatBranch, FlatLeaf, FreeMapPage, Generation, Identity, Image, LongIndexPage, LongPage,
-        LongShape, NodePlace, PageKind, PageList, PageNumber, Place, Slot, SpineBuilder, SpinePage,
-        SpineRecord, TableDirectoryPage, TablePage, TablePosition, ValueBuilder, ValuePage,
-        PAGE_SIZE, TABLE_ENTRIES,
+        kind_at, long_index_page, long_page, table_directory_page, table_page, Epoch, Error, Fault,
+        FlatBranch, FlatLeaf, FreeMapPage, Generation, Hosting, Identity, Image, LongIndexPage,
+        LongPage, LongShape, NodePlace, PageKind, PageList, PageNumber, Patch, Place, Slot,
+        SpineBuilder, SpinePage, SpineRecord, TableDirectoryPage, TablePage, TablePosition,
+        ValueBuilder, ValuePage, PAGE_SIZE, TABLE_ENTRIES,
     },
     Checksum,
 };
@@ -158,6 +158,7 @@ fn touch_record(record: &SpineRecord<'_>) {
     let (lengths, len) = (record.lengths(), record.merk_record_len_by_arithmetic());
     assert_eq!(lengths.map(|lengths| lengths.merk_record_len()), len);
     let stored = record.merk_record_len();
+    let places = record.places();
     assert!(!format!("{record:?}").is_empty());
     let Some(node) = ok(record.node()) else {
         for error in [identity.err(), key.err(), feature.err(), len.err()] {
@@ -175,6 +176,19 @@ fn touch_record(record: &SpineRecord<'_>) {
     assert_eq!(value_hash, Ok(node.value_hash));
     assert_eq!(hosting, Ok(node.hosting));
     assert_eq!(value, Ok(node.value));
+    // The places that the record names, read in one pass, are those of
+    // the whole, unless the record names its own slot.
+    if let Some(places) = ok(places) {
+        let mut named = [None; 6];
+        named[0] = node.left.map(|link| link.child);
+        named[1] = node.right.map(|link| link.child);
+        if let Hosting::Merks(merks) = node.hosting {
+            for (name, merk) in named[2..].iter_mut().zip(merks.iter()) {
+                *name = merk.root;
+            }
+        }
+        assert_eq!(places, named);
+    }
     let links: usize = [node.left, node.right]
         .iter()
         .flatten()
@@ -209,6 +223,56 @@ pub fn touch_spine(page: &SpinePage<'_>, input: &Page<'_>) {
         assert_eq!(found, page.find(slot, key));
         ok(found);
     }
+    // Each record by its bytes into a builder: copied, and patched with
+    // the places it names. Whatever the record is, the builder refuses
+    // it or holds its bytes as they were.
+    let held: Vec<Slot> = (0..Slot::PER_PAGE)
+        .filter_map(Slot::new)
+        .filter(|&slot| matches!(page.record(slot), Ok(Some(_))))
+        .collect();
+    // A builder that took one record holds its bytes and its slots, and
+    // is finished to the image, in which the record lies as it was, or
+    // refused for a slot that the record names and that holds none.
+    let same_bytes = |builder: SpineBuilder, slot: Slot, record: &SpineRecord<'_>| {
+        assert_eq!(
+            builder.used(),
+            record.bytes().len() + 2 * (slot.index() + 1)
+        );
+        match builder.finish(input.place) {
+            Ok(image) => {
+                let made = SpinePage::from_opened(&image).expect("a page that a builder finished");
+                let copy = made.record(slot).expect("its slot").expect("its record");
+                assert_eq!(copy.bytes(), record.bytes());
+            }
+            Err(error) => assert_eq!(error, Error::Page(Fault::NoRecord)),
+        }
+    };
+    for &slot in &held {
+        let record = page.record(slot).expect("it read").expect("a record");
+        let mut copied = SpineBuilder::new(page.number());
+        if ok(copied.push_records(page, slot, slot)).is_some() {
+            same_bytes(copied, slot, &record);
+        }
+        if let Some(places) = ok(record.places()) {
+            let mut patched = SpineBuilder::new(page.number());
+            let patch = Patch {
+                places,
+                ..Patch::default()
+            };
+            if ok(patched.push_patched(slot, &record, &patch)).is_some() {
+                same_bytes(patched, slot, &record);
+            }
+        }
+    }
+    let ends = held.first().copied().zip(held.last().copied());
+    if let Some((first, last)) = ends {
+        let mut run = SpineBuilder::new(page.number());
+        if ok(run.push_records(page, first, last)).is_some() {
+            if let Err(error) = run.finish(input.place) {
+                assert_eq!(error, Error::Page(Fault::NoRecord));
+            }
+        }
+    }
     if ok(page.check()).is_none() {
         return;
     }
@@ -218,6 +282,23 @@ pub fn touch_spine(page: &SpinePage<'_>, input: &Page<'_>) {
         builder.push(slot, &node).expect("it fitted before");
     }
     assert_eq!(builder.finish(input.place), Ok(input.image));
+    // A page that passed the check gives the same image by the bytes of
+    // its records: in one run, and each record patched with the places it
+    // names.
+    let (first, last) = ends.expect("a page that passed the check holds a record");
+    let mut run = SpineBuilder::new(page.number());
+    (run.push_records(page, first, last)).expect("the records of a page that passed the check");
+    assert_eq!(run.finish(input.place), Ok(input.image));
+    let mut patched = SpineBuilder::new(page.number());
+    for &slot in &held {
+        let record = page.record(slot).expect("it read").expect("a record");
+        let patch = Patch {
+            places: record.places().expect("the check passed"),
+            ..Patch::default()
+        };
+        (patched.push_patched(slot, &record, &patch)).expect("it fitted before");
+    }
+    assert_eq!(patched.finish(input.place), Ok(input.image));
 }
 
 /// Reads all of a value page that opened: every entry, a search by an
