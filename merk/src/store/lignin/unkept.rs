@@ -1095,7 +1095,10 @@ impl Access for LigninUnkept<'_> {
         if self.read_only {
             return Err(read_only("the naming of a Merk in its host"));
         }
-        Ok(())
+        // The writer states a Merk with the put of its host's node. A
+        // naming with no such put would answer for a record that was
+        // not written.
+        Err(Self::does_not_take("the naming of a Merk in its host"))
     }
 
     fn set_pending(&self, subtree: &Prefix, key: &[u8], pending: bool) -> Result<(), Error> {

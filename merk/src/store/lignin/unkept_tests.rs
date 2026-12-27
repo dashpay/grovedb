@@ -350,6 +350,27 @@ fn six_batches_through_the_writer_leave_what_the_engine_s_transaction_leaves() {
     assert!(matches!(ended, Ok(Committed::Published(_))), "{ended:?}");
 }
 
+/// The naming of a Merk in its host, which a restore asks for where it
+/// hands a Merk over under an element, is refused by name. The writer
+/// states a Merk with the put of its host's node, and a naming with no
+/// such put would answer for a record that was not written.
+#[test]
+fn the_naming_of_a_merk_in_its_host_is_refused_by_name() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let _ = grown(&lignin);
+    let session = path.keep_nothing().expect("a session over the pages");
+    let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+    let unkept = LigninUnkept::new(base, session.begin());
+    let handle = LigninNodeStore::immediate(&unkept, ROOT);
+    let refused = handle.name_hosted(&be(2), &[[7; 32]], &[]);
+    let refused = refused.expect_err("the naming is not taken").to_string();
+    assert!(
+        refused.contains("does not take the naming of a Merk in its host"),
+        "{refused}"
+    );
+}
+
 /// An access that overrides none of the methods that have a default
 /// tells a handle no stamp and no places of children. A batch that states
 /// every value is applied by key, to the Merk and at the cost that the
