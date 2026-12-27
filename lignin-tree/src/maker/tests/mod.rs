@@ -3,6 +3,7 @@
 mod bulk;
 mod check;
 mod flat;
+mod forest;
 mod make;
 mod model;
 mod values;

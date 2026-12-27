@@ -22,6 +22,7 @@ mod bulk;
 pub mod check;
 mod error;
 mod flat;
+pub mod forest;
 pub mod group;
 mod held;
 mod make;
