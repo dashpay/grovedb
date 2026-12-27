@@ -235,8 +235,9 @@ to.
   kind than what names it says; a node with two records; keys that do not
   ascend from a record's left to its right; a link that states another
   length of its child's key than the child's key has; links that lead deeper
-  than any Merk is; a value page that has no entry of the record's node, or
-  one with another key or of another length; an entry that states another
+  than any Merk is, through more than 257 records from a root; a value
+  page that has no entry of the record's node, or one with another key
+  or of another length; an entry that states another
   length of Merk's record than the record of its node states (the value
   page's V12): another length, `FF FF` where the record states a length, or
   a length where the record states `FF FF`; a node with entries in two
@@ -727,10 +728,10 @@ only where it must.
     for the slot it writes. A copy looks at nothing of a record, in a
     release build, and takes its bytes.
 
-  What no build of the maker finds, now as before: records that are each
-  in their form and whose links lead in a round through records that the
-  group does not state. The walk refuses such a store (M31); a layout
-  that follows those links to the place of a value does not end.
+  Records that are each in their form and whose links lead in a round
+  through records that the group does not state come from no builder
+  either. The walk refuses such a store (M31), and a layout that follows
+  such links ends with an error (M82).
 - **M80. What a layout works out twice it keeps, and no page depends on
   it.** The record in memory that a name of a record stands for is
   looked up once, since the record of a place and that of a new node
@@ -747,6 +748,157 @@ only where it must.
   end. A thread keeps up to 4,096 such boxes, 16 MiB, for its next
   layout, so that this memory does not go back to the system and come
   from it again each time. A box is written over whole when it is taken.
+- **M82. A way that a layout follows by key through what it read ends,
+  and one that leads in a round ends in an error by its name.** A layout
+  follows the links of records by key from the root of a Merk in two
+  walks: to the record of a value that went to another value page (M52),
+  and to the nearest record on one side of a key, for the place of a
+  value of a Merk that is not read whole (M46) and for the page before a
+  value page where the hint does not lead back (M49). Each counts the
+  records that it passes and passes no more than 257, the bound that
+  the walk has for a way from a root (M31, `check::DEEPEST`). The bound
+  comes from the heights: a link states the heights of the two sides of
+  its child in one byte each, so a child has 256 levels at most, and the
+  Merk from its root 257. A way that passes more records ends the
+  layout with `MakeError::TooDeep`, which names the generation of the
+  Merk. The way of a row down the flat tree (M56) is held to the
+  levels: a page that a branch names by its number lies one level under
+  the branch, and a leaf under a branch of the first level, as the walk
+  holds it (M34). A page at another level ends the layout with
+  `MakeError::FlatLevel`, which names the page. A level is one byte and
+  every step down takes one off it, so no way down the flat tree passes
+  more than 255 branches or comes to a page twice.
+
+  The count is an addition and a comparison for each record on a way,
+  and the level a comparison for each page of the flat tree that is
+  read. A layout takes no number and no place and writes nothing before
+  `Layout::write` (M60), so one that ends with either error leaves the
+  store and the pass of the relayout as they were, and the next layout
+  of its thread makes what it would have made. A build that checks may
+  end a layout over such pages earlier, at one of its checks (M79).
+
+  Every other walk of a layout from a record or a page to one that it
+  names is counted by something else. A Merk is read whole up to 64
+  records and is a larger one beyond them (M46). The group is followed
+  from its roots through its entries, and an entry that is reached a
+  second time is refused (`GroupFault::ReachedTwice`). The records of a
+  subtree in a page are taken once each (M41). The relayout makes no
+  more pages than it is given (M69), each of no more records than a
+  page has slots. Where the nearest record beside a key is asked again
+  from the key that was found (M46, M49), each ask is for a lower key
+  than the one before, or each for a higher one. The pages of a Merk's
+  own are followed from a page to its next for 2^24 steps, and the step
+  after them ends the layout with `MakeError::Broken`.
+
+### 9.9 The calls, for whoever gives the maker its groups
+
+This section says in one place what a caller of the maker of one group
+does: the calls in their order, what it gives, what it keeps from one
+group to the next, what it never does, and the errors it can meet. The
+rules behind each line are named. `lignin_testkit::maker::run` makes
+these calls against a store of pages and against a store in memory.
+
+**The calls, for each group in this order:**
+
+1. `lay_out(pages, flat_root, group)`, or `lay_out_relaying(pages,
+   flat_root, group, pass, count)` to go on with the relayout by `count`
+   pages (M65). It gives a `Layout`. It reads pages and takes no number
+   and no place (M38). Every refusal of a group and both errors of M82
+   come from this call.
+2. `Layout::write(places)` gives a `Written`. It takes a number for each
+   new page and a place for each image (M60) and makes the images. It
+   reads no page.
+3. `Written::name_top(pages)` gives the `Made`, which holds the
+   write-back (M61).
+4. The store carries out the write-back, `Made::back()`. The maker has no
+   part in that.
+5. `Pass::taken(&made)`, once the write-back is carried out: of every
+   write-back, also of one that `lay_out` made (M65).
+
+Each call takes what the call before it gave, by value: a `Layout`, a
+`Written` or a `Made` that a call ended with an error over is gone.
+
+**What the caller gives:**
+
+- The pages of one epoch as `lignin_store::v2::Pages`, the same to the
+  first call and to the third, and the root of that epoch's flat tree
+  (M37). It is the epoch that the group's changes were made over: every
+  place that the group states is the place of a record in it (G1, G2).
+- A group that keeps G1 to G8 (`maker::group`). Of these the maker sees
+  G4, G6 and G8 whole and the others where the pages that it reads show
+  them (M38). Five things it takes as they are given, and a group that
+  is wrong in one of them is laid out into pages that need not be a
+  store: that a node stated with no record in the epoch below has none
+  there; what is said of a node with no entry whose page is not read;
+  that the record which named a removed node has an entry, where that
+  record's page is not read; the generation of a removed node that was
+  the root of a Merk no record hosted; and that the row of a Merk that
+  ended is removed, and that a root stated with no node has none.
+- Of G5 to G8, what a caller has to make sure of itself:
+  - **G5.** An entry states the generation of the Merk it is reached in.
+    Where a removed node had its value outside its record, its Merk is
+    one that the group reaches or names as a root, also a Merk that has
+    no node left: it is then a root with no node (M39).
+  - **G6.** The flat rows that changed, in the order of their keys, each
+    once.
+  - **G7.** No row that names a root. The maker writes the row of every
+    root that the group names, with the place that the root's record has
+    after the group and with what M55 says of its Merk (M59). The root
+    says the key of its row and what the row holds beside the root. A
+    root with no node and no row is of a Merk that ended, and the group
+    removes the row that named it among the rows of G6.
+  - **G8.** The root Merk among the roots, once, in every group, also in
+    one that changed nothing of it.
+- **A Merk of one generation is named once in a group:** by one record
+  that hosts it, or as one root. Two records with an entry that host a
+  Merk of the same generation, or such a record and a root of the
+  group, are refused (`GroupFault::MerkTwice`): an entry that states
+  hashes alone hosts what its record in the epoch below hosts. A record
+  that no longer hosts a Merk is stated without it.
+- To `Layout::write`, the `Places` of the store's session whose
+  write-back this is to be.
+- To `lay_out_relaying`, the `Pass` and the count of pages. The layout
+  does not change the pass (M65).
+
+**What the caller keeps from a write-back that was carried out:**
+
+- The place of every node that the moved list of the write-back names
+  (M45): the next group states it (G1, G2). A node that the list does
+  not name has the place it had.
+- Of each root that the group named, what `Made::roots` gives in the
+  group's order (M62): the place of its record, and whether every value
+  of its Merk lies in value pages of the Merk's own. The next group
+  that names the root states both (`RootBy`).
+- The `Pass`, told of the write-back with `Pass::taken`. A pass that was
+  not told makes pages as good and moves records that need not move
+  (M72).
+
+**What the caller never does:**
+
+- It gives no group over other pages than those of the epoch that the
+  group's places are of, and no other pages to `name_top` than to the
+  layout.
+- It carries out no write-back of a layout once another write-back was
+  carried out over the same epoch: the layout is made anew over the new
+  epoch, with the places of that epoch.
+- It writes no row that names a root (G7), and gives no row twice (G6).
+- It gives no group again as it is that was refused by a rule's name:
+  the group is wrong, not the call.
+
+**The errors that a caller can meet, and what to do:**
+
+| Error | From | What it says | What the caller does |
+|---|---|---|---|
+| `MakeError::Group(fault)` | `lay_out` | The group breaks the rule that `fault` names (`GroupFault`, G1 to G8; `MerkTwice`). | Nothing was taken. The fault is in what made the group: the group is not given again as it is. |
+| `MakeError::TooManyHosted` | `lay_out` | An entry states the Merks that its node hosts and gives none, or more than four. | The same. |
+| `MakeError::Store(error)` | every call | The store answered a read of a page, or a call for a number or a place, with this error. | What the store's document says of that error (`v2-store.md`). After `lay_out` nothing was taken. After `Layout::write` the numbers and places that were taken are the session's, and the session ends without a write-back. |
+| `MakeError::Format(error)` | every call | A page that was read is not of the kind or the form that its use needs, or a record or a page cannot be built from what the group states: a value of 4 GiB or more, among them. | Where the group states it, the fault is in what made the group. Otherwise the pages are ones that no builder made: as the next line. |
+| `MakeError::TooDeep`, `MakeError::FlatLevel` | `lay_out` | A way by key passed more than 257 records, or a page of the flat tree is not one level under its branch (M82): the links lead in a round, or the pages are ones that no builder made. | Nothing was taken, and the next layout is not touched by it. The caller cannot mend it and gives the group no second time: the store is one that the walk refuses (section 8), and it is the walk that says where. |
+| `MakeError::Broken(what)` | every call | The maker's own account of what it holds is not what it has to be: a fault of its code, a group that is wrong in one of the five things above, or pages that no builder made. | No write-back is carried out. After `Layout::write` the session ends without one. |
+
+`MakeError::{Shape, NoSuchMerk, Unfinished, Stopped, KeyOrder, RowOrder}`
+are the bulk builder's. A caller of the maker of one group does not meet
+them.
 
 ## 10. Measured
 
@@ -925,6 +1077,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M79 | `SpineRecord::places`, `SpineBuilder::{push_records, push_patched}`; `check::Walk` | the format crate: `a_wrong_record_under_a_right_checksum_is_refused_or_goes_byte_for_byte`, in a debug and in a release build; its fuzz target `v2_spine`, which puts every record of every page that opens through the copy and the patch |
 | M80 | `Layout::{below, used, sum}`, `make/fast.rs` | `the_lowest_page_of_a_set_is_the_one_an_ordered_set_gives`, `numbers_in_a_row_have_places_of_their_own_in_a_table`; every test of the maker of one group, in a build that checks: a sum that is kept is held to the sum |
 | M81 | `make/spare.rs` | `a_box_that_was_given_back_holds_the_next_image_and_nothing_of_the_one_before` |
+| M82 | `Layout::{seek, beside, deeper}` (`make/outside.rs`), `Layout::fchild` (`make/rows.rs`), `check::DEEPEST`, `MakeError::{TooDeep, FlatLevel}` | `links_in_a_round_below_a_record_whose_value_asks_its_neighbours_end_the_layout_by_name`, `links_in_a_round_above_a_value_that_goes_to_another_page_end_the_layout_by_name`, `a_way_by_key_passes_as_many_records_as_the_walk_allows_and_no_more` and `a_flat_page_that_is_not_one_level_under_its_branch_ends_the_layout_by_name`, in a build that checks and in a release build: the first two lay a group out over pages with a round of two records and of three and then over the pages as a builder made them, the third over a Merk with a way of 257 records and one of 258, with no round, and the fourth over a tree with a branch where a leaf has to lie, over one with a round of two pages, and over the tree as a builder makes it; `links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused` holds the walk to the same count |
 | The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
 | The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
 | The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
@@ -1044,7 +1197,10 @@ Each line is one change of the code, made alone. Over a change of the
 format crate its tests of the spine page were run; over a change of the
 maker its tests, in a build that checks and in a release build; and
 over the change of the sets of pages their own tests alone, since with
-it a layout that looks at a page which lost a record does not end.
+it a layout that looks at a page which lost a record does not end; and
+over a change of M82 the four tests of its row and the walk's test of
+its count, in both builds. A test of M82 takes a layout that has not
+ended after a minute for one that does not end, and fails.
 Every one makes a test fail, and where the two builds differ the line
 says how. "The model test" is
 `a_forest_that_groups_change_reads_back_after_every_write_back`. "The
@@ -1078,6 +1234,10 @@ six: after a group the pages do not hold what the model holds.
 | M80 | the bytes of a page are not summed anew when a record left it | the eight, in both builds |
 | M80 | the lowest page of a set stays in it when it is taken | `the_lowest_page_of_a_set_is_the_one_an_ordered_set_gives` |
 | M81 | a box that a layout gave back is taken with what it held | 21 tests in both builds, `a_box_that_was_given_back_holds_the_next_image_and_nothing_of_the_one_before` among them |
+| M82 | the way to the record under a key is not held to the count | `links_in_a_round_above_a_value_that_goes_to_another_page_end_the_layout_by_name`, in both builds: the layout does not end, and the test says so after a minute |
+| M82 | the way to the nearest record beside a key is not held to the count | `links_in_a_round_below_a_record_whose_value_asks_its_neighbours_end_the_layout_by_name`, in both builds, in the same way; and `a_way_by_key_passes_as_many_records_as_the_walk_allows_and_no_more`, in both builds: the way of one record more is followed |
+| M82 | a way by key may pass one record more than the walk allows | `a_way_by_key_passes_as_many_records_as_the_walk_allows_and_no_more`, in both builds |
+| M82 | a page of the flat tree that a branch names is held to no level | `a_flat_page_that_is_not_one_level_under_its_branch_ends_the_layout_by_name`, in both builds: the tree with a branch where a leaf has to lie is laid out |
 
 ### The length that an entry states, taken out
 
